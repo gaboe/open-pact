@@ -31,7 +31,9 @@ function Get-MsiRows {
     if ((Get-MsiTableNames -Database $Database) -notcontains $Table) {
         return , @()
     }
-    $view = $Database.OpenView("SELECT $Columns FROM ``$Table``$Where")
+    # Column names are quoted: Registry has a column Key, which is an SQL keyword. The * stays bare.
+    $select = if ($Columns -eq '*') { '*' } else { (($Columns -split ',') | ForEach-Object { '`' + $_.Trim() + '`' }) -join ', ' }
+    $view = $Database.OpenView("SELECT $select FROM ``$Table``$Where")
     [void]$view.Execute()
     $count = @($Columns -split ',').Count
     $rows = [System.Collections.Generic.List[object]]::new()

@@ -199,7 +199,7 @@ jobs:
       - name: Install WiX
         shell: pwsh
         run: ./scripts/packaging/install-wix.ps1
-      - name: Build the MSI from the release client
+      - name: Build the MSI from the release client and app
         shell: pwsh
         env:
           TAG: ${{ github.ref_name }}
@@ -207,7 +207,13 @@ jobs:
           $out = Join-Path $env:GITHUB_WORKSPACE 'msi' 'open-pact-client-x86_64-pc-windows-msvc.msi'
           New-Item -ItemType Directory -Force -Path (Split-Path -Parent $out) | Out-Null
           $exe = Join-Path $env:RUNNER_TEMP 'exes' 'open-pact-client.exe'
-          ./scripts/packaging/build-msi.ps1 -Exe $exe -Version ($env:TAG).Substring(1) -Out $out
+          $app = Join-Path $env:RUNNER_TEMP 'exes' 'open-pact.exe'
+          $wanted = ($env:TAG).Substring(1)
+          $found = (Get-Item -LiteralPath $app).VersionInfo.ProductVersion
+          if ($found -ne $wanted) { throw "open-pact.exe has ProductVersion '$found', expected $wanted." }
+          python scripts/packaging/check-windows-imports.py $app
+          if ($LASTEXITCODE -ne 0) { throw 'open-pact.exe imports the Visual C++ runtime.' }
+          ./scripts/packaging/build-msi.ps1 -Exe $exe -App $app -Version $wanted -Out $out
       - uses: actions/upload-artifact@v4
         with:
           name: client-msi

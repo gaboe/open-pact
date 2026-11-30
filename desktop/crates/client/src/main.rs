@@ -1265,7 +1265,12 @@ fn main() {
         "Register open-pact:// links",
         std::env::current_exe()
             .and_then(|exe| runner::link::register_windows(&exe))
-            .map(|()| "open-pact:// links open this app".to_owned())
+            .map(|how| match how {
+                runner::link::Registration::Machine { .. } => {
+                    "The machine install registers open-pact:// links (HKLM)".to_owned()
+                }
+                runner::link::Registration::User => "open-pact:// links open this app".to_owned(),
+            })
             .map_err(|e| e.to_string()),
     );
     for argument in std::env::args().skip(1) {

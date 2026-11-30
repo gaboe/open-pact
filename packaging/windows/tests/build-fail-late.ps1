@@ -4,6 +4,7 @@
 # custom action that fails the install after the file copy.
 param(
     [Parameter(Mandatory)][string]$Exe,
+    [Parameter(Mandatory)][string]$App,
     [Parameter(Mandatory)][string]$Version,
     [Parameter(Mandatory)][string]$OutDir
 )
@@ -13,7 +14,9 @@ $scripts = Join-Path $PSScriptRoot '..' '..' '..' 'scripts' 'packaging'
 . (Join-Path $scripts 'msi-tools.ps1')
 
 $Exe = (Resolve-Path -LiteralPath $Exe).Path
+$App = (Resolve-Path -LiteralPath $App).Path
 $wxs = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot 'fail-late.wxs')).Path
+$icon = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..' '..' '..' 'desktop' 'assets' 'open-pact.ico')).Path
 $versionScript = Join-Path $scripts 'check-release-version.py'
 
 $printed = (& $Exe --version) -join ' '
@@ -25,6 +28,6 @@ $out = Join-Path (Resolve-Path -LiteralPath $OutDir).Path 'fixture-fail-late.msi
 $upgradeCode = Get-UpgradeCode -Wxs $wxs
 $codes = Get-MsiVersionCodes -Version $Version -UpgradeCode $upgradeCode -Script $versionScript
 
-& wix build -arch x64 -d "Exe=$Exe" -d "ProductVersion=$($codes.ProductVersion)" -d "ProductCode=$($codes.ProductCode)" -o $out $wxs
+& wix build -arch x64 -d "Exe=$Exe" -d "App=$App" -d "Icon=$icon" -d "ProductVersion=$($codes.ProductVersion)" -d "ProductCode=$($codes.ProductCode)" -o $out $wxs
 if ($LASTEXITCODE -ne 0) { throw "wix build exits with $LASTEXITCODE." }
 Write-Host "Built $out for the failing install."

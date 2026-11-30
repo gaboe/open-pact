@@ -1,7 +1,9 @@
 #Requires -Version 7
 # Runs the machine package on a real Windows install, as an administrator. It
 # builds the fixtures from four client versions, then runs the install sequence
-# and checks the installed state after each step. Any mismatch throws.
+# and checks the installed state after each step. Any mismatch throws. The
+# package holds the client and the desktop app, so each fixture uses its client
+# build as the app too; the test needs no GUI build.
 param(
     [Parameter(Mandatory)][string]$Work
 )
@@ -11,6 +13,7 @@ $root = (Resolve-Path (Join-Path $PSScriptRoot '..' '..' '..')).Path
 . (Join-Path $root 'scripts' 'packaging' 'msi-tools.ps1')
 
 $buildMsi = Join-Path $root 'scripts' 'packaging' 'build-msi.ps1'
+$clientOnlyWxs = Join-Path $PSScriptRoot 'client-only.wxs'
 $buildFailLate = Join-Path $PSScriptRoot 'build-fail-late.ps1'
 $versionScript = Join-Path $root 'scripts' 'packaging' 'check-release-version.py'
 $cargoToml = Join-Path $root 'Cargo.toml'
@@ -18,6 +21,8 @@ $wxs = Join-Path $root 'packaging' 'windows' 'open-pact-client.wxs'
 $msiexec = Join-Path ([Environment]::SystemDirectory) 'msiexec.exe'
 $installDir = Join-Path $env:ProgramFiles 'open-pact-client'
 $client = Join-Path $installDir 'open-pact-client.exe'
+$app = Join-Path $installDir 'open-pact.exe'
+$shortcut = Join-Path ([Environment]::GetFolderPath('CommonPrograms')) 'open-pact.lnk'
 $fixtures = Join-Path $Work 'fixtures'
 $logs = Join-Path $Work 'logs'
 $exes = Join-Path $Work 'exes'
@@ -90,6 +95,7 @@ function Get-RelatedProducts {
 }
 
 function Expect-UserCannotWrite {
+    param([Parameter(Mandatory)][bool]$HasApp)
     # Users, Authenticated Users and Everyone may read and run the client, but
     # no allowed rule gives them a write, append, delete or permission right on
     # the folder or on the client file. Read and execute rights pass.
@@ -105,7 +111,10 @@ function Expect-UserCannotWrite {
         [System.Security.AccessControl.FileSystemRights]::TakeOwnership)
     $inheritOnly = [int][System.Security.AccessControl.PropagationFlags]::InheritOnly
     $broad = @('S-1-5-32-545', 'S-1-5-11', 'S-1-1-0')
-    foreach ($path in $installDir, $client) {
+    # The app file is in the package only when the package holds the app.
+    $paths = @($installDir, $client)
+    if ($HasApp) { $paths += $app }
+    foreach ($path in $paths) {
         # Read the rules as SIDs: some built-in principals, such as app package
         # capabilities, have no account name to translate.
         foreach ($rule in (Get-Acl -LiteralPath $path).GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier])) {
@@ -120,6 +129,22 @@ function Expect-UserCannotWrite {
     }
 }
 
+function Get-MachineLinkCommand {
+    # The command of the open-pact:// link in the machine registry, or $null when the link key is absent.
+    $path = 'HKLM:\SOFTWARE\Classes\open-pact\shell\open\command'
+    if (-not (Test-Path -LiteralPath $path)) { return $null }
+    return [string](Get-Item -LiteralPath $path).GetValue('')
+}
+
+function Build-MainClientMsi {
+    # The client-only package of main (tests/client-only.wxs): the upgrade from it must add the app, the shortcut and the link.
+    param([Parameter(Mandatory)][string]$Exe, [Parameter(Mandatory)][string]$Version, [Parameter(Mandatory)][string]$Out)
+    $source = $clientOnlyWxs
+    $codes = Get-MsiVersionCodes -Version $Version -UpgradeCode $upgradeCode -Script $versionScript
+    & wix build -arch x64 -d "Exe=$Exe" -d "ProductVersion=$($codes.ProductVersion)" -d "ProductCode=$($codes.ProductCode)" -o $Out $source
+    if ($LASTEXITCODE -ne 0) { throw "wix build of the main client package exits with $LASTEXITCODE." }
+}
+
 function Expect-Installed {
     param([Parameter(Mandatory)]$Package)
     $printed = & $client --version
@@ -129,6 +154,18 @@ function Expect-Installed {
     $held = (Get-FileHash -LiteralPath $client -Algorithm SHA256).Hash
     $wanted = (Get-FileHash -LiteralPath $Package.Exe -Algorithm SHA256).Hash
     if ($held -ne $wanted) { throw "$client does not hold the $($Package.Name) bytes." }
+    if ($Package.HasApp) {
+        if ((Get-FileHash -LiteralPath $app -Algorithm SHA256).Hash -ne $wanted) { throw "$app does not hold the $($Package.Name) bytes." }
+        if (-not (Test-Path -LiteralPath $shortcut)) { throw "$shortcut is missing." }
+        $target = (New-Object -ComObject WScript.Shell).CreateShortcut($shortcut).TargetPath
+        if ($target -ine $app) { throw "$shortcut targets $target, expected $app." }
+        $link = Get-MachineLinkCommand
+        if ($link -cne ('"' + $app + '" "%1"')) { throw "The machine open-pact:// command is [$link], expected $app." }
+    } else {
+        if (Test-Path -LiteralPath $app) { throw "$app is there before the app is in the package." }
+        if (Test-Path -LiteralPath $shortcut) { throw "$shortcut is there before the app is in the package." }
+        if ($null -ne (Get-MachineLinkCommand)) { throw 'The machine open-pact:// link is there before the app is in the package.' }
+    }
     $related = @(Get-RelatedProducts)
     if ($related.Count -ne 1 -or $related[0] -ne $Package.ProductCode) {
         throw "RelatedProducts is [$($related -join ', ')], expected $($Package.ProductCode)."
@@ -138,7 +175,7 @@ function Expect-Installed {
     $key = "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\$($Package.ProductCode)"
     $display = (Get-ItemProperty -LiteralPath $key -Name DisplayVersion).DisplayVersion
     if ($display -ne $Package.Product) { throw "The uninstall key shows $display, expected $($Package.Product)." }
-    Expect-UserCannotWrite
+    Expect-UserCannotWrite -HasApp $Package.HasApp
 }
 
 $specs = @(
@@ -154,9 +191,11 @@ try {
         $exe = Build-Client -Version $spec.Client -Name $spec.Name
         $msi = Join-Path $fixtures "$($spec.Name).msi"
         if ($spec.Name -eq 'fixture-fail-late') {
-            & $buildFailLate -Exe $exe -Version $spec.Client -OutDir $fixtures
+            & $buildFailLate -Exe $exe -App $exe -Version $spec.Client -OutDir $fixtures
+        } elseif ($spec.Name -eq 'a1') {
+            Build-MainClientMsi -Exe $exe -Version $spec.Client -Out $msi
         } else {
-            & $buildMsi -Exe $exe -Version $spec.Client -Out $msi
+            & $buildMsi -Exe $exe -App $exe -Version $spec.Client -Out $msi
         }
         if ((Get-MsiProperty -Path $msi -Name 'ProductVersion') -ne $spec.Product) {
             throw "$msi has the wrong ProductVersion for $($spec.Client)."
@@ -166,6 +205,7 @@ try {
             Client = $spec.Client
             Product = $spec.Product
             Exe = $exe
+            HasApp = ($spec.Name -ne 'a1')
             Msi = $msi
             ProductCode = Get-MsiProperty -Path $msi -Name 'ProductCode'
         }
@@ -174,7 +214,7 @@ try {
     # The same b2 client in a second package: same ProductCode, new PackageCode.
     $b2 = $packages['b2']
     $rebuilt = Join-Path $Work 'b2-rebuilt.msi'
-    & $buildMsi -Exe $b2.Exe -Version $b2.Client -Out $rebuilt
+    & $buildMsi -Exe $b2.Exe -App $b2.Exe -Version $b2.Client -Out $rebuilt
     if ((Get-MsiPackageCode -Path $rebuilt) -eq (Get-MsiPackageCode -Path $b2.Msi)) {
         throw 'The rebuilt b2 has the same PackageCode, so step 6 cannot show 1638.'
     }
@@ -241,11 +281,14 @@ try {
     # Step 7: uninstall removes the client, its folder and its PATH segment.
     Expect-Exit (Invoke-Msiexec -Arguments @('/x', $b2.Msi) -LogName 'step7-b2-uninstall') 0 'step 7: b2 uninstall'
     if (Test-Path -LiteralPath $client) { throw "$client is still there after uninstall." }
+    if (Test-Path -LiteralPath $app) { throw "$app is still there after uninstall." }
+    if (Test-Path -LiteralPath $shortcut) { throw "$shortcut is still there after uninstall." }
     if (Test-Path -LiteralPath $installDir) { throw "$installDir is still there after uninstall." }
     if (@(Get-RelatedProducts).Count -ne 0) { throw 'A product still registers the upgrade code after uninstall.' }
     if (Test-Path -LiteralPath "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\$($b2.ProductCode)") {
         throw 'The uninstall key is still there after uninstall.'
     }
+    if (Test-Path -LiteralPath 'HKLM:\SOFTWARE\Classes\open-pact') { throw 'The open-pact:// link key is still there after uninstall.' }
     if ((@(Get-MachinePathSegments) -join ';') -ine ($baseline -join ';')) {
         throw 'The machine PATH differs in order or content from its baseline after uninstall.'
     }

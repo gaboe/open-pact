@@ -10,7 +10,7 @@ Install the client with the package manager for your platform:
 brew install gaboe/tap/open-pact
 ```
 
-On Windows, add the Scoop bucket and install the client:
+On Windows, the release MSI installs the desktop app and the client for all users. See [Install the machine client](#install-the-machine-client-for-the-system-job). To install the client alone, add the Scoop bucket and install it:
 
 ```powershell
 scoop bucket add gaboe https://github.com/gaboe/scoop-bucket
@@ -45,7 +45,7 @@ The desktop installers, `desktop/scripts/install-desktop.sh` and `install-deskto
 
 The script keeps the verified files in a private temporary directory when verification succeeds. It removes the directory if verification fails. It prints the directory path on the last line. Copy that path for the install command.
 
-A release can also include the Windows package `open-pact-client-x86_64-pc-windows-msvc.msi`. Install it with the block in [Install the machine client](#install-the-machine-client-for-the-system-job).
+A release can also include the Windows package `open-pact-client-x86_64-pc-windows-msvc.msi`. It holds the client and the desktop app `open-pact.exe`. Install it with the block in [Install the machine client](#install-the-machine-client-for-the-system-job).
 
 Set `verified_dir` to the printed path:
 
@@ -123,7 +123,7 @@ Set these repository variables (Settings, Secrets and variables, Actions, Variab
 | `ARTIFACT_SIGNING_ACCOUNT` | Name of the signing account. The workflow signs only when this is set. |
 | `ARTIFACT_SIGNING_PROFILE` | Name of the certificate profile |
 
-Then push a version tag, as in the release steps of `CLAUDE.md`. The workflow signs in this order: it signs the three executables, builds the MSI from the signed client and the desktop zip from the signed executables, and then signs the MSI. It checks that every signed file has a valid signature and a timestamp, and stops the release when one does not. It then makes `SHA256SUMS` and the Cosign signature over the signed files. The Cosign signature is still made by the `sign` job of `client-release.yml` only. The signing job is a separate workflow, `authenticode.yml`, so its identity token cannot stand in for the release signature.
+Then push a version tag, as in the release steps of `CLAUDE.md`. The workflow signs in this order: it signs the three executables, builds the MSI from the signed client and app and the desktop zip from the signed executables, and then signs the MSI. It checks that every signed file has a valid signature and a timestamp, and stops the release when one does not. It then makes `SHA256SUMS` and the Cosign signature over the signed files. The Cosign signature is still made by the `sign` job of `client-release.yml` only. The signing job is a separate workflow, `authenticode.yml`, so its identity token cannot stand in for the release signature.
 
 Verify a fork's release with the repository name of the fork:
 

@@ -135,13 +135,88 @@ pub fn gateway_host(gateway: &str) -> String {
     }
 }
 
-/// Registers the scheme for the current user. The command is `"<exe>" "%1"`, so a click on a join
-/// link starts a new process that gets the link as its first argument. Each value is written only
-/// when it differs, so a start changes nothing in the usual case. HKCU needs no administrator.
+/// Where the app registers the scheme on Windows.
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Registration {
+    /// The machine install names this app, so the user's key is not written. `user_key_names_app`
+    /// says that a user key which names this app was deleted, because it would shadow the machine key.
+    Machine { user_key_names_app: bool },
+    /// No machine install names this app, so the user's key names it.
+    User,
+}
+
+/// The exe of a registered command such as `"C:\app\open-pact.exe" "%1"`, or `None` without a quoted path.
+#[cfg(any(windows, test))]
+fn command_path(command: &str) -> Option<&str> {
+    let rest = command.trim_start().strip_prefix('"')?;
+    rest.split_once('"').map(|(path, _)| path)
+}
+
+/// Two Windows paths name one file when they differ only in the `\\?\` prefix, the slash kind or the case.
+#[cfg(any(windows, test))]
+fn same_windows_path(a: &str, b: &str) -> bool {
+    fn fold(path: &str) -> String {
+        path.strip_prefix(r"\\?\")
+            .unwrap_or(path)
+            .replace('/', r"\")
+            .to_ascii_lowercase()
+    }
+    fold(a) == fold(b)
+}
+
+/// The command with the path it quotes replaced by its canonical form, so that two spellings of one
+/// file compare equal. Only a local absolute path is canonicalized: a relative path depends on the
+/// folder of the process, and a UNC path keeps its text. A path that cannot be canonicalized keeps
+/// its text too.
+#[cfg(any(windows, test))]
+fn canonical_command(command: Option<String>) -> Option<String> {
+    let command = command?;
+    let Some(path) = command_path(&command) else {
+        return Some(command);
+    };
+    if !std::path::Path::new(path).is_absolute() || path.starts_with(r"\\") {
+        return Some(command);
+    }
+    let Ok(canonical) = std::fs::canonicalize(path) else {
+        return Some(command);
+    };
+    let quoted = format!("\"{path}\"");
+    Some(command.replacen(&quoted, &format!("\"{}\"", canonical.display()), 1))
+}
+
+/// Whether the command quotes the file `exe`.
+#[cfg(any(windows, test))]
+fn names_exe(command: Option<&str>, exe: &str) -> bool {
+    command
+        .and_then(command_path)
+        .is_some_and(|path| same_windows_path(path, exe))
+}
+
+/// Decides the registration from the commands that the machine and the user keys hold now.
+#[cfg(any(windows, test))]
+pub fn registration(machine: Option<&str>, user: Option<&str>, exe: &str) -> Registration {
+    if names_exe(machine, exe) {
+        Registration::Machine {
+            user_key_names_app: names_exe(user, exe),
+        }
+    } else {
+        Registration::User
+    }
+}
+
+/// Registers the scheme. The command is `"<exe>" "%1"`, so a click on a join link starts a new
+/// process that gets the link as its first argument. When the machine install (the MSI) already
+/// names this exe, the machine key does the work and HKCU stays empty for the scheme. Otherwise the
+/// command goes to HKCU, as before. Each value is written only when it differs, so a start changes
+/// nothing in the usual case. HKCU needs no administrator.
 #[cfg(windows)]
-pub fn register_windows(exe: &std::path::Path) -> std::io::Result<()> {
+pub fn register_windows(exe: &std::path::Path) -> std::io::Result<Registration> {
     use winreg::RegKey;
-    use winreg::enums::HKEY_CURRENT_USER;
+    use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
+
+    const CLASS: &str = r"Software\Classes\open-pact";
+    const COMMAND: &str = r"Software\Classes\open-pact\shell\open\command";
 
     fn set(key: &RegKey, name: &str, value: &str) -> std::io::Result<()> {
         if key.get_value::<String, _>(name).ok().as_deref() != Some(value) {
@@ -149,13 +224,42 @@ pub fn register_windows(exe: &std::path::Path) -> std::io::Result<()> {
         }
         Ok(())
     }
-    let classes = RegKey::predef(HKEY_CURRENT_USER)
-        .create_subkey(r"Software\Classes\open-pact")?
-        .0;
-    set(&classes, "", "URL:open-pact")?;
-    set(&classes, "URL Protocol", "")?;
-    let command = classes.create_subkey(r"shell\open\command")?.0;
-    set(&command, "", &format!("\"{}\" \"%1\"", exe.display()))
+    let machine = RegKey::predef(HKEY_LOCAL_MACHINE);
+    let user = RegKey::predef(HKEY_CURRENT_USER);
+    let read = |root: &RegKey| {
+        root.open_subkey(COMMAND)
+            .and_then(|key| key.get_value::<String, _>(""))
+            .ok()
+    };
+    let canonical = std::fs::canonicalize(exe).unwrap_or_else(|_| exe.to_path_buf());
+    let exe_text = canonical.display().to_string();
+    let machine_command = canonical_command(read(&machine));
+    // The user key matters only when the machine key names this exe, so it is read only then.
+    let user_command = if names_exe(machine_command.as_deref(), &exe_text) {
+        canonical_command(read(&user))
+    } else {
+        None
+    };
+    let plan = registration(
+        machine_command.as_deref(),
+        user_command.as_deref(),
+        &exe_text,
+    );
+    match plan {
+        Registration::Machine { user_key_names_app } => {
+            if user_key_names_app {
+                user.delete_subkey_all(CLASS)?;
+            }
+        }
+        Registration::User => {
+            let classes = user.create_subkey(CLASS)?.0;
+            set(&classes, "", "URL:open-pact")?;
+            set(&classes, "URL Protocol", "")?;
+            let command = classes.create_subkey(r"shell\open\command")?.0;
+            set(&command, "", &format!("\"{}\" \"%1\"", exe.display()))?;
+        }
+    }
+    Ok(plan)
 }
 
 #[cfg(test)]
@@ -338,5 +442,118 @@ mod tests {
             gateway_host("pact.example.com"),
             "an address that the app cannot read"
         );
+    }
+
+    const EXE: &str = r"C:\Program Files\open-pact-client\open-pact.exe";
+
+    fn command(exe: &str) -> String {
+        format!("\"{exe}\" \"%1\"")
+    }
+
+    #[test]
+    fn a_machine_key_that_names_this_app_leaves_the_user_key_unwritten() {
+        let machine = command(EXE);
+        assert_eq!(
+            registration(Some(&machine), None, EXE),
+            Registration::Machine {
+                user_key_names_app: false
+            }
+        );
+        let other_user = command(r"C:\Users\me\AppData\Local\Programs\open-pact\open-pact.exe");
+        assert_eq!(
+            registration(Some(&machine), Some(&other_user), EXE),
+            Registration::Machine {
+                user_key_names_app: false
+            }
+        );
+    }
+
+    #[test]
+    fn a_user_key_that_names_this_app_is_removed_when_the_machine_key_does() {
+        let machine = command(EXE);
+        let user = command(EXE);
+        assert_eq!(
+            registration(Some(&machine), Some(&user), EXE),
+            Registration::Machine {
+                user_key_names_app: true
+            }
+        );
+    }
+
+    #[test]
+    fn a_registered_path_compares_by_the_file_it_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("open-pact.exe");
+        std::fs::write(&exe, b"").unwrap();
+        let canonical = std::fs::canonicalize(&exe).unwrap();
+        let dotted = dir
+            .path()
+            .join("..")
+            .join(dir.path().file_name().unwrap())
+            .join("open-pact.exe");
+        let machine = canonical_command(Some(command(&dotted.display().to_string())));
+        assert_eq!(
+            registration(machine.as_deref(), None, &canonical.display().to_string()),
+            Registration::Machine {
+                user_key_names_app: false
+            }
+        );
+        let gone = command(r"C:\gone\open-pact.exe");
+        assert_eq!(canonical_command(Some(gone.clone())), Some(gone));
+    }
+
+    #[test]
+    fn a_relative_registered_path_keeps_its_text_and_is_not_removed() {
+        let relative = command("open-pact.exe");
+        assert_eq!(
+            canonical_command(Some(relative.clone())),
+            Some(relative.clone())
+        );
+        assert_eq!(
+            registration(Some(&command(EXE)), Some(&relative), EXE),
+            Registration::Machine {
+                user_key_names_app: false
+            }
+        );
+    }
+
+    #[test]
+    fn a_machine_key_that_names_another_exe_leaves_the_user_to_register() {
+        let machine = command(r"C:\Users\me\AppData\Local\Programs\open-pact\open-pact.exe");
+        assert_eq!(registration(Some(&machine), None, EXE), Registration::User);
+        let user = command(EXE);
+        assert_eq!(
+            registration(Some(&machine), Some(&user), EXE),
+            Registration::User
+        );
+    }
+
+    #[test]
+    fn a_missing_machine_key_leaves_the_user_to_register() {
+        assert_eq!(registration(None, None, EXE), Registration::User);
+        let user = command(EXE);
+        assert_eq!(registration(None, Some(&user), EXE), Registration::User);
+    }
+
+    #[test]
+    fn the_same_exe_matches_across_the_extended_prefix_the_slash_kind_and_the_case() {
+        let machine = r#""C:/program files/OPEN-PACT-CLIENT/open-pact.exe" "%1""#;
+        assert_eq!(
+            registration(
+                Some(machine),
+                None,
+                r"\\?\C:\Program Files\open-pact-client\open-pact.exe"
+            ),
+            Registration::Machine {
+                user_key_names_app: false
+            }
+        );
+    }
+
+    #[test]
+    fn a_command_without_a_quoted_path_names_no_exe() {
+        assert_eq!(command_path("C:\\app\\open-pact.exe %1"), None);
+        assert_eq!(command_path(""), None);
+        assert_eq!(registration(Some("garbage"), None, EXE), Registration::User);
     }
 }

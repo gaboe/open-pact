@@ -8,6 +8,7 @@ on:
     paths:
       - '**'
       - '!desktop/**'
+      - 'desktop/assets/open-pact.ico' # build-msi.ps1 reads the icon
       - '!crates/open-pact-gateway/**'
       - '!crates/open-pact-witness/**'
       - '!deploy/**'
@@ -25,6 +26,7 @@ on:
     paths:
       - '**'
       - '!desktop/**'
+      - 'desktop/assets/open-pact.ico' # build-msi.ps1 reads the icon
       - '!crates/open-pact-gateway/**'
       - '!crates/open-pact-witness/**'
       - '!deploy/**'

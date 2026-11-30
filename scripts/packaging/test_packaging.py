@@ -413,12 +413,28 @@ class WixSourceTest(unittest.TestCase):
         self.assertEqual(len(codes), 1)
         self.assertRegex(codes.pop(), r"^\{[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}\}$")
 
-    def test_the_release_source_has_one_file_and_no_custom_action(self):
+    def test_the_release_source_has_the_client_and_the_app_and_no_custom_action(self):
         text = (self.WIX / "open-pact-client.wxs").read_text()
-        self.assertEqual(text.count("<File "), 1)
+        self.assertEqual(text.count("<File "), 2)
+        self.assertEqual(text.count("<Shortcut "), 1)
+        self.assertIn('Advertise="no"', text)
+        self.assertIn('Name="open-pact-client.exe"', text)
+        self.assertIn('Name="open-pact.exe"', text)
+        self.assertIn("ARPPRODUCTICON", text)
         for forbidden in ("CustomAction", "Binary", "InstallExecuteSequence"):
             self.assertNotIn(forbidden, text)
         self.assertIn('Name="PATH"', text)
+
+    def test_the_release_source_registers_the_link_in_hklm_from_the_app_component(self):
+        package = ET.parse(self.WIX / "open-pact-client.wxs").getroot()
+        component = next(c for c in package.iter(self.NS + "Component") if c.get("Id") == "App")
+        key = component.find(self.NS + "RegistryKey")
+        self.assertEqual((key.get("Root"), key.get("Key")), ("HKLM", r"Software\Classes\open-pact"))
+        values = {v.get("Name"): v.get("Value") for v in key.findall(self.NS + "RegistryValue")}
+        self.assertEqual(values, {None: "URL:open-pact", "URL Protocol": ""})
+        command = key.find(self.NS + "RegistryKey")
+        self.assertEqual(command.get("Key"), r"shell\open\command")
+        self.assertEqual([v.get("Value") for v in command.findall(self.NS + "RegistryValue")], ['"[#AppExe]" "%1"'])
 
     def test_the_fail_late_fixture_is_the_release_source_plus_its_failing_action(self):
         release = (self.WIX / "open-pact-client.wxs").read_text().splitlines()

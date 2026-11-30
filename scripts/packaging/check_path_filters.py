@@ -152,6 +152,11 @@ class PathFilterTest(unittest.TestCase):
         for workflow in CLIENT_WORKFLOWS:
             self.assertSkips(workflow, CLIENT_SKIPS_FOR)
 
+    def test_the_msi_icon_runs_both_windows_workflows_that_build_the_package(self):
+        for workflow in ("windows-checks.yml", "windows-packaging.yml"):
+            self.assertRuns(workflow, ["desktop/assets/open-pact.ico"])
+            self.assertSkips(workflow, ["desktop/assets/other.ico"])
+
     def test_desktop_runs_for_core_and_client_inputs(self):
         self.assertSkips(DESKTOP, ["crates/open-pact-gateway/src/main.rs"])
         self.assertRuns(DESKTOP, ["examples/manifest.toml"])

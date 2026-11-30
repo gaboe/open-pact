@@ -547,7 +547,7 @@ On Windows, choose SYSTEM in the wizard. You can also start the SYSTEM job by ha
 
 Without elevation, `schedule on --system` prints the exact elevated command and changes nothing. When the package is missing, a client that can run prints the install block before it checks for elevation. The start commands in the guide stop with a short message in that case. Other operating systems reject `--system`.
 
-The package installs the machine client at `%ProgramFiles%\open-pact-client\open-pact-client.exe`, in a folder that non-administrators cannot write. The SYSTEM job runs only that file.
+The package installs the machine client at `%ProgramFiles%\open-pact-client\open-pact-client.exe`, in a folder that non-administrators cannot write. The SYSTEM job runs only that file. The same folder holds the desktop app `open-pact.exe`, and the package adds a Start menu shortcut for it.
 
 The SYSTEM job runs with `--system --user-home <profile>`. It reads the selected user's absolute `--home`. It expands `~` in the folders of `device.json` against that profile. It refuses reparse-point files. It keeps its state under `%ProgramData%\open-pact\system\<home hash>`, with access limited to SYSTEM and Administrators. Choose a home path without `%`.
 

@@ -304,6 +304,13 @@ class ClientReleaseMsiTest(unittest.TestCase):
         self.assertNotIn("id-token", msi)
         self.assertNotIn("cosign", msi)
 
+    def test_the_msi_job_packs_the_app_of_the_same_run(self):
+        msi = self.client["msi"]
+        self.assertIn("-App $app", msi)
+        self.assertIn("VersionInfo.ProductVersion", msi)
+        self.assertIn("check-windows-imports.py $app", msi)
+        self.assertEqual(needs(msi), ["desktop-windows", "authenticode-exes"])
+
     def test_the_package_job_waits_for_the_msi(self):
         self.assertIn("msi", needs(self.client["package"]))
 

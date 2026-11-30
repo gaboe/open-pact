@@ -4,7 +4,7 @@ This page is for IT. It shows how to install the open-pact client for every user
 
 ## What the package installs
 
-The package installs the client in the 64-bit Program Files folder. By default this is `C:\Program Files\open-pact-client\open-pact-client.exe`. This file is the machine client. The SYSTEM job runs only this file. The package does not copy the file to another folder.
+The package installs the client in the 64-bit Program Files folder. By default this is `C:\Program Files\open-pact-client\open-pact-client.exe`. This file is the machine client. The SYSTEM job runs only this file. The package does not copy the file to another folder. The package also installs the desktop app `open-pact.exe` in the same folder, and a Start menu shortcut `open-pact` for all users.
 
 ## Install with the block
 

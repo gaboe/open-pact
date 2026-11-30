@@ -1,8 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!--
-  The per-machine open-pact client. The SYSTEM job runs the file this package
-  installs, so the folder is one that no released client names. Build it with
-  scripts/packaging/build-msi.ps1, which passes the three defines.
+  The per-machine open-pact package: the client app open-pact.exe and the client
+  open-pact-client.exe in one folder. The SYSTEM job runs the client file this
+  package installs, so the folder is one that no released client names. Build it
+  with scripts/packaging/build-msi.ps1, which passes the five defines.
 -->
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
   <Package Name="open-pact client" Manufacturer="open-pact"
@@ -12,6 +13,8 @@
     <MajorUpgrade Schedule="afterInstallInitialize"
                   DowngradeErrorMessage="A newer open-pact client is already installed." />
     <MediaTemplate EmbedCab="yes" />
+    <Icon Id="OpenPact.ico" SourceFile="$(var.Icon)" />
+    <Property Id="ARPPRODUCTICON" Value="OpenPact.ico" />
     <StandardDirectory Id="ProgramFiles64Folder">
       <Directory Id="InstallFolder" Name="open-pact-client">
         <Component Id="Client" Bitness="always64">
@@ -19,8 +22,23 @@
           <Environment Id="Path" Name="PATH" Value="[InstallFolder]" Part="last"
                        Action="set" System="yes" Permanent="no" />
         </Component>
+        <Component Id="App" Bitness="always64">
+          <File Id="AppExe" Source="$(var.App)" Name="open-pact.exe" KeyPath="yes">
+            <Shortcut Id="AppShortcut" Directory="ProgramMenuFolder" Name="open-pact"
+                      WorkingDirectory="InstallFolder" Advertise="no" />
+          </File>
+          <!-- The app file also registers open-pact:// for every user of this machine. -->
+          <RegistryKey Root="HKLM" Key="Software\Classes\open-pact" ForceDeleteOnUninstall="yes">
+            <RegistryValue Type="string" Value="URL:open-pact" />
+            <RegistryValue Name="URL Protocol" Type="string" Value="" />
+            <RegistryKey Key="shell\open\command">
+              <RegistryValue Type="string" Value="&quot;[#AppExe]&quot; &quot;%1&quot;" />
+            </RegistryKey>
+          </RegistryKey>
+        </Component>
       </Directory>
     </StandardDirectory>
+    <StandardDirectory Id="ProgramMenuFolder" />
     <!-- Test fixture only: fails the install after the file copy, to prove the rollback. -->
     <SetProperty Id="FailLateExe" Value="[SystemFolder]cmd.exe" Sequence="execute" Before="FailLate" />
     <CustomAction Id="FailLate" Property="FailLateExe" ExeCommand="/c exit 1"
@@ -30,6 +48,7 @@
     </InstallExecuteSequence>
     <Feature Id="Main">
       <ComponentRef Id="Client" />
+      <ComponentRef Id="App" />
     </Feature>
   </Package>
 </Wix>
