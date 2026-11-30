@@ -45,6 +45,8 @@ const WAKE_SECS: u32 = WAKE_MINUTES * 60;
 const WAKE_ISO: &str = "PT1M";
 const REPO_SCAN_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 const LOCK: &str = "report-schedule.lock";
+/// The format of `State` this client writes.
+const STATE_FORMAT: u32 = 1;
 /// The client version and path that last compared the job with its own definition.
 const JOB_REFRESH: &str = "job-refresh.json";
 
@@ -125,13 +127,33 @@ struct State {
     last_events: Option<checks::EventMarkers>,
     #[serde(default)]
     event_baseline: Option<EventBaseline>,
+    /// The results of the last claim the gateway answered with a verdict to this job: what the
+    /// job knows the gateway holds. A manual `check` never changes it.
     #[serde(default)]
     last_compliance: Option<BTreeMap<String, bool>>,
+    /// The results of the last attempt that ended without a verdict. It tells the gateway nothing,
+    /// so it never replaces `last_compliance`. A claim the gateway answers clears it.
+    #[serde(default)]
+    last_attempted_compliance: Option<BTreeMap<String, bool>>,
+    /// The signed manifest of the last wake that checked. An attempt that ended without a verdict
+    /// holds only under it: `accept` signs a new one, and the pass that attempt carried is
+    /// claimed at the next check.
+    #[serde(default)]
+    checked_under: Option<ManifestHash>,
+    /// The results of the last check, whether or not a claim followed.
     #[serde(default)]
     last_observed_compliance: Option<BTreeMap<String, bool>>,
+    /// A news the job owes besides a pass or fail change: a log event, a forced removal.
     #[serde(default)]
     event_pending: bool,
-    /// When the last local check finished. A connect clears it, so the first wake on the VPN checks.
+    /// A result got worse, or a failing control passes again, and no claim carried that yet.
+    #[serde(default)]
+    change_pending: bool,
+    /// 0 for a file that an earlier client wrote; see `State::migrate`.
+    #[serde(default)]
+    format: u32,
+    /// When the last wake that checked started, so the period counts from the wake and not from
+    /// the end of its check. A connect clears it, so the first wake on the VPN checks.
     #[serde(default)]
     last_check: Option<i64>,
     /// When each control that fails now first failed on this device, for the local grace.
@@ -176,10 +198,12 @@ impl State {
             .is_some_and(|last| now >= last && now - last < within)
     }
 
-    /// The last local check is older than `period`, or there is none, or the clock ran back.
+    /// The last checking wake started `period` ago less the margin, or there is none, or the
+    /// clock ran back.
     fn check_older_than(&self, now: i64, period: i64) -> bool {
+        let due_after = period - CHECK_MARGIN_SECS.min((period - WAKE_SECS as i64).max(0));
         self.last_check
-            .is_none_or(|last| now < last || now - last >= period)
+            .is_none_or(|last| now < last || now - last >= due_after)
     }
 
     /// Notes when each control first failed on this device, and forgets a control that passes or
@@ -208,6 +232,10 @@ impl State {
         )
     }
 
+    /// A result that gets worse than the last check, or a control that the last sent claim showed
+    /// failing and that passes now, makes the next claim due at once. A pass or fail that stays the
+    /// same does not, and neither does a pass that the last attempt without a verdict already
+    /// carried: that attempt waits for its interval.
     fn observe_compliance(&mut self, current: &BTreeMap<String, bool>) {
         if let Some(previous) = self
             .last_observed_compliance
@@ -217,9 +245,49 @@ impl State {
                 .iter()
                 .any(|(id, compliant)| !compliant && previous.get(id) == Some(&true))
         {
-            self.event_pending = true;
+            self.change_pending = true;
+        }
+        if let Some(sent) = self.last_compliance.as_ref()
+            && current.iter().any(|(id, compliant)| {
+                *compliant
+                    && sent.get(id) == Some(&false)
+                    && self
+                        .last_attempted_compliance
+                        .as_ref()
+                        .and_then(|attempted| attempted.get(id))
+                        != Some(&true)
+            })
+        {
+            self.change_pending = true;
         }
         self.last_observed_compliance = Some(current.clone());
+    }
+
+    /// A claim is owed at once: a pass or fail change, or other news.
+    fn claim_pending(&self) -> bool {
+        self.event_pending || self.change_pending
+    }
+
+    /// A state file of the first format (no `format` field) wrote the result of an attempt that
+    /// ended without a verdict into `last_compliance`, and its timestamps cannot tell which
+    /// record that is. Keep no baseline, so no recovery claim fires until the next claim the
+    /// gateway answers sets one.
+    fn migrate(&mut self) {
+        if self.format >= STATE_FORMAT {
+            return;
+        }
+        self.last_compliance = None;
+        self.format = STATE_FORMAT;
+    }
+
+    /// The wake starts its checks under the signed `manifest`. A new manifest ends the
+    /// suppression of a repeated attempt: `accept` signs it, and the pass that attempt carried
+    /// goes out at the next check.
+    fn begin_check(&mut self, manifest: &ManifestHash) {
+        if self.checked_under.as_ref() != Some(manifest) {
+            self.last_attempted_compliance = None;
+            self.checked_under = Some(manifest.clone());
+        }
     }
 
     fn acknowledged(&mut self, now: i64, events: checks::EventMarkerReads) {
@@ -231,7 +299,7 @@ impl State {
 
     /// The gateway answered without a verdict on the claim: the device waits for approval, IT
     /// revoked it, or the manifest awaits `accept`. That counts as the attempt, so the job asks
-    /// again only after the interval.
+    /// again only after the interval. The gateway learned no result, so the sent result stays.
     fn attempted(
         &mut self,
         now: i64,
@@ -241,8 +309,9 @@ impl State {
         self.last_attempt = Some(now);
         self.reconnect_pending = false;
         self.merge_events(events);
-        self.last_compliance = Some(compliance);
+        self.last_attempted_compliance = Some(compliance);
         self.event_pending = false;
+        self.change_pending = false;
     }
 
     /// What a finished attempt does to the state. No answer at all (a network error) never gets
@@ -271,7 +340,9 @@ impl State {
         if acknowledged {
             self.acknowledged(now, events);
             self.last_compliance = Some(compliance);
+            self.last_attempted_compliance = None;
             self.event_pending = false;
+            self.change_pending = false;
         } else {
             self.observe(false);
         }
@@ -333,6 +404,11 @@ fn newer(current: checks::EventMarkerRead, initialized: bool, previous: Option<i
 /// the claim that went out within this window already proves the device, and any change in a
 /// result still sends at once.
 const CONNECT_REUSE_SECS: i64 = 5 * 60;
+/// A check falls due this long before its period ends, counted from the start of the last
+/// checking wake, and never into the last wake period (a one-minute period has none). It covers the lateness or earliness of a wake
+/// and the time the check and the send take, so a result that changes right after one check is
+/// sent within the period (five minutes by default) plus one check, not a wake later.
+const CHECK_MARGIN_SECS: i64 = 30;
 /// How often a device that sends on any network, off the VPN, runs its checks.
 const ELSEWHERE_CHECK_SECS: i64 = 5 * 60;
 /// The shortest check period on Windows, where one check starts PowerShell. Lower it only after
@@ -352,8 +428,8 @@ fn check_floor_secs() -> i64 {
 struct Plan {
     /// Run the checks now. A wake that runs none exits after its probe.
     check: bool,
-    /// Send a claim after the checks, and why. A result that gets worse during the checks adds an
-    /// `Event` send; ask again after them.
+    /// Send a claim after the checks, and why. A result that gets worse, or a failing control that
+    /// passes again, during the checks adds an `Event` send; ask again after them.
     send: Option<Trigger>,
 }
 
@@ -482,13 +558,13 @@ fn due_text(state_home: Result<Home>, schedule: &Schedule) -> Vec<String> {
 /// - Checks: on the VPN every `check` of the schedule and on the first wake after a connect;
 ///   elsewhere only where the schedule sends from any network, every five minutes. A claim that is
 ///   due always runs fresh checks first. `check_floor` raises the VPN check period (Windows).
-/// - Sends: where the schedule allows a claim at this place, at once when a result got worse, at
-///   once on a connect (unless a claim was answered within the last five minutes; the flat 0.7 form
-///   waits for its interval), and when the interval has passed.
+/// - Sends: where the schedule allows a claim at this place, at once when a result got worse or a
+///   failing control passes again, at once on a connect (unless a claim was answered within the
+///   last five minutes; the flat 0.7 form waits for its interval), and when the interval has passed.
 fn plan(schedule: &Schedule, state: &State, place: Place, now: i64, check_floor: i64) -> Plan {
     let connect = place == Place::Vpn && state.reconnect_pending;
     let send = schedule.period(place).and_then(|period| {
-        if state.event_pending {
+        if state.claim_pending() {
             Some(Trigger::Event)
         } else if connect
             && schedule.on_connect() == Some(OnConnect::Send)
@@ -1783,17 +1859,19 @@ pub(crate) async fn tick_with_scan(
     read_events: impl FnOnce() -> checks::EventMarkerReads,
     scan: impl Future<Output = Result<()>>,
 ) -> Result<()> {
+    // The wake starts here, before the VPN probe: the check period counts from this instant.
+    let woke = time::OffsetDateTime::now_utc().unix_timestamp();
     let schedule = &authorization.schedule;
     let mut state: State = state_home.read_json(STATE)?.unwrap_or_default();
     let before = state.clone();
+    state.migrate();
     let place = place(schedule, executable).await;
     state.observe(place == Place::Vpn);
     if state != before || !state_home.file(STATE).exists() {
         save(state_home, STATE, &state)?;
     }
     // A wake with nothing due ends here: no check, no scan, no gateway request.
-    let now = time::OffsetDateTime::now_utc().unix_timestamp();
-    if plan(schedule, &state, place, now, check_floor_secs()).idle() {
+    if plan(schedule, &state, place, woke, check_floor_secs()).idle() {
         return Ok(());
     }
     // The scan can take long. It runs before the claim lock, which `check` and `accept` wait for.
@@ -1810,6 +1888,7 @@ pub(crate) async fn tick_with_scan(
     {
         return Ok(());
     }
+    state.begin_check(manifest.hash());
     let prepared = claim::prepare(
         home,
         user_home,
@@ -1820,7 +1899,7 @@ pub(crate) async fn tick_with_scan(
     let events = read_events();
     let compliance = prepared.compliance().clone();
     let now = time::OffsetDateTime::now_utc().unix_timestamp();
-    state.last_check = Some(now);
+    state.last_check = Some(woke);
     state.observe_compliance(&compliance);
     state.observe_failures(&compliance, now);
     state.event_pending |= state.new_events(events);
@@ -4520,6 +4599,418 @@ esac
 
     const MIN: i64 = 60;
 
+    /// A control that the last sent claim showed failing and that passes now sends at once, and so
+    /// does a result that gets worse. A pass or a fail that stays the same sends nothing.
+    #[test]
+    fn a_failing_control_that_passes_again_sends_at_once() {
+        let vpn = places(Some(("10m", "5m")), None);
+        let claim = |firewall: bool, patch: bool| {
+            BTreeMap::from([
+                ("firewall".to_owned(), firewall),
+                ("patch".to_owned(), patch),
+            ])
+        };
+        // (sent in the last claim, compliance now, whether a claim goes out at once)
+        let cases = [
+            (
+                "firewall passes again",
+                claim(false, true),
+                claim(true, true),
+                true,
+            ),
+            (
+                "firewall still fails",
+                claim(false, true),
+                claim(false, true),
+                false,
+            ),
+            (
+                "firewall gets worse",
+                claim(true, true),
+                claim(false, true),
+                true,
+            ),
+            (
+                "nothing changes",
+                claim(true, true),
+                claim(true, true),
+                false,
+            ),
+            (
+                "firewall passes, patch gets worse",
+                claim(false, true),
+                claim(true, false),
+                true,
+            ),
+        ];
+        for (name, sent, now, sends) in cases {
+            let mut state = State {
+                last_compliance: Some(sent),
+                ..state(false, Some(MIN), Some(MIN), false)
+            };
+            state.observe_compliance(&now);
+            assert_eq!(
+                plan(&vpn, &state, Place::Vpn, T, 0).send.is_some(),
+                sends,
+                "{name}"
+            );
+        }
+        // The claim goes out and records what it sent, so the same pass does not send again.
+        let mut state = State {
+            last_compliance: Some(claim(false, true)),
+            ..state(false, Some(MIN), Some(MIN), false)
+        };
+        state.observe_compliance(&claim(true, true));
+        assert!(state.change_pending);
+        state.change_pending = false;
+        state.last_compliance = Some(claim(true, true));
+        state.observe_compliance(&claim(true, true));
+        assert!(!state.change_pending);
+    }
+
+    /// The default schedule (a check every five minutes, a wake every minute): a result that
+    /// changes right after a check, at any second of the period, is sent at the wake that comes
+    /// five minutes after the start of that check, and the check and the send follow it at once.
+    #[test]
+    fn a_result_change_is_sent_within_five_minutes_of_the_last_check_start() {
+        let vpn = places(Some(("10m", "5m")), None);
+        let claim = |firewall: bool| BTreeMap::from([("firewall".to_owned(), firewall)]);
+        // The check starts at W and ends two seconds later. The change comes right after it.
+        let woke = T;
+        let checked = woke + 2;
+        let state_after_check = State {
+            last_compliance: Some(claim(true)),
+            last_observed_compliance: Some(claim(true)),
+            ..state(false, Some(MIN), Some(0), false)
+        };
+        for lateness in [0, 1, 20, 30, 45, 59] {
+            let mut state = state_after_check.clone();
+            state.last_check = Some(woke);
+            // The wakes after the check, each one `lateness` seconds late.
+            let wake = (1..=6)
+                .map(|n| woke + n * WAKE_SECS as i64 + lateness)
+                .find(|at| plan(&vpn, &state, Place::Vpn, *at, 0).check)
+                .expect("a wake checks within six minutes");
+            assert!(
+                wake <= woke + 5 * MIN + lateness,
+                "the wake at {wake} came after five minutes and {lateness} s"
+            );
+            assert!(wake > checked, "the change must come before the next check");
+            // That wake finds the worse result and the claim goes out in the same run.
+            state.observe_compliance(&claim(false));
+            assert_eq!(
+                plan(&vpn, &state, Place::Vpn, wake, 0).send,
+                Some(Trigger::Event)
+            );
+        }
+        // One second short of the margin does not check, and a one-minute period has no margin.
+        let mut state = state_after_check;
+        state.last_check = Some(woke);
+        assert!(
+            !plan(
+                &vpn,
+                &state,
+                Place::Vpn,
+                woke + 5 * MIN - CHECK_MARGIN_SECS - 1,
+                0
+            )
+            .check
+        );
+        assert!(
+            plan(
+                &vpn,
+                &state,
+                Place::Vpn,
+                woke + 5 * MIN - CHECK_MARGIN_SECS,
+                0
+            )
+            .check
+        );
+        assert!(state.check_older_than(woke + 60, 60));
+        assert!(!state.check_older_than(woke + 59, 60));
+        assert!(state.check_older_than(woke + 90, 120));
+        assert!(!state.check_older_than(woke + 89, 120));
+    }
+
+    /// A control whose value changes while it keeps passing sends nothing: the trigger reads the
+    /// pass or fail result that `control_compliance` derives, not the value.
+    #[test]
+    fn a_value_change_that_keeps_every_control_passing_sends_nothing() {
+        let manifest =
+            Manifest::parse(crate::fake_gateway::DEMO_MANIFEST.as_bytes()).expect("demo manifest");
+        let compliance = |age: i32| {
+            let results = BTreeMap::from([
+                (
+                    "firewall".to_owned(),
+                    open_pact_core::ControlValue::from("on"),
+                ),
+                (
+                    "os_patch_age_days".to_owned(),
+                    open_pact_core::ControlValue::from(age),
+                ),
+            ]);
+            open_pact_core::control_compliance(&manifest, open_pact_core::Os::Macos, &results)
+        };
+        let (young, older, late) = (compliance(3), compliance(25), compliance(31));
+        assert!(young["os_patch_age_days"]);
+        assert!(older["os_patch_age_days"]);
+        assert!(!late["os_patch_age_days"]);
+        let vpn = places(Some(("10m", "5m")), None);
+        let mut state = State {
+            last_compliance: Some(young.clone()),
+            ..state(false, Some(MIN), Some(MIN), false)
+        };
+        state.observe_compliance(&older);
+        assert!(!state.change_pending);
+        assert_eq!(plan(&vpn, &state, Place::Vpn, T, 0).send, None);
+        // The value that crosses the limit still sends.
+        state.observe_compliance(&late);
+        assert_eq!(
+            plan(&vpn, &state, Place::Vpn, T, 0).send,
+            Some(Trigger::Event)
+        );
+    }
+
+    /// Each record has its own trigger. The sent result is what the gateway knows; the observed
+    /// result is the last check. The tuple is (sent, observed, now, whether a claim is due at once).
+    #[test]
+    fn the_sent_and_the_observed_result_each_trigger_a_claim() {
+        let map = |value| BTreeMap::from([("required_control".to_owned(), value)]);
+        let cases = [
+            // The last check passed and the last sent claim held a failure: one claim.
+            (
+                "sent failure, observed pass, pass now",
+                Some(false),
+                Some(true),
+                true,
+                true,
+            ),
+            // Worse than the last check, although the last sent claim passed too.
+            (
+                "sent pass, observed pass, fail now",
+                Some(true),
+                Some(true),
+                false,
+                true,
+            ),
+            // Worse than the last sent claim when no check was observed yet (an upgrade).
+            (
+                "sent pass, nothing observed, fail now",
+                Some(true),
+                None,
+                false,
+                true,
+            ),
+            // The last check already failed, and the sent claim passed: not worse than the check.
+            (
+                "sent pass, observed fail, fail now",
+                Some(true),
+                Some(false),
+                false,
+                false,
+            ),
+            // Failing in both records: nothing changes.
+            (
+                "sent failure, observed failure, fail now",
+                Some(false),
+                Some(false),
+                false,
+                false,
+            ),
+            // Passing in both records: nothing changes.
+            (
+                "sent pass, observed pass, pass now",
+                Some(true),
+                Some(true),
+                true,
+                false,
+            ),
+        ];
+        for (name, sent, observed, now, due) in cases {
+            let mut state = State {
+                vpn_up: true,
+                last_success: Some(100),
+                last_compliance: sent.map(map),
+                last_observed_compliance: observed.map(map),
+                ..State::default()
+            };
+            state.observe_compliance(&map(now));
+            assert_eq!(state.change_pending, due, "{name}");
+            // The claim that goes out records both results, so the same news does not send twice.
+            state.sent(true, 101, checks::EventMarkerReads::default(), map(now));
+            state.observe_compliance(&map(now));
+            assert!(!state.change_pending, "{name}: after the claim");
+        }
+    }
+
+    /// An attempt that ends before `POST /v1/claim` (the device waits for approval, IT revoked it,
+    /// the manifest awaits `accept`) tells the gateway nothing. It keeps the retry interval of
+    /// the attempt and changes no sent result.
+    #[test]
+    fn an_attempt_without_a_verdict_changes_no_sent_result() {
+        let interval = 55 * 60;
+        let map = |value| BTreeMap::from([("required_control".to_owned(), value)]);
+        let outcomes = || {
+            [
+                Outcome::NotSent(NotSent::Pending),
+                Outcome::NotSent(NotSent::Revoked),
+                Outcome::NotSent(NotSent::AcceptPending(open_pact_core::ManifestHash::of(
+                    b"fictional",
+                ))),
+                Outcome::Alarm("fictional alarm".into()),
+            ]
+        };
+        for outcome in outcomes() {
+            // No claim was ever sent: a failing attempt must not become a sent failure that the
+            // next passing check "recovers" from.
+            let mut state = State {
+                vpn_up: true,
+                ..State::default()
+            };
+            state.observe_compliance(&map(false));
+            state.record(
+                &outcome,
+                10_000,
+                checks::EventMarkerReads::default(),
+                map(false),
+            );
+            assert_eq!(state.last_compliance, None);
+            state.observe_compliance(&map(true));
+            assert!(!state.change_pending);
+            assert_eq!(state.due(10_000 + 5 * 60, interval), None);
+            assert_eq!(
+                state.due(10_000 + interval, interval),
+                Some(Trigger::Periodic)
+            );
+
+            // The last sent claim held a failure and an attempt that passes was not sent: the
+            // sent failure stays, and the pass does not ask again before the interval.
+            let mut state = State {
+                vpn_up: true,
+                last_success: Some(9_000),
+                last_attempt: Some(9_000),
+                last_compliance: Some(map(false)),
+                ..State::default()
+            };
+            state.observe_compliance(&map(true));
+            assert_eq!(state.due(9_001, interval), Some(Trigger::Event));
+            state.record(
+                &outcome,
+                10_000,
+                checks::EventMarkerReads::default(),
+                map(true),
+            );
+            assert_eq!(state.last_compliance, Some(map(false)));
+            state.observe_compliance(&map(true));
+            assert!(!state.change_pending);
+            assert_eq!(state.due(10_000 + 5 * 60, interval), None);
+            assert_eq!(
+                state.due(10_000 + interval, interval),
+                Some(Trigger::Periodic)
+            );
+            // The next claim the gateway answers records the pass.
+            state.record(
+                &Outcome::Accepted { changed: None },
+                10_000 + interval,
+                checks::EventMarkerReads::default(),
+                map(true),
+            );
+            assert_eq!(state.last_compliance, Some(map(true)));
+        }
+    }
+
+    /// `accept` signs a new manifest while an attempt that carried a pass waits for the interval.
+    /// The new manifest is a new attempt: the pass is claimed at the next check.
+    #[test]
+    fn an_accepted_manifest_ends_the_suppression_of_a_repeated_attempt() {
+        let map = |value| BTreeMap::from([("required_control".to_owned(), value)]);
+        let (old, new) = (
+            open_pact_core::ManifestHash::of(b"fictional old"),
+            open_pact_core::ManifestHash::of(b"fictional new"),
+        );
+        let mut state = State {
+            vpn_up: true,
+            last_success: Some(9_000),
+            last_attempt: Some(9_000),
+            last_compliance: Some(map(false)),
+            format: STATE_FORMAT,
+            ..State::default()
+        };
+        state.begin_check(&old);
+        state.observe_compliance(&map(true));
+        state.record(
+            &Outcome::NotSent(NotSent::AcceptPending(new.clone())),
+            9_500,
+            checks::EventMarkerReads::default(),
+            map(true),
+        );
+        // The same manifest: the attempt waits for its interval.
+        state.begin_check(&old);
+        state.observe_compliance(&map(true));
+        assert!(!state.claim_pending());
+        // The owner ran `accept`: the pending pass goes out at the next check.
+        state.begin_check(&new);
+        state.observe_compliance(&map(true));
+        assert_eq!(state.due(10_100, 55 * 60), Some(Trigger::Event));
+        assert_eq!(state.last_compliance, Some(map(false)));
+    }
+
+    /// A state file of the first client wrote an attempt without a verdict into `last_compliance`.
+    /// Where the last attempt is newer than the last answered claim, no baseline stays.
+    #[test]
+    fn an_old_state_with_an_unanswered_attempt_keeps_no_baseline() {
+        let map = |value| BTreeMap::from([("required_control".to_owned(), value)]);
+        let manifest = open_pact_core::ManifestHash::of(b"fictional");
+        let old = |attempt: i64| -> State {
+            serde_json::from_value(serde_json::json!({
+                "vpn_up": true,
+                "last_success": 100,
+                "last_attempt": attempt,
+                "last_compliance": { "required_control": false },
+            }))
+            .unwrap()
+        };
+        // An attempt after the last answered claim stored its failure: the gateway never heard it.
+        let mut state = old(200);
+        state.migrate();
+        assert_eq!(state.last_compliance, None);
+        state.begin_check(&manifest);
+        state.observe_compliance(&map(true));
+        assert!(
+            !state.claim_pending(),
+            "no recovery claim without a baseline"
+        );
+        // The next claim the gateway answers sets the baseline again.
+        state.record(
+            &Outcome::Accepted { changed: None },
+            400,
+            checks::EventMarkerReads::default(),
+            map(false),
+        );
+        state.begin_check(&manifest);
+        state.observe_compliance(&map(true));
+        assert!(state.change_pending);
+        // The stored result may be one that no claim carried, whatever the timestamps say: an
+        // answered claim as the last attempt, an attempt older than the last claim (the clock ran
+        // back), or no attempt time at all.
+        for attempt in [Some(100), Some(50), None] {
+            let mut state = old(0);
+            state.last_attempt = attempt;
+            state.migrate();
+            assert_eq!(state.last_compliance, None, "{attempt:?}");
+        }
+        // The migration runs once, and a baseline that the new client set stays.
+        let mut state = old(100);
+        state.migrate();
+        state.last_compliance = Some(map(false));
+        state.migrate();
+        assert_eq!(state.last_compliance, Some(map(false)));
+        state.last_compliance = None;
+        state.migrate();
+        assert_eq!(state.last_compliance, None);
+        assert_eq!(state.format, STATE_FORMAT);
+    }
+
     #[test]
     fn next_due_text_reads_the_state_of_the_job_that_runs() {
         let vpn = places(Some(("10m", "5m")), None);
@@ -4587,11 +5078,12 @@ esac
             vpn_up: true,
             ..state(false, Some(4 * MIN), Some(2 * MIN), false)
         };
-        // Check at 5 minutes after the last one (3 minutes from now); claim 10 minutes after the answer.
+        // Check at 5 minutes less the margin after the last one start (2.5 minutes from now); claim
+        // 10 minutes after the answer.
         assert_eq!(
             next_due(&vpn, &on_vpn, T),
             NextDue {
-                check: Some(T + 3 * MIN),
+                check: Some(T + 3 * MIN - CHECK_MARGIN_SECS),
                 send: Some(T + 6 * MIN)
             }
         );
@@ -4659,7 +5151,10 @@ esac
             next_due_lines(&vpn, &on_vpn, T),
             [
                 format!("Last check: {}.", time_text(T - 2 * MIN)),
-                format!("Next check due: {}.", time_text(T + 3 * MIN)),
+                format!(
+                    "Next check due: {}.",
+                    time_text(T + 3 * MIN - CHECK_MARGIN_SECS)
+                ),
                 format!("Next claim due: {}.", time_text(T + 6 * MIN)),
             ]
         );
@@ -7324,7 +7819,7 @@ Write-Output 'refused'
             (Some(true), true, false),
             (Some(true), false, true),
             (Some(false), false, false),
-            (Some(false), true, false),
+            (Some(false), true, true),
         ] {
             let mut state = State {
                 vpn_up: true,
@@ -7333,7 +7828,7 @@ Write-Output 'refused'
                 ..State::default()
             };
             state.observe_compliance(&map(current));
-            assert_eq!(state.event_pending, expected);
+            assert_eq!(state.change_pending, expected);
             assert_eq!(state.due(101, 55 * 60), expected.then_some(Trigger::Event));
             state.sent(
                 false,
@@ -7343,10 +7838,10 @@ Write-Output 'refused'
             );
             state.observe(true);
             assert_eq!(state.last_compliance, previous.map(map));
-            assert_eq!(state.event_pending, expected);
+            assert_eq!(state.change_pending, expected);
             state.sent(true, 102, checks::EventMarkerReads::default(), map(current));
             assert_eq!(state.last_compliance, Some(map(current)));
-            assert!(!state.event_pending);
+            assert!(!state.change_pending);
         }
     }
 
@@ -7363,10 +7858,19 @@ Write-Output 'refused'
         state.observe_compliance(&map(false));
         assert_eq!(state.due(101, 55 * 60), Some(Trigger::Event));
         state.sent(true, 101, checks::EventMarkerReads::default(), map(false));
-        assert!(!state.event_pending);
+        assert!(!state.change_pending);
 
+        // The sent claim showed the control failing, so its pass again is due at once. The sent
+        // record holds the failure while the observed record holds the last check.
+        assert_eq!(state.last_compliance, Some(map(false)));
         state.observe_compliance(&map(true));
-        assert_eq!(state.due(102, 55 * 60), None);
+        assert_eq!(state.last_compliance, Some(map(false)));
+        assert_eq!(state.last_observed_compliance, Some(map(true)));
+        assert_eq!(state.due(102, 55 * 60), Some(Trigger::Event));
+        state.sent(true, 102, checks::EventMarkerReads::default(), map(true));
+        assert!(!state.change_pending);
+        assert_eq!(state.last_compliance, Some(map(true)));
+
         state = serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
         state.observe_compliance(&map(false));
         assert_eq!(state.due(103, 55 * 60), Some(Trigger::Event));
@@ -7423,7 +7927,7 @@ Write-Output 'refused'
         }
         state.observe_compliance(&BTreeMap::from([("control".into(), false)]));
         state.observe_compliance(&BTreeMap::from([("control".into(), true)]));
-        assert!(state.event_pending);
+        assert!(state.change_pending);
         let mut restored: State =
             serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
         assert_eq!(restored.due(101, 55 * 60), None);
@@ -7745,6 +8249,71 @@ Write-Output 'refused'
         });
         let (root, _) = tls_identity("vpn.example.org");
         assert!(!named_up(address, "vpn.example.org", vec![root]).await);
+    }
+
+    /// The check period counts from the wake, not from the end of the VPN probe. The probe here
+    /// answers after 2.5 seconds, so a `last_check` taken after it would be at least two seconds
+    /// later than the wake.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn last_check_is_the_wake_time_not_the_end_of_the_probe() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let home_path = dir.path().join("user-home");
+        std::fs::create_dir_all(&home_path).unwrap();
+        let home = enrolled_home(&home_path);
+        let state_home = Home(
+            dir.path()
+                .join("ProgramData/open-pact/system/fictional-home"),
+        );
+        std::fs::create_dir_all(&state_home.0).unwrap();
+        agree(&home);
+        // A name makes the job run the probe as a separate process: this script answers late.
+        let probe = dir.path().join("slow-probe");
+        std::fs::write(&probe, "#!/bin/sh\nsleep 2.5\n").unwrap();
+        std::fs::set_permissions(&probe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let schedule = open_pact_core::Schedule::legacy_vpn(
+            open_pact_core::Probe {
+                address: open_pact_core::ProbeAddress::try_from("localhost:9".to_owned()).unwrap(),
+                name: Some(ProbeName::try_from("vpn.example.org".to_owned()).unwrap()),
+            },
+            open_pact_core::Interval::try_from("55m".to_owned()).unwrap(),
+        );
+        save(
+            &state_home,
+            STATE,
+            &State {
+                vpn_up: true,
+                last_success: Some(time::OffsetDateTime::now_utc().unix_timestamp()),
+                ..State::default()
+            },
+        )
+        .unwrap();
+        let authorization = ScheduleAuthorization {
+            manifest_hash: home.enrolment().unwrap().manifest,
+            schedule,
+            owner_consented: true,
+            self_removal: false,
+        };
+        let events = checks::EventMarkerReads {
+            security_log_cleared: checks::EventMarkerRead::Read(Some(100)),
+            antimalware_detection: checks::EventMarkerRead::Unknown,
+        };
+        let before = time::OffsetDateTime::now_utc().unix_timestamp();
+        tick(&home, &state_home, None, &authorization, &probe, || events)
+            .await
+            .unwrap();
+        let after = time::OffsetDateTime::now_utc().unix_timestamp();
+        assert!(
+            after >= before + 2,
+            "the probe must take two seconds, it ended at {after}"
+        );
+        let saved: State = state_home.read_json(STATE).unwrap().unwrap();
+        let woke = saved.last_check.expect("the check started");
+        assert!(
+            woke <= before + 1,
+            "last_check {woke} is after the wake at {before}: it was taken after the probe"
+        );
     }
 
     #[tokio::test]

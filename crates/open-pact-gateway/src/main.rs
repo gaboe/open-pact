@@ -1119,8 +1119,8 @@ fn device_denied() -> Reply {
 async fn consume_nonce(app: &App, nonce: &str) -> Result<(), Reply> {
     match nonces::consume(&app.db, nonce).await.map_err(internal)? {
         Some(true) => Ok(()),
-        Some(false) => Err(denied(vec!["expired nonce".into()])),
-        None => Err(denied(vec!["unknown or used nonce".into()])),
+        Some(false) => Err(denied(vec![open_pact_core::NONCE_EXPIRED.into()])),
+        None => Err(denied(vec![open_pact_core::NONCE_UNKNOWN.into()])),
     }
 }
 

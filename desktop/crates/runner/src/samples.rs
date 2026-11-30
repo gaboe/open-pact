@@ -173,7 +173,7 @@ fn online() -> Report {
             ),
         ]),
     });
-    report.schedule.policy = "only while vpn.example.test answers at 192.0.2.1:443, every 55 minutes, and at once when a check result changes".into();
+    report.schedule.policy = "only while vpn.example.test answers at 192.0.2.1:443, every 55 minutes, and at once when a result gets worse or a failing control passes again".into();
     report.schedule.job = "installed and current; OS checked now".into();
     report.schedule.job_status = Some(JobStatus::Current);
     report.schedule.vpn = "probe failed now; automatic sending pauses".into();

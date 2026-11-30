@@ -2026,7 +2026,7 @@ impl AppView {
                     column()
                         .gap(px(4.))
                         .child(self.duration(&vpn.interval, None))
-                        .child(small("and at once on connect or when a result gets worse")),
+                        .child(small("and at once on connect or when a result gets worse or a failing control passes again")),
                     error_of(issues, &Field::VpnInterval),
                 ),
             ]))

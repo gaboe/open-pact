@@ -545,6 +545,33 @@ fn access_spans_cover_the_gateway_formats() {
     );
 }
 
+/// The gateway refused the nonce before it looked at a result: the stored answer is no verdict.
+#[test]
+fn a_stored_nonce_refusal_is_no_verdict() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("claims.jsonl");
+    for (reasons, outcome) in [
+        (vec!["expired nonce"], "unknown"),
+        (vec!["unknown or used nonce"], "unknown"),
+        (vec!["firewall = off, on required"], "denied"),
+        (
+            vec!["expired nonce", "firewall = off, on required"],
+            "denied",
+        ),
+    ] {
+        let body = serde_json::to_vec(&json!({"status":"denied","reasons":reasons})).unwrap();
+        locallog::append_with_status(&path, b"sent", &body, Some(403)).unwrap();
+        let record = locallog::read(&path).unwrap().pop().unwrap();
+        let (shown, _, shown_reasons) = outcome_of(&record).unwrap();
+        assert!(shown.starts_with(outcome), "{reasons:?}: {shown}");
+        assert_eq!(
+            shown_reasons.is_empty(),
+            outcome == "unknown",
+            "{reasons:?}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn a_nearby_manual_claim_does_not_supply_the_scheduled_result() {
     let fixture = Fixture::new("approved_ok").await;

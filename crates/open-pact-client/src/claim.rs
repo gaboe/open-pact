@@ -677,6 +677,14 @@ impl Prepared {
                 println!("VPN CA          {}", home.file("ca.pem").display());
                 (ClaimResult::Accepted, Vec::new(), warnings)
             }
+            Response::Denied { reasons } if open_pact_core::is_nonce_refusal(&reasons) => {
+                // The gateway looked at no result. Like a lost answer, this decides nothing: the
+                // scheduled job keeps what it owes and asks again with a new nonce.
+                bail!(
+                    "the gateway refused the nonce of the claim ({}); nothing was decided. Run the `check` again",
+                    reasons.join("; ")
+                );
+            }
             Response::Denied { reasons } => {
                 println!("{}", crate::ui::bold("DENIED", crate::ui::styled()));
                 for r in &reasons {

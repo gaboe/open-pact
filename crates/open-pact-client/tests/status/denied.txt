@@ -8,7 +8,7 @@ Observed: 2026-11-16T10:00:00Z (online).
 
 Device: approved (gateway refreshed now).
 Automatic sending: on. Job: installed and current; OS checked now.
-Signed schedule: every 55 minutes on any network, and at once when a check result changes.
+Signed schedule: every 55 minutes on any network, and at once when a result gets worse or a failing control passes again.
 VPN: not required by the signed schedule.
 Last claim sent: 2026-11-16T09:50:00Z.
 Last claim response: 2026-11-16T09:50:00Z, denied.

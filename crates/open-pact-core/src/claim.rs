@@ -9,6 +9,18 @@ use crate::{
     SigningKey, TrustLevel,
 };
 
+/// The gateway's reason when the nonce of a claim has expired.
+pub const NONCE_EXPIRED: &str = "expired nonce";
+/// The gateway's reason when the nonce of a claim is unknown or was used before.
+pub const NONCE_UNKNOWN: &str = "unknown or used nonce";
+
+/// Whether the gateway refused a claim for its nonce alone. It looked at no result, so the answer
+/// is no verdict: the claim may go again with a new nonce.
+#[must_use]
+pub fn is_nonce_refusal(reasons: &[String]) -> bool {
+    matches!(reasons, [reason] if reason == NONCE_EXPIRED || reason == NONCE_UNKNOWN)
+}
+
 const HEADER: &str = r#"{"alg":"ES256","typ":"open-pact-claim+jws"}"#;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -328,5 +340,18 @@ mod tests {
             verify_claim(&format!("{jws}.x")),
             Err(Error::MalformedJws(_))
         ));
+    }
+
+    #[test]
+    fn only_a_refusal_of_the_nonce_alone_is_no_verdict() {
+        let reasons = |text: &[&str]| text.iter().map(|t| (*t).to_owned()).collect::<Vec<_>>();
+        assert!(is_nonce_refusal(&reasons(&[NONCE_EXPIRED])));
+        assert!(is_nonce_refusal(&reasons(&[NONCE_UNKNOWN])));
+        assert!(!is_nonce_refusal(&reasons(&["device not enrolled"])));
+        assert!(!is_nonce_refusal(&reasons(&[
+            NONCE_EXPIRED,
+            "device not enrolled"
+        ])));
+        assert!(!is_nonce_refusal(&[]));
     }
 }

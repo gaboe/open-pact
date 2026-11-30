@@ -2029,7 +2029,8 @@ async fn after_approval(
     first_claim(home, insecure_dev, executable).await
 }
 
-/// The last valid claim got the gateway's signed denial (403 with a reasons list).
+/// The last valid claim got the gateway's signed denial (403 with a reasons list). A refusal of
+/// the nonce alone is no denial: the gateway looked at no result.
 fn last_claim_denied(home: &Home) -> bool {
     let Ok((records, _)) = locallog::read_lenient(&home.file("claims.jsonl")) else {
         return false;
@@ -2039,7 +2040,7 @@ fn last_claim_denied(home: &Home) -> bool {
             && record.response().is_ok_and(|response| {
                 matches!(
                     serde_json::from_slice::<Response>(&response),
-                    Ok(Response::Denied { .. })
+                    Ok(Response::Denied { reasons }) if !open_pact_core::is_nonce_refusal(&reasons)
                 )
             })
     })
@@ -5381,6 +5382,23 @@ mod tests {
     }
 
     #[test]
+    fn a_nonce_refusal_is_not_a_denial_of_the_first_check() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home(dir.path().to_path_buf());
+        let refusal = serde_json::to_vec(&json!({
+            "status": "denied",
+            "reasons": ["expired nonce"]
+        }))
+        .unwrap();
+        locallog::append_with_status(&home.file("claims.jsonl"), b"claim", &refusal, Some(403))
+            .unwrap();
+        assert!(
+            !last_claim_denied(&home),
+            "the gateway looked at no result, so the join hint stays"
+        );
+    }
+
+    #[test]
     fn wizard_resume_requires_a_verified_first_check() {
         let dir = tempfile::tempdir().unwrap();
         let home = Home(dir.path().to_path_buf());
@@ -5841,7 +5859,7 @@ mod tests {
                 .display()
         )));
         assert!(output.contains(
-            "Automatic claims: only while vpn.example.org answers at 10.0.0.1:443, every 55 minutes, and at once when a check result changes"
+            "Automatic claims: only while vpn.example.org answers at 10.0.0.1:443, every 55 minutes, and at once when a result gets worse or a failing control passes again"
         ));
         assert!(output.contains("Transparency log entry  #12"));
         assert_eq!(home_files(&home), before);
@@ -7934,6 +7952,129 @@ mod tests {
         assert_eq!(claim_posts(&fixture), 1);
     }
 
+    /// A manual `check` shares nothing with the job: it writes no job state and no record of its
+    /// claim. The job compares only with the last claim the gateway answered to the job itself, so
+    /// it may send one claim more after a manual check.
+    #[tokio::test]
+    async fn a_manual_check_leaves_the_job_state_untouched() {
+        let fixture = scheduled_fixture(None, unchanged, grown_checkpoint).await;
+        let now = time::OffsetDateTime::now_utc().unix_timestamp();
+        // The job's claim showed a failing control, and the job's last check saw it too.
+        let state = serde_json::to_vec(&json!({
+            "vpn_up": true,
+            "format": 1,
+            "last_success": now - 100,
+            "last_compliance": { "os_supported": false },
+            "last_observed_compliance": { "os_supported": false },
+        }))
+        .unwrap();
+        fixture.home.write("report-state.json", &state).unwrap();
+
+        // The owner fixes it and sends the pass by hand.
+        let executable = std::env::current_exe().unwrap();
+        let outcome = check_run(&fixture.home, false, &executable, false)
+            .await
+            .unwrap();
+        assert!(outcome.delivered());
+        assert_eq!(claim_posts(&fixture), 1);
+        assert_eq!(
+            std::fs::read(fixture.home.file("report-state.json")).unwrap(),
+            state
+        );
+        assert!(!fixture.home.file("last-claim.json").exists());
+    }
+
+    #[tokio::test]
+    async fn a_manual_check_creates_no_job_state() {
+        let fixture = scheduled_fixture(None, unchanged, grown_checkpoint).await;
+        let executable = std::env::current_exe().unwrap();
+        let outcome = check_run(&fixture.home, false, &executable, false)
+            .await
+            .unwrap();
+        assert!(outcome.delivered());
+        assert!(!fixture.home.file("last-claim.json").exists());
+        assert!(!fixture.home.file("report-state.json").exists());
+    }
+
+    #[tokio::test]
+    async fn a_manual_check_leaves_a_state_that_does_not_read_as_it_is() {
+        let fixture = scheduled_fixture(None, unchanged, grown_checkpoint).await;
+        fixture
+            .home
+            .write("report-state.json", b"{ not json")
+            .unwrap();
+        let executable = std::env::current_exe().unwrap();
+        let outcome = check_run(&fixture.home, false, &executable, false)
+            .await
+            .unwrap();
+        assert!(outcome.delivered());
+        assert_eq!(
+            std::fs::read(fixture.home.file("report-state.json")).unwrap(),
+            b"{ not json"
+        );
+    }
+
+    /// A tick keeps the state lock while it scans the repositories. The manual check needs only
+    /// the claim lock, so it ends at once.
+    #[tokio::test]
+    async fn a_manual_check_does_not_wait_for_the_state_lock_of_a_tick() {
+        let fixture = scheduled_fixture(None, unchanged, grown_checkpoint).await;
+        fixture
+            .home
+            .write(
+                "report-state.json",
+                br#"{"vpn_up":true,"last_success":1000}"#,
+            )
+            .unwrap();
+        let held = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(fixture.home.file("report-schedule.lock"))
+            .unwrap();
+        held.try_lock().unwrap();
+        let started = std::time::Instant::now();
+        let executable = std::env::current_exe().unwrap();
+        let outcome = check_run(&fixture.home, false, &executable, false)
+            .await
+            .unwrap();
+        assert!(outcome.delivered());
+        assert!(started.elapsed() < std::time::Duration::from_secs(20));
+    }
+
+    /// The gateway refused the nonce before it looked at a result: that is no verdict. A manual
+    /// check fails, and the job keeps what it owes and asks again.
+    #[tokio::test]
+    async fn a_nonce_refusal_is_no_verdict_for_the_check_or_the_job() {
+        let reply = r#"{"status":"denied","reasons":["expired nonce"]}"#;
+        let fixture = scheduled_fixture(Some(reply), unchanged, grown_checkpoint).await;
+        let executable = std::env::current_exe().unwrap();
+        let error = check_run(&fixture.home, false, &executable, false)
+            .await
+            .err()
+            .expect("a refused nonce is an error");
+        assert!(
+            format!("{error:#}").contains("refused the nonce"),
+            "{error:#}"
+        );
+
+        let (_probe, address) = open_probe();
+        for round in 1..=2 {
+            let error = tick_once(&fixture, &address).await.unwrap_err();
+            assert!(
+                format!("{error:#}").contains("refused the nonce"),
+                "{error:#}"
+            );
+            let state = schedule_state(&fixture);
+            assert_eq!(state["last_success"], Value::Null, "round {round}");
+            assert_eq!(state["last_attempt"], Value::Null, "round {round}");
+            assert_eq!(state["last_compliance"], Value::Null, "round {round}");
+            // The job asks again at its next wake, with a new nonce.
+            assert_eq!(claim_posts(&fixture), 1 + round, "round {round}");
+        }
+    }
+
     #[tokio::test]
     async fn a_denied_scheduled_claim_counts_as_delivered_and_tells_the_owner() {
         let reply = r#"{"status":"denied","reasons":["firewall must be on"]}"#;
@@ -9865,7 +10006,7 @@ grace = "1d"
             }
         );
         assert!(output.contains(
-            "Automatic claims: only while vpn.example.org answers at 10.0.0.1:443, every 55 minutes, and at once when a check result changes"
+            "Automatic claims: only while vpn.example.org answers at 10.0.0.1:443, every 55 minutes, and at once when a result gets worse or a failing control passes again"
         ));
         assert!(output.contains("Send claims automatically while on the company VPN? [Y/n] "));
         assert!(output.contains("No managed repositories found."));
@@ -9879,7 +10020,7 @@ grace = "1d"
         let (choices, output) = answer(&context, "n\n\n");
         assert!(!choices.auto_send);
         let policy = output
-            .find("Automatic claims: every 1 hour on any network, and at once when a check result changes")
+            .find("Automatic claims: every 1 hour on any network, and at once when a result gets worse or a failing control passes again")
             .unwrap();
         let question = output
             .find("Send claims automatically as the manifest says? [Y/n] ")
@@ -10103,20 +10244,20 @@ grace = "1d"
         assert_eq!(
             manifest_changes(&old, &faster),
             [
-                "automatic claims: only while vpn.example.org answers at 10.0.0.1:443, every 30 minutes, and at once when a check result changes (was only while vpn.example.org answers at 10.0.0.1:443, every 55 minutes, and at once when a check result changes)"
+                "automatic claims: only while vpn.example.org answers at 10.0.0.1:443, every 30 minutes, and at once when a result gets worse or a failing control passes again (was only while vpn.example.org answers at 10.0.0.1:443, every 55 minutes, and at once when a result gets worse or a failing control passes again)"
             ]
         );
         let none = Manifest::parse(without_schedule().as_bytes()).unwrap();
         assert_eq!(
             manifest_changes(&none, &old),
             [
-                "automatic claims: only while vpn.example.org answers at 10.0.0.1:443, every 55 minutes, and at once when a check result changes (was none)"
+                "automatic claims: only while vpn.example.org answers at 10.0.0.1:443, every 55 minutes, and at once when a result gets worse or a failing control passes again (was none)"
             ]
         );
         assert_eq!(
             manifest_changes(&old, &none),
             [
-                "automatic claims: none (was only while vpn.example.org answers at 10.0.0.1:443, every 55 minutes, and at once when a check result changes)"
+                "automatic claims: none (was only while vpn.example.org answers at 10.0.0.1:443, every 55 minutes, and at once when a result gets worse or a failing control passes again)"
             ]
         );
         assert!(manifest_changes(&old, &old).is_empty());
@@ -10179,10 +10320,10 @@ grace = "1d"
             String::from_utf8(output).unwrap()
         };
         assert!(summary(&demo_manifest()).contains(
-            "  Automatic claims: only while vpn.example.org answers at 10.0.0.1:443, every 55 minutes, and at once when a check result changes\n"
+            "  Automatic claims: only while vpn.example.org answers at 10.0.0.1:443, every 55 minutes, and at once when a result gets worse or a failing control passes again\n"
         ));
         assert!(
-            summary(&always_schedule()).contains("  Automatic claims: every 1 hour on any network, and at once when a check result changes\n")
+            summary(&always_schedule()).contains("  Automatic claims: every 1 hour on any network, and at once when a result gets worse or a failing control passes again\n")
         );
         assert!(
             summary(&without_schedule())

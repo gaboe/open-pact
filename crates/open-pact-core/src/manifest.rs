@@ -1043,7 +1043,7 @@ fn vpn_clause(vpn: &VpnSlot) -> String {
         None => vpn.probe.address.to_string(),
     };
     format!(
-        "on the company VPN ({probe}) checks every {}, sends at once on connect or when a result gets worse, and at least every {}",
+        "on the company VPN ({probe}) checks every {}, sends at once on connect or when a result gets worse or a failing control passes again, and at least every {}",
         every(vpn.check.minutes),
         every(vpn.interval.minutes),
     )
@@ -1051,7 +1051,7 @@ fn vpn_clause(vpn: &VpnSlot) -> String {
 
 fn always_clause(always: Interval) -> String {
     format!(
-        "on any network every {}, and at once when a result gets worse",
+        "on any network every {}, and at once when a result gets worse or a failing control passes again",
         every(always.minutes)
     )
 }
@@ -1070,7 +1070,7 @@ impl fmt::Display for Schedule {
                 interval,
             } => write!(
                 f,
-                "Automatic claims: only while {name} answers at {address}, every {interval}, and at once when a check result changes",
+                "Automatic claims: only while {name} answers at {address}, every {interval}, and at once when a result gets worse or a failing control passes again",
             ),
             Kind::Legacy {
                 probe:
@@ -1081,14 +1081,14 @@ impl fmt::Display for Schedule {
                 interval,
             } => write!(
                 f,
-                "Automatic claims: only while {address} answers, every {interval}, and at once when a check result changes",
+                "Automatic claims: only while {address} answers, every {interval}, and at once when a result gets worse or a failing control passes again",
             ),
             Kind::Legacy {
                 probe: None,
                 interval,
             } => write!(
                 f,
-                "Automatic claims: every {interval} on any network, and at once when a check result changes",
+                "Automatic claims: every {interval} on any network, and at once when a result gets worse or a failing control passes again",
             ),
             Kind::Vpn(vpn) => write!(f, "Automatic claims: {}.", vpn_clause(vpn)),
             Kind::Always(always) => write!(f, "Automatic claims: {}.", always_clause(*always)),
@@ -1860,7 +1860,7 @@ mod tests {
         assert_eq!(probe.name.as_ref().unwrap().as_str(), "vpn.example.org");
         assert_eq!(
             schedule.to_string(),
-            "Automatic claims: only while vpn.example.org answers at 10.0.0.1:443, every 55 minutes, and at once when a check result changes"
+            "Automatic claims: only while vpn.example.org answers at 10.0.0.1:443, every 55 minutes, and at once when a result gets worse or a failing control passes again"
         );
         let always = Manifest::parse(
             with_schedule("[schedule]\nmode = \"always\"\ninterval = \"1h\"").as_bytes(),
@@ -1873,7 +1873,7 @@ mod tests {
         assert_eq!(schedule.vpn_interval(), None);
         assert_eq!(
             schedule.to_string(),
-            "Automatic claims: every 1 hour on any network, and at once when a check result changes"
+            "Automatic claims: every 1 hour on any network, and at once when a result gets worse or a failing control passes again"
         );
         let unnamed = with_schedule(
             "[schedule]\nmode = \"vpn\"\nvpn_probe = \"[::1]:443\"\ninterval = \"5m\"",
@@ -1881,7 +1881,7 @@ mod tests {
         let manifest = Manifest::parse(unnamed.as_bytes()).unwrap();
         assert_eq!(
             manifest.body().schedule.as_ref().unwrap().to_string(),
-            "Automatic claims: only while [::1]:443 answers, every 5 minutes, and at once when a check result changes"
+            "Automatic claims: only while [::1]:443 answers, every 5 minutes, and at once when a result gets worse or a failing control passes again"
         );
     }
 
@@ -2345,13 +2345,13 @@ mod tests {
         );
         assert_eq!(
             both.to_string(),
-            "Automatic claims: on the company VPN (vpn.example.org at 10.0.0.1:443) checks every 5 minutes, sends at once on connect or when a result gets worse, and at least every hour; on any network every 24 hours, and at once when a result gets worse."
+            "Automatic claims: on the company VPN (vpn.example.org at 10.0.0.1:443) checks every 5 minutes, sends at once on connect or when a result gets worse or a failing control passes again, and at least every hour; on any network every 24 hours, and at once when a result gets worse or a failing control passes again."
         );
         let vpn =
             schedule_of("vpn.probe = \"10.0.0.1:443\"\nvpn.check = \"1m\"\nvpn.interval = \"90m\"");
         assert_eq!(
             vpn.to_string(),
-            "Automatic claims: on the company VPN (10.0.0.1:443) checks every minute, sends at once on connect or when a result gets worse, and at least every 90 minutes."
+            "Automatic claims: on the company VPN (10.0.0.1:443) checks every minute, sends at once on connect or when a result gets worse or a failing control passes again, and at least every 90 minutes."
         );
         let hourly =
             schedule_of("vpn.probe = \"10.0.0.1:443\"\nvpn.check = \"2h\"\nvpn.interval = \"2h\"");
@@ -2359,7 +2359,7 @@ mod tests {
         let always = schedule_of("always.interval = \"6h\"");
         assert_eq!(
             always.to_string(),
-            "Automatic claims: on any network every 6 hours, and at once when a result gets worse."
+            "Automatic claims: on any network every 6 hours, and at once when a result gets worse or a failing control passes again."
         );
     }
 
