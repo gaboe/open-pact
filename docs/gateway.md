@@ -37,6 +37,8 @@ The chart refuses to render without a KEK Secret name and a password for its bun
 
 Size the nonce limits for the fleet. `nonces.maxPerWindow` (chart default 3000; binary default 600) sets `NONCE_MAX_PER_WINDOW`. It counts per gateway process and per source address, so behind an ingress all devices share it: at least 2 x devices that run in one window (`nonces.windowSecs` sets `NONCE_WINDOW_SECS`, chart default 60 s) x 1.5. Count the peak runs in one window. Native IPv6 addresses in one /64 share one count. `nonces.maxOutstanding` (default 10000) sets `NONCE_MAX_OUTSTANDING`. It counts unexpired nonce rows in PostgreSQL, shared by every replica on the same database, and needs at least the unused nonces of 5 minutes. A run uses its nonces within seconds, but a burst of failing clients can fill it. At 3000 a minute, 15,000 requests fit in the 5-minute nonce life, so `maxOutstanding` can answer 503 first. A direct deployment sets these three variables itself. Docker Compose sets none of them, so it uses the binary defaults 600, 60 and 10000.
 
+Size the Entra join limit the same way, when the Entra sign-in is on. `entra.join.maxPerWindow` (chart and binary default 1000) and `entra.join.windowSecs` (default 60 s) set `ENTRA_JOIN_MAX_PER_WINDOW` and `ENTRA_JOIN_WINDOW_SECS`. They count `GET /join` per gateway process and per source address, as the nonce limits do, so behind an ingress all people share one count per replica. Each replica keeps its own count. The 10-minute capacity, `maxPerWindow` x (600 / `windowSecs`), is a planning value: keep it at least the 10,000 unfinished sign-ins that the gateway holds (1000 per 60 s gives 10,000); a lower value lets one script that sends a few requests a second block every join. A gateway that sees each client's own address, because it is exposed directly with no proxy in front, can use a lower `maxPerWindow`, such as 120 per 60 seconds with one replica, so that one address cannot fill the 10,000 unfinished sign-ins. Native IPv6 addresses in one /64 share one count.
+
 To run the local demo, use Docker Compose:
 
 ```sh
@@ -116,6 +118,23 @@ kubectl exec deploy/pact-gateway -- open-pact-gateway status --json
 ```
 
 `manifest_source` is `database`, `file` for `MANIFEST_PATH`, or `builtin` for the image's example manifest. `manifest_version` is the active database version, or `null` for either file source. `devices` counts distinct pseudonyms per state. Without `--json`, `status` prints the same facts as text.
+
+## Let people join with Microsoft Entra ID
+
+With Microsoft Entra ID, people join through one company link, `https://<gateway>/join`, and IT needs no per-device invitation. The gateway signs the person in with the tenant (authorization code flow with PKCE, one tenant), creates a one-time invitation that lives 15 minutes, with the e-mail address of the person as its note, and shows a page whose button opens the desktop client through `open-pact://join?invitation=…`. The client then runs the usual join: manifest, owner signature, device key. The `opi1:` invitation from `invite` still works for people without a tenant account.
+
+Both routes (`GET /join` and `GET /v1/entra/callback`) answer 404 unless `ENTRA_TENANT_ID`, `ENTRA_CLIENT_ID` and `ENTRA_CLIENT_SECRET` are set. `PUBLIC_URL` is then required, because the redirect URI is `PUBLIC_URL` plus `/v1/entra/callback`. `ENTRA_AUTHORITY` defaults to `https://login.microsoftonline.com`; set it for a sovereign cloud such as `https://login.microsoftonline.us`. `ENTRA_AUTO_APPROVE=true` approves each device whose invitation came from an Entra sign-in, without IT; manual invitations stay pending while `AUTO_APPROVE=false`, and the default is `false`.
+
+```yaml
+entra:
+  enabled: true
+  tenantId: 00000000-0000-4000-8000-000000000001
+  clientId: 00000000-0000-4000-8000-000000000002
+  clientSecret: { name: pact-entra, key: client-secret }
+  autoApprove: false
+```
+
+The Entra portal steps, secret rotation, access limits, offboarding and troubleshooting are in [docs/entra.md](entra.md).
 
 ## VPN certificate lifetime
 
@@ -370,7 +389,7 @@ helm upgrade --install <release> deploy/helm/open-pact -f gateway-values.yaml --
 
 With `backoffLimit: 0`, a failed Job does not retry, and it never reaches `Complete`, so the wait times out. Read the logs, and do not run `helm upgrade`. Run `kubectl delete job/<release>-migrate` before you run this block again, because `kubectl apply` cannot replace a Job that exists.
 
-To go back to the gateway from before 0013, run these steps in order. Each new-image CLI command, such as `status`, `devices list` or `log entries`, and the migration Job migrate the database when they run. A step out of order lets one of them apply 0013 again after the rollback.
+To go back to the gateway from before 0013, run these steps in order. They hold while 0013 is the newest applied migration. When the database also has migration 0014 (the Entra sign-in), the earlier gateway refuses version 14 as well, so the block of step 4 first undoes 0014; it checks `_sqlx_migrations` itself and skips that part on a database that has only 0013. Undoing 0014 drops the table `entra_logins` and the three `entra_*` columns of `invitations`, so the Entra account data of unused invitations is lost. Invitations and devices stay. Each new-image CLI command, such as `status`, `devices list` or `log entries`, and the migration Job migrate the database when they run. A step out of order lets one of them apply 0013 again after the rollback.
 
 1. Pause the GitOps sync, each CI deploy, and each CronJob that can recreate a gateway pod or run a new-image gateway command. Keep them paused until step 6.
 2. Scale the gateway to zero and wait for its pod to stop:
@@ -391,10 +410,19 @@ To go back to the gateway from before 0013, run these steps in order. Each new-i
 
    Also stop or drain every run that can still start a new-image gateway command, such as a CI job already in progress or a standalone pod, and check that none of them runs. Step 4 must start only after the last of them has stopped.
 
-4. Run this block against the gateway database with `psql`. It runs in one transaction, so a failure changes nothing:
+4. Run this block against the gateway database with `psql`. It runs in one transaction, so a failure changes nothing. The `DO` part acts only when migration 0014 is recorded, so the same block fits a database that has 0014 and one that has only 0013:
 
    ```sql
    BEGIN;
+   DO $$
+   BEGIN
+     IF EXISTS (SELECT 1 FROM _sqlx_migrations WHERE version = 14) THEN
+       DROP TABLE entra_logins;
+       ALTER TABLE invitations DROP COLUMN entra_oid, DROP COLUMN entra_email, DROP COLUMN entra_name;
+       DELETE FROM _sqlx_migrations WHERE version = 14;
+     END IF;
+   END
+   $$;
    DROP INDEX log_entries_commitment;
    DROP INDEX log_entries_manifest;
    DELETE FROM _sqlx_migrations WHERE version = 13;
@@ -407,7 +435,7 @@ To go back to the gateway from before 0013, run these steps in order. Each new-i
    helm upgrade --install <release> deploy/helm/open-pact -f gateway-values.yaml --set image.tag=<earlier-tag>
    ```
 
-   The earlier gateway refuses a database that has version 13 applied, so run step 5 only after step 4. Keep `<earlier-tag>` in the values file until a planned upgrade. An upgrade that picks up the new image applies 0013 again.
+   The earlier gateway refuses a database that has version 13 or 14 applied, so run step 5 only after step 4. Keep `<earlier-tag>` in the values file until a planned upgrade. An upgrade that picks up the new image applies 0013 (and 0014) again.
 
 6. Keep the GitOps sync paused until its desired state selects `<earlier-tag>`. Then resume it.
 

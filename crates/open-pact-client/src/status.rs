@@ -334,44 +334,39 @@ async fn collect_with_pending(
             "Review now.",
         );
     }
-    let (enrolment, manifest) =
-        match read_generation(|file| match crate::home_fs::read(&home.file(file)) {
-            Ok(bytes) => Ok(Some(bytes)),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(error) => Err(error.into()),
-        }) {
-            Ok(Generation::Enrolled(generation)) => {
-                let EnrolledGeneration {
-                    enrolment,
-                    manifest,
-                } = *generation;
-                (enrolment, manifest)
-            }
-            Ok(Generation::Busy) => {
-                report
-                    .limitations
-                    .push("busy: another command changed this device during status".into());
-                report.finish_unknown();
-                return Ok(report);
-            }
-            Err(error) => {
-                report.damaged("enrolment.json", &error, &command);
-                report.finish_unknown();
-                return Ok(report);
-            }
-            Ok(Generation::NotEnrolled) => {
-                report.issue(
-                    Urgency::Action,
-                    "This device is not enrolled.",
-                    "Get an invitation from IT.",
-                    &command,
-                    "join <invitation from IT>",
-                    "Not applicable before enrolment.",
-                );
-                report.finish_unknown();
-                return Ok(report);
-            }
-        };
+    let (enrolment, manifest) = match read_generation(|file| read_home_file(home, file)) {
+        Ok(Generation::Enrolled(generation)) => {
+            let EnrolledGeneration {
+                enrolment,
+                manifest,
+            } = *generation;
+            (enrolment, manifest)
+        }
+        Ok(Generation::Busy) => {
+            report
+                .limitations
+                .push("busy: another command changed this device during status".into());
+            report.finish_unknown();
+            return Ok(report);
+        }
+        Err(error) => {
+            report.damaged("enrolment.json", &error, &command);
+            report.finish_unknown();
+            return Ok(report);
+        }
+        Ok(Generation::NotEnrolled) => {
+            report.issue(
+                Urgency::Action,
+                "This device is not enrolled.",
+                "Get an invitation from IT.",
+                &command,
+                "join <invitation from IT>",
+                "Not applicable before enrolment.",
+            );
+            report.finish_unknown();
+            return Ok(report);
+        }
+    };
     report.approval = ApprovalEvidence {
         state: enrolment.last_status,
         live: false,
@@ -667,6 +662,25 @@ enum Generation {
 struct EnrolledGeneration {
     enrolment: Enrolment,
     manifest: Result<Manifest>,
+}
+
+fn read_home_file(home: &Home, file: &str) -> Result<Option<Vec<u8>>> {
+    match crate::home_fs::read(&home.file(file)) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Whether the home holds an enrolment. `Ok(false)` means only that `enrolment.json` does not
+/// exist. An enrolment that cannot be read, or that changes while it is read, is an error: the
+/// state is unknown, not "not enrolled".
+pub(crate) fn saved_enrolment(home: &Home) -> Result<bool> {
+    match read_generation(|file| read_home_file(home, file))? {
+        Generation::NotEnrolled => Ok(false),
+        Generation::Enrolled(_) => Ok(true),
+        Generation::Busy => bail!("enrolment.json changed while it was read; try again"),
+    }
 }
 
 fn read_generation(mut read: impl FnMut(&str) -> Result<Option<Vec<u8>>>) -> Result<Generation> {

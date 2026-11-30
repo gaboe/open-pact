@@ -12,6 +12,23 @@ use open_pact_client::{
 use open_pact_core::{ControlValue, DeviceStatus, ManifestHash, Schedule};
 use std::collections::BTreeMap;
 
+/// A fictional invitation, as the gateway page at /join gives it.
+pub fn invitation_text() -> String {
+    use open_pact_core::{Invitation, InvitationCode, LogKey, PublicKey, dev_key};
+    let company = PublicKey::from(&dev_key::generate());
+    let log = LogKey::new(
+        "pact.example.com/log",
+        &PublicKey::from(&dev_key::generate()),
+    );
+    Invitation::new(
+        "https://pact.example.com",
+        &company,
+        &log,
+        InvitationCode::from_bytes([7; 32]),
+    )
+    .encode()
+}
+
 /// A manifest hash from its first hex digits; the rest is zeros.
 pub fn hash(digits: &str) -> ManifestHash {
     ManifestHash::try_from(format!("sha256:{digits:0<64}")).expect("a fictional hash")
@@ -295,7 +312,7 @@ pub fn preview() -> JoinPreview {
             key_fingerprint: "7f3a 91c2 04e8".into(),
             matches_invitation: true,
         },
-        gateway: "https://gateway.example.invalid".into(),
+        gateway: "https://pact.example.com".into(),
         manifest_hash: hash("97e1594a"),
         controls: vec![
             control("disk_encryption", "Disk encryption", "on"),

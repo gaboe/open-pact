@@ -232,6 +232,7 @@ impl Fixture {
             observe,
             owners: Arc::new(owners),
             wait: Duration::from_millis(options.wait_ms),
+            entra: None,
         };
         publish_manifest(&db, &manifest).await.unwrap();
         let query = encode(&policy);

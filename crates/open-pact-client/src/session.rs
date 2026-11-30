@@ -83,6 +83,13 @@ impl Session {
         status::report(&self.home, online, self.insecure_dev, &self.cli).await
     }
 
+    /// Whether this device holds an enrolment. `Ok(false)` only when there is none; an enrolment
+    /// that cannot be read, or that another command changes while it is read, is an `Err`, so an
+    /// app never treats an unknown state as a device that has not joined.
+    pub fn is_enrolled(&self) -> Result<bool> {
+        status::saved_enrolment(&self.home)
+    }
+
     /// Whether a join of a new device would stop at once for lack of an elevated process: on
     /// Windows, when this process is not elevated and the home holds no device key. An app asks
     /// before it shows the invitation, so that the owner does not paste it twice. It is false on

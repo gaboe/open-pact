@@ -652,6 +652,20 @@ async fn damaged_optional_files_preserve_text_and_json_reports() {
 }
 
 #[tokio::test]
+async fn the_saved_enrolment_is_known_only_when_it_can_be_read() {
+    let enrolled = Fixture::new("approved_ok").await;
+    assert!(saved_enrolment(&enrolled.home).unwrap());
+    let none = Fixture::new("not_enrolled").await;
+    assert!(none.home.read_text("enrolment.json").unwrap().is_none());
+    assert!(!saved_enrolment(&none.home).unwrap());
+    enrolled.home.write("enrolment.json", b"{").unwrap();
+    assert!(
+        saved_enrolment(&enrolled.home).is_err(),
+        "a damaged enrolment is an unknown state, not a device that has not joined"
+    );
+}
+
+#[tokio::test]
 async fn damaged_enrolment_still_renders_an_unknown_report() {
     let fixture = Fixture::new("approved_ok").await;
     fixture.home.write("enrolment.json", b"{").unwrap();

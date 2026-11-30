@@ -4,6 +4,7 @@ pub mod client;
 pub mod desktop;
 #[cfg(feature = "client")]
 pub mod engine;
+pub mod link;
 pub mod manifest;
 pub mod ownership;
 #[cfg(feature = "client")]
@@ -205,6 +206,9 @@ pub struct Runner {
     log: Arc<Mutex<Vec<CommandLog>>>,
     timeout: Option<Duration>,
     env: Vec<(String, String)>,
+    /// The arguments that the log records in place of the real ones, for a command whose
+    /// arguments hold a secret. The process still gets the real arguments.
+    shown_args: Option<Vec<String>>,
 }
 
 fn stop_after(
@@ -230,6 +234,18 @@ impl Runner {
             log: self.log.clone(),
             timeout: Some(timeout),
             env: self.env.clone(),
+            shown_args: self.shown_args.clone(),
+        }
+    }
+
+    /// A runner that shares this one's log and records `shown` as the arguments of each command,
+    /// in place of the real ones.
+    pub fn with_shown_args(&self, shown: Vec<String>) -> Self {
+        Self {
+            log: self.log.clone(),
+            timeout: self.timeout,
+            env: self.env.clone(),
+            shown_args: Some(shown),
         }
     }
 
@@ -239,6 +255,7 @@ impl Runner {
             log: self.log.clone(),
             timeout: self.timeout,
             env: self.env.iter().chain(env.iter()).cloned().collect(),
+            shown_args: self.shown_args.clone(),
         }
     }
 
@@ -297,7 +314,7 @@ impl Runner {
     ) -> Result<CommandLog, String> {
         let mut entry = CommandLog {
             program: program.display().to_string(),
-            args: args.to_vec(),
+            args: self.shown_args.clone().unwrap_or_else(|| args.to_vec()),
             stdin: input.clone(),
             ..Default::default()
         };

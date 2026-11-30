@@ -1,10 +1,13 @@
 mod claims;
 mod diag;
+mod entra;
 use open_pact_core::{
     AcceptRequest, DeviceAuthPurpose, EntryWithProof, MyEntries, MyEntriesRequest, evaluate_under,
 };
 use time::OffsetDateTime;
 mod devices;
+#[cfg(test)]
+mod entra_tests;
 mod grace;
 mod hooks;
 mod invitations;
@@ -22,6 +25,8 @@ mod siem;
 mod standing;
 #[cfg(test)]
 mod testdb;
+#[cfg(test)]
+mod testentra;
 #[cfg(test)]
 mod testwitness;
 mod translog;
@@ -185,6 +190,8 @@ struct App {
     owners: Arc<Owners>,
     /// How long a read route waits for a witnessed note before it answers 503.
     wait: Duration,
+    /// None unless the Entra sign-in at `/join` is configured.
+    entra: Option<Arc<entra::Entra>>,
 }
 
 struct Enforced {
@@ -991,6 +998,7 @@ async fn try_enroll(
                     invitations::consume(&mut tx, &invitation, &device)
                         .await
                         .map_err(internal)?
+                        .is_some()
                         && bind_invitation(&mut tx, &req, &device, app.manifest.hash().as_str())
                             .await
                             .map_err(internal)?
@@ -1016,14 +1024,16 @@ async fn try_enroll(
             {
                 return Err(denied(vec!["device revoked".into()]));
             }
-            if !invitations::consume(&mut tx, &invitation, &device)
+            let Some(consumed) = invitations::consume(&mut tx, &invitation, &device)
                 .await
                 .map_err(internal)?
-            {
+            else {
                 return Err(invalid_invitation());
-            }
+            };
             let salt = hex::encode(rand::random::<[u8; 32]>());
-            let state = if app.auto_approve {
+            let approve = app.auto_approve
+                || (consumed.entra && app.entra.as_ref().is_some_and(|e| e.auto_approve));
+            let state = if approve {
                 DeviceState::Approved
             } else {
                 DeviceState::Pending
@@ -1824,10 +1834,14 @@ mod inactive_after_tests {
 }
 
 fn env_flag(name: &str) -> anyhow::Result<bool> {
-    match std::env::var(name).as_deref() {
-        Err(_) | Ok("" | "false" | "0") => Ok(false),
-        Ok("true" | "1") => Ok(true),
-        Ok(other) => anyhow::bail!("{name} must be true or false, got {other:?}"),
+    parse_flag(name, std::env::var(name).ok().as_deref())
+}
+
+fn parse_flag(name: &str, value: Option<&str>) -> anyhow::Result<bool> {
+    match value {
+        None | Some("" | "false" | "0") => Ok(false),
+        Some("true" | "1") => Ok(true),
+        Some(other) => anyhow::bail!("{name} must be true or false, got {other:?}"),
     }
 }
 
@@ -1867,7 +1881,7 @@ async fn invite(
         anyhow::bail!("--url must be an http(s) URL, got {url:?}");
     }
     let keys = Keys::load_or_create(db, kek).await?;
-    let (code, expires) = invitations::create(db, ttl, note).await?;
+    let (code, expires) = invitations::create(db, ttl, note, None).await?;
     let company = PublicKey::from(&keys.manifest);
     let invitation = Invitation::new(url, &company, &log_key(&keys)?, code);
     let expires_at = open_pact_core::timestamp::rfc3339_secs(expires);
@@ -2074,6 +2088,8 @@ fn router(app: App) -> Router {
         .route("/v1/log/mine", post(log_mine))
         .route("/v1/device/status", post(device_status))
         .route("/v1/device/accept", post(accept_manifest))
+        .route("/join", get(entra::join).head(entra::join_head))
+        .route("/v1/entra/callback", get(entra::callback))
         .layer(axum::middleware::from_fn_with_state(app, snapshot));
     match observation {
         Some(observation) => metrics::layer(router, observation),
@@ -2199,6 +2215,10 @@ async fn serve(db: PgPool, read_connections: u32) -> anyhow::Result<()> {
     if auto_approve {
         eprintln!("AUTO_APPROVE=true: enrolled devices are approved without IT");
     }
+    let entra = entra::Entra::from_env()?.map(Arc::new);
+    if let Some(entra) = &entra {
+        eprintln!("{}", entra.describe());
+    }
     let retention = &manifest.body().claim_retention;
     let sealed = claims::seal_plaintext(&db, &kek, manifest.hash(), retention).await?;
     if sealed > 0 {
@@ -2250,6 +2270,7 @@ async fn serve(db: PgPool, read_connections: u32) -> anyhow::Result<()> {
         max_nonces,
         kek: Arc::new(kek),
         observe,
+        entra,
     };
     tokio::spawn(enforce_retention(app.clone()));
     tokio::spawn(poll_manifest(app.clone()));
@@ -2449,8 +2470,8 @@ mod tests {
 
     use super::*;
 
-    const DEMO: &str = include_str!("../../../examples/manifest.toml");
-    const TEST_KEK: [u8; 32] = [5; 32];
+    pub(crate) const DEMO: &str = include_str!("../../../examples/manifest.toml");
+    pub(crate) const TEST_KEK: [u8; 32] = [5; 32];
 
     /// Owners for `urls`, enforcing the keys of the snapshot in `current`.
     fn owners_for(
@@ -2506,6 +2527,7 @@ mod tests {
             max_nonces: 10000,
             kek: Arc::new(kek),
             observe: None,
+            entra: None,
         }
     }
 
@@ -2784,7 +2806,7 @@ mod tests {
         let owner = open_pact_core::dev_key::generate();
         let device_key = open_pact_core::dev_key::generate();
         let note = "Laptop, Example Person";
-        let (code, _) = invitations::create(&db, time::Duration::hours(1), note)
+        let (code, _) = invitations::create(&db, time::Duration::hours(1), note, None)
             .await
             .unwrap();
         let signed = open_pact_core::SignedManifest {
@@ -2971,6 +2993,7 @@ mod tests {
             max_nonces: 10000,
             kek: Arc::new(kek),
             observe: None,
+            entra: None,
         };
         let router = router(app.clone());
         let (key, _) = enrolled_claim(&router, &db, &old).await;
@@ -3146,6 +3169,30 @@ mod tests {
         siem: Option<siem::Exporter>,
         observe: Option<Arc<metrics::Observation>>,
     ) -> (Router, PgPool) {
+        test_app_entra(
+            toml,
+            enrol_limit,
+            nonce_limit,
+            max_connections,
+            auto_approve,
+            siem,
+            observe,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn test_app_entra(
+        toml: &str,
+        enrol_limit: u32,
+        nonce_limit: u32,
+        max_connections: u32,
+        auto_approve: bool,
+        siem: Option<siem::Exporter>,
+        observe: Option<Arc<metrics::Observation>>,
+        entra: Option<Arc<entra::Entra>>,
+    ) -> (Router, PgPool) {
         let db = testdb::fresh_with_max_connections(max_connections).await;
         let kek = SealingKey::new(&TEST_KEK);
         let keys = Keys::load_or_create(&db, &kek).await.unwrap();
@@ -3194,6 +3241,7 @@ mod tests {
             max_nonces: 10_000,
             kek: Arc::new(kek),
             observe,
+            entra,
         });
         (app, db)
     }
@@ -3325,7 +3373,7 @@ mod tests {
         );
     }
 
-    async fn post_json(app: &Router, path: &str, body: &Value) -> (StatusCode, Value) {
+    pub(crate) async fn post_json(app: &Router, path: &str, body: &Value) -> (StatusCode, Value) {
         let mut req = Request::post(path)
             .header("content-type", "application/json")
             .body(Body::from(body.to_string()))
@@ -3501,7 +3549,7 @@ mod tests {
         for key in [&first, &second] {
             let owner = open_pact_core::dev_key::generate();
             let note = "private owner at example.org";
-            let (code, _) = invitations::create(&db, time::Duration::hours(1), note)
+            let (code, _) = invitations::create(&db, time::Duration::hours(1), note, None)
                 .await
                 .unwrap();
             private_values.extend([

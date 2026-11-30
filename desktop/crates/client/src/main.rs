@@ -32,12 +32,25 @@ use std::{
 enum Screen {
     Install,
     Invitation,
-    Review(Arc<JoinPreview>),
+    /// The preview, and the invitation it was made from. "Sign and join" signs that invitation,
+    /// never the text that the input holds by then.
+    Review(Arc<JoinPreview>, String),
     /// A new join on Windows needs an elevated process; the app offers to restart as administrator.
     NeedsAdmin,
     Joining(Vec<JoinStep>),
+    /// The saved enrolment cannot be read, so the app does not know whether the device joined.
+    /// The error line says why; "Check again" reads it once more.
+    Unreadable,
     Status(Arc<Report>),
     Changed(Arc<AcceptPreview>),
+}
+
+/// What became of a join link that the system gave the app.
+enum LinkStep {
+    Used,
+    /// The app cannot take it yet; ask again shortly.
+    Waiting,
+    Refused,
 }
 
 enum Operation {
@@ -45,8 +58,9 @@ enum Operation {
     Install(bool),
     Preview(String),
     Join(String, Vec<String>, bool),
-    /// Starts this app again through the UAC prompt, then quits this instance.
-    Restart,
+    /// Starts this app again through the UAC prompt, then quits this instance. The join link, when
+    /// the join started from one, goes to the new process.
+    Restart(Option<String>),
     Status,
     Check,
     Changes,
@@ -60,7 +74,8 @@ enum Outcome {
     /// `None`: there is no installed command line tool yet.
     Opened(Option<Opened>),
     Installed(Opened),
-    Preview(JoinPreview),
+    /// The preview, and the invitation it was made from.
+    Preview(JoinPreview, String),
     Status(Report),
     /// A schedule change: the status, and the executable that the user job records now.
     Scheduled(Report, Option<PathBuf>),
@@ -72,6 +87,11 @@ enum Outcome {
     Check(ClaimReport, Report),
     Changes(AcceptPreview),
     Removed(String, Vec<OtherCopy>),
+    /// The one read of the saved enrolment could not tell whether the device joined. The text
+    /// says why, and holds the failure of a join that came before it.
+    Unreadable(String),
+    /// The join failed. The report is the saved state after the failure, and the text is why.
+    JoinFailed(Report, String),
 }
 
 impl Outcome {
@@ -87,7 +107,7 @@ impl Outcome {
         match self {
             Self::Opened(None) => "the command line tool is not installed yet".into(),
             Self::Opened(Some(found)) | Self::Installed(found) => opened(found),
-            Self::Preview(preview) => format!(
+            Self::Preview(preview, _) => format!(
                 "{}, company key {}",
                 preview.company.name,
                 if preview.company.matches_invitation {
@@ -105,6 +125,12 @@ impl Outcome {
             Self::Check(check, _) => format!("denied: {}", check.reasons.join("; ")),
             Self::Changes(changes) => format!("{} changes", changes.changes.len()),
             Self::Removed(output, _) => output.lines().next().unwrap_or_default().to_owned(),
+            Self::Unreadable(why) => {
+                format!("unknown: {}", why.lines().last().unwrap_or_default())
+            }
+            Self::JoinFailed(_, why) => {
+                format!("failed: {}", why.lines().next().unwrap_or_default())
+            }
         }
     }
 }
@@ -118,6 +144,9 @@ struct AppView {
     installed: PathBuf,
     screen: Screen,
     invitation: Entity<InputState>,
+    /// The invitation of the last join link that filled the input. A restart as administrator
+    /// hands the link on, while the input still holds this text.
+    link: Option<String>,
     folders: Vec<Entity<InputState>>,
     automatic: bool,
     also_terminal: bool,
@@ -169,6 +198,7 @@ impl AppView {
             installed,
             screen,
             invitation: cx.new(|cx| InputState::new(window, cx).placeholder("opi1:…")),
+            link: None,
             folders: Vec::new(),
             automatic: false,
             also_terminal: true,
@@ -219,19 +249,7 @@ impl AppView {
             }
             Operation::Preview(invitation) => {
                 engine.call("Join preview", Outcome::summary, async move {
-                    let session = engine::session(&installed)?;
-                    // Ask before the review, so that the owner does not paste the invitation twice.
-                    if session
-                        .join_needs_elevation()
-                        .map_err(|e| format!("{e:#}"))?
-                    {
-                        return Ok(Outcome::NeedsElevation);
-                    }
-                    session
-                        .join_preview(&invitation)
-                        .await
-                        .map(Outcome::Preview)
-                        .map_err(|e| format!("{e:#}"))
+                    preview_of(&engine::session(&installed)?, &invitation).await
                 })
             }
             Operation::Join(invitation, folders, auto_send) => engine.call(
@@ -257,23 +275,32 @@ impl AppView {
                     };
                     let joined = match joined {
                         Ok(joined) => joined,
-                        Err(error) => return join_failure(&error),
+                        Err(error) => {
+                            let failure = join_failure(&error);
+                            if failure.is_ok() {
+                                return failure;
+                            }
+                            // The screen shows the saved state, not what the join hoped for. It
+                            // comes from one read, which also gives the reason when it is unknown.
+                            return failed_join(failure, read_status(&session).await);
+                        }
                     };
                     let status = status_of(&session).await?;
                     Ok(Outcome::Joined(status, joined.claim))
                 },
             ),
-            Operation::Restart => {
+            Operation::Restart(link) => {
                 engine.call("Restart as administrator", Outcome::summary, async move {
                     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-                    engine::blocking(move || engine::restart_elevated(&runner, &exe)).await?;
+                    engine::blocking(move || {
+                        engine::restart_elevated(&runner, &exe, link.as_deref())
+                    })
+                    .await?;
                     Ok(Outcome::Restarted)
                 })
             }
             Operation::Status => engine.call("Status", Outcome::summary, async move {
-                status_of(&engine::session(&installed)?)
-                    .await
-                    .map(Outcome::Status)
+                read_status(&engine::session(&installed)?).await
             }),
             Operation::Check => engine.call("Check", Outcome::summary, async move {
                 let session = engine::session(&installed)?;
@@ -434,10 +461,10 @@ impl AppView {
                     self.error = self.error.take().or(warning);
                 }
             }
-            Ok(Outcome::Preview(preview)) => {
+            Ok(Outcome::Preview(preview, invitation)) => {
                 self.automatic = false;
                 self.folders.clear();
-                self.screen = Screen::Review(Arc::new(preview));
+                self.screen = Screen::Review(Arc::new(preview), invitation);
             }
             Ok(Outcome::Status(status)) => self.show_status(status),
             Ok(Outcome::Scheduled(status, active)) => {
@@ -468,7 +495,77 @@ impl AppView {
                 self.removal_output = Some(output);
                 self.others = others;
             }
+            Ok(Outcome::Unreadable(why)) => {
+                self.screen = Screen::Unreadable;
+                self.error = Some(why);
+            }
+            Ok(Outcome::JoinFailed(status, why)) => {
+                self.show_status(status);
+                self.error = Some(why);
+            }
             Err(error) => self.error = Some(error),
+        }
+    }
+
+    /// The join link to restart with: the one that filled the input, while the input is unchanged.
+    fn restart_link(&self, cx: &App) -> Option<String> {
+        let link = self.link.as_deref()?;
+        (self.invitation.read(cx).value().trim() == link).then(|| runner::link::link(link))
+    }
+
+    /// The one place where everything that the system gives the app is accepted or refused: the
+    /// queue loop in `main` calls only this. A note or a link waits while the app is busy, so that
+    /// the end of the open or the install cannot overwrite it.
+    fn open_incoming(
+        &mut self,
+        incoming: &runner::link::Incoming,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> LinkStep {
+        match incoming_step(incoming, link_waits(self.busy, &self.screen)) {
+            IncomingStep::Wait => LinkStep::Waiting,
+            IncomingStep::Note(text) => {
+                self.error = Some(text);
+                cx.notify();
+                LinkStep::Refused
+            }
+            IncomingStep::Invitation(opi1) => self.take_link(opi1, window, cx),
+        }
+    }
+
+    /// Reads the saved enrolment once. That read decides whether the invitation of a link goes
+    /// into the input, into `self.link` and into a preview: only a device that is known not to
+    /// have joined takes it. The owner still presses "Sign and join".
+    fn take_link(&mut self, opi1: String, window: &mut Window, cx: &mut Context<Self>) -> LinkStep {
+        let enrolment = engine::session(&self.installed)
+            .map(|session| Enrolment::of(session.is_enrolled()))
+            .unwrap_or_else(Enrolment::Unknown);
+        match link_decision(enrolment, &self.screen) {
+            LinkDecision::Take => {
+                // The review of an earlier invitation goes first. Its company, key and checks must
+                // not stay beside the button that signs the new invitation, if the new preview
+                // fails. The review of the new invitation comes back when it loaded.
+                self.screen = Screen::Invitation;
+                self.invitation
+                    .update(cx, |input, cx| input.set_value(opi1.clone(), window, cx));
+                self.link = Some(opi1.clone());
+                self.folders.clear();
+                self.run(Operation::Preview(opi1), cx);
+                LinkStep::Used
+            }
+            LinkDecision::AlreadyJoined { refresh } => {
+                if refresh {
+                    self.run(Operation::Status, cx);
+                }
+                self.error = Some(ALREADY_JOINED.into());
+                cx.notify();
+                LinkStep::Refused
+            }
+            LinkDecision::Unread(why) => {
+                self.error = Some(why);
+                cx.notify();
+                LinkStep::Refused
+            }
         }
     }
 
@@ -485,10 +582,10 @@ impl AppView {
         self.system_pending = status.schedule.system_job_pending;
         self.system_route = job_install(&status.schedule) == JobInstall::System;
         self.enable_blocked = enable_blocked(&status.schedule);
-        self.screen = if status.approval.state.is_none() && status.manifest.is_none() {
-            Screen::Invitation
-        } else {
+        self.screen = if is_enrolled(&status) {
             Screen::Status(Arc::new(status))
+        } else {
+            Screen::Invitation
         };
     }
 
@@ -630,10 +727,14 @@ impl AppView {
             }
             Screen::Invitation => column()
                 .child(title("Join your company"))
-                .child(div().text_color(rgb(INK_2)).child("Paste the invitation line that IT sent you. It starts with opi1: and works once, for 72 hours."))
+                .child(div().text_color(rgb(INK_2)).child("Paste the invitation line that IT sent you. It starts with opi1: and works once."))
                 .child(column().gap_1p5().child(label("Invitation")).child(Input::new(&self.invitation)))
                 .child(actions().child(self.action("continue", "Continue", |this, cx| Operation::Preview(this.invitation.read(cx).value().to_string()), cx))),
-            Screen::Review(preview) => {
+            Screen::Unreadable => column().gap(px(14.))
+                .child(title("This device cannot be read"))
+                .child(div().text_color(rgb(INK_2)).child("The app cannot tell whether this device already joined a company, because its saved state cannot be read. The reason is below. Fix it, or ask IT, then check again."))
+                .child(actions().child(self.action("check-again", "Check again", |_, _| Operation::Status, cx))),
+            Screen::Review(preview, reviewed) => {
                 if self.folders.is_empty() {
                     self.folders = preview.folders.iter().map(|folder| cx.new(|cx| InputState::new(window, cx).default_value(folder.to_string_lossy().into_owned()))).collect();
                 }
@@ -648,6 +749,7 @@ impl AppView {
                     checks = checks.child(row(note(format!("and {} more", preview.controls.len() - 5)), ghost("show-all", "Show all").on_click(cx.listener(|this, _, _, cx| { this.all_controls = true; cx.notify(); }))));
                 }
                 let mut view = column().gap(px(14.)).child(title(format!("{} asks to check this device", preview.company.name)))
+                    .child(note(format!("Gateway {}", runner::link::gateway_host(&preview.gateway))))
                     .child(div().flex().flex_wrap().items_center().gap_2().text_size(px(13.)).text_color(key_color)
                         .child(div().font_weight(FontWeight::BOLD).child(if matches { "✓" } else { "!" }))
                         .child("Company key")
@@ -664,14 +766,14 @@ impl AppView {
                         .child(note(preview.schedule.as_ref().map(schedule_text).unwrap_or_else(|| "No automatic sending schedule.".into())).pl(px(26.))))
                     .child(actions()
                         .child(Button::new("cancel").label("Cancel").disabled(self.busy).on_click(cx.listener(|this, _, _, cx| { this.screen = Screen::Invitation; cx.notify(); })))
-                        .child(self.action("join", "Sign and join", |this, cx| Operation::Join(this.invitation.read(cx).value().to_string(), this.folders.iter().map(|p| p.read(cx).value().to_string()).collect(), this.automatic), cx).disabled(self.busy || !matches)))
+                        .child(self.action("join", "Sign and join", move |this, cx| Operation::Join(reviewed.clone(), this.folders.iter().map(|p| p.read(cx).value().to_string()).collect(), this.automatic), cx).disabled(self.busy || !matches)))
             }
             Screen::NeedsAdmin => column().gap(px(14.))
                 .child(title("Administrator rights are needed"))
-                .child(div().text_color(rgb(INK_2)).child("Joining a Windows computer needs administrator rights, so that the device key goes into the TPM and the scheduled job runs as SYSTEM. Nothing was sent. Restart the app as administrator with the account you sign in with every day: the join enrols the account that runs the app. If Windows asks for another person's password, ask IT. Then paste the invitation again."))
+                .child(div().text_color(rgb(INK_2)).child(format!("Joining a Windows computer needs administrator rights, so that the device key goes into the TPM and the scheduled job runs as SYSTEM. Nothing was sent. Restart the app as administrator with the account you sign in with every day: the join enrols the account that runs the app. If Windows asks for another person's password, ask IT. {}", if self.restart_link(cx).is_some() { "The app reopens with your invitation." } else { "Then paste the invitation again." })))
                 .child(actions()
                     .child(Button::new("back").label("Cancel").disabled(self.busy).on_click(cx.listener(|this, _, _, cx| { this.error = None; this.screen = Screen::Invitation; cx.notify(); })))
-                    .child(self.action("restart-admin", "Restart as administrator", |_, _| Operation::Restart, cx))),
+                    .child(self.action("restart-admin", "Restart as administrator", |this, cx| Operation::Restart(this.restart_link(cx)), cx))),
             Screen::Joining(events) => column().gap(px(14.)).child(title("Joining your company"))
                 .child(column().gap_4().children(events.iter().map(step_view)))
                 .child(note("Closing the window is safe. Reopen it to check saved status."))
@@ -939,6 +1041,150 @@ fn join_failure(error: &anyhow::Error) -> Result<Outcome, String> {
     }
 }
 
+/// What one read of the saved enrolment says about this device.
+#[derive(Debug, PartialEq)]
+enum Enrolment {
+    NotEnrolled,
+    Enrolled,
+    /// The read failed: the state is unknown, which is not the same as "not joined".
+    Unknown(String),
+}
+
+impl Enrolment {
+    fn of(read: anyhow::Result<bool>) -> Self {
+        match read {
+            Ok(true) => Self::Enrolled,
+            Ok(false) => Self::NotEnrolled,
+            Err(error) => Self::Unknown(format!("{error:#}")),
+        }
+    }
+}
+
+const ALREADY_JOINED: &str = "This device already joined a company. The join link was not used.";
+
+/// The text of an enrolment that cannot be read.
+fn unreadable_text(read: &str) -> String {
+    format!("The saved state of this device could not be read: {read}")
+}
+
+/// What the window does with the invitation of a join link, given the one read of the enrolment.
+/// Only `Take` fills the input, stores the link in `AppView::link`, shows the invitation screen
+/// and starts the preview. The other two leave the input, the stored link and the screen as they
+/// are, except that `AlreadyJoined` may load the saved status.
+#[derive(Debug, PartialEq)]
+enum LinkDecision {
+    Take,
+    /// The device joined. `refresh`: the screen does not show the status yet.
+    AlreadyJoined {
+        refresh: bool,
+    },
+    /// The state is unknown. The text is the error line.
+    Unread(String),
+}
+
+fn link_decision(enrolment: Enrolment, screen: &Screen) -> LinkDecision {
+    match enrolment {
+        Enrolment::NotEnrolled => LinkDecision::Take,
+        Enrolment::Enrolled => LinkDecision::AlreadyJoined {
+            refresh: !matches!(screen, Screen::Status(_)),
+        },
+        Enrolment::Unknown(read) => LinkDecision::Unread(format!(
+            "The join link was not used, because the saved state of this device could not be read: {read}"
+        )),
+    }
+}
+
+/// Whether what the system gave the app must wait: the app is busy (it opens, installs or joins),
+/// or it waits for the command line tool. A note that came earlier would be overwritten by the end
+/// of that work.
+fn link_waits(busy: bool, screen: &Screen) -> bool {
+    busy || matches!(screen, Screen::Install)
+}
+
+enum IncomingStep {
+    Wait,
+    /// A text for the error line: a link that is too long, or that holds no invitation.
+    Note(String),
+    /// The invitation of a link, checked.
+    Invitation(String),
+}
+
+fn incoming_step(incoming: &runner::link::Incoming, waits: bool) -> IncomingStep {
+    if waits {
+        return IncomingStep::Wait;
+    }
+    match incoming {
+        runner::link::Incoming::TooLong => {
+            IncomingStep::Note(runner::link::LinkError::TooLong.to_string())
+        }
+        runner::link::Incoming::Link(url) => match runner::link::invitation(url) {
+            Ok(opi1) => IncomingStep::Invitation(opi1),
+            Err(error) => IncomingStep::Note(error.to_string()),
+        },
+    }
+}
+
+/// Whether the saved state holds a join: an approval state or a manifest.
+fn is_enrolled(status: &Report) -> bool {
+    status.approval.state.is_some() || status.manifest.is_some()
+}
+
+/// The status after the one read of the enrolment, or `Outcome::Unreadable` when that read could
+/// not tell. A report that disagrees with the read (the file changed in between) is unreadable
+/// too, because the screen follows the read and never a second guess.
+async fn read_status(session: &Session) -> Result<Outcome, String> {
+    let first = Enrolment::of(session.is_enrolled());
+    if let Enrolment::Unknown(read) = first {
+        return Ok(Outcome::Unreadable(unreadable_text(&read)));
+    }
+    Ok(status_after_read(&first, status_of(session).await?))
+}
+
+fn status_after_read(first: &Enrolment, report: Report) -> Outcome {
+    match first {
+        Enrolment::Unknown(read) => Outcome::Unreadable(unreadable_text(read)),
+        known if (*known == Enrolment::Enrolled) != is_enrolled(&report) => Outcome::Unreadable(
+            unreadable_text("the saved state changed while it was read; check again"),
+        ),
+        _ => Outcome::Status(report),
+    }
+}
+
+/// The outcome of a failed join, given the status read after it. A known state decides the screen.
+/// An unknown one leaves the Joining screen for one that says so: the text of the failure and the
+/// read error, and a way to read again.
+fn failed_join(
+    failure: Result<Outcome, String>,
+    saved: Result<Outcome, String>,
+) -> Result<Outcome, String> {
+    let Err(why) = failure else {
+        return failure;
+    };
+    Ok(match saved {
+        Ok(Outcome::Status(status)) => Outcome::JoinFailed(status, why),
+        Ok(Outcome::Unreadable(unread)) | Err(unread) => {
+            Outcome::Unreadable(format!("{why}\n{unread}"))
+        }
+        Ok(_) => Outcome::Unreadable(why),
+    })
+}
+
+/// The review of `invitation`. The administrator check goes first, so that the owner does not
+/// paste the invitation twice.
+async fn preview_of(session: &Session, invitation: &str) -> Result<Outcome, String> {
+    if session
+        .join_needs_elevation()
+        .map_err(|e| format!("{e:#}"))?
+    {
+        return Ok(Outcome::NeedsElevation);
+    }
+    session
+        .join_preview(invitation)
+        .await
+        .map(|preview| Outcome::Preview(preview, invitation.to_owned()))
+        .map_err(|e| format!("{e:#}"))
+}
+
 async fn status_of(session: &Session) -> Result<Report, String> {
     session.status(true).await.map_err(|e| format!("{e:#}"))
 }
@@ -1010,13 +1256,35 @@ fn main() {
     runner::tool_path();
     let runner = Runner::default();
     let engine = Engine::start().expect("the background runtime");
+    // Join links reach the app as an argument (a new process, on Windows) or from the system while
+    // it runs (macOS). Both go to the window through one channel.
+    let queue = runner::link::LinkQueue::default();
+    let incoming = queue.receiver();
+    #[cfg(windows)]
+    engine.log.record(
+        "Register open-pact:// links",
+        std::env::current_exe()
+            .and_then(|exe| runner::link::register_windows(&exe))
+            .map(|()| "open-pact:// links open this app".to_owned())
+            .map_err(|e| e.to_string()),
+    );
+    for argument in std::env::args().skip(1) {
+        if argument.to_ascii_lowercase().starts_with("open-pact:") {
+            queue.push(argument);
+        }
+    }
     let bundled = std::env::current_exe()
         .map_err(|e| e.to_string())
         .and_then(|path| client::bundled_path(&path))
         .unwrap_or_else(|_| PathBuf::from(client::cli_name()));
     // The OS job runs the installed copy, never a copy on PATH.
     let installed = client::installed_path().unwrap_or_else(|_| bundled.clone());
-    launch("open-pact", 520., 680., move |window, cx| {
+    let open_urls = move |urls: Vec<String>| {
+        for url in urls {
+            queue.push(url);
+        }
+    };
+    launch("open-pact", 520., 680., open_urls, move |window, cx| {
         cx.new(|cx| {
             let mut app = AppView::new(
                 Screen::Install,
@@ -1028,6 +1296,23 @@ fn main() {
                 cx,
             );
             app.run(Operation::Open, cx);
+            // A link that arrives while the app opens waits until the screen can take it.
+            cx.spawn_in(window, async move |this, cx| {
+                while let Ok(item) = incoming.recv().await {
+                    loop {
+                        let step = this.update_in(cx, |view, window, cx| {
+                            view.open_incoming(&item, window, cx)
+                        });
+                        if !matches!(step, Ok(LinkStep::Waiting)) {
+                            break;
+                        }
+                        cx.background_executor()
+                            .timer(Duration::from_millis(200))
+                            .await;
+                    }
+                }
+            })
+            .detach();
             let runner = app.runner.clone();
             watch_updates(cx, runner, |view: &mut AppView| &mut view.update);
             app
@@ -1054,9 +1339,10 @@ fn snapshots(output: PathBuf) {
     for (name, screen) in [
         ("client-0-install", Screen::Install),
         ("client-1-invitation", Screen::Invitation),
+        ("client-1-invitation-link", Screen::Invitation),
         (
             "client-2-review",
-            Screen::Review(Arc::new(samples::preview())),
+            Screen::Review(Arc::new(samples::preview()), "opi1:fictional".into()),
         ),
         (
             "client-3-joining",
@@ -1067,6 +1353,7 @@ fn snapshots(output: PathBuf) {
             ]),
         ),
         ("client-3-needs-admin", Screen::NeedsAdmin),
+        ("client-3-unreadable", Screen::Unreadable),
         ("client-4-action", Screen::Status(Arc::new(status()))),
         (
             "client-5-good",
@@ -1124,6 +1411,18 @@ fn snapshots(output: PathBuf) {
                         cx,
                     );
                     app.clock = Some("2026-11-16T15:00:00Z".into());
+                    if name == "client-1-invitation-link" {
+                        // What a join link leaves in the input before the review.
+                        let opi1 = samples::invitation_text();
+                        app.invitation = cx.new(|cx| {
+                            InputState::new(window, cx)
+                                .placeholder("opi1:…")
+                                .default_value(opi1)
+                        });
+                    }
+                    if name == "client-3-unreadable" {
+                        app.error = Some("The saved state of this device could not be read: enrolment.json is damaged".into());
+                    }
                     if name.starts_with("client-b") || name.starts_with("client-c") {
                         app.update = UpdateState::Available("0.1.1".into());
                     }
@@ -1158,7 +1457,13 @@ fn snapshots(output: PathBuf) {
 #[cfg(test)]
 mod tests {
     // Named imports: a glob would bring in the `#[gpui::test]` macro in place of `#[test]`.
-    use super::{Outcome, join_failure};
+    #[cfg(feature = "snapshot")]
+    use super::status_after_read;
+    use super::{
+        Enrolment, IncomingStep, LinkDecision, Outcome, Screen, failed_join, incoming_step,
+        join_failure, link_decision, link_waits,
+    };
+    use runner::link::Incoming;
     #[cfg(feature = "snapshot")]
     use runner::{ownership, samples};
     #[cfg(feature = "snapshot")]
@@ -1215,6 +1520,149 @@ mod tests {
             matches!(join_failure(&wrapped), Ok(Outcome::NeedsElevation)),
             "a context layer keeps the refusal"
         );
+    }
+
+    fn unread() -> Enrolment {
+        Enrolment::Unknown("enrolment.json is damaged".into())
+    }
+
+    #[test]
+    fn a_link_fills_the_input_and_starts_a_preview_only_for_a_device_that_has_not_joined() {
+        // The screen that a link leaves is the invitation screen, whatever the window showed.
+        for screen in [Screen::Invitation, Screen::NeedsAdmin, Screen::Unreadable] {
+            assert_eq!(
+                link_decision(Enrolment::NotEnrolled, &screen),
+                LinkDecision::Take
+            );
+        }
+    }
+
+    #[test]
+    fn a_joined_device_takes_no_link_and_loads_its_status_unless_it_shows_it() {
+        // Not `Take`: the input, the stored link and the preview stay as they were.
+        assert_eq!(
+            link_decision(Enrolment::Enrolled, &Screen::Invitation),
+            LinkDecision::AlreadyJoined { refresh: true }
+        );
+        assert_eq!(
+            link_decision(Enrolment::Enrolled, &Screen::Joining(Vec::new())),
+            LinkDecision::AlreadyJoined { refresh: true }
+        );
+    }
+
+    #[test]
+    fn an_unreadable_state_takes_no_link_and_leaves_the_screen_alone() {
+        for screen in [Screen::Invitation, Screen::NeedsAdmin, Screen::Unreadable] {
+            match link_decision(unread(), &screen) {
+                LinkDecision::Unread(text) => {
+                    assert!(text.contains("not used"), "{text}");
+                    assert!(text.contains("enrolment.json is damaged"), "{text}");
+                }
+                other => panic!("an unknown state must not take or refresh: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn one_read_of_the_enrolment_gives_three_states() {
+        assert_eq!(Enrolment::of(Ok(false)), Enrolment::NotEnrolled);
+        assert_eq!(Enrolment::of(Ok(true)), Enrolment::Enrolled);
+        assert_eq!(
+            Enrolment::of(Err(anyhow::anyhow!("denied"))),
+            Enrolment::Unknown("denied".into())
+        );
+    }
+
+    #[test]
+    fn a_note_or_a_link_waits_while_the_app_opens_so_that_the_open_cannot_overwrite_it() {
+        assert!(link_waits(true, &Screen::Invitation));
+        assert!(link_waits(false, &Screen::Install));
+        assert!(!link_waits(false, &Screen::Invitation));
+        // While the app waits, nothing reaches the error line, not even the note of a long link:
+        // the queue item stays, and the loop asks again after the open, when `adopt` has run.
+        let junk = Incoming::Link("open-pact://join?invitation=".into());
+        for item in [Incoming::TooLong, junk] {
+            assert!(matches!(incoming_step(&item, true), IncomingStep::Wait));
+        }
+        match incoming_step(&Incoming::TooLong, false) {
+            IncomingStep::Note(text) => assert_eq!(text, "The link is too long."),
+            _ => panic!("a long link must give its note once the app can show it"),
+        }
+        let junk = Incoming::Link("open-pact://join?invitation=".into());
+        assert!(matches!(
+            incoming_step(&junk, false),
+            IncomingStep::Note(text) if text == "The link has no invitation."
+        ));
+    }
+
+    #[test]
+    fn a_failed_join_that_could_not_read_its_state_leaves_the_joining_screen_with_both_texts() {
+        let unknown = Ok(Outcome::Unreadable(
+            "The saved state could not be read: denied".into(),
+        ));
+        match failed_join(Err("the gateway said no".into()), unknown) {
+            Ok(Outcome::Unreadable(text)) => {
+                assert!(text.contains("the gateway said no"), "{text}");
+                assert!(text.contains("denied"), "{text}");
+            }
+            _ => panic!("an unknown state must leave the Joining screen"),
+        }
+        // A status that failed to load is unknown too.
+        let lost = failed_join(Err("the gateway said no".into()), Err("no home".into()));
+        assert!(
+            matches!(lost, Ok(Outcome::Unreadable(text)) if text.contains("no home") && text.contains("the gateway said no"))
+        );
+        // A refusal for lack of elevation is not a failed join: it passes through.
+        let elevation = failed_join(Ok(Outcome::NeedsElevation), Err("ignored".into()));
+        assert!(matches!(elevation, Ok(Outcome::NeedsElevation)));
+    }
+
+    #[cfg(feature = "snapshot")]
+    #[test]
+    fn a_failed_join_with_a_known_state_shows_that_state_and_the_reason() {
+        let joined = samples::report_good();
+        let outcome = failed_join(
+            Err("the gateway said no".into()),
+            Ok(Outcome::Status(joined)),
+        );
+        assert!(matches!(outcome, Ok(Outcome::JoinFailed(_, why)) if why == "the gateway said no"));
+    }
+
+    #[cfg(feature = "snapshot")]
+    #[test]
+    fn the_screen_follows_the_one_read_and_never_a_second_guess() {
+        let joined = samples::report_good();
+        let mut empty = samples::report_good();
+        empty.approval.state = None;
+        empty.manifest = None;
+        assert!(super::is_enrolled(&joined));
+        assert!(!super::is_enrolled(&empty));
+        // The read and the report agree: the status is shown.
+        assert!(matches!(
+            status_after_read(&Enrolment::Enrolled, samples::report_good()),
+            Outcome::Status(_)
+        ));
+        assert!(matches!(
+            status_after_read(&Enrolment::NotEnrolled, empty),
+            Outcome::Status(_)
+        ));
+        // The read said joined, and the report shows nothing (a second read failed): that is
+        // unknown, not an invitation screen that hides the error.
+        let mut hidden = samples::report_good();
+        hidden.approval.state = None;
+        hidden.manifest = None;
+        assert!(matches!(
+            status_after_read(&Enrolment::Enrolled, hidden),
+            Outcome::Unreadable(_)
+        ));
+        assert!(matches!(
+            status_after_read(&Enrolment::NotEnrolled, samples::report_good()),
+            Outcome::Unreadable(_)
+        ));
+        assert!(matches!(
+            status_after_read(&unread(), samples::report_good()),
+            Outcome::Unreadable(text) if text.contains("enrolment.json is damaged")
+        ));
     }
 
     #[test]

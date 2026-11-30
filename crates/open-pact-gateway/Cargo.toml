@@ -13,6 +13,7 @@ tokio.workspace = true
 axum = "0.8"
 sqlx = { version = "0.8", default-features = false, features = ["postgres", "runtime-tokio", "tls-rustls", "migrate", "json", "macros", "time"] }
 rand = "0.9"
+ring = "0.17"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
 anyhow = "1"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }

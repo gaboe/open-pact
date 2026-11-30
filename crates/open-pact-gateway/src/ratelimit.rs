@@ -10,8 +10,10 @@ pub struct Limiter {
     max_events: u32,
     window: Duration,
     capacity: usize,
-    seen: Mutex<HashMap<IpAddr, (Instant, u32)>>,
+    seen: Mutex<Seen>,
 }
+
+type Seen = HashMap<IpAddr, (Instant, u32)>;
 
 fn bucket(ip: IpAddr) -> IpAddr {
     match ip {
@@ -38,6 +40,26 @@ impl Limiter {
 
     pub fn blocked(&self, ip: IpAddr, now: Instant) -> bool {
         let mut seen = self.seen.lock().expect("limiter lock");
+        self.blocked_in(&mut seen, ip, now)
+    }
+
+    pub fn record(&self, ip: IpAddr, now: Instant) {
+        let mut seen = self.seen.lock().expect("limiter lock");
+        Self::record_in(&mut seen, self.window, ip, now);
+    }
+
+    /// Counts one event unless the address is blocked, and says whether it was counted. The check
+    /// and the count share one lock, so concurrent requests cannot all pass the last free place.
+    pub fn admit(&self, ip: IpAddr, now: Instant) -> bool {
+        let mut seen = self.seen.lock().expect("limiter lock");
+        if self.blocked_in(&mut seen, ip, now) {
+            return false;
+        }
+        Self::record_in(&mut seen, self.window, ip, now);
+        true
+    }
+
+    fn blocked_in(&self, seen: &mut Seen, ip: IpAddr, now: Instant) -> bool {
         match seen.get(&bucket(ip)) {
             Some((start, count)) if now.duration_since(*start) < self.window => {
                 *count >= self.max_events
@@ -52,10 +74,9 @@ impl Limiter {
         }
     }
 
-    pub fn record(&self, ip: IpAddr, now: Instant) {
-        let mut seen = self.seen.lock().expect("limiter lock");
+    fn record_in(seen: &mut Seen, window: Duration, ip: IpAddr, now: Instant) {
         let entry = seen.entry(bucket(ip)).or_insert((now, 0));
-        if now.duration_since(entry.0) >= self.window {
+        if now.duration_since(entry.0) >= window {
             *entry = (now, 0);
         }
         entry.1 += 1;
@@ -79,6 +100,29 @@ mod tests {
         assert!(l.blocked(ip, t0 + Duration::from_secs(59)));
         assert!(!l.blocked("192.0.2.2".parse().unwrap(), t0));
         assert!(!l.blocked(ip, t0 + MIN));
+    }
+
+    #[test]
+    fn concurrent_admits_never_pass_the_limit() {
+        let l = std::sync::Arc::new(Limiter::new(5, MIN, 100));
+        let (ip, t0): (IpAddr, _) = ("192.0.2.1".parse().unwrap(), Instant::now());
+        let start = std::sync::Arc::new(std::sync::Barrier::new(64));
+        let threads: Vec<_> = (0..64)
+            .map(|_| {
+                let (l, start) = (l.clone(), start.clone());
+                std::thread::spawn(move || {
+                    start.wait();
+                    l.admit(ip, t0)
+                })
+            })
+            .collect();
+        let admitted = threads
+            .into_iter()
+            .map(|t| t.join().unwrap())
+            .filter(|admitted| *admitted)
+            .count();
+        assert_eq!(admitted, 5);
+        assert!(l.blocked(ip, t0));
     }
 
     #[test]

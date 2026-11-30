@@ -6,6 +6,20 @@ use time::{Duration, OffsetDateTime};
 pub const MAX_TTL: Duration = Duration::days(30);
 const MAX_NOTE: usize = 200;
 
+/// The Entra account that a sign-in at `/join` signed in. It stays with the invitation it received.
+#[derive(Debug)]
+pub struct EntraUser {
+    pub oid: String,
+    pub email: String,
+    pub name: String,
+}
+
+/// What `consume` learned about a used invitation.
+pub struct Consumed {
+    /// The invitation came from an Entra sign-in, not from IT.
+    pub entra: bool,
+}
+
 /// `30m`, `72h` or `7d`, at most 30 days. The number is bounded before it becomes a duration.
 pub fn parse_ttl(text: &str) -> anyhow::Result<Duration> {
     let minutes_per_unit = match text.as_bytes().last() {
@@ -27,38 +41,45 @@ pub async fn create(
     db: &PgPool,
     ttl: Duration,
     note: &str,
+    entra: Option<&EntraUser>,
 ) -> anyhow::Result<(InvitationCode, OffsetDateTime)> {
     if note.chars().count() > MAX_NOTE {
         bail!("note is longer than {MAX_NOTE} characters");
     }
     let code = InvitationCode::from_bytes(rand::random());
     let expires: OffsetDateTime = sqlx::query_scalar(
-        "INSERT INTO invitations (hash, note, expires_at) VALUES ($1, $2, now() + $3) RETURNING expires_at",
+        "INSERT INTO invitations (hash, note, expires_at, entra_oid, entra_email, entra_name) \
+         VALUES ($1, $2, now() + $3, $4, $5, $6) RETURNING expires_at",
     )
     .bind(code.hash().as_str())
     .bind(note)
     .bind(ttl)
+    .bind(entra.map(|user| user.oid.as_str()))
+    .bind(entra.map(|user| user.email.as_str()))
+    .bind(entra.map(|user| user.name.as_str()))
     .fetch_one(db)
     .await?;
     Ok((code, expires))
 }
 
 /// Marks the invitation used by `device` if it exists, is unused and has not expired. One UPDATE,
-/// so two enrolments racing for the same code cannot both see it unused.
+/// so two enrolments racing for the same code cannot both see it unused. `None` means the
+/// invitation is unknown, used or expired.
 pub async fn consume(
     conn: &mut PgConnection,
     hash: &InvitationHash,
     device: &Pseudonym,
-) -> anyhow::Result<bool> {
-    let consumed = sqlx::query(
+) -> anyhow::Result<Option<Consumed>> {
+    let entra: Option<bool> = sqlx::query_scalar(
         "UPDATE invitations SET used_at = now(), used_by = $2 \
-         WHERE hash = $1 AND used_at IS NULL AND expires_at > now()",
+         WHERE hash = $1 AND used_at IS NULL AND expires_at > now() \
+         RETURNING entra_oid IS NOT NULL",
     )
     .bind(hash.as_str())
     .bind(device.as_str())
-    .execute(conn)
+    .fetch_optional(conn)
     .await?;
-    Ok(consumed.rows_affected() == 1)
+    Ok(entra.map(|entra| Consumed { entra }))
 }
 
 /// True if `device` itself consumed this invitation, so its owner may run `join` again with it.
@@ -120,7 +141,7 @@ mod tests {
             .await
             .unwrap();
         sqlx::migrate!("./migrations").run(&db).await.unwrap();
-        let (code, _) = create(&db, Duration::hours(1), "race").await.unwrap();
+        let (code, _) = create(&db, Duration::hours(1), "race", None).await.unwrap();
         let stored: Vec<String> = sqlx::query_scalar(
             "SELECT concat_ws(' ', hash, note, used_by) FROM invitations WHERE note = 'race' AND hash = $1",
         )
@@ -136,7 +157,7 @@ mod tests {
                 let device =
                     Pseudonym::try_from(format!("pseudonym:{}", hex::encode([i; 32]))).unwrap();
                 let mut tx = db.begin().await.unwrap();
-                let won = consume(&mut tx, &hash, &device).await.unwrap();
+                let won = consume(&mut tx, &hash, &device).await.unwrap().is_some();
                 tokio::time::sleep(std::time::Duration::from_millis(20)).await;
                 tx.commit().await.unwrap();
                 won
@@ -148,7 +169,9 @@ mod tests {
         }
         assert_eq!(wins, 1);
 
-        let (expired, _) = create(&db, Duration::minutes(1), "expired").await.unwrap();
+        let (expired, _) = create(&db, Duration::minutes(1), "expired", None)
+            .await
+            .unwrap();
         sqlx::query(
             "UPDATE invitations SET expires_at = now() - interval '1 second' WHERE hash = $1",
         )
@@ -158,8 +181,18 @@ mod tests {
         .unwrap();
         let device = Pseudonym::try_from(format!("pseudonym:{}", "cd".repeat(32))).unwrap();
         let mut conn = db.acquire().await.unwrap();
-        assert!(!consume(&mut conn, &expired.hash(), &device).await.unwrap());
+        assert!(
+            consume(&mut conn, &expired.hash(), &device)
+                .await
+                .unwrap()
+                .is_none()
+        );
         let unknown = InvitationCode::from_bytes([9; 32]).hash();
-        assert!(!consume(&mut conn, &unknown, &device).await.unwrap());
+        assert!(
+            consume(&mut conn, &unknown, &device)
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 }

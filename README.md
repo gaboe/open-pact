@@ -266,7 +266,7 @@ open-pact-gateway devices approve 0a1b2c3d4e5f # at least 8 hex digits; must mat
 open-pact-gateway devices revoke pseudonym:0a1b2c3d4e5f...   # the full pseudonym; final
 ```
 
-`approve` and `revoke` append `device_approved` or `device_revoked` with the same commitment as the enrolment, never the pseudonym. Repeating either changes nothing and appends nothing. A revoked device key stays revoked for every manifest; the owner joins again with a new device key. `/v1/claim` denies a pending device with "device awaiting IT approval" and a revoked one with "device revoked". `AUTO_APPROVE=true` approves at enrolment and logs it; the default is `false`.
+`approve` and `revoke` append `device_approved` or `device_revoked` with the same commitment as the enrolment, never the pseudonym. Repeating either changes nothing and appends nothing. A revoked device key stays revoked for every manifest; the owner joins again with a new device key. `/v1/claim` denies a pending device with "device awaiting IT approval" and a revoked one with "device revoked". `AUTO_APPROVE=true` approves at enrolment and logs it; the default is `false`. With the Microsoft Entra ID sign-in (`/join`, see [docs/entra.md](docs/entra.md)), `ENTRA_AUTO_APPROVE=true` approves only the devices whose invitation came from that sign-in.
 
 | Attack | Defence |
 | --- | --- |

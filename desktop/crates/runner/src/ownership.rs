@@ -397,16 +397,26 @@ pub fn elevated_system_schedule(machine: &Path, home: &Path, profile: &Path) -> 
 
 /// Starts `exe` again with the `runas` verb, which shows the UAC prompt. The wrapper ends with 0
 /// once the process started, and with 1 when the user cancelled the prompt or the launch failed.
-/// It does not wait for the new process.
-pub fn elevated_restart(exe: &Path) -> Invocation {
+/// It does not wait for the new process. `link` is a join link that the app accepted: the new process
+/// gets it as its argument, so the join goes on where it stopped.
+pub fn elevated_restart(exe: &Path, link: Option<&str>) -> Invocation {
+    let arguments = link
+        .map(|link| format!(" -ArgumentList {}", powershell_literal(link)))
+        .unwrap_or_default();
     let line = format!(
         "$ErrorActionPreference = 'Stop'; \
-         try {{ Start-Process -FilePath {exe} -Verb RunAs }} \
+         try {{ Start-Process -FilePath {exe}{arguments} -Verb RunAs }} \
          catch {{ [Console]::Error.WriteLine('The administrator process did not start: ' + $_.Exception.Message); exit 1 }}; \
          exit 0",
         exe = powershell_literal(&exe.to_string_lossy()),
     );
     shell_invocation(Platform::Windows, &line)
+}
+
+/// The same command as `elevated_restart`, with the join link replaced by `link::HIDDEN_LINK`:
+/// what the app records and shows. The invitation in the link works once and is a secret.
+pub fn elevated_restart_shown(exe: &Path, link: Option<&str>) -> Invocation {
+    elevated_restart(exe, link.map(|_| crate::link::HIDDEN_LINK))
 }
 
 #[cfg(test)]
@@ -778,7 +788,7 @@ mod tests {
 
     #[test]
     fn the_restart_starts_the_app_with_the_runas_verb_and_fails_when_it_does_not_start() {
-        let call = elevated_restart(Path::new(r"C:\Users\O'Fictional\open-pact.exe"));
+        let call = elevated_restart(Path::new(r"C:\Users\O'Fictional\open-pact.exe"), None);
         assert_eq!(call.program, "powershell");
         assert_eq!(&call.args[..2], ["-NoProfile", "-Command"]);
         let expected = concat!(
@@ -788,6 +798,35 @@ mod tests {
             "exit 0",
         );
         assert_eq!(call.args.last().unwrap(), expected);
+    }
+
+    #[test]
+    fn a_restart_with_a_join_link_passes_it_as_the_argument() {
+        let link = "open-pact://join?invitation=opi1%3AeyJ";
+        let call = elevated_restart(Path::new(r"C:\Users\Fictional\open-pact.exe"), Some(link));
+        let line = call.args.last().unwrap();
+        assert!(line.contains(
+            r"Start-Process -FilePath 'C:\Users\Fictional\open-pact.exe' -ArgumentList 'open-pact://join?invitation=opi1%3AeyJ' -Verb RunAs"
+        ));
+    }
+
+    #[test]
+    fn the_shown_restart_holds_no_invitation() {
+        let exe = Path::new(r"C:\Users\Fictional\open-pact.exe");
+        let link = "open-pact://join?invitation=opi1%3AeyJfictional";
+        let real = elevated_restart(exe, Some(link));
+        let shown = elevated_restart_shown(exe, Some(link));
+        assert!(real.args.last().unwrap().contains("opi1%3AeyJfictional"));
+        let line = shown.args.last().unwrap();
+        assert!(!line.contains("opi1") && !line.contains("eyJ"), "{line}");
+        assert!(line.contains(&format!("-ArgumentList '{}'", crate::link::HIDDEN_LINK)));
+        assert_eq!(shown.program, real.program);
+        assert_eq!(shown.args[..2], real.args[..2]);
+        // Without a link the two are the same command.
+        assert_eq!(
+            elevated_restart_shown(exe, None),
+            elevated_restart(exe, None)
+        );
     }
 
     #[test]

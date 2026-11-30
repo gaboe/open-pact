@@ -1715,22 +1715,28 @@ fn main() {
     }
     runner::tool_path();
     let settings = Settings::load();
-    launch("open-pact admin", 1360., 860., move |window, cx| {
-        cx.new(|cx| {
-            let mut app = AppView::new(settings.clone().unwrap_or_default(), window, cx);
-            app.load_contexts(window, cx);
-            let runner = app.admin.runner.clone();
-            watch_updates(cx, runner, |view: &mut AppView| &mut view.update);
-            match settings {
-                Ok(settings) if !settings.context.is_empty() => {
-                    app.run(Operation::Setup(settings), window, cx)
+    launch(
+        "open-pact admin",
+        1360.,
+        860.,
+        |_| {},
+        move |window, cx| {
+            cx.new(|cx| {
+                let mut app = AppView::new(settings.clone().unwrap_or_default(), window, cx);
+                app.load_contexts(window, cx);
+                let runner = app.admin.runner.clone();
+                watch_updates(cx, runner, |view: &mut AppView| &mut view.update);
+                match settings {
+                    Ok(settings) if !settings.context.is_empty() => {
+                        app.run(Operation::Setup(settings), window, cx)
+                    }
+                    Err(error) => app.error = Some(error),
+                    _ => (),
                 }
-                Err(error) => app.error = Some(error),
-                _ => (),
-            }
-            app
-        })
-    });
+                app
+            })
+        },
+    );
 }
 
 #[cfg(all(feature = "snapshot", target_os = "macos"))]

@@ -82,7 +82,7 @@ impl Fixture {
     }
 
     async fn invitation(&self, url: &str) -> String {
-        let (code, _) = invitations::create(&self.db, time::Duration::hours(1), "fixture")
+        let (code, _) = invitations::create(&self.db, time::Duration::hours(1), "fixture", None)
             .await
             .unwrap();
         let company = PublicKey::from(&self.app.keys.manifest);

@@ -21,6 +21,11 @@ for binary in open-pact open-pact-admin; do
   mkdir -p "$bundle/Contents/MacOS" "$bundle/Contents/Helpers" "$bundle/Contents/Resources"
   cp "$built/$binary" "$bundle/Contents/MacOS/$binary"
   cp "assets/$binary.icns" "$bundle/Contents/Resources/$binary.icns"
+  # Only the client opens open-pact:// links, which the company sign-in page at /join uses.
+  url_types=
+  if [ "$binary" = open-pact ]; then
+    url_types='<key>CFBundleURLTypes</key><array><dict><key>CFBundleURLName</key><string>org.open-pact.join</string><key>CFBundleURLSchemes</key><array><string>open-pact</string></array></dict></array>'
+  fi
   cat > "$bundle/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -32,8 +37,10 @@ for binary in open-pact open-pact-admin; do
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleShortVersionString</key><string>$version</string>
 <key>NSHighResolutionCapable</key><true/>
+$url_types
 </dict></plist>
 EOF
+  plutil -lint "$bundle/Contents/Info.plist" > /dev/null
   cp -f "$cli" "$bundle/Contents/Helpers/open-pact-client"
   codesign --force --sign - "$bundle/Contents/Helpers/open-pact-client"
   codesign --force --sign - "$bundle"

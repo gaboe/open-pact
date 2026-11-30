@@ -80,6 +80,23 @@ spec:
               value: {{ .Values.publicUrl | default (printf "https://%s" .Values.ingress.host) | quote }}
             - name: AUTO_APPROVE
               value: {{ .Values.autoApprove | quote }}
+            {{- if .Values.entra.enabled }}
+            - name: ENTRA_TENANT_ID
+              value: {{ required "entra.tenantId: the Directory (tenant) ID" .Values.entra.tenantId | quote }}
+            - name: ENTRA_CLIENT_ID
+              value: {{ required "entra.clientId: the Application (client) ID" .Values.entra.clientId | quote }}
+            - name: ENTRA_CLIENT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ required "entra.clientSecret.name: create a Secret with the client secret and name it here" .Values.entra.clientSecret.name | quote }}
+                  key: {{ required "entra.clientSecret.key: the key of the Secret that holds the client secret" .Values.entra.clientSecret.key | quote }}
+            - name: ENTRA_AUTO_APPROVE
+              value: {{ .Values.entra.autoApprove | quote }}
+            - name: ENTRA_JOIN_MAX_PER_WINDOW
+              value: {{ .Values.entra.join.maxPerWindow | quote }}
+            - name: ENTRA_JOIN_WINDOW_SECS
+              value: {{ .Values.entra.join.windowSecs | quote }}
+            {{- end }}
             - name: WITNESS_URLS
               value: {{ join "," .Values.log.witnessUrls | quote }}
             - name: NONCE_MAX_PER_WINDOW

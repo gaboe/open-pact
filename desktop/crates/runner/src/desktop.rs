@@ -648,39 +648,44 @@ fn window_keys(cx: &mut App, name: &'static str) {
     ]);
 }
 
+/// `open_urls` gets the URLs that the system asks the app to open: on macOS a link of a registered
+/// scheme, at the start and while the app runs. Windows passes such a link as an argument of a new
+/// process instead, and never calls it.
 pub fn launch<V: Render + 'static>(
     name: &'static str,
     width: f32,
     height: f32,
+    open_urls: impl FnMut(Vec<String>) + 'static,
     create: impl FnOnce(&mut Window, &mut App) -> Entity<V> + 'static,
 ) {
-    gpui_platform::application()
+    let app = gpui_platform::application()
         .with_assets(gpui_kit_assets::Assets)
-        .with_quit_mode(QUIT_MODE)
-        .run(move |cx| {
-            init(cx);
-            window_keys(cx, name);
-            cx.open_window(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
-                        None,
-                        size(px(width), px(height)),
-                        cx,
-                    ))),
-                    titlebar: Some(TitlebarOptions {
-                        title: Some(name.into()),
-                        ..Default::default()
-                    }),
+        .with_quit_mode(QUIT_MODE);
+    app.on_open_urls(open_urls);
+    app.run(move |cx| {
+        init(cx);
+        window_keys(cx, name);
+        cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+                    None,
+                    size(px(width), px(height)),
+                    cx,
+                ))),
+                titlebar: Some(TitlebarOptions {
+                    title: Some(name.into()),
                     ..Default::default()
-                },
-                |window, cx| {
-                    let view = create(window, cx);
-                    cx.new(|cx| Root::new(view, window, cx))
-                },
-            )
-            .expect("app window");
-            cx.activate(true);
-        });
+                }),
+                ..Default::default()
+            },
+            |window, cx| {
+                let view = create(window, cx);
+                cx.new(|cx| Root::new(view, window, cx))
+            },
+        )
+        .expect("app window");
+        cx.activate(true);
+    });
 }
 
 #[cfg(all(feature = "snapshot", target_os = "macos"))]

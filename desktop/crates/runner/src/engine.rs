@@ -325,10 +325,14 @@ pub fn install_system_job(runner: &Runner, log: &OperationLog, home: &Path) -> R
 
 /// Starts this app again through the UAC prompt, for a join that needs administrator rights. The
 /// caller quits this instance when it gets `Ok`. A cancelled prompt is an error with a plain text.
-pub fn restart_elevated(runner: &Runner, exe: &Path) -> Result<(), String> {
-    let call = ownership::elevated_restart(exe);
+/// `link` is the join link that the new process opens with, when the join started from one.
+pub fn restart_elevated(runner: &Runner, exe: &Path, link: Option<&str>) -> Result<(), String> {
+    let call = ownership::elevated_restart(exe, link);
+    // The log, and the Terminal strip that shows it, get the command without the invitation.
+    let shown = ownership::elevated_restart_shown(exe, link);
     runner
         .with_timeout(Duration::from_secs(300))
+        .with_shown_args(shown.args)
         .run(Path::new(&call.program), &call.args)
         .map(|_| ())
         .map_err(|error| {
@@ -472,6 +476,36 @@ pub async fn install(
 mod tests {
     use super::*;
     use crate::status_text::verdict_word;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_runner_with_shown_arguments_logs_them_and_runs_the_real_ones() {
+        let runner = Runner::default();
+        let real: Vec<String> = ["-c", "printf %s \"$0\"", "fictional-secret"]
+            .map(String::from)
+            .to_vec();
+        let shown: Vec<String> = ["-c", "printf %s \"$0\"", "<hidden>"]
+            .map(String::from)
+            .to_vec();
+        let ran = runner
+            .with_shown_args(shown.clone())
+            .with_timeout(Duration::from_secs(10))
+            .run(Path::new("sh"), &real)
+            .unwrap();
+        assert_eq!(
+            ran.stdout, "fictional-secret",
+            "the process got the real argument"
+        );
+        let logs = runner.logs();
+        assert_eq!(logs.len(), 1);
+        assert_eq!(logs[0].args, shown);
+        assert!(!logs[0].display().contains("fictional-secret"));
+        assert!(!ran.display().contains("fictional-secret"));
+        // A runner without shown arguments logs the real ones.
+        let plain = Runner::default();
+        plain.run(Path::new("sh"), &real).unwrap();
+        assert_eq!(plain.logs()[0].args, real);
+    }
 
     #[test]
     fn a_call_runs_on_the_runtime_and_the_log_shows_what_it_did() {

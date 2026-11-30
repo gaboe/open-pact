@@ -129,6 +129,25 @@ nonces:
 # Approve enrolled devices without IT. Off: IT runs `open-pact-gateway devices approve`.
 autoApprove: false
 
+# Sign-in with Microsoft Entra ID: people join through https://<host>/join. See docs/entra.md.
+entra:
+  enabled: false
+  tenantId: ""        # Directory (tenant) ID, a GUID
+  clientId: ""        # Application (client) ID
+  # An existing Secret with the client secret:
+  #   kubectl create secret generic pact-entra --from-literal=client-secret='<value>'
+  clientSecret:
+    name: ""
+    key: client-secret
+  # Approve each device whose invitation came from an Entra sign-in, without IT.
+  autoApprove: false
+  # GET /join per source address and window, per gateway pod. Behind the ingress all people share one
+  # address, so keep it at least 10,000 per 10 minutes (the unfinished sign-ins the gateway holds):
+  # 1000 per 60 s. Binary default is 1000 per 60 s.
+  join:
+    maxPerWindow: 1000
+    windowSecs: 60
+
 log:
   # Checkpoint origin and log key name (c2sp.org/tlog-checkpoint).
   origin: pact.example.com/log

@@ -139,3 +139,22 @@ grep -q 'limits:memory:512Mirequests:cpu:100mmemory:256Mi' <<< "$compact" || { e
 echo "a fresh install gets a 20Gi Postgres volume and the default Postgres resources"
 grep -A1 'name: NONCE_MAX_PER_WINDOW' <<< "$plain" | grep -q '"3000"' || { echo "FAIL: NONCE_MAX_PER_WINDOW is not 3000"; exit 1; }
 echo "a fresh render sets NONCE_MAX_PER_WINDOW to 3000"
+# The Entra sign-in is off by default. On, it needs the tenant, the client and a Secret with the secret.
+! grep -q 'ENTRA_' <<< "$plain" || { echo "FAIL: Entra settings rendered while off"; exit 1; }
+entra=("${kek[@]}" --set postgres.password=example-only --set entra.enabled=true \
+  --set entra.tenantId=00000000-0000-4000-8000-000000000001 --set entra.clientId=00000000-0000-4000-8000-000000000002)
+refuses "entra.clientSecret.name" "${entra[@]}"
+refuses "entra.tenantId" "${kek[@]}" --set postgres.password=example-only --set entra.enabled=true --set entra.clientId=x --set entra.clientSecret.name=pact-entra
+refuses "entra.clientSecret.key" "${entra[@]}" --set entra.clientSecret.name=pact-entra --set entra.clientSecret.key=
+with_entra="$(helm template t "$chart" "${entra[@]}" --set entra.clientSecret.name=pact-entra --set entra.autoApprove=true)"
+grep -A4 'name: ENTRA_CLIENT_SECRET' <<< "$with_entra" | tr -d ' \n' | grep -q 'valueFrom:secretKeyRef:name:"pact-entra"key:"client-secret"' \
+  || { echo "FAIL: ENTRA_CLIENT_SECRET must come from the Secret"; exit 1; }
+grep -A1 'name: ENTRA_AUTO_APPROVE' <<< "$with_entra" | grep -q 'value: "true"' || { echo "FAIL: ENTRA_AUTO_APPROVE is not true"; exit 1; }
+grep -A1 'name: ENTRA_JOIN_MAX_PER_WINDOW' <<< "$with_entra" | grep -q 'value: "1000"' \
+  && grep -A1 'name: ENTRA_JOIN_WINDOW_SECS' <<< "$with_entra" | grep -q 'value: "60"' \
+  || { echo "FAIL: ENTRA_JOIN_MAX_PER_WINDOW and ENTRA_JOIN_WINDOW_SECS are not 1000 and 60"; exit 1; }
+tuned="$(helm template t "$chart" "${entra[@]}" --set entra.clientSecret.name=pact-entra --set entra.join.maxPerWindow=2500 --set entra.join.windowSecs=30)"
+grep -A1 'name: ENTRA_JOIN_MAX_PER_WINDOW' <<< "$tuned" | grep -q 'value: "2500"' \
+  && grep -A1 'name: ENTRA_JOIN_WINDOW_SECS' <<< "$tuned" | grep -q 'value: "30"' \
+  || { echo "FAIL: the Entra join limit values do not reach the pod"; exit 1; }
+echo "the Entra sign-in is off by default; on, it needs the tenant, the client and a Secret, and the client secret never appears as a value"

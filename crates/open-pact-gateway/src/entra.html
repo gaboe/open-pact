@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{title}</title>
+<style>
+  :root {{ color-scheme: light dark; --fg: #1a1a1a; --muted: #666; --bg: #fafafa; --card: #fff; --line: #e3e3e3; --accent: #1f5fbf; }}
+  @media (prefers-color-scheme: dark) {{ :root {{ --fg: #eee; --muted: #9a9a9a; --bg: #141414; --card: #1d1d1d; --line: #333; --accent: #6ea2f0; }} }}
+  body {{ margin: 0; background: var(--bg); color: var(--fg); font: 16px/1.5 system-ui, sans-serif; }}
+  main {{ max-width: 36rem; margin: 0 auto; padding: 2.5rem 1rem; }}
+  h1 {{ font-size: 1.4rem; margin: 0 0 1rem; }}
+  .muted {{ color: var(--muted); }}
+  a.button {{ display: inline-block; padding: .6rem 1.2rem; border-radius: .4rem; background: var(--accent); color: #fff; text-decoration: none; font-weight: 600; }}
+  details {{ background: var(--card); border: 1px solid var(--line); border-radius: .5rem; padding: .75rem 1rem; }}
+  pre {{ font: .85rem/1.4 ui-monospace, monospace; white-space: pre-wrap; word-break: break-all; margin: .5rem 0; }}
+  button {{ font: inherit; padding: .3rem .8rem; }}
+</style>
+<main>
+  <h1>{title}</h1>
+  {body}
+</main>
+</html>
