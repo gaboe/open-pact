@@ -192,6 +192,8 @@ struct App {
     wait: Duration,
     /// None unless the Entra sign-in at `/join` is configured.
     entra: Option<Arc<entra::Entra>>,
+    /// `INACTIVE_AFTER`, read once at start.
+    inactive_after: Option<time::Duration>,
 }
 
 struct Enforced {
@@ -203,6 +205,15 @@ struct Enforced {
     version: Option<i64>,
     /// Counts the snapshots this process has enforced; published with the snapshot in one write.
     revision: u64,
+}
+
+impl App {
+    /// Where the inactive threshold of a device comes from, under the manifest this request enforces.
+    fn rule(&self) -> devices::Rule {
+        devices::Rule {
+            inactive_after: self.inactive_after,
+        }
+    }
 }
 
 impl std::ops::Deref for App {
@@ -726,18 +737,24 @@ impl App {
         }
     }
 
-    /// A transaction on the pool, with the time it took to get a connection.
+    /// A transaction on the pool, with the time it took to get a connection. It is pinned to READ
+    /// COMMITTED, so after a row lock every statement reads what the previous holder committed.
     async fn begin(
         &self,
         site: metrics::Site,
     ) -> Result<sqlx::Transaction<'static, sqlx::Postgres>, Reply> {
-        metrics::timed(
+        let mut tx = metrics::timed(
             self.metrics(),
             |m, secs| m.db_acquire(site, secs),
             self.db.begin(),
         )
         .await
-        .map_err(internal)
+        .map_err(internal)?;
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+            .execute(&mut *tx)
+            .await
+            .map_err(internal)?;
+        Ok(tx)
     }
 
     async fn conn(&self) -> Result<sqlx::pool::PoolConnection<sqlx::Postgres>, Reply> {
@@ -909,6 +926,78 @@ async fn enforce_retention(app: App) {
             ),
             Ok(_) => {}
             Err(e) => eprintln!("retention purge: {e:#}"),
+        }
+    }
+}
+
+/// How often a server looks for devices that stopped sending claims.
+const INACTIVE_SWEEP: Duration = Duration::from_secs(60);
+
+/// Marks the devices that went inactive and sends one `inactive` event for each, through the
+/// queued exporter. A run is a loop of statements, each of which commits on its own: one selects at
+/// most `devices::SWEEP_BATCH` approved, not revoked devices registered under the manifest this
+/// gateway enforces (`file_hash`: the file manifest it runs, unless the database has an active
+/// manifest version) whose last claim, by the clock of the database, is older than their threshold,
+/// then one SQL statement locks exactly those rows and marks the ones that still pass. The next
+/// statement goes on after the last candidate of this one, so a device that was skipped does not
+/// hold the run back. The run ends with a statement that saw fewer candidates than a batch. The
+/// statements read no manifest document. A claim, a revocation or an acceptance waits for it only
+/// when it wants one of its at most `devices::SWEEP_BATCH` devices. The events of a batch go out
+/// after its commit, with the times as stored, so no failure loses a mark that was committed, and
+/// with no sink the devices are still marked.
+async fn report_inactive(
+    db: &PgPool,
+    siem: Option<&siem::Exporter>,
+    hooks: &hooks::Hooks,
+    file_hash: &str,
+) -> anyhow::Result<()> {
+    let mut after = None;
+    loop {
+        let swept = devices::mark_silent(db, hooks, file_hash, after.as_ref()).await?;
+        if let Some(exporter) = siem {
+            let invitations: Vec<String> = swept
+                .gone
+                .iter()
+                .filter_map(|device| device.invitation.clone())
+                .collect();
+            let notes = devices::invitation_notes(db, &invitations).await;
+            for device in swept.gone {
+                let note = device
+                    .invitation
+                    .as_ref()
+                    .and_then(|invitation| notes.get(invitation))
+                    .map_or("", String::as_str);
+                exporter.submit(siem::activity_event(
+                    &device.device,
+                    note,
+                    siem::Activity::Inactive,
+                    device.inactive_at,
+                    device.last_claim_at,
+                    device.state_seq,
+                ));
+            }
+        }
+        match swept.next {
+            Some(next) => after = Some(next),
+            None => return Ok(()),
+        }
+    }
+}
+
+async fn report_inactive_devices(app: App) {
+    let mut tick = tokio::time::interval(INACTIVE_SWEEP);
+    loop {
+        tick.tick().await;
+        let enforced = app.current.read().expect("manifest snapshot").clone();
+        if let Err(error) = report_inactive(
+            &app.db,
+            enforced.siem.as_ref(),
+            &app.owners.hooks(),
+            enforced.manifest.hash().as_str(),
+        )
+        .await
+        {
+            eprintln!("inactive devices: {error:#}");
         }
     }
 }
@@ -1172,10 +1261,12 @@ async fn accept_manifest(
     let owner_key = serde_json::to_value(&req.owner.key).map_err(internal)?;
     let mut tx = app.begin(metrics::Site::OtherTx).await?;
     translog::lock(&mut tx).await.map_err(internal)?;
-    let bound = devices::lock_bound(&mut tx, &req.pseudonym, current.as_str())
+    let locked = devices::lock_all(&mut tx, req.pseudonym.as_str())
         .await
-        .map_err(internal)?
-        .ok_or_else(device_denied)?;
+        .map_err(internal)?;
+    let bound = devices::bound_in(&locked, current.as_str())
+        .ok_or_else(device_denied)?
+        .clone();
     if bound.owner_key != owner_key {
         return Err(denied(vec![
             "the owner key differs from the one that enrolled this device".into(),
@@ -1312,6 +1403,52 @@ async fn log_mine(
     .into_response())
 }
 
+/// A stored claim decision of an enrolled device means the device was heard: it sets the claim
+/// time of the device by the clock of the database, with `threshold`, the inactive threshold of the
+/// manifest the claim was evaluated under, whatever the state of the enrolment. When the device was
+/// reported inactive, it also clears the mark, whatever the state of the enrolment. The result is
+/// what the `active` event carries, or None when the device was not reported inactive.
+async fn record_heard(
+    tx: &mut sqlx::PgConnection,
+    device: &Pseudonym,
+    manifest: &str,
+    threshold: Option<i64>,
+) -> anyhow::Result<Option<devices::Returned>> {
+    devices::heard(
+        tx,
+        &devices::Hearing {
+            device,
+            manifest,
+            threshold,
+        },
+    )
+    .await
+}
+
+/// Sends the `active` event after the claim committed, when the claim cleared a mark, with the times
+/// the claim stored. It is as at-most-once as every other event: a restart or a full queue can
+/// lose it, and the next transition sends again.
+async fn send_active(app: &App, device: &Pseudonym, came_back: Option<devices::Returned>) {
+    let (Some(back), Some(exporter)) = (came_back, &app.siem) else {
+        return;
+    };
+    let invitations: Vec<String> = back.invitation.iter().cloned().collect();
+    let notes = devices::invitation_notes(&app.db, &invitations).await;
+    let note = back
+        .invitation
+        .as_ref()
+        .and_then(|invitation| notes.get(invitation))
+        .map_or("", String::as_str);
+    exporter.submit(siem::activity_event(
+        device,
+        note,
+        siem::Activity::Active,
+        back.last_claim_at,
+        back.last_claim_at,
+        back.state_seq,
+    ));
+}
+
 async fn claim(
     Extension(app): Extension<App>,
     body: Result<Json<ClaimRequest>, JsonRejection>,
@@ -1341,15 +1478,20 @@ async fn claim(
     let manifest_hash = claim.manifest.as_str();
     let mut tx = app.begin(metrics::Site::ClaimTx).await?;
     clock.mark(metrics::Stage::Begin);
-    let bound = devices::lock_bound(&mut tx, &claim.device, app.manifest.hash().as_str())
+    // The first lock of the claim: every enrolment of the device in one order, as in `devices
+    // approve`, `devices revoke` and an acceptance, so none waits on another in a cycle.
+    let locked = devices::lock_all(&mut tx, claim.device.as_str())
         .await
         .map_err(internal)?;
-    let own = devices::lock(&mut tx, &claim.device, manifest_hash)
-        .await
-        .map_err(internal)?;
+    let bound = devices::bound_in(&locked, app.manifest.hash().as_str());
+    let own = devices::under(&locked, manifest_hash);
     clock.mark(metrics::Stage::Lock);
+    app.owners.hooks().hit("claim_locked").await;
     let enrolled = own.is_some();
-    let state = bound.as_ref().filter(|_| enrolled).map(|b| b.state);
+    // The invitation of the enrolment the claim is made under, captured while the enrolment is
+    // locked: an acceptance after the commit can delete the enrolment, not change this.
+    let invitation = own.and_then(|own| own.invitation.clone());
+    let state = bound.filter(|_| enrolled).map(|b| b.state);
     let mut reasons: Vec<String> = match state {
         None => vec!["device not enrolled".into()],
         Some(state) => state.denial().map(str::to_string).into_iter().collect(),
@@ -1357,7 +1499,7 @@ async fn claim(
     // A device can hold one enrolment per manifest it joined under. Only the enrolment in use
     // counts, so a claim under an older one cannot take a fresh grace clock or dodge the denial
     // of the enrolment in use.
-    if let (true, Some(bound)) = (enrolled, &bound)
+    if let (true, Some(bound)) = (enrolled, bound)
         && bound.manifest != manifest_hash
     {
         reasons.push(format!(
@@ -1370,18 +1512,28 @@ async fn claim(
             Ok(manifest) => Arc::new(manifest),
             Err(reason) => {
                 reasons.push(reason);
+                let at = OffsetDateTime::now_utc();
                 devices::record_claim(
                     &mut tx,
                     &claim.device,
                     manifest_hash,
-                    OffsetDateTime::now_utc(),
+                    at,
                     devices::ClaimResult::Denied,
                     None,
                     &reasons,
                 )
                 .await
                 .map_err(internal)?;
+                let came_back = record_heard(
+                    &mut tx,
+                    &claim.device,
+                    manifest_hash,
+                    app.rule().seconds(Some(app.manifest.as_ref())),
+                )
+                .await
+                .map_err(internal)?;
                 tx.commit().await.map_err(internal)?;
+                send_active(&app, &claim.device, came_back).await;
                 return Err(denied(reasons));
             }
         }
@@ -1501,16 +1653,28 @@ async fn claim(
         .await
         .map_err(internal)?;
     }
-    let device_note = if enrolled && !oversharing && app.siem.is_some() {
-        devices::note(&mut tx, &claim.device, manifest_hash)
-            .await
-            .map_err(internal)?
+    let came_back = if enrolled {
+        record_heard(
+            &mut tx,
+            &claim.device,
+            manifest_hash,
+            app.rule().seconds(Some(consented.as_ref())),
+        )
+        .await
+        .map_err(internal)?
     } else {
-        String::new()
+        None
     };
     clock.mark(metrics::Stage::Store);
     tx.commit().await.map_err(internal)?;
     clock.mark(metrics::Stage::Commit);
+    // The optional note is read after the commit: a failed read never undoes the decision.
+    app.owners.hooks().hit("claim_committed_before_note").await;
+    let device_note = if enrolled && !oversharing && app.siem.is_some() {
+        devices::note_of_invitation(&app.db, invitation.as_deref()).await
+    } else {
+        String::new()
+    };
     app.owners.hooks().hit("claim_committed").await;
     if enrolled
         && !oversharing
@@ -1526,6 +1690,7 @@ async fn claim(
             &controls,
         ));
     }
+    send_active(&app, &claim.device, came_back).await;
     clock.mark(metrics::Stage::Siem);
     if !reasons.is_empty() {
         return Err(denied(reasons));
@@ -2139,6 +2304,13 @@ async fn reload_manifest(app: &App) -> anyhow::Result<()> {
         return Ok(());
     }
     let mut enforced = manifests::enforced(&row.toml, &app.keys, Some(row.version))?;
+    devices::check_threshold(
+        standing::inactive_after(Some(&enforced.manifest), app.inactive_after),
+        &format!(
+            "the [schedule] of database manifest version {}",
+            row.version
+        ),
+    )?;
     enforced.siem = current.siem.clone();
     enforced.revision = current.revision + 1;
     publish_manifest(&app.db, &enforced.manifest).await?;
@@ -2149,7 +2321,8 @@ async fn reload_manifest(app: &App) -> anyhow::Result<()> {
     );
     // The owners accept a line of the new manifest's witnesses before the snapshot that asks for it.
     app.owners.add_keys(enforced.log.witnesses.keys());
-    *app.current.write().expect("manifest snapshot") = Arc::new(enforced);
+    let enforced = Arc::new(enforced);
+    *app.current.write().expect("manifest snapshot") = enforced.clone();
     app.owners.hooks().hit("reload_published").await;
     app.owners.reload_all();
     Ok(())
@@ -2194,6 +2367,15 @@ async fn serve(db: PgPool, read_connections: u32) -> anyhow::Result<()> {
         );
     }
     let auto_approve = env_flag("AUTO_APPROVE")?;
+    let inactive_after = inactive_after()?;
+    devices::check_threshold(
+        standing::inactive_after(Some(&manifest), inactive_after),
+        if inactive_after.is_some() {
+            "INACTIVE_AFTER"
+        } else {
+            "the [schedule] of the manifest"
+        },
+    )?;
     let limiter = Limiter::new(
         env_number("ENROL_MAX_FAILURES", 10)?,
         Duration::from_secs(env_number("ENROL_FAILURE_WINDOW_SECS", 600)?),
@@ -2294,10 +2476,19 @@ async fn serve(db: PgPool, read_connections: u32) -> anyhow::Result<()> {
         kek: Arc::new(kek),
         observe,
         entra,
+        inactive_after,
     };
+    // A row that migration 0015 wrote has no threshold yet: INACTIVE_AFTER, else the stored manifest
+    // of the registration it was built from, gives it one until a claim stores one.
+    let thresholded =
+        devices::set_missing_thresholds(&app.db, &app.owners.hooks(), app.rule()).await?;
+    if thresholded > 0 {
+        eprintln!("gave {thresholded} devices from an earlier version an inactive threshold");
+    }
     tokio::spawn(enforce_retention(app.clone()));
     tokio::spawn(poll_manifest(app.clone()));
     tokio::spawn(refresh_cosignatures(app.clone()));
+    tokio::spawn(report_inactive_devices(app.clone()));
     let app = router(app);
     let listener = tokio::net::TcpListener::bind(&addr).await?;
     let served = axum::serve(
@@ -2551,6 +2742,7 @@ mod tests {
             kek: Arc::new(kek),
             observe: None,
             entra: None,
+            inactive_after: None,
         }
     }
 
@@ -2908,6 +3100,2645 @@ mod tests {
         );
     }
 
+    /// The `device_state` events in the file sink, once at least `count` have arrived. The exporter
+    /// delivers on its own thread.
+    async fn sink_events(sink: &std::path::Path, count: usize) -> Vec<Value> {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let text = std::fs::read_to_string(sink).unwrap_or_default();
+                if text.ends_with('\n') && text.lines().count() >= count {
+                    return text
+                        .lines()
+                        .map(|line| serde_json::from_str(line).unwrap())
+                        .collect();
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the SIEM exporter delivers the events")
+    }
+
+    fn temporary_sink(name: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!(
+            "open-pact-{name}-{:032x}.ndjson",
+            rand::random::<u128>()
+        ))
+    }
+
+    /// The inactive threshold of the demo manifest in seconds: twice its 55 minute interval.
+    const DEMO_THRESHOLD: i64 = 6600;
+
+    /// The device claimed `age` ago: its enrolments say so, and so does its row in `device_activity`.
+    async fn set_last_claim(db: &PgPool, pseudonym: &str, age: &str, result: &str) {
+        sqlx::query(
+            "UPDATE devices SET last_claim_at = now() - $2::interval, last_result = $3 \
+             WHERE pseudonym = $1",
+        )
+        .bind(pseudonym)
+        .bind(age)
+        .bind(result)
+        .execute(db)
+        .await
+        .unwrap();
+        set_activity(db, pseudonym, age, Some(DEMO_THRESHOLD)).await;
+    }
+
+    /// The row of the device in `device_activity`: last heard `age` ago, with the threshold in
+    /// seconds, none for a manifest without an inactivity rule. A mark and a counter stay. The demo
+    /// manifest is the enforced one unless a test chose another.
+    async fn set_activity(db: &PgPool, pseudonym: &str, age: &str, threshold: Option<i64>) {
+        sqlx::query(
+            "INSERT INTO device_activity (pseudonym, last_claim_at, threshold, no_rule) \
+             VALUES ($1, now() - $2::interval, $3::bigint * interval '1 second', \
+                     $3::bigint IS NULL) \
+             ON CONFLICT (pseudonym) DO UPDATE SET last_claim_at = EXCLUDED.last_claim_at, \
+                 threshold = EXCLUDED.threshold, no_rule = EXCLUDED.no_rule",
+        )
+        .bind(pseudonym)
+        .bind(age)
+        .bind(threshold)
+        .execute(db)
+        .await
+        .unwrap();
+    }
+
+    /// The manifest the gateways enforce: a database manifest version with this hash is the active
+    /// one, as an activation makes it. Without one, the sweep of these tests runs the demo manifest
+    /// as its file manifest.
+    async fn enforce(db: &PgPool, hash: &str) {
+        sqlx::query("UPDATE manifest_versions SET active = false WHERE active")
+            .execute(db)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO manifest_versions (toml, hash, note, active) \
+             VALUES ('set by a test', $1, 'test', true)",
+        )
+        .bind(hash)
+        .execute(db)
+        .await
+        .unwrap();
+    }
+
+    /// A stored manifest version that is not the active one, as a publication leaves it.
+    async fn store_version(db: &PgPool, toml: &str) {
+        sqlx::query(
+            "INSERT INTO manifest_versions (toml, hash, note, active) VALUES ($1, $2, 'test', false)",
+        )
+        .bind(toml)
+        .bind(hash_of(toml))
+        .execute(db)
+        .await
+        .unwrap();
+    }
+
+    /// The sweep of a gateway without a pause point, running the demo manifest from its file.
+    async fn report_inactive(db: &PgPool, siem: Option<&siem::Exporter>) -> anyhow::Result<()> {
+        super::report_inactive(db, siem, &hooks::Hooks::default(), &hash_of(DEMO)).await
+    }
+
+    /// One hearing of a claim under `manifest`, committed on its own, with the demo threshold. It
+    /// locks the registrations of the device first, as the claim handler does; the tests of the
+    /// order of locks and of the note go through `/v1/claim` itself.
+    async fn hear(db: &PgPool, device: &str, manifest: &str) -> Option<devices::Returned> {
+        let mut tx = db.begin().await.unwrap();
+        devices::lock_all(&mut tx, device).await.unwrap();
+        let back = devices::heard(
+            &mut tx,
+            &devices::Hearing {
+                device: &Pseudonym::try_from(device.to_owned()).unwrap(),
+                manifest,
+                threshold: Some(DEMO_THRESHOLD),
+            },
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        back
+    }
+
+    async fn last_heard(db: &PgPool, pseudonym: &str) -> OffsetDateTime {
+        sqlx::query_scalar("SELECT last_claim_at FROM device_activity WHERE pseudonym = $1")
+            .bind(pseudonym)
+            .fetch_one(db)
+            .await
+            .unwrap()
+    }
+
+    /// The mark and the transition counter of a device. A device without a row has no mark and 0.
+    async fn activity(db: &PgPool, pseudonym: &str) -> (Option<OffsetDateTime>, i64) {
+        sqlx::query_as(
+            "SELECT inactive_reported_at, state_seq FROM device_activity WHERE pseudonym = $1",
+        )
+        .bind(pseudonym)
+        .fetch_optional(db)
+        .await
+        .unwrap()
+        .unwrap_or((None, 0))
+    }
+
+    async fn inactive_mark(db: &PgPool, pseudonym: &str) -> Option<OffsetDateTime> {
+        activity(db, pseudonym).await.0
+    }
+
+    async fn has_row(db: &PgPool, pseudonym: &str) -> bool {
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM device_activity WHERE pseudonym = $1)")
+            .bind(pseudonym)
+            .fetch_one(db)
+            .await
+            .unwrap()
+    }
+
+    /// The threshold in seconds that the row of the device holds.
+    async fn stored_threshold(db: &PgPool, pseudonym: &str) -> Option<i64> {
+        sqlx::query_scalar(
+            "SELECT extract(epoch FROM threshold)::bigint FROM device_activity WHERE pseudonym = $1",
+        )
+        .bind(pseudonym)
+        .fetch_one(db)
+        .await
+        .unwrap()
+    }
+
+    /// The `(state, state_seq)` of the `device_state` events of one device, in file order.
+    fn device_states(events: &[Value], device: &str) -> Vec<(String, i64)> {
+        events
+            .iter()
+            .map(|event| &event["open_pact"])
+            .filter(|event| event["event"] == "device_state" && event["device_pseudonym"] == device)
+            .map(|event| {
+                (
+                    event["state"].as_str().unwrap().to_owned(),
+                    event["state_seq"].as_i64().unwrap_or(-1),
+                )
+            })
+            .collect()
+    }
+
+    /// Waits until the exporter has written everything it is going to write, then reads the sink.
+    async fn settled_events(sink: &std::path::Path, at_least: usize) -> Vec<Value> {
+        let _ = sink_events(sink, at_least).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let sent = sink_events(sink, at_least).await;
+        let _ = std::fs::remove_file(sink);
+        sent
+    }
+
+    async fn set_last_claim_of(db: &PgPool, pseudonym: &str, manifest: &str, age: &str) {
+        sqlx::query(
+            "UPDATE devices SET last_claim_at = now() - $3::interval, last_result = 'accepted' \
+             WHERE pseudonym = $1 AND manifest_hash = $2",
+        )
+        .bind(pseudonym)
+        .bind(manifest)
+        .bind(age)
+        .execute(db)
+        .await
+        .unwrap();
+        set_activity(db, pseudonym, age, Some(DEMO_THRESHOLD)).await;
+    }
+
+    fn id(n: u8) -> String {
+        format!("pseudonym:{}", hex::encode([n; 32]))
+    }
+
+    fn demo_without_schedule() -> String {
+        let without_schedule = DEMO.replace(
+            "[schedule]\nmode = \"vpn\"\nvpn_probe = \"10.0.0.1:443\"\nvpn_probe_name = \"vpn.example.org\"\ninterval = \"55m\"\n",
+            "",
+        );
+        assert!(!without_schedule.contains("[schedule]"));
+        without_schedule
+    }
+
+    /// A device that has been silent for longer than its threshold gets one `inactive` event, even
+    /// when two sweeps run at once. The threshold is the one its row holds: 110 minutes. The times
+    /// of the event are the times the database stores.
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL"]
+    async fn a_silent_device_is_reported_inactive_once_by_concurrent_sweeps() {
+        let db = testdb::fresh().await;
+        let manifest = Manifest::parse(DEMO.as_bytes()).unwrap();
+        let sink = temporary_sink("inactive-once");
+        let exporter = siem::Exporter::file_for_test(sink.clone());
+        let device = id(3);
+        testdb::enrolled_device(&db, &device, manifest.hash().as_str()).await;
+        set_last_claim(&db, &device, "10 hours", "accepted").await;
+        let last = last_heard(&db, &device).await;
+
+        let (first, second) = tokio::join!(
+            report_inactive(&db, Some(&exporter)),
+            report_inactive(&db, Some(&exporter)),
+        );
+        first.unwrap();
+        second.unwrap();
+        report_inactive(&db, Some(&exporter)).await.unwrap();
+
+        let sent = settled_events(&sink, 1).await;
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        let event = &sent[0]["open_pact"];
+        assert_eq!(event["event"], "device_state");
+        assert_eq!(event["state"], "inactive");
+        assert_eq!(event["state_seq"], 1);
+        assert_eq!(event["device_pseudonym"], device.as_str());
+        assert!(event.get("log_index").is_none());
+        // The export carries the times the database stores, read back here.
+        let marked = inactive_mark(&db, &device).await.unwrap();
+        assert_eq!(
+            event["last_claim_at"],
+            open_pact_core::timestamp::rfc3339_auto(last)
+        );
+        assert_eq!(
+            event["time"],
+            open_pact_core::timestamp::rfc3339_auto(marked)
+        );
+    }
+
+    /// A device that never claimed has no row. One that claimed a minute ago, and one whose manifest
+    /// has no inactivity rule (no threshold in its row), are not reported however long they are
+    /// silent. A silent device with a threshold is, and it is marked even when no sink is
+    /// configured.
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL"]
+    async fn only_a_silent_device_with_a_threshold_is_reported() {
+        let db = testdb::fresh().await;
+        let manifest = Manifest::parse(DEMO.as_bytes()).unwrap();
+        let hash = manifest.hash().as_str();
+        let sink = temporary_sink("inactive-none");
+        let exporter = siem::Exporter::file_for_test(sink.clone());
+        testdb::enrolled_device(&db, &id(1), hash).await;
+        testdb::enrolled_device(&db, &id(4), hash).await;
+        set_last_claim(&db, &id(4), "1 minute", "accepted").await;
+        testdb::enrolled_device(&db, &id(5), hash).await;
+        set_last_claim(&db, &id(5), "10 hours", "accepted").await;
+        testdb::enrolled_device(&db, &id(6), hash).await;
+        set_activity(&db, &id(6), "10 hours", None).await;
+
+        report_inactive(&db, Some(&exporter)).await.unwrap();
+        assert!(
+            !has_row(&db, &id(1)).await,
+            "a device that never claimed has no row"
+        );
+        assert!(inactive_mark(&db, &id(5)).await.is_some());
+        for n in [1, 4, 6] {
+            assert!(inactive_mark(&db, &id(n)).await.is_none(), "device {n}");
+        }
+        let sent = settled_events(&sink, 1).await;
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0]["open_pact"]["device_pseudonym"], id(5).as_str());
+
+        // With no sink the silent device is marked all the same.
+        testdb::enrolled_device(&db, &id(7), hash).await;
+        set_last_claim(&db, &id(7), "10 hours", "accepted").await;
+        report_inactive(&db, None).await.unwrap();
+        assert!(inactive_mark(&db, &id(7)).await.is_some());
+    }
+
+    /// The threshold is stored with each claim, from the manifest the claim was evaluated under, so
+    /// a later change of the manifest the gateway reads (a file that an upgrade replaces) does not
+    /// change what the sweep does for a device that has not claimed since. A manifest without a rule
+    /// stores none, and its device is never reported.
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL"]
+    async fn a_claim_stores_the_threshold_of_its_manifest_and_a_file_change_keeps_it() {
+        let plain = demo_without_schedule();
+        let (app, db) = test_app_configured(&plain, 100, 100, 10, false, None).await;
+        let plain_manifest = Manifest::parse(plain.as_bytes()).unwrap();
+        let (key, _) = enrolled_claim(&app, &db, &plain).await;
+        let device = Pseudonym::of(&PublicKey::from(&key));
+        let claim = fresh_claim(&app, &key, &plain_manifest).await;
+        let (status, body) = send_claim(&app, &key, &claim, None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(stored_threshold(&db, device.as_str()).await, None);
+        let no_rule: bool =
+            sqlx::query_scalar("SELECT no_rule FROM device_activity WHERE pseudonym = $1")
+                .bind(device.as_str())
+                .fetch_one(&db)
+                .await
+                .unwrap();
+        assert!(
+            no_rule,
+            "the claim was evaluated under a manifest without a rule"
+        );
+
+        // The device is silent for ten hours and the gateways now enforce a threshold for its
+        // manifest. The row says the claim had no rule, so nothing is reported.
+        enforce(&db, plain_manifest.hash().as_str()).await;
+        sqlx::query("UPDATE device_activity SET last_claim_at = now() - interval '10 hours'")
+            .execute(&db)
+            .await
+            .unwrap();
+        report_inactive(&db, None).await.unwrap();
+        assert!(inactive_mark(&db, device.as_str()).await.is_none());
+
+        // The reverse: a row with a threshold keeps it when the gateways enforce a manifest without one.
+        enforce(&db, plain_manifest.hash().as_str()).await;
+        sqlx::query(
+            "UPDATE device_activity SET threshold = interval '110 minutes', no_rule = false",
+        )
+        .execute(&db)
+        .await
+        .unwrap();
+        report_inactive(&db, None).await.unwrap();
+        assert!(inactive_mark(&db, device.as_str()).await.is_some());
+
+        // The next claim stores the threshold of the manifest it is evaluated under: INACTIVE_AFTER
+        // wins over the schedule, as everywhere.
+        let rule = devices::Rule {
+            inactive_after: Some(time::Duration::hours(25)),
+        };
+        assert_eq!(rule.seconds(Some(&plain_manifest)), Some(25 * 3600));
+        let demo = Manifest::parse(DEMO.as_bytes()).unwrap();
+        assert_eq!(rule.seconds(Some(&demo)), Some(25 * 3600));
+        let rule = devices::Rule {
+            inactive_after: None,
+        };
+        assert_eq!(rule.seconds(Some(&demo)), Some(DEMO_THRESHOLD));
+        assert_eq!(rule.seconds(Some(&plain_manifest)), None);
+    }
+
+    /// A device that was reported inactive sends a claim: the gateway clears the mark with it and
+    /// sends one `active` event after the `inactive` one. A second claim sends nothing more. The
+    /// events carry the device's counter, 1 and 2, and the times the database stores.
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL"]
+    async fn a_claim_after_the_silence_sends_the_active_event_and_clears_the_mark() {
+        let sink = temporary_sink("active-again");
+        let exporter = siem::Exporter::file_for_test(sink.clone());
+        let (app, db) =
+            test_app_configured(DEMO, 100, 100, 10, false, Some(exporter.clone())).await;
+        let manifest = Manifest::parse(DEMO.as_bytes()).unwrap();
+        let (key, _) = enrolled_claim(&app, &db, DEMO).await;
+        let device = Pseudonym::of(&PublicKey::from(&key));
+        set_last_claim(&db, device.as_str(), "10 hours", "accepted").await;
+        report_inactive(&db, Some(&exporter)).await.unwrap();
+        assert!(inactive_mark(&db, device.as_str()).await.is_some());
+
+        let claim = fresh_claim(&app, &key, &manifest).await;
+        let (status, body) = send_claim(&app, &key, &claim, None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(inactive_mark(&db, device.as_str()).await.is_none());
+        let stored = last_heard(&db, device.as_str()).await;
+        assert_eq!(
+            stored_threshold(&db, device.as_str()).await,
+            Some(DEMO_THRESHOLD)
+        );
+        let again = fresh_claim(&app, &key, &manifest).await;
+        let (status, body) = send_claim(&app, &key, &again, None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+
+        // Two device_state events and the two claim events: the claim events have no `event`.
+        let sent = settled_events(&sink, 4).await;
+        assert_eq!(sent.len(), 4, "{sent:?}");
+        assert_eq!(
+            device_states(&sent, device.as_str()),
+            [("inactive".to_owned(), 1), ("active".to_owned(), 2)]
+        );
+        let active = sent
+            .iter()
+            .map(|event| &event["open_pact"])
+            .find(|event| event["state"] == "active")
+            .unwrap();
+        assert!(active.get("log_index").is_none());
+        assert_eq!(active["last_claim_at"], active["time"]);
+        // The first claim after the silence stored this time. The second claim moved it on.
+        let first_return = open_pact_core::timestamp::rfc3339_auto(stored);
+        assert!(
+            active["time"].as_str().unwrap() <= first_return.as_str(),
+            "{} {first_return}",
+            active["time"]
+        );
+    }
+
+    /// Each silence and each return moves the counter of the device by one, so the SIEM can order
+    /// the events of a device by it.
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL"]
+    async fn the_counter_of_a_device_grows_with_each_transition() {
+        let sink = temporary_sink("state-seq");
+        let exporter = siem::Exporter::file_for_test(sink.clone());
+        let (app, db) =
+            test_app_configured(DEMO, 100, 100, 10, false, Some(exporter.clone())).await;
+        let manifest = Manifest::parse(DEMO.as_bytes()).unwrap();
+        let (key, _) = enrolled_claim(&app, &db, DEMO).await;
+        let device = Pseudonym::of(&PublicKey::from(&key));
+        for _ in 0..2 {
+            set_last_claim(&db, device.as_str(), "10 hours", "accepted").await;
+            report_inactive(&db, Some(&exporter)).await.unwrap();
+            let claim = fresh_claim(&app, &key, &manifest).await;
+            let (status, body) = send_claim(&app, &key, &claim, None).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+        }
+        assert_eq!(activity(&db, device.as_str()).await, (None, 4));
+        let sent = settled_events(&sink, 6).await;
+        assert_eq!(
+            device_states(&sent, device.as_str()),
+            [
+                ("inactive".to_owned(), 1),
+                ("active".to_owned(), 2),
+                ("inactive".to_owned(), 3),
+                ("active".to_owned(), 4),
+            ]
+        );
+    }
+
+    /// A device that was reported inactive and then sends a claim that the gateway denies, here
+    /// because the grace of a failing control ended, is no longer inactive: its standing in the list
+    /// is non_compliant, so the SIEM gets `active` too.
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL"]
+    async fn a_denied_claim_after_the_silence_sends_the_active_event() {
+        let sink = temporary_sink("active-denied");
+        let exporter = siem::Exporter::file_for_test(sink.clone());
+        let (app, db) =
+            test_app_configured(DEMO, 100, 100, 10, false, Some(exporter.clone())).await;
+        let owned = device_on(&db, DEMO).await;
+        let short_password = |claim: &mut Claim| {
+            claim.results.insert("password_min_length".into(), 5.into());
+        };
+        let mut claim = claim_under(&app, &owned.device, DEMO).await;
+        short_password(&mut claim);
+        let (status, body) = send_claim(&app, &owned.device, &claim, Some(DEMO)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        end_graces(&db).await;
+        set_last_claim(
+            &db,
+            owned.pseudonym.as_str(),
+            "10 hours",
+            "accepted_with_warnings",
+        )
+        .await;
+        report_inactive(&db, Some(&exporter)).await.unwrap();
+        assert!(inactive_mark(&db, owned.pseudonym.as_str()).await.is_some());
+
+        let mut claim = claim_under(&app, &owned.device, DEMO).await;
+        short_password(&mut claim);
+        let (status, body) = send_claim(&app, &owned.device, &claim, Some(DEMO)).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert_eq!(activity(&db, owned.pseudonym.as_str()).await, (None, 2));
+        let sent = settled_events(&sink, 4).await;
+        assert_eq!(
+            device_states(&sent, owned.pseudonym.as_str()),
+            [("inactive".to_owned(), 1), ("active".to_owned(), 2)]
+        );
+    }
+
+    /// The claim that the gateway refuses because it was made under a manifest the gateway cannot
+    /// check is a stored decision too. It ends the silence of an approved device.
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL"]
+    async fn a_refused_manifest_after_the_silence_sends_the_active_event() {
+        let sink = temporary_sink("active-refused");
+        let exporter = siem::Exporter::file_for_test(sink.clone());
+        let (app, db) =
+            test_app_configured(DEMO, 100, 100, 10, false, Some(exporter.clone())).await;
+        let a = manifest_a();
+        let owned = device_on(&db, &a).await;
+        let claim = claim_under(&app, &owned.device, &a).await;
+        let (status, body) = send_claim(&app, &owned.device, &claim, Some(&a)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        set_last_claim(&db, owned.pseudonym.as_str(), "10 hours", "accepted").await;
+        enforce(&db, &hash_of(&a)).await;
+        report_inactive(&db, Some(&exporter)).await.unwrap();
+        assert!(inactive_mark(&db, owned.pseudonym.as_str()).await.is_some());
+
+        let claim = claim_under(&app, &owned.device, &a).await;
+        let (status, body) = send_claim(&app, &owned.device, &claim, None).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert!(
+            body["reasons"]
+                .to_string()
+                .contains("open-pact-client accept"),
+            "{body}"
+        );
+        assert_eq!(activity(&db, owned.pseudonym.as_str()).await, (None, 2));
+        let sent = settled_events(&sink, 3).await;
+        assert_eq!(
+            device_states(&sent, owned.pseudonym.as_str()),
+            [("inactive".to_owned(), 1), ("active".to_owned(), 2)]
+        );
+    }
+
+    /// A revocation keeps the row, the mark and the counter of the device. The next claim of the
+    /// revoked device is denied, and the gateway stored it, so it clears the mark and sends the
+    /// `active` event. A revoked device is not reported again, however long it is silent.
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL"]
+    async fn a_revoked_device_that_claims_is_heard_and_never_reported_again() {
+        let sink = temporary_sink("active-revoked");
+        let exporter = siem::Exporter::file_for_test(sink.clone());
+        let (app, db) =
+            test_app_configured(DEMO, 100, 100, 10, false, Some(exporter.clone())).await;
+        let manifest = Manifest::parse(DEMO.as_bytes()).unwrap();
+        let (key, _) = enrolled_claim(&app, &db, DEMO).await;
+        let device = Pseudonym::of(&PublicKey::from(&key));
+        set_last_claim(&db, device.as_str(), "10 hours", "accepted").await;
+        report_inactive(&db, Some(&exporter)).await.unwrap();
+        devices::apply(&db, device.as_str(), Action::Revoke)
+            .await
+            .unwrap();
+        let (mark, seq) = activity(&db, device.as_str()).await;
+        assert!(mark.is_some());
+        assert_eq!(seq, 1);
+
+        let claim = fresh_claim(&app, &key, &manifest).await;
+        let (status, _) = send_claim(&app, &key, &claim, None).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(activity(&db, device.as_str()).await, (None, 2));
+        assert!(
+            last_heard_age_of(&db, device.as_str(), 0).await,
+            "the denied claim was heard"
+        );
+        set_last_claim(&db, device.as_str(), "10 hours", "accepted").await;
+        report_inactive(&db, Some(&exporter)).await.unwrap();
+        assert_eq!(
+            activity(&db, device.as_str()).await,
+            (None, 2),
+            "a revoked device is never reported"
+        );
+        let sent = settled_events(&sink, 3).await;
+        assert_eq!(
+            device_states(&sent, device.as_str()),
+            [("inactive".to_owned(), 1), ("active".to_owned(), 2)]
+        );
+    }
+
+    /// The version of the row of the device in `device_activity`: it changes with every write.
+    async fn row_version(db: &PgPool, pseudonym: &str) -> String {
+        sqlx::query_scalar("SELECT xmin::text FROM device_activity WHERE pseudonym = $1")
+            .bind(pseudonym)
+            .fetch_one(db)
+            .await
+            .unwrap()
+    }
+
+    /// A device that claimed while it was pending has its row from that claim, with the claim time
+    /// and the threshold of the manifest the claim was evaluated under. It is not reported while it
+    /// is pending, however long it is silent. An approval writes nothing to `device_activity`: the
+    /// sweep reads the registration, so the device is watched from its old claim at once.
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL"]
+    async fn an_approval_after_a_pending_claim_needs_no_write_to_the_row() {
+        let sink = temporary_sink("approve-after-pending");
+        let exporter = siem::Exporter::file_for_test(sink.clone());
+        let (app, db) =
+            test_app_configured(DEMO, 100, 100, 10, false, Some(exporter.clone())).await;
+        let manifest = Manifest::parse(DEMO.as_bytes()).unwrap();
+        let key = open_pact_core::dev_key::generate();
+        let device = Pseudonym::of(&PublicKey::from(&key));
+        testdb::device_in_state(&db, device.as_str(), manifest.hash().as_str(), "pending").await;
+        let claim = fresh_claim(&app, &key, &manifest).await;
+        let (status, _) = send_claim(&app, &key, &claim, None).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert!(last_heard_age_of(&db, device.as_str(), 0).await);
+        assert_eq!(
+            stored_threshold(&db, device.as_str()).await,
+            Some(DEMO_THRESHOLD)
+        );
+
+        enforce(&db, manifest.hash().as_str()).await;
+        sqlx::query("UPDATE device_activity SET last_claim_at = now() - interval '10 hours'")
+            .execute(&db)
+            .await
+            .unwrap();
+        report_inactive(&db, Some(&exporter)).await.unwrap();
+        assert_eq!(
+            activity(&db, device.as_str()).await,
+            (None, 0),
+            "a pending device is not reported"
+        );
+
+        let before = row_version(&db, device.as_str()).await;
+        devices::apply(&db, device.as_str(), Action::Approve)
+            .await
+            .unwrap();
+        assert_eq!(
+            row_version(&db, device.as_str()).await,
+            before,
+            "an approval does not write the row"
+        );
+        report_inactive(&db, Some(&exporter)).await.unwrap();
+        let sent = settled_events(&sink, 2).await;
+        assert_eq!(
+            device_states(&sent, device.as_str()),
+            [("inactive".to_owned(), 1)]
+        );
+    }
+
+    /// The transaction that makes a manifest version active moves the sweep with it: a device whose
+    /// registration under the new manifest is pending is not reported, one whose registration is
+    /// approved is. The counter of the device never repeats a value.
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL"]
+    async fn a_manifest_activation_moves_the_sweep_and_the_counter_never_repeats() {
+        let sink = temporary_sink("switch-pending");
+        let exporter = siem::Exporter::file_for_test(sink.clone());
+        let db = testdb::fresh().await;
+        let keys = Keys::load_or_create(&db, &SealingKey::new(&TEST_KEK))
+            .await
+            .unwrap();
+        let (a, b) = (manifest_a(), manifest_a_with_retention("3mo"));
+        let owned = device_on(&db, &a).await;
+        another_enrolment(&db, &owned, &hash_of(&a), &b, 0).await;
+        let device = owned.pseudonym.as_str();
+        sqlx::query(
+            "UPDATE devices SET state = 'pending' WHERE pseudonym = $1 AND manifest_hash = $2",
+        )
+        .bind(device)
+        .bind(hash_of(&b))
+        .execute(&db)
+        .await
+        .unwrap();
+        set_last_claim_of(&db, device, &hash_of(&a), "10 hours").await;
+
+        manifests::set_for_test(&db, &keys, &a).await;
+        report_inactive(&db, Some(&exporter)).await.unwrap();
+        assert_eq!(activity(&db, device).await.1, 1, "reported inactive");
+
+        manifests::set_for_test(&db, &keys, &b).await;
+        let (mark, seq) = activity(&db, device).await;
+        assert!(mark.is_some() && seq == 1, "the activation keeps the mark");
+
+        // The device is heard under A: the claim clears the mark with the next number. B is
+        // enforced and its registration is pending, so the silence that follows is not reported.
+        let back = hear(&db, device, &hash_of(&a)).await;
+        assert_eq!(back.map(|returned| returned.state_seq), Some(2));
+        sqlx::query("UPDATE device_activity SET last_claim_at = now() - interval '10 hours'")
+            .execute(&db)
+            .await
+            .unwrap();
+        report_inactive(&db, Some(&exporter)).await.unwrap();
+        assert_eq!(activity(&db, device).await, (None, 2));
+
+        // A is enforced again: its registration is approved, so the device is reported, and the
+        // counter continues from where it stopped.
+        manifests::set_for_test(&db, &keys, &a).await;
+        report_inactive(&db, Some(&exporter)).await.unwrap();
+        let sent = settled_events(&sink, 2).await;
+        assert_eq!(
+            device_states(&sent, device),
+            [("inactive".to_owned(), 1), ("inactive".to_owned(), 3)]
+        );
+    }
+
+    /// The gateway still enforces the old manifest in memory when the database makes a new version
+    /// active: a claim that runs then is judged under the old one, approved. The claim clears the
+    /// mark it found and sends `active`, and the device is not reported again while its
+    /// registration under the new enforced manifest is pending.
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL"]
+    async fn a_claim_under_the_old_snapshot_after_an_activation_clears_the_mark() {
+        let sink = temporary_sink("old-snapshot");
+        let exporter = siem::Exporter::file_for_test(sink.clone());
+        let (app, db) =
+            test_app_configured(DEMO, 100, 100, 10, false, Some(exporter.clone())).await;
+        let manifest = Manifest::parse(DEMO.as_bytes()).unwrap();
+        let b = manifest_a_with_retention("3mo");
+        let owned = device_on(&db, DEMO).await;
+        another_enrolment(&db, &owned, &hash_of(DEMO), &b, 0).await;
+        let device = owned.pseudonym.as_str();
+        sqlx::query(
+            "UPDATE devices SET state = 'pending' WHERE pseudonym = $1 AND manifest_hash = $2",
+        )
+        .bind(device)
+        .bind(hash_of(&b))
+        .execute(&db)
+        .await
+        .unwrap();
+        set_last_claim_of(&db, device, &hash_of(DEMO), "10 hours").await;
+        report_inactive(&db, Some(&exporter)).await.unwrap();
+        assert_eq!(activity(&db, device).await.1, 1);
+
+        let keys = Keys::load_or_create(&db, &SealingKey::new(&TEST_KEK))
+            .await
+            .unwrap();
+        manifests::set_for_test(&db, &keys, &b).await;
+
+        let claim = fresh_claim(&app, &owned.device, &manifest).await;
+        let (status, body) = send_claim(&app, &owned.device, &claim, None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(activity(&db, device).await, (None, 2));
+        sqlx::query("UPDATE device_activity SET last_claim_at = now() - interval '10 hours'")
+            .execute(&db)
+            .await
+            .unwrap();
+        report_inactive(&db, Some(&exporter)).await.unwrap();
+        assert_eq!(
+            activity(&db, device).await,
+            (None, 2),
+            "B is enforced and its registration is pending: not reported"
+        );
+        let sent = settled_events(&sink, 2).await;
+        assert_eq!(
+            device_states(&sent, device),
+            [("inactive".to_owned(), 1), ("active".to_owned(), 2)]
+        );
+    }
+
+    /// Each gateway sweeps by the manifest it enforces: the active database manifest version when
+    /// there is one, else the file manifest it runs. During a rolling update between two file
+    /// manifests each pod sweeps its own, and an activation moves every pod to the new version. The
+    /// registrations under the manifest decide, and nothing else keeps a copy of it.
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL"]
+    async fn a_gateway_sweeps_by_its_file_manifest_until_the_database_activates_one() {
+        let db = testdb::fresh().await;
+        let (a, b, c) = (
+            manifest_a(),
+            manifest_a_with_retention("3mo"),
+            manifest_a_with_retention("12mo"),
+        );
+        let on_a = device_on(&db, &a).await;
+        let on_b = device_on(&db, &b).await;
+        let on_c = device_on(&db, &c).await;
+        for owned in [&on_a, &on_b, &on_c] {
+            set_activity(
+                &db,
+                owned.pseudonym.as_str(),
+                "10 hours",
+                Some(DEMO_THRESHOLD),
+            )
+            .await;
+        }
+        let sweep = |file: String| {
+            let db = db.clone();
+            async move {
+                super::report_inactive(&db, None, &hooks::Hooks::default(), &file)
+                    .await
+                    .unwrap();
+            }
+        };
+        let marked = |owned: &Owned| {
+            let (db, device) = (db.clone(), owned.pseudonym.as_str().to_owned());
+            async move { inactive_mark(&db, &device).await.is_some() }
+        };
+
+        // No database version: the pod that runs the file manifest A reports the devices under A.
+        sweep(hash_of(&a)).await;
+        assert!(marked(&on_a).await);
+        assert!(!marked(&on_b).await && !marked(&on_c).await);
+        // The pod that already runs the file manifest B reports the devices under B.
+        sweep(hash_of(&b)).await;
+        assert!(marked(&on_b).await);
+        assert!(!marked(&on_c).await);
+
+        // The database activates C: every pod follows it, whatever its file says. A device under A
+        // that went silent meanwhile is no longer the business of the pod that runs A.
+        let on_a_late = device_on(&db, &a).await;
+        set_activity(
+            &db,
+            on_a_late.pseudonym.as_str(),
+            "10 hours",
+            Some(DEMO_THRESHOLD),
+        )
+        .await;
+        enforce(&db, &hash_of(&c)).await;
+        sweep(hash_of(&a)).await;
+        assert!(marked(&on_c).await);
+        assert!(!marked(&on_a_late).await);
+    }
+
+    /// A row that migration 0015 wrote holds no threshold: the sweep leaves it alone, and the first
+    /// start that can name one gives it that threshold, once. `INACTIVE_AFTER` names it for every row;
+    /// a start without it and without the stored manifest of the registration names none. A row that
+    /// a claim gave a threshold, and a row whose manifest has no inactivity rule, stay as they are.
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL"]
+    async fn a_row_without_a_threshold_takes_the_one_of_the_first_start_that_has_it() {
+        let db = testdb::fresh().await;
+        let hash = hash_of(DEMO);
+        for n in 1..=4 {
+            testdb::enrolled_device(&db, &id(n), &hash).await;
+        }
+        for (n, age) in [(1, "10 hours"), (2, "1 hour")] {
+            sqlx::query(
+                "INSERT INTO device_activity (pseudonym, last_claim_at, threshold_manifest) \
+                 VALUES ($1, now() - $2::interval, $3)",
+            )
+            .bind(id(n))
+            .bind(age)
+            .bind(&hash)
+            .execute(&db)
+            .await
+            .unwrap();
+        }
+        set_activity(&db, &id(3), "10 hours", None).await;
+        set_activity(&db, &id(4), "10 hours", Some(3 * 3600)).await;
+        report_inactive(&db, None).await.unwrap();
+        for n in [1, 2, 3] {
+            assert_eq!(
+                activity(&db, &id(n)).await,
+                (None, 0),
+                "no threshold: device {n}"
+            );
+        }
+        assert!(
+            inactive_mark(&db, &id(4)).await.is_some(),
+            "its own threshold"
+        );
+
+        // A start without INACTIVE_AFTER, whose manifest file has the hash of the registrations of
+        // the rows while the database stores no version of it, changes nothing: only a stored
+        // version names a threshold.
+        assert_eq!(
+            devices::set_missing_thresholds(
+                &db,
+                &hooks::Hooks::default(),
+                devices::Rule::default()
+            )
+            .await
+            .unwrap(),
+            0
+        );
+        assert_eq!(stored_threshold(&db, &id(1)).await, None);
+        report_inactive(&db, None).await.unwrap();
+        assert_eq!(activity(&db, &id(1)).await, (None, 0));
+
+        // A start with five hours: the device silent for ten is marked, the one silent for one is not.
+        let five = devices::Rule {
+            inactive_after: Some(time::Duration::hours(5)),
+        };
+        assert_eq!(
+            devices::set_missing_thresholds(&db, &hooks::Hooks::default(), five)
+                .await
+                .unwrap(),
+            2
+        );
+        assert_eq!(stored_threshold(&db, &id(1)).await, Some(5 * 3600));
+        assert_eq!(stored_threshold(&db, &id(3)).await, None, "no rule stays");
+        assert_eq!(stored_threshold(&db, &id(4)).await, Some(3 * 3600));
+        let seven = devices::Rule {
+            inactive_after: Some(time::Duration::hours(7)),
+        };
+        assert_eq!(
+            devices::set_missing_thresholds(&db, &hooks::Hooks::default(), seven)
+                .await
+                .unwrap(),
+            0,
+            "a second start finds nothing to give"
+        );
+        report_inactive(&db, None).await.unwrap();
+        assert_eq!(activity(&db, &id(1)).await.1, 1);
+        assert_eq!(activity(&db, &id(2)).await, (None, 0));
+        assert_eq!(activity(&db, &id(3)).await, (None, 0));
+    }
+
+    /// A device claimed under manifest A (a 24 hour interval, so 48 hours) and also holds a
+    /// registration under B (a 1 hour interval, so 2 hours), which the gateway enforces now. Its row
+    /// was built from the registration of its newest time, the one under A: without
+    /// `INACTIVE_AFTER` it keeps 48 hours while A is stored, so the first sweep does not report it
+    /// after ten hours; a device whose row came from B takes 2 hours; a device whose manifest is
+    /// stored nowhere keeps no threshold. `INACTIVE_AFTER` wins for all of them.
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL and LOG_ORIGIN"]
+    async fn a_row_takes_the_threshold_of_the_stored_manifest_of_its_registration() {
+        let db = testdb::fresh().await;
+        let keys = Keys::load_or_create(&db, &SealingKey::new(&TEST_KEK))
+            .await
+            .unwrap();
+        let long = DEMO.replacen("interval = \"55m\"", "interval = \"24h\"", 1);
+        let short = DEMO.replacen("interval = \"55m\"", "interval = \"1h\"", 1);
+        manifests::set_for_test(&db, &keys, &long).await;
+        manifests::set_for_test(&db, &keys, &short).await;
+        let (long_hash, short_hash) = (hash_of(&long), hash_of(&short));
+        let unknown = format!("sha256:{}", "cd".repeat(32));
+        // Device 1: enrolled under B 20 hours ago, under A 15 hours ago, claimed under A 10 hours
+        // ago. Device 2: claimed under B. Device 3: its only registration is stored nowhere.
+        for (n, hash, enrolled, claimed) in [
+            (1, &long_hash, "15 hours", Some("10 hours")),
+            (1, &short_hash, "20 hours", None),
+            (2, &short_hash, "15 hours", Some("10 hours")),
+            (3, &unknown, "15 hours", Some("10 hours")),
+        ] {
+            testdb::enrolled_device(&db, &id(n), hash).await;
+            sqlx::query(
+                "UPDATE devices SET enrolled_at = now() - $3::interval, \
+                 last_claim_at = now() - $4::interval WHERE pseudonym = $1 AND manifest_hash = $2",
+            )
+            .bind(id(n))
+            .bind(hash)
+            .bind(enrolled)
+            .bind(claimed)
+            .execute(&db)
+            .await
+            .unwrap();
+        }
+        // The rows as the migration builds them: device 1 from its registration under A (the
+        // newest time), the others from their only registration.
+        for (n, hash) in [(1, &long_hash), (2, &short_hash), (3, &unknown)] {
+            sqlx::query(
+                "INSERT INTO device_activity (pseudonym, last_claim_at, threshold_manifest) \
+                 VALUES ($1, now() - interval '10 hours', $2)",
+            )
+            .bind(id(n))
+            .bind(hash)
+            .execute(&db)
+            .await
+            .unwrap();
+        }
+        assert_eq!(
+            devices::set_missing_thresholds(
+                &db,
+                &hooks::Hooks::default(),
+                devices::Rule::default()
+            )
+            .await
+            .unwrap(),
+            2
+        );
+        assert_eq!(stored_threshold(&db, &id(1)).await, Some(48 * 3600));
+        assert_eq!(stored_threshold(&db, &id(2)).await, Some(2 * 3600));
+        assert_eq!(stored_threshold(&db, &id(3)).await, None);
+        // The enforced manifest is B, the active stored version.
+        super::report_inactive(&db, None, &hooks::Hooks::default(), &short_hash)
+            .await
+            .unwrap();
+        assert_eq!(
+            activity(&db, &id(1)).await,
+            (None, 0),
+            "48 hours: not silent yet"
+        );
+        assert_eq!(activity(&db, &id(2)).await.1, 1, "2 hours: silent");
+
+        sqlx::query(
+            "UPDATE device_activity SET threshold = NULL, inactive_reported_at = NULL, state_seq = 0",
+        )
+        .execute(&db)
+        .await
+        .unwrap();
+        let three = devices::Rule {
+            inactive_after: Some(time::Duration::hours(3)),
+        };
+        assert_eq!(
+            devices::set_missing_thresholds(&db, &hooks::Hooks::default(), three)
+                .await
+                .unwrap(),
+            3
+        );
+        for n in 1..=3 {
+            assert_eq!(
+                stored_threshold(&db, &id(n)).await,
+                Some(3 * 3600),
+                "device {n}"
+            );
+        }
+    }
+
+    /// A row that migration 0015 built from registration A, which has no inactivity rule, keeps no
+    /// threshold for good: the device accepts manifest B (2 hours) afterwards and sends no claim, and
+    /// the next start still reads A, the hash that the migration stored, not the hash that the
+    /// acceptance wrote into the registration.
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL and LOG_ORIGIN"]
+    async fn an_acceptance_after_the_migration_does_not_change_the_source_of_a_threshold() {
+        let db = testdb::fresh().await;
+        let keys = Keys::load_or_create(&db, &SealingKey::new(&TEST_KEK))
+            .await
+            .unwrap();
+        let plain = demo_without_schedule();
+        let short = DEMO.replacen("interval = \"55m\"", "interval = \"1h\"", 1);
+        manifests::set_for_test(&db, &keys, &plain).await;
+        manifests::set_for_test(&db, &keys, &short).await;
+        let (plain_hash, short_hash) = (hash_of(&plain), hash_of(&short));
+        testdb::enrolled_device(&db, &id(1), &plain_hash).await;
+        sqlx::query(
+            "INSERT INTO device_activity (pseudonym, last_claim_at, threshold_manifest) \
+             VALUES ($1, now() - interval '10 hours', $2)",
+        )
+        .bind(id(1))
+        .bind(&plain_hash)
+        .execute(&db)
+        .await
+        .unwrap();
+        assert_eq!(
+            devices::set_missing_thresholds(
+                &db,
+                &hooks::Hooks::default(),
+                devices::Rule::default()
+            )
+            .await
+            .unwrap(),
+            0
+        );
+        assert_eq!(stored_threshold(&db, &id(1)).await, None);
+
+        // The acceptance moves the registration to B and stores the signature of the device.
+        sqlx::query(
+            "UPDATE devices SET manifest_hash = $2, accept_device_signature = 'signature' \
+             WHERE pseudonym = $1",
+        )
+        .bind(id(1))
+        .bind(&short_hash)
+        .execute(&db)
+        .await
+        .unwrap();
+        assert_eq!(
+            devices::set_missing_thresholds(
+                &db,
+                &hooks::Hooks::default(),
+                devices::Rule::default()
+            )
+            .await
+            .unwrap(),
+            0
+        );
+        assert_eq!(stored_threshold(&db, &id(1)).await, None, "A has no rule");
+        super::report_inactive(&db, None, &hooks::Hooks::default(), &short_hash)
+            .await
+            .unwrap();
+        assert_eq!(activity(&db, &id(1)).await, (None, 0));
+    }
+
+    /// A start fills the thresholds of any number of rows, in statements of at most 500 rows, until
+    /// none is left, and a row that a claim gave a threshold keeps it.
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL"]
+    async fn the_start_fills_the_thresholds_in_batches() {
+        let db = testdb::fresh().await;
+        sqlx::query(
+            "INSERT INTO device_activity (pseudonym, last_claim_at, threshold, threshold_manifest) \
+             SELECT 'pseudonym:' || lpad(to_hex(n), 64, '0'), now() - interval '10 hours', \
+                    CASE WHEN n = 1 THEN interval '1 hour' END, \
+                    'sha256:' || repeat('ab', 32) \
+             FROM generate_series(1, 1203) n",
+        )
+        .execute(&db)
+        .await
+        .unwrap();
+        let three = devices::Rule {
+            inactive_after: Some(time::Duration::hours(3)),
+        };
+        assert_eq!(
+            devices::set_missing_thresholds(&db, &hooks::Hooks::default(), three)
+                .await
+                .unwrap(),
+            1202
+        );
+        let (missing, kept): (i64, i64) = sqlx::query_as(
+            "SELECT count(*) FILTER (WHERE threshold IS NULL), \
+                    count(*) FILTER (WHERE threshold = interval '1 hour') \
+             FROM device_activity",
+        )
+        .fetch_one(&db)
+        .await
+        .unwrap();
+        assert_eq!((missing, kept), (0, 1));
+    }
+
+    /// A start that meets a row held by another transaction leaves it for a later look, and fills it
+    /// once the other transaction has ended: no claim is needed.
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL"]
+    async fn a_row_held_at_the_start_is_filled_by_a_later_look() {
+        let db = testdb::fresh().await;
+        sqlx::query(
+            "INSERT INTO device_activity (pseudonym, last_claim_at) \
+             VALUES ('held-a', now()), ('held-b', now()), ('held-c', now())",
+        )
+        .execute(&db)
+        .await
+        .unwrap();
+        // This transaction holds the row of held-b until the start has looked at least once.
+        let mut holder = db.begin().await.unwrap();
+        sqlx::query("SELECT pseudonym FROM device_activity WHERE pseudonym = 'held-b' FOR UPDATE")
+            .execute(&mut *holder)
+            .await
+            .unwrap();
+        let three = devices::Rule {
+            inactive_after: Some(time::Duration::hours(3)),
+        };
+        let hooks = Arc::new(hooks::Hooks::default());
+        let waiting = hooks.arm("fill_retry_wait");
+        let start = tokio::spawn({
+            let (db, hooks) = (db.clone(), hooks.clone());
+            async move { devices::set_missing_thresholds(&db, &hooks, three).await }
+        });
+        // The start has passed over the held row twice and entered the delayed retry.
+        waiting.reached().await;
+        holder.commit().await.unwrap();
+        waiting.release();
+        assert_eq!(start.await.unwrap().unwrap(), 3, "every row is filled once");
+        let missing: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM device_activity WHERE threshold IS NULL")
+                .fetch_one(&db)
+                .await
+                .unwrap();
+        assert_eq!(missing, 0);
+    }
+
+    /// The start waits for held rows with one budget for all manifest hashes together: two hashes
+    /// whose rows stay held cost ten waits, not ten for each, so the port opens in about ten seconds.
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL and LOG_ORIGIN"]
+    async fn the_start_waits_for_held_rows_with_one_budget_for_every_manifest() {
+        let db = testdb::fresh().await;
+        let keys = Keys::load_or_create(&db, &SealingKey::new(&TEST_KEK))
+            .await
+            .unwrap();
+        let long = DEMO.replacen("interval = \"55m\"", "interval = \"24h\"", 1);
+        let short = DEMO.replacen("interval = \"55m\"", "interval = \"1h\"", 1);
+        manifests::set_for_test(&db, &keys, &long).await;
+        manifests::set_for_test(&db, &keys, &short).await;
+        let mut holders = vec![];
+        for (n, hash) in [(1, hash_of(&long)), (2, hash_of(&short))] {
+            sqlx::query(
+                "INSERT INTO device_activity (pseudonym, last_claim_at, threshold_manifest) \
+                 VALUES ($1, now(), $2)",
+            )
+            .bind(id(n))
+            .bind(hash)
+            .execute(&db)
+            .await
+            .unwrap();
+            let mut holder = db.begin().await.unwrap();
+            sqlx::query("SELECT pseudonym FROM device_activity WHERE pseudonym = $1 FOR UPDATE")
+                .bind(id(n))
+                .execute(&mut *holder)
+                .await
+                .unwrap();
+            holders.push(holder);
+        }
+        let hooks = hooks::Hooks::default();
+        let began = std::time::Instant::now();
+        let changed = devices::set_missing_thresholds(&db, &hooks, devices::Rule::default())
+            .await
+            .unwrap();
+        let waited = began.elapsed();
+        assert_eq!(changed, 0, "both rows stayed held");
+        assert_eq!(
+            hooks.count("fill_retry_wait"),
+            10,
+            "one budget for both hashes"
+        );
+        assert!(
+            waited < std::time::Duration::from_secs(15),
+            "the start waited {waited:?}"
+        );
+        for holder in holders {
+            holder.commit().await.unwrap();
+        }
+    }
+
+    /// The reader of the sweep is the registrations: an enrolment that is pending under the enforced
+    /// manifest next to an approved one under an older manifest is never marked, and is as soon as
+    /// the enrolment under the enforced manifest is approved.
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL"]
+    async fn a_pending_registration_under_the_enforced_manifest_is_never_marked() {
+        let db = testdb::fresh().await;
+        let (old, new) = (manifest_a(), manifest_a_with_retention("3mo"));
+        let owned = device_on(&db, &old).await;
+        another_enrolment(&db, &owned, &hash_of(&old), &new, 0).await;
+        let device = owned.pseudonym.as_str();
+        sqlx::query(
+            "UPDATE devices SET state = 'pending' WHERE pseudonym = $1 AND manifest_hash = $2",
+        )
+        .bind(device)
+        .bind(hash_of(&new))
+        .execute(&db)
+        .await
+        .unwrap();
+        set_last_claim_of(&db, device, &hash_of(&old), "10 hours").await;
+        enforce(&db, &hash_of(&new)).await;
+        report_inactive(&db, None).await.unwrap();
+        assert_eq!(activity(&db, device).await, (None, 0));
+
+        sqlx::query("UPDATE devices SET state = 'approved' WHERE pseudonym = $1")
+            .bind(device)
+            .execute(&db)
+            .await
+            .unwrap();
+        report_inactive(&db, None).await.unwrap();
+        assert_eq!(activity(&db, device).await.1, 1);
+    }
+
+    /// A device that was reported inactive and whose next claim finds its enrolment pending is
+    /// heard all the same: the stored claim clears the mark and sends `active`.
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL"]
+    async fn a_pending_claim_after_the_silence_sends_the_active_event() {
+        let sink = temporary_sink("active-pending");
+        let exporter = siem::Exporter::file_for_test(sink.clone());
+        let (app, db) =
+            test_app_configured(DEMO, 100, 100, 10, false, Some(exporter.clone())).await;
+        let manifest = Manifest::parse(DEMO.as_bytes()).unwrap();
+        let (key, _) = enrolled_claim(&app, &db, DEMO).await;
+        let device = Pseudonym::of(&PublicKey::from(&key));
+        set_last_claim(&db, device.as_str(), "10 hours", "accepted").await;
+        report_inactive(&db, Some(&exporter)).await.unwrap();
+        assert_eq!(activity(&db, device.as_str()).await.1, 1);
+
+        sqlx::query("UPDATE devices SET state = 'pending' WHERE pseudonym = $1")
+            .bind(device.as_str())
+            .execute(&db)
+            .await
+            .unwrap();
+        let claim = fresh_claim(&app, &key, &manifest).await;
+        let (status, _) = send_claim(&app, &key, &claim, None).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(activity(&db, device.as_str()).await, (None, 2));
+        let sent = settled_events(&sink, 3).await;
+        assert_eq!(
+            device_states(&sent, device.as_str()),
+            [("inactive".to_owned(), 1), ("active".to_owned(), 2)]
+        );
+    }
+
+    /// A claim that commits after the sweep selected its candidates leaves the device unmarked:
+    /// the lock step sees the new claim time. A claim that still holds the row makes the sweep skip
+    /// the device, without a wait.
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL"]
+    async fn a_claim_after_the_selection_leaves_the_device_unmarked() {
+        let db = testdb::fresh().await;
+        let hash = hash_of(DEMO);
+        for device in [id(1), id(2), id(3)] {
+            testdb::enrolled_device(&db, &device, &hash).await;
+            set_last_claim(&db, &device, "10 hours", "accepted").await;
+        }
+        let hooks = Arc::new(hooks::Hooks::default());
+        let point = hooks.arm("sweep_selected");
+        let sweep = tokio::spawn({
+            let (db, hooks) = (db.clone(), Arc::clone(&hooks));
+            async move { super::report_inactive(&db, None, &hooks, &hash_of(DEMO)).await }
+        });
+        point.reached().await;
+        hear(&db, &id(1), &hash).await;
+        let mut claiming = db.begin().await.unwrap();
+        devices::heard(
+            &mut claiming,
+            &devices::Hearing {
+                device: &Pseudonym::try_from(id(2)).unwrap(),
+                manifest: &hash,
+                threshold: Some(DEMO_THRESHOLD),
+            },
+        )
+        .await
+        .unwrap();
+        point.release();
+        tokio::time::timeout(Duration::from_secs(5), sweep)
+            .await
+            .expect("the sweep does not wait for the claim in flight")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            activity(&db, &id(1)).await,
+            (None, 0),
+            "claimed before the lock"
+        );
+        assert_eq!(
+            activity(&db, &id(2)).await,
+            (None, 0),
+            "skipped: the claim holds it"
+        );
+        assert_eq!(activity(&db, &id(3)).await.1, 1, "the silent one is marked");
+        claiming.commit().await.unwrap();
+        report_inactive(&db, None).await.unwrap();
+        assert_eq!(activity(&db, &id(2)).await, (None, 0), "claimed");
+    }
+
+    /// A revocation that commits after the selection makes the re-check skip the device.
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL"]
+    async fn a_revocation_after_the_selection_makes_the_recheck_skip_the_device() {
+        let db = testdb::fresh().await;
+        let hash = hash_of(DEMO);
+        for device in [id(1), id(2)] {
+            testdb::enrolled_device(&db, &device, &hash).await;
+            set_last_claim(&db, &device, "10 hours", "accepted").await;
+        }
+        let hooks = Arc::new(hooks::Hooks::default());
+        let point = hooks.arm("sweep_selected");
+        let sweep = tokio::spawn({
+            let (db, hooks) = (db.clone(), Arc::clone(&hooks));
+            async move { super::report_inactive(&db, None, &hooks, &hash_of(DEMO)).await }
+        });
+        point.reached().await;
+        devices::apply(&db, &id(1), Action::Revoke).await.unwrap();
+        point.release();
+        sweep.await.unwrap().unwrap();
+        assert_eq!(
+            activity(&db, &id(1)).await,
+            (None, 0),
+            "revoked before the lock"
+        );
+        assert_eq!(activity(&db, &id(2)).await.1, 1);
+    }
+
+    /// A revocation that wants a device the sweep statement holds waits for that one statement and
+    /// finishes after it: the device is marked, then revoked.
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL"]
+    async fn a_revocation_waits_for_the_sweep_statement() {
+        let db = testdb::fresh().await;
+        let hash = hash_of(DEMO);
+        testdb::enrolled_device(&db, &id(1), &hash).await;
+        // An older registration under another manifest: the revocation locks it first, and waits
+        // for the enforced registration that the statement holds.
+        sqlx::query(
+            "INSERT INTO devices (pseudonym, manifest_hash, owner_key, owner_signature, salt, state, \
+                                  enrolled_at) \
+             VALUES ($1, $2, '{}', '', '00', 'approved', now() - interval '1 day')",
+        )
+        .bind(id(1))
+        .bind(hash_of(&manifest_a()))
+        .execute(&db)
+        .await
+        .unwrap();
+        set_last_claim(&db, &id(1), "10 hours", "accepted").await;
+        let hooks = Arc::new(hooks::Hooks::default());
+        let point = hooks.arm("sweep_locked");
+        let sweep = tokio::spawn({
+            let (db, hooks) = (db.clone(), Arc::clone(&hooks));
+            async move { super::report_inactive(&db, None, &hooks, &hash_of(DEMO)).await }
+        });
+        point.reached().await;
+        let revoking = tokio::spawn({
+            let db = db.clone();
+            async move { devices::apply(&db, &id(1), Action::Revoke).await }
+        });
+        until_a_backend_waits(&db).await;
+        assert!(
+            !revoking.is_finished(),
+            "the revocation waits for the statement"
+        );
+        point.release();
+        sweep.await.unwrap().unwrap();
+        tokio::time::timeout(Duration::from_secs(10), revoking)
+            .await
+            .expect("the revocation ends after the statement")
+            .unwrap()
+            .unwrap();
+        assert_eq!(activity(&db, &id(1)).await.1, 1, "marked by the statement");
+        let state: String = sqlx::query_scalar("SELECT state FROM devices WHERE pseudonym = $1")
+            .bind(id(1))
+            .fetch_one(&db)
+            .await
+            .unwrap();
+        assert_eq!(state, "revoked");
+    }
+
+    /// A second registration under `old` for each of the devices `id_of(first..=last)`, approved,
+    /// enrolled before the first one: the old registration of a device that is waiting to accept the
+    /// manifest the gateways enforce.
+    async fn old_registrations(db: &PgPool, old: &str, first: i32, last: i32) {
+        sqlx::query(
+            "INSERT INTO devices (pseudonym, manifest_hash, owner_key, owner_signature, salt, state, \
+                                  enrolled_at) \
+             SELECT 'pseudonym:' || lpad(to_hex(n), 64, '0'), $1, '{}', '', '00', 'approved', \
+                    now() - interval '1 day' \
+             FROM generate_series($2::int, $3::int) n",
+        )
+        .bind(old)
+        .bind(first)
+        .bind(last)
+        .execute(db)
+        .await
+        .unwrap();
+    }
+
+    /// The rows that the transaction of one backend holds a row lock on, counted from the lock
+    /// marks in the rows: the transaction waits at a pause point, the only one that is idle in a
+    /// transaction. Returns the rows of `device_activity`, the registrations under `enforced`, and
+    /// the registrations under any other manifest. A statement locks at most its batch of
+    /// `device_activity` rows and, of each of those devices, the one registration under the
+    /// enforced manifest.
+    async fn locked_by_the_idle_transaction(db: &PgPool, enforced: &str) -> (i64, i64, i64) {
+        let xids: Vec<String> = sqlx::query_scalar(
+            "SELECT backend_xid::text FROM pg_stat_activity \
+             WHERE datname = current_database() AND state = 'idle in transaction' \
+               AND backend_xid IS NOT NULL",
+        )
+        .fetch_all(db)
+        .await
+        .unwrap();
+        assert_eq!(
+            xids.len(),
+            1,
+            "one transaction waits at the pause point: {xids:?}"
+        );
+        let rows = |table: &'static str, filter: &'static str| {
+            let xid = xids[0].clone();
+            let enforced = enforced.to_owned();
+            async move {
+                sqlx::query_scalar::<_, i64>(&format!(
+                    "SELECT count(*) FROM {table} WHERE xmax::text = $1 AND {filter}"
+                ))
+                .bind(xid)
+                .bind(enforced)
+                .fetch_one(db)
+                .await
+                .unwrap()
+            }
+        };
+        (
+            rows("device_activity", "$2::text IS NOT NULL").await,
+            rows("devices", "manifest_hash = $2").await,
+            rows("devices", "manifest_hash <> $2").await,
+        )
+    }
+
+    /// One statement never locks more than 50 devices: 120 silent devices, each with two
+    /// registrations (an old one and one under the enforced manifest), take three statements. At the
+    /// pause after each statement the sweep holds at most 50 rows of `device_activity` and 50
+    /// registrations, the ones under the enforced manifest, and none of the old ones.
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL"]
+    async fn one_sweep_statement_never_locks_more_than_a_batch() {
+        let db = testdb::fresh().await;
+        many_devices(&db, &hash_of(DEMO), 3, 1, 120, Some(DEMO_THRESHOLD)).await;
+        old_registrations(&db, &hash_of(&manifest_a()), 1, 120).await;
+        let hooks = Arc::new(hooks::Hooks::default());
+        let point = hooks.arm_always("sweep_locked");
+        let sweep = tokio::spawn({
+            let (db, hooks) = (db.clone(), Arc::clone(&hooks));
+            async move { super::report_inactive(&db, None, &hooks, &hash_of(DEMO)).await }
+        });
+        let mut seen = vec![];
+        for _ in 0..3 {
+            point.reached().await;
+            seen.push(locked_by_the_idle_transaction(&db, &hash_of(DEMO)).await);
+            point.release();
+        }
+        point.disarm();
+        sweep.await.unwrap().unwrap();
+        assert_eq!(seen, [(50, 50, 0), (50, 50, 0), (20, 20, 0)]);
+        let marked: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM device_activity WHERE inactive_reported_at IS NOT NULL",
+        )
+        .fetch_one(&db)
+        .await
+        .unwrap();
+        assert_eq!(marked, 120);
+    }
+
+    /// A run goes on after the last candidate of a statement even when all of them were skipped:
+    /// the 50 oldest devices are held by a transaction, the run still marks the 10 newer ones, and
+    /// the next run marks the rest.
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL"]
+    async fn a_run_goes_on_after_candidates_that_were_skipped() {
+        let db = testdb::fresh().await;
+        many_devices(&db, &hash_of(DEMO), 3, 1, 60, Some(DEMO_THRESHOLD)).await;
+        // The later the number, the older the claim: 11 to 60 are the 50 oldest.
+        let mut holder = db.begin().await.unwrap();
+        sqlx::query("SELECT 1 FROM device_activity WHERE pseudonym >= $1 FOR UPDATE")
+            .bind(id_of(11))
+            .execute(&mut *holder)
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(10), report_inactive(&db, None))
+            .await
+            .expect("the run does not wait for a held row")
+            .unwrap();
+        let marked = || async {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM device_activity WHERE inactive_reported_at IS NOT NULL",
+            )
+            .fetch_one(&db)
+            .await
+            .unwrap()
+        };
+        assert_eq!(marked().await, 10, "the 10 newer devices were reached");
+        holder.rollback().await.unwrap();
+        report_inactive(&db, None).await.unwrap();
+        assert_eq!(marked().await, 60);
+    }
+
+    /// The claim time of the row is about `hours` hours ago.
+    async fn last_heard_age_of(db: &PgPool, pseudonym: &str, hours: i64) -> bool {
+        let age = OffsetDateTime::now_utc() - last_heard(db, pseudonym).await;
+        age > time::Duration::hours(hours - 1) && age < time::Duration::hours(hours + 1)
+    }
+
+    /// A device whose row a transaction holds is skipped, and the run does not wait for it. What the
+    /// holder commits decides the next run: a revocation or a claim keeps the device unmarked, a
+    /// rollback leaves it silent and the next run marks it.
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL"]
+    async fn the_sweep_skips_a_locked_row_and_respects_what_commits() {
+        let db = testdb::fresh().await;
+        let manifest = Manifest::parse(DEMO.as_bytes()).unwrap();
+        let hash = manifest.hash().as_str();
+        let (revoked, claimed, rolled_back) = (id(1), id(2), id(3));
+        for device in [&revoked, &claimed, &rolled_back] {
+            testdb::enrolled_device(&db, device, hash).await;
+            set_last_claim(&db, device, "10 hours", "accepted").await;
+        }
+        // A revocation: it holds the registration.
+        let mut revoking = db.begin().await.unwrap();
+        sqlx::query("UPDATE devices SET state = 'revoked' WHERE pseudonym = $1")
+            .bind(&revoked)
+            .execute(&mut *revoking)
+            .await
+            .unwrap();
+        // A claim: it sets the claim time now.
+        let mut claiming = db.begin().await.unwrap();
+        devices::heard(
+            &mut claiming,
+            &devices::Hearing {
+                device: &Pseudonym::try_from(claimed.clone()).unwrap(),
+                manifest: hash,
+                threshold: Some(DEMO_THRESHOLD),
+            },
+        )
+        .await
+        .unwrap();
+        // A holder that changes nothing.
+        let mut idle = db.begin().await.unwrap();
+        sqlx::query("SELECT 1 FROM device_activity WHERE pseudonym = $1 FOR UPDATE")
+            .bind(&rolled_back)
+            .execute(&mut *idle)
+            .await
+            .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(20), report_inactive(&db, None))
+            .await
+            .expect("the run does not wait for a held row")
+            .unwrap();
+        for device in [&claimed, &rolled_back] {
+            assert!(inactive_mark(&db, device).await.is_none(), "{device}");
+        }
+
+        revoking.commit().await.unwrap();
+        claiming.commit().await.unwrap();
+        idle.rollback().await.unwrap();
+        report_inactive(&db, None).await.unwrap();
+        assert!(
+            inactive_mark(&db, &revoked).await.is_none(),
+            "revoked, never marked"
+        );
+        assert!(
+            inactive_mark(&db, &claimed).await.is_none(),
+            "claimed again"
+        );
+        assert!(
+            inactive_mark(&db, &rolled_back).await.is_some(),
+            "still silent"
+        );
+    }
+
+    /// What `heard` reads when it runs for a device: the row of a device without one is created. A
+    /// claim that finds no row while another transaction inserts one, marked, waits for it and then
+    /// sees the mark: the `active` event is still sent.
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL"]
+    async fn a_claim_that_finds_no_row_while_a_marked_one_is_inserted_still_sees_the_mark() {
+        let db = testdb::fresh().await;
+        let hash = hash_of(DEMO);
+        let hear_in = |db: PgPool, device: String| {
+            let hash = hash_of(DEMO);
+            async move { hear(&db, &device, &hash).await }
+        };
+
+        // No row yet: the claim creates it, never marked, whatever the state of the enrolment.
+        testdb::enrolled_device(&db, &id(1), &hash).await;
+        testdb::device_in_state(&db, &id(2), &hash, "pending").await;
+        assert_eq!(hear_in(db.clone(), id(1)).await, None);
+        assert_eq!(hear_in(db.clone(), id(2)).await, None);
+        assert_eq!(stored_threshold(&db, &id(2)).await, Some(DEMO_THRESHOLD));
+
+        // The race: the other transaction inserts the row between the claim's lock attempt and its
+        // insert. The insert waits for it, does nothing, and the claim goes on with the marked row.
+        testdb::enrolled_device(&db, &id(3), &hash).await;
+        let mut inserting = db.begin().await.unwrap();
+        sqlx::query(
+            "INSERT INTO device_activity \
+                 (pseudonym, last_claim_at, threshold, inactive_reported_at, state_seq) \
+             VALUES ($1, now() - interval '10 hours', interval '110 minutes', now(), 1)",
+        )
+        .bind(id(3))
+        .execute(&mut *inserting)
+        .await
+        .unwrap();
+        let claim = tokio::spawn(hear_in(db.clone(), id(3)));
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(
+            !claim.is_finished(),
+            "the claim waits for the inserting transaction"
+        );
+        inserting.commit().await.unwrap();
+        let back = tokio::time::timeout(Duration::from_secs(10), claim)
+            .await
+            .expect("the claim ends after the commit")
+            .unwrap();
+        assert_eq!(back.map(|returned| returned.state_seq), Some(2));
+        assert_eq!(activity(&db, &id(3)).await, (None, 2));
+    }
+
+    /// The number of backends that wait for a lock another backend holds.
+    async fn lock_waiters(db: &PgPool) -> i64 {
+        sqlx::query_scalar(
+            "SELECT count(*) FROM pg_stat_activity \
+             WHERE datname = current_database() AND cardinality(pg_blocking_pids(pid)) > 0",
+        )
+        .fetch_one(db)
+        .await
+        .unwrap()
+    }
+
+    /// Waits until a backend waits for a lock, as `pg_blocking_pids` says; fails after five seconds.
+    async fn until_a_backend_waits(db: &PgPool) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while lock_waiters(db).await == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("no backend waits for a lock");
+    }
+
+    /// A claim that wants a row the real sweep statement holds waits for that statement, as
+    /// `pg_blocking_pids` confirms, and then sees its row as the sweep left it: marked, so the claim
+    /// clears the mark with the next number.
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL"]
+    async fn a_claim_waits_for_the_sweep_statement_and_then_sees_its_row() {
+        let db = testdb::fresh().await;
+        let hash = hash_of(DEMO);
+        testdb::enrolled_device(&db, &id(1), &hash).await;
+        set_last_claim(&db, &id(1), "10 hours", "accepted").await;
+        // The sweep statement has run and has not committed.
+        let hooks = Arc::new(hooks::Hooks::default());
+        let point = hooks.arm("sweep_locked");
+        let sweep = tokio::spawn({
+            let (db, hooks) = (db.clone(), Arc::clone(&hooks));
+            async move { super::report_inactive(&db, None, &hooks, &hash_of(DEMO)).await }
+        });
+        point.reached().await;
+        let claim = tokio::spawn({
+            let db = db.clone();
+            async move { hear(&db, &id(1), &hash_of(DEMO)).await }
+        });
+        until_a_backend_waits(&db).await;
+        assert!(!claim.is_finished(), "the claim waits for the held row");
+        point.release();
+        sweep.await.unwrap().unwrap();
+        let back = tokio::time::timeout(Duration::from_secs(5), claim)
+            .await
+            .expect("the claim ends with the statement")
+            .unwrap();
+        assert_eq!(back.map(|returned| returned.state_seq), Some(2));
+        assert_eq!(activity(&db, &id(1)).await, (None, 2));
+    }
+
+    /// A claim locks all enrolments of its device first and decides from the rows that statement
+    /// returned. The test sends two requests to `/v1/claim`. The first stops with its enrolments
+    /// locked; an enrolment that commits meanwhile sorts before the one the first holds. The second
+    /// claim locks that new enrolment first and waits for the old one, as `pg_blocking_pids` shows.
+    /// The first goes on without ever wanting the new row, so no cycle forms: both requests end with
+    /// a decision and none with a deadlock error.
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL"]
+    async fn an_enrolment_that_appears_after_the_lock_is_not_locked_out_of_order() {
+        let (app, db, hooks) = test_app_hooked(DEMO, 100, 1000, 10, false, None, None, None).await;
+        let (a, b) = (manifest_a(), manifest_a_with_retention("3mo"));
+        let owned = device_on(&db, &a).await;
+        let first_claim = claim_under(&app, &owned.device, &a).await;
+        let second_claim = claim_under(&app, &owned.device, &b).await;
+
+        let locked = hooks.arm("claim_locked");
+        let first = tokio::spawn({
+            let (app, device) = (app.clone(), owned.device.clone());
+            let a = a.clone();
+            async move { send_claim(&app, &device, &first_claim, Some(&a)).await }
+        });
+        locked.reached().await;
+        // A registration under B commits meanwhile, and it is older than the one the first holds.
+        another_enrolment(&db, &owned, &hash_of(&a), &b, 5).await;
+        let second = tokio::spawn({
+            let (app, device) = (app.clone(), owned.device.clone());
+            let b = b.clone();
+            async move { send_claim(&app, &device, &second_claim, Some(&b)).await }
+        });
+        until_a_backend_waits(&db).await;
+        assert!(
+            !second.is_finished(),
+            "the second claim waits for the first"
+        );
+        locked.release();
+        for (name, request) in [("first", first), ("second", second)] {
+            let (status, body) = tokio::time::timeout(Duration::from_secs(10), request)
+                .await
+                .unwrap_or_else(|_| panic!("the {name} claim ends: no cycle"))
+                .unwrap();
+            assert!(
+                status == StatusCode::OK || status == StatusCode::FORBIDDEN,
+                "the {name} claim: {status} {body}"
+            );
+        }
+        // Both decisions are stored: the claim time follows the last of them.
+        assert!(has_row(&db, owned.pseudonym.as_str()).await);
+    }
+
+    /// The note of a claim event is the one of the invitation that the claim transaction captured
+    /// under the lock, whatever happens to the enrolments after the commit. The claim goes to
+    /// `/v1/claim` under the older enrolment B (invitation two) while A (invitation one) is in use,
+    /// and stops after its commit and before it reads the note. A manifest acceptance through
+    /// `/v1/device/accept` then deletes B and keeps A. The event still carries the note of B.
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL"]
+    async fn the_note_of_a_claim_event_is_the_one_of_the_captured_invitation() {
+        let sink = temporary_sink("claim-note");
+        let (app, db, hooks) = test_app_hooked(
+            DEMO,
+            100,
+            1000,
+            10,
+            false,
+            Some(siem::Exporter::file_for_test(sink.clone())),
+            None,
+            None,
+        )
+        .await;
+        let (a, b) = (manifest_a(), manifest_a_with_retention("3mo"));
+        let owned = device_on(&db, &a).await;
+        another_enrolment(&db, &owned, &hash_of(&a), &b, 5).await;
+        for (hash, note, manifest) in [("inv-one", "Note one", &a), ("inv-two", "Note two", &b)] {
+            sqlx::query("INSERT INTO invitations (hash, note, expires_at) VALUES ($1, $2, now() + interval '1 day')")
+                .bind(hash)
+                .bind(note)
+                .execute(&db)
+                .await
+                .unwrap();
+            sqlx::query(
+                "UPDATE devices SET invitation = $1 WHERE pseudonym = $2 AND manifest_hash = $3",
+            )
+            .bind(hash)
+            .bind(owned.pseudonym.as_str())
+            .bind(hash_of(manifest))
+            .execute(&db)
+            .await
+            .unwrap();
+        }
+        let claim = claim_under(&app, &owned.device, &b).await;
+        let accept = accept_request(&app, &owned, &a).await;
+
+        let committed = hooks.arm("claim_committed_before_note");
+        let sending = tokio::spawn({
+            let (app, device, b) = (app.clone(), owned.device.clone(), b.clone());
+            async move { send_claim(&app, &device, &claim, Some(&b)).await }
+        });
+        committed.reached().await;
+        let (status, body) = post_accept(&app, &accept).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let kept: Vec<String> =
+            sqlx::query_scalar("SELECT manifest_hash FROM devices WHERE pseudonym = $1")
+                .bind(owned.pseudonym.as_str())
+                .fetch_all(&db)
+                .await
+                .unwrap();
+        assert_eq!(
+            kept,
+            [hash_of(DEMO)],
+            "the acceptance deleted B and kept A under the new hash"
+        );
+        committed.release();
+        let (status, _) = tokio::time::timeout(Duration::from_secs(10), sending)
+            .await
+            .expect("the claim ends")
+            .unwrap();
+        assert_eq!(
+            status,
+            StatusCode::FORBIDDEN,
+            "a claim under the older enrolment is denied"
+        );
+        let sent = settled_events(&sink, 1).await;
+        let event = sent
+            .iter()
+            .map(|event| &event["open_pact"])
+            .find(|event| event["device_pseudonym"] == owned.pseudonym.as_str())
+            .unwrap_or_else(|| panic!("no event for the device: {sent:?}"));
+        assert_eq!(event["device_note"], "Note two", "{event}");
+    }
+
+    /// A claim that commits while a sweep runs is never judged silent from its old time: whichever
+    /// comes first, the sweep skips the fresh row, or the claim sees the mark and clears it. The
+    /// device ends unmarked with an even counter, in every round.
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL"]
+    async fn a_claim_committed_during_a_sweep_leaves_the_device_unmarked() {
+        let db = testdb::fresh().await;
+        let hash = hash_of(DEMO);
+        for round in 1..=40u8 {
+            let device = id(round);
+            testdb::enrolled_device(&db, &device, &hash).await;
+            set_last_claim(&db, &device, "10 hours", "accepted").await;
+            let claim = {
+                let (db, device, hash) = (db.clone(), device.clone(), hash.clone());
+                async move {
+                    hear(&db, &device, &hash).await;
+                }
+            };
+            let hooks = hooks::Hooks::default();
+            let file = hash_of(DEMO);
+            let (_, swept) = tokio::join!(claim, devices::mark_silent(&db, &hooks, &file, None));
+            swept.unwrap();
+            let (mark, seq) = activity(&db, &device).await;
+            assert!(mark.is_none(), "round {round}: marked after the claim");
+            assert_eq!(seq % 2, 0, "round {round}: an inactive without its active");
+        }
+    }
+
+    /// With a pool of one connection, the writers that hold a transaction need no second connection:
+    /// an approval, a claim, the start and the sweep. A wait for the pool would end only at its 30
+    /// second limit.
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL"]
+    async fn the_writers_of_a_device_need_no_second_connection() {
+        let db = testdb::fresh_with_max_connections(1).await;
+        let manifest = Manifest::parse(DEMO.as_bytes()).unwrap();
+        let hash = manifest.hash().as_str();
+        let limit = Duration::from_secs(5);
+        testdb::device_in_state(&db, &id(1), hash, "pending").await;
+        testdb::enrolled_device(&db, &id(2), hash).await;
+        sqlx::query(
+            "UPDATE devices SET last_claim_at = now() - interval '5 hours' WHERE pseudonym = $1",
+        )
+        .bind(id(2))
+        .execute(&db)
+        .await
+        .unwrap();
+
+        // The start gives the rows without a threshold theirs, from the stored manifest of their
+        // registration, and the sweep runs its statements one after another.
+        store_version(&db, DEMO).await;
+        sqlx::query(
+            "INSERT INTO device_activity (pseudonym, last_claim_at, threshold_manifest) \
+             VALUES ($1, now() - interval '5 hours', $2)",
+        )
+        .bind(id(2))
+        .bind(hash)
+        .execute(&db)
+        .await
+        .unwrap();
+        tokio::time::timeout(
+            limit,
+            devices::set_missing_thresholds(
+                &db,
+                &hooks::Hooks::default(),
+                devices::Rule::default(),
+            ),
+        )
+        .await
+        .expect("the start waits for no second connection")
+        .unwrap();
+        assert_eq!(stored_threshold(&db, &id(2)).await, Some(DEMO_THRESHOLD));
+        sqlx::query("UPDATE device_activity SET threshold = interval '1 hour'")
+            .execute(&db)
+            .await
+            .unwrap();
+        tokio::time::timeout(limit, report_inactive(&db, None))
+            .await
+            .expect("the sweep waits for no second connection")
+            .unwrap();
+        assert_eq!(activity(&db, &id(2)).await.1, 1);
+
+        tokio::time::timeout(limit, devices::apply(&db, &id(1), Action::Approve))
+            .await
+            .expect("an approval waits for no second connection")
+            .unwrap();
+
+        let enrol_and_claim = async {
+            let mut tx = db.begin().await.unwrap();
+            devices::lock_all(&mut tx, &id(2)).await.unwrap();
+            devices::heard(
+                &mut tx,
+                &devices::Hearing {
+                    device: &Pseudonym::try_from(id(2)).unwrap(),
+                    manifest: hash,
+                    threshold: Some(DEMO_THRESHOLD),
+                },
+            )
+            .await
+            .unwrap();
+            tx.commit().await.unwrap();
+        };
+        tokio::time::timeout(limit, enrol_and_claim)
+            .await
+            .expect("a writer waits for no second connection");
+    }
+
+    /// The acceptance of a manifest, through the handler, with a pool of one connection: the handler
+    /// holds the connection of its transaction and needs no other.
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL"]
+    async fn an_acceptance_waits_for_no_second_connection() {
+        let (app, db) = test_app_configured(DEMO, 100, 100, 1, false, None).await;
+        let a = manifest_a();
+        let owned = device_on(&db, &a).await;
+        set_last_claim_of(&db, owned.pseudonym.as_str(), &hash_of(&a), "1 hour").await;
+        let request = accept_request(&app, &owned, &a).await;
+        let (status, body) =
+            tokio::time::timeout(Duration::from_secs(5), post_accept(&app, &request))
+                .await
+                .expect("the acceptance waits for no second connection");
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+
+    /// A claim and a sweep of one device run at once, with a revocation in some rounds. None of them
+    /// waits on another for ever or fails with a deadlock. After an accepted claim the device is
+    /// never left marked inactive, and every inactive transition has its active one. A device that
+    /// was revoked is not marked by a later silence.
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL"]
+    async fn a_sweep_a_claim_and_a_revocation_at_once_leave_no_false_inactive_and_no_deadlock() {
+        let sink = temporary_sink("race");
+        let exporter = siem::Exporter::file_for_test(sink.clone());
+        let (app, db) =
+            test_app_configured(DEMO, 100, 100, 10, false, Some(exporter.clone())).await;
+        let manifest = Manifest::parse(DEMO.as_bytes()).unwrap();
+        let a = manifest_a();
+        for round in 0..30 {
+            let owned = device_on(&db, DEMO).await;
+            another_enrolment(&db, &owned, &hash_of(DEMO), &a, 1).await;
+            let device = owned.pseudonym.clone();
+            set_last_claim_of(&db, device.as_str(), &hash_of(DEMO), "10 hours").await;
+            let claim = fresh_claim(&app, &owned.device, &manifest).await;
+            let revoke = round % 3 == 0;
+            let outcome = tokio::time::timeout(Duration::from_secs(20), async {
+                tokio::join!(
+                    send_claim(&app, &owned.device, &claim, None),
+                    report_inactive(&db, Some(&exporter)),
+                    async {
+                        if revoke {
+                            devices::apply(&db, device.as_str(), Action::Revoke)
+                                .await
+                                .map(|_| ())
+                        } else {
+                            Ok(())
+                        }
+                    },
+                )
+            })
+            .await
+            .expect("no deadlock: the three finished in time");
+            let ((status, body), swept, revoked) = outcome;
+            swept.unwrap();
+            revoked.unwrap();
+            assert!(
+                status == StatusCode::OK || status == StatusCode::FORBIDDEN,
+                "{status} {body}"
+            );
+            if revoke {
+                // Whatever the order was, a revoked device is not marked or cleared by a later
+                // silence: its counter stays where the race left it.
+                let (_, before) = activity(&db, device.as_str()).await;
+                set_last_claim_of(&db, device.as_str(), &hash_of(DEMO), "10 hours").await;
+                report_inactive(&db, Some(&exporter)).await.unwrap();
+                assert_eq!(
+                    activity(&db, device.as_str()).await.1,
+                    before,
+                    "round {round}: a revoked device was marked"
+                );
+                continue;
+            }
+            let (mark, seq) = activity(&db, device.as_str()).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert!(
+                mark.is_none(),
+                "round {round}: marked after an accepted claim"
+            );
+            assert_eq!(seq % 2, 0, "round {round}: an inactive without its active");
+        }
+        let _ = std::fs::remove_file(&sink);
+    }
+
+    /// Approved devices whose claim was `n` minutes plus `base` hours ago, `first..=last`, with the
+    /// threshold in seconds (none: a manifest without a rule), in one statement each for `devices` and
+    /// `device_activity`. Their pseudonyms are `id_of(n)`. `manifest` is enforced unless a test chose
+    /// another manifest.
+    async fn many_devices(
+        db: &PgPool,
+        manifest: &str,
+        base_hours: i32,
+        first: i32,
+        last: i32,
+        threshold: Option<i64>,
+    ) {
+        sqlx::query(
+            "INSERT INTO devices (pseudonym, manifest_hash, owner_key, owner_signature, salt, state, \
+                                  last_claim_at, last_result) \
+             SELECT 'pseudonym:' || lpad(to_hex(n), 64, '0'), $1, '{}', '', '00', 'approved', \
+                    now() - make_interval(hours => $2, mins => n), 'accepted' \
+             FROM generate_series($3::int, $4::int) n",
+        )
+        .bind(manifest)
+        .bind(base_hours)
+        .bind(first)
+        .bind(last)
+        .execute(db)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO device_activity (pseudonym, last_claim_at, threshold, no_rule) \
+             SELECT 'pseudonym:' || lpad(to_hex(n), 64, '0'), \
+                    now() - make_interval(hours => $2, mins => n), \
+                    $5::bigint * interval '1 second', $5::bigint IS NULL \
+             FROM generate_series($3::int, $4::int) n",
+        )
+        .bind(manifest)
+        .bind(base_hours)
+        .bind(first)
+        .bind(last)
+        .bind(threshold)
+        .execute(db)
+        .await
+        .unwrap();
+    }
+
+    /// One run marks more than a batch of silent devices, in several statements that each commit on
+    /// their own, those with the oldest claim first. A marked device leaves the candidate set, so
+    /// each statement goes on with the rest, and the run ends when a statement marks fewer than a
+    /// batch.
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL"]
+    async fn a_run_marks_more_than_a_batch_in_several_statements() {
+        let db = testdb::fresh().await;
+        // Claims between 3 and 1008 hours ago: all older than the 110 minutes of DEMO.
+        many_devices(&db, &hash_of(DEMO), 3, 1, 1205, Some(DEMO_THRESHOLD)).await;
+        report_inactive(&db, None).await.unwrap();
+        let (marked, statements): (i64, i64) = sqlx::query_as(
+            "SELECT count(*), count(DISTINCT xmin::text) FROM device_activity \
+             WHERE inactive_reported_at IS NOT NULL",
+        )
+        .fetch_one(&db)
+        .await
+        .unwrap();
+        assert_eq!(marked, 1205, "one run marks every silent device");
+        assert_eq!(statements, 25, "twenty-four batches of 50 and one of 5");
+        // The oldest claims were marked first.
+        let (oldest, newest): (OffsetDateTime, OffsetDateTime) = sqlx::query_as(
+            "SELECT (SELECT inactive_reported_at FROM device_activity WHERE pseudonym = $1), \
+                    (SELECT inactive_reported_at FROM device_activity WHERE pseudonym = $2)",
+        )
+        .bind(id_of(1205))
+        .bind(id_of(1))
+        .fetch_one(&db)
+        .await
+        .unwrap();
+        assert!(oldest < newest, "{oldest} {newest}");
+        let seq: i64 = sqlx::query_scalar("SELECT sum(state_seq)::bigint FROM device_activity")
+            .fetch_one(&db)
+            .await
+            .unwrap();
+        assert_eq!(seq, 1205);
+        report_inactive(&db, None).await.unwrap();
+        let seq: i64 = sqlx::query_scalar("SELECT sum(state_seq)::bigint FROM device_activity")
+            .fetch_one(&db)
+            .await
+            .unwrap();
+        assert_eq!(seq, 1205, "a second run marks nothing more");
+    }
+
+    /// The oldest 1000 devices can never be inactive: their manifest has no inactivity rule, so their
+    /// rows hold no threshold. They are not candidates, so a silent device with a newer claim is
+    /// reached in the first run. A device that claims all the time does not hold the others back
+    /// either.
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL"]
+    async fn devices_without_a_threshold_and_fresh_claims_do_not_starve_a_silent_device() {
+        let db = testdb::fresh().await;
+        let hash = hash_of(DEMO);
+        many_devices(&db, &hash, 1000, 1, 1000, None).await;
+        for n in [2001, 2002] {
+            testdb::enrolled_device(&db, &id_of(n), &hash).await;
+            set_last_claim(&db, &id_of(n), "10 hours", "accepted").await;
+        }
+        // A thousand devices that claim all the time, and one more silent device.
+        many_devices(&db, &hash, 0, 3001, 4000, Some(DEMO_THRESHOLD)).await;
+        sqlx::query("UPDATE device_activity SET last_claim_at = now() WHERE pseudonym >= $1")
+            .bind(id_of(3001))
+            .execute(&db)
+            .await
+            .unwrap();
+        testdb::enrolled_device(&db, &id_of(2003), &hash).await;
+        set_last_claim(&db, &id_of(2003), "9 hours", "accepted").await;
+
+        report_inactive(&db, None).await.unwrap();
+        for n in [2001, 2002, 2003] {
+            assert!(inactive_mark(&db, &id_of(n)).await.is_some(), "device {n}");
+        }
+        let marked: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM device_activity WHERE inactive_reported_at IS NOT NULL",
+        )
+        .fetch_one(&db)
+        .await
+        .unwrap();
+        assert_eq!(
+            marked, 3,
+            "no device without a threshold and none that claims is marked"
+        );
+    }
+
+    /// A row whose pseudonym is not in the format of a pseudonym (a manual import) is marked and has
+    /// no event, with one bounded warning: the run marks the other devices and does not fail.
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL"]
+    async fn a_row_with_a_bad_pseudonym_is_skipped_and_the_others_are_marked() {
+        let sink = temporary_sink("bad-pseudonym");
+        let exporter = siem::Exporter::file_for_test(sink.clone());
+        let db = testdb::fresh().await;
+        let hash = hash_of(DEMO);
+        let bad = format!("pseudonym:{}", "G".repeat(64));
+        for pseudonym in ["not a pseudonym", bad.as_str(), id(2).as_str()] {
+            testdb::enrolled_device(&db, pseudonym, &hash).await;
+        }
+        set_activity(&db, "not a pseudonym", "30 hours", Some(60)).await;
+        set_activity(&db, &bad, "30 hours", Some(60)).await;
+        set_activity(&db, &id(2), "10 hours", Some(DEMO_THRESHOLD)).await;
+        report_inactive(&db, Some(&exporter)).await.unwrap();
+        assert!(inactive_mark(&db, &id(2)).await.is_some());
+        assert!(inactive_mark(&db, "not a pseudonym").await.is_some());
+        let sent = settled_events(&sink, 1).await;
+        assert_eq!(sent.len(), 1, "{sent:?}");
+    }
+
+    /// The note of the event is the one of the invitation that the row holds, the enrolment that the
+    /// claim was made under, also when an acceptance has deleted that enrolment since. A device
+    /// whose enrolment has no invitation gets a null note.
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL"]
+    async fn the_note_comes_from_the_invitation_of_the_stored_claim() {
+        let sink = temporary_sink("inactive-note");
+        let exporter = siem::Exporter::file_for_test(sink.clone());
+        let db = testdb::fresh().await;
+        let (a, b) = (manifest_a(), manifest_a_with_retention("3mo"));
+        let owned = device_on(&db, &a).await;
+        another_enrolment(&db, &owned, &hash_of(&a), &b, 5).await;
+        for (hash, note, manifest) in [("inv-one", "Note one", &a), ("inv-two", "Note two", &b)] {
+            sqlx::query("INSERT INTO invitations (hash, note, expires_at) VALUES ($1, $2, now() + interval '1 day')")
+                .bind(hash)
+                .bind(note)
+                .execute(&db)
+                .await
+                .unwrap();
+            sqlx::query(
+                "UPDATE devices SET invitation = $1 WHERE pseudonym = $2 AND manifest_hash = $3",
+            )
+            .bind(hash)
+            .bind(owned.pseudonym.as_str())
+            .bind(hash_of(manifest))
+            .execute(&db)
+            .await
+            .unwrap();
+        }
+        // The claim was made under the enrolment B. An acceptance then deletes it.
+        let mut tx = db.begin().await.unwrap();
+        devices::heard(
+            &mut tx,
+            &devices::Hearing {
+                device: &owned.pseudonym,
+                manifest: &hash_of(&b),
+                threshold: Some(60),
+            },
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        sqlx::query("DELETE FROM devices WHERE pseudonym = $1 AND manifest_hash = $2")
+            .bind(owned.pseudonym.as_str())
+            .bind(hash_of(&b))
+            .execute(&db)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE device_activity SET last_claim_at = now() - interval '2 hours'")
+            .execute(&db)
+            .await
+            .unwrap();
+        let plain = id(9);
+        testdb::enrolled_device(&db, &plain, &hash_of(&a)).await;
+        set_activity(&db, &plain, "2 hours", Some(60)).await;
+        enforce(&db, &hash_of(&a)).await;
+        report_inactive(&db, Some(&exporter)).await.unwrap();
+        let sent = settled_events(&sink, 2).await;
+        let note_of = |device: &str| {
+            sent.iter()
+                .map(|event| &event["open_pact"])
+                .find(|event| event["device_pseudonym"] == device)
+                .map(|event| event["device_note"].clone())
+        };
+        assert_eq!(note_of(owned.pseudonym.as_str()), Some(json!("Note two")));
+        assert_eq!(note_of(&plain), Some(Value::Null));
+    }
+
+    fn id_of(n: u32) -> String {
+        format!("pseudonym:{n:064x}")
+    }
+
+    /// The time of a claim is the clock of the database, taken in the claim transaction: it lies
+    /// between two readings of the database clock around the claim. A claim for a pending enrolment
+    /// stores its time too, and clears no mark.
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL"]
+    async fn the_claim_time_comes_from_the_database_clock() {
+        let (app, db) = test_app_configured(DEMO, 100, 100, 10, false, None).await;
+        let manifest = Manifest::parse(DEMO.as_bytes()).unwrap();
+        let (key, _) = enrolled_claim(&app, &db, DEMO).await;
+        let device = Pseudonym::of(&PublicKey::from(&key));
+        set_activity(&db, device.as_str(), "10 hours", Some(DEMO_THRESHOLD)).await;
+        let before: OffsetDateTime = sqlx::query_scalar("SELECT clock_timestamp()")
+            .fetch_one(&db)
+            .await
+            .unwrap();
+        let claim = fresh_claim(&app, &key, &manifest).await;
+        let (status, body) = send_claim(&app, &key, &claim, None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let after: OffsetDateTime = sqlx::query_scalar("SELECT clock_timestamp()")
+            .fetch_one(&db)
+            .await
+            .unwrap();
+        let heard = last_heard(&db, device.as_str()).await;
+        assert!(
+            before <= heard && heard <= after,
+            "{before} {heard} {after}"
+        );
+
+        sqlx::query("UPDATE devices SET state = 'pending' WHERE pseudonym = $1")
+            .bind(device.as_str())
+            .execute(&db)
+            .await
+            .unwrap();
+        let claim = fresh_claim(&app, &key, &manifest).await;
+        let (status, _) = send_claim(&app, &key, &claim, None).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let pending = last_heard(&db, device.as_str()).await;
+        let end: OffsetDateTime = sqlx::query_scalar("SELECT clock_timestamp()")
+            .fetch_one(&db)
+            .await
+            .unwrap();
+        assert!(heard < pending && pending <= end, "{heard} {pending} {end}");
+    }
+
+    /// A device that claims after a silence is never marked from its old claim time: the new time
+    /// is in the row before any later run reads it, so a fresh claim cannot be judged silent.
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL"]
+    async fn a_fresh_claim_is_not_judged_silent() {
+        let (app, db) = test_app_configured(DEMO, 100, 100, 10, false, None).await;
+        let manifest = Manifest::parse(DEMO.as_bytes()).unwrap();
+        let (key, _) = enrolled_claim(&app, &db, DEMO).await;
+        let device = Pseudonym::of(&PublicKey::from(&key));
+        set_last_claim(&db, device.as_str(), "10 hours", "accepted").await;
+        let claim = fresh_claim(&app, &key, &manifest).await;
+        let (status, body) = send_claim(&app, &key, &claim, None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        report_inactive(&db, None).await.unwrap();
+        assert_eq!(activity(&db, device.as_str()).await, (None, 0));
+    }
+
+    /// The mark belongs to the device. An acceptance of the current manifest deletes the other
+    /// enrolments, and the one with the newest claim is among them, yet the row of the device, its
+    /// claim time and its mark stay, and the next claim still sends `active`.
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL"]
+    async fn an_acceptance_keeps_the_row_and_the_mark_of_the_device() {
+        let sink = temporary_sink("accept-mark");
+        let exporter = siem::Exporter::file_for_test(sink.clone());
+        let (app, db) =
+            test_app_configured(DEMO, 100, 100, 10, false, Some(exporter.clone())).await;
+        let manifest = Manifest::parse(DEMO.as_bytes()).unwrap();
+        let (a1, a2) = (manifest_a(), manifest_a_with_retention("3mo"));
+        let owned = device_on(&db, &a1).await;
+        another_enrolment(&db, &owned, &hash_of(&a1), &a2, 5).await;
+        let device = owned.pseudonym.as_str();
+        set_last_claim_of(&db, device, &hash_of(&a2), "10 hours").await;
+        enforce(&db, &hash_of(&a2)).await;
+        report_inactive(&db, Some(&exporter)).await.unwrap();
+        assert!(inactive_mark(&db, device).await.is_some());
+
+        let (status, body) = post_accept(&app, &accept_request(&app, &owned, &a1).await).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM devices WHERE pseudonym = $1")
+            .bind(device)
+            .fetch_one(&db)
+            .await
+            .unwrap();
+        assert_eq!(rows, 1);
+        assert!(inactive_mark(&db, device).await.is_some());
+
+        let claim = fresh_claim(&app, &owned.device, &manifest).await;
+        let (status, body) = send_claim(&app, &owned.device, &claim, None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(activity(&db, device).await, (None, 2));
+        let sent = settled_events(&sink, 3).await;
+        assert_eq!(
+            device_states(&sent, device),
+            [("inactive".to_owned(), 1), ("active".to_owned(), 2)]
+        );
+    }
+
+    /// A manifest acceptance deletes the other enrolments of the device, with the claim times they
+    /// hold. The last claim time of the device is in its own row, so the sweep still sees the fresh
+    /// claim and does not mark the device, whatever the enrolments say.
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL"]
+    async fn an_acceptance_does_not_lose_the_last_claim_time() {
+        let (app, db) = test_app_configured(DEMO, 100, 100, 10, false, None).await;
+        let (a1, a2) = (manifest_a(), manifest_a_with_retention("3mo"));
+        let owned = device_on(&db, &a1).await;
+        another_enrolment(&db, &owned, &hash_of(&a1), &a2, 5).await;
+        let device = owned.pseudonym.as_str();
+        sqlx::query("UPDATE devices SET last_claim_at = now() - interval '10 hours', last_result = 'accepted' WHERE pseudonym = $1")
+            .bind(device)
+            .execute(&db)
+            .await
+            .unwrap();
+        // The device claimed a minute ago, under the enrolment the acceptance deletes.
+        set_activity(&db, device, "1 minute", Some(DEMO_THRESHOLD)).await;
+        let (status, body) = post_accept(&app, &accept_request(&app, &owned, &a1).await).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM devices WHERE pseudonym = $1")
+            .bind(device)
+            .fetch_one(&db)
+            .await
+            .unwrap();
+        assert_eq!(rows, 1);
+        report_inactive(&db, None).await.unwrap();
+        assert_eq!(activity(&db, device).await, (None, 0));
+        let heard = last_heard(&db, device).await;
+        assert!(
+            OffsetDateTime::now_utc() - heard < time::Duration::minutes(5),
+            "{heard}"
+        );
+    }
+
+    /// A claim signed under an older enrolment, while another is in use, runs at once with a
+    /// revocation or a manifest acceptance of the same device. They lock the enrolments in
+    /// different orders, so without the common lock they wait on each other. A statement timeout
+    /// makes a wait that never ends fail the test.
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL"]
+    async fn a_claim_under_the_older_enrolment_does_not_deadlock_with_revoke_and_accept() {
+        let (app, db) = test_app_configured(DEMO, 100, 1000, 10, false, None).await;
+        with_statement_timeout(&db, "10s").await;
+        let (a1, a2) = (manifest_a(), manifest_a_with_retention("3mo"));
+        for batch in 0..25 {
+            let mut prepared = vec![];
+            for n in 0..8 {
+                let owned = device_on(&db, &a1).await;
+                another_enrolment(&db, &owned, &hash_of(&a1), &a2, 5).await;
+                let claim = claim_under(&app, &owned.device, &a2).await;
+                let accept = accept_request(&app, &owned, &a1).await;
+                prepared.push((owned, claim, accept, n % 2 == 0));
+            }
+            let outcomes = tokio::time::timeout(
+                Duration::from_secs(30),
+                futures_util::future::join_all(prepared.iter().map(
+                    |(owned, claim, accept, revoke)| async {
+                        tokio::join!(send_claim(&app, &owned.device, claim, Some(&a2)), async {
+                            if *revoke {
+                                devices::apply(&db, owned.pseudonym.as_str(), Action::Revoke)
+                                    .await
+                                    .map(|_| StatusCode::OK)
+                                    .map_err(|error| format!("{error:#}"))
+                            } else {
+                                Ok(post_accept(&app, accept).await.0)
+                            }
+                        },)
+                    },
+                )),
+            )
+            .await
+            .expect("no deadlock: all finished in time");
+            for (n, ((status, body), other)) in outcomes.into_iter().enumerate() {
+                assert_eq!(other, Ok(StatusCode::OK), "batch {batch} device {n}");
+                assert!(
+                    status == StatusCode::OK || status == StatusCode::FORBIDDEN,
+                    "batch {batch} device {n}: {status} {body}"
+                );
+            }
+        }
+    }
+
+    /// Closes the open connections of the pool and gives the new ones a statement timeout.
+    async fn with_statement_timeout(db: &PgPool, timeout: &str) {
+        sqlx::query(&format!(
+            "DO $$ BEGIN EXECUTE format('ALTER DATABASE %I SET statement_timeout = %L', \
+             current_database(), '{timeout}'); END $$"
+        ))
+        .execute(db)
+        .await
+        .unwrap();
+        sqlx::query(
+            "SELECT pg_terminate_backend(pid) FROM pg_stat_activity \
+             WHERE datname = current_database() AND pid <> pg_backend_pid()",
+        )
+        .execute(db)
+        .await
+        .unwrap();
+    }
+
+    /// Migration 0015 applies after a 0014 file that another branch adds, also to a database where
+    /// 0014 is already applied. The test uses the real `0014_entra_join.sql` when the branch has
+    /// it, and a stand-in otherwise.
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL"]
+    async fn the_activity_migration_applies_after_another_migration_14() {
+        let scratch = std::env::temp_dir().join(format!(
+            "open-pact-migrations-{:032x}",
+            rand::random::<u128>()
+        ));
+        let (before, all) = (scratch.join("before"), scratch.join("all"));
+        std::fs::create_dir_all(&before).unwrap();
+        std::fs::create_dir_all(&all).unwrap();
+        let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations");
+        let mut numbers = std::collections::BTreeSet::new();
+        for entry in std::fs::read_dir(&source).unwrap() {
+            let entry = entry.unwrap();
+            let name = entry.file_name().into_string().unwrap();
+            let number = name.split('_').next().unwrap().to_owned();
+            assert!(
+                numbers.insert(number.clone()),
+                "two migrations share the number of {name}"
+            );
+            std::fs::copy(entry.path(), all.join(&name)).unwrap();
+            if number != "0015" {
+                std::fs::copy(entry.path(), before.join(&name)).unwrap();
+            }
+        }
+        assert!(numbers.contains("0015"), "{numbers:?}");
+        if !all.join("0014_entra_join.sql").exists() {
+            for dir in [&before, &all] {
+                std::fs::write(
+                    dir.join("0014_entra_join.sql"),
+                    "CREATE TABLE entra_probe (id int PRIMARY KEY);\n",
+                )
+                .unwrap();
+            }
+        }
+        let db = testdb::empty().await;
+        sqlx::migrate::Migrator::new(before.as_path())
+            .await
+            .unwrap()
+            .run(&db)
+            .await
+            .expect("migrate up to 0014");
+        // A device with two enrolments that claimed (1), one with an enrolment that never claimed
+        // (2), one that claimed under a single enrolment (3), one that claimed under a manifest A,
+        // enrolled under B and accepted C from B: the acceptance deleted the enrolment under A with
+        // its claim time, so its only enrolment holds no claim time but the acceptance signature of
+        // the device (4; C is `hash_b` here), and one whose enrolment under A holds a claim time
+        // older than its enrolment time, beside a newer enrolment under B with another invitation
+        // (5).
+        let (hash_a, hash_b) = (
+            format!("sha256:{}", "a1".repeat(32)),
+            format!("sha256:{}", "b2".repeat(32)),
+        );
+        let (invitation_a, invitation_b) = (
+            format!("sha256:{}", "c3".repeat(32)),
+            format!("sha256:{}", "d4".repeat(32)),
+        );
+        for invitation in [&invitation_a, &invitation_b] {
+            sqlx::query(
+                "INSERT INTO invitations (hash, note, expires_at) \
+                 VALUES ($1, 'Laptop, Example Person', now() + interval '1 day')",
+            )
+            .bind(invitation)
+            .execute(&db)
+            .await
+            .unwrap();
+        }
+        for (pseudonym, manifest, claimed, enrolled, invitation, accepted) in [
+            (id(1), &hash_a, Some("5 hours"), "9 hours", None, false),
+            (id(1), &hash_b, Some("2 hours"), "6 hours", None, false),
+            (id(2), &hash_a, None, "9 hours", None, false),
+            (id(3), &hash_b, Some("30 minutes"), "9 hours", None, false),
+            (id(4), &hash_b, None, "6 hours", None, true),
+            (
+                id(5),
+                &hash_a,
+                Some("8 hours"),
+                "1 hour",
+                Some(&invitation_a),
+                false,
+            ),
+            (id(5), &hash_b, None, "5 hours", Some(&invitation_b), false),
+        ] {
+            sqlx::query(
+                "INSERT INTO devices (pseudonym, manifest_hash, owner_key, owner_signature, salt, \
+                                      state, enrolled_at, last_claim_at, last_result, invitation, \
+                                      accept_device_signature) \
+                 VALUES ($1, $2, '{}', '', '00', 'approved', now() - $4::interval, \
+                         now() - $3::interval, CASE WHEN $3::text IS NULL THEN NULL ELSE 'accepted' END, \
+                         $5, CASE WHEN $6 THEN 'signature' END)",
+            )
+            .bind(&pseudonym)
+            .bind(manifest)
+            .bind(claimed)
+            .bind(enrolled)
+            .bind(invitation)
+            .bind(accepted)
+            .execute(&db)
+            .await
+            .unwrap();
+        }
+        sqlx::migrate::Migrator::new(all.as_path())
+            .await
+            .unwrap()
+            .run(&db)
+            .await
+            .expect("migrate 0015 after an applied 0014");
+        let _ = std::fs::remove_dir_all(&scratch);
+        let column: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM information_schema.columns \
+             WHERE table_name = 'devices' AND column_name = 'inactive_reported_at'",
+        )
+        .fetch_one(&db)
+        .await
+        .unwrap();
+        assert_eq!(column, 0);
+        // The migration writes one row for each device, from the newest of the times its enrolments
+        // hold (the later of the claim time and the enrolment time), with no threshold and no mark.
+        // A device is heard when one of its enrolments has a claim time or an acceptance signature.
+        let rows: Vec<(String, bool, bool, bool, String, Option<String>)> = sqlx::query_as(
+            "SELECT pseudonym, inactive_reported_at IS NULL AND state_seq = 0, threshold IS NULL, \
+                    first_claim_seen, threshold_manifest, invitation \
+             FROM device_activity ORDER BY pseudonym",
+        )
+        .fetch_all(&db)
+        .await
+        .unwrap();
+        assert_eq!(
+            rows,
+            [
+                (id(1), true, true, true, hash_b.clone(), None),
+                (id(2), true, true, false, hash_a.clone(), None),
+                (id(3), true, true, true, hash_b.clone(), None),
+                (id(4), true, true, true, hash_b.clone(), None),
+                (
+                    id(5),
+                    true,
+                    true,
+                    true,
+                    hash_a.clone(),
+                    Some(invitation_a.clone())
+                ),
+            ]
+        );
+        let time_of = |hash: String| {
+            let db = db.clone();
+            async move {
+                sqlx::query_scalar::<_, String>(
+                    "SELECT string_agg(a.pseudonym, ',' ORDER BY a.pseudonym) FROM device_activity a \
+                     JOIN devices d ON d.pseudonym = a.pseudonym AND d.manifest_hash = $1 \
+                      AND GREATEST(d.last_claim_at, d.enrolled_at) = a.last_claim_at",
+                )
+                .bind(hash)
+                .fetch_one(&db)
+                .await
+                .unwrap()
+            }
+        };
+        // Devices 1 and 3 hold the time of their claim under B, device 4 the enrolment time of its
+        // only enrolment, device 2 the enrolment time under A, and device 5 the enrolment time
+        // under A, because the claim time of that enrolment is older than the enrolment itself.
+        assert_eq!(
+            time_of(hash_b.clone()).await,
+            [id(1), id(3), id(4)].join(",")
+        );
+        assert_eq!(time_of(hash_a.clone()).await, [id(2), id(5)].join(","));
+        // A gateway with a threshold of three hours: the gateways of manifest A skip device 2, whose
+        // enrolment is nine hours old and that never ran past it; the gateways of manifest B report
+        // device 4, whose acceptance shows that it ran, and neither device 1 and 3, which claimed
+        // two hours and 30 minutes ago, nor device 5, whose time is one hour old.
+        let three = devices::Rule {
+            inactive_after: Some(time::Duration::hours(3)),
+        };
+        assert_eq!(
+            devices::set_missing_thresholds(&db, &hooks::Hooks::default(), three)
+                .await
+                .unwrap(),
+            5
+        );
+        let sweep = |hash: String| {
+            let db = db.clone();
+            async move {
+                super::report_inactive(&db, None, &hooks::Hooks::default(), &hash)
+                    .await
+                    .unwrap();
+            }
+        };
+        sweep(hash_a.clone()).await;
+        assert_eq!(activity(&db, &id(2)).await, (None, 0), "never heard");
+        sweep(hash_b.clone()).await;
+        assert_eq!(activity(&db, &id(4)).await.1, 1, "silent for six hours");
+        for n in [1, 2, 3, 5] {
+            assert_eq!(activity(&db, &id(n)).await, (None, 0), "device {n}");
+        }
+        // The first claim of device 2 ends that: nine silent hours later it is reported.
+        hear(&db, &id(2), &hash_a).await;
+        assert_eq!(activity(&db, &id(2)).await, (None, 0), "heard just now");
+        set_activity(&db, &id(2), "4 hours", Some(3 * 3600)).await;
+        sweep(hash_a.clone()).await;
+        assert_eq!(
+            activity(&db, &id(2)).await.1,
+            1,
+            "heard once, silent for four hours"
+        );
+    }
+
     /// `devices approve` and `devices revoke` send one `device_state` event for a change and none for
     /// an action that changes nothing. The child process reads `GATEWAY_SIEM_FILE` as the CLI does.
     #[tokio::test]
@@ -3049,6 +5880,7 @@ mod tests {
             kek: Arc::new(kek),
             observe: None,
             entra: None,
+            inactive_after: None,
         };
         let router = router(app.clone());
         let (key, _) = enrolled_claim(&router, &db, &old).await;
@@ -3248,6 +6080,32 @@ mod tests {
         observe: Option<Arc<metrics::Observation>>,
         entra: Option<Arc<entra::Entra>>,
     ) -> (Router, PgPool) {
+        let (app, db, _) = test_app_hooked(
+            toml,
+            enrol_limit,
+            nonce_limit,
+            max_connections,
+            auto_approve,
+            siem,
+            observe,
+            entra,
+        )
+        .await;
+        (app, db)
+    }
+
+    /// `test_app_entra` with the pause points of the app, for a test that stops a request.
+    #[allow(clippy::too_many_arguments)]
+    async fn test_app_hooked(
+        toml: &str,
+        enrol_limit: u32,
+        nonce_limit: u32,
+        max_connections: u32,
+        auto_approve: bool,
+        siem: Option<siem::Exporter>,
+        observe: Option<Arc<metrics::Observation>>,
+        entra: Option<Arc<entra::Entra>>,
+    ) -> (Router, PgPool, Arc<hooks::Hooks>) {
         let db = testdb::fresh_with_max_connections(max_connections).await;
         let kek = SealingKey::new(&TEST_KEK);
         let keys = Keys::load_or_create(&db, &kek).await.unwrap();
@@ -3282,8 +6140,10 @@ mod tests {
         });
         let current = Arc::new(RwLock::new(enforced.clone()));
         let read_db = testdb::read_pool(&db, max_connections.min(2));
+        let owners = owners_for(&current, &db, &read_db, urls, observe.clone());
+        let hooks = owners.hooks();
         let app = router(App {
-            owners: owners_for(&current, &db, &read_db, urls, observe.clone()),
+            owners,
             wait: Duration::from_secs(3),
             enforced,
             current,
@@ -3297,8 +6157,9 @@ mod tests {
             kek: Arc::new(kek),
             observe,
             entra,
+            inactive_after: None,
         });
-        (app, db)
+        (app, db, hooks)
     }
 
     async fn observed_app(nonce_limit: u32) -> (Router, PgPool, Arc<metrics::Metrics>) {

@@ -372,7 +372,9 @@ mod tests {
             open_pact_core::timestamp::parse_rfc3339("2026-10-12T09:00:00Z").unwrap();
 
         let mut a = db.begin().await.unwrap();
-        crate::devices::lock(&mut a, &device, "m").await.unwrap();
+        crate::devices::lock_all(&mut a, device.as_str())
+            .await
+            .unwrap();
         let stale = load(&mut a, &device, "m").await.unwrap();
         assert!(stale.is_empty());
 
@@ -384,7 +386,9 @@ mod tests {
         let b_device = device.clone();
         let b = tokio::spawn(async move {
             let mut b = sqlx::Connection::begin(&mut *b_conn).await.unwrap();
-            crate::devices::lock(&mut b, &b_device, "m").await.unwrap();
+            crate::devices::lock_all(&mut b, b_device.as_str())
+                .await
+                .unwrap();
             let mut failures = load(&mut b, &b_device, "m").await.unwrap();
             failures.entry("firewall".into()).or_insert(t0);
             save(&mut b, &b_device, "m", &failures, &ends_for(&failures))

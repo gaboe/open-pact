@@ -19,6 +19,20 @@ pub async fn fresh_with_session_settings(settings: &[(&str, &str)]) -> PgPool {
 }
 
 async fn fresh_with(max_connections: u32, settings: &[(&str, &str)]) -> PgPool {
+    let db = empty_with(max_connections, settings).await;
+    sqlx::migrate!("./migrations")
+        .run(&db)
+        .await
+        .expect("migrate");
+    db
+}
+
+/// A fresh database with no table: the test runs the migrations itself.
+pub async fn empty() -> PgPool {
+    empty_with(10, &[]).await
+}
+
+async fn empty_with(max_connections: u32, settings: &[(&str, &str)]) -> PgPool {
     let url = std::env::var("TEST_DATABASE_URL").expect("TEST_DATABASE_URL must be set");
     let admin = PgPool::connect(&url)
         .await
@@ -29,16 +43,11 @@ async fn fresh_with(max_connections: u32, settings: &[(&str, &str)]) -> PgPool {
         .await
         .expect("create test database");
     let options: PgConnectOptions = url.parse().expect("TEST_DATABASE_URL");
-    let db = PgPoolOptions::new()
+    PgPoolOptions::new()
         .max_connections(max_connections)
         .connect_with(options.database(&name).options(settings.iter().copied()))
         .await
-        .expect("connect test database");
-    sqlx::migrate!("./migrations")
-        .run(&db)
-        .await
-        .expect("migrate");
-    db
+        .expect("connect test database")
 }
 
 /// A read pool for a test database: few connections, and idle ones close at once, so many tests

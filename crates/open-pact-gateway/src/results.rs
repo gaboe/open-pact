@@ -22,7 +22,7 @@ use time::{Duration, OffsetDateTime};
 
 use crate::claims::{Opener, SELECT_STORED, Stored, StoredRow};
 use crate::seal::SealingKey;
-use crate::standing::{self, LastDecision, Standing};
+use crate::standing::{self, Standing};
 use crate::{devices, grace};
 
 /// How many rows one query reads while `list` looks for matches.
@@ -200,12 +200,23 @@ impl<'a> Manifests<'a> {
     }
 
     pub(crate) async fn get(&mut self, hash: &str) -> anyhow::Result<Option<&Manifest>> {
+        let db = self.db;
+        self.get_via(db, hash).await
+    }
+
+    /// `get`, reading through `executor`, such as the connection of an open transaction, so no
+    /// second connection of the pool is needed while the caller holds one.
+    pub(crate) async fn get_via<'e>(
+        &mut self,
+        executor: impl sqlx::PgExecutor<'e>,
+        hash: &str,
+    ) -> anyhow::Result<Option<&Manifest>> {
         if !self.found.contains_key(hash) {
             let toml: Option<String> = sqlx::query_scalar(
                 "SELECT toml FROM manifest_versions WHERE hash = $1 ORDER BY version DESC LIMIT 1",
             )
             .bind(hash)
-            .fetch_optional(self.db)
+            .fetch_optional(executor)
             .await?;
             let manifest = match toml {
                 Some(toml) => Some(Manifest::parse(toml.as_bytes())?),
@@ -246,16 +257,16 @@ fn access_until(stored: &Value) -> Option<String> {
     stored["certificate_not_after"].as_str().map(str::to_owned)
 }
 
-/// The inactive threshold of a device whose last claim decision is `last`. It reads the manifest
-/// that decision was made under. When that version is no longer stored, the manifest the process
-/// started with stands in for it. `inactive_after` wins when it is set.
+/// The inactive threshold of a device whose last claim decision was made under `manifest`. When
+/// that version is no longer stored, the manifest the process started with stands in for it.
+/// `inactive_after` wins when it is set.
 pub(crate) async fn inactive_threshold(
     manifests: &mut Manifests<'_>,
-    last: &LastDecision,
+    manifest: &str,
     inactive_after: Option<Duration>,
 ) -> anyhow::Result<Option<Duration>> {
     let startup = manifests.startup;
-    let stored = manifests.get(&last.manifest).await?;
+    let stored = manifests.get(manifest).await?;
     Ok(standing::inactive_after(stored.or(startup), inactive_after))
 }
 
@@ -269,7 +280,7 @@ pub(crate) async fn device_standing(
 ) -> anyhow::Result<Standing> {
     let last = standing::last_decision(db, device).await?;
     let threshold = match &last {
-        Some(last) => inactive_threshold(manifests, last, inactive_after).await?,
+        Some(last) => inactive_threshold(manifests, &last.manifest, inactive_after).await?,
         None => None,
     };
     Ok(standing::standing(last.as_ref(), threshold, now))

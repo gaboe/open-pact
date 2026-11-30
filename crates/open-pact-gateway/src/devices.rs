@@ -8,6 +8,7 @@ use sha2::{Digest, Sha256};
 use sqlx::{PgConnection, PgPool};
 use time::{Duration, OffsetDateTime};
 
+use crate::hooks::Hooks;
 use crate::results::{Manifests, inactive_threshold};
 use crate::standing::{self, LastDecision, Standing};
 use crate::translog;
@@ -83,43 +84,32 @@ pub fn commitment(salt_hex: &str, device: &str) -> anyhow::Result<String> {
     Ok(format!("sha256:{}", hex::encode(h.finalize())))
 }
 
-/// The state of `device` under `manifest`, with its row locked until the transaction ends. Claims
-/// of one device then load, evaluate and save their grace state one after another (R2-M4).
-pub async fn lock(
-    conn: &mut PgConnection,
-    device: &Pseudonym,
-    manifest: &str,
-) -> anyhow::Result<Option<State>> {
-    let state: Option<String> = sqlx::query_scalar(
-        "SELECT state FROM devices WHERE pseudonym = $1 AND manifest_hash = $2 FOR UPDATE",
-    )
-    .bind(device.as_str())
-    .bind(manifest)
-    .fetch_optional(conn)
-    .await?;
-    state.as_deref().map(State::parse).transpose()
-}
-
-/// An enrolment of one device: the manifest its owner signed, its state, its salt and its owner.
+/// An enrolment of one device: the manifest its owner signed, its state, its salt and its owner, and
+/// the invitation it was made with.
+#[derive(Clone)]
 pub struct Enrolment {
     pub manifest: String,
     pub state: State,
     pub salt: String,
     pub owner_key: Value,
+    pub invitation: Option<String>,
 }
 
 /// The enrolment `device` uses: the one under `current` if it has one, else its newest. A device
 /// enrolled under an earlier manifest keeps that enrolment until its owner accepts `current`.
-const BOUND: &str = "SELECT manifest_hash, state, salt, owner_key FROM devices WHERE pseudonym = $1 \
-     ORDER BY manifest_hash = $2 DESC, enrolled_at DESC LIMIT 1";
+const BOUND: &str = "SELECT manifest_hash, state, salt, owner_key, invitation FROM devices \
+     WHERE pseudonym = $1 ORDER BY manifest_hash = $2 DESC, enrolled_at DESC LIMIT 1";
 
-fn enrolment(row: (String, String, String, Value)) -> anyhow::Result<Enrolment> {
-    let (manifest, state, salt, owner_key) = row;
+type EnrolmentRow = (String, String, String, Value, Option<String>);
+
+fn enrolment(row: EnrolmentRow) -> anyhow::Result<Enrolment> {
+    let (manifest, state, salt, owner_key, invitation) = row;
     Ok(Enrolment {
         manifest,
         state: State::parse(&state)?,
         salt,
         owner_key,
+        invitation,
     })
 }
 
@@ -136,19 +126,19 @@ pub async fn bound(
     row.map(enrolment).transpose()
 }
 
-/// `bound`, with its row locked until the transaction ends. A claim or an acceptance decides on
-/// the enrolment it locked, so two requests for one device cannot both pass.
-pub async fn lock_bound(
-    conn: &mut PgConnection,
-    device: &Pseudonym,
-    current: &str,
-) -> anyhow::Result<Option<Enrolment>> {
-    let row = sqlx::query_as(&format!("{BOUND} FOR UPDATE"))
-        .bind(device.as_str())
-        .bind(current)
-        .fetch_optional(conn)
-        .await?;
-    row.map(enrolment).transpose()
+/// `bound`, from the enrolments that `lock_all` returned: the one under `current` if there is one,
+/// else the newest. It reads no table, so it takes no lock and finds no enrolment that was added
+/// after `lock_all`.
+pub fn bound_in<'a>(locked: &'a [Enrolment], current: &str) -> Option<&'a Enrolment> {
+    // `lock_all` returns the enrolments oldest first.
+    under(locked, current).or(locked.last())
+}
+
+/// The enrolment of the locked ones that is under `manifest`.
+pub fn under<'a>(locked: &'a [Enrolment], manifest: &str) -> Option<&'a Enrolment> {
+    locked
+        .iter()
+        .find(|enrolment| enrolment.manifest == manifest)
 }
 
 pub async fn revoked_anywhere(conn: &mut PgConnection, device: &Pseudonym) -> anyhow::Result<bool> {
@@ -178,12 +168,17 @@ pub struct Applied {
     pub change: Option<Change>,
 }
 
-/// Applies `action` to every enrolment of `device` and logs each change.
+/// Applies `action` to every enrolment of `device` and logs each change. It does not write
+/// `device_activity`: the sweep reads the registrations themselves.
 pub async fn apply(db: &PgPool, device: &str, action: Action) -> anyhow::Result<Applied> {
     let mut tx = db.begin().await?;
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+        .execute(&mut *tx)
+        .await?;
     translog::lock(&mut tx).await?;
     let rows: Vec<(String, String, String)> = sqlx::query_as(
-        "SELECT manifest_hash, state, salt FROM devices WHERE pseudonym = $1 ORDER BY enrolled_at FOR UPDATE",
+        "SELECT manifest_hash, state, salt FROM devices WHERE pseudonym = $1 \
+         ORDER BY enrolled_at, manifest_hash FOR UPDATE",
     )
     .bind(device)
     .fetch_all(&mut *tx)
@@ -367,8 +362,524 @@ pub async fn record_claim(
     Ok(())
 }
 
-/// The note of the invitation this device enrolled with under `manifest_hash`; empty when it has
-/// none.
+/// The longest inactive threshold the gateway stores, 3650 days. A larger one makes the sweep
+/// subtract more than the range of a timestamp. The gateway refuses it at start, and clamps one
+/// that a manifest of an older claim brings in.
+pub const MAX_THRESHOLD: Duration = Duration::days(3650);
+
+/// Refuses an inactive threshold above `MAX_THRESHOLD`, with the name of its source.
+pub fn check_threshold(threshold: Option<Duration>, source: &str) -> anyhow::Result<()> {
+    match threshold {
+        Some(threshold) if threshold > MAX_THRESHOLD => bail!(
+            "the inactive threshold of {source} is {} days, more than the {} days the gateway keeps",
+            threshold.whole_days(),
+            MAX_THRESHOLD.whole_days()
+        ),
+        _ => Ok(()),
+    }
+}
+
+/// Where the inactive threshold of a claim comes from: `INACTIVE_AFTER` when it is set, else
+/// the schedule of the manifest the claim is evaluated under.
+#[derive(Clone, Copy, Default)]
+pub struct Rule {
+    pub inactive_after: Option<Duration>,
+}
+
+impl Rule {
+    /// The threshold in seconds that a claim evaluated under `manifest` gives its device, or None
+    /// when that manifest has no inactivity rule.
+    pub fn seconds(&self, manifest: Option<&Manifest>) -> Option<i64> {
+        standing::inactive_after(manifest, self.inactive_after)
+            .map(|threshold| threshold.min(MAX_THRESHOLD).whole_seconds())
+    }
+}
+
+/// The first statement of a transaction that reads or changes the enrolments of a device: it locks
+/// all of them, oldest first, and returns them as they stand after the locks. A claim, an
+/// acceptance, `devices approve` and `devices revoke` all lock them in this order, so two of them
+/// never wait on each other's rows in a cycle. The caller picks the enrolment it needs from the
+/// returned rows (`bound_in`, `under`) and reads no other row of `devices` with a lock. An enrolment
+/// that another transaction commits after this statement is therefore never locked, out of order,
+/// by a later statement: the claim is ordered before that enrolment. The row of the device in
+/// `device_activity` comes after, and the sweep takes it first but never waits for a row
+/// (`SKIP LOCKED`), so it takes part in no cycle either.
+pub async fn lock_all(conn: &mut PgConnection, device: &str) -> anyhow::Result<Vec<Enrolment>> {
+    let rows: Vec<EnrolmentRow> = sqlx::query_as(
+        "SELECT manifest_hash, state, salt, owner_key, invitation FROM devices \
+         WHERE pseudonym = $1 ORDER BY enrolled_at, manifest_hash FOR UPDATE",
+    )
+    .bind(device)
+    .fetch_all(conn)
+    .await?;
+    rows.into_iter().map(enrolment).collect()
+}
+
+/// What a device that comes back after a silence needs for its `active` event.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Returned {
+    /// The transition counter of the device after this change.
+    pub state_seq: i64,
+    /// The stored time of the claim, by the clock of the database. It is the time of the event too.
+    pub last_claim_at: OffsetDateTime,
+    /// The invitation the note of the event comes from.
+    pub invitation: Option<String>,
+}
+
+/// What a stored claim decision tells the row of its device.
+pub struct Hearing<'a> {
+    pub device: &'a Pseudonym,
+    /// The manifest of the enrolment that the claim was made under.
+    pub manifest: &'a str,
+    /// The threshold in seconds of the manifest the claim was evaluated under; None when that
+    /// manifest has no inactivity rule.
+    pub threshold: Option<i64>,
+}
+
+/// Records a stored claim decision of a device, accepted or denied, whatever the state of its
+/// enrolment: it sets the claim time to the clock of the database, the threshold of the manifest
+/// the claim was evaluated under (or that it has none), and the invitation of the enrolment. A row
+/// that does not exist yet is created. The row holds no copy of the approval of the device, so no
+/// writer of the approval touches it. When the device was marked inactive, the claim clears the mark
+/// and increments `state_seq`, whatever the state of the enrolment: the device was heard.
+///
+/// The caller's transaction holds `lock_all` of the device. The first statement locks the row of
+/// the device and reads its mark, so a sweep skips it and what it read stays true until the commit.
+/// A device without a row inserts one with `ON CONFLICT DO NOTHING`: when another transaction
+/// inserted the row in the meantime, the insert waits for it, does nothing, and the loop locks that
+/// row and reads its mark. When the device was marked, the result is what the `active` event carries,
+/// all of it as stored. The caller sends the event after it commits.
+pub async fn heard(
+    conn: &mut PgConnection,
+    hearing: &Hearing<'_>,
+) -> anyhow::Result<Option<Returned>> {
+    let Hearing {
+        device,
+        manifest,
+        threshold,
+    } = *hearing;
+    loop {
+        let was_marked: Option<bool> = sqlx::query_scalar(
+            "SELECT inactive_reported_at IS NOT NULL FROM device_activity \
+             WHERE pseudonym = $1 FOR UPDATE",
+        )
+        .bind(device.as_str())
+        .fetch_optional(&mut *conn)
+        .await?;
+        if let Some(was_marked) = was_marked {
+            let (state_seq, last_claim_at, invitation): (i64, OffsetDateTime, Option<String>) =
+                sqlx::query_as(
+                    "UPDATE device_activity SET last_claim_at = clock_timestamp(), \
+                         threshold = $3::bigint * interval '1 second', \
+                         no_rule = $3::bigint IS NULL, \
+                         invitation = (SELECT invitation FROM devices \
+                                       WHERE pseudonym = $1 AND manifest_hash = $2), \
+                         first_claim_seen = true, threshold_manifest = NULL, \
+                         state_seq = state_seq + CASE WHEN inactive_reported_at IS NOT NULL \
+                                                      THEN 1 ELSE 0 END, \
+                         inactive_reported_at = NULL \
+                     WHERE pseudonym = $1 RETURNING state_seq, last_claim_at, invitation",
+                )
+                .bind(device.as_str())
+                .bind(manifest)
+                .bind(threshold)
+                .fetch_one(&mut *conn)
+                .await?;
+            return Ok(was_marked.then_some(Returned {
+                state_seq,
+                last_claim_at,
+                invitation,
+            }));
+        }
+        let inserted = sqlx::query(
+            "INSERT INTO device_activity (pseudonym, last_claim_at, threshold, no_rule, invitation) \
+             VALUES ($1, clock_timestamp(), $3::bigint * interval '1 second', $3::bigint IS NULL, \
+                     (SELECT invitation FROM devices WHERE pseudonym = $1 AND manifest_hash = $2)) \
+             ON CONFLICT (pseudonym) DO NOTHING",
+        )
+        .bind(device.as_str())
+        .bind(manifest)
+        .bind(threshold)
+        .execute(&mut *conn)
+        .await?
+        .rows_affected();
+        if inserted == 1 {
+            // A new row was never marked.
+            return Ok(None);
+        }
+    }
+}
+
+/// A device that the sweep just reported inactive, as stored.
+#[derive(Debug, PartialEq, Eq)]
+pub struct WentInactive {
+    pub device: Pseudonym,
+    /// The time of the mark, by the clock of the database. It is the time of the event.
+    pub inactive_at: OffsetDateTime,
+    /// The time of the newest claim of the device, by the clock of the database.
+    pub last_claim_at: OffsetDateTime,
+    /// The transition counter of the device after this change.
+    pub state_seq: i64,
+    /// The invitation the note of the event comes from.
+    pub invitation: Option<String>,
+}
+
+/// How many devices one sweep statement selects, locks and marks at most. A claim, a revocation or
+/// an acceptance that wants a device the statement holds waits for these devices at most.
+pub const SWEEP_BATCH: i64 = 50;
+
+/// Where the next sweep statement of a run goes on: after the last candidate of this one, whether
+/// the statement marked it or skipped it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Cursor {
+    last_claim_at: OffsetDateTime,
+    pseudonym: String,
+}
+
+/// What one sweep statement did: the devices it marked, for the events, and where the run goes on.
+/// `next` is None when the statement saw fewer candidates than a batch, so the run ends. A marked
+/// row whose pseudonym is not in the format of a pseudonym has no event.
+pub struct Swept {
+    pub gone: Vec<WentInactive>,
+    pub next: Option<Cursor>,
+}
+
+/// The manifest hash the sweep decides under, with the number of the parameter that holds the hash
+/// of the file manifest this gateway runs: the active database manifest version when there is one,
+/// else that file manifest. Every gateway reads it for itself, so no table keeps a copy of it.
+fn enforced_hash(file_hash: &str) -> String {
+    format!("COALESCE((SELECT m.hash FROM manifest_versions m WHERE m.active), {file_hash})")
+}
+
+/// What the row of `device_activity a` says about a silent device: it is not marked yet, the gateway
+/// has heard the device (`first_claim_seen`), its manifest has an inactivity rule and a stored
+/// threshold, and its last claim, by the clock of the database, is older than that threshold. A row
+/// without a stored threshold (one that the migration wrote, before a start of a gateway with a
+/// threshold) is not silent, and neither is a row of a device that was never heard. The selection,
+/// the lock step and the mark use this one text, so the lock step sees a row that a claim changed
+/// after the selection.
+const SILENT_ROW: &str = "a.inactive_reported_at IS NULL AND NOT a.no_rule \
+    AND a.threshold IS NOT NULL AND a.first_claim_seen \
+    AND a.last_claim_at < clock_timestamp() - a.threshold";
+
+/// What the registrations say about a silent device: not revoked under any manifest.
+const NOT_REVOKED: &str =
+    "NOT EXISTS (SELECT 1 FROM devices r WHERE r.pseudonym = a.pseudonym AND r.state = 'revoked')";
+
+/// Marks up to `SWEEP_BATCH` silent devices inactive. The registrations of the device decide, and no
+/// writer keeps a copy of them: the statements read `device_activity`, `devices` and the active
+/// row of `manifest_versions`, never a manifest document. `file_hash` is the hash of the file
+/// manifest this gateway runs, for a database with no active manifest version.
+///
+/// 1. It selects at most `SWEEP_BATCH` candidates after `after`, oldest claim first, without a lock:
+///    approved, not revoked, registered under the enforced manifest, silent.
+/// 2. It runs one SQL statement in a transaction of its own, which locks the rows of those candidates
+///    in `device_activity` with `FOR UPDATE SKIP LOCKED`, and for each of them the one registration
+///    under the enforced manifest with `FOR SHARE SKIP LOCKED` (one row per device, so at most
+///    `SWEEP_BATCH` of each), tests the condition again on the rows it locked, and marks the devices
+///    that still pass, with the next `state_seq`. It never waits for a row: a device that another
+///    transaction holds is left for the next run.
+/// 3. It commits at once. A claim, a revocation, an approval change or an acceptance that wants one
+///    of the locked rows waits for this one statement. A change that committed before the lock is
+///    seen by the test again.
+///
+/// A marked row whose pseudonym is not in the format of a pseudonym has no event: one bounded
+/// warning per statement counts them. The result lists the devices in the order of their claim.
+pub async fn mark_silent(
+    db: &PgPool,
+    hooks: &Hooks,
+    file_hash: &str,
+    after: Option<&Cursor>,
+) -> anyhow::Result<Swept> {
+    type Row = (String, OffsetDateTime, OffsetDateTime, i64, Option<String>);
+    let enforced = enforced_hash("$4");
+    let candidates: Vec<(String, OffsetDateTime)> = sqlx::query_as(&format!(
+        "SELECT a.pseudonym, a.last_claim_at FROM device_activity a \
+         WHERE ($1::timestamptz IS NULL OR (a.last_claim_at, a.pseudonym) > ($1, $2::text)) \
+           AND {SILENT_ROW} \
+           AND EXISTS (SELECT 1 FROM devices d WHERE d.pseudonym = a.pseudonym \
+                       AND d.manifest_hash = {enforced} AND d.state = 'approved') \
+           AND {NOT_REVOKED} \
+         ORDER BY a.last_claim_at, a.pseudonym LIMIT $3"
+    ))
+    .bind(after.map(|cursor| cursor.last_claim_at))
+    .bind(after.map(|cursor| cursor.pseudonym.as_str()))
+    .bind(SWEEP_BATCH)
+    .bind(file_hash)
+    .fetch_all(db)
+    .await?;
+    let next = candidates
+        .last()
+        .filter(|_| i64::try_from(candidates.len()).is_ok_and(|seen| seen >= SWEEP_BATCH))
+        .map(|(pseudonym, last_claim_at)| Cursor {
+            last_claim_at: *last_claim_at,
+            pseudonym: pseudonym.clone(),
+        });
+    hooks.hit("sweep_selected").await;
+    if candidates.is_empty() {
+        return Ok(Swept { gone: vec![], next });
+    }
+    let pseudonyms: Vec<String> = candidates
+        .into_iter()
+        .map(|(pseudonym, _)| pseudonym)
+        .collect();
+    let enforced = enforced_hash("$2");
+    let mut tx = db.begin().await?;
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+        .execute(&mut *tx)
+        .await?;
+    // One statement. In READ COMMITTED a row lock follows a row that a transaction changed after the
+    // snapshot of the statement to its newest version and tests the WHERE of the lock again, so a
+    // claim or a revocation that committed after the selection leaves the device out of `locked` or
+    // `held`. The mark then updates only the devices of both.
+    let rows: Vec<Row> = sqlx::query_as(&format!(
+        "WITH locked AS MATERIALIZED ( \
+             SELECT a.pseudonym FROM device_activity a \
+             WHERE a.pseudonym = ANY($1) AND {SILENT_ROW} \
+             ORDER BY a.pseudonym FOR UPDATE OF a SKIP LOCKED \
+         ), held AS MATERIALIZED ( \
+             SELECT d.pseudonym FROM devices d \
+             WHERE d.pseudonym = ANY(ARRAY(SELECT pseudonym FROM locked)) \
+               AND d.manifest_hash = {enforced} AND d.state = 'approved' \
+             ORDER BY d.pseudonym FOR SHARE OF d SKIP LOCKED \
+         ) \
+         UPDATE device_activity a \
+         SET inactive_reported_at = clock_timestamp(), state_seq = a.state_seq + 1 \
+         FROM held h \
+         WHERE a.pseudonym = h.pseudonym AND {SILENT_ROW} AND {NOT_REVOKED} \
+         RETURNING a.pseudonym, a.inactive_reported_at, a.last_claim_at, a.state_seq, a.invitation"
+    ))
+    .bind(&pseudonyms)
+    .bind(file_hash)
+    .fetch_all(&mut *tx)
+    .await?;
+    hooks.hit("sweep_locked").await;
+    tx.commit().await?;
+    let mut unparsable = vec![];
+    let mut gone: Vec<WentInactive> = rows
+        .into_iter()
+        .filter_map(
+            |(pseudonym, inactive_at, last_claim_at, state_seq, invitation)| {
+                match Pseudonym::try_from(pseudonym.clone()) {
+                    Ok(device) => Some(WentInactive {
+                        device,
+                        inactive_at,
+                        last_claim_at,
+                        state_seq,
+                        invitation,
+                    }),
+                    Err(_) => {
+                        unparsable.push(pseudonym);
+                        None
+                    }
+                }
+            },
+        )
+        .collect();
+    if let Some(first) = unparsable.first() {
+        // One short line for the statement, whatever the size of the batch.
+        let shown: String = first.chars().take(80).collect();
+        eprintln!(
+            "WARNING: {} devices were marked inactive with a pseudonym that is not in the format of a pseudonym, so they have no event; the first is {shown:?}",
+            unparsable.len()
+        );
+    }
+    gone.sort_by_key(|device| device.last_claim_at);
+    Ok(Swept { gone, next })
+}
+
+/// How many rows one threshold statement changes at most.
+const FILL_BATCH: i64 = 500;
+
+/// How many times the whole start looks again, one second apart, at the rows that another
+/// transaction held. All manifest hashes and the `INACTIVE_AFTER` fill share this budget, so the
+/// start waits about `FILL_RETRIES` seconds at most before the port opens. The look before the
+/// waits is not counted.
+const FILL_RETRIES: u32 = 10;
+const FILL_RETRY_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Gives rows without a threshold `seconds`, until none is left or the shared `waits` run out.
+/// With `manifest`, only the rows that migration 0015 built from that hash. A row that another
+/// transaction holds is skipped by the pass that meets it, so the rows still missing after a pass
+/// are the held ones: the start passes again at once, then waits one second per look while `waits`
+/// lasts. Only rows that still have no threshold change, so a claim that stores one meanwhile is
+/// never overwritten, and no statement waits for a row. When rows are still missing after the last
+/// look, the start logs a warning and goes on.
+async fn fill_thresholds(
+    db: &PgPool,
+    hooks: &Hooks,
+    waits: &mut u32,
+    seconds: i64,
+    manifest: Option<&str>,
+) -> anyhow::Result<u64> {
+    let mut changed = fill_pass(db, seconds, manifest).await?;
+    if missing_threshold(db, manifest).await? {
+        changed += fill_pass(db, seconds, manifest).await?;
+    }
+    while *waits > 0 && missing_threshold(db, manifest).await? {
+        *waits -= 1;
+        hooks.hit("fill_retry_wait").await;
+        tokio::time::sleep(FILL_RETRY_WAIT).await;
+        changed += fill_pass(db, seconds, manifest).await?;
+    }
+    if missing_threshold(db, manifest).await? {
+        eprintln!(
+            "WARNING: some devices still have no inactive threshold, because other transactions held their rows during the start; a later start sets it when that replica gets the row lock and knows the threshold, and the next claim of each device sets it"
+        );
+    }
+    Ok(changed)
+}
+
+/// What one fill statement reports: the rows it locked, the last of them in the order of the
+/// statement (so a cursor never differs from the sort), and the rows it changed.
+type Filled = (i64, Option<String>, i64);
+
+/// One walk over the rows that lack a threshold, from the first pseudonym. Each statement locks at
+/// most `FILL_BATCH` rows with `SKIP LOCKED` at READ COMMITTED, and the next statement starts after
+/// the last pseudonym of the batch the database returned, so the walk never reads a row it has
+/// passed. Returns the rows it changed.
+async fn fill_pass(db: &PgPool, seconds: i64, manifest: Option<&str>) -> anyhow::Result<u64> {
+    let first = fill_statement("");
+    let later = fill_statement("AND b.pseudonym > $4");
+    let mut changed = 0;
+    let mut after: Option<String> = None;
+    loop {
+        let mut tx = db.begin().await?;
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+            .execute(&mut *tx)
+            .await?;
+        let statement = if after.is_some() { &later } else { &first };
+        let mut query = sqlx::query_as(statement)
+            .bind(seconds)
+            .bind(manifest)
+            .bind(FILL_BATCH);
+        if let Some(cursor) = after.as_deref() {
+            query = query.bind(cursor);
+        }
+        let (locked, last, filled): Filled = query.fetch_one(&mut *tx).await?;
+        tx.commit().await?;
+        changed += u64::try_from(filled).unwrap_or(0);
+        match last {
+            Some(last) if locked >= FILL_BATCH => after = Some(last),
+            _ => return Ok(changed),
+        }
+    }
+}
+
+/// The statement of one fill batch; `cursor` is empty for the first batch, else the condition that
+/// starts after the pseudonym bound as `$4`. Binds `$1` the seconds, `$2` the manifest hash or
+/// null, `$3` the batch size.
+fn fill_statement(cursor: &str) -> String {
+    format!(
+        "WITH batch AS MATERIALIZED ( \
+             SELECT b.pseudonym FROM device_activity b \
+             WHERE b.threshold IS NULL AND NOT b.no_rule \
+               AND ($2::text IS NULL OR b.threshold_manifest = $2) {cursor} \
+             ORDER BY b.pseudonym LIMIT $3 FOR UPDATE SKIP LOCKED), \
+         filled AS ( \
+             UPDATE device_activity a SET threshold = $1::bigint * interval '1 second' \
+             FROM batch WHERE a.pseudonym = batch.pseudonym \
+               AND a.threshold IS NULL AND NOT a.no_rule \
+             RETURNING a.pseudonym) \
+         SELECT (SELECT count(*) FROM batch), (SELECT max(pseudonym) FROM batch), \
+                (SELECT count(*) FROM filled)"
+    )
+}
+
+/// Whether a row that the fill can give a threshold has none yet.
+async fn missing_threshold(db: &PgPool, manifest: Option<&str>) -> anyhow::Result<bool> {
+    let missing: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM device_activity b \
+           WHERE b.threshold IS NULL AND NOT b.no_rule \
+             AND ($1::text IS NULL OR b.threshold_manifest = $1))",
+    )
+    .bind(manifest)
+    .fetch_one(db)
+    .await?;
+    Ok(missing)
+}
+
+/// At start: gives the rows that migration 0015 wrote without a threshold (no claim since) the
+/// inactive threshold the gateway can name for them. `INACTIVE_AFTER` wins when it is set, for every
+/// such row. Without it, a row takes the inactivity rule of the manifest version that the database
+/// stores under the hash that the migration stored in `threshold_manifest` (the hash of the
+/// registration it built the row from, not the current hash of any registration, which an acceptance
+/// changes), so a device that claimed under a manifest with 48 hours keeps 48 hours after it
+/// accepted another manifest. Only stored versions count, never the manifest file of this gateway:
+/// the hash of the file can equal a registration while no version is stored. A row whose manifest is
+/// not stored, or has no inactivity rule, stays without a threshold, and the sweep never marks it.
+/// A row that a claim stored a threshold for, or that has no rule, stays. Each statement changes at
+/// most `FILL_BATCH` rows, so no statement holds the table for long. The whole start waits for held
+/// rows at most `FILL_RETRIES` seconds, whatever the number of manifest hashes. Returns the rows it
+/// changed.
+pub async fn set_missing_thresholds(db: &PgPool, hooks: &Hooks, rule: Rule) -> anyhow::Result<u64> {
+    let mut waits = FILL_RETRIES;
+    if let Some(seconds) = rule.seconds(None) {
+        return fill_thresholds(db, hooks, &mut waits, seconds, None).await;
+    }
+    let hashes: Vec<String> = sqlx::query_scalar(
+        "SELECT DISTINCT threshold_manifest FROM device_activity \
+         WHERE threshold IS NULL AND NOT no_rule AND threshold_manifest IS NOT NULL",
+    )
+    .fetch_all(db)
+    .await?;
+    let mut manifests = Manifests::new(db, None);
+    let mut changed = 0;
+    for hash in hashes {
+        let Some(manifest) = manifests.get(&hash).await? else {
+            continue;
+        };
+        let Some(seconds) = Rule::default().seconds(Some(manifest)) else {
+            continue;
+        };
+        changed += fill_thresholds(db, hooks, &mut waits, seconds, Some(&hash)).await?;
+    }
+    Ok(changed)
+}
+
+/// How long an event waits for its optional note.
+const NOTE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// The notes of the invitations `hashes`, all in one query with one time limit, for the events of one
+/// sweep batch. The note is optional: when the read fails or times out, the events go without it
+/// and the marks stand.
+pub async fn invitation_notes(db: &PgPool, hashes: &[String]) -> HashMap<String, String> {
+    if hashes.is_empty() {
+        return HashMap::new();
+    }
+    let read = sqlx::query_as::<_, (String, String)>(
+        "SELECT hash, note FROM invitations WHERE hash = ANY($1)",
+    )
+    .bind(hashes)
+    .fetch_all(db);
+    let tried = match tokio::time::timeout(NOTE_TIMEOUT, read).await {
+        Ok(Ok(notes)) => return notes.into_iter().collect(),
+        Ok(Err(error)) => format!("{error:#}"),
+        Err(_) => "timed out".to_owned(),
+    };
+    eprintln!(
+        "WARNING: the notes of {} invitations were not read, so their events go without them: {tried}",
+        hashes.len()
+    );
+    HashMap::new()
+}
+
+/// The note of the invitation `invitation` (its hash), as the claim transaction captured it, read
+/// after the commit with the time limit of `invitation_notes`; empty when there is none or the read
+/// fails. The invitation id comes from the enrolment the claim was made under, so an acceptance that
+/// deletes that enrolment after the commit cannot change the note.
+pub async fn note_of_invitation(db: &PgPool, invitation: Option<&str>) -> String {
+    let Some(invitation) = invitation else {
+        return String::new();
+    };
+    invitation_notes(db, &[invitation.to_owned()])
+        .await
+        .remove(invitation)
+        .unwrap_or_default()
+}
+
+/// The note of the invitation this device enrolled with under `manifest_hash`, else of its newest
+/// enrolment, which is the one a manifest acceptance kept; empty when it has none.
 pub async fn note(
     conn: &mut PgConnection,
     device: &Pseudonym,
@@ -376,7 +887,7 @@ pub async fn note(
 ) -> anyhow::Result<String> {
     let note: Option<Option<String>> = sqlx::query_scalar(
         "SELECT i.note FROM devices d LEFT JOIN invitations i ON i.hash = d.invitation \
-         WHERE d.pseudonym = $1 AND d.manifest_hash = $2 ORDER BY d.enrolled_at DESC LIMIT 1",
+         WHERE d.pseudonym = $1 ORDER BY d.manifest_hash = $2 DESC, d.enrolled_at DESC LIMIT 1",
     )
     .bind(device.as_str())
     .bind(manifest_hash)
@@ -716,7 +1227,7 @@ pub async fn json_rows(
             let standing = match newest.get(&row.pseudonym) {
                 Some(last) => {
                     let threshold =
-                        inactive_threshold(&mut manifests, last, inactive_after).await?;
+                        inactive_threshold(&mut manifests, &last.manifest, inactive_after).await?;
                     standing::standing(Some(last), threshold, now)
                 }
                 None => standing::standing(None, None, now),
@@ -1079,6 +1590,28 @@ mod tests {
         tx.commit().await.unwrap();
     }
 
+    #[test]
+    fn a_threshold_above_3650_days_is_refused_and_a_stored_one_is_clamped() {
+        assert!(check_threshold(None, "INACTIVE_AFTER").is_ok());
+        assert!(check_threshold(Some(Duration::days(3650)), "INACTIVE_AFTER").is_ok());
+        let error = check_threshold(Some(Duration::days(3651)), "INACTIVE_AFTER")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("INACTIVE_AFTER") && error.contains("3651") && error.contains("3650"),
+            "{error}"
+        );
+        // INACTIVE_AFTER=4294967295m is a valid value of the parser, and 8000 years.
+        let huge = crate::standing::parse_inactive_after(Some("4294967295m"))
+            .unwrap()
+            .unwrap();
+        assert!(check_threshold(Some(huge), "INACTIVE_AFTER").is_err());
+        let rule = Rule {
+            inactive_after: Some(huge),
+        };
+        assert_eq!(rule.seconds(None), Some(3650 * 86_400));
+    }
+
     /// Run with TEST_DATABASE_URL set, as the other database tests.
     #[tokio::test]
     #[ignore = "needs TEST_DATABASE_URL"]
@@ -1109,8 +1642,15 @@ mod tests {
             "Laptop, Example Person"
         );
         assert_eq!(note(&mut conn, &plain, &manifest).await.unwrap(), "");
+        // A manifest acceptance renames the enrolment, so a manifest the device has no enrolment
+        // under gives the note of its newest enrolment.
         let other = format!("sha256:{}", "ef".repeat(32));
-        assert_eq!(note(&mut conn, &named, &other).await.unwrap(), "");
+        assert_eq!(
+            note(&mut conn, &named, &other).await.unwrap(),
+            "Laptop, Example Person"
+        );
+        let nobody = Pseudonym::try_from(format!("pseudonym:{}", "03".repeat(32))).unwrap();
+        assert_eq!(note(&mut conn, &nobody, &manifest).await.unwrap(), "");
     }
 
     /// Run with TEST_DATABASE_URL set, as the other database tests.

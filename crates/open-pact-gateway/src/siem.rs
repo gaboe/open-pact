@@ -105,6 +105,50 @@ pub fn state_event(
     }})
 }
 
+/// The two events of a device's activity: it stopped sending claims, or it sends them again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Activity {
+    Inactive,
+    Active,
+}
+
+impl Activity {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Activity::Inactive => "inactive",
+            Activity::Active => "active",
+        }
+    }
+}
+
+/// The `device_state` event for a device that went inactive or is active again. Unlike an approval or
+/// a revocation, no transparency-log entry records it, so it has no `log_index`. It carries
+/// `state_seq` instead, the device's transition counter: the gateway increments it in the transaction
+/// that sets or clears the mark, so the SIEM orders the `inactive` and `active` events of one device
+/// by it, whatever the clocks of the replicas say. `at` is the time the database stored for the
+/// change: the mark for `inactive`, the new claim for `active`. `last_claim_at` is the stored time
+/// of the claim decision that the change follows: the last one before the silence for `inactive`,
+/// the new one for `active`.
+pub fn activity_event(
+    device: &Pseudonym,
+    device_note: &str,
+    activity: Activity,
+    at: OffsetDateTime,
+    last_claim_at: OffsetDateTime,
+    state_seq: i64,
+) -> Value {
+    json!({"open_pact": {
+        "schema_version": 1,
+        "event": "device_state",
+        "time": open_pact_core::timestamp::rfc3339_auto(at),
+        "device_pseudonym": device,
+        "device_note": (!device_note.is_empty()).then_some(device_note),
+        "state": activity.as_str(),
+        "state_seq": state_seq,
+        "last_claim_at": open_pact_core::timestamp::rfc3339_auto(last_claim_at),
+    }})
+}
+
 // RFC 5425 counts the UTF-8 bytes of the entire RFC 5424 message, excluding the prefix.
 fn frame(json: &[u8]) -> Vec<u8> {
     let mut message = b"<134>1 - - open-pact - status - ".to_vec();
@@ -611,6 +655,38 @@ mod tests {
         assert_eq!(unnamed["open_pact"]["log_index"], 3);
         assert_eq!(unnamed["open_pact"]["device_note"], Value::Null);
         assert_eq!(unnamed["open_pact"]["state"], "approved");
+    }
+
+    #[test]
+    fn an_activity_event_has_no_log_index_and_carries_the_sequence_and_the_last_claim() {
+        let device = Pseudonym::of(&PublicKey::from(&dev_key::generate()));
+        let at = OffsetDateTime::from_unix_timestamp(1_792_000_000).unwrap();
+        let last = at - time::Duration::hours(2);
+        assert_eq!(
+            activity_event(
+                &device,
+                "Laptop, Example Person",
+                Activity::Inactive,
+                at,
+                last,
+                3
+            ),
+            json!({"open_pact": {
+                "schema_version": 1,
+                "event": "device_state",
+                "time": "2026-10-14T17:46:40Z",
+                "device_pseudonym": device,
+                "device_note": "Laptop, Example Person",
+                "state": "inactive",
+                "state_seq": 3,
+                "last_claim_at": "2026-10-14T15:46:40Z",
+            }})
+        );
+        let active = activity_event(&device, "", Activity::Active, at, at, 4);
+        assert_eq!(active["open_pact"]["state"], "active");
+        assert_eq!(active["open_pact"]["state_seq"], 4);
+        assert_eq!(active["open_pact"]["device_note"], Value::Null);
+        assert!(active["open_pact"].get("log_index").is_none());
     }
 
     #[test]
