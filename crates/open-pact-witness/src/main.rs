@@ -776,4 +776,17 @@ mod tests {
         );
         second.stop().await;
     }
+
+    #[test]
+    fn load_key_reads_the_hex_seed_to_the_pinned_public_key() {
+        // The seed is the note golden test's seed [9; 32]; its public key was pinned under ed25519-dalek 2.2.0.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("key.hex");
+        std::fs::write(&path, format!("{}\n", "09".repeat(32))).unwrap();
+        let key = load_key(&path).unwrap();
+        assert_eq!(
+            hex::encode(key.verifying_key().as_bytes()),
+            "fd1724385aa0c75b64fb78cd602fa1d991fdebf76b13c58ed702eac835e9f618"
+        );
+    }
 }

@@ -32,7 +32,7 @@ hyper = { version = "1", features = ["server", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio", "service"] }
 
 [dev-dependencies]
-ed25519-dalek = "2.2.0"
+ed25519-dalek = "3.0.0"
 open-pact-client.workspace = true
 tempfile = "3"
 tower = { version = "0.5", features = ["util"] }

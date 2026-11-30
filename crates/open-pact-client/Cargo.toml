@@ -49,5 +49,5 @@ winresource = "0.1"
 [dev-dependencies]
 rustls = { version = "0.23", default-features = false, features = ["std", "ring", "tls12"] }
 p256 = "0.14.0"
-ed25519-dalek = "2.2.0"
+ed25519-dalek = "3.0.0"
 tempfile = "3"

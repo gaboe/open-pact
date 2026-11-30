@@ -411,6 +411,30 @@ mod tests {
     }
 
     #[test]
+    fn golden_ed25519_bytes_pin_the_witness_format() {
+        use ed25519_dalek::Signer;
+        let (signer, key) = witness();
+        let raw = signer.sign(b"open-pact golden message");
+        let sig = key.cosign(&signer, &checkpoint(), 1_700_000_000);
+        let actual = (
+            hex::encode(key.key.as_bytes()),
+            key.vkey(),
+            hex::encode(raw.to_bytes()),
+            hex::encode(&sig.payload),
+        );
+        // Pinned from ed25519-dalek 2.2.0 on the unchanged code.
+        assert_eq!(
+            actual,
+            (
+                "fd1724385aa0c75b64fb78cd602fa1d991fdebf76b13c58ed702eac835e9f618".to_string(),
+                "witness.example.org/w1+33f915cc+BP0XJDhaoMdbZPt4zWAvodmR/ev3axPFjtcC6sg16fYY".to_string(),
+                "06353796e1dca229a40dfdf211537e0104ea5dfd8ebdab12e0314aa649e5733666ca1cbff7e387b6397c58397ed0c78407dab616510b8841648757c322fad507".to_string(),
+                "33f915cc000000006553f10032eaff5404d98165df758d4f0aa0f7acc2c68b178272ca3b8f84d21e37ea6c231a717dad53112a214a82a0bd2d8f9d8ab877c07c0c3f36c816418c84c535490c".to_string(),
+            )
+        );
+    }
+
+    #[test]
     fn checkpoint_body_is_origin_size_base64_root() {
         assert_eq!(
             checkpoint().body(),
