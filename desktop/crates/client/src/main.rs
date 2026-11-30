@@ -293,6 +293,8 @@ struct AppView {
     /// Why the saved language choice could not be read at start. The window shows the system
     /// language instead. A save that works clears it, because the file is written again.
     language_load: Option<lang::Failure>,
+    /// The zip copy of this app that an earlier install left behind, when this one is the package.
+    old_copy: Option<PathBuf>,
 }
 
 impl AppView {
@@ -335,6 +337,7 @@ impl AppView {
             lang: Lang::En,
             language_save: None,
             language_load: None,
+            old_copy: None,
         }
     }
 
@@ -1346,6 +1349,13 @@ impl Render for AppView {
         });
         // One readable column, centred, so a wide or full-screen window does not stretch lines.
         let mut page = column().w_full().max_w(px(960.)).gap_4().child(switch);
+        if let Some(old) = &self.old_copy {
+            page = page.child(banner(
+                (w.chrome.old_zip_copy)(&old.display().to_string()),
+                BLUE_INK,
+                BLUE_WASH,
+            ));
+        }
         if let Some(copies) = self.copies_view(cx) {
             page = page.child(copies);
         }
@@ -1450,8 +1460,16 @@ fn main() {
         .map_err(|e| e.to_string())
         .and_then(|path| client::bundled_path(&path))
         .unwrap_or_else(|_| PathBuf::from(client::cli_name()));
-    // The OS job runs the installed copy, never a copy on PATH.
-    let installed = client::installed_path().unwrap_or_else(|_| bundled.clone());
+    // The OS job runs the installed copy, never a copy on PATH. After a macOS package install that
+    // copy is the one inside the app, which the package upgrades: the app has no second copy to keep.
+    let kind = std::env::current_exe()
+        .map(|exe| client::install_kind(&runner, &exe))
+        .unwrap_or(client::InstallKind::Direct);
+    let installed = match kind {
+        client::InstallKind::MacPackage(client::Package::Client) => bundled.clone(),
+        _ => client::installed_path().unwrap_or_else(|_| bundled.clone()),
+    };
+    let old_copy = client::old_zip_copy_here(kind);
     let open_urls = move |urls: Vec<String>| {
         for url in urls {
             queue.push(url);
@@ -1471,6 +1489,7 @@ fn main() {
             );
             app.lang = lang;
             app.language_load = language_load;
+            app.old_copy = old_copy;
             app.run(Operation::Open, cx);
             // A link that arrives while the app opens waits until the screen can take it.
             cx.spawn_in(window, async move |this, cx| {
@@ -1583,6 +1602,7 @@ fn snapshots(output: PathBuf) {
             Screen::Status(Arc::new(samples::report_with_update(None))),
         ),
         ("client-d-other-copy", Screen::Status(Arc::new(status()))),
+        ("client-d2-old-zip-copy", Screen::Status(Arc::new(status()))),
         ("client-e-waiting", Screen::Status(Arc::new(status()))),
         ("client-f-operations", Screen::Status(Arc::new(status()))),
         ("client-f-operations-cs", Screen::Status(Arc::new(status()))),
@@ -1643,6 +1663,9 @@ fn snapshots(output: PathBuf) {
                     if name.starts_with("client-8-denied") {
                         app.last_check = Some(samples::denied_check());
                         app.all_controls = true;
+                    }
+                    if name == "client-d2-old-zip-copy" {
+                        app.old_copy = Some("/Users/fictional/Applications/open-pact.app".into());
                     }
                     if name == "client-d-other-copy" {
                         app.others = vec![copy.clone()];

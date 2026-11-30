@@ -31,6 +31,67 @@ sudo dnf install ./open-pact-client-0.8.5-1.x86_64.rpm
 
 Homebrew and Scoop check the SHA-256 value recorded in their formula or manifest. They do not verify the Cosign signature. The Linux commands install local files, so verify them with the release steps below before you install them. Run `brew upgrade` or `scoop update open-pact` to update an installed client. For APT or DNF, download and install each new release when you choose to update.
 
+## Install the macOS packages
+
+A release has two macOS packages, one for each desktop app. Both are universal (Apple Silicon and Intel) and need macOS 11 or later.
+
+| File | Installs | Receipt |
+| --- | --- | --- |
+| `open-pact-desktop-<version>-macos.pkg` | `/Applications/open-pact.app` with the command line tool in `Contents/Helpers`, and `/etc/paths.d/open-pact` | `org.open-pact.pkg.open-pact` |
+| `open-pact-desktop-admin-<version>-macos.pkg` | `/Applications/open-pact-admin.app` | `org.open-pact.pkg.open-pact-admin` |
+
+For one device, double-click the package. For a script or an MDM tool, run the system installer as root:
+
+```sh
+sudo installer -pkg open-pact-desktop-0.8.5-macos.pkg -target /
+```
+
+What the client package does:
+
+- It installs the command line tool inside the app. The tool is on `PATH` in every new login shell, because `/etc/paths.d/open-pact` names the folder of the tool. A package install makes no copy in `~/.local/bin` and adds no line to `~/.zprofile`.
+- It installs no scheduled job. The job needs an invitation and the owner's approval, so the client app sets it up when the person joins. The job runs the tool inside the app, and a new package updates that tool.
+- After a double-click install it opens the client app for the person at the keyboard. It does not open the app for an install by `installer` or by an MDM tool: it reads the `COMMAND_LINE_INSTALL` variable that the system installer sets. Check what your MDM tool does before you rely on this.
+- The **Update** button of an app that a package installed downloads the package of the version on the button, checks it against its line in `SHA256SUMS`, and asks once for the macOS administrator password. Then a shell that runs as root, started with an empty environment, copies the package into a folder that only root can enter, checks the SHA-256 of that copy again, and installs the copy. The folder goes away when the shell ends, also after an interrupt. So a change of the downloaded file during the prompt cannot reach the installer. The package must pass `pkgutil --check-signature` and carry a "Developer ID Installer" signature of the team that signed the installed app. The root shell also reads the package and requires the identifier of that app's package and the version of the release, so a package of the other app, or of another version, is never installed. An app with an ad hoc signature or none (a build made here) has no team to compare: the update stops before the password prompt and says to install the new `.pkg` of the release by hand. A signature that cannot be read stops the update too. A person who cancels the prompt gets a message that ends "Ask IT to update open-pact", and nothing changes. When the installer fails, the message shows what the installer printed.
+- An app counts as installed by a package only when the receipt exists, the app is the one in `/Applications`, it is no link, and root owns it. A zip copy that a person dragged into `/Applications` is owned by that person, so it is a zip install whatever receipt an earlier package left, and the zip update replaces it.
+- The **Update** button of a zip install does not touch an app in `/Applications` that a package installed. Only the package of that app replaces it.
+
+**Move from the zip to the packages.** The zip puts the apps in `~/Applications`, and the package puts them in `/Applications`. The package does not remove the zip copies. Quit the old apps, then list the separate zip copies. The loop prints a path only when it is a folder of its own: when `~/Applications` is a link to `/Applications`, or the path is the package app by another name, it prints nothing for it:
+
+```sh
+osascript -e 'tell application "open-pact" to quit' -e 'tell application "open-pact-admin" to quit'
+for app in open-pact open-pact-admin; do
+  copy="$HOME/Applications/$app.app"
+  [ -d "$copy" ] && ! [ "$copy" -ef "/Applications/$app.app" ] && ls -d "$copy"
+done
+```
+
+Check each path it printed. Then remove the copies that you checked, each with its own command (leave out the one that was not printed):
+
+```sh
+rm -rf "$HOME/Applications/open-pact.app"
+rm -rf "$HOME/Applications/open-pact-admin.app"
+```
+
+An old client app that stays opens again and moves the scheduled job back to the tool in `~/.local/bin`, which package updates do not renew. When the client app that a package installed finds a separate old copy in `~/Applications`, it shows a note with the path of that copy. It compares the two folders by device and inode, so it shows no note when that path leads to the package app itself, and none when either folder cannot be read.
+
+A package that this repository builds is not signed. A browser marks a downloaded file, and Gatekeeper then blocks a double-click install of an unsigned package. Open **System Settings**, **Privacy & Security**, and select **Open Anyway**, or install with `sudo installer`. A fork that sets the Apple values of [Sign and notarize the macOS packages](#sign-and-notarize-the-macos-packages) ships signed and notarized packages, and a double click installs them with no block. Homebrew stays the way to get the command line tool alone: `brew install gaboe/tap/open-pact`.
+
+macOS 13 and later lists the scheduled job under **Login Items** and lets the person turn it off. An MDM server keeps it on with a configuration profile that has a `com.apple.servicemanagement` payload and a rule of type `LabelPrefix` with the value `org.open-pact.report.`. The rule types are in Apple's [ServiceManagementManagedLoginItems](https://developer.apple.com/documentation/devicemanagement/servicemanagementmanagedloginitems) reference.
+
+To remove the client package, first run `open-pact-client schedule off` as in [Stop the scheduled claims and remove the client](#stop-the-scheduled-claims-and-remove-the-client). Then run this as an administrator:
+
+```sh
+sudo rm -rf /Applications/open-pact.app /private/etc/paths.d/open-pact
+sudo pkgutil --forget org.open-pact.pkg.open-pact
+```
+
+To remove the admin package, run this as an administrator. It needs no `schedule off`:
+
+```sh
+sudo rm -rf /Applications/open-pact-admin.app
+sudo pkgutil --forget org.open-pact.pkg.open-pact-admin
+```
+
 ## Verify a release
 
 Run the verification script with a release tag:
@@ -39,9 +100,9 @@ Run the verification script with a release tag:
 scripts/verify-client-release.sh v0.8.5
 ```
 
-The script checks every checksum and Sigstore bundle. For a release that has them, it also checks the desktop app zips (`open-pact-desktop-<version>-macos.zip` and `open-pact-desktop-<version>-windows-x64.zip`).
+The script checks every checksum and Sigstore bundle. For a release that has them, it also checks the desktop app zips (`open-pact-desktop-<version>-macos.zip` and `open-pact-desktop-<version>-windows-x64.zip`) and the macOS packages (`open-pact-desktop-<version>-macos.pkg` and `open-pact-desktop-admin-<version>-macos.pkg`).
 
-The desktop installers, `desktop/scripts/install-desktop.sh` and `install-desktop.ps1`, check the zip against its line in `SHA256SUMS`. They do not verify the Cosign signature.
+The desktop installers, `desktop/scripts/install-desktop.sh` and `install-desktop.ps1`, check the zip or the package against its line in `SHA256SUMS`. They do not verify the Cosign signature. The macOS script verifies the signature of each app only on the zip path. On the package path the privileged shell checks the hash a second time. It also compares the team of the package signature with the team of the installed app, and the identifier and the version of the package with the app and the release. Just before it installs, it checks the installed app again. For a signed fork release, `pkgutil --check-signature <package>` shows `Developer ID Installer` and a trusted timestamp, and `spctl -a -vv -t install <package>` shows `source=Notarized Developer ID`.
 
 The script keeps the verified files in a private temporary directory when verification succeeds. It removes the directory if verification fails. It prints the directory path on the last line. Copy that path for the install command.
 
@@ -151,6 +212,39 @@ An organization that uses Smart App Control or App Control for Business and does
 4. For App Control for Business, allow the organization's signing certificate as a publisher, or allow each file by its hash.
 
 The signature changes each file, so its SHA-256 value no longer matches `SHA256SUMS`. Verify the release before you sign it, and publish the new hashes in your own channel. The desktop installer checks the release zip against `SHA256SUMS`, so install signed desktop apps through your own channel. A new certificate gets SmartScreen reputation only over time; until then, users can still see the SmartScreen prompt.
+
+## Sign and notarize the macOS packages
+
+An organization can run the release workflow in its own fork and get Developer ID-signed, notarized macOS packages. Signing is off until the repository sets `APPLE_TEAM_ID`. Without it, the packages are built unsigned, the apps keep the ad hoc signature, and the other assets stay as before. An app with an ad hoc signature cannot update itself from a package (the **Update** button stops and says to install the new `.pkg` by hand).
+
+You need:
+
+- An Apple Developer Program membership of the organization.
+- A "Developer ID Application" certificate and a "Developer ID Installer" certificate of that team, exported together as one `.p12` file with a password.
+- An App Store Connect API key with the Developer role, as a `.p8` file, with its key ID and its issuer ID. Create it under **Users and Access**, **Integrations**, **Team Keys**. A key in the **Individual Keys** tab has no issuer ID, and the notary service call needs one.
+
+Set these in the repository (Settings, Secrets and variables, Actions). The first three are identifiers, so they are variables. A job-level condition cannot read a secret, which is why the switch is a variable:
+
+| Name | Kind | Value |
+| --- | --- | --- |
+| `APPLE_TEAM_ID` | variable | The ten-character Team ID, for example `ABCDE12345`. The workflow signs only when this is set. |
+| `APPLE_NOTARY_KEY_ID` | variable | Key ID of the App Store Connect API key |
+| `APPLE_NOTARY_ISSUER` | variable | Issuer ID of the App Store Connect account |
+| `APPLE_DEVELOPER_ID_P12` | secret | The `.p12` file as base64 text |
+| `APPLE_DEVELOPER_ID_P12_PASSWORD` | secret | The password of the `.p12` file |
+| `APPLE_NOTARY_KEY` | secret | The text of the `.p8` file |
+
+When `APPLE_TEAM_ID` is set and any other value is missing, the job fails. It never publishes an unsigned package by mistake.
+
+Then push a version tag, as in the release steps of `CLAUDE.md`. The `macos-package` job runs `desktop/scripts/sign-macos.sh` in this order:
+
+1. It signs the command line tool inside each app and then each app, with the "Developer ID Application" identity, the hardened runtime and a secure timestamp.
+2. It builds the two packages and signs each with the "Developer ID Installer" identity.
+3. It sends each package to the Apple notary service and waits. It stops the release when a package is not accepted, and prints the notary log.
+4. It staples the notarization ticket to each package and to the app inside it. Apple makes a ticket for every file inside a submitted package. A zip cannot be stapled, so the zip carries the stapled apps.
+5. It checks with `spctl` that Gatekeeper accepts each file as `Notarized Developer ID`, and zips the apps.
+
+The apps need no entitlements: the Secure Enclave key is not stored in the keychain. The `macos-package` job builds nothing, holds no identity token, and is the only job that sees the Apple values. The Cosign signature over `SHA256SUMS`, which now lists both packages, is still made by the `sign` job of `client-release.yml` only.
 
 ## Join and check the gateway
 

@@ -119,6 +119,76 @@ class AssetNameTest(unittest.TestCase):
         self.assertLess(package.index("^[A-Za-z0-9._-]+$"), package.index("sha256sum open-pact-client*"))
 
 
+    def test_the_checksums_and_the_name_check_cover_the_macos_packages(self):
+        package = jobs("client-release.yml")["package"]
+        self.assertIn("for name in open-pact-client* open-pact-desktop-*.zip open-pact-desktop-*.pkg NOTICE", package)
+        self.assertIn("sha256sum open-pact-client* open-pact-desktop-*.zip open-pact-desktop-*.pkg NOTICE", package)
+
+
+class MacosPackageTest(unittest.TestCase):
+    """The Apple signing values reach one job, which builds nothing and cannot mint a release signature."""
+
+    def setUp(self):
+        self.text = (WORKFLOWS / "client-release.yml").read_text()
+        self.jobs = jobs("client-release.yml")
+        self.job = self.jobs["macos-package"]
+
+    def steps(self, job: str) -> str:
+        """The job without its comment lines, so a comment may name cargo."""
+        return "\n".join(line for line in job.splitlines() if not line.lstrip().startswith("#"))
+
+    def test_it_holds_no_identity_token_and_only_reads_the_repository(self):
+        self.assertNotIn("id-token", self.job)
+        self.assertRegex(self.job, r"permissions:\n      contents: read\n")
+        self.assertEqual(needs(self.job), ["desktop-macos"])
+
+    def test_it_builds_nothing_and_runs_no_release_tool(self):
+        steps = self.steps(self.job)
+        for forbidden in ("cargo", "rust-toolchain", "cosign", "gh release", "setup-"):
+            self.assertNotIn(forbidden, steps)
+
+    def test_every_action_in_it_is_pinned_by_commit_sha(self):
+        uses = re.findall(r"^\s+(?:- )?uses: (\S+)", self.job, flags=re.M)
+        self.assertEqual(
+            sorted(a.split("@")[0] for a in uses),
+            ["actions/checkout", "actions/download-artifact", "actions/upload-artifact"],
+        )
+        for action in uses:
+            self.assertRegex(action, r"^[\w.-]+/[\w.-]+@[0-9a-f]{40}$")
+
+    def test_it_is_the_only_job_that_names_an_apple_secret(self):
+        for name, job in self.jobs.items():
+            self.assertEqual("secrets.APPLE_" in job, name == "macos-package", name)
+        # The switch is a variable: a job-level if cannot read a secret.
+        self.assertIn("vars.APPLE_TEAM_ID", self.job)
+        self.assertNotIn("secrets.APPLE_TEAM_ID", self.job)
+
+    def test_the_build_job_hands_the_unsigned_apps_over_under_a_name_the_release_never_globs(self):
+        build = self.jobs["desktop-macos"]
+        self.assertIn("name: macos-apps", build)
+        self.assertNotIn("name: desktop-", build)
+        self.assertNotIn("secrets.", build)
+        self.assertNotIn("name: macos-apps", self.jobs["package"])
+        self.assertIn("name: desktop-macos", self.job)
+
+    def test_the_package_job_waits_for_the_signed_packages_not_the_unsigned_build(self):
+        package_needs = needs(self.jobs["package"])
+        self.assertIn("macos-package", package_needs)
+        self.assertNotIn("desktop-macos", package_needs)
+
+    def test_the_release_checks_both_package_names_and_uploads_them(self):
+        release = self.jobs["release"]
+        for name in ("open-pact-desktop-$version-macos.pkg", "open-pact-desktop-admin-$version-macos.pkg"):
+            self.assertIn(name, release)
+            self.assertIn(name + ".sigstore.json", release)
+        self.assertLess(release.index("open-pact-desktop-$version-macos.pkg"), release.index("gh release upload"))
+        self.assertIn("dist/open-pact-desktop-*.pkg dist/open-pact-desktop-*.pkg.sigstore.json", release)
+
+    def test_cosign_still_signs_the_packages_only_in_the_sign_job(self):
+        self.assertEqual(self.text.count("cosign sign-blob"), 2)
+        self.assertNotIn("cosign", self.job)
+
+
 class SigningJobTest(unittest.TestCase):
     """Only a minimal job may mint the Cosign signature that the updater trusts."""
 
@@ -253,6 +323,7 @@ class NotesScriptTest(unittest.TestCase):
 
 VERIFY_SCRIPT = ROOT / "scripts" / "verify-client-release.sh"
 MSI = "open-pact-client-x86_64-pc-windows-msvc.msi"
+MAC_PACKAGES = ["open-pact-desktop-0.9.0-macos.pkg", "open-pact-desktop-admin-0.9.0-macos.pkg"]
 CORE_ASSETS = [
     "open-pact-client-aarch64-apple-darwin",
     "open-pact-client-x86_64-apple-darwin",
@@ -400,6 +471,24 @@ class VerifyClientReleaseTest(unittest.TestCase):
     def test_a_listed_msi_that_was_not_downloaded_fails(self):
         result, _ = self.run_verify(CORE_ASSETS, [*CORE_ASSETS, MSI])
         self.assertNotEqual(result.returncode, 0)
+
+    def test_a_release_with_the_macos_packages_verifies_them(self):
+        shipped = [*CORE_ASSETS, *MAC_PACKAGES]
+        result, verified = self.run_verify(shipped, shipped)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for name in MAC_PACKAGES:
+            self.assertIn(name, verified)
+
+    def test_an_older_release_without_the_macos_packages_still_verifies(self):
+        result, verified = self.run_verify(CORE_ASSETS, CORE_ASSETS)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse([name for name in verified if name.endswith(".pkg")])
+
+    def test_a_listed_macos_package_that_was_not_downloaded_fails(self):
+        for missing in MAC_PACKAGES:
+            shipped = [name for name in MAC_PACKAGES if name != missing]
+            result, _ = self.run_verify([*CORE_ASSETS, *shipped], [*CORE_ASSETS, *MAC_PACKAGES])
+            self.assertNotEqual(result.returncode, 0, missing)
 
 
 if __name__ == "__main__":

@@ -2,7 +2,10 @@
 //! pure or runs through the `Runner`, so the Terminal strip shows each command.
 
 use crate::words::Words;
-use crate::{Runner, args, client::version_key};
+use crate::{
+    Runner, args,
+    client::{InstallKind, version_key},
+};
 use serde_json::Value;
 use std::time::Duration;
 
@@ -131,14 +134,22 @@ fn last_segment(path: &str) -> &str {
     path.rsplit(['/', '\\']).next().unwrap_or(path)
 }
 
-fn install_dir_env(platform: Platform, exe: &str) -> Vec<(String, String)> {
+fn install_dir_env(platform: Platform, exe: &str, version: &str) -> Vec<(String, String)> {
     let mut env: Vec<(String, String)> = install_folder(platform, exe)
         .map(|folder| vec![("OPEN_PACT_INSTALL_DIR".to_owned(), folder.to_owned())])
         .unwrap_or_default();
     // The install script reads this repository. Always pass the compiled one, so an inherited
     // value cannot switch the repository between the update check and the install.
     env.push(("OPEN_PACT_REPOSITORY".to_owned(), REPOSITORY.to_owned()));
+    env.push(version_env(version));
     env
+}
+
+/// The script reads `/releases/latest` unless this names a version. The app passes the version
+/// that its button shows, so a release made after the check cannot change what the click installs,
+/// and an inherited value cannot name another one.
+fn version_env(version: &str) -> (String, String) {
+    ("OPEN_PACT_DESKTOP_VERSION".to_owned(), version.to_owned())
 }
 
 /// The folder of the install scripts in the source of the release `version`, not of `main`.
@@ -164,20 +175,38 @@ fn windows_installer_script(version: &str) -> String {
 /// The command that installs the newest release, `version`. The install script comes from the
 /// tag of that release. `exe` is the path of the running app. There is none on Linux, where the
 /// apps have no installer. Only a direct install gets the folder of the running app; scoop keeps
-/// its own folder.
-pub fn update_invocation(platform: Platform, exe: &str, version: &str) -> Option<Invocation> {
+/// its own folder. A macOS package install gets no folder: the installer script then installs the
+/// package of that app, and the system installer puts it where the first package put it.
+pub fn update_invocation(
+    platform: Platform,
+    exe: &str,
+    version: &str,
+    kind: InstallKind,
+) -> Option<Invocation> {
     match platform {
         Platform::Mac => Some(Invocation {
             program: "sh".into(),
             args: args(&["-c", &mac_installer_script(version)]),
-            env: install_dir_env(platform, exe),
+            env: match kind {
+                InstallKind::Direct => {
+                    let mut env = install_dir_env(platform, exe, version);
+                    // An inherited package name would turn a direct update into a package install.
+                    env.push(("OPEN_PACT_PACKAGE".to_owned(), String::new()));
+                    env
+                }
+                InstallKind::MacPackage(package) => vec![
+                    ("OPEN_PACT_PACKAGE".to_owned(), package.name().to_owned()),
+                    ("OPEN_PACT_REPOSITORY".to_owned(), REPOSITORY.to_owned()),
+                    version_env(version),
+                ],
+            },
         }),
         Platform::Windows if under_scoop(exe) => Some(shell_invocation(
             platform,
             &format!("scoop update {SCOOP_PACKAGE}"),
         )),
         Platform::Windows => Some(Invocation {
-            env: install_dir_env(platform, exe),
+            env: install_dir_env(platform, exe, version),
             ..shell_invocation(platform, &windows_installer_script(version))
         }),
         Platform::Other => None,
@@ -344,12 +373,14 @@ mod tests {
             Platform::Mac,
             "/Applications/Open Pact.app/Contents/MacOS/open-pact-desktop",
             "0.9.0",
+            InstallKind::Direct,
         )
         .unwrap();
         let windows = update_invocation(
             Platform::Windows,
             r"C:\Users\Contoso\AppData\Local\open-pact-desktop\open-pact-desktop.exe",
             "0.9.0",
+            InstallKind::Direct,
         )
         .unwrap();
         for invocation in [mac, windows] {
@@ -376,6 +407,7 @@ mod tests {
             Platform::Mac,
             "/Users/fictional/Applications/open-pact.app/Contents/MacOS/open-pact",
             "0.8.1",
+            InstallKind::Direct,
         )
         .unwrap();
         let script = |name: &str| format!("{REPOSITORY}/v0.8.1/desktop/scripts/{name}");
@@ -383,7 +415,8 @@ mod tests {
         assert_eq!(mac.args[0], "-c");
         assert!(mac.args[1].contains(&script("install-desktop.sh")));
         assert!(!mac.args[1].contains("/main/"));
-        let scoop = update_invocation(Platform::Windows, SCOOP, "0.8.1").unwrap();
+        let scoop =
+            update_invocation(Platform::Windows, SCOOP, "0.8.1", InstallKind::Direct).unwrap();
         assert_eq!(scoop.program, "powershell");
         assert_eq!(
             scoop.args,
@@ -393,6 +426,7 @@ mod tests {
             Platform::Windows,
             r"D:\Tools\Scoop\APPS\open-pact-desktop\1.0\open-pact-admin.exe",
             "0.8.1",
+            InstallKind::Direct,
         )
         .unwrap();
         assert!(custom.args[2].starts_with("scoop update"));
@@ -400,6 +434,7 @@ mod tests {
             Platform::Windows,
             r"C:\Users\fictional\AppData\Local\open-pact-desktop\open-pact.exe",
             "0.8.1",
+            InstallKind::Direct,
         )
         .unwrap();
         assert!(plain.args[2].contains(&script("install-desktop.ps1")));
@@ -407,11 +442,17 @@ mod tests {
             Platform::Windows,
             r"C:\scoop\apps\another\current\open-pact.exe",
             "0.8.1",
+            InstallKind::Direct,
         )
         .unwrap();
         assert!(other_package.args[2].contains(&script("install-desktop.ps1")));
         assert_eq!(
-            update_invocation(Platform::Other, "/usr/bin/open-pact", "0.8.1"),
+            update_invocation(
+                Platform::Other,
+                "/usr/bin/open-pact",
+                "0.8.1",
+                InstallKind::Direct
+            ),
             None
         );
     }
@@ -498,6 +539,7 @@ mod tests {
             Platform::Mac,
             "/Users/fictional/Tools/op/open-pact.app/Contents/MacOS/open-pact",
             "0.8.1",
+            InstallKind::Direct,
         )
         .unwrap();
         assert_eq!(
@@ -508,12 +550,15 @@ mod tests {
                     "/Users/fictional/Tools/op".to_owned()
                 ),
                 ("OPEN_PACT_REPOSITORY".to_owned(), REPOSITORY.to_owned()),
+                ("OPEN_PACT_DESKTOP_VERSION".to_owned(), "0.8.1".to_owned()),
+                ("OPEN_PACT_PACKAGE".to_owned(), String::new()),
             ]
         );
         let plain = update_invocation(
             Platform::Windows,
             r"C:\Users\fictional\AppData\Local\open-pact-desktop\open-pact.exe",
             "0.8.1",
+            InstallKind::Direct,
         )
         .unwrap();
         assert_eq!(
@@ -524,19 +569,103 @@ mod tests {
                     r"C:\Users\fictional\AppData\Local\open-pact-desktop".to_owned()
                 ),
                 ("OPEN_PACT_REPOSITORY".to_owned(), REPOSITORY.to_owned()),
+                ("OPEN_PACT_DESKTOP_VERSION".to_owned(), "0.8.1".to_owned()),
             ]
         );
         assert!(
-            update_invocation(Platform::Windows, SCOOP, "0.8.1")
+            update_invocation(Platform::Windows, SCOOP, "0.8.1", InstallKind::Direct)
                 .unwrap()
                 .env
                 .is_empty()
         );
-        let bare =
-            update_invocation(Platform::Mac, "/Users/fictional/dev/open-pact", "0.8.1").unwrap();
+        let bare = update_invocation(
+            Platform::Mac,
+            "/Users/fictional/dev/open-pact",
+            "0.8.1",
+            InstallKind::Direct,
+        )
+        .unwrap();
         assert_eq!(
             bare.env,
-            [("OPEN_PACT_REPOSITORY".to_owned(), REPOSITORY.to_owned())]
+            [
+                ("OPEN_PACT_REPOSITORY".to_owned(), REPOSITORY.to_owned()),
+                ("OPEN_PACT_DESKTOP_VERSION".to_owned(), "0.8.1".to_owned()),
+                ("OPEN_PACT_PACKAGE".to_owned(), String::new()),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_package_update_names_the_package_and_no_install_folder() {
+        use crate::client::Package;
+        for package in [Package::Client, Package::Admin] {
+            let call = update_invocation(
+                Platform::Mac,
+                &format!("{}/Contents/MacOS/open-pact", package.app()),
+                "0.8.1",
+                InstallKind::MacPackage(package),
+            )
+            .unwrap();
+            assert_eq!(
+                call.env,
+                [
+                    ("OPEN_PACT_PACKAGE".to_owned(), package.name().to_owned()),
+                    ("OPEN_PACT_REPOSITORY".to_owned(), REPOSITORY.to_owned()),
+                    ("OPEN_PACT_DESKTOP_VERSION".to_owned(), "0.8.1".to_owned()),
+                ]
+            );
+            assert!(
+                call.env
+                    .iter()
+                    .all(|(name, _)| name != "OPEN_PACT_INSTALL_DIR")
+            );
+            assert!(call.args[1].contains("install-desktop.sh"));
+        }
+    }
+
+    /// The script of the tag installs the release the button shows, whatever GitHub lists as latest
+    /// by then.
+    #[test]
+    fn every_installing_update_names_the_version_on_the_button() {
+        let direct_mac = update_invocation(
+            Platform::Mac,
+            "/Users/fictional/Applications/open-pact.app/Contents/MacOS/open-pact",
+            "0.9.2",
+            InstallKind::Direct,
+        )
+        .unwrap();
+        let package_mac = update_invocation(
+            Platform::Mac,
+            "/Applications/open-pact.app/Contents/MacOS/open-pact",
+            "0.9.2",
+            InstallKind::MacPackage(crate::client::Package::Client),
+        )
+        .unwrap();
+        let windows = update_invocation(
+            Platform::Windows,
+            r"C:\Users\fictional\AppData\Local\open-pact-desktop\open-pact.exe",
+            "0.9.2",
+            InstallKind::Direct,
+        )
+        .unwrap();
+        for call in [direct_mac, package_mac, windows] {
+            let wanted = ("OPEN_PACT_DESKTOP_VERSION".to_owned(), "0.9.2".to_owned());
+            assert_eq!(call.env.iter().filter(|pair| **pair == wanted).count(), 1);
+        }
+    }
+
+    #[test]
+    fn a_direct_mac_update_clears_an_inherited_package_name() {
+        let call = update_invocation(
+            Platform::Mac,
+            "/Users/fictional/Applications/open-pact.app/Contents/MacOS/open-pact",
+            "0.9.2",
+            InstallKind::Direct,
+        )
+        .unwrap();
+        assert!(
+            call.env
+                .contains(&("OPEN_PACT_PACKAGE".to_owned(), String::new()))
         );
     }
 
@@ -562,6 +691,7 @@ mod tests {
             Platform::Mac,
             "/Users/fictional/Applications/open-pact.app/Contents/MacOS/open-pact",
             "0.8.1",
+            InstallKind::Direct,
         )
         .unwrap();
         let status = std::process::Command::new(&call.program)

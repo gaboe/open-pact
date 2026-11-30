@@ -19,6 +19,11 @@ pub const WORDS: Words = Words {
         failed: "selhalo:",
         working: "Pracuje se…",
         waiting_for_job: "Čeká se na naplánovanou úlohu…",
+        old_zip_copy: |path: &str| {
+            format!(
+                "Starší kopie open-pact je v {path}. Ukončete ji a přesuňte do Koše: po dalším otevření vrátí naplánovanou úlohu k nástroji příkazové řádky v ~/.local/bin, který aktualizace balíčku neobnovují."
+            )
+        },
         save_failed: |error: &str| format!("Volbu jazyka se nepodařilo uložit: {error}"),
         load_failed: |error: &str| format!("Uloženou volbu jazyka se nepodařilo načíst: {error}"),
         settings_folder_unknown: "složka nastavení není známa",

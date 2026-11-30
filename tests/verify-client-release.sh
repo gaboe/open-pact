@@ -58,9 +58,9 @@ case "$1" in
     fi
     if [ "${MOCK_DESKTOP_ASSETS:-}" = 1 ]; then
       if [ "${MOCK_PRERELEASE:-}" = 1 ]; then
-        assets+=(open-pact-desktop-0.3.1-rc.1-macos.zip open-pact-desktop-0.3.1-rc.1-windows-x64.zip)
+        assets+=(open-pact-desktop-0.3.1-rc.1-macos.zip open-pact-desktop-0.3.1-rc.1-windows-x64.zip open-pact-desktop-0.3.1-rc.1-macos.pkg open-pact-desktop-admin-0.3.1-rc.1-macos.pkg)
       else
-        assets+=(open-pact-desktop-1.2.3-macos.zip open-pact-desktop-1.2.3-windows-x64.zip)
+        assets+=(open-pact-desktop-1.2.3-macos.zip open-pact-desktop-1.2.3-windows-x64.zip open-pact-desktop-1.2.3-macos.pkg open-pact-desktop-admin-1.2.3-macos.pkg)
       fi
     fi
         for file in "${assets[@]}"; do
@@ -99,9 +99,9 @@ if [ "${MOCK_PACKAGE_ASSETS:-}" = 1 ]; then
 fi
 if [ "${MOCK_DESKTOP_ASSETS:-}" = 1 ]; then
   if [ "${MOCK_PRERELEASE:-}" = 1 ]; then
-    assets+=(open-pact-desktop-0.3.1-rc.1-macos.zip open-pact-desktop-0.3.1-rc.1-windows-x64.zip)
+    assets+=(open-pact-desktop-0.3.1-rc.1-macos.zip open-pact-desktop-0.3.1-rc.1-windows-x64.zip open-pact-desktop-0.3.1-rc.1-macos.pkg open-pact-desktop-admin-0.3.1-rc.1-macos.pkg)
   else
-    assets+=(open-pact-desktop-1.2.3-macos.zip open-pact-desktop-1.2.3-windows-x64.zip)
+    assets+=(open-pact-desktop-1.2.3-macos.zip open-pact-desktop-1.2.3-windows-x64.zip open-pact-desktop-1.2.3-macos.pkg open-pact-desktop-admin-1.2.3-macos.pkg)
   fi
 fi
 expected_patterns=()
@@ -226,6 +226,10 @@ EXPECTED
     if [ "$prerelease" = 1 ]; then
       cat >> "$tmp/$name.expected" <<'EXPECTED'
 open-pact-desktop-0.3.1-rc.1-macos.zip
+open-pact-desktop-0.3.1-rc.1-macos.pkg
+open-pact-desktop-0.3.1-rc.1-macos.pkg.sigstore.json
+open-pact-desktop-admin-0.3.1-rc.1-macos.pkg
+open-pact-desktop-admin-0.3.1-rc.1-macos.pkg.sigstore.json
 open-pact-desktop-0.3.1-rc.1-macos.zip.sigstore.json
 open-pact-desktop-0.3.1-rc.1-windows-x64.zip
 open-pact-desktop-0.3.1-rc.1-windows-x64.zip.sigstore.json
@@ -233,6 +237,10 @@ EXPECTED
     else
       cat >> "$tmp/$name.expected" <<'EXPECTED'
 open-pact-desktop-1.2.3-macos.zip
+open-pact-desktop-1.2.3-macos.pkg
+open-pact-desktop-1.2.3-macos.pkg.sigstore.json
+open-pact-desktop-admin-1.2.3-macos.pkg
+open-pact-desktop-admin-1.2.3-macos.pkg.sigstore.json
 open-pact-desktop-1.2.3-macos.zip.sigstore.json
 open-pact-desktop-1.2.3-windows-x64.zip
 open-pact-desktop-1.2.3-windows-x64.zip.sigstore.json
@@ -292,7 +300,11 @@ run_missing_asset open-pact-client_1.2.3_amd64.deb MOCK_PACKAGE_ASSETS=1
 run_missing_asset open-pact-client-1.2.3-1.x86_64.rpm MOCK_PACKAGE_ASSETS=1
 run_missing_asset open-pact-desktop-1.2.3-macos.zip MOCK_DESKTOP_ASSETS=1
 run_missing_asset open-pact-desktop-1.2.3-windows-x64.zip MOCK_DESKTOP_ASSETS=1
+run_missing_asset open-pact-desktop-1.2.3-macos.pkg MOCK_DESKTOP_ASSETS=1
+run_missing_asset open-pact-desktop-admin-1.2.3-macos.pkg MOCK_DESKTOP_ASSETS=1
 run_failure missing-desktop-bundle MOCK_DESKTOP_ASSETS=1 MOCK_MISSING_BUNDLE=open-pact-desktop-1.2.3-macos.zip
+run_failure missing-macos-package-bundle MOCK_DESKTOP_ASSETS=1 MOCK_MISSING_BUNDLE=open-pact-desktop-1.2.3-macos.pkg
+run_failure missing-admin-package-bundle MOCK_DESKTOP_ASSETS=1 MOCK_MISSING_BUNDLE=open-pact-desktop-admin-1.2.3-macos.pkg
 run_failure missing-package-bundle MOCK_PACKAGE_ASSETS=1 MOCK_MISSING_BUNDLE=open-pact-client_1.2.3_amd64.deb
 run_failure missing-rpm-bundle MOCK_PACKAGE_ASSETS=1 MOCK_MISSING_BUNDLE=open-pact-client-1.2.3-1.x86_64.rpm
 

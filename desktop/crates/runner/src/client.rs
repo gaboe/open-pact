@@ -12,6 +12,182 @@ pub fn cli_name() -> &'static str {
     }
 }
 
+/// The two macOS packages. Each installs one app and has its own receipt, so a removal can forget
+/// one and keep the other. desktop/scripts/build-macos-pkg.sh writes the same paths and receipts,
+/// and crates/runner/tests/macos_pkg.rs checks that both agree.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Package {
+    /// open-pact.app, the command line tool inside it, and `PATHS_FILE`.
+    Client,
+    /// open-pact-admin.app and nothing else.
+    Admin,
+}
+
+/// The one line of the file that puts the folder of the client app's command line tool on PATH in
+/// login shells (`/usr/libexec/path_helper` reads `/etc/paths.d`).
+pub const PATHS_FILE: &str = "/etc/paths.d/open-pact";
+
+impl Package {
+    /// The receipt that `pkgutil --pkg-info` finds once the package installed its app.
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Client => "org.open-pact.pkg.open-pact",
+            Self::Admin => "org.open-pact.pkg.open-pact-admin",
+        }
+    }
+
+    pub const fn app(self) -> &'static str {
+        match self {
+            Self::Client => "/Applications/open-pact.app",
+            Self::Admin => "/Applications/open-pact-admin.app",
+        }
+    }
+
+    /// The command line tool inside the app. The OS job of the client app runs it.
+    pub const fn cli(self) -> &'static str {
+        match self {
+            Self::Client => "/Applications/open-pact.app/Contents/Helpers/open-pact-client",
+            Self::Admin => "/Applications/open-pact-admin.app/Contents/Helpers/open-pact-client",
+        }
+    }
+
+    /// The value of `OPEN_PACT_PACKAGE` that tells install-desktop.sh which package to install.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Client => "client",
+            Self::Admin => "admin",
+        }
+    }
+}
+
+/// How an app came to this computer. It decides which copy of the command line tool the OS job
+/// runs and how the app updates itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InstallKind {
+    /// The zip or install-desktop.sh: the client app copies its tool to `~/.local/bin` and every
+    /// app updates by replacing itself in its own folder.
+    Direct,
+    /// A macOS package: the OS job runs the tool inside the bundle, and a new package updates it.
+    MacPackage(Package),
+}
+
+/// The system tool that reads the receipts. The full path keeps a copy earlier on PATH from
+/// deciding which apps count as package installs.
+const PKGUTIL: &str = "/usr/sbin/pkgutil";
+
+/// MacPackage only on macOS, only for an app that `same` finds to be the folder its package
+/// installs to (device and inode, as install-desktop.sh compares them with -ef), only when
+/// `receipt` finds the package, and only when `root_owns` says root owns that app on disk and it
+/// is no link. A zip copy that a person dragged to /Applications is owned by that person, so it
+/// stays Direct even beside the receipt of a package that an earlier app left behind. The shell of
+/// install-desktop.sh (`package_owns`) applies the same rule to the zip update.
+pub(crate) fn kind_from(
+    mac: bool,
+    bundle: Option<&Path>,
+    same: impl Fn(&Path, &Path) -> Option<bool>,
+    receipt: impl FnOnce(Package) -> bool,
+    root_owns: impl FnOnce(Package) -> bool,
+) -> InstallKind {
+    let package = bundle.filter(|_| mac).and_then(|bundle| {
+        [Package::Client, Package::Admin]
+            .into_iter()
+            .find(|package| same(bundle, Path::new(package.app())) == Some(true))
+    });
+    match package {
+        Some(package) if receipt(package) && root_owns(package) => InstallKind::MacPackage(package),
+        _ => InstallKind::Direct,
+    }
+}
+
+/// The install kind of the app that runs from `exe`, with the folder comparison and the two system
+/// reads passed in. `install_kind` passes the real ones, and the tests pass fakes through this same
+/// path.
+fn install_kind_with(
+    mac: bool,
+    exe: &Path,
+    same: impl Fn(&Path, &Path) -> Option<bool>,
+    receipt: impl FnOnce(Package) -> bool,
+    root_owns: impl FnOnce(Package) -> bool,
+) -> InstallKind {
+    let bundle = exe
+        .ancestors()
+        .find(|path| path.extension().is_some_and(|extension| extension == "app"));
+    kind_from(mac, bundle, same, receipt, root_owns)
+}
+
+/// The install kind of the app that runs from `exe`. A failed receipt lookup, a link, or an app that
+/// root does not own, means Direct.
+pub fn install_kind(runner: &Runner, exe: &Path) -> InstallKind {
+    install_kind_with(
+        cfg!(target_os = "macos"),
+        exe,
+        same_folder,
+        |package| {
+            runner
+                .with_timeout(std::time::Duration::from_secs(30))
+                .run(Path::new(PKGUTIL), &args(&["--pkg-info", package.id()]))
+                .is_ok()
+        },
+        |package| owned_by_root(Path::new(package.app())),
+    )
+}
+
+/// Whether `path` is a folder that root owns and no link (a link is not followed). The system
+/// installer makes the app owned by root. A copy that a person made with the Finder or `unzip` is
+/// owned by that person, and a link there is no app that the package made.
+#[cfg(unix)]
+fn owned_by_root(path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir() && meta.uid() == 0)
+}
+
+#[cfg(not(unix))]
+fn owned_by_root(_path: &Path) -> bool {
+    false
+}
+
+/// The zip copy of the client app that an earlier install left in `~/Applications`, when the
+/// client app now runs from its package. That copy still opens, and it moves the scheduled job
+/// back to the command line tool in `~/.local/bin`, so the app tells the person to remove it.
+/// `same_folder` says whether two paths are one folder (`None` when either cannot be read). When
+/// `~/Applications` links to `/Applications`, both names reach the package app itself, which is no
+/// old copy. A folder that cannot be read gives no note.
+pub fn old_zip_copy(
+    kind: InstallKind,
+    home: Option<&Path>,
+    same_folder: impl Fn(&Path, &Path) -> Option<bool>,
+) -> Option<PathBuf> {
+    if kind != InstallKind::MacPackage(Package::Client) {
+        return None;
+    }
+    let copy = home?.join("Applications/open-pact.app");
+    let same = same_folder(&copy, Path::new(Package::Client.app()))?;
+    (!same).then_some(copy)
+}
+
+/// `old_zip_copy` for this computer.
+pub fn old_zip_copy_here(kind: InstallKind) -> Option<PathBuf> {
+    old_zip_copy(kind, dirs::home_dir().as_deref(), same_folder)
+}
+
+/// Whether `a` and `b` are one folder, by device and inode, the way `-ef` compares. The same
+/// folder has several names: a link, or `/System/Volumes/Data/Applications` for `/Applications`,
+/// and `canonicalize` gives different text for them. `None` when either is not a readable folder.
+#[cfg(unix)]
+pub(crate) fn same_folder(a: &Path, b: &Path) -> Option<bool> {
+    use std::os::unix::fs::MetadataExt;
+    let identity = |path: &Path| {
+        let meta = std::fs::metadata(path).ok()?;
+        meta.is_dir().then(|| (meta.dev(), meta.ino()))
+    };
+    Some(identity(a)? == identity(b)?)
+}
+
+#[cfg(not(unix))]
+pub(crate) fn same_folder(_a: &Path, _b: &Path) -> Option<bool> {
+    None
+}
+
 pub fn installed_path() -> Result<PathBuf, String> {
     let base = if cfg!(windows) {
         dirs::data_local_dir().map(|p| p.join("open-pact"))
@@ -222,6 +398,373 @@ fn broadcast_environment_change() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The comparison that kind_from made before it took `same`: two paths are one folder only
+    /// when their text is equal.
+    fn by_text(a: &Path, b: &Path) -> Option<bool> {
+        Some(a == b)
+    }
+
+    /// Knows the data-volume name of /Applications, as macOS gives it, and nothing else.
+    fn same_folder_by_name(a: &Path, b: &Path) -> Option<bool> {
+        let applications = |path: &Path| {
+            path.to_str()
+                .map(|text| text.replacen("/System/Volumes/Data/Applications", "/Applications", 1))
+        };
+        Some(applications(a)? == applications(b)?)
+    }
+
+    #[test]
+    fn a_package_install_needs_the_package_path_its_receipt_and_root_as_owner_on_a_mac() {
+        let client = Path::new("/Applications/open-pact.app");
+        let admin = Path::new("/Applications/open-pact-admin.app");
+        let root = |_| true;
+        assert_eq!(
+            kind_from(
+                true,
+                Some(client),
+                by_text,
+                |package| package == Package::Client,
+                root
+            ),
+            InstallKind::MacPackage(Package::Client)
+        );
+        assert_eq!(
+            kind_from(
+                true,
+                Some(admin),
+                by_text,
+                |package| package == Package::Admin,
+                root
+            ),
+            InstallKind::MacPackage(Package::Admin)
+        );
+        // A receipt for the other package does not make this app a package install.
+        assert_eq!(
+            kind_from(
+                true,
+                Some(admin),
+                by_text,
+                |package| package == Package::Client,
+                root
+            ),
+            InstallKind::Direct
+        );
+    }
+
+    /// A zip copy that a person dragged to /Applications is theirs, whatever receipt an earlier
+    /// package left behind. Only an app that root owns belongs to the package.
+    #[test]
+    fn a_zip_copy_owned_by_the_user_is_direct_beside_a_package_receipt() {
+        let client = Path::new("/Applications/open-pact.app");
+        assert_eq!(
+            kind_from(true, Some(client), by_text, |_| true, |_| false),
+            InstallKind::Direct
+        );
+        assert_eq!(
+            kind_from(
+                true,
+                Some(client),
+                by_text,
+                |_| true,
+                |package| package == Package::Client
+            ),
+            InstallKind::MacPackage(Package::Client)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn root_ownership_is_read_from_the_app_itself() {
+        let work = tempfile::tempdir().unwrap();
+        let app = work.path().join("open-pact.app");
+        std::fs::create_dir(&app).unwrap();
+        // The test runs as the user that made the folder, and tests do not run as root.
+        let uid = {
+            use std::os::unix::fs::MetadataExt;
+            std::fs::metadata(&app).unwrap().uid()
+        };
+        assert_eq!(owned_by_root(&app), uid == 0);
+        // A link is no app of the package, even when root owns the folder behind it.
+        let link = work.path().join("link.app");
+        std::os::unix::fs::symlink("/Applications", &link).unwrap();
+        assert!(!owned_by_root(&link));
+        // A file is no app folder.
+        let file = work.path().join("file.app");
+        std::fs::write(&file, "").unwrap();
+        assert!(!owned_by_root(&file));
+        assert!(!owned_by_root(&work.path().join("missing.app")));
+        // The system folder is owned by root.
+        #[cfg(target_os = "macos")]
+        assert!(owned_by_root(Path::new("/Applications")));
+    }
+
+    #[test]
+    fn a_zip_install_stays_direct_wherever_it_sits() {
+        let receipt = |_| true;
+        let root = |_| true;
+        // The zip app moved to /Applications has no receipt.
+        assert_eq!(
+            kind_from(
+                true,
+                Some(Path::new("/Applications/open-pact.app")),
+                by_text,
+                |_| false,
+                root
+            ),
+            InstallKind::Direct
+        );
+        // A receipt without the package path: the app was copied into the user's folder.
+        assert_eq!(
+            kind_from(
+                true,
+                Some(Path::new("/Users/ana/Applications/open-pact.app")),
+                by_text,
+                receipt,
+                root
+            ),
+            InstallKind::Direct
+        );
+        assert_eq!(
+            kind_from(true, None, by_text, receipt, root),
+            InstallKind::Direct
+        );
+        assert_eq!(
+            kind_from(
+                false,
+                Some(Path::new("/Applications/open-pact.app")),
+                by_text,
+                receipt,
+                root
+            ),
+            InstallKind::Direct
+        );
+    }
+
+    #[test]
+    fn the_receipt_is_not_asked_for_a_path_that_no_package_installs() {
+        let asked = std::cell::Cell::new(false);
+        kind_from(
+            true,
+            Some(Path::new("/Users/ana/Applications/open-pact.app")),
+            by_text,
+            |_| {
+                asked.set(true);
+                true
+            },
+            |_| {
+                asked.set(true);
+                true
+            },
+        );
+        assert!(!asked.get());
+    }
+
+    #[test]
+    fn the_receipt_is_read_with_the_system_tool() {
+        assert_eq!(PKGUTIL, "/usr/sbin/pkgutil");
+        #[cfg(target_os = "macos")]
+        assert!(Path::new(PKGUTIL).is_file());
+    }
+
+    /// install-desktop.sh decides with -ef, so a second name of the package folder is a package
+    /// install, and the receipt and the root owner still decide. The test runs the wiring that
+    /// install_kind uses, so a text comparison passed there fails it.
+    #[test]
+    fn a_second_name_of_the_package_folder_is_a_package_install() {
+        let second = Path::new(
+            "/System/Volumes/Data/Applications/open-pact.app/Contents/Helpers/open-pact-client",
+        );
+        assert_eq!(
+            install_kind_with(true, second, same_folder_by_name, |_| true, |_| true),
+            InstallKind::MacPackage(Package::Client)
+        );
+        assert_eq!(
+            install_kind_with(true, second, same_folder_by_name, |_| false, |_| true),
+            InstallKind::Direct
+        );
+        assert_eq!(
+            install_kind_with(true, second, same_folder_by_name, |_| true, |_| false),
+            InstallKind::Direct
+        );
+    }
+
+    /// A folder reached through a link to its parent is the same app, by device and inode. The temp
+    /// folder stands in for the package app, so the real comparison decides and the test asserts on
+    /// every Unix host without a skip.
+    #[cfg(unix)]
+    #[test]
+    fn the_real_comparison_makes_a_link_to_the_package_folder_a_package_install() {
+        let work = tempfile::tempdir().unwrap();
+        let real = work.path().join("real");
+        let installed = real.join("open-pact.app");
+        std::fs::create_dir_all(&installed).unwrap();
+        std::os::unix::fs::symlink(&real, work.path().join("link")).unwrap();
+        let through_link = work
+            .path()
+            .join("link/open-pact.app/Contents/Helpers/open-pact-client");
+        let same = |bundle: &Path, _package_app: &Path| same_folder(bundle, &installed);
+        assert_eq!(
+            install_kind_with(true, &through_link, same, |_| true, |_| true),
+            InstallKind::MacPackage(Package::Client)
+        );
+    }
+
+    /// A fake file system for `old_zip_copy`: `folders` lists the readable folders, and `same`
+    /// the pairs of them that are one folder.
+    fn folders<'a>(
+        readable: &'a [&'a str],
+        same: &'a [(&'a str, &'a str)],
+    ) -> impl Fn(&Path, &Path) -> Option<bool> + 'a {
+        move |a: &Path, b: &Path| {
+            let (a, b) = (a.to_str()?, b.to_str()?);
+            if !readable.contains(&a) || !readable.contains(&b) {
+                return None;
+            }
+            Some(a == b || same.contains(&(a, b)) || same.contains(&(b, a)))
+        }
+    }
+
+    #[test]
+    fn an_old_zip_copy_is_named_only_beside_the_client_package() {
+        let home = Path::new("/Users/ana");
+        let copy = Path::new("/Users/ana/Applications/open-pact.app");
+        let present = folders(
+            &[
+                "/Applications/open-pact.app",
+                "/Users/ana/Applications/open-pact.app",
+            ],
+            &[],
+        );
+        assert_eq!(
+            old_zip_copy(
+                InstallKind::MacPackage(Package::Client),
+                Some(home),
+                &present
+            ),
+            Some(copy.to_path_buf())
+        );
+        // No copy: nothing to name.
+        assert_eq!(
+            old_zip_copy(
+                InstallKind::MacPackage(Package::Client),
+                Some(home),
+                folders(&["/Applications/open-pact.app"], &[])
+            ),
+            None
+        );
+        for kind in [InstallKind::Direct, InstallKind::MacPackage(Package::Admin)] {
+            assert_eq!(old_zip_copy(kind, Some(home), &present), None);
+        }
+        assert_eq!(
+            old_zip_copy(InstallKind::MacPackage(Package::Client), None, &present),
+            None
+        );
+    }
+
+    /// `~/Applications` that links to `/Applications` holds the package app, not an old copy.
+    #[test]
+    fn a_second_name_of_the_package_app_is_no_old_copy() {
+        let kind = InstallKind::MacPackage(Package::Client);
+        let same = folders(
+            &[
+                "/Applications/open-pact.app",
+                "/Users/ana/Applications/open-pact.app",
+            ],
+            &[(
+                "/Users/ana/Applications/open-pact.app",
+                "/Applications/open-pact.app",
+            )],
+        );
+        assert_eq!(
+            old_zip_copy(kind, Some(Path::new("/Users/ana")), same),
+            None
+        );
+    }
+
+    /// Any read error hides the note: it must never send a person to trash the running app.
+    #[test]
+    fn a_folder_that_cannot_be_read_hides_the_note() {
+        let kind = InstallKind::MacPackage(Package::Client);
+        let home = Path::new("/Users/ana");
+        // The package app cannot be read.
+        let no_package = folders(&["/Users/ana/Applications/open-pact.app"], &[]);
+        assert_eq!(old_zip_copy(kind, Some(home), no_package), None);
+        // The copy cannot be read.
+        let no_copy = folders(&["/Applications/open-pact.app"], &[]);
+        assert_eq!(old_zip_copy(kind, Some(home), no_copy), None);
+        assert_eq!(
+            old_zip_copy(kind, Some(home), |_: &Path, _: &Path| None),
+            None
+        );
+    }
+
+    /// The real comparison uses device and inode, so two names of one folder match although their
+    /// canonical paths differ (`/Applications` and `/System/Volumes/Data/Applications` on macOS).
+    #[cfg(unix)]
+    #[test]
+    fn the_real_comparison_matches_one_folder_reached_through_two_paths() {
+        let work = tempfile::tempdir().unwrap();
+        let package_app = work.path().join("Applications/open-pact.app");
+        std::fs::create_dir_all(&package_app).unwrap();
+        let home = work.path().join("home");
+        let separate = home.join("Applications/open-pact.app");
+        std::fs::create_dir_all(&separate).unwrap();
+        // Two folders are two folders.
+        assert_eq!(same_folder(&separate, &package_app), Some(false));
+        // The home folder links to the package folder: both names are one folder.
+        let linked = work.path().join("linked");
+        std::fs::create_dir_all(&linked).unwrap();
+        std::os::unix::fs::symlink(
+            work.path().join("Applications"),
+            linked.join("Applications"),
+        )
+        .unwrap();
+        let second_name = linked.join("Applications/open-pact.app");
+        assert_eq!(same_folder(&second_name, &package_app), Some(true));
+        // A folder reached through a second name that is not a link: a trailing dot.
+        assert_eq!(
+            same_folder(&package_app.join("."), &package_app),
+            Some(true)
+        );
+        // A missing path and a file are no readable folder.
+        assert_eq!(
+            same_folder(&work.path().join("missing"), &package_app),
+            None
+        );
+        let file = work.path().join("file");
+        std::fs::write(&file, "x").unwrap();
+        assert_eq!(same_folder(&file, &package_app), None);
+        // The note logic over the real comparison, with a package app at a path of its own.
+        let note = |copy: &Path| {
+            same_folder(copy, &package_app)
+                .map(|same| !same)
+                .unwrap_or(false)
+        };
+        assert!(note(&separate));
+        assert!(!note(&second_name));
+    }
+
+    /// On macOS the same `/Applications` has a second name through the data volume. When this
+    /// machine has it, both names must compare equal even though `canonicalize` tells them apart.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_data_volume_name_of_applications_is_the_same_folder() {
+        let first = Path::new("/Applications");
+        let second = Path::new("/System/Volumes/Data/Applications");
+        if second.is_dir() {
+            assert_eq!(same_folder(first, second), Some(true));
+        }
+    }
+
+    #[test]
+    fn the_bundled_tool_of_a_package_app_is_the_path_the_package_names() {
+        for package in [Package::Client, Package::Admin] {
+            let app = Path::new(package.app());
+            let exe = app.join("Contents/MacOS/open-pact");
+            assert_eq!(bundled_path(&exe).unwrap(), Path::new(package.cli()));
+        }
+    }
 
     #[test]
     fn staging_name_has_no_install_word() {

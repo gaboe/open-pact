@@ -37,6 +37,9 @@ pub struct ChromeWords {
     pub failed: &'static str,
     pub working: &'static str,
     pub waiting_for_job: &'static str,
+    /// The banner of a package app that an older zip copy of the same app still sits beside. The
+    /// path of that copy is passed in.
+    pub old_zip_copy: fn(&str) -> String,
     pub save_failed: fn(&str) -> String,
     /// The text that shows the error of a saved language choice that could not be read at start.
     pub load_failed: fn(&str) -> String,
@@ -151,6 +154,7 @@ mod tests {
             (CS.menu.quit)("open-pact"),
             (CS.chrome.save_failed)("fictional error"),
             (CS.chrome.load_failed)("fictional error"),
+            (CS.chrome.old_zip_copy)("/fictional/open-pact.app"),
             (CS.update.available)("0.1.1"),
             (CS.update.running)("0.1.1"),
             (CS.update.failed)("0.1.1", "fictional error"),

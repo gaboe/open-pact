@@ -272,18 +272,29 @@ pub fn start_update<V: 'static>(
     let Some(version) = current.startable().map(str::to_owned) else {
         return;
     };
-    let exe = std::env::current_exe()
-        .map(|path| path.display().to_string())
-        .unwrap_or_default();
-    let Some(call) = update::update_invocation(Platform::current(), &exe, &version) else {
+    let exe = std::env::current_exe().unwrap_or_default();
+    // Only Linux has no installer command.
+    if Platform::current() == Platform::Other {
         return;
-    };
+    }
     *current = UpdateState::Running(version.clone());
     cx.notify();
     cx.spawn(async move |this, cx| {
+        let wanted = version.clone();
         let result = cx
             .background_executor()
-            .spawn(async move { update::run(&runner, &call) })
+            .spawn(async move {
+                // The receipt lookup is a command, so it runs off the window thread.
+                let kind = crate::client::install_kind(&runner, &exe);
+                let call = update::update_invocation(
+                    Platform::current(),
+                    &exe.display().to_string(),
+                    &wanted,
+                    kind,
+                )
+                .ok_or("There is no installer for this system")?;
+                update::run(&runner, &call)
+            })
             .await;
         let _ = this.update(cx, |view, cx| {
             *state(view) = match result {

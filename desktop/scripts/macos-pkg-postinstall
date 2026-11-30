@@ -1,0 +1,29 @@
+#!/bin/sh
+# Runs as root at the end of the open-pact package install. After a double-click install it opens
+# the app for the person at the keyboard, so the join list can start. It does nothing for an
+# install that the installer tool or an MDM server runs: the app must not appear at a random time.
+# The script never fails the install.
+[ -z "${COMMAND_LINE_INSTALL:-}" ] || exit 0
+user=$(/usr/bin/stat -f %Su /dev/console 2>/dev/null) || exit 0
+case "$user" in
+  "" | root | loginwindow) exit 0 ;;
+esac
+uid=$(/usr/bin/id -u "$user" 2>/dev/null) || exit 0
+app="${2%/}/Applications/open-pact.app"
+[ -d "$app" ] || exit 0
+# The installer writes the receipt after this script ends, and the app reads the receipt to learn
+# that a package installed it. An app opened now would find none and count as a zip install. A
+# detached helper opens the app once the receipt exists, for at most 60 seconds, so this script
+# returns at once and the receipt can be written.
+(
+  i=0
+  while [ "$i" -lt 60 ]; do
+    if /usr/sbin/pkgutil --volume "${3:-/}" --pkg-info org.open-pact.pkg.open-pact > /dev/null 2>&1; then
+      /bin/launchctl asuser "$uid" /usr/bin/sudo -u "$user" /usr/bin/open "$app" > /dev/null 2>&1
+      exit 0
+    fi
+    i=$((i + 1))
+    /bin/sleep 1
+  done
+) > /dev/null 2>&1 < /dev/null &
+exit 0

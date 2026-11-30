@@ -104,7 +104,7 @@ Homebrew and Scoop check release SHA-256 hashes. The Linux commands install loca
 
 The release also ships two desktop apps: `open-pact` for the employee whose device sends claims, and `open-pact-admin` for the person who writes the manifest and approves devices. Both apps come in one zip per platform. The client app runs the client itself and can install the command-line client for you.
 
-On macOS, run the installer of a release tag. It installs the latest release into `~/Applications`:
+On macOS, double-click the package of a release: `open-pact-desktop-<version>-macos.pkg` installs the client app and its command line tool, and `open-pact-desktop-admin-<version>-macos.pkg` installs the admin app. The packages of this repository are not signed, so macOS asks you to allow them in **System Settings**, **Privacy & Security**; a fork that sets the Apple values ships signed and notarized packages. See [Install the macOS packages](docs/client.md#install-the-macos-packages). Or run the installer of a release tag. It installs the latest release into `~/Applications`:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/gaboe/open-pact/v0.8.5/desktop/scripts/install-desktop.sh | sh
@@ -123,7 +123,7 @@ irm https://raw.githubusercontent.com/gaboe/open-pact/v0.8.5/desktop/scripts/ins
 
 "Latest" skips prereleases. To install a prerelease or one fixed version, set `OPEN_PACT_DESKTOP_VERSION` first, for example `OPEN_PACT_DESKTOP_VERSION=0.8.5` on macOS or `$env:OPEN_PACT_DESKTOP_VERSION = '0.8.5'` on Windows. The Scoop manifest exists only for stable releases. Run the same command again to update.
 
-Both installers check the zip against its line in `SHA256SUMS` before they replace anything. The macOS installer also checks each app's signature. The apps are not notarized by Apple, and the Windows files of this repository are not Authenticode-signed unless its owner sets up signing, so a browser download can be blocked: install with the commands above instead. On Windows, SmartScreen may warn the first time. For Smart App Control and App Control for Business, see [Run the Windows client under app control](docs/client.md#run-the-windows-client-under-app-control). To also check the Cosign signature of `SHA256SUMS`, run `scripts/verify-client-release.sh` first; it checks the desktop zips too.
+Both installers check the zip or the macOS package against its line in `SHA256SUMS` before they replace anything. The macOS installer also checks each app's signature on the zip path. On the package path it checks the hash again in the shell that runs as root, and, when the installed app has a Developer ID signature, the team of the package signature. The apps of this repository are not notarized by Apple (a fork that sets the Apple values of [Sign and notarize the macOS packages](docs/client.md#sign-and-notarize-the-macos-packages) ships notarized ones), and the Windows files of this repository are not Authenticode-signed unless its owner sets up signing, so a browser download can be blocked: install with the commands above instead. On Windows, SmartScreen may warn the first time. For Smart App Control and App Control for Business, see [Run the Windows client under app control](docs/client.md#run-the-windows-client-under-app-control). To also check the Cosign signature of `SHA256SUMS`, run `scripts/verify-client-release.sh` first; it checks the desktop zips and both macOS packages too.
 
 ## Verify a release
 

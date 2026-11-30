@@ -19,6 +19,11 @@ pub const WORDS: Words = Words {
         failed: "failed:",
         working: "Working…",
         waiting_for_job: "Waiting for the scheduled job…",
+        old_zip_copy: |path: &str| {
+            format!(
+                "An older copy of open-pact is at {path}. Quit it, then move it to the Trash: opened again, it moves the scheduled job back to the command line tool in ~/.local/bin, which package updates do not renew."
+            )
+        },
         save_failed: |error: &str| format!("The language choice could not be saved: {error}"),
         load_failed: |error: &str| format!("The saved language choice could not be read: {error}"),
         settings_folder_unknown: "the settings folder is unknown",
