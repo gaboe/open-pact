@@ -52,6 +52,7 @@ mod device_key;
 #[cfg(test)]
 mod fake_gateway;
 mod home_fs;
+mod home_lock;
 mod host;
 mod json_out;
 mod locallog;
@@ -65,7 +66,9 @@ mod session;
 pub mod status;
 mod timings;
 mod ui;
+mod uninstall;
 mod update;
+mod vpn_names;
 
 use std::cell::Cell;
 use std::collections::BTreeMap;
@@ -76,8 +79,9 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
+pub use device_config::RunAs;
 use device_key::DeviceKey;
-pub use device_key::{NEEDS_ELEVATION_CODE, NeedsElevation};
+pub use device_key::{KeyStore, NEEDS_ELEVATION_CODE, NeedsElevation};
 use open_pact_core::{
     AcceptRequest, DeviceAuthPurpose, DeviceStatus, MyEntries, MyEntriesRequest,
     device_auth_statement,
@@ -101,8 +105,9 @@ pub use host::{Host, InputSource, InterruptFuture, Interrupted, with_host};
 pub use json_out::{ClaimReport, ControlReport, JoinStep, StepState, WAITING_FOR_JOB};
 pub use schedule::Command as ScheduleCommand;
 pub use schedule::JobStatus;
-pub use session::{Cancelled, JoinChoices, Session};
+pub use session::{Cancelled, JoinChoices, Session, normalize_folders};
 pub use status::{EnrolmentChanged, Options as StatusOptions};
+pub use uninstall::{Enrolled, Plan as UninstallPlan, Run as UninstallRun, Step as UninstallStep};
 pub use update::Notice;
 
 /// What a command line asks for, after a parser read it. The CLI maps its arguments to this and
@@ -129,6 +134,7 @@ pub fn prints_json(command: &Command) -> bool {
                 | Command::Manifest {
                     command: ManifestCommand::Check { json: true }
                 }
+                | Command::Uninstall { json: true, .. }
         ),
     }
 }
@@ -145,6 +151,9 @@ pub enum Command {
         json: bool,
         folders: Vec<PathBuf>,
         auto_send: Option<Toggle>,
+        /// `--json` only: the manifest hash that the owner confirms the first send for, after
+        /// `approval_needed` named it. A hash that is not the signed manifest confirms nothing.
+        confirm_first_send: Option<open_pact_core::ManifestHash>,
     },
     Check {
         dry_run: bool,
@@ -167,7 +176,13 @@ pub enum Command {
     Log {
         command: LogCommand,
     },
-    Stop,
+    /// Remove this device from open-pact. `dry_run` shows the list and changes nothing; `yes`
+    /// removes without asking.
+    Uninstall {
+        dry_run: bool,
+        yes: bool,
+        json: bool,
+    },
     DeleteDeviceKey,
 }
 
@@ -415,6 +430,9 @@ async fn run_wizard<F>(
 where
     F: Future<Output = Result<ExitCode>>,
 {
+    // The operation lives on the heap, so the scopes below do not copy it in every poll frame of a
+    // debug build.
+    let operation = Box::pin(operation);
     if !wizard_enabled(no_wait) {
         return operation.await;
     }
@@ -473,11 +491,11 @@ fn stopped_message(step: u8, continuation: &str) -> String {
 
 /// The directory of VPN credential generations, the selected generation, and its files,
 /// CA first.
-const VPN_DIR: &str = "vpn";
-const VPN_CURRENT: &str = "current";
+const VPN_DIR: &str = vpn_names::DIR;
+const VPN_CURRENT: &str = vpn_names::CURRENT;
 #[cfg(windows)]
-const VPN_FLAT_STALE: &str = "flat-copies-stale";
-const VPN_FILES: [&str; 2] = ["ca.pem", "vpn-cert.pem"];
+const VPN_FLAT_STALE: &str = vpn_names::FLAT_STALE;
+const VPN_FILES: [&str; 2] = vpn_names::FILES;
 /// Written (and synced) in the client home before a removal deletes anything. While it exists,
 /// recovery finishes the deletion and never restores the pair; only the install of a later
 /// accepted claim removes it.
@@ -617,14 +635,16 @@ impl Home {
     #[cfg(unix)]
     fn switch_vpn_generation(&self, ca: &[u8], cert: &[u8]) -> Result<()> {
         let vpn = self.file(VPN_DIR);
-        let generation = format!(
-            "{}-{}",
+        let generation = vpn_names::generation(
             i64::try_from(time::OffsetDateTime::now_utc().unix_timestamp_nanos())
                 .context("clock")?,
-            std::process::id()
+            std::process::id(),
         );
         let dir = vpn.join(&generation);
+        std::fs::create_dir_all(&vpn).with_context(|| vpn.display().to_string())?;
+        mark_vpn_folder(&vpn)?;
         std::fs::create_dir_all(&dir).with_context(|| dir.display().to_string())?;
+        mark_vpn_folder(&dir)?;
         for (name, bytes) in VPN_FILES.iter().zip([ca, cert]) {
             let mut file = std::fs::File::create(dir.join(name))?;
             file.write_all(bytes)?;
@@ -632,7 +652,10 @@ impl Home {
             interruption_point();
         }
         std::fs::File::open(&dir)?.sync_all()?;
-        let link = vpn.join(format!(".{VPN_CURRENT}.{}.tmp", std::process::id()));
+        let link = vpn.join(vpn_names::temporary(
+            VPN_CURRENT,
+            &std::process::id().to_string(),
+        ));
         let _ = std::fs::remove_file(&link);
         std::os::unix::fs::symlink(&generation, &link)?;
         interruption_point();
@@ -696,7 +719,9 @@ impl Home {
             || {
                 let vpn = self.file(VPN_DIR);
                 match home_fs::list(&vpn) {
-                    Ok(entries) => entries.iter().any(|entry| entry.name != "write.lock"),
+                    Ok(entries) => entries
+                        .iter()
+                        .any(|entry| entry.name != "write.lock" && entry.name != vpn_names::MARKER),
                     // Under a protection a refused listing, such as a link, is not proof of an
                     // empty folder: count the pair as present so the removal fails loudly.
                     Err(error) => {
@@ -772,7 +797,7 @@ impl Home {
         };
         let mut removed = false;
         for entry in entries {
-            if entry.name == "write.lock" {
+            if entry.name == "write.lock" || entry.name == vpn_names::MARKER {
                 continue;
             }
             let path = vpn.join(&entry.name);
@@ -797,7 +822,7 @@ impl Home {
             if std::fs::read_link(&path).is_ok_and(|t| t == target) {
                 continue;
             }
-            let link = self.file(&format!(".{name}.{}.tmp", std::process::id()));
+            let link = self.file(&vpn_names::temporary(name, &std::process::id().to_string()));
             let _ = std::fs::remove_file(&link);
             std::os::unix::fs::symlink(&target, &link)?;
             std::fs::rename(&link, &path).with_context(|| path.display().to_string())?;
@@ -826,7 +851,10 @@ impl Home {
         for entry in entries {
             let entry = entry?;
             let name = PathBuf::from(entry.file_name());
-            if name == Path::new(VPN_CURRENT) || current.as_ref() == Some(&name) {
+            if name == Path::new(VPN_CURRENT)
+                || name == Path::new(vpn_names::MARKER)
+                || current.as_ref() == Some(&name)
+            {
                 continue;
             }
             let path = entry.path();
@@ -846,14 +874,16 @@ impl Home {
     #[cfg(windows)]
     fn write_windows_vpn_generation(&self, ca: &[u8], cert: &[u8]) -> Result<String> {
         let vpn = self.file(VPN_DIR);
-        let generation = format!(
-            "{}-{}",
+        let generation = vpn_names::generation(
             i64::try_from(time::OffsetDateTime::now_utc().unix_timestamp_nanos())
                 .context("clock")?,
-            std::process::id()
+            std::process::id(),
         );
         let dir = vpn.join(&generation);
+        home_fs::create_dir_all(&vpn)?;
+        mark_vpn_folder(&vpn)?;
         home_fs::create_dir(&dir)?;
+        mark_vpn_folder(&dir)?;
         for (name, bytes) in VPN_FILES.iter().zip([ca, cert]) {
             let mut file = home_fs::open(&dir.join(name), home_fs::Open::CreateNew)?;
             file.write_all(bytes)?;
@@ -865,12 +895,14 @@ impl Home {
 
     #[cfg(windows)]
     fn replace_vpn_file(path: &Path, bytes: &[u8]) -> Result<()> {
-        let temp = path.with_file_name(format!(
-            ".{}.{}-{}.tmp",
-            path.file_name().context("VPN file name")?.to_string_lossy(),
-            std::process::id(),
-            i64::try_from(time::OffsetDateTime::now_utc().unix_timestamp_nanos())
-                .context("clock")?
+        let temp = path.with_file_name(vpn_names::temporary(
+            &path.file_name().context("VPN file name")?.to_string_lossy(),
+            &format!(
+                "{}-{}",
+                std::process::id(),
+                i64::try_from(time::OffsetDateTime::now_utc().unix_timestamp_nanos())
+                    .context("clock")?
+            ),
         ));
         let mut file = home_fs::open(&temp, home_fs::Open::CreateNew)?;
         file.write_all(bytes)?;
@@ -912,6 +944,7 @@ impl Home {
     fn open_vpn_lock(&self) -> Result<std::fs::File> {
         let vpn = self.file(VPN_DIR);
         home_fs::create_dir_all(&vpn)?;
+        mark_vpn_folder(&vpn)?;
         Ok(home_fs::open(&vpn.join("write.lock"), home_fs::Open::Lock)?)
     }
 
@@ -1021,13 +1054,9 @@ impl Home {
             for entry in entries {
                 let name = entry.name.to_string_lossy();
                 let temporary = if parent == &vpn {
-                    (name.starts_with(".current.") || name.starts_with(".previous."))
-                        && name.ends_with(".tmp")
+                    vpn_names::is_pointer_temporary(&name)
                 } else {
-                    VPN_FILES
-                        .iter()
-                        .any(|file| name.starts_with(&format!(".{file}.")))
-                        && name.ends_with(".tmp")
+                    vpn_names::is_flat_temporary(&name)
                 };
                 let old_generation = parent == &vpn
                     && entry.directory
@@ -1094,6 +1123,17 @@ impl Home {
     fn enrolment(&self) -> Result<Enrolment> {
         self.read_json("enrolment.json")?
             .context("not enrolled; run `open-pact-client join <invitation from IT>` first")
+    }
+}
+
+/// Puts the marker file in a folder that the VPN writer made, so that uninstall can tell it from a
+/// folder of the owner that has the same name. A marker that is there already stays.
+fn mark_vpn_folder(folder: &Path) -> Result<()> {
+    let marker = folder.join(vpn_names::MARKER);
+    match home_fs::open(&marker, home_fs::Open::CreateNew) {
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(error) => Err(error).with_context(|| marker.display().to_string()),
     }
 }
 
@@ -1189,6 +1229,59 @@ async fn scan_repositories_from(
         checks::repos::store(&state, &scan)?;
     }
     Ok(Some(scan))
+}
+
+/// What a scan starts from: the folders it looks in and the scan that is stored. Another command may
+/// change either while the scan runs without the home lock (`folders add`, a `check` that scans).
+#[derive(PartialEq, Eq)]
+struct ScanStart {
+    folders: Vec<PathBuf>,
+    stored: Option<checks::repos::RepoScan>,
+}
+
+impl ScanStart {
+    fn read(home: &Home) -> Self {
+        Self {
+            folders: device_config::DeviceConfig::load(home)
+                .map(|config| config.folders)
+                .unwrap_or_default(),
+            // By content, not by its time in seconds: two writes in one second differ.
+            stored: checks::repos::load_attempt(&home.0).ok().flatten(),
+        }
+    }
+}
+
+/// Stores the result of a scan that ran without the home lock. It takes the lock for the write,
+/// and writes only while the device on disk is the one that waited, for the manifest it waited for
+/// (an uninstall may have removed the home meanwhile, and the write would make it again). Else the
+/// result is dropped and the join ends with that message. When the folders or the content of the
+/// stored scan changed since the scan started, the result is older than what is on disk: it is dropped, and
+/// the next `check` scans again. It sets the lock down again only when it took it. Gives whether
+/// the result was stored.
+async fn store_scan(
+    home: &Home,
+    enrolment: &Enrolment,
+    manifest: &Manifest,
+    scan: Option<&checks::repos::RepoScan>,
+    started: &ScanStart,
+) -> Result<bool> {
+    let was_held = home_lock::is_held();
+    home_lock::take_up().await?;
+    let stored = require_same_registration(home, enrolment).and_then(|()| {
+        if ScanStart::read(home) != *started {
+            return Ok(false);
+        }
+        match scan {
+            Some(scan) => checks::repos::store(&home.0, scan)?,
+            None if !scans_repositories(manifest) => checks::repos::forget(&home.0)?,
+            None => {}
+        }
+        Ok(true)
+    });
+    if !was_held {
+        home_lock::set_down();
+    }
+    stored
 }
 
 fn repository_scan_root(_home: &Home) -> Result<PathBuf> {
@@ -1503,18 +1596,6 @@ fn manifest_show(home: &Home) -> Result<String> {
     Ok(String::from_utf8(output)?)
 }
 
-async fn confirm_yes_by_default(question: &str) -> Result<bool> {
-    let question = question.to_string();
-    let input = host::input();
-    let (send, receive) = tokio::sync::oneshot::channel();
-    std::thread::spawn(move || {
-        let mut output = std::io::stdout();
-        let result = confirm_yes_by_default_from(&question, &mut input(), &mut output);
-        let _ = send.send(result);
-    });
-    Ok(receive.await.context("confirmation input stopped")??)
-}
-
 async fn confirm(question: &str) -> Result<bool> {
     let question = question.to_string();
     let input = host::input();
@@ -1542,26 +1623,6 @@ fn confirm_from(
         match answer.trim().to_ascii_lowercase().as_str() {
             "" | "n" | "no" => return Ok(false),
             "y" | "yes" => return Ok(true),
-            _ => writeln!(output, "Answer y or n.")?,
-        }
-    }
-}
-
-fn confirm_yes_by_default_from(
-    question: &str,
-    input: &mut impl std::io::BufRead,
-    output: &mut impl Write,
-) -> std::io::Result<bool> {
-    loop {
-        write!(output, "{question} [Y/n] ")?;
-        output.flush()?;
-        let mut answer = String::new();
-        if input.read_line(&mut answer)? == 0 {
-            return Ok(false);
-        }
-        match answer.trim().to_ascii_lowercase().as_str() {
-            "" | "y" | "yes" => return Ok(true),
-            "n" | "no" => return Ok(false),
             _ => writeln!(output, "Answer y or n.")?,
         }
     }
@@ -1632,11 +1693,13 @@ fn user_profile() -> Option<PathBuf> {
 }
 
 /// What the owner chose in wizard step 5.
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 struct SetupChoices {
     auto_send: bool,
     run_as: device_config::RunAs,
     folders: Vec<PathBuf>,
+    /// The job that step 5 stops, as the OS registers it. Only when sending is off.
+    stop: Option<device_config::StoppedJob>,
 }
 
 /// What step 5 knows before it asks.
@@ -1644,15 +1707,16 @@ struct SetupContext {
     manifest: Manifest,
     os: Os,
     current: device_config::DeviceConfig,
-    /// What the repository scan found, in words, or nothing.
-    overview: String,
     /// Folders that hold the repositories the scan found.
     suggested: Vec<PathBuf>,
     /// Folders from an `open-pact.toml` of an earlier client.
     legacy: Vec<PathBuf>,
-    user_home: Option<PathBuf>,
     /// This process runs elevated on Windows.
     elevated: bool,
+    /// The job that a join with sending off stops, from how the OS registers it now.
+    stop: Option<device_config::StoppedJob>,
+    /// Why the registration could not be read or told apart: a join with sending off refuses then.
+    stop_error: Option<String>,
 }
 
 fn folder_list(folders: &[PathBuf]) -> String {
@@ -1663,140 +1727,347 @@ fn folder_list(folders: &[PathBuf]) -> String {
         .join(", ")
 }
 
-/// The owner's choices: automatic sending (only when the manifest defines it), who runs the job
-/// (Windows only), and repository folders (only when the manifest has a repository control).
-fn setup_questions(
-    context: &SetupContext,
-    input: &mut impl std::io::BufRead,
-    output: &mut impl Write,
-) -> Result<SetupChoices> {
-    let mut auto_send = false;
-    let mut run_as = context.current.run_as;
-    if let Some(schedule) = &context.manifest.body().schedule {
-        writeln!(output, "  {schedule}")?;
-        let question = if schedule.probe().is_some() {
-            "Send claims automatically while on the company VPN?"
-        } else {
-            "Send claims automatically as the manifest says?"
-        };
-        auto_send = confirm_yes_by_default_from(question, input, output)?;
-        if auto_send && context.os == Os::Windows {
-            let default = device_config::default_run_as(
-                true,
-                context.elevated,
-                context.current.setup_answered,
-                run_as,
-            );
-            let question = "Run the job as SYSTEM instead of as you? SYSTEM needs an elevated PowerShell prompt";
-            let system = if default == device_config::RunAs::System {
-                confirm_yes_by_default_from(question, input, output)?
-            } else {
-                confirm_from(question.into(), input, output)?
-            };
-            run_as = if system {
-                device_config::RunAs::System
-            } else {
-                device_config::RunAs::User
-            };
-        }
-    } else {
-        writeln!(
-            output,
-            "  The company did not define automatic sending. You send claims by hand with `check`."
-        )?;
-    }
-    let mut folders = context.current.folders.clone();
-    if scans_repositories(&context.manifest) {
-        writeln!(
-            output,
-            "\n  The manifest counts repositories by their remote. It needs the folders that hold them."
-        )?;
-        write!(output, "{}", context.overview)?;
-        if !folders.is_empty() {
-            writeln!(output, "  Your folders now: {}", folder_list(&folders))?;
-        }
-        let new_in = |folders: &[PathBuf], candidates: &[PathBuf]| {
-            candidates
-                .iter()
-                .filter(|folder| !folders.contains(folder))
-                .cloned()
-                .collect::<Vec<_>>()
-        };
-        let legacy = new_in(&folders, &context.legacy);
-        if !legacy.is_empty()
-            && confirm_yes_by_default_from(
-                &format!(
-                    "Import these folders from {}: {}?",
-                    device_config::LEGACY_FILE,
-                    folder_list(&legacy)
-                ),
-                input,
-                output,
-            )?
-        {
-            folders.extend(legacy);
-        }
-        let suggested = new_in(&folders, &context.suggested);
-        if !suggested.is_empty()
-            && confirm_yes_by_default_from(
-                &format!(
-                    "Use these folders for the repository checks: {}?",
-                    folder_list(&suggested)
-                ),
-                input,
-                output,
-            )?
-        {
-            folders.extend(suggested);
-        }
-        loop {
-            write!(
-                output,
-                "Another folder that holds repositories (empty line to finish): "
-            )?;
-            output.flush()?;
-            let mut line = String::new();
-            if input.read_line(&mut line)? == 0 || line.trim().is_empty() {
-                break;
-            }
-            match device_config::absolute_folder(
-                Path::new(line.trim()),
-                context.user_home.as_deref(),
-            ) {
-                Ok(folder) if folders.contains(&folder) => {
-                    writeln!(output, "{} is already listed.", folder.display())?
-                }
-                Ok(folder) => folders.push(folder),
-                Err(error) => writeln!(output, "{error:#}")?,
-            }
-        }
-    }
-    Ok(SetupChoices {
-        auto_send,
-        run_as,
-        folders,
-    })
+/// One thing that joining does, in the order it does it. The owner reads the whole list and
+/// approves it once; nothing outside it happens.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum JoinAction {
+    SignManifest {
+        owner_key: PathBuf,
+        manifest_hash: ManifestHash,
+    },
+    CreateDeviceKey {
+        store: KeyStore,
+        path: PathBuf,
+    },
+    Enrol {
+        gateway: String,
+        /// The command stays until IT approves the device.
+        waits: bool,
+    },
+    /// What a later `join` does, after IT approves the device. This command stops before it: no
+    /// terminal to ask on, or `--no-wait`.
+    Deferred {
+        command: String,
+        actions: Vec<JoinAction>,
+    },
+    /// After IT approves the device.
+    TurnOnJob {
+        consent: String,
+        job: String,
+        runs_as: RunAs,
+        location: String,
+    },
+    /// After IT approves the device, when sending is off and the device has a job already: the
+    /// job goes.
+    TurnOffJob {
+        job: String,
+        location: String,
+    },
+    ScanFolders {
+        folders: Vec<PathBuf>,
+    },
+    FirstClaim,
 }
 
-/// The choices `join --json` was given. Like the questions, it takes folders only when the manifest
-/// counts repositories, and automatic sending only when the manifest defines it.
-fn setup_answers(context: &SetupContext, answers: &json_out::Answers) -> SetupChoices {
+impl std::fmt::Display for JoinAction {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::SignManifest {
+                owner_key,
+                manifest_hash,
+            } => write!(
+                f,
+                "Sign the manifest {manifest_hash} with your owner key {}.",
+                owner_key.display()
+            ),
+            Self::CreateDeviceKey {
+                store: KeyStore::SecureEnclave,
+                path,
+            } => write!(
+                f,
+                "Create the device key in the Secure Enclave ({} names it). A Mac without one gets a key file instead.",
+                path.display()
+            ),
+            Self::CreateDeviceKey {
+                store: KeyStore::Tpm,
+                path,
+            } => write!(
+                f,
+                "Create the device key in the TPM ({} names it).",
+                path.display()
+            ),
+            Self::CreateDeviceKey {
+                store: KeyStore::File,
+                path,
+            } => write!(f, "Create the device key as a file: {}.", path.display()),
+            Self::Enrol {
+                gateway,
+                waits: true,
+            } => write!(
+                f,
+                "Enrol this device at {gateway} and wait until IT approves it."
+            ),
+            Self::Enrol {
+                gateway,
+                waits: false,
+            } => write!(
+                f,
+                "Enrol this device at {gateway}. This command does not wait for IT to approve it."
+            ),
+            Self::Deferred { command, actions } => {
+                write!(
+                    f,
+                    "This command stops here. After IT approves the device, run `{command} join` in a terminal. It does the rest of this list: "
+                )?;
+                for (at, action) in actions.iter().enumerate() {
+                    if at > 0 {
+                        f.write_str(" ")?;
+                    }
+                    write!(f, "({}) {action}", at + 1)?;
+                }
+                Ok(())
+            }
+            Self::TurnOnJob {
+                consent, location, ..
+            } => write!(
+                f,
+                "After IT approves it, turn on automatic sending. {}. The job is the {location}.",
+                consent.trim_end_matches('.')
+            ),
+            Self::TurnOffJob { location, .. } => write!(
+                f,
+                "After IT approves it, stop the job that runs now: turn off automatic sending. The job is the {location}."
+            ),
+            Self::ScanFolders { folders } if folders.is_empty() => {
+                f.write_str("Count repositories under your home folder.")
+            }
+            Self::ScanFolders { folders } => write!(
+                f,
+                "Count repositories under your home folder. Folders you chose: {}.",
+                folder_list(folders)
+            ),
+            Self::FirstClaim => f.write_str("Run the checks and send the first claim."),
+        }
+    }
+}
+
+/// Who runs the job of this device: a new Windows device that joins from an elevated process runs
+/// it as SYSTEM, and every other device keeps what it has.
+fn job_runner(os: Os, elevated: bool, current: &device_config::DeviceConfig) -> RunAs {
+    device_config::default_run_as(
+        os == Os::Windows,
+        elevated,
+        current.setup_answered,
+        current.run_as,
+    )
+}
+
+/// The lists joined, each folder once, in the order given.
+fn merged_folders(lists: &[&[PathBuf]]) -> Vec<PathBuf> {
+    let mut folders: Vec<PathBuf> = Vec::new();
+    for folder in lists.iter().flat_map(|list| list.iter()) {
+        if !folders.contains(folder) {
+            folders.push(folder.clone());
+        }
+    }
+    folders
+}
+
+/// What joining does once IT approves the device: the part of the list that step 5 and step 6 run.
+fn after_approval_actions(
+    home: &Home,
+    manifest: &Manifest,
+    os: Os,
+    choices: &SetupChoices,
+) -> Result<Vec<JoinAction>> {
+    let mut actions = Vec::new();
+    if choices.auto_send
+        && let Some(schedule) = &manifest.body().schedule
+    {
+        let (job, location) = schedule::job_description(&home.0, choices.run_as, os)?;
+        actions.push(JoinAction::TurnOnJob {
+            consent: schedule.to_string(),
+            job,
+            runs_as: choices.run_as,
+            location,
+        });
+    } else if !choices.auto_send
+        && let Some(stop) = &choices.stop
+    {
+        // Step 5 stops the job that the OS has registered now when sending is off: that is a step
+        // of the list, not a surprise. It comes from the registration, not from the flag.
+        let runs_as = if stop.system {
+            device_config::RunAs::System
+        } else {
+            device_config::RunAs::User
+        };
+        let (job, mut location) = schedule::job_description(&home.0, runs_as, os)?;
+        if stop.system && stop.identity.is_none() {
+            location.push_str(
+                " (this account cannot read SYSTEM jobs, so it cannot check that job: IT verifies it from an elevated prompt before it is removed)",
+            );
+        }
+        actions.push(JoinAction::TurnOffJob { job, location });
+    }
+    if scans_repositories(manifest) {
+        actions.push(JoinAction::ScanFolders {
+            folders: choices.folders.clone(),
+        });
+    }
+    actions.push(JoinAction::FirstClaim);
+    Ok(actions)
+}
+
+/// What `join_plan` needs to know.
+struct PlanInputs<'a> {
+    home: &'a Home,
+    manifest: &'a Manifest,
+    gateway: &'a str,
+    os: Os,
+    elevated: bool,
+    software_key: bool,
+    auto_send: bool,
+    current: &'a device_config::DeviceConfig,
+    /// The folders the scan will count, with the ones the owner chose.
+    folders: &'a [PathBuf],
+    /// The job that a join with sending off stops: the registration the OS has now.
+    stop: Option<device_config::StoppedJob>,
+    /// The command stays until IT approves the device (no `--no-wait`).
+    waits: bool,
+    /// The command goes on after the approval: it has a terminal or an app to ask. Else the rest
+    /// of the list is for a later `join`.
+    finishes: bool,
+}
+
+/// Everything joining does, in order: the list that the owner approves with one answer.
+fn join_plan(inputs: &PlanInputs<'_>) -> Result<Vec<JoinAction>> {
+    let PlanInputs {
+        home,
+        manifest,
+        gateway,
+        os,
+        elevated,
+        software_key,
+        auto_send,
+        current,
+        folders,
+        stop,
+        waits,
+        finishes,
+    } = inputs;
+    let mut plan = vec![JoinAction::SignManifest {
+        owner_key: home.file("owner-dev.pem"),
+        manifest_hash: manifest.hash().clone(),
+    }];
+    if let Some(store) = DeviceKey::planned_store(&home.0, *software_key, *os, *elevated) {
+        plan.push(JoinAction::CreateDeviceKey {
+            store,
+            path: home.file(store.marker()),
+        });
+    }
+    plan.push(JoinAction::Enrol {
+        gateway: (*gateway).to_owned(),
+        waits: *waits,
+    });
+    let choices = approval_choices(
+        &join_approval(
+            manifest,
+            *os,
+            *elevated,
+            current,
+            *auto_send,
+            folders.to_vec(),
+            stop.as_ref(),
+        ),
+        manifest,
+        current,
+    );
+    let rest = after_approval_actions(home, manifest, *os, &choices)?;
+    if *finishes {
+        plan.extend(rest);
+    } else {
+        plan.push(JoinAction::Deferred {
+            command: client_command(&home.0),
+            actions: rest,
+        });
+    }
+    Ok(plan)
+}
+
+/// The choices that the owner approves when they sign: step 5 does them after IT approves the
+/// device. Automatic sending needs a manifest that defines it.
+fn join_approval(
+    manifest: &Manifest,
+    os: Os,
+    elevated: bool,
+    current: &device_config::DeviceConfig,
+    auto_send: bool,
+    folders: Vec<PathBuf>,
+    stop: Option<&device_config::StoppedJob>,
+) -> device_config::JoinApproval {
+    let auto_send = auto_send && manifest.body().schedule.is_some();
+    device_config::JoinApproval {
+        manifest: Some(manifest.hash().clone()),
+        auto_send,
+        run_as: if auto_send {
+            job_runner(os, elevated, current)
+        } else {
+            current.run_as
+        },
+        folders,
+        stops_job: if auto_send { None } else { stop.cloned() },
+    }
+}
+
+/// The choices step 5 makes from what the owner approved. Folders count only for a manifest that
+/// counts repositories.
+fn approval_choices(
+    approval: &device_config::JoinApproval,
+    manifest: &Manifest,
+    current: &device_config::DeviceConfig,
+) -> SetupChoices {
+    let auto_send = approval.auto_send && manifest.body().schedule.is_some();
+    SetupChoices {
+        auto_send,
+        run_as: approval.run_as,
+        folders: if scans_repositories(manifest) {
+            approval.folders.clone()
+        } else {
+            current.folders.clone()
+        },
+        stop: if auto_send {
+            None
+        } else {
+            approval.stops_job.clone()
+        },
+    }
+}
+
+/// The owner's choices of step 5. Automatic sending needs a manifest that defines it, and folders a
+/// manifest that counts repositories. `offered` adds the folders the client found: the CLI listed
+/// them when the owner signed, and an app lists the ones it wants in `answers`.
+fn setup_answers(
+    context: &SetupContext,
+    answers: &json_out::Answers,
+    offered: bool,
+) -> SetupChoices {
     let auto_send = context.manifest.body().schedule.is_some() && answers.auto_send;
     let mut folders = context.current.folders.clone();
     if scans_repositories(&context.manifest) {
-        for folder in &answers.folders {
-            if !folders.contains(folder) {
-                folders.push(folder.clone());
-            }
-        }
+        let found: Vec<PathBuf> = if offered {
+            merged_folders(&[&context.legacy, &context.suggested])
+        } else {
+            Vec::new()
+        };
+        folders = if answers.exact_folders {
+            answers.folders.clone()
+        } else {
+            merged_folders(&[&context.current.folders, &found, &answers.folders])
+        };
     }
     let run_as = if auto_send {
-        device_config::default_run_as(
-            context.os == Os::Windows,
-            context.elevated,
-            context.current.setup_answered,
-            context.current.run_as,
-        )
+        job_runner(context.os, context.elevated, &context.current)
     } else {
         context.current.run_as
     };
@@ -1804,28 +2075,163 @@ fn setup_answers(context: &SetupContext, answers: &json_out::Answers) -> SetupCh
         auto_send,
         run_as,
         folders,
+        stop: if auto_send {
+            None
+        } else {
+            context.stop.clone()
+        },
     }
 }
 
 /// What the wizard says when the job did not install. A failed SYSTEM install leaves a pending marker
-/// that `status` reports. A failed user install leaves nothing, so the retry is named here.
+/// that `status` reports. A failed user install leaves nothing, so the retry is named here. The
+/// choices that the owner approved stay, so `join` does them again.
 fn install_failure_text(error: &anyhow::Error, system: bool, command: &str) -> String {
     let next = if system {
         "Status shows what is left to fix.".to_owned()
     } else {
-        format!("Run `{command} schedule on` to try again.")
+        format!("Run `{command} join` to try again.")
     };
-    format!("The job was not installed: {error:#}\nThe wizard goes on. {next}")
+    format!("The job was not installed: {error:#}\nWhat you approved stays. {next}")
 }
 
-/// Saves the choices and installs or removes the job to match.
+#[cfg(test)]
+thread_local! {
+    /// A test sets it to make the job step of `apply_setup` fail without touching the OS.
+    static FAIL_JOB_STEP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// What the wizard says when the job did not go. What the owner approved stays, so `join` stops
+/// it again.
+fn removal_failure_text(error: &anyhow::Error, command: &str) -> String {
+    format!(
+        "The job was not removed: {error:#}\nWhat you approved stays. Run `{command} join` to try again."
+    )
+}
+
+/// The job that step 5 was to stop is not registered the way the approved list says: another
+/// process registered, replaced or removed it since. Step 5 left it alone.
+#[derive(Debug)]
+struct JobChanged;
+
+impl std::fmt::Display for JobChanged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("The job is registered differently than in the list you approved. Nothing was done to it.")
+    }
+}
+
+impl std::error::Error for JobChanged {}
+
+/// The executable that a read of the job registration names. The registration does not depend on
+/// it: the id of the job comes from the home.
+fn probe_executable() -> PathBuf {
+    std::env::current_exe().unwrap_or_default()
+}
+
+/// The job that a join with sending off stops, from how the OS registers it now and not from the
+/// flag of the device config. A user job that is loaded without a file cannot be told apart from
+/// another one, so it is refused, not ignored. A SYSTEM task is a job whatever `auto_send` says: an
+/// `accept` that widened the schedule turns sending off and leaves the task. This account reads
+/// its registration only when it is elevated; else the job has no identity, and step 5 asks IT to
+/// verify it before anything removes it (see `apply_setup`).
+fn registered_job(home: &Home, os: Os) -> Result<Option<device_config::StoppedJob>> {
+    let jobs = schedule::installed_jobs(home, &probe_executable())?;
+    if let Some((id, _)) = jobs.user {
+        let Some(identity) = jobs.user_identity else {
+            bail!(
+                "The job {id} is loaded but its file is missing, so this client cannot tell how it is registered. Nothing was changed. Run `{} schedule off` to remove it, then join again.",
+                client_command(&home.0)
+            );
+        };
+        return Ok(Some(device_config::StoppedJob {
+            id,
+            identity: Some(identity),
+            system: false,
+        }));
+    }
+    if let Some(registration) = jobs.system_registration {
+        let (id, _) = schedule::job_description(&home.0, device_config::RunAs::System, os)?;
+        return Ok(Some(device_config::StoppedJob {
+            id,
+            identity: match registration {
+                schedule::SystemRegistration::Read(identity) => identity,
+                schedule::SystemRegistration::Unreadable => None,
+            },
+            system: true,
+        }));
+    }
+    Ok(None)
+}
+
+/// The job that signing with these answers stops: none when sending is on for this manifest.
+fn stop_for_join(
+    home: &Home,
+    os: Os,
+    manifest: &Manifest,
+    auto_send: bool,
+) -> Result<Option<device_config::StoppedJob>> {
+    if auto_send && manifest.body().schedule.is_some() {
+        return Ok(None);
+    }
+    registered_job(home, os)
+}
+
+/// The approval that the owner gives with these choices, for the manifest that is signed now.
+fn approval_of(
+    manifest: &Manifest,
+    choices: &SetupChoices,
+    current: &device_config::DeviceConfig,
+) -> device_config::JoinApproval {
+    device_config::JoinApproval {
+        manifest: Some(manifest.hash().clone()),
+        auto_send: choices.auto_send,
+        run_as: choices.run_as,
+        folders: if scans_repositories(manifest) {
+            choices.folders.clone()
+        } else {
+            current.folders.clone()
+        },
+        stops_job: choices.stop.clone(),
+    }
+}
+
+/// Saves the choices, installs or removes the job to match, and only then marks step 5 as done.
+/// The approval stays until the first send (step 6) is done: a resume of step 6 asks again when
+/// the signed manifest is another one by then (see `first_send_consent`). A job that fails to
+/// install or to go ends the step with an error and keeps the approved choices, so the next
+/// `join` does the same again. The caller holds the home
+/// lock, so no other command of this client changes the job meanwhile; under it the job is read
+/// again, and step 5 stops only the job that the approved list names.
 async fn apply_setup(home: &Home, choices: SetupChoices, executable: &Path) -> Result<()> {
-    let was_on = {
+    // The job that this step stops: the approved one, while it is registered still.
+    let mut to_stop = None;
+    {
         let _claim_lock = claim::lock(home).await?;
         let mut config =
             device_config::DeviceConfig::load_or_migrate(home, user_profile().as_deref(), true)?;
-        let was_on = config.auto_send;
-        config.folders = choices.folders;
+        if !choices.auto_send {
+            let now = registered_job(home, current_os()?)?;
+            // A job that is gone already is a step done. A job that is another one than the owner
+            // approved, or that the list does not name, is not touched.
+            if now.is_some() && now != choices.stop {
+                return Err(JobChanged.into());
+            }
+            // A SYSTEM job that this account cannot read cannot be checked against the list. Only
+            // IT, from an elevated prompt, verifies it and removes it. Nothing is changed.
+            if let Some(job) = &now
+                && job.system
+                && job.identity.is_none()
+            {
+                return Err(SetupFailed(format!(
+                    "The SYSTEM job {} runs for this device. This account cannot read it, so it cannot check that it is the job you approved, and it did not touch it. Ask IT to verify it and remove it from an elevated prompt: {}\nWhat you approved stays.",
+                    job.id,
+                    schedule::system_stop_text(&home.0)
+                ))
+                .into());
+            }
+            to_stop = now;
+        }
+        config.folders = choices.folders.clone();
         // A SYSTEM job needs the machine client, which can be missing. `run_as` changes only when
         // the job is installed, so an active user job keeps running while the owner fixes it.
         let system = choices.auto_send && choices.run_as == device_config::RunAs::System;
@@ -1833,26 +2239,46 @@ async fn apply_setup(home: &Home, choices: SetupChoices, executable: &Path) -> R
         if !system {
             config.run_as = choices.run_as;
         }
-        config.setup_answered = true;
         config.save(home)?;
-        was_on
-    };
-    if choices.auto_send {
-        if let Err(error) =
-            schedule::turn_on(home, Some(choices.run_as), false, executable, None).await
-        {
-            println!(
-                "{}",
-                install_failure_text(
-                    &error,
-                    choices.run_as == device_config::RunAs::System,
-                    &client_command(&home.0)
-                )
-            );
-        }
-    } else if was_on {
-        schedule::turn_off(home, false, executable).await?;
     }
+    if choices.auto_send {
+        #[cfg(test)]
+        let turned_on = if FAIL_JOB_STEP.get() {
+            Err(anyhow::anyhow!("the job step is made to fail by a test"))
+        } else {
+            schedule::turn_on(home, Some(choices.run_as), false, executable, None).await
+        };
+        #[cfg(not(test))]
+        let turned_on =
+            schedule::turn_on(home, Some(choices.run_as), false, executable, None).await;
+        if let Err(error) = turned_on {
+            return Err(SetupFailed(install_failure_text(
+                &error,
+                choices.run_as == device_config::RunAs::System,
+                &client_command(&home.0),
+            ))
+            .into());
+        }
+    } else if let Some(stop) = &to_stop
+        && let Err(error) = schedule::turn_off_approved(home, executable, stop).await
+    {
+        // Another process changed the job after the read under the claim lock: nothing was
+        // removed, and the owner sees the list that is true now.
+        if error.is::<JobChanged>() {
+            return Err(error);
+        }
+        return Err(SetupFailed(removal_failure_text(&error, &client_command(&home.0))).into());
+    }
+    let _claim_lock = claim::lock(home).await?;
+    let mut config =
+        device_config::DeviceConfig::load_or_migrate(home, user_profile().as_deref(), true)?;
+    config.setup_answered = true;
+    if !choices.auto_send {
+        // The job is gone or was never there: the flag says so too.
+        config.auto_send = false;
+        config.system_job_pending = false;
+    }
+    config.save(home)?;
     Ok(())
 }
 
@@ -1862,15 +2288,16 @@ fn setup_context(home: &Home) -> Result<SetupContext> {
     let os = current_os()?;
     let user_home = user_profile();
     let scan = proposal_repo_scan(home)?;
+    let current = device_config::DeviceConfig::load_or_migrate(home, user_home.as_deref(), true)?;
+    let (stop, stop_error) = match registered_job(home, os) {
+        Ok(stop) => (stop, None),
+        Err(error) => (None, Some(format!("{error:#}"))),
+    };
     Ok(SetupContext {
         os,
-        current: device_config::DeviceConfig::load_or_migrate(home, user_home.as_deref(), true)?,
-        overview: scan
-            .as_ref()
-            .zip(user_home.as_deref())
-            .map_or_else(String::new, |(scan, user_home)| {
-                device_config::managed_repo_summary(scan, user_home)
-            }),
+        current,
+        stop,
+        stop_error,
         suggested: scan
             .as_ref()
             .zip(user_home.as_deref())
@@ -1879,37 +2306,491 @@ fn setup_context(home: &Home) -> Result<SetupContext> {
             }),
         legacy: device_config::legacy_folders(home, user_home.as_deref()),
         manifest,
-        user_home,
         elevated: DeviceKey::process_is_elevated(),
     })
 }
 
-/// The owner's choices of step 5: the caller's answers, or the questions asked on the input.
-async fn setup_choices(context: SetupContext) -> Result<SetupChoices> {
-    if let Some(answers) = json_out::answers() {
-        return Ok(setup_answers(&context, &answers));
-    }
-    let input = host::input();
-    let (send, receive) = tokio::sync::oneshot::channel();
-    std::thread::spawn(move || {
-        let mut output = std::io::stdout();
-        let _ = send.send(setup_questions(&context, &mut input(), &mut output));
-    });
-    receive.await.context("setup questions stopped")?
+tokio::task_local! {
+    /// What the owner passed to an interactive `join` with `--auto-send` and `--folder`.
+    static JOIN_ANSWERS: json_out::Answers;
 }
 
-/// Wizard step 5: the owner's few choices, then the first check.
+/// What an interactive join carries: the answers of its flags, on by default.
+fn interactive_answers() -> json_out::Answers {
+    JOIN_ANSWERS
+        .try_with(Clone::clone)
+        .unwrap_or_else(|_| json_out::Answers {
+            auto_send: true,
+            ..json_out::Answers::default()
+        })
+}
+
+/// The owner's choices of step 5, and whether a saved approval is out of date. A join that waited
+/// for IT does what the owner approved when they signed, not what the flags or the elevation of
+/// this run would choose. The approval holds for the manifest the owner signed and for the job
+/// it names: when the signed manifest is another one (`accept` ran meanwhile), or the job is
+/// registered differently, it is out of date. The choices then keep the owner's intent and take
+/// the job from the registration now, and the owner approves that list again.
+fn setup_choices(context: &SetupContext) -> (SetupChoices, bool) {
+    if let Some(approval) = &context.current.join_approval {
+        let mut choices = approval_choices(approval, &context.manifest, &context.current);
+        let same_manifest = approval.manifest.as_ref() == Some(context.manifest.hash());
+        // A job that is gone since the owner approved stopping it is a step done: a run that
+        // stopped it and ended before it saved `setup_answered` resumes without asking again.
+        let job_changed =
+            !choices.auto_send && context.stop.is_some() && choices.stop != context.stop;
+        let stale = !same_manifest || job_changed;
+        if stale && !choices.auto_send {
+            choices.stop = context.stop.clone();
+        }
+        return (choices, stale);
+    }
+    let choices = match json_out::answers() {
+        Some(answers) => setup_answers(context, &answers, false),
+        None => setup_answers(context, &interactive_answers(), true),
+    };
+    (choices, false)
+}
+
+/// The company published another manifest between the moment the owner read one and the moment
+/// they signed. The join signed nothing. An app reads the new manifest again and asks again.
+#[derive(Debug)]
+pub struct ManifestChanged {
+    /// The manifest the owner read.
+    pub approved: open_pact_core::ManifestHash,
+    /// The manifest the gateway publishes now.
+    pub now: open_pact_core::ManifestHash,
+}
+
+impl std::fmt::Display for ManifestChanged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "The company changed the manifest after you read it ({} is now {}). Nothing was signed. Read the new manifest and approve it again.",
+            self.approved, self.now
+        )
+    }
+}
+
+impl std::error::Error for ManifestChanged {}
+
+/// The code that `join --json` puts on the error line of a [`ManifestChanged`] refusal.
+pub const MANIFEST_CHANGED_CODE: &str = "manifest_changed";
+
+/// The code that `join --json` puts on the error line of an [`ApprovalNeeded`] refusal.
+pub const APPROVAL_NEEDED_CODE: &str = "approval_needed";
+
+/// The code that `join --json` puts on the error line of a [`PlanChanged`] refusal.
+pub const PLAN_CHANGED_CODE: &str = "plan_changed";
+
+/// The code that `join --json` puts on the error line of a [`SetupFailed`] refusal.
+pub const SETUP_FAILED_CODE: &str = "setup_failed";
+
+/// A join that waited for IT has no approved list: an older client enrolled it, or the process
+/// ended before the list was saved. Step 5 does nothing until the owner approves what is left, so
+/// an app shows `steps` and joins again with [`ApprovedSetup`] set to what it showed.
+#[derive(Debug)]
+pub struct ApprovalNeeded {
+    /// What step 5 would do, one line each.
+    pub steps: Vec<String>,
+    /// Whether it would send claims automatically.
+    pub auto_send: bool,
+    /// The folders it would count.
+    pub folders: Vec<PathBuf>,
+    /// The manifest and the job that the list is for.
+    pub identity: SetupIdentity,
+}
+
+impl ApprovalNeeded {
+    /// What an app passes back to approve exactly this list.
+    pub fn approved(&self) -> ApprovedSetup {
+        ApprovedSetup {
+            auto_send: self.auto_send,
+            folders: self.folders.clone(),
+            steps: self.steps.clone(),
+            identity: self.identity.clone(),
+        }
+    }
+}
+
+impl std::fmt::Display for ApprovalNeeded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "This device joined before the list was approved as a whole. Approve what is left to do first: {}. Nothing was done.",
+            self.steps.join("; ")
+        )
+    }
+}
+
+impl std::error::Error for ApprovalNeeded {}
+
+/// The list that the owner approved after an [`ApprovalNeeded`]: the settings and the lines the
+/// owner read. Step 5 does it only while the device would do the same now.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ApprovedSetup {
+    pub auto_send: bool,
+    pub folders: Vec<PathBuf>,
+    pub steps: Vec<String>,
+    /// What the steps are for besides their text: the manifest the device signed and the job that
+    /// step 5 stops. Step 5 does the list only while both are the ones that the app showed.
+    pub identity: SetupIdentity,
+}
+
+/// What an approved list is bound to: the same lines of text can stand for another manifest, with
+/// other checks, or for another registration of a job of the same name and place.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SetupIdentity {
+    /// The manifest the device signed and step 5 runs for.
+    pub manifest: open_pact_core::ManifestHash,
+    /// The job that step 5 stops, as the OS registers it: its name, the registration and whether
+    /// it runs as SYSTEM. `None` when step 5 stops no job.
+    pub job: Option<String>,
+}
+
+/// The identity of the list that `choices` make for the manifest this device signed.
+fn setup_identity(context: &SetupContext, choices: &SetupChoices) -> SetupIdentity {
+    SetupIdentity {
+        manifest: context.manifest.hash().clone(),
+        job: choices.stop.as_ref().map(device_config::StoppedJob::text),
+    }
+}
+
+/// The device would do something else now than the list that the owner approved: a folder, the
+/// job or the choice changed since the app showed it. Nothing was done. An app shows `steps`
+/// and asks again.
+#[derive(Debug)]
+pub struct PlanChanged {
+    /// What step 5 would do now, one line each.
+    pub steps: Vec<String>,
+    pub auto_send: bool,
+    pub folders: Vec<PathBuf>,
+    /// The manifest and the job that the new list is for.
+    pub identity: SetupIdentity,
+}
+
+impl PlanChanged {
+    /// What an app passes back to approve the new list.
+    pub fn approved(&self) -> ApprovedSetup {
+        ApprovedSetup {
+            auto_send: self.auto_send,
+            folders: self.folders.clone(),
+            steps: self.steps.clone(),
+            identity: self.identity.clone(),
+        }
+    }
+}
+
+impl std::fmt::Display for PlanChanged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "What this device would do changed after you read the list. Read the new list and approve it again: {}. Nothing was done.",
+            self.steps.join("; ")
+        )
+    }
+}
+
+impl std::error::Error for PlanChanged {}
+
+/// Step 5 did not finish: the job was not installed or removed. What the owner approved stays, so
+/// that `join` does it again.
+#[derive(Debug)]
+pub struct SetupFailed(pub String);
+
+impl std::fmt::Display for SetupFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for SetupFailed {}
+
+/// The steps of a list in words, the way the owner reads them.
+fn action_lines(actions: &[JoinAction]) -> Vec<String> {
+    actions.iter().map(ToString::to_string).collect()
+}
+
+/// Forgets an approval that no longer describes this device. The owner approves again.
+async fn forget_join_approval(home: &Home) -> Result<()> {
+    let _claim_lock = claim::lock(home).await?;
+    let mut config =
+        device_config::DeviceConfig::load_or_migrate(home, user_profile().as_deref(), true)?;
+    if config.join_approval.take().is_some() {
+        config.save(home)?;
+    }
+    Ok(())
+}
+
+/// Wizard step 5: the job and the folders that the owner approved, then the first check.
 async fn setup_device(home: &Home, insecure_dev: bool, executable: &Path) -> Result<ExitCode> {
     wizard_step(5, "Set up this device");
-    let choices = setup_choices(setup_context(home)?).await?;
+    let context = setup_context(home)?;
+    let (mut choices, stale) = setup_choices(&context);
+    if !choices.auto_send
+        && let Some(error) = &context.stop_error
+    {
+        bail!("{error}");
+    }
+    let saved = context.current.join_approval.is_some();
+    let approved = saved && !stale;
+    let lines = |choices: &SetupChoices| -> Result<Vec<String>> {
+        Ok(action_lines(&after_approval_actions(
+            home,
+            &context.manifest,
+            context.os,
+            choices,
+        )?))
+    };
+    if json_out::active() {
+        let given = json_out::answers()
+            .map(|answers| answers.approved)
+            .unwrap_or_default();
+        let planned = |now: &SetupChoices| -> Result<PlanChanged> {
+            Ok(PlanChanged {
+                steps: lines(now)?,
+                auto_send: now.auto_send,
+                folders: now.folders.clone(),
+                identity: setup_identity(&context, now),
+            })
+        };
+        match given {
+            json_out::Approval::Shown(shown) => {
+                // What the device would do now, from the state it is in now: the shown list is
+                // done only when it is that list, for that manifest and that job. This holds when
+                // a saved approval is still valid too: an explicit confirmation is the owner's
+                // last word, and it is compared with what would run.
+                let now = if approved {
+                    choices.clone()
+                } else {
+                    // The folders are the ones the owner confirmed.
+                    setup_answers(
+                        &context,
+                        &json_out::Answers {
+                            auto_send: shown.auto_send,
+                            folders: shown.folders.clone(),
+                            exact_folders: true,
+                            ..json_out::Answers::default()
+                        },
+                        false,
+                    )
+                };
+                let folders_differ =
+                    scans_repositories(&context.manifest) && now.folders != shown.folders;
+                if lines(&now)? != shown.steps
+                    || folders_differ
+                    || setup_identity(&context, &now) != shown.identity
+                {
+                    return Err(planned(&now)?.into());
+                }
+                choices = now;
+            }
+            // The saved approval is for this manifest and this job: it runs.
+            _ if approved => {}
+            json_out::Approval::Flags if stale => {
+                // The flags ask for one thing and the saved approval holds another one for a
+                // manifest or a job that is not this one. The saved approval does not run. It is
+                // dropped, the caller gets the list that these flags would do, and the same flags
+                // on the next call approve it.
+                let now = setup_answers(&context, &json_out::answers().unwrap_or_default(), false);
+                let changed = planned(&now)?;
+                forget_join_approval(home).await?;
+                return Err(changed.into());
+            }
+            json_out::Approval::Flags => {}
+            json_out::Approval::No => {
+                return Err(ApprovalNeeded {
+                    steps: lines(&choices)?,
+                    auto_send: choices.auto_send,
+                    folders: choices.folders.clone(),
+                    identity: setup_identity(&context, &choices),
+                }
+                .into());
+            }
+        }
+    }
+    if !json_out::active() {
+        println!(
+            "  {}",
+            if approved {
+                "Doing what you approved when you signed:"
+            } else if stale {
+                "This device changed after you signed. It now has to do:"
+            } else {
+                "This device joined before the list was approved as a whole. It still has to do:"
+            }
+        );
+        for (at, action) in after_approval_actions(home, &context.manifest, context.os, &choices)?
+            .iter()
+            .enumerate()
+        {
+            println!("    {}. {action}", at + 1);
+        }
+        if context.manifest.body().schedule.is_none() {
+            println!(
+                "    The company did not define automatic sending. You send claims by hand with `check`."
+            );
+        }
+        if !approved && !confirm("Do all of this?").await? {
+            println!("Nothing more was done. Run join again when you want to finish.");
+            return Ok(ExitCode::FAILURE);
+        }
+    }
+    if !approved {
+        // The owner confirmed this list now. Keep it before the first write of step 5, so that a
+        // step that fails is done again from this list, not from a question.
+        save_join_approval(
+            home,
+            approval_of(&context.manifest, &choices, &context.current),
+        )
+        .await?;
+    }
     let detail = serde_json::json!({ "auto_send": choices.auto_send, "folders": choices.folders });
-    apply_setup(home, choices, executable).await?;
+    if let Err(error) = Box::pin(apply_setup(home, choices.clone(), executable)).await {
+        if error.is::<JobChanged>() {
+            // Another process changed the job after the list was read. Nothing was done to it.
+            let context = setup_context(home)?;
+            let now = SetupChoices {
+                stop: if choices.auto_send {
+                    None
+                } else {
+                    context.stop.clone()
+                },
+                ..choices
+            };
+            return Err(PlanChanged {
+                steps: action_lines(&after_approval_actions(
+                    home,
+                    &context.manifest,
+                    context.os,
+                    &now,
+                )?),
+                auto_send: now.auto_send,
+                identity: setup_identity(&context, &now),
+                folders: now.folders,
+            }
+            .into());
+        }
+        return Err(error);
+    }
     json_out::step_done(5, Some(detail));
-    first_claim(home, insecure_dev, executable).await
+    Box::pin(first_claim(home, insecure_dev, executable)).await
 }
 
-/// Wizard step 6: ask once more, then run the first check.
+/// Wizard step 6: the first check and claim, which the owner approved when they signed. The
+/// approval is spent when the claim is accepted; until then it holds the manifest it was for.
 async fn first_claim(home: &Home, insecure_dev: bool, executable: &Path) -> Result<ExitCode> {
+    if !first_send_consent(home).await? {
+        return Ok(ExitCode::FAILURE);
+    }
+    let code = Box::pin(send_first_claim(home, insecure_dev, executable)).await?;
+    if code == ExitCode::SUCCESS {
+        forget_join_approval(home).await?;
+    }
+    Ok(code)
+}
+
+/// The owner approved the first send for the manifest they signed. When `accept` signed another
+/// one since (a first send that failed, then an `accept`), the send would go out under a manifest
+/// they did not approve it for: they are asked again. An app gets [`ApprovalNeeded`] with the one
+/// line it shows, and passes it back to approve it. No saved approval asks nothing.
+async fn first_send_consent(home: &Home) -> Result<bool> {
+    let config =
+        device_config::DeviceConfig::load_or_migrate(home, user_profile().as_deref(), false)?;
+    let signed = home.signed_manifest()?.hash().clone();
+    let answers = if json_out::active() {
+        json_out::answers().unwrap_or_default()
+    } else {
+        json_out::Answers::default()
+    };
+    // A manifest hash that the caller gave names the manifest it confirms: when it is not the
+    // signed one, no saved approval and no history lets the send go on under the signed one.
+    let wrong_hash = answers
+        .first_send
+        .as_ref()
+        .is_some_and(|given| given != &signed);
+    let sent_before = claims_may_have_been_sent(home);
+    let (auto_send, folders) = match &config.join_approval {
+        Some(approval) if !wrong_hash && approval.manifest.as_ref() == Some(&signed) => {
+            return Ok(true);
+        }
+        Some(approval) => (approval.auto_send, approval.folders.clone()),
+        // A claim was accepted and its checkpoint verified: the first send is done, and nothing is
+        // left to ask.
+        None if !wrong_hash && config.verified_send => return Ok(true),
+        // An older client finished step 5 and did not save what the owner approved: nothing says
+        // that the owner approved this first send, so they are asked for the manifest of now.
+        None => (config.auto_send, config.folders.clone()),
+    };
+    let not_sent = if sent_before {
+        ""
+    } else {
+        " Nothing was sent yet."
+    };
+    let line = if wrong_hash {
+        format!(
+            "Send the first check under the manifest {signed}. The manifest hash that you gave differs from the signed manifest.{not_sent}"
+        )
+    } else if config.join_approval.is_some() {
+        format!(
+            "Send the first check under the manifest {signed}. You signed it after you approved the first send.{not_sent}"
+        )
+    } else {
+        format!(
+            "Send the first check under the manifest {signed}. No approval of the first send is saved for this device.{not_sent}"
+        )
+    };
+    if json_out::active() {
+        // An app passes back the line it showed. The CLI passes the manifest hash that the error
+        // text named (`--confirm-first-send`): the line is fixed by the hash.
+        let confirmed = !wrong_hash
+            && (answers.first_send.as_ref() == Some(&signed)
+                || matches!(
+                    &answers.approved,
+                    json_out::Approval::Shown(shown)
+                        if shown.steps == [line.clone()] && shown.identity.manifest == signed
+                ));
+        if !confirmed {
+            return Err(ApprovalNeeded {
+                steps: vec![line],
+                auto_send,
+                folders,
+                identity: SetupIdentity {
+                    manifest: signed,
+                    job: None,
+                },
+            }
+            .into());
+        }
+    } else {
+        println!("  {line}");
+        if !confirm("Send the first check now?").await? {
+            println!("Nothing was sent. Run join again when you want to send it.");
+            return Ok(false);
+        }
+    }
+    // This consent holds for the manifest that is signed now, so a send that fails again does
+    // not ask a second time (with a saved approval: an older client saved none).
+    let _claim_lock = claim::lock(home).await?;
+    let mut config =
+        device_config::DeviceConfig::load_or_migrate(home, user_profile().as_deref(), true)?;
+    if let Some(approval) = config.join_approval.as_mut() {
+        approval.manifest = Some(signed);
+        config.save(home)?;
+    }
+    Ok(true)
+}
+
+/// Whether `claims.jsonl` holds a record of a send, or cannot be read. A history that does not
+/// read, or holds a damaged record, counts as a send that may have happened. Only a missing file
+/// or one without records says that nothing was sent.
+fn claims_may_have_been_sent(home: &Home) -> bool {
+    locallog::read_lenient(&home.file("claims.jsonl")).map_or(true, |(records, damaged)| {
+        damaged > 0 || !records.is_empty()
+    })
+}
+
+async fn send_first_claim(home: &Home, insecure_dev: bool, executable: &Path) -> Result<ExitCode> {
     set_wizard_step(6);
     if json_out::active() {
         wizard_step(6, "First check and claim");
@@ -1920,10 +2801,6 @@ async fn first_claim(home: &Home, insecure_dev: bool, executable: &Path) -> Resu
         };
         json_out::step_done(6, Some(detail));
         return Ok(outcome.exit_code());
-    }
-    if !confirm_yes_by_default("Send the first claim now?").await? {
-        print_stopped_at(home, None, 6);
-        return Ok(ExitCode::SUCCESS);
     }
     wizard_step(6, "First check and claim");
     check_impl(home, insecure_dev, executable, false).await
@@ -2014,19 +2891,21 @@ async fn after_approval(
     wizard: bool,
 ) -> Result<ExitCode> {
     if !wizard {
-        print_approved_next_step(&client_command(&home.0));
+        print_approved_next_step(&client_command(&home.0), setup_pending(home));
         return Ok(ExitCode::SUCCESS);
     }
     match wizard_resume(home)? {
-        WizardResume::Setup => return setup_device(home, insecure_dev, executable).await,
+        WizardResume::Setup => return Box::pin(setup_device(home, insecure_dev, executable)).await,
         WizardResume::Complete => {
             println!("This device setup is complete.");
             json_out::steps_skipped(&[5, 6]);
+            // The first send is done, so what the owner approved for it is spent.
+            forget_join_approval(home).await?;
             return Ok(ExitCode::SUCCESS);
         }
         WizardResume::FirstCheck => json_out::steps_skipped(&[5]),
     }
-    first_claim(home, insecure_dev, executable).await
+    Box::pin(first_claim(home, insecure_dev, executable)).await
 }
 
 /// The last valid claim got the gateway's signed denial (403 with a reasons list). A refusal of
@@ -2861,14 +3740,14 @@ async fn verify_approval_entry(
     home: &Home,
     enrolment: &Enrolment,
     manifest: &Manifest,
+    writes: &mut PollWrites,
 ) -> std::result::Result<bool, WaitError> {
     let response =
         fetch_my_entries_for_wait(http, home, enrolment, manifest.body().log.as_ref()).await?;
     let pins = Pins::load(home).map_err(WaitError::Fatal)?;
     let prev = home.checkpoint().map_err(WaitError::Fatal)?;
-    let checkpoint = match verify_checkpoint(
+    let checkpoint = match verify_checkpoint_unstored(
         http,
-        home,
         &enrolment.gateway,
         &pins.log,
         manifest.body().log.as_ref(),
@@ -2878,7 +3757,11 @@ async fn verify_approval_entry(
     .await
     .map_err(WaitError::Fatal)?
     {
-        Ok(checkpoint) => checkpoint,
+        Ok(checkpoint) => {
+            // Kept for the write under the home lock, with the status.
+            writes.checkpoint = Some(response.checkpoint.clone());
+            checkpoint
+        }
         Err(CheckpointVerifyError::Network(_)) => return Err(WaitError::Network),
         Err(CheckpointVerifyError::Alarm(error)) => return Err(WaitError::Alarm(error)),
     };
@@ -2897,27 +3780,145 @@ async fn verify_approval_entry(
     }))
 }
 
+/// What one poll of the gateway learned and the join writes after it, under the home lock.
+#[derive(Default)]
+struct PollWrites {
+    status: Option<DeviceStatus>,
+    checkpoint: Option<String>,
+}
+
+/// The reads of one poll: the status, and for an approved device the entries and the checkpoint.
+/// It holds no home lock and writes nothing: what it learned goes to `writes`.
+async fn read_approval(
+    http: &reqwest::Client,
+    home: &Home,
+    enrolment: &Enrolment,
+    manifest: &Manifest,
+    writes: &mut PollWrites,
+) -> std::result::Result<ApprovalProgress, WaitError> {
+    let status = fetch_device_status(http, home, enrolment).await?;
+    writes.status = Some(match status {
+        Approval::Pending => DeviceStatus::Pending,
+        Approval::Approved => DeviceStatus::Approved,
+        Approval::Revoked => DeviceStatus::Revoked,
+    });
+    match status {
+        Approval::Pending => Ok(ApprovalProgress::Pending),
+        Approval::Revoked => Ok(ApprovalProgress::Revoked),
+        Approval::Approved => {
+            match verify_approval_entry(http, home, enrolment, manifest, writes).await {
+                Ok(true) => Ok(ApprovalProgress::Approved),
+                Ok(false) => Ok(ApprovalProgress::ProofPending),
+                Err(error) => Err(error),
+            }
+        }
+    }
+}
+
+/// One poll of the gateway for the approval. The calls to the gateway run without the home lock,
+/// so that an uninstall, a check or a tick of the job works meanwhile. The lock is taken up only
+/// for the writes (the device status and the log checkpoint), after a check that the device on
+/// disk is still the one that waited, for the manifest it waited for; else nothing is written and
+/// the poll ends with that message.
 async fn poll_approval(
     http: &reqwest::Client,
     home: &Home,
     enrolment: &Enrolment,
     manifest: &Manifest,
 ) -> std::result::Result<ApprovalProgress, WaitError> {
-    let status = fetch_device_status(http, home, enrolment).await?;
-    let stored = match status {
-        Approval::Pending => DeviceStatus::Pending,
-        Approval::Approved => DeviceStatus::Approved,
-        Approval::Revoked => DeviceStatus::Revoked,
-    };
-    remember_device_status(home, stored).map_err(WaitError::Fatal)?;
-    match status {
-        Approval::Pending => Ok(ApprovalProgress::Pending),
-        Approval::Revoked => Ok(ApprovalProgress::Revoked),
-        Approval::Approved => match verify_approval_entry(http, home, enrolment, manifest).await {
-            Ok(true) => Ok(ApprovalProgress::Approved),
-            Ok(false) => Ok(ApprovalProgress::ProofPending),
-            Err(error) => Err(error),
-        },
+    let mut dropped = 0;
+    loop {
+        home_lock::set_down();
+        let started = PollStart::read(home);
+        let mut writes = PollWrites::default();
+        let progress = read_approval(http, home, enrolment, manifest, &mut writes).await;
+        // A read that failed for good may have failed because the home is gone: the check says so.
+        let needs_lock = writes.status.is_some()
+            || writes.checkpoint.is_some()
+            || matches!(progress, Err(WaitError::Fatal(_)));
+        if !needs_lock {
+            return progress;
+        }
+        home_lock::take_up().await.map_err(WaitError::Fatal)?;
+        let written = require_same_registration(home, enrolment).and_then(|()| {
+            if PollStart::read(home) != started {
+                // Another command saved a checkpoint or a status while the poll was on the
+                // network. What this poll learned is older: it is dropped, nothing is written.
+                return Ok(false);
+            }
+            if let Some(status) = writes.status {
+                remember_device_status(home, status)?;
+            }
+            if let Some(text) = &writes.checkpoint {
+                home.write(LOG_CHECKPOINT, text.as_bytes())?;
+            }
+            Ok(true)
+        });
+        home_lock::set_down();
+        if written.map_err(WaitError::Fatal)? {
+            return progress;
+        }
+        // Another process changes the saved state during every poll: without a limit the join
+        // would ask the gateway again and again without a pause. It stops with an error, and a new
+        // `join` resumes from the state on disk.
+        dropped += 1;
+        if dropped > MAX_IMMEDIATE_REPOLLS {
+            return Err(WaitError::Fatal(anyhow::anyhow!(
+                "Another command kept changing the saved state of this device while the join waited for IT. Nothing was lost. Run join again to continue."
+            )));
+        }
+    }
+}
+
+/// How many polls in a row may start again at once because another command saved newer state.
+const MAX_IMMEDIATE_REPOLLS: usize = 5;
+
+/// The saved log checkpoint and device status that a poll starts from. The poll verifies the new
+/// checkpoint against the first one and writes it later, under the home lock: it writes only while
+/// both are still what it started from, else another command saved newer state meanwhile and the
+/// poll starts again from it. An unreadable file reads as none, here and under the lock.
+#[derive(PartialEq, Eq)]
+struct PollStart {
+    checkpoint: Option<String>,
+    status: Option<DeviceStatus>,
+}
+
+impl PollStart {
+    fn read(home: &Home) -> Self {
+        Self {
+            checkpoint: home.read_text(LOG_CHECKPOINT).ok().flatten(),
+            status: home
+                .read_json::<Enrolment>("enrolment.json")
+                .ok()
+                .flatten()
+                .and_then(|enrolment| enrolment.last_status),
+        }
+    }
+}
+
+/// A wait for IT ran without the home lock. Before the join writes again, the device on disk must be
+/// the one that waited, for the manifest that it waited for: an uninstall, a new join with another
+/// invitation and an `accept` may have run meanwhile. Gives the error that ends the join, and the
+/// caller writes nothing. The caller holds the home lock.
+fn require_same_registration(home: &Home, waited: &Enrolment) -> Result<()> {
+    let now: Option<Enrolment> = home.read_json("enrolment.json")?;
+    match now {
+        // The enrolment and the stored manifest are two files: an `accept` that stopped between its
+        // two writes leaves them apart, and a join writes nothing into that.
+        Some(now) if now.device == waited.device && now.manifest == waited.manifest => {
+            home.signed_manifest().map(|_| ())
+        }
+        Some(now) if now.device == waited.device => bail!(
+            "The manifest this device signed changed while the join waited for IT ({} is now {}). Nothing was written. Run join again to review it.",
+            waited.manifest,
+            now.manifest
+        ),
+        Some(_) => bail!(
+            "This device was enrolled again while the join waited for IT, so this join stops. Nothing was changed. Run join again."
+        ),
+        None => bail!(
+            "This device is not enrolled anymore: another command removed it while the join waited for IT. Nothing was changed. Run join again with the invitation."
+        ),
     }
 }
 
@@ -2985,6 +3986,9 @@ async fn wait_for_approval_with_status(
     let mut initial = initial;
     loop {
         if !first_poll {
+            // The wait writes nothing: the home lock is set down for it, so that a check, an
+            // accept, an uninstall or a tick of the job works while IT takes its time.
+            home_lock::set_down();
             if interruptible {
                 tokio::select! {
                     () = host::interrupted() => return Ok(Ok(ApprovalWait::Interrupted)),
@@ -3033,15 +4037,29 @@ async fn wait_for_approval_with_status(
     }
 }
 
-fn print_approved_next_step(command: &str) {
+fn print_approved_next_step(command: &str, setup_pending: bool) {
     println!("\n  {}", ui::bold(approval_confirmation(), ui::styled()));
-    println!("\n{}", approved_next_hint(command));
+    println!("\n{}", approved_next_hint(command, setup_pending));
 }
 
-fn approved_next_hint(command: &str) -> String {
-    format!(
-        "Next: {command} check\nThen, if the company allows automatic sending: {command} schedule on"
-    )
+/// Whether step 5 of the wizard has not run for this device: the job, the folders and the first
+/// claim that the owner approved or still has to approve wait for `join`.
+fn setup_pending(home: &Home) -> bool {
+    device_config::DeviceConfig::load(home).is_ok_and(|config| !config.setup_answered)
+}
+
+/// What to run after IT approved the device. While step 5 is pending, `join` does it: `check` and
+/// `schedule on` alone would skip the list that the owner approved when they signed.
+fn approved_next_hint(command: &str, setup_pending: bool) -> String {
+    if setup_pending {
+        format!(
+            "Next: {command} join, which does the rest of the list you approved when you signed and sends the first claim"
+        )
+    } else {
+        format!(
+            "Next: {command} check\nThen, if the company allows automatic sending: {command} schedule on"
+        )
+    }
 }
 
 fn approval_confirmation() -> &'static str {
@@ -3079,10 +4097,10 @@ fn approval_scan_output(
     output
 }
 
-fn approval_exit(wait: ApprovalWait, command: &str) -> ExitCode {
+fn approval_exit(wait: ApprovalWait, command: &str, setup_pending: bool) -> ExitCode {
     match wait {
         ApprovalWait::Approved => {
-            print_approved_next_step(command);
+            print_approved_next_step(command, setup_pending);
             ExitCode::SUCCESS
         }
         ApprovalWait::Revoked => {
@@ -3128,8 +4146,9 @@ async fn wait_after_join(
             );
         }
         println!("\nNext, after IT approves:");
-        println!("  1. {command} join, which asks your few choices and sends the first claim");
-        println!("  or, without the wizard: {command} check, then {command} schedule on");
+        println!(
+            "  1. {command} join, which does the rest of the list you approved when you signed and sends the first claim"
+        );
         print_claim_log_status(home, None, Some("IT has not approved this device yet"));
         return Ok(ExitCode::SUCCESS);
     }
@@ -3149,7 +4168,9 @@ async fn wait_after_join(
         Err(_) if resumed && wizard => None,
         Err(error) => return Err(error),
     };
-    let scan = scan_repositories(home, manifest, config.as_ref());
+    // The scan stores its result under the home lock, after the wait: it runs while the lock is down.
+    let scan_started = ScanStart::read(home);
+    let scan = scan_repositories_from(home, None, manifest, config.as_ref(), false);
     tokio::pin!(scan);
     let result = tokio::select! {
         () = host::interrupted() => {
@@ -3158,22 +4179,35 @@ async fn wait_after_join(
         }
         result = async {
             let mut completed_scan = None;
-            let initial = if resumed {
+            // A new enrolment reads its first status as a resume does, so a first answer that
+            // ends the join shows no waiting status before it.
+            let initial = {
                 let poll = poll_approval(http, home, enrolment, manifest);
                 tokio::pin!(poll);
                 Some(tokio::select! {
                     result = &mut poll => result,
                     result = &mut scan => {
-                        completed_scan = Some(result?);
+                        // The first status is read without the lock; the scan stores under it.
+                        let scan = result?;
+                        let stored =
+                            store_scan(home, enrolment, manifest, scan.as_ref(), &scan_started)
+                                .await?;
+                        completed_scan = Some(scan.filter(|_| stored));
                         poll.await
                     }
                 })
-            } else {
-                None
             };
             let initial_progress = initial
                 .as_ref()
                 .and_then(|result| result.as_ref().ok().copied());
+            // A first poll that ended for good (an uninstall, a changed registration, an alarm)
+            // ends the join at once: no waiting status, device code or scan is shown before it.
+            // A network error keeps the retry of the wait.
+            match initial {
+                Some(Err(WaitError::Fatal(error))) => return Err(error),
+                Some(Err(WaitError::Alarm(alarm))) => return Ok(Err(alarm)),
+                _ => {}
+            }
             let code = ui::device_code_line(&device_code(&enrolment.device), ui::styled());
             let intro_code = if matches!(
                 initial_progress,
@@ -3225,16 +4259,29 @@ async fn wait_after_join(
             let approval = if let Some(scan) = completed_scan {
                 print!(
                     "{}",
-                    approval_scan_output(scan.as_ref(), &repository_scan_root(home)?, wait_message)
+                    approval_scan_output(
+                        scan.as_ref(),
+                        &repository_scan_root(home)?,
+                        wait_message
+                    )
                 );
                 approval.await?
             } else {
                 tokio::select! {
                     result = &mut scan => {
                         let scan = result?;
+                        // Shown only after the check and the store: a scan that is dropped, or
+                        // that ends after an uninstall, shows nothing.
+                        let stored =
+                            store_scan(home, enrolment, manifest, scan.as_ref(), &scan_started)
+                                .await?;
                         print!(
                             "{}",
-                            approval_scan_output(scan.as_ref(), &repository_scan_root(home)?, wait_message)
+                            approval_scan_output(
+                                scan.filter(|_| stored).as_ref(),
+                                &repository_scan_root(home)?,
+                                wait_message
+                            )
                         );
                         approval.await?
                     }
@@ -3242,9 +4289,16 @@ async fn wait_after_join(
                         let result = result?;
                         if matches!(&result, Ok(ApprovalWait::Approved)) {
                             let scan = scan.await?;
+                            let stored =
+                                store_scan(home, enrolment, manifest, scan.as_ref(), &scan_started)
+                                    .await?;
                             print!(
                                 "{}",
-                                approval_scan_output(scan.as_ref(), &repository_scan_root(home)?, wait_message)
+                                approval_scan_output(
+                                    scan.filter(|_| stored).as_ref(),
+                                    &repository_scan_root(home)?,
+                                    wait_message
+                                )
                             );
                         }
                         result
@@ -3258,12 +4312,22 @@ async fn wait_after_join(
     let approval = result?;
     match approval {
         Ok(ApprovalWait::Approved) if wizard => {
+            // Step 5 writes the home again: take the lock up, and check that the device is still
+            // the one that waited, for the manifest it waited for.
+            home_lock::take_up().await?;
+            require_same_registration(home, enrolment)?;
             println!("\n  {}", ui::bold(approval_confirmation(), ui::styled()));
             json_out::step_done(4, Some(serde_json::json!({ "state": "approved" })));
-            after_approval(home, options.insecure_dev, options.executable, true).await
+            Box::pin(after_approval(
+                home,
+                options.insecure_dev,
+                options.executable,
+                true,
+            ))
+            .await
         }
         Ok(wait) => {
-            let code = approval_exit(wait, &command);
+            let code = approval_exit(wait, &command, setup_pending(home));
             if wait == ApprovalWait::Interrupted && !wizard {
                 return Ok(code);
             }
@@ -3301,7 +4365,10 @@ async fn continue_saved_join(
     origin: JoinOrigin,
 ) -> Result<ExitCode> {
     let wizard = wizard_enabled(options.no_wait);
-    wait_after_join(http, home, enrolment, manifest, options, wizard, origin).await
+    Box::pin(wait_after_join(
+        http, home, enrolment, manifest, options, wizard, origin,
+    ))
+    .await
 }
 
 async fn resume_join(
@@ -3365,6 +4432,142 @@ async fn resume_join(
         JoinOrigin::Resumed,
     )
     .await
+}
+
+/// The folders joining counts: the owner's, an earlier client's, the ones the scan found, and the
+/// ones the owner passed.
+async fn join_folders(
+    home: &Home,
+    manifest: &Manifest,
+    current: &device_config::DeviceConfig,
+    chosen: &[PathBuf],
+) -> Result<Vec<PathBuf>> {
+    let user_home = user_profile();
+    let suggested = match (
+        scan_repositories_from(home, None, manifest, None, false).await?,
+        user_home.as_deref(),
+    ) {
+        (Some(scan), Some(user_home)) => device_config::suggested_folders(&scan, user_home),
+        _ => Vec::new(),
+    };
+    let legacy = device_config::legacy_folders(home, user_home.as_deref());
+    Ok(merged_folders(&[
+        &current.folders,
+        &legacy,
+        &suggested,
+        chosen,
+    ]))
+}
+
+/// What the owner approves when a caller gives the answers up front (`join --json`, an app): the
+/// list that the caller showed. An app that shows the whole list replaces the folders of the
+/// device; the CLI adds to them.
+fn answered_join_approval(
+    home: &Home,
+    manifest: &Manifest,
+    os: Os,
+    current: &device_config::DeviceConfig,
+    answers: &json_out::Answers,
+) -> Result<device_config::JoinApproval> {
+    let folders = if !scans_repositories(manifest) {
+        current.folders.clone()
+    } else if answers.exact_folders {
+        answers.folders.clone()
+    } else {
+        merged_folders(&[&current.folders, &answers.folders])
+    };
+    let stop = stop_for_join(home, os, manifest, answers.auto_send)?;
+    Ok(join_approval(
+        manifest,
+        os,
+        DeviceKey::process_is_elevated(),
+        current,
+        answers.auto_send,
+        folders,
+        stop.as_ref(),
+    ))
+}
+
+/// Keeps what the owner approved when they signed, so that a join that waits for IT and resumes
+/// later does exactly that.
+async fn save_join_approval(home: &Home, approval: device_config::JoinApproval) -> Result<()> {
+    let _claim_lock = claim::lock(home).await?;
+    let mut config =
+        device_config::DeviceConfig::load_or_migrate(home, user_profile().as_deref(), true)?;
+    config.join_approval = Some(approval);
+    config.save(home)
+}
+
+/// Keeps the signed join: the approved list first, then the enrolment. A process that ends between
+/// the two writes leaves an approval and no enrolment, which the next join replaces. The other
+/// order would leave an enrolment that resumes without the list the owner approved.
+async fn keep_enrolment(
+    home: &Home,
+    approval: device_config::JoinApproval,
+    enrolment: &Enrolment,
+) -> Result<()> {
+    save_join_approval(home, approval).await?;
+    home.write("enrolment.json", &serde_json::to_vec_pretty(enrolment)?)?;
+    Ok(())
+}
+
+/// What joining does, as a list: shown before the one question that approves it. Gives what the
+/// owner approves with it. `waits` and `finishes` say what this run does after the enrolment.
+async fn print_join_plan(
+    home: &Home,
+    manifest: &Manifest,
+    gateway: &str,
+    os: Os,
+    software_key: bool,
+    waits: bool,
+    finishes: bool,
+) -> Result<device_config::JoinApproval> {
+    let current =
+        device_config::DeviceConfig::load_or_migrate(home, user_profile().as_deref(), false)?;
+    let answers = interactive_answers();
+    let folders = join_folders(home, manifest, &current, &answers.folders).await?;
+    let elevated = DeviceKey::process_is_elevated();
+    let stop = stop_for_join(home, os, manifest, answers.auto_send)?;
+    let plan = join_plan(&PlanInputs {
+        home,
+        manifest,
+        gateway,
+        os,
+        elevated,
+        software_key,
+        auto_send: answers.auto_send,
+        current: &current,
+        folders: &folders,
+        stop: stop.clone(),
+        waits,
+        finishes,
+    })?;
+    println!("Joining does all of this:");
+    for (at, action) in plan.iter().enumerate() {
+        println!("  {}. {action}", at + 1);
+    }
+    if manifest.body().schedule.is_none() {
+        println!(
+            "  The company did not define automatic sending. You send claims by hand with `check`."
+        );
+    } else if answers.auto_send {
+        println!(
+            "  You can turn automatic sending off later with `{} schedule off`.",
+            client_command(&home.0)
+        );
+    } else {
+        println!("  You asked for no automatic sending, so no job is turned on.");
+    }
+    println!();
+    Ok(join_approval(
+        manifest,
+        os,
+        elevated,
+        &current,
+        answers.auto_send,
+        folders,
+        stop.as_ref(),
+    ))
 }
 
 async fn join(
@@ -3450,6 +4653,16 @@ async fn join(
     open_pact_core::check_supported(&manifest).map_err(|e| {
         anyhow::anyhow!("{e}; refusing to show or sign this manifest. Nothing was sent")
     })?;
+    // An app shows the manifest, then asks. The company may publish another one between the two.
+    if let Some(approved) = json_out::answers().and_then(|answers| answers.manifest)
+        && approved != *manifest.hash()
+    {
+        return Err(ManifestChanged {
+            approved,
+            now: manifest.hash().clone(),
+        }
+        .into());
+    }
     let saved_enrolment_matches = saved_enrolment
         .as_ref()
         .is_some_and(|saved| saved.gateway == gateway && saved.manifest == *manifest.hash());
@@ -3526,7 +4739,29 @@ async fn join(
         "  Read the whole manifest before you sign: {}\n",
         reading.0.display()
     );
-    if !yes && !confirm("Sign this manifest as the device owner?").await? {
+    let approval = if json_out::active() {
+        let current =
+            device_config::DeviceConfig::load_or_migrate(home, user_profile().as_deref(), false)?;
+        answered_join_approval(
+            home,
+            &manifest,
+            os,
+            &current,
+            &json_out::answers().unwrap_or_default(),
+        )?
+    } else {
+        print_join_plan(
+            home,
+            &manifest,
+            gateway,
+            os,
+            software_key,
+            !no_wait,
+            wizard_enabled(no_wait),
+        )
+        .await?
+    };
+    if !yes && !confirm("Sign the manifest and do all of this?").await? {
         if !wizard_enabled(no_wait) {
             println!("Not signed. Nothing was sent. Run join again when you want to enrol.");
         }
@@ -3591,7 +4826,7 @@ async fn join(
             _ => None,
         },
     };
-    home.write("enrolment.json", &serde_json::to_vec_pretty(&enrolment)?)?;
+    keep_enrolment(home, approval, &enrolment).await?;
     let client_home = std::path::absolute(&home.0).unwrap_or_else(|_| home.0.clone());
     println!("  Signed       {}  (the manifest above)", manifest.hash());
     println!("  Enrolled as  {}", enrolment.device);
@@ -3641,27 +4876,148 @@ fn device_code(device: &Pseudonym) -> String {
     device.as_str().trim_start_matches("pseudonym:")[..12].to_string()
 }
 
-/// How to stop the scheduled claims. On Windows the command carries the full path of this
-/// program, because the elevated prompt a SYSTEM job needs may not find it by name.
-fn stop_instructions(home: &Path, windows: bool, executable: &Path) -> String {
-    let system = device_config::DeviceConfig::load(&Home(home.to_path_buf()))
-        .is_ok_and(|config| config.auto_send && config.run_as == device_config::RunAs::System);
-    if windows && system {
-        format!(
-            "Run this from an elevated PowerShell prompt to stop the scheduled claims:\n  {}",
-            schedule::system_stop_text(home)
-        )
-    } else if windows {
-        format!(
-            "Run this from PowerShell to stop the scheduled claims:\n  {}\nA job that runs as SYSTEM needs an elevated PowerShell prompt.",
-            schedule::apply_command(home, "schedule off", executable)
-        )
-    } else {
-        format!(
-            "Run `{} schedule off` to stop the scheduled claims.",
-            client_command(home)
-        )
+/// The JSON result of an uninstall, the same object for an empty list and for a list that ran.
+/// `removed` holds what was really removed. `kept` is what is in the home now, as a new read of
+/// the disk says it. `verified` is false when that read failed: `kept` is then the list from
+/// before the run, and the result is not confirmed.
+fn uninstall_report(
+    removed: &[uninstall::Step],
+    plan: &uninstall::Plan,
+    kept: &[PathBuf],
+    verified: bool,
+    after: Option<&uninstall::Plan>,
+) -> Value {
+    // What is still to do comes from the read after the run. The gateway note comes from the list
+    // before it: the run deletes the enrolment, and that list names the device IT removes.
+    let after = after.unwrap_or(plan);
+    serde_json::json!({
+        "removed": removed,
+        "remaining": after.steps,
+        "verified": verified,
+        "kept": kept.iter().map(|path| uninstall::shown(path)).collect::<Vec<_>>(),
+        "gateway": plan.gateway,
+        "system_job": after.system_job.clone().or_else(|| plan.system_job.clone()),
+        // The lock file stays next to the home: the final list names it, the first one backs it up.
+        "lock_file": after
+            .lock_file
+            .as_ref()
+            .or(plan.lock_file.as_ref())
+            .map(|path| uninstall::shown(path)),
+        "key_note": after.key_note,
+        "package": plan.package,
+    })
+}
+
+/// `uninstall`: the list of what removes this device from open-pact, and the removal after one
+/// approval of the whole list. It removes only what this user's client owns, and never elevates.
+async fn uninstall_command(
+    home: &Home,
+    dry_run: bool,
+    yes: bool,
+    json: bool,
+    executable: &Path,
+) -> Result<ExitCode> {
+    if json && !dry_run && !yes {
+        bail!("uninstall --json asks nothing, so it needs --dry-run or --yes");
     }
+    let plan = uninstall::plan(home, executable)?;
+    if json && dry_run {
+        println!("{}", serde_json::to_string_pretty(&plan)?);
+        return Ok(ExitCode::SUCCESS);
+    }
+    if plan.steps.is_empty() {
+        if json {
+            println!("{}", uninstall_report(&[], &plan, &plan.kept, true, None));
+        } else {
+            println!("Nothing of open-pact is left in {}.", home.0.display());
+            for note in plan.notes() {
+                println!("  - {note}");
+            }
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
+    if !json {
+        println!("Uninstall does all of this:");
+        print!("{}", plan.text());
+    }
+    if dry_run {
+        return Ok(ExitCode::SUCCESS);
+    }
+    if !yes {
+        if !host::interactive() {
+            bail!(
+                "uninstall asks before it removes anything. Read the list with --dry-run, then run it with --yes."
+            );
+        }
+        if !confirm("Remove all of this?").await? {
+            println!("Nothing was removed.");
+            return Ok(ExitCode::FAILURE);
+        }
+    }
+    let run = if json {
+        // The job removal prints text. Under --json that text is kept, so stdout holds one document.
+        json_out::scope(
+            json_out::Json::observed(json_out::Answers::default(), |_| {}),
+            uninstall::run(home, &plan, executable),
+        )
+        .await?
+    } else {
+        uninstall::run(home, &plan, executable).await?
+    };
+    let removed = run.done;
+    // What is in the home now comes from a new read, not from the list before the run. A folder
+    // that the run left because it was swapped stays where it is, and the report says so.
+    let after = uninstall::plan(home, executable);
+    let (kept, verified) = match &after {
+        Ok(after) => {
+            let mut kept = after.kept.clone();
+            for path in &run.kept {
+                if !kept.contains(path) {
+                    kept.push(path.clone());
+                }
+            }
+            (kept, true)
+        }
+        Err(_) => (plan.kept.clone(), false),
+    };
+    if json {
+        println!(
+            "{}",
+            uninstall_report(&removed, &plan, &kept, verified, after.as_ref().ok())
+        );
+    } else {
+        for step in &removed {
+            println!("Done. {step}");
+        }
+        if removed.is_empty() {
+            println!("Nothing was removed: what the list names was gone already.");
+        }
+        match &after {
+            Ok(after) => {
+                for path in &run.kept {
+                    println!(
+                        "  - Kept {}: it is not the folder of the list you approved anymore.",
+                        uninstall::shown(path)
+                    );
+                }
+                // The gateway note is the one of the list before the run, as in the JSON result: the
+                // run deleted the enrolment, and a device that another process enrolled meanwhile
+                // is not the one that was uninstalled.
+                for note in after.notes_for(plan.gateway_note()) {
+                    println!("  - {note}");
+                }
+            }
+            Err(error) => {
+                println!(
+                    "  - The home could not be read again, so the result is not confirmed: {error:#}"
+                );
+                for note in plan.notes() {
+                    println!("  - {note}");
+                }
+            }
+        }
+    }
+    Ok(ExitCode::SUCCESS)
 }
 
 /// The command prefix the owner types next: with `--home` only when join used another home.
@@ -3947,7 +5303,26 @@ async fn check_run(
             WizardResume::Complete => {}
         }
     }
-    prepared.send(home, || std::future::ready(true)).await
+    let outcome = prepared.send(home, || std::future::ready(true)).await?;
+    if matches!(outcome, claim::Outcome::Accepted { .. })
+        && let Err(error) = record_verified_send(home, user_profile().as_deref())
+    {
+        eprintln!("warning: could not clear the saved approval of the first send: {error:#}");
+    }
+    Ok(outcome)
+}
+
+/// A claim is accepted and its log checkpoint verified: the first send is done, whichever command
+/// sent it. One write marks it (`verified_send`) and spends what the owner approved for the first
+/// send. Step 5 keeps its approval until it ran. The caller holds the claim lock.
+fn record_verified_send(home: &Home, user_home: Option<&Path>) -> Result<()> {
+    let mut config = device_config::DeviceConfig::load_or_migrate(home, user_home, true)?;
+    let spent = config.setup_answered && config.join_approval.take().is_some();
+    if spent || !config.verified_send {
+        config.verified_send = true;
+        config.save(home)?;
+    }
+    Ok(())
 }
 
 /// The hash of the manifest the gateway enforces now.
@@ -4473,6 +5848,8 @@ pub struct JoinPreview {
     pub disclosed_metadata: Vec<String>,
     pub schedule: Option<open_pact_core::Schedule>,
     pub folders: Vec<PathBuf>,
+    /// Everything joining does, in order. Signing approves all of it.
+    pub plan: Vec<JoinAction>,
 }
 
 /// The id of a control in words: `password_min_length` is "Password min length".
@@ -4495,10 +5872,40 @@ fn requirement_text(control: &open_pact_core::Control, os: Os) -> String {
 /// `join --preview`: everything join does up to showing the manifest, and then nothing. It makes
 /// GET requests only, signs nothing and writes no file. A gateway that does not match the
 /// invitation is reported in `matches_invitation`, and the exit code is 1.
+/// What the owner chose, besides the invitation, that changes the list `join --preview` shows.
+#[derive(Clone, Debug)]
+pub(crate) struct PreviewChoices {
+    pub(crate) software_key: bool,
+    pub(crate) auto_send: bool,
+    pub(crate) folders: Vec<PathBuf>,
+    /// `--no-wait`: the command ends after the enrolment.
+    pub(crate) no_wait: bool,
+    /// The run it previews is `join --json`: its answers are the flags, so it counts the folders
+    /// of the device and the ones passed, and no folder that the client found.
+    pub(crate) answered: bool,
+    /// The run it previews has no terminal and no `--json`: it stops after the enrolment, as with
+    /// `--no-wait`, and a later `join` does the rest.
+    pub(crate) unattended: bool,
+}
+
+impl Default for PreviewChoices {
+    fn default() -> Self {
+        Self {
+            software_key: false,
+            auto_send: true,
+            folders: Vec::new(),
+            no_wait: false,
+            answered: false,
+            unattended: false,
+        }
+    }
+}
+
 async fn join_preview(
     home: &Home,
     invitation: &str,
     insecure_dev: bool,
+    choices: &PreviewChoices,
 ) -> Result<(JoinPreview, bool)> {
     let invitation = Invitation::decode(invitation)?;
     let gateway = invitation.gateway.as_str();
@@ -4528,19 +5935,32 @@ async fn join_preview(
     let os = current_os()?;
     let body = manifest.body();
     let user_home = user_profile();
-    let mut folders =
-        device_config::DeviceConfig::load_or_migrate(home, user_home.as_deref(), false)
-            .unwrap_or_default()
-            .folders;
-    if let Some(scan) = scan_repositories_from(home, None, &manifest, None, false).await?
-        && let Some(user_home) = user_home.as_deref()
-    {
-        for folder in device_config::suggested_folders(&scan, user_home) {
-            if !folders.contains(&folder) {
-                folders.push(folder);
-            }
-        }
-    }
+    let current = device_config::DeviceConfig::load_or_migrate(home, user_home.as_deref(), false)
+        .unwrap_or_default();
+    // The folders the run counts: `join --json` takes the device's and the ones passed (see
+    // `answered_join_approval`), and a run with a terminal adds the ones the client found.
+    let folders = if !choices.answered {
+        join_folders(home, &manifest, &current, &choices.folders).await?
+    } else if scans_repositories(&manifest) {
+        merged_folders(&[&current.folders, &choices.folders])
+    } else {
+        current.folders.clone()
+    };
+    let stop = stop_for_join(home, os, &manifest, choices.auto_send)?;
+    let plan = join_plan(&PlanInputs {
+        home,
+        manifest: &manifest,
+        gateway: &invitation.gateway,
+        os,
+        elevated: DeviceKey::process_is_elevated(),
+        software_key: choices.software_key,
+        auto_send: choices.auto_send,
+        current: &current,
+        folders: &folders,
+        stop,
+        waits: !choices.no_wait,
+        finishes: !choices.no_wait && !choices.unattended,
+    })?;
     let preview = JoinPreview {
         company: PreviewCompany {
             name: body.issuer.clone(),
@@ -4566,6 +5986,7 @@ async fn join_preview(
             .collect(),
         schedule: body.schedule.clone(),
         folders,
+        plan,
     };
     Ok((preview, matches))
 }
@@ -4574,10 +5995,11 @@ async fn join_preview_json(
     home: &Home,
     invitation: &str,
     insecure_dev: bool,
+    choices: &PreviewChoices,
     json: std::sync::Arc<json_out::Json>,
 ) -> ExitCode {
     json_out::scope(json, async {
-        match join_preview(home, invitation, insecure_dev).await {
+        match join_preview(home, invitation, insecure_dev, choices).await {
             Ok((preview, matches)) => {
                 json_out::document(&preview);
                 json_out::settle(if matches {
@@ -4647,8 +6069,17 @@ async fn join_run(
     } = options;
     let operation = async move {
         match invitation {
-            Some(invitation) => join(home, invitation, true, software_key, options).await,
-            None => resume_join(home, insecure_dev, executable, no_wait, poll_interval).await,
+            Some(invitation) => Box::pin(join(home, invitation, true, software_key, options)).await,
+            None => {
+                Box::pin(resume_join(
+                    home,
+                    insecure_dev,
+                    executable,
+                    no_wait,
+                    poll_interval,
+                ))
+                .await
+            }
         }
     };
     let code = run_wizard(home, invitation, no_wait, operation).await?;
@@ -4677,6 +6108,34 @@ async fn join_run(
                 finished: Err(text),
             }
         }
+    })
+}
+
+/// What the flags of `join --json` answer.
+fn join_json_answers(
+    auto_send: Option<Toggle>,
+    folders: &[PathBuf],
+    confirm_first_send: Option<ManifestHash>,
+) -> Result<json_out::Answers> {
+    Ok(json_out::Answers {
+        auto_send: auto_send != Some(Toggle::Off),
+        folders: folders
+            .iter()
+            .map(|folder| device_config::absolute_folder(folder, user_profile().as_deref()))
+            .collect::<Result<_>>()?,
+        // `--auto-send on|off` is the caller's explicit answer for sending, and the folders it
+        // names are the folders it approves: a caller that passes them has approved the list they
+        // make. Without that flag the join approves nothing, and a resumed join that holds no
+        // saved approval asks first.
+        approved: if auto_send.is_some() {
+            json_out::Approval::Flags
+        } else {
+            json_out::Approval::No
+        },
+        // The first send (step 6) after an `accept`, or after an older client, is confirmed by
+        // the manifest hash that the `approval_needed` text named.
+        first_send: confirm_first_send,
+        ..json_out::Answers::default()
     })
 }
 
@@ -4853,6 +6312,62 @@ fn log_show(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// What a command does to the client home, and so which home lock it takes (see `home_lock`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HomeAccess {
+    /// Reads only, or writes nothing because of `--dry-run` or `--preview`: no lock, and no lock
+    /// file is created.
+    Reads,
+    /// Writes the home: the dispatch takes the lock for the whole command and waits for it.
+    Writes,
+    /// A tick of the user job: the dispatch takes the lock, and skips the run when it is held.
+    Tick,
+    /// Takes its own lock, or has no home to protect: the uninstall holds the lock itself once it
+    /// has verified its list, and a SYSTEM tick keeps its state under the machine folders.
+    Own,
+}
+
+/// The one table of what each command does to the home. It matches every command with no
+/// wildcard, so a new command or flag does not compile until it chooses a row here.
+pub(crate) fn home_access(command: &Command) -> HomeAccess {
+    match command {
+        Command::Status(_) => HomeAccess::Reads,
+        Command::Join { preview: true, .. } => HomeAccess::Reads,
+        Command::Join { preview: false, .. } => HomeAccess::Writes,
+        // `check --json` always sends a claim.
+        Command::Check { json: true, .. } => HomeAccess::Writes,
+        Command::Check { dry_run: true, .. } => HomeAccess::Reads,
+        Command::Check { dry_run: false, .. } => HomeAccess::Writes,
+        Command::Accept { preview: true, .. } => HomeAccess::Reads,
+        Command::Accept { preview: false, .. } => HomeAccess::Writes,
+        Command::Folders { command } => match command {
+            FoldersCommand::List => HomeAccess::Reads,
+            FoldersCommand::Add { .. } | FoldersCommand::Remove { .. } => HomeAccess::Writes,
+        },
+        Command::Manifest { command } => match command {
+            ManifestCommand::Show
+            | ManifestCommand::Check { .. }
+            | ManifestCommand::Builtins { .. } => HomeAccess::Reads,
+        },
+        Command::Schedule { command } => match command {
+            schedule::Command::On { dry_run: true, .. }
+            | schedule::Command::Off { dry_run: true } => HomeAccess::Reads,
+            schedule::Command::On { dry_run: false, .. }
+            | schedule::Command::Off { dry_run: false } => HomeAccess::Writes,
+            schedule::Command::Status | schedule::Command::Probe { .. } => HomeAccess::Reads,
+            schedule::Command::Run { system: true, .. } => HomeAccess::Own,
+            schedule::Command::Run { system: false, .. } => HomeAccess::Tick,
+        },
+        Command::Log { command } => match command {
+            LogCommand::Head | LogCommand::Show => HomeAccess::Reads,
+            LogCommand::Prove { .. } => HomeAccess::Writes,
+        },
+        Command::Uninstall { dry_run: true, .. } => HomeAccess::Reads,
+        Command::Uninstall { dry_run: false, .. } => HomeAccess::Own,
+        Command::DeleteDeviceKey => HomeAccess::Writes,
+    }
+}
+
 /// Runs one command of the CLI. A caller that wants Ctrl-C and the standard input wraps this in
 /// [`with_host`]. An interrupt ends the command with an [`Interrupted`] error.
 pub async fn run(cli: Invocation, executable: &Path) -> Result<ExitCode> {
@@ -4877,8 +6392,39 @@ pub async fn run(cli: Invocation, executable: &Path) -> Result<ExitCode> {
         return Ok(ExitCode::SUCCESS);
     }
     let home = Home::new(cli.home)?;
+    let (insecure_dev, command) = (cli.insecure_dev, cli.command);
+    // The home lock comes first: before the VPN recovery of Windows and before every lock of one
+    // operation (`claim.lock`, the schedule lock). Nothing below takes it again, except a join
+    // that waits for IT: it sets the lock down for the wait through the lease (see `home_lock`).
+    let lock = match home_access(&command) {
+        HomeAccess::Writes => Some(home_lock::writer(&home.0).await?),
+        HomeAccess::Tick => match home_lock::tick(&home.0)? {
+            Some(lock) => Some(lock),
+            // Another command writes the home: this tick does nothing, the next one runs.
+            None => return Ok(ExitCode::SUCCESS),
+        },
+        HomeAccess::Reads | HomeAccess::Own => None,
+    };
+    // The dispatch future is large: it lives on the heap, not on the caller's stack.
+    let dispatched = Box::pin(dispatch(&home, insecure_dev, command, executable));
+    match lock {
+        Some(lock) => home_lock::scoped(home_lock::Lease::new(&home.0, lock), dispatched).await,
+        None => dispatched.await,
+    }
+}
+
+/// Runs `command` after the entry took the home lock the command needs.
+async fn dispatch(
+    home: &Home,
+    insecure_dev: bool,
+    command: Command,
+    executable: &Path,
+) -> Result<ExitCode> {
+    // The VPN recovery of Windows writes the VPN files, so only a command that holds the home lock
+    // runs it: one that reads, one that promises to write no file, one that holds its own lock and
+    // the SYSTEM job never do.
     #[cfg(windows)]
-    if recovers_vpn_first(&cli.command) {
+    if recovers_vpn_first(&command) {
         match home.recover_vpn_at_startup() {
             Ok(true) => {}
             Ok(false) => {
@@ -4889,18 +6435,34 @@ pub async fn run(cli: Invocation, executable: &Path) -> Result<ExitCode> {
             Err(error) => eprintln!("warning: VPN recovery failed: {error:#}"),
         }
     }
-    match cli.command {
-        Command::Status(options) => status::run(&home, options, cli.insecure_dev, executable).await,
+    match command {
+        Command::Status(options) => status::run(home, options, insecure_dev, executable).await,
         Command::Join {
             invitation,
             preview: true,
+            software_key,
+            no_wait,
+            json,
+            folders,
+            auto_send,
             ..
         } => Ok(join_preview_json(
-            &home,
+            home,
             invitation
                 .as_deref()
                 .expect("a preview needs the invitation"),
-            cli.insecure_dev,
+            insecure_dev,
+            &PreviewChoices {
+                software_key,
+                auto_send: auto_send != Some(Toggle::Off),
+                folders: folders
+                    .iter()
+                    .map(|folder| device_config::absolute_folder(folder, user_profile().as_deref()))
+                    .collect::<Result<_>>()?,
+                no_wait,
+                answered: json,
+                unattended: !json && !host::interactive(),
+            },
             json_out::Json::new(std::io::stdout(), json_out::Answers::default()),
         )
         .await),
@@ -4911,28 +6473,21 @@ pub async fn run(cli: Invocation, executable: &Path) -> Result<ExitCode> {
             json: true,
             folders,
             auto_send,
+            confirm_first_send,
             ..
         } => Ok(join_json(
-            &home,
+            home,
             invitation.as_deref(),
             software_key,
             JoinOptions {
-                insecure_dev: cli.insecure_dev,
+                insecure_dev,
                 executable,
                 no_wait,
                 poll_interval: APPROVAL_POLL_INTERVAL,
             },
             json_out::Json::new(
                 std::io::stdout(),
-                json_out::Answers {
-                    auto_send: auto_send == Some(Toggle::On),
-                    folders: folders
-                        .iter()
-                        .map(|folder| {
-                            device_config::absolute_folder(folder, user_profile().as_deref())
-                        })
-                        .collect::<Result<_>>()?,
-                },
+                join_json_answers(auto_send, &folders, confirm_first_send)?,
             ),
         )
         .await),
@@ -4941,91 +6496,107 @@ pub async fn run(cli: Invocation, executable: &Path) -> Result<ExitCode> {
             yes,
             software_key,
             no_wait,
+            folders,
+            auto_send,
             ..
-        } => match invitation {
-            Some(invitation) => {
-                run_wizard(
-                    &home,
-                    Some(&invitation),
-                    no_wait,
-                    join(
-                        &home,
-                        &invitation,
-                        yes,
-                        software_key,
-                        JoinOptions {
-                            insecure_dev: cli.insecure_dev,
-                            executable,
-                            no_wait,
-                            poll_interval: APPROVAL_POLL_INTERVAL,
-                        },
-                    ),
-                )
+        } => {
+            let answers = json_out::Answers {
+                auto_send: auto_send != Some(Toggle::Off),
+                folders: folders
+                    .iter()
+                    .map(|folder| device_config::absolute_folder(folder, user_profile().as_deref()))
+                    .collect::<Result<_>>()?,
+                ..json_out::Answers::default()
+            };
+            JOIN_ANSWERS
+                .scope(answers, async {
+                    match invitation {
+                        Some(invitation) => {
+                            run_wizard(
+                                home,
+                                Some(&invitation),
+                                no_wait,
+                                join(
+                                    home,
+                                    &invitation,
+                                    yes,
+                                    software_key,
+                                    JoinOptions {
+                                        insecure_dev,
+                                        executable,
+                                        no_wait,
+                                        poll_interval: APPROVAL_POLL_INTERVAL,
+                                    },
+                                ),
+                            )
+                            .await
+                        }
+                        None => {
+                            run_wizard(
+                                home,
+                                None,
+                                no_wait,
+                                resume_join(
+                                    home,
+                                    insecure_dev,
+                                    executable,
+                                    no_wait,
+                                    APPROVAL_POLL_INTERVAL,
+                                ),
+                            )
+                            .await
+                        }
+                    }
+                })
                 .await
-            }
-            None => {
-                run_wizard(
-                    &home,
-                    None,
-                    no_wait,
-                    resume_join(
-                        &home,
-                        cli.insecure_dev,
-                        executable,
-                        no_wait,
-                        APPROVAL_POLL_INTERVAL,
-                    ),
-                )
-                .await
-            }
-        },
+        }
         Command::Check { json: true, .. } => Ok(check_json(
-            &home,
-            cli.insecure_dev,
+            home,
+            insecure_dev,
             executable,
             json_out::Json::new(std::io::stdout(), json_out::Answers::default()),
         )
         .await),
-        Command::Check { dry_run: false, .. } => check(&home, cli.insecure_dev, executable).await,
+        Command::Check { dry_run: false, .. } => check(home, insecure_dev, executable).await,
         Command::Check {
             dry_run: true,
             timings,
             ..
         } => {
             let started = std::time::Instant::now();
-            let result = check_dry_run(&home, cli.insecure_dev).await;
+            let result = check_dry_run(home, insecure_dev).await;
             if timings {
                 eprintln!("{}", timings::measure(started.elapsed()));
             }
             result
         }
         Command::Accept { preview: true, .. } => Ok(accept_preview_json(
-            &home,
-            cli.insecure_dev,
+            home,
+            insecure_dev,
             json_out::Json::new(std::io::stdout(), json_out::Answers::default()),
         )
         .await),
-        Command::Accept { yes, .. } => accept(&home, yes, cli.insecure_dev, executable).await,
-        Command::Folders { command } => folders(&home, command).await,
+        Command::Accept { yes, .. } => accept(home, yes, insecure_dev, executable).await,
+        Command::Folders { command } => folders(home, command).await,
         Command::Manifest {
             command: ManifestCommand::Show,
         } => {
-            print!("{}", manifest_show(&home)?);
+            print!("{}", manifest_show(home)?);
             Ok(ExitCode::SUCCESS)
         }
         Command::Manifest {
             command: ManifestCommand::Check { .. } | ManifestCommand::Builtins { .. },
         } => unreachable!("handled before the home is read"),
         Command::Schedule { command } => {
-            schedule::run(&home, command, executable).await?;
+            schedule::run(home, command, executable).await?;
             Ok(ExitCode::SUCCESS)
         }
         Command::Log {
             command: LogCommand::Head,
-        } => log_head(&home).map(|()| ExitCode::SUCCESS),
+        } => log_head(home).map(|()| ExitCode::SUCCESS),
         Command::Log {
             command: LogCommand::Prove { index },
-        } => log_prove(&home, index, cli.insecure_dev).await,
+        } => log_prove(home, index, insecure_dev).await,
         Command::Log {
             command: LogCommand::Show,
         } => log_show(&home.file("claims.jsonl")).map(|()| ExitCode::SUCCESS),
@@ -5034,32 +6605,19 @@ pub async fn run(cli: Invocation, executable: &Path) -> Result<ExitCode> {
             println!("Device key deleted.");
             Ok(ExitCode::SUCCESS)
         }
-        Command::Stop => {
-            println!("{}", stop_instructions(&home.0, cfg!(windows), executable));
-            println!(
-                "Before deleting the home or binary, run `open-pact-client delete-device-key` with the same --home."
-            );
-            Ok(ExitCode::SUCCESS)
+        Command::Uninstall { dry_run, yes, json } => {
+            uninstall_command(home, dry_run, yes, json, executable).await
         }
     }
 }
 
-/// Whether the command repairs an interrupted VPN installation before it runs. A command that only
-/// reads, or that promises to write no file, does not. The SYSTEM job does not either: the claim it
-/// sends recovers under the protection of the home, and nothing may open the user home before that.
+/// Whether the command repairs an interrupted VPN installation before it runs. The repair writes the
+/// VPN files and takes the VPN lock, so only a command that holds the home lock does it
+/// (`HomeAccess::Writes` and `Tick`): the same table that takes the lock decides, so a command that
+/// reads, a `--dry-run` or `--preview`, the uninstall and the SYSTEM job never create a VPN lock, a
+/// marker or a file, and the repair never runs beside an uninstall.
 pub fn recovers_vpn_first(command: &Command) -> bool {
-    !matches!(
-        command,
-        Command::Status(_)
-            | Command::Schedule {
-                command: schedule::Command::Run { system: true, .. }
-            }
-            | Command::Manifest {
-                command: ManifestCommand::Show | ManifestCommand::Check { .. }
-            }
-            | Command::Join { preview: true, .. }
-            | Command::Accept { preview: true, .. }
-    )
+    matches!(home_access(command), HomeAccess::Writes | HomeAccess::Tick)
 }
 
 /// Polls `future` so that a panic in it comes back as an error.
@@ -5087,6 +6645,122 @@ pub async fn catch_panic(future: impl Future<Output = Result<ExitCode>>) -> Resu
 mod tests {
     use super::*;
     use crate::device_config::DeviceConfig;
+
+    #[test]
+    fn the_uninstall_report_has_one_shape_for_an_empty_and_a_full_removal() {
+        let plan = uninstall::Plan {
+            identity: Default::default(),
+            steps: Vec::new(),
+            kept: vec![PathBuf::from("/home/example/.config/open-pact/notes.txt")],
+            gateway: None,
+            system_job: None,
+            key_note: None,
+            package: Some("brew uninstall open-pact".into()),
+            lock_file: None,
+        };
+        let empty = uninstall_report(&[], &plan, &plan.kept, true, None);
+        let step = uninstall::Step::RemoveHome {
+            home: PathBuf::from("/home/example/.config/open-pact"),
+        };
+        let full = uninstall_report(&[step], &plan, &plan.kept, true, None);
+        let keys =
+            |value: &Value| -> Vec<String> { value.as_object().unwrap().keys().cloned().collect() };
+        assert_eq!(keys(&empty), keys(&full));
+        assert_eq!(
+            keys(&empty),
+            [
+                "gateway",
+                "kept",
+                "key_note",
+                "lock_file",
+                "package",
+                "remaining",
+                "removed",
+                "system_job",
+                "verified"
+            ]
+        );
+        assert_eq!(empty["removed"], serde_json::json!([]));
+        assert_eq!(full["removed"][0]["action"], "remove_home");
+        assert_eq!(full["package"], "brew uninstall open-pact");
+        assert!(empty["lock_file"].is_null(), "no lock file, no name");
+    }
+
+    #[test]
+    fn the_uninstall_report_names_the_lock_file_from_the_final_list_or_the_earlier_one() {
+        let lock = |name: &str| PathBuf::from(format!("/home/example/.config/{name}"));
+        let with = |name: Option<&str>| uninstall::Plan {
+            lock_file: name.map(lock),
+            ..uninstall::Plan::default()
+        };
+        // The list after the run is the one that counts.
+        let report = uninstall_report(
+            &[],
+            &with(Some(".open-pact-home-before.lock")),
+            &[],
+            true,
+            Some(&with(Some(".open-pact-home-after.lock"))),
+        );
+        assert_eq!(
+            report["lock_file"],
+            uninstall::shown(&lock(".open-pact-home-after.lock"))
+        );
+        // The run took the home, and the read after it names no lock file: the earlier list does.
+        let report = uninstall_report(
+            &[],
+            &with(Some(".open-pact-home-before.lock")),
+            &[],
+            true,
+            Some(&with(None)),
+        );
+        assert_eq!(
+            report["lock_file"],
+            uninstall::shown(&lock(".open-pact-home-before.lock"))
+        );
+        // A read after the run that failed leaves the earlier list.
+        let report = uninstall_report(
+            &[],
+            &with(Some(".open-pact-home-before.lock")),
+            &[],
+            false,
+            None,
+        );
+        assert_eq!(
+            report["lock_file"],
+            uninstall::shown(&lock(".open-pact-home-before.lock"))
+        );
+    }
+
+    #[test]
+    fn the_uninstall_report_after_a_run_keeps_the_gateway_the_key_note_and_what_remains() {
+        let before = uninstall::Plan {
+            gateway: Some(uninstall::Enrolled {
+                gateway: "https://pact.example.com".into(),
+                device: "pseudonym:7bfd0e4453f4".into(),
+            }),
+            ..uninstall::Plan::default()
+        };
+        // The run deleted the enrolment, so the list after it names no device. It still holds a
+        // TPM key that this account cannot delete, and a folder to remove.
+        let after = uninstall::Plan {
+            steps: vec![uninstall::Step::RemoveHome {
+                home: PathBuf::from("/home/example/.config/open-pact"),
+            }],
+            key_note: Some("The TPM key stays.".into()),
+            ..uninstall::Plan::default()
+        };
+        let report = uninstall_report(&[], &before, &[], true, Some(&after));
+        assert_eq!(report["gateway"]["device"], "pseudonym:7bfd0e4453f4");
+        assert_eq!(report["key_note"], "The TPM key stays.");
+        assert_eq!(report["remaining"][0]["action"], "remove_home");
+        assert!(
+            before
+                .gateway_note()
+                .unwrap()
+                .contains("pseudonym:7bfd0e4453f4")
+        );
+        assert!(after.gateway_note().is_none());
+    }
 
     #[test]
     fn default_home_is_the_config_folder_of_the_profile() {
@@ -5202,7 +6876,7 @@ mod tests {
     #[test]
     fn approval_interruption_uses_the_interrupt_exit_status() {
         assert_eq!(
-            approval_exit(ApprovalWait::Interrupted, "open-pact-client"),
+            approval_exit(ApprovalWait::Interrupted, "open-pact-client", false),
             ExitCode::from(130)
         );
     }
@@ -5312,22 +6986,26 @@ mod tests {
             auto_send: true,
             run_as: device_config::RunAs::System,
             folders: Vec::new(),
+            stop: None,
         };
-        // Only Windows can install a SYSTEM job, so the install fails here. The wizard does not.
-        apply_setup(&home, choices, &std::env::current_exe().unwrap())
+        // Only Windows can install a SYSTEM job, so the install fails here. Step 5 fails with it, and
+        // it is not marked as done, so the next join does it again.
+        let error = apply_setup(&home, choices, &std::env::current_exe().unwrap())
             .await
-            .unwrap();
+            .unwrap_err();
+        assert!(error.is::<SetupFailed>(), "{error:#}");
         let config = device_config::DeviceConfig::load(&home).unwrap();
-        assert!(config.system_job_pending && config.setup_answered);
+        assert!(config.system_job_pending && !config.setup_answered);
         assert!(config.auto_send);
         assert_eq!(config.run_as, device_config::RunAs::User);
-        // The resumed wizard skips step 5: the pending state carries the fix.
-        assert_eq!(wizard_resume(&home).unwrap(), WizardResume::FirstCheck);
+        // The resumed wizard does step 5 again: nothing says that it was done.
+        assert_eq!(wizard_resume(&home).unwrap(), WizardResume::Setup);
         // A choice that is not SYSTEM clears the pending state.
         let choices = SetupChoices {
             auto_send: false,
             run_as: device_config::RunAs::User,
             folders: Vec::new(),
+            stop: None,
         };
         let _ = apply_setup(&home, choices, &std::env::current_exe().unwrap()).await;
         assert!(
@@ -5348,7 +7026,7 @@ mod tests {
             "{user}"
         );
         assert!(
-            user.ends_with("Run `open-pact-client schedule on` to try again."),
+            user.ends_with("Run `open-pact-client join` to try again."),
             "{user}"
         );
         assert!(!user.contains("Status shows"), "{user}");
@@ -5357,28 +7035,7 @@ mod tests {
             system.ends_with("Status shows what is left to fix."),
             "{system}"
         );
-        assert!(!system.contains("schedule on"), "{system}");
-    }
-
-    #[test]
-    fn the_stop_text_of_a_system_job_never_names_the_caller() {
-        let dir = tempfile::tempdir().unwrap();
-        let home = Home(dir.path().to_path_buf());
-        let caller = std::env::current_exe().unwrap();
-        let user = stop_instructions(&home.0, true, &caller);
-        if cfg!(windows) {
-            assert!(user.contains(caller.to_str().unwrap()), "{user}");
-        }
-        home.write(
-            device_config::FILE,
-            br#"{"auto_send": true, "run_as": "system"}"#,
-        )
-        .unwrap();
-        let system = stop_instructions(&home.0, true, &caller);
-        assert!(system.contains("elevated PowerShell prompt"), "{system}");
-        assert!(system.contains("schtasks.exe") || system.contains("schedule off"));
-        assert!(!system.contains(caller.to_str().unwrap()), "{system}");
-        assert!(stop_instructions(&home.0, false, &caller).contains("schedule off"));
+        assert!(!system.contains("join"), "{system}");
     }
 
     #[test]
@@ -6722,9 +8379,12 @@ mod tests {
         assert_eq!(code, ExitCode::SUCCESS);
         assert_eq!(approval_confirmation(), "This device is approved.");
         assert_eq!(
-            approved_next_hint("open-pact-client"),
+            approved_next_hint("open-pact-client", false),
             "Next: open-pact-client check\nThen, if the company allows automatic sending: open-pact-client schedule on"
         );
+        let pending = approved_next_hint("open-pact-client", true);
+        assert!(pending.contains("open-pact-client join"), "{pending}");
+        assert!(!pending.contains("schedule on"), "{pending}");
         let requests = gateway.requests();
         assert!(!requests.iter().any(|request| request == "POST /v1/enroll"));
         assert_eq!(
@@ -7167,7 +8827,10 @@ mod tests {
         .unwrap();
 
         assert_eq!(waited, ApprovalWait::Revoked);
-        assert_eq!(approval_exit(waited, "open-pact-client"), ExitCode::FAILURE);
+        assert_eq!(
+            approval_exit(waited, "open-pact-client", false),
+            ExitCode::FAILURE
+        );
         assert!(
             !gateway
                 .requests()
@@ -7376,6 +9039,29 @@ mod tests {
         device_config: Option<&str>,
         schedule: Option<&str>,
     ) -> ClaimFixture {
+        claim_fixture_slow(
+            reply,
+            enforced,
+            response,
+            pair,
+            device_config,
+            schedule,
+            Duration::ZERO,
+        )
+        .await
+    }
+
+    /// `claim_fixture_replying`, whose gateway answers a consistency proof only after
+    /// `proof_delay`. The gateway also accepts a device's `accept`.
+    async fn claim_fixture_slow(
+        reply: Option<&str>,
+        enforced: impl FnOnce(&str) -> String,
+        response: impl FnOnce(&Company, &Witness, &[Entry], u64) -> Option<String>,
+        pair: impl FnOnce(&KeyPair) -> VpnPair,
+        device_config: Option<&str>,
+        schedule: Option<&str>,
+        proof_delay: Duration,
+    ) -> ClaimFixture {
         let (company, witness) = (Company::new(), Witness::new());
         let toml = witnessed_manifest(&witness);
         let toml = match schedule {
@@ -7448,14 +9134,25 @@ mod tests {
             }],
         })
         .unwrap();
-        let gateway = FakeGateway::start(move |line, _| match line {
-            "GET /v1/manifest" => (200, published.clone()),
-            "GET /v1/log/key" => (200, format!("{log}\n")),
-            "GET /v1/log/checkpoint" => (200, stored.clone()),
-            "POST /v1/nonce" => (200, r#"{"nonce":"n"}"#.into()),
-            "POST /v1/claim" => (200, claim.clone()),
-            "POST /v1/log/mine" => (200, mine_response.clone()),
-            _ => serve_log(&entries, line).unwrap_or_else(not_found),
+        let gateway = FakeGateway::start_with(move |line, _| {
+            let (status, body) = match line {
+                "GET /v1/manifest" => (200, published.clone()),
+                "GET /v1/log/key" => (200, format!("{log}\n")),
+                "GET /v1/log/checkpoint" => (200, stored.clone()),
+                "POST /v1/nonce" => (200, r#"{"nonce":"n"}"#.into()),
+                "POST /v1/claim" => (200, claim.clone()),
+                "POST /v1/log/mine" => (200, mine_response.clone()),
+                "POST /v1/device/accept" => {
+                    (200, r#"{"status":"accepted","state":"approved"}"#.into())
+                }
+                _ => serve_log(&entries, line).unwrap_or_else(not_found),
+            };
+            let reply = Reply::new(status, body);
+            if line.starts_with("GET /v1/log/proof/consistency") {
+                reply.delayed(proof_delay)
+            } else {
+                reply
+            }
         })
         .await;
         let home = enrolled_home_with(dir.path(), &gateway.url, &company, &toml);
@@ -7704,6 +9401,35 @@ mod tests {
 
     fn unchanged(signed: &str) -> String {
         signed.to_string()
+    }
+
+    #[tokio::test]
+    async fn a_scheduled_claim_that_is_accepted_spends_the_approval_of_the_first_send() {
+        // Step 5 is done: the first send is what is left, and the job sends it.
+        let sent = first_send_pending(Some(ManifestHash::of(b"x\n"))).await;
+        let (_probe, address) = open_probe();
+        tick_once(&sent, &address).await.unwrap();
+        assert_eq!(claim_posts(&sent), 1);
+        assert!(
+            DeviceConfig::load(&sent.home)
+                .unwrap()
+                .join_approval
+                .is_none(),
+            "the approval is spent when the job's claim is accepted"
+        );
+        // Step 5 has not run: its approval stays for step 5.
+        let waiting = first_send_pending(Some(ManifestHash::of(b"x\n"))).await;
+        let mut config = DeviceConfig::load(&waiting.home).unwrap();
+        config.setup_answered = false;
+        config.save(&waiting.home).unwrap();
+        tick_once(&waiting, &address).await.unwrap();
+        assert_eq!(claim_posts(&waiting), 1);
+        assert!(
+            DeviceConfig::load(&waiting.home)
+                .unwrap()
+                .join_approval
+                .is_some()
+        );
     }
 
     #[tokio::test]
@@ -9335,6 +11061,32 @@ grace = "1d"
     }
 
     #[test]
+    fn the_vpn_writer_marks_every_folder_it_makes() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home(dir.path().to_path_buf());
+        home.install_vpn_pair(b"CA one", b"certificate one")
+            .unwrap();
+        let vpn = home.file(VPN_DIR);
+        assert!(
+            vpn.join(vpn_names::MARKER).is_file(),
+            "the vpn folder is marked"
+        );
+        let generations: Vec<_> = std::fs::read_dir(&vpn)
+            .unwrap()
+            .map(|entry| entry.unwrap())
+            .filter(|entry| entry.path().is_dir())
+            .collect();
+        assert!(!generations.is_empty());
+        for generation in generations {
+            assert!(
+                generation.path().join(vpn_names::MARKER).is_file(),
+                "{:?} is marked",
+                generation.path()
+            );
+        }
+    }
+
+    #[test]
     fn removing_the_vpn_pair_deletes_every_generation_and_the_documented_files() {
         let dir = tempfile::tempdir().unwrap();
         let home = Home(dir.path().to_path_buf());
@@ -9354,9 +11106,10 @@ grace = "1d"
         let vpn = home.file(VPN_DIR);
         assert!(!vpn.join(VPN_CURRENT).exists());
         assert!(
-            std::fs::read_dir(&vpn)
-                .unwrap()
-                .all(|entry| { entry.unwrap().file_name() == "write.lock" }),
+            std::fs::read_dir(&vpn).unwrap().all(|entry| {
+                let name = entry.unwrap().file_name();
+                name == "write.lock" || name == vpn_names::MARKER
+            }),
             "no generation is left"
         );
         assert!(
@@ -9419,8 +11172,10 @@ grace = "1d"
                 }
                 assert!(
                     std::fs::read_dir(home.file(VPN_DIR))
-                        .map(|mut entries| entries
-                            .all(|entry| entry.unwrap().file_name() == "write.lock"))
+                        .map(|mut entries| entries.all(|entry| {
+                            let name = entry.unwrap().file_name();
+                            name == "write.lock" || name == vpn_names::MARKER
+                        }))
                         .unwrap_or(true),
                     "{layout} step {step}: no generation is left"
                 );
@@ -9652,7 +11407,8 @@ grace = "1d"
             VPN_FILES.map(|name| std::fs::read(home.file(name)).unwrap()),
             selected
         );
-        assert_eq!(std::fs::read_dir(vpn).unwrap().count(), 3);
+        // The selected generation, the pointer, the write lock and the folder marker.
+        assert_eq!(std::fs::read_dir(vpn).unwrap().count(), 4);
         assert!(!home.file(".ca.pem.123.tmp").exists());
     }
 
@@ -9853,7 +11609,7 @@ grace = "1d"
 
     #[cfg(windows)]
     #[tokio::test]
-    async fn windows_vpn_startup_recovers_for_log_and_warns_on_failure() {
+    async fn windows_vpn_startup_recovers_for_a_writing_command_and_warns_on_failure() {
         let dir = tempfile::tempdir().unwrap();
         let home = Home(dir.path().to_path_buf());
         home.install_vpn_pair(b"CA one", b"certificate one")
@@ -9864,8 +11620,11 @@ grace = "1d"
         let cli = move || Invocation {
             home: Some(home_path.clone()),
             insecure_dev: false,
-            command: Command::Log {
-                command: LogCommand::Head,
+            // A command that holds the home lock repairs the VPN files first.
+            command: Command::Folders {
+                command: FoldersCommand::Add {
+                    path: PathBuf::from("/fictional/work"),
+                },
             },
         };
         let executable = std::env::current_exe().unwrap();
@@ -9880,7 +11639,7 @@ grace = "1d"
         let timely =
             tokio::time::timeout(std::time::Duration::from_secs(1), run_while_locked).await;
         drop(lock);
-        assert!(timely.is_ok(), "log command must not wait for the VPN lock");
+        assert!(timely.is_ok(), "the command must not wait for the VPN lock");
         assert_eq!(timely.unwrap().unwrap().unwrap(), ExitCode::SUCCESS);
         assert_eq!(
             std::fs::read(home.file(VPN_FILES[0])).unwrap(),
@@ -9890,6 +11649,7 @@ grace = "1d"
         assert_eq!(std::fs::read(home.file(VPN_FILES[0])).unwrap(), b"CA one");
         std::fs::write(home.file(VPN_DIR).join(VPN_CURRENT), b"../invalid").unwrap();
         assert_eq!(run(cli(), &executable).await.unwrap(), ExitCode::SUCCESS);
+        let _ = std::fs::remove_file(home_lock::lock_path(&home.0));
     }
 
     #[cfg(windows)]
@@ -9979,123 +11739,12 @@ grace = "1d"
             manifest: Manifest::parse(toml.as_bytes()).unwrap(),
             os,
             current: device_config::DeviceConfig::default(),
-            overview: "  No managed repositories found.\n".into(),
             suggested: Vec::new(),
             legacy: Vec::new(),
-            user_home: Some(PathBuf::from("/home/example")),
             elevated: false,
+            stop: None,
+            stop_error: None,
         }
-    }
-
-    fn answer(context: &SetupContext, input: &str) -> (SetupChoices, String) {
-        let mut output = Vec::new();
-        let choices = setup_questions(context, &mut input.as_bytes(), &mut output).unwrap();
-        (choices, String::from_utf8(output).unwrap())
-    }
-
-    #[test]
-    fn step_five_asks_about_a_vpn_schedule_and_repository_folders() {
-        let context = setup_context(&demo_manifest(), Os::Macos);
-        let (choices, output) = answer(&context, "\n~/work\n\n");
-        assert_eq!(
-            choices,
-            SetupChoices {
-                auto_send: true,
-                run_as: device_config::RunAs::User,
-                folders: vec![PathBuf::from("/home/example/work")],
-            }
-        );
-        assert!(output.contains(
-            "Automatic claims: only while vpn.example.org answers at 10.0.0.1:443, every 55 minutes, and at once when a result gets worse or a failing control passes again"
-        ));
-        assert!(output.contains("Send claims automatically while on the company VPN? [Y/n] "));
-        assert!(output.contains("No managed repositories found."));
-        assert!(output.contains("Another folder that holds repositories"));
-        assert!(!output.contains("SYSTEM"), "macOS has no SYSTEM job");
-    }
-
-    #[test]
-    fn step_five_reads_the_policy_line_before_it_asks_for_always() {
-        let context = setup_context(&always_schedule(), Os::Linux);
-        let (choices, output) = answer(&context, "n\n\n");
-        assert!(!choices.auto_send);
-        let policy = output
-            .find("Automatic claims: every 1 hour on any network, and at once when a result gets worse or a failing control passes again")
-            .unwrap();
-        let question = output
-            .find("Send claims automatically as the manifest says? [Y/n] ")
-            .unwrap();
-        assert!(policy < question);
-    }
-
-    #[test]
-    fn step_five_does_not_ask_about_a_schedule_the_manifest_lacks() {
-        let context = setup_context(&without_schedule(), Os::Macos);
-        let (choices, output) = answer(&context, "~/work\n\n");
-        assert!(!choices.auto_send);
-        assert_eq!(choices.folders, [PathBuf::from("/home/example/work")]);
-        assert!(!output.contains("Send claims automatically"));
-        assert!(output.contains("The company did not define automatic sending"));
-    }
-
-    #[test]
-    fn step_five_does_not_ask_for_folders_without_a_repository_control() {
-        let context = setup_context(&without_repository_controls(), Os::Macos);
-        let (choices, output) = answer(&context, "\n");
-        assert!(choices.auto_send && choices.folders.is_empty());
-        assert!(!output.contains("folder"));
-        let context = setup_context(
-            &with_schedule(&without_repository_controls(), ""),
-            Os::Macos,
-        );
-        let (choices, output) = answer(&context, "");
-        assert_eq!(
-            choices,
-            SetupChoices {
-                auto_send: false,
-                run_as: device_config::RunAs::User,
-                folders: Vec::new(),
-            }
-        );
-        assert!(!output.contains("folder") && !output.contains("Send claims"));
-    }
-
-    #[test]
-    fn step_five_asks_who_runs_the_job_only_on_windows_and_only_after_a_yes() {
-        let context = setup_context(&demo_manifest(), Os::Windows);
-        let (choices, output) = answer(&context, "y\ny\n\n");
-        assert!(choices.auto_send);
-        assert_eq!(choices.run_as, device_config::RunAs::System);
-        assert!(output.contains("Run the job as SYSTEM instead of as you?"));
-        let (choices, _) = answer(&context, "y\n\n\n");
-        assert_eq!(
-            choices.run_as,
-            device_config::RunAs::User,
-            "the default is you"
-        );
-        let (choices, output) = answer(&context, "n\n\n");
-        assert!(!choices.auto_send && !output.contains("SYSTEM"));
-    }
-
-    #[test]
-    fn step_five_defaults_the_job_to_system_for_an_elevated_new_windows_device() {
-        let mut context = setup_context(&demo_manifest(), Os::Windows);
-        context.elevated = true;
-        let (choices, output) = answer(&context, "y\n\n\n");
-        assert_eq!(choices.run_as, device_config::RunAs::System);
-        assert!(output.contains("SYSTEM needs an elevated PowerShell prompt [Y/n] "));
-        let (choices, _) = answer(&context, "y\nn\n\n");
-        assert_eq!(
-            choices.run_as,
-            device_config::RunAs::User,
-            "the owner can still say no"
-        );
-        let mut answered = setup_context(&demo_manifest(), Os::Windows);
-        answered.elevated = true;
-        answered.current.setup_answered = true;
-        let (choices, output) = answer(&answered, "y\n\n\n");
-        assert_eq!(choices.run_as, device_config::RunAs::User);
-        assert!(output.contains("SYSTEM needs an elevated PowerShell prompt [y/N] "));
     }
 
     #[test]
@@ -10110,68 +11759,32 @@ grace = "1d"
         let on = json_out::Answers {
             auto_send: true,
             folders: Vec::new(),
+            ..json_out::Answers::default()
         };
         let user = device_config::RunAs::User;
         let system = device_config::RunAs::System;
         assert_eq!(
-            setup_answers(&context(Os::Windows, true, false, user), &on).run_as,
+            setup_answers(&context(Os::Windows, true, false, user), &on, false).run_as,
             system
         );
         assert_eq!(
-            setup_answers(&context(Os::Windows, false, false, user), &on).run_as,
+            setup_answers(&context(Os::Windows, false, false, user), &on, false).run_as,
             user
         );
         assert_eq!(
-            setup_answers(&context(Os::Windows, true, true, user), &on).run_as,
+            setup_answers(&context(Os::Windows, true, true, user), &on, false).run_as,
             user
         );
         assert_eq!(
-            setup_answers(&context(Os::Macos, true, false, user), &on).run_as,
+            setup_answers(&context(Os::Macos, true, false, user), &on, false).run_as,
             user
         );
         let off = json_out::Answers::default();
         assert_eq!(
-            setup_answers(&context(Os::Windows, true, false, user), &off).run_as,
+            setup_answers(&context(Os::Windows, true, false, user), &off, false).run_as,
             user,
             "no job, no change"
         );
-    }
-
-    #[test]
-    fn step_five_offers_old_and_found_folders_and_keeps_the_owners_no() {
-        let mut context = setup_context(&demo_manifest(), Os::Macos);
-        context.legacy = vec![PathBuf::from("/srv/code")];
-        context.suggested = vec![PathBuf::from("/home/example/work")];
-        let (choices, output) = answer(&context, "y\ny\ny\n\n");
-        assert_eq!(
-            choices.folders,
-            [
-                PathBuf::from("/srv/code"),
-                PathBuf::from("/home/example/work")
-            ]
-        );
-        assert!(output.contains("Import these folders from open-pact.toml: /srv/code? [Y/n] "));
-        assert!(
-            output.contains(
-                "Use these folders for the repository checks: /home/example/work? [Y/n] "
-            )
-        );
-        let (choices, _) = answer(&context, "n\nn\nn\n\n");
-        assert!(!choices.auto_send && choices.folders.is_empty());
-        let (choices, output) = answer(&context, "y\nn\nn\n~/work\n~/work\n\n");
-        assert_eq!(choices.folders, [PathBuf::from("/home/example/work")]);
-        assert!(output.contains("is already listed"));
-    }
-
-    #[test]
-    fn step_five_keeps_the_folders_the_owner_already_chose() {
-        let mut context = setup_context(&demo_manifest(), Os::Macos);
-        context.current.folders = vec![PathBuf::from("/srv/code")];
-        context.suggested = vec![PathBuf::from("/srv/code")];
-        let (choices, output) = answer(&context, "y\n\n");
-        assert_eq!(choices.folders, [PathBuf::from("/srv/code")]);
-        assert!(output.contains("Your folders now: /srv/code"));
-        assert!(!output.contains("Use these folders"));
     }
 
     #[tokio::test]
@@ -10185,6 +11798,7 @@ grace = "1d"
                 auto_send: false,
                 run_as: device_config::RunAs::User,
                 folders: vec![PathBuf::from("/srv/code")],
+                stop: None,
             },
             &std::env::current_exe().unwrap(),
         )
@@ -10567,32 +12181,6 @@ grace = "1d"
         }
     }
 
-    #[test]
-    fn stop_names_the_elevated_prompt_on_windows_and_a_plain_command_elsewhere() {
-        let home = Path::new("/home/example/pact");
-        let windows = stop_instructions(home, true, &std::env::current_exe().unwrap());
-        assert!(
-            windows.contains("schedule off") && windows.contains("elevated PowerShell prompt"),
-            "{windows}"
-        );
-        #[cfg(windows)]
-        assert!(
-            windows.contains(
-                &std::env::current_exe()
-                    .unwrap()
-                    .to_string_lossy()
-                    .into_owned()
-            ),
-            "the full path of this program: {windows}"
-        );
-        let elsewhere = stop_instructions(home, false, &std::env::current_exe().unwrap());
-        assert!(
-            elsewhere.contains("open-pact-client") && elsewhere.contains("schedule off"),
-            "{elsewhere}"
-        );
-        assert!(!elsewhere.contains("elevated"));
-    }
-
     // ----- JSON output for the desktop apps -----
 
     fn json_capture() -> (json_out::testing::Capture, std::sync::Arc<json_out::Json>) {
@@ -10741,7 +12329,14 @@ grace = "1d"
         let before = snapshot(dir.path());
         let (capture, json) = json_capture();
 
-        let code = join_preview_json(&home, &invitation.encode(), false, json).await;
+        let code = join_preview_json(
+            &home,
+            &invitation.encode(),
+            false,
+            &PreviewChoices::default(),
+            json,
+        )
+        .await;
 
         assert_eq!(code, ExitCode::SUCCESS);
         assert_eq!(snapshot(dir.path()), before, "no file written");
@@ -10774,6 +12369,3112 @@ grace = "1d"
         );
         assert_eq!(preview["schedule"]["mode"], "vpn");
         assert_eq!(preview["folders"], json!([]));
+        let plan: Vec<&str> = preview["plan"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|action| action["action"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            plan,
+            [
+                "sign_manifest",
+                "create_device_key",
+                "enrol",
+                "turn_on_job",
+                "scan_folders",
+                "first_claim"
+            ],
+            "the preview lists what signing does"
+        );
+        assert_eq!(preview["plan"][2]["gateway"], gateway.url);
+    }
+
+    fn plan_inputs<'a>(
+        home: &'a Home,
+        manifest: &'a Manifest,
+        current: &'a DeviceConfig,
+        os: Os,
+    ) -> PlanInputs<'a> {
+        PlanInputs {
+            home,
+            manifest,
+            gateway: "https://pact.example.com",
+            os,
+            elevated: false,
+            software_key: false,
+            auto_send: true,
+            current,
+            folders: &[],
+            stop: None,
+            waits: true,
+            finishes: true,
+        }
+    }
+
+    fn action_names(plan: &[JoinAction]) -> Vec<String> {
+        plan.iter()
+            .map(|action| serde_json::to_value(action).unwrap()["action"].to_string())
+            .collect()
+    }
+
+    #[test]
+    fn the_join_plan_lists_every_action_in_the_order_join_does_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home(dir.path().join("client"));
+        let manifest = Manifest::parse(demo_manifest().as_bytes()).unwrap();
+        let current = DeviceConfig::default();
+        let plan = join_plan(&plan_inputs(&home, &manifest, &current, Os::Linux)).unwrap();
+        assert_eq!(
+            action_names(&plan),
+            [
+                "\"sign_manifest\"",
+                "\"create_device_key\"",
+                "\"enrol\"",
+                "\"turn_on_job\"",
+                "\"scan_folders\"",
+                "\"first_claim\""
+            ]
+        );
+        let lines: Vec<String> = plan.iter().map(ToString::to_string).collect();
+        assert!(lines[0].starts_with("Sign the manifest "), "{lines:?}");
+        assert!(lines[0].contains("owner-dev.pem"), "{lines:?}");
+        assert_eq!(
+            lines[1],
+            format!(
+                "Create the device key as a file: {}.",
+                home.file("device-dev.pem").display()
+            )
+        );
+        assert_eq!(
+            lines[2],
+            "Enrol this device at https://pact.example.com and wait until IT approves it."
+        );
+        assert!(
+            lines[3].starts_with("After IT approves it, turn on automatic sending. Automatic claims: only while vpn.example.org answers"),
+            "{lines:?}"
+        );
+        assert!(lines[3].contains("org.open-pact.report."), "{lines:?}");
+        assert_eq!(lines[5], "Run the checks and send the first claim.");
+    }
+
+    #[test]
+    fn the_join_plan_follows_the_platform_the_manifest_and_the_home() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home(dir.path().join("client"));
+        let current = DeviceConfig::default();
+        let store = |plan: &[JoinAction]| {
+            plan.iter().find_map(|action| match action {
+                JoinAction::CreateDeviceKey { store, .. } => Some(*store),
+                _ => None,
+            })
+        };
+        let demo = Manifest::parse(demo_manifest().as_bytes()).unwrap();
+        let mac = join_plan(&plan_inputs(&home, &demo, &current, Os::Macos)).unwrap();
+        assert_eq!(store(&mac), Some(KeyStore::SecureEnclave));
+        let mut windows = plan_inputs(&home, &demo, &current, Os::Windows);
+        windows.elevated = true;
+        let plan = join_plan(&windows).unwrap();
+        assert_eq!(store(&plan), Some(KeyStore::Tpm));
+        assert!(plan.iter().any(|action| matches!(
+            action,
+            JoinAction::TurnOnJob {
+                runs_as: RunAs::System,
+                ..
+            }
+        )));
+        windows.software_key = true;
+        assert_eq!(store(&join_plan(&windows).unwrap()), Some(KeyStore::File));
+
+        let none = Manifest::parse(without_schedule().as_bytes()).unwrap();
+        let plan = join_plan(&plan_inputs(&home, &none, &current, Os::Linux)).unwrap();
+        assert!(!action_names(&plan).contains(&"\"turn_on_job\"".to_owned()));
+        let mut off = plan_inputs(&home, &demo, &current, Os::Linux);
+        off.auto_send = false;
+        let plan = join_plan(&off).unwrap();
+        assert!(!action_names(&plan).contains(&"\"turn_on_job\"".to_owned()));
+        let plain = Manifest::parse(without_repository_controls().as_bytes()).unwrap();
+        let plan = join_plan(&plan_inputs(&home, &plain, &current, Os::Linux)).unwrap();
+        assert!(!action_names(&plan).contains(&"\"scan_folders\"".to_owned()));
+
+        std::fs::create_dir_all(&home.0).unwrap();
+        std::fs::write(home.file("device-dev.pem"), "key").unwrap();
+        let plan = join_plan(&plan_inputs(&home, &demo, &current, Os::Linux)).unwrap();
+        assert_eq!(store(&plan), None, "a home with a key creates no new one");
+    }
+
+    fn counting_host(
+        answers: &'static str,
+        asked: &std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) -> Host {
+        let asked = asked.clone();
+        Host::new(
+            move || {
+                asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Box::new(std::io::Cursor::new(answers))
+            },
+            true,
+            || Box::pin(std::future::pending()),
+        )
+    }
+
+    fn join_options(executable: &Path) -> JoinOptions<'_> {
+        JoinOptions {
+            insecure_dev: false,
+            executable,
+            no_wait: true,
+            poll_interval: APPROVAL_POLL_INTERVAL,
+        }
+    }
+
+    #[tokio::test]
+    async fn join_asks_once_and_sends_nothing_on_no() {
+        let (gateway, invitation) = witnessed_join_fixture().await;
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home(dir.path().join("client"));
+        let asked = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let executable = std::env::current_exe().unwrap();
+
+        let code = host::with_host(
+            counting_host("n\n", &asked),
+            join(&home, &invitation, false, true, join_options(&executable)),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(code, ExitCode::FAILURE);
+        assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(gateway.posts(), Vec::<String>::new(), "nothing was sent");
+        for name in [
+            "enrolment.json",
+            "device.json",
+            "owner-dev.pem",
+            "device-dev.pem",
+        ] {
+            assert!(!home.file(name).exists(), "{name} was not written");
+        }
+        assert!(
+            schedule::installed_jobs(&home, &executable)
+                .unwrap()
+                .user
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn join_asks_once_for_the_whole_list_and_turns_nothing_on_before_approval() {
+        let (gateway, invitation) = witnessed_join_fixture().await;
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home(dir.path().join("client"));
+        let asked = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let executable = std::env::current_exe().unwrap();
+
+        let code = host::with_host(
+            counting_host("y\n", &asked),
+            join(&home, &invitation, false, true, join_options(&executable)),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert_eq!(
+            asked.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "one question"
+        );
+        assert_eq!(
+            gateway.posts(),
+            ["POST /v1/enroll"],
+            "only the enrolment went out"
+        );
+        assert!(home.file("enrolment.json").exists());
+        let saved = DeviceConfig::load(&home).unwrap();
+        assert!(
+            !saved.auto_send && !saved.setup_answered,
+            "no choice is applied before IT approves"
+        );
+        let approval = saved
+            .join_approval
+            .expect("the approved list is kept for the resume");
+        assert!(
+            approval.auto_send,
+            "the owner approved the job: it is on by default"
+        );
+        assert!(
+            schedule::installed_jobs(&home, &executable)
+                .unwrap()
+                .user
+                .is_none(),
+            "no job before the signature and the approval"
+        );
+    }
+
+    /// What the owner approved when they signed, as join keeps it for a later run.
+    fn save_approval(home: &Home, auto_send: bool, folders: &[&str]) {
+        std::fs::create_dir_all(&home.0).unwrap();
+        DeviceConfig {
+            join_approval: Some(device_config::JoinApproval {
+                manifest: home.signed_manifest().ok().map(|m| m.hash().clone()),
+                auto_send,
+                run_as: device_config::RunAs::User,
+                folders: folders.iter().map(PathBuf::from).collect(),
+                stops_job: None,
+            }),
+            ..DeviceConfig::load(home).unwrap()
+        }
+        .save(home)
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_resumed_join_does_what_was_approved_and_not_what_its_own_flags_say() {
+        let fixture = claim_fixture_replying(
+            None,
+            |signed| signed.to_string(),
+            grown_checkpoint,
+            valid_pair,
+            None,
+            None,
+        )
+        .await;
+        let asked = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        // The owner approved no automatic sending and one folder. The run that resumes says the
+        // opposite on its command line.
+        save_approval(&fixture.home, false, &["/example/approved"]);
+        let flags = json_out::Answers {
+            auto_send: true,
+            folders: vec![PathBuf::from("/example/other")],
+            ..json_out::Answers::default()
+        };
+
+        let code = JOIN_ANSWERS
+            .scope(
+                flags,
+                host::with_host(
+                    counting_host("", &asked),
+                    after_approval(
+                        &fixture.home,
+                        false,
+                        &std::env::current_exe().unwrap(),
+                        true,
+                    ),
+                ),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(code, ExitCode::SUCCESS);
+        let saved = DeviceConfig::load(&fixture.home).unwrap();
+        assert!(!saved.auto_send, "no job that the owner did not approve");
+        assert!(
+            !saved.folders.contains(&PathBuf::from("/example/other")),
+            "{:?}",
+            saved.folders
+        );
+        assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    /// What step 5 of a resumed join says, from a device with no saved list, to a caller that
+    /// gives its answers up front.
+    async fn first_approval(fixture: &ClaimFixture) -> ApprovalNeeded {
+        let error = json_out::scope(
+            json_out::Json::observed(json_out::Answers::default(), |_| {}),
+            setup_device(&fixture.home, false, &std::env::current_exe().unwrap()),
+        )
+        .await
+        .unwrap_err();
+        error.downcast::<ApprovalNeeded>().expect("typed error")
+    }
+
+    #[tokio::test]
+    async fn step_5_does_a_shown_list_only_while_it_is_the_list_the_device_would_do_now() {
+        let fixture = claim_fixture_replying(
+            None,
+            |signed| signed.to_string(),
+            grown_checkpoint,
+            valid_pair,
+            None,
+            None,
+        )
+        .await;
+        // No explicit answer: nothing is approved, and the list comes back with its settings.
+        let needed = first_approval(&fixture).await;
+        assert!(!needed.steps.is_empty());
+        // The same list, passed back, is done.
+        let answers = json_out::Answers {
+            auto_send: needed.auto_send,
+            approved: json_out::Approval::Shown(needed.approved()),
+            ..json_out::Answers::default()
+        };
+        let code = json_out::scope(
+            json_out::Json::observed(answers, |_| {}),
+            setup_device(&fixture.home, false, &std::env::current_exe().unwrap()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(DeviceConfig::load(&fixture.home).unwrap().setup_answered);
+    }
+
+    #[tokio::test]
+    async fn step_5_asks_again_when_the_job_changed_after_the_list_was_shown() {
+        let fixture = claim_fixture_replying(
+            None,
+            |signed| signed.to_string(),
+            grown_checkpoint,
+            valid_pair,
+            None,
+            None,
+        )
+        .await;
+        let needed = first_approval(&fixture).await;
+        // Another process registers the job while the owner reads the list.
+        let _jobs = schedule::FakeJobs::always(schedule::fake_user_job(Some("registration-a")));
+        let mut shown = needed.approved();
+        shown.auto_send = false;
+        let (capture, json) = json_capture();
+        let error = json_out::scope(json, async {
+            let error = setup_device(&fixture.home, false, &std::env::current_exe().unwrap())
+                .await
+                .unwrap_err();
+            let _ = json_out::failed_error(&error);
+            error
+        })
+        .await;
+        // The first run above has no answers, so it asks for approval again. A caller that shows
+        // the old list gets the new one.
+        assert!(error.is::<ApprovalNeeded>(), "{error:#}");
+        assert_eq!(
+            capture.lines().last().unwrap()["code"],
+            APPROVAL_NEEDED_CODE
+        );
+        let answers = json_out::Answers {
+            auto_send: false,
+            approved: json_out::Approval::Shown(shown),
+            ..json_out::Answers::default()
+        };
+        let error = json_out::scope(json_out::Json::observed(answers, |_| {}), async {
+            setup_device(&fixture.home, false, &std::env::current_exe().unwrap())
+                .await
+                .unwrap_err()
+        })
+        .await;
+        let changed = error.downcast_ref::<PlanChanged>().expect("typed error");
+        assert!(
+            changed
+                .steps
+                .iter()
+                .any(|step| step.contains("stop the job that runs now")),
+            "{:?}",
+            changed.steps
+        );
+        assert!(!DeviceConfig::load(&fixture.home).unwrap().setup_answered);
+    }
+
+    fn executable() -> PathBuf {
+        std::env::current_exe().unwrap()
+    }
+
+    /// Runs step 5 with `answers` as a caller of `join --json` gives them.
+    async fn step_5_with(fixture: &ClaimFixture, answers: json_out::Answers) -> Result<ExitCode> {
+        json_out::scope(
+            json_out::Json::observed(answers, |_| {}),
+            setup_device(&fixture.home, false, &executable()),
+        )
+        .await
+    }
+
+    async fn claim_fixture() -> ClaimFixture {
+        claim_fixture_replying(
+            None,
+            |signed| signed.to_string(),
+            grown_checkpoint,
+            valid_pair,
+            None,
+            None,
+        )
+        .await
+    }
+
+    #[test]
+    fn every_command_chooses_what_it_does_to_the_home() {
+        let join = |preview, json| Command::Join {
+            invitation: Some("opi1:x".into()),
+            yes: true,
+            software_key: false,
+            no_wait: false,
+            preview,
+            json,
+            folders: Vec::new(),
+            auto_send: None,
+            confirm_first_send: None,
+        };
+        let check = |dry_run, json| Command::Check {
+            dry_run,
+            timings: false,
+            json,
+        };
+        let on = |dry_run| Command::Schedule {
+            command: schedule::Command::On {
+                system: false,
+                user: true,
+                dry_run,
+                user_home: None,
+            },
+        };
+        let off = |dry_run| Command::Schedule {
+            command: schedule::Command::Off { dry_run },
+        };
+        let run_tick = |system| Command::Schedule {
+            command: schedule::Command::Run {
+                system,
+                user_home: None,
+            },
+        };
+        let folders = |command| Command::Folders { command };
+        let log = |command| Command::Log { command };
+        let table = [
+            (join(false, false), HomeAccess::Writes),
+            (join(false, true), HomeAccess::Writes),
+            (join(true, false), HomeAccess::Reads),
+            (check(false, false), HomeAccess::Writes),
+            (check(false, true), HomeAccess::Writes),
+            (check(true, false), HomeAccess::Reads),
+            (
+                Command::Accept {
+                    yes: true,
+                    preview: false,
+                },
+                HomeAccess::Writes,
+            ),
+            (
+                Command::Accept {
+                    yes: false,
+                    preview: true,
+                },
+                HomeAccess::Reads,
+            ),
+            (folders(FoldersCommand::List), HomeAccess::Reads),
+            (
+                folders(FoldersCommand::Add {
+                    path: PathBuf::from("/fictional/work"),
+                }),
+                HomeAccess::Writes,
+            ),
+            (
+                folders(FoldersCommand::Remove {
+                    path: PathBuf::from("/fictional/work"),
+                }),
+                HomeAccess::Writes,
+            ),
+            (on(false), HomeAccess::Writes),
+            (on(true), HomeAccess::Reads),
+            (off(false), HomeAccess::Writes),
+            (off(true), HomeAccess::Reads),
+            (run_tick(false), HomeAccess::Tick),
+            (run_tick(true), HomeAccess::Own),
+            (log(LogCommand::Head), HomeAccess::Reads),
+            (log(LogCommand::Show), HomeAccess::Reads),
+            (log(LogCommand::Prove { index: None }), HomeAccess::Writes),
+            (Command::DeleteDeviceKey, HomeAccess::Writes),
+            (
+                Command::Uninstall {
+                    dry_run: true,
+                    yes: false,
+                    json: false,
+                },
+                HomeAccess::Reads,
+            ),
+            (
+                Command::Uninstall {
+                    dry_run: false,
+                    yes: true,
+                    json: false,
+                },
+                HomeAccess::Own,
+            ),
+        ];
+        for (command, access) in table {
+            assert_eq!(home_access(&command), access, "{command:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_writing_command_fails_while_another_holds_the_home_and_a_dry_run_takes_no_lock() {
+        home_lock::set_wait_for_tests(Duration::from_millis(150));
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("client");
+        let invoke = |command| Invocation {
+            home: Some(home.clone()),
+            insecure_dev: false,
+            command,
+        };
+        let writing = [
+            Command::Join {
+                invitation: Some("opi1:x".into()),
+                yes: true,
+                software_key: false,
+                no_wait: false,
+                preview: false,
+                json: false,
+                folders: Vec::new(),
+                auto_send: None,
+                confirm_first_send: None,
+            },
+            Command::Join {
+                invitation: Some("opi1:x".into()),
+                yes: true,
+                software_key: false,
+                no_wait: true,
+                preview: false,
+                json: true,
+                folders: Vec::new(),
+                auto_send: None,
+                confirm_first_send: None,
+            },
+            Command::Check {
+                dry_run: false,
+                timings: false,
+                json: false,
+            },
+            Command::Check {
+                dry_run: false,
+                timings: false,
+                json: true,
+            },
+            Command::Accept {
+                yes: true,
+                preview: false,
+            },
+            Command::Folders {
+                command: FoldersCommand::Add {
+                    path: PathBuf::from("/fictional/work"),
+                },
+            },
+            Command::Folders {
+                command: FoldersCommand::Remove {
+                    path: PathBuf::from("/fictional/work"),
+                },
+            },
+            Command::Schedule {
+                command: schedule::Command::On {
+                    system: false,
+                    user: true,
+                    dry_run: false,
+                    user_home: None,
+                },
+            },
+            Command::Schedule {
+                command: schedule::Command::Off { dry_run: false },
+            },
+            Command::Log {
+                command: LogCommand::Prove { index: None },
+            },
+            Command::DeleteDeviceKey,
+        ];
+        let held = home_lock::exclusive(&home).unwrap();
+        for command in writing {
+            assert_eq!(home_access(&command), HomeAccess::Writes, "{command:?}");
+            let error = run(invoke(command.clone()), &executable())
+                .await
+                .expect_err(&format!("{command:?} waits and then fails"));
+            assert!(
+                format!("{error:#}").contains("Nothing was changed"),
+                "{command:?}: {error:#}"
+            );
+        }
+        // A tick of the user job skips its run.
+        let tick = Command::Schedule {
+            command: schedule::Command::Run {
+                system: false,
+                user_home: None,
+            },
+        };
+        assert_eq!(
+            run(invoke(tick), &executable()).await.unwrap(),
+            ExitCode::SUCCESS
+        );
+        assert!(!home.exists(), "nothing wrote the home");
+        // An app reaches the same lock through its session.
+        let session = Session::open(Some(home.clone()), executable()).unwrap();
+        for error in [
+            session.schedule(true).await.unwrap_err(),
+            session.schedule(false).await.unwrap_err(),
+            session.check().await.map(|_| ()).unwrap_err(),
+            session.accept().await.unwrap_err(),
+            session
+                .add_folder(Path::new("/fictional/work"))
+                .await
+                .map(|_| ())
+                .unwrap_err(),
+            session
+                .remove_folder(Path::new("/fictional/work"))
+                .await
+                .unwrap_err(),
+            session
+                .join(
+                    "opi1:x",
+                    JoinChoices::default(),
+                    std::future::pending(),
+                    |_| {},
+                )
+                .await
+                .map(|_| ())
+                .unwrap_err(),
+        ] {
+            assert!(
+                format!("{error:#}").contains("Nothing was changed"),
+                "{error:#}"
+            );
+        }
+        drop(held);
+    }
+
+    #[tokio::test]
+    async fn a_dry_run_makes_no_lock_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("client");
+        let lock_file = home_lock::lock_path(&home);
+        for command in [
+            Command::Schedule {
+                command: schedule::Command::Off { dry_run: true },
+            },
+            Command::Uninstall {
+                dry_run: true,
+                yes: false,
+                json: false,
+            },
+            Command::Folders {
+                command: FoldersCommand::List,
+            },
+        ] {
+            let _ = run(
+                Invocation {
+                    home: Some(home.clone()),
+                    insecure_dev: false,
+                    command: command.clone(),
+                },
+                &executable(),
+            )
+            .await;
+            assert!(!lock_file.exists(), "{command:?} made a lock file");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_approval_is_for_the_manifest_the_owner_signed() {
+        let fixture = claim_fixture().await;
+        // The owner approved a list for another manifest. `accept` moved the device to this one
+        // while the join waited for IT.
+        save_approval(&fixture.home, true, &[]);
+        DeviceConfig {
+            join_approval: DeviceConfig::load(&fixture.home)
+                .unwrap()
+                .join_approval
+                .map(|approval| device_config::JoinApproval {
+                    manifest: Some(ManifestHash::of(b"the manifest the owner signed first\n")),
+                    ..approval
+                }),
+            ..DeviceConfig::load(&fixture.home).unwrap()
+        }
+        .save(&fixture.home)
+        .unwrap();
+
+        // A caller with no explicit answer gets the list for this manifest and does nothing.
+        let error = step_5_with(&fixture, json_out::Answers::default())
+            .await
+            .unwrap_err();
+        let needed = error.downcast_ref::<ApprovalNeeded>().expect("typed error");
+        assert!(!needed.steps.is_empty());
+        let saved = DeviceConfig::load(&fixture.home).unwrap();
+        assert!(
+            !saved.setup_answered && !saved.auto_send,
+            "nothing was done"
+        );
+
+        // The flags ask for the opposite of what the old approval holds: the old approval does not
+        // run and is dropped. The caller gets the list the flags would do, and the same flags on
+        // the next call approve it.
+        let flags = json_out::Answers {
+            auto_send: false,
+            approved: json_out::Approval::Flags,
+            ..json_out::Answers::default()
+        };
+        let error = step_5_with(&fixture, flags.clone()).await.unwrap_err();
+        let changed = error.downcast_ref::<PlanChanged>().expect("typed error");
+        assert!(!changed.auto_send, "{changed:?}");
+        let saved = DeviceConfig::load(&fixture.home).unwrap();
+        assert!(!saved.setup_answered && saved.join_approval.is_none());
+        let code = step_5_with(&fixture, flags).await.unwrap();
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(DeviceConfig::load(&fixture.home).unwrap().setup_answered);
+    }
+
+    #[tokio::test]
+    async fn a_resume_that_confirmed_a_list_keeps_it_when_the_job_step_fails() {
+        let fixture = claim_fixture().await;
+        let error = step_5_with(
+            &fixture,
+            json_out::Answers {
+                auto_send: true,
+                ..json_out::Answers::default()
+            },
+        )
+        .await
+        .unwrap_err();
+        let needed = error.downcast::<ApprovalNeeded>().expect("typed error");
+        assert!(needed.auto_send, "the manifest sends automatically");
+        // The job cannot be installed: step 5 fails at its job step.
+        FAIL_JOB_STEP.set(true);
+        let answers = json_out::Answers {
+            auto_send: needed.auto_send,
+            approved: json_out::Approval::Shown(needed.approved()),
+            ..json_out::Answers::default()
+        };
+        let error = step_5_with(&fixture, answers).await.unwrap_err();
+        assert!(error.is::<SetupFailed>(), "{error:#}");
+        let saved = DeviceConfig::load(&fixture.home).unwrap();
+        assert!(!saved.setup_answered, "step 5 is not done");
+        assert!(
+            saved.join_approval.is_some(),
+            "the list the owner confirmed stays"
+        );
+
+        // A resume with no flags runs that list: it does not ask again.
+        let error = step_5_with(&fixture, json_out::Answers::default())
+            .await
+            .unwrap_err();
+        assert!(
+            error.is::<SetupFailed>(),
+            "the stored approval runs and fails again, it does not ask: {error:#}"
+        );
+        FAIL_JOB_STEP.set(false);
+    }
+
+    #[tokio::test]
+    async fn a_job_that_is_registered_while_sending_is_off_is_a_step_of_the_list() {
+        let fixture = claim_fixture().await;
+        // The device config says sending is off, and the OS holds a job anyway.
+        let _jobs = schedule::FakeJobs::always(schedule::fake_user_job(Some("registration-a")));
+        let off = json_out::Answers::default();
+        let error = step_5_with(&fixture, off).await.unwrap_err();
+        let needed = error.downcast_ref::<ApprovalNeeded>().expect("typed error");
+        assert!(
+            needed
+                .steps
+                .iter()
+                .any(|step| step.contains("stop the job that runs now")),
+            "{:?}",
+            needed.steps
+        );
+    }
+
+    #[tokio::test]
+    async fn a_job_that_is_loaded_without_a_file_is_refused_and_not_ignored() {
+        let fixture = claim_fixture().await;
+        let _jobs = schedule::FakeJobs::always(schedule::fake_user_job(None));
+        let error = step_5_with(&fixture, json_out::Answers::default())
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("loaded but its file is missing"),
+            "{error:#}"
+        );
+        assert!(!DeviceConfig::load(&fixture.home).unwrap().setup_answered);
+    }
+
+    #[tokio::test]
+    async fn a_job_registered_after_the_approval_is_left_alone_and_the_list_changes() {
+        let fixture = claim_fixture().await;
+        let needed = first_approval(&fixture).await;
+        // The owner approved sending off while no job existed.
+        let mut shown = needed.approved();
+        shown.auto_send = false;
+        shown.steps = {
+            let context = super::setup_context(&fixture.home).unwrap();
+            let now = setup_answers(&context, &json_out::Answers::default(), false);
+            action_lines(
+                &after_approval_actions(&fixture.home, &context.manifest, context.os, &now)
+                    .unwrap(),
+            )
+        };
+        // The first read of the job (the list) finds none. Another process registers one before
+        // step 5 changes anything: the second read finds it.
+        let _jobs = schedule::FakeJobs::reads(vec![
+            schedule::fake_no_job(),
+            schedule::fake_user_job(Some("registration-b")),
+        ]);
+        let answers = json_out::Answers {
+            auto_send: false,
+            approved: json_out::Approval::Shown(shown),
+            ..json_out::Answers::default()
+        };
+        let error = step_5_with(&fixture, answers).await.unwrap_err();
+        let changed = error.downcast_ref::<PlanChanged>().expect("typed error");
+        assert!(
+            changed
+                .steps
+                .iter()
+                .any(|step| step.contains("stop the job that runs now")),
+            "{:?}",
+            changed.steps
+        );
+        let saved = DeviceConfig::load(&fixture.home).unwrap();
+        assert!(!saved.setup_answered, "step 5 did not finish");
+    }
+
+    #[tokio::test]
+    async fn step_5_stops_only_the_job_that_the_approved_list_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home(dir.path().join("client"));
+        let stop = |identity: &str| {
+            Some(device_config::StoppedJob {
+                id: "org.open-pact.report.0123456789abcdef".into(),
+                identity: Some(identity.into()),
+                system: false,
+            })
+        };
+        let choices = |stop| SetupChoices {
+            auto_send: false,
+            run_as: device_config::RunAs::User,
+            folders: Vec::new(),
+            stop,
+        };
+        // Registered another way than the list says.
+        let _jobs = schedule::FakeJobs::always(schedule::fake_user_job(Some("registration-b")));
+        let error = apply_setup(&home, choices(stop("registration-a")), &executable())
+            .await
+            .unwrap_err();
+        assert!(error.is::<JobChanged>(), "{error:#}");
+        // A job that the list did not name.
+        let error = apply_setup(&home, choices(None), &executable())
+            .await
+            .unwrap_err();
+        assert!(error.is::<JobChanged>(), "{error:#}");
+        assert!(
+            !home.file(device_config::FILE).exists(),
+            "nothing was written"
+        );
+        // The job of the list is the job that is there: step 5 goes on.
+        drop(_jobs);
+        let _jobs = schedule::FakeJobs::always(schedule::fake_user_job(Some("registration-a")));
+        apply_setup(&home, choices(stop("registration-a")), &executable())
+            .await
+            .unwrap();
+        assert!(DeviceConfig::load(&home).unwrap().setup_answered);
+    }
+
+    /// The list that step 5 would show now, as an app shows it: its lines and what it is bound to.
+    fn shown_list(home: &Home, auto_send: bool) -> ApprovedSetup {
+        let context = super::setup_context(home).unwrap();
+        let now = setup_answers(
+            &context,
+            &json_out::Answers {
+                auto_send,
+                ..json_out::Answers::default()
+            },
+            false,
+        );
+        ApprovedSetup {
+            auto_send: now.auto_send,
+            folders: now.folders.clone(),
+            steps: action_lines(
+                &after_approval_actions(home, &context.manifest, context.os, &now).unwrap(),
+            ),
+            identity: setup_identity(&context, &now),
+        }
+    }
+
+    #[tokio::test]
+    async fn step_5_asks_again_when_the_confirmed_list_is_for_another_manifest() {
+        let fixture = claim_fixture().await;
+        let needed = first_approval(&fixture).await;
+        assert_eq!(
+            needed.identity.manifest,
+            fixture.home.signed_manifest().unwrap().hash().clone()
+        );
+        // The text of the steps is the same: only the manifest that the app showed is another one.
+        let mut shown = needed.approved();
+        shown.identity.manifest = ManifestHash::of(b"another manifest with other checks");
+        let answers = json_out::Answers {
+            auto_send: needed.auto_send,
+            approved: json_out::Approval::Shown(shown.clone()),
+            ..json_out::Answers::default()
+        };
+        let error = step_5_with(&fixture, answers).await.unwrap_err();
+        let changed = error.downcast_ref::<PlanChanged>().expect("typed error");
+        assert_eq!(changed.steps, shown.steps, "the same lines");
+        assert_eq!(changed.identity, needed.identity);
+        assert!(!DeviceConfig::load(&fixture.home).unwrap().setup_answered);
+    }
+
+    #[tokio::test]
+    async fn step_5_asks_again_when_another_registration_of_the_same_job_took_its_place() {
+        let fixture = claim_fixture().await;
+        let _jobs = schedule::FakeJobs::always(schedule::fake_user_job(Some("registration-a")));
+        let shown = shown_list(&fixture.home, false);
+        assert!(
+            shown
+                .identity
+                .job
+                .as_deref()
+                .unwrap()
+                .contains("registration-a")
+        );
+        // Another process registers a job of the same name and place, in another way, while the
+        // owner reads the list. The text of the steps is the same.
+        drop(_jobs);
+        let _jobs = schedule::FakeJobs::always(schedule::fake_user_job(Some("registration-b")));
+        let answers = json_out::Answers {
+            auto_send: false,
+            approved: json_out::Approval::Shown(shown.clone()),
+            ..json_out::Answers::default()
+        };
+        let error = step_5_with(&fixture, answers).await.unwrap_err();
+        let changed = error.downcast_ref::<PlanChanged>().expect("typed error");
+        assert_eq!(changed.steps, shown.steps, "the same lines");
+        assert!(
+            changed
+                .identity
+                .job
+                .as_deref()
+                .unwrap()
+                .contains("registration-b")
+        );
+        assert!(!DeviceConfig::load(&fixture.home).unwrap().setup_answered);
+        // The list that the app shows again is the one that runs.
+        let again = json_out::Answers {
+            auto_send: false,
+            approved: json_out::Approval::Shown(changed.approved()),
+            ..json_out::Answers::default()
+        };
+        let result = step_5_with(&fixture, again).await;
+        assert!(
+            !result.is_err_and(|error| error.is::<PlanChanged>()),
+            "the new list is accepted"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_confirmed_list_is_compared_also_while_a_saved_approval_is_still_valid() {
+        let fixture = claim_fixture().await;
+        save_approval(&fixture.home, false, &[]);
+        // The saved approval is valid: it would run without a word. The app confirms another
+        // manifest, so the confirmation is compared and does not run.
+        let mut shown = shown_list(&fixture.home, false);
+        shown.identity.manifest = ManifestHash::of(b"the manifest the app showed");
+        let answers = json_out::Answers {
+            auto_send: false,
+            approved: json_out::Approval::Shown(shown),
+            ..json_out::Answers::default()
+        };
+        let error = step_5_with(&fixture, answers).await.unwrap_err();
+        let changed = error.downcast_ref::<PlanChanged>().expect("typed error");
+        assert_eq!(
+            changed.identity.manifest,
+            fixture.home.signed_manifest().unwrap().hash().clone()
+        );
+        let saved = DeviceConfig::load(&fixture.home).unwrap();
+        assert!(!saved.setup_answered);
+        assert!(saved.join_approval.is_some(), "the saved approval stays");
+        // The list that matches the device runs.
+        let answers = json_out::Answers {
+            auto_send: false,
+            approved: json_out::Approval::Shown(changed.approved()),
+            ..json_out::Answers::default()
+        };
+        let result = step_5_with(&fixture, answers).await;
+        assert!(!result.is_err_and(|error| error.is::<PlanChanged>()));
+        assert!(DeviceConfig::load(&fixture.home).unwrap().setup_answered);
+    }
+
+    #[tokio::test]
+    async fn step_5_does_the_folders_of_the_confirmed_list() {
+        let fixture = claim_fixture().await;
+        // A manifest that counts repositories, signed by this device.
+        let toml = with_repository_control(
+            &String::from_utf8(std::fs::read(fixture.home.file("manifest.toml")).unwrap()).unwrap(),
+        );
+        let hash = Manifest::parse(toml.as_bytes()).unwrap().hash().clone();
+        let mut enrolment = fixture.home.enrolment().unwrap();
+        enrolment.manifest = hash;
+        fixture
+            .home
+            .write("enrolment.json", &serde_json::to_vec(&enrolment).unwrap())
+            .unwrap();
+        fixture
+            .home
+            .write("manifest.toml", toml.as_bytes())
+            .unwrap();
+        // The app shows a folder from the saved approval that the device config does not list yet.
+        let context = super::setup_context(&fixture.home).unwrap();
+        let confirmed = vec![PathBuf::from("/example/confirmed")];
+        let now = SetupChoices {
+            folders: confirmed.clone(),
+            ..setup_answers(&context, &json_out::Answers::default(), false)
+        };
+        let shown = ApprovedSetup {
+            auto_send: now.auto_send,
+            folders: confirmed.clone(),
+            steps: action_lines(
+                &after_approval_actions(&fixture.home, &context.manifest, context.os, &now)
+                    .unwrap(),
+            ),
+            identity: setup_identity(&context, &now),
+        };
+        let answers = json_out::Answers {
+            auto_send: false,
+            approved: json_out::Approval::Shown(shown),
+            ..json_out::Answers::default()
+        };
+        let result = step_5_with(&fixture, answers).await;
+        assert!(
+            !result.is_err_and(|error| error.is::<PlanChanged>()),
+            "the confirmed folders are not a changed list"
+        );
+        assert_eq!(
+            DeviceConfig::load(&fixture.home).unwrap().folders,
+            confirmed
+        );
+    }
+
+    #[tokio::test]
+    async fn a_job_that_is_gone_since_the_list_was_approved_is_a_finished_step() {
+        let fixture = claim_fixture().await;
+        let stopped = device_config::StoppedJob {
+            id: "org.open-pact.report.0123456789abcdef".into(),
+            identity: Some("registration-a".into()),
+            system: false,
+        };
+        DeviceConfig {
+            join_approval: Some(device_config::JoinApproval {
+                manifest: Some(fixture.home.signed_manifest().unwrap().hash().clone()),
+                auto_send: false,
+                run_as: device_config::RunAs::User,
+                folders: Vec::new(),
+                stops_job: Some(stopped.clone()),
+            }),
+            ..DeviceConfig::load(&fixture.home).unwrap()
+        }
+        .save(&fixture.home)
+        .unwrap();
+        // An earlier run stopped the job and ended before it saved `setup_answered`.
+        let _jobs = schedule::FakeJobs::always(schedule::fake_no_job());
+        let context = super::setup_context(&fixture.home).unwrap();
+        let (choices, stale) = setup_choices(&context);
+        assert!(!stale, "the approval still holds");
+        assert_eq!(choices.stop, Some(stopped));
+        let result = step_5_with(&fixture, json_out::Answers::default()).await;
+        assert!(!result.is_err_and(|error| error.is::<PlanChanged>()));
+        let saved = DeviceConfig::load(&fixture.home).unwrap();
+        assert!(
+            saved.setup_answered,
+            "the step is done and the approval is spent"
+        );
+        assert!(saved.join_approval.is_none());
+        // A job that the approval did not name is not a finished step.
+        let _jobs = schedule::FakeJobs::always(schedule::fake_user_job(Some("registration-b")));
+        let other = approval_without_job(&fixture.home);
+        let (_, stale) = setup_choices(&other);
+        assert!(stale, "a job that the list does not name asks again");
+    }
+
+    /// The context of step 5 with a saved approval that names no job.
+    fn approval_without_job(home: &Home) -> SetupContext {
+        let mut context = super::setup_context(home).unwrap();
+        context.current.join_approval = Some(device_config::JoinApproval {
+            manifest: Some(context.manifest.hash().clone()),
+            auto_send: false,
+            run_as: device_config::RunAs::User,
+            folders: Vec::new(),
+            stops_job: None,
+        });
+        context
+    }
+
+    #[test]
+    fn a_registered_system_task_is_a_job_whatever_auto_send_says() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home(dir.path().join("client"));
+        let os = current_os().unwrap();
+        // An elevated account reads the task: its registration is the identity.
+        let _jobs = schedule::FakeJobs::always(schedule::fake_system_job(
+            schedule::SystemRegistration::Read(Some("task-xml-a".into())),
+        ));
+        let job = registered_job(&home, os)
+            .unwrap()
+            .expect("the SYSTEM task is a job");
+        assert!(job.system);
+        assert_eq!(job.identity.as_deref(), Some("task-xml-a"));
+        // The device config does not name it: the flag is off, and the task is there.
+        assert!(!DeviceConfig::load(&home).unwrap().auto_send);
+        // A standard account cannot read it: the job has no identity, and it is still a job.
+        drop(_jobs);
+        let _jobs = schedule::FakeJobs::always(schedule::fake_system_job(
+            schedule::SystemRegistration::Unreadable,
+        ));
+        let job = registered_job(&home, os)
+            .unwrap()
+            .expect("the SYSTEM task is a job");
+        assert!(job.system && job.identity.is_none());
+        // No task, no job: the flag alone names nothing.
+        drop(_jobs);
+        let _jobs = schedule::FakeJobs::always(schedule::fake_no_job());
+        assert_eq!(registered_job(&home, os).unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn step_5_asks_again_when_the_registration_of_the_system_task_changed() {
+        let fixture = claim_fixture().await;
+        let registered = |text: &str| {
+            schedule::fake_system_job(schedule::SystemRegistration::Read(Some(text.into())))
+        };
+        let _jobs = schedule::FakeJobs::always(registered("task-xml-a"));
+        let shown = shown_list(&fixture.home, false);
+        assert!(
+            shown
+                .steps
+                .iter()
+                .any(|step| step.contains("stop the job that runs now")),
+            "{:?}",
+            shown.steps
+        );
+        // Another task of the same name, with another registration, took its place.
+        drop(_jobs);
+        let _jobs = schedule::FakeJobs::always(registered("task-xml-b"));
+        let answers = json_out::Answers {
+            auto_send: false,
+            approved: json_out::Approval::Shown(shown.clone()),
+            ..json_out::Answers::default()
+        };
+        let error = step_5_with(&fixture, answers).await.unwrap_err();
+        let changed = error.downcast_ref::<PlanChanged>().expect("typed error");
+        assert_eq!(changed.steps, shown.steps, "the same lines");
+        assert!(
+            changed
+                .identity
+                .job
+                .as_deref()
+                .unwrap()
+                .contains("task-xml-b")
+        );
+        assert!(!DeviceConfig::load(&fixture.home).unwrap().setup_answered);
+    }
+
+    #[tokio::test]
+    async fn a_system_task_that_this_account_cannot_read_waits_for_it_and_is_not_removed() {
+        let fixture = claim_fixture().await;
+        let _jobs = schedule::FakeJobs::always(schedule::fake_system_job(
+            schedule::SystemRegistration::Unreadable,
+        ));
+        // The list says so before it asks.
+        let needed = first_approval(&fixture).await;
+        let line = needed
+            .steps
+            .iter()
+            .find(|step| step.contains("stop the job that runs now"))
+            .expect("the SYSTEM task is a step");
+        assert!(line.contains("cannot read SYSTEM jobs"), "{line}");
+        assert!(line.contains("IT verifies it"), "{line}");
+        // The step does nothing to it, and writes nothing, until IT verifies it.
+        let stop = registered_job(&fixture.home, current_os().unwrap()).unwrap();
+        let choices = SetupChoices {
+            auto_send: false,
+            run_as: device_config::RunAs::User,
+            folders: Vec::new(),
+            stop,
+        };
+        let before = DeviceConfig::load(&fixture.home).unwrap();
+        let error = apply_setup(&fixture.home, choices, &executable())
+            .await
+            .unwrap_err();
+        let failed = error.downcast_ref::<SetupFailed>().expect("typed error");
+        assert!(failed.0.contains("Ask IT to verify it"), "{}", failed.0);
+        // The verified client in Program Files when it is usable, else the Windows tools.
+        assert!(
+            failed.0.contains("schedule off") || failed.0.contains("schtasks.exe"),
+            "{}",
+            failed.0
+        );
+        // IT runs the text from an elevated prompt: it never names the copy that this user runs
+        // (the app's copy in the user's profile, which a standard user can replace).
+        let own = executable().display().to_string();
+        assert!(!failed.0.contains(&own), "{}", failed.0);
+        if let Some(profile) = user_profile() {
+            let profile = profile.display().to_string();
+            assert!(
+                !failed.0.lines().skip(1).any(|line| line.contains(&profile)),
+                "the instruction names a path under the user profile: {}",
+                failed.0
+            );
+        }
+        assert_eq!(DeviceConfig::load(&fixture.home).unwrap(), before);
+    }
+
+    /// A device that approved the first send for the old manifest and then ran `accept`, which
+    /// signed the new one. The first send has not happened yet.
+    async fn first_send_after_accept() -> (tempfile::TempDir, FakeGateway, Home, ManifestHash) {
+        let company = Company::new();
+        let witness = Witness::new();
+        let old = witnessed_manifest(&witness);
+        let new_toml = with_password_rule(&old);
+        let published = Company::published(&new_toml, &company.key);
+        let new = Manifest::parse(new_toml.as_bytes()).unwrap();
+        let log = company.log.vkey();
+        let checkpoint = cosigned_empty_checkpoint(&company, &witness);
+        let reply =
+            json!({"status":"accepted","state":"approved","manifest": new.hash()}).to_string();
+        let gateway = FakeGateway::start(move |line, _| match line {
+            "GET /v1/manifest" => (200, published.clone()),
+            "GET /v1/log/key" => (200, format!("{log}\n")),
+            "GET /v1/log/checkpoint" => (200, checkpoint.clone()),
+            "POST /v1/nonce" => (200, json!({"nonce":"accept-nonce"}).to_string()),
+            "POST /v1/device/accept" => (200, reply.clone()),
+            _ => not_found(),
+        })
+        .await;
+        let (dir, _) = accept_home(&gateway.url, &company, &old);
+        let home = Home(dir.path().to_path_buf());
+        // Step 5 is done for the old manifest, and its first send did not happen (it failed).
+        save_approval(&home, false, &[]);
+        let mut config = DeviceConfig::load(&home).unwrap();
+        config.setup_answered = true;
+        config.save(&home).unwrap();
+        // The owner runs accept: the signed manifest is another one now.
+        assert_eq!(
+            accept(&home, true, false, &std::env::current_exe().unwrap())
+                .await
+                .unwrap(),
+            ExitCode::SUCCESS
+        );
+        assert_eq!(&home.enrolment().unwrap().manifest, new.hash());
+        (dir, gateway, home, new.hash().clone())
+    }
+
+    #[tokio::test]
+    async fn a_resumed_first_send_asks_again_after_accept_signed_another_manifest() {
+        let (_dir, gateway, home, new) = first_send_after_accept().await;
+        let approved_for = DeviceConfig::load(&home)
+            .unwrap()
+            .join_approval
+            .expect("the approval is kept until the first send is done")
+            .manifest;
+        assert_ne!(approved_for.as_ref(), Some(&new));
+        // The next join resumes at the first send: it asks, and sends nothing.
+        let error = json_out::scope(
+            json_out::Json::observed(json_out::Answers::default(), |_| {}),
+            after_approval(&home, false, &std::env::current_exe().unwrap(), true),
+        )
+        .await
+        .unwrap_err();
+        let needed = error.downcast_ref::<ApprovalNeeded>().expect("typed error");
+        assert_eq!(needed.identity.manifest, new);
+        assert!(
+            needed.steps.iter().any(|step| step.contains("first check")),
+            "{:?}",
+            needed.steps
+        );
+        assert!(
+            !gateway.posts().contains(&"POST /v1/claim".to_string()),
+            "{:?}",
+            gateway.posts()
+        );
+        assert_eq!(
+            DeviceConfig::load(&home)
+                .unwrap()
+                .join_approval
+                .unwrap()
+                .manifest,
+            approved_for,
+            "asking changes nothing"
+        );
+        // The app shows the line and passes it back: the send may go on, for this manifest.
+        let answers = json_out::Answers {
+            approved: json_out::Approval::Shown(needed.approved()),
+            ..json_out::Answers::default()
+        };
+        assert!(
+            json_out::scope(
+                json_out::Json::observed(answers, |_| {}),
+                first_send_consent(&home),
+            )
+            .await
+            .unwrap(),
+            "the shown line is approved"
+        );
+        assert_eq!(
+            DeviceConfig::load(&home)
+                .unwrap()
+                .join_approval
+                .unwrap()
+                .manifest,
+            Some(new),
+            "a send that fails again does not ask a second time"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_resumed_first_send_in_a_terminal_asks_and_stops_on_a_no() {
+        let (_dir, gateway, home, new) = first_send_after_accept().await;
+        let asked = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let go_on = host::with_host(counting_host("n\n", &asked), first_send_consent(&home))
+            .await
+            .unwrap();
+        assert!(!go_on, "no answer stops the send");
+        assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(!gateway.posts().contains(&"POST /v1/claim".to_string()));
+        let go_on = host::with_host(counting_host("y\n", &asked), first_send_consent(&home))
+            .await
+            .unwrap();
+        assert!(go_on);
+        assert_eq!(
+            DeviceConfig::load(&home)
+                .unwrap()
+                .join_approval
+                .unwrap()
+                .manifest,
+            Some(new)
+        );
+        // Asked for, and answered: a second run asks nothing.
+        assert!(
+            host::with_host(counting_host("", &asked), first_send_consent(&home))
+                .await
+                .unwrap()
+        );
+        assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    /// A device that finished step 5 and whose first send has not happened. `approved_for` is the
+    /// manifest that the saved approval names; `None` leaves no approval, as an older client did.
+    async fn first_send_pending(approved_for: Option<ManifestHash>) -> ClaimFixture {
+        let fixture = claim_fixture_replying(
+            None,
+            |signed| signed.to_string(),
+            grown_checkpoint,
+            valid_pair,
+            None,
+            None,
+        )
+        .await;
+        let mut config = DeviceConfig::load(&fixture.home).unwrap();
+        config.setup_answered = true;
+        config.join_approval = approved_for.map(|manifest| device_config::JoinApproval {
+            manifest: Some(manifest),
+            auto_send: false,
+            run_as: device_config::RunAs::User,
+            folders: Vec::new(),
+            stops_job: None,
+        });
+        config.save(&fixture.home).unwrap();
+        fixture
+    }
+
+    /// `join --json` at the first send, with the answers that the flags give.
+    async fn join_json_first_send(
+        fixture: &ClaimFixture,
+        auto_send: Option<Toggle>,
+        confirm_first_send: Option<ManifestHash>,
+    ) -> Result<ExitCode> {
+        let answers = join_json_answers(auto_send, &[], confirm_first_send).unwrap();
+        json_out::scope(
+            json_out::Json::observed(answers, |_| {}),
+            after_approval(&fixture.home, false, &executable(), true),
+        )
+        .await
+    }
+
+    fn sent_claims(fixture: &ClaimFixture) -> usize {
+        fixture
+            .gateway
+            .posts()
+            .iter()
+            .filter(|post| *post == "POST /v1/claim")
+            .count()
+    }
+
+    #[tokio::test]
+    async fn join_json_confirms_the_first_send_with_the_manifest_hash_of_its_flag() {
+        // The owner approved the first send for another manifest, then `accept` signed this one.
+        let fixture =
+            first_send_pending(Some(ManifestHash::of(b"the manifest the owner approved\n"))).await;
+        let signed = fixture.home.signed_manifest().unwrap().hash().clone();
+        // The flags of the join do not confirm it: `--auto-send` is for step 5. The error names
+        // the manifest hash that the confirming call passes back.
+        for auto_send in [None, Some(Toggle::On), Some(Toggle::Off)] {
+            let error = join_json_first_send(&fixture, auto_send, None)
+                .await
+                .unwrap_err();
+            let needed = error.downcast_ref::<ApprovalNeeded>().expect("typed error");
+            assert!(
+                needed
+                    .steps
+                    .iter()
+                    .any(|step| step.contains(signed.as_str())),
+                "{:?}",
+                needed.steps
+            );
+            assert_eq!(needed.identity.manifest, signed);
+        }
+        // A hash of another manifest confirms nothing.
+        let other = ManifestHash::of(b"another manifest\n");
+        let error = join_json_first_send(&fixture, Some(Toggle::On), Some(other))
+            .await
+            .unwrap_err();
+        assert!(error.is::<ApprovalNeeded>(), "{error:#}");
+        assert_eq!(sent_claims(&fixture), 0, "nothing was sent");
+        // The hash that the error named sends the first claim.
+        let code = join_json_first_send(&fixture, None, Some(signed))
+            .await
+            .unwrap();
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert_eq!(sent_claims(&fixture), 1);
+        assert!(
+            DeviceConfig::load(&fixture.home)
+                .unwrap()
+                .join_approval
+                .is_none(),
+            "an accepted first send spends the approval"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_device_that_an_older_client_left_without_an_approval_asks_before_its_first_send() {
+        let fixture = first_send_pending(None).await;
+        // The file as origin/main wrote it after step 5: no `join_approval`.
+        fixture
+            .home
+            .write(
+                device_config::FILE,
+                br#"{"auto_send":false,"run_as":"user","folders":[],"setup_answered":true}"#,
+            )
+            .unwrap();
+        assert!(
+            DeviceConfig::load(&fixture.home)
+                .unwrap()
+                .join_approval
+                .is_none()
+        );
+        let signed = fixture.home.signed_manifest().unwrap().hash().clone();
+        // JSON: it asks, and sends nothing.
+        let error = join_json_first_send(&fixture, Some(Toggle::On), None)
+            .await
+            .unwrap_err();
+        let needed = error.downcast_ref::<ApprovalNeeded>().expect("typed error");
+        assert_eq!(needed.identity.manifest, signed);
+        assert!(
+            needed
+                .steps
+                .iter()
+                .any(|step| step.contains("No approval of the first send is saved")),
+            "{:?}",
+            needed.steps
+        );
+        assert_eq!(sent_claims(&fixture), 0);
+        // A terminal asks too, and a no sends nothing.
+        let asked = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let go_on = host::with_host(
+            counting_host("n\n", &asked),
+            first_send_consent(&fixture.home),
+        )
+        .await
+        .unwrap();
+        assert!(!go_on);
+        assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(sent_claims(&fixture), 0);
+        // The confirming call sends.
+        let code = join_json_first_send(&fixture, None, Some(signed))
+            .await
+            .unwrap();
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert_eq!(sent_claims(&fixture), 1);
+    }
+
+    #[tokio::test]
+    async fn an_accepted_response_that_failed_the_checkpoint_check_does_not_skip_the_question() {
+        // The gateway enforces another manifest than the signed one, and its accepted response has
+        // no log checkpoint: the check raises the alarm.
+        let fixture = claim_fixture_replying(
+            None,
+            with_password_rule,
+            |_, _, _, _| None,
+            valid_pair,
+            None,
+            None,
+        )
+        .await;
+        let mut config = DeviceConfig::load(&fixture.home).unwrap();
+        config.setup_answered = true;
+        config.join_approval = None;
+        config.save(&fixture.home).unwrap();
+        let signed = fixture.home.signed_manifest().unwrap().hash().clone();
+        let code = join_json_first_send(&fixture, None, Some(signed.clone()))
+            .await
+            .unwrap();
+        assert_ne!(code, ExitCode::SUCCESS, "the check ended with the alarm");
+        assert_eq!(sent_claims(&fixture), 1);
+        // The record of the accepted response is kept, and the send does not count as verified.
+        let records = locallog::read(&fixture.home.file("claims.jsonl")).unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].status, Some(200));
+        assert!(
+            matches!(
+                serde_json::from_slice::<Response>(&records[0].response().unwrap()),
+                Ok(Response::Accepted { .. })
+            ),
+            "the accepted response is recorded"
+        );
+        assert!(!DeviceConfig::load(&fixture.home).unwrap().verified_send);
+        // The owner signs the manifest that the gateway enforces. The next join asks under that
+        // manifest, with the line that says a send happened.
+        let owner = dev_key::generate();
+        dev_key::save(&fixture.home.file("owner-dev.pem"), &owner).unwrap();
+        assert_eq!(
+            accept(&fixture.home, true, false, &executable())
+                .await
+                .unwrap(),
+            ExitCode::SUCCESS
+        );
+        let new = fixture.home.signed_manifest().unwrap().hash().clone();
+        assert_ne!(new, signed, "accept signed the new manifest");
+        let needed = join_json_first_send(&fixture, None, None)
+            .await
+            .unwrap_err()
+            .downcast::<ApprovalNeeded>()
+            .expect("typed error");
+        assert_eq!(needed.identity.manifest, new);
+        assert!(
+            needed.steps[0].contains(new.as_str()) && !needed.steps[0].contains(signed.as_str()),
+            "{:?}",
+            needed.steps
+        );
+        assert!(
+            !needed.steps[0].contains("Nothing was sent yet"),
+            "{:?}",
+            needed.steps
+        );
+        assert_eq!(sent_claims(&fixture), 1, "nothing more was sent");
+    }
+
+    #[tokio::test]
+    async fn a_check_that_is_cut_off_before_its_checkpoint_check_keeps_the_record_and_verifies_nothing()
+     {
+        // The consistency proof that the check of the accepted response needs never arrives.
+        let fixture = claim_fixture_slow(
+            None,
+            |signed| signed.to_string(),
+            grown_checkpoint,
+            valid_pair,
+            None,
+            None,
+            Duration::from_secs(600),
+        )
+        .await;
+        let mut config = DeviceConfig::load(&fixture.home).unwrap();
+        config.setup_answered = true;
+        config.join_approval = None;
+        config.save(&fixture.home).unwrap();
+        {
+            let executable = executable();
+            let run = check_run(&fixture.home, false, &executable, false);
+            tokio::pin!(run);
+            let proof_asked = async {
+                while !fixture
+                    .gateway
+                    .requests()
+                    .iter()
+                    .any(|line| line.starts_with("GET /v1/log/proof/consistency"))
+                {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            };
+            tokio::select! {
+                result = &mut run => panic!("the check ended before the proof: {}", result.is_ok()),
+                () = proof_asked => {}
+            }
+            // The user stops the join here: the future is dropped while the proof is awaited.
+        }
+        assert_eq!(sent_claims(&fixture), 1);
+        let records = locallog::read(&fixture.home.file("claims.jsonl")).unwrap();
+        assert_eq!(records.len(), 1, "the accepted response is recorded");
+        assert_eq!(records[0].status, Some(200));
+        assert!(
+            matches!(
+                serde_json::from_slice::<Response>(&records[0].response().unwrap()),
+                Ok(Response::Accepted { .. })
+            ),
+            "the accepted response is recorded"
+        );
+        assert!(!DeviceConfig::load(&fixture.home).unwrap().verified_send);
+        // The next join asks, and its line says that a send happened.
+        let needed = join_json_first_send(&fixture, None, None)
+            .await
+            .unwrap_err()
+            .downcast::<ApprovalNeeded>()
+            .expect("typed error");
+        assert!(
+            !needed.steps[0].contains("Nothing was sent yet"),
+            "{:?}",
+            needed.steps
+        );
+        assert_eq!(sent_claims(&fixture), 1, "nothing more was sent");
+    }
+
+    #[tokio::test]
+    async fn a_claim_history_that_does_not_read_is_not_nothing_sent() {
+        let fixture = first_send_pending(None).await;
+        let log = fixture.home.file("claims.jsonl");
+        let ask = || async {
+            join_json_first_send(&fixture, None, None)
+                .await
+                .unwrap_err()
+                .downcast::<ApprovalNeeded>()
+                .expect("typed error")
+        };
+        // Only a damaged record: the question stays, and the line does not say nothing was sent.
+        std::fs::write(&log, b"{not a record\n").unwrap();
+        let needed = ask().await;
+        assert!(
+            !needed.steps[0].contains("Nothing was sent yet"),
+            "{:?}",
+            needed.steps
+        );
+        // A history that cannot be read at all (a folder in place of the file): the same.
+        std::fs::remove_file(&log).unwrap();
+        std::fs::create_dir(&log).unwrap();
+        let needed = ask().await;
+        assert!(
+            !needed.steps[0].contains("Nothing was sent yet"),
+            "{:?}",
+            needed.steps
+        );
+        assert_eq!(sent_claims(&fixture), 0);
+        // No file: nothing was sent.
+        std::fs::remove_dir(&log).unwrap();
+        assert!(ask().await.steps[0].contains("Nothing was sent yet"));
+    }
+
+    #[tokio::test]
+    async fn a_given_hash_that_differs_from_the_signed_manifest_ignores_the_saved_approval() {
+        let fixture = first_send_pending(Some(ManifestHash::of(b"x\n"))).await;
+        let signed = fixture.home.signed_manifest().unwrap().hash().clone();
+        // The saved approval is for the manifest that is signed now: nothing is left to ask.
+        let mut config = DeviceConfig::load(&fixture.home).unwrap();
+        config.join_approval.as_mut().unwrap().manifest = Some(signed.clone());
+        config.save(&fixture.home).unwrap();
+        // The call names another manifest (an old or a wrong hash): the saved approval is not used.
+        let other = ManifestHash::of(b"another manifest\n");
+        let error = join_json_first_send(&fixture, None, Some(other))
+            .await
+            .unwrap_err();
+        let needed = error.downcast_ref::<ApprovalNeeded>().expect("typed error");
+        assert_eq!(needed.identity.manifest, signed);
+        assert!(
+            needed.steps[0].contains("hash that you gave differs from the signed manifest")
+                && !needed.steps[0].contains("You signed it after"),
+            "{:?}",
+            needed.steps
+        );
+        assert_eq!(sent_claims(&fixture), 0, "nothing was sent");
+        assert_eq!(
+            DeviceConfig::load(&fixture.home)
+                .unwrap()
+                .join_approval
+                .unwrap()
+                .manifest,
+            Some(signed.clone()),
+            "asking changes nothing"
+        );
+        // The hash of the signed manifest, or no hash, goes on with the saved approval.
+        let code = join_json_first_send(&fixture, None, Some(signed))
+            .await
+            .unwrap();
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert_eq!(sent_claims(&fixture), 1);
+    }
+
+    #[tokio::test]
+    async fn a_device_that_already_sent_claims_is_asked_only_when_none_was_accepted() {
+        let fixture = first_send_pending(None).await;
+        let ask = || async {
+            join_json_first_send(&fixture, None, None)
+                .await
+                .unwrap_err()
+                .downcast::<ApprovalNeeded>()
+                .expect("typed error")
+        };
+        // No claim history: the line says that nothing was sent.
+        let needed = ask().await;
+        assert!(
+            needed.steps[0].contains("Nothing was sent yet"),
+            "{:?}",
+            needed.steps
+        );
+        assert!(!DeviceConfig::load(&fixture.home).unwrap().verified_send);
+        // A send that failed left a record: the line does not say that nothing was sent.
+        locallog::append(
+            &fixture.home.file("claims.jsonl"),
+            b"sent",
+            b"upstream unavailable",
+        )
+        .unwrap();
+        let needed = ask().await;
+        assert!(
+            !needed.steps[0].contains("nothing was sent")
+                && !needed.steps[0].contains("Nothing was sent"),
+            "{:?}",
+            needed.steps
+        );
+        assert_eq!(sent_claims(&fixture), 0);
+        // The confirmed send is accepted: from then on nothing asks again.
+        let signed = fixture.home.signed_manifest().unwrap().hash().clone();
+        let code = join_json_first_send(&fixture, None, Some(signed))
+            .await
+            .unwrap();
+        assert_eq!(code, ExitCode::SUCCESS);
+        let asked_again = json_out::scope(
+            json_out::Json::observed(json_out::Answers::default(), |_| {}),
+            first_send_consent(&fixture.home),
+        )
+        .await
+        .unwrap();
+        assert!(asked_again, "an accepted claim leaves nothing to ask");
+        assert!(
+            DeviceConfig::load(&fixture.home).unwrap().verified_send,
+            "the accepted response passed the checkpoint check"
+        );
+        // A hash of another manifest still asks.
+        let other = ManifestHash::of(b"another manifest\n");
+        let answers = join_json_answers(None, &[], Some(other)).unwrap();
+        let error = json_out::scope(
+            json_out::Json::observed(answers, |_| {}),
+            first_send_consent(&fixture.home),
+        )
+        .await
+        .unwrap_err();
+        assert!(error.is::<ApprovalNeeded>(), "{error:#}");
+    }
+
+    #[tokio::test]
+    async fn an_accepted_check_spends_the_approval_of_the_first_send() {
+        // Step 5 is done: the first send is what is left, and a plain `check` sends it.
+        let sent = first_send_pending(Some(ManifestHash::of(b"x\n"))).await;
+        assert!(
+            DeviceConfig::load(&sent.home)
+                .unwrap()
+                .join_approval
+                .is_some()
+        );
+        let outcome = check_run(&sent.home, false, &executable(), false)
+            .await
+            .unwrap();
+        assert!(matches!(outcome, claim::Outcome::Accepted { .. }));
+        assert!(
+            DeviceConfig::load(&sent.home)
+                .unwrap()
+                .join_approval
+                .is_none(),
+            "the approval is spent when the first claim is accepted"
+        );
+        assert!(
+            DeviceConfig::load(&sent.home).unwrap().verified_send,
+            "the verified send is marked in the same write"
+        );
+        // Step 5 has not run: its approval is still what the owner approved, and a check keeps it.
+        let waiting = first_send_pending(Some(ManifestHash::of(b"x\n"))).await;
+        let mut config = DeviceConfig::load(&waiting.home).unwrap();
+        config.setup_answered = false;
+        config.save(&waiting.home).unwrap();
+        let outcome = check_run(&waiting.home, false, &executable(), false)
+            .await
+            .unwrap();
+        assert!(matches!(outcome, claim::Outcome::Accepted { .. }));
+        assert!(
+            DeviceConfig::load(&waiting.home)
+                .unwrap()
+                .join_approval
+                .is_some(),
+            "a check before step 5 keeps the approval for step 5"
+        );
+        assert!(DeviceConfig::load(&waiting.home).unwrap().verified_send);
+    }
+
+    #[test]
+    fn a_stored_manifest_that_disagrees_with_the_enrolment_stops_a_waiting_join() {
+        let company = Company::new();
+        let witness = Witness::new();
+        let toml = witnessed_manifest(&witness);
+        let dir = tempfile::tempdir().unwrap();
+        let home = enrolled_home_with(dir.path(), "", &company, &toml);
+        let waited = home.enrolment().unwrap();
+        require_same_registration(&home, &waited).unwrap();
+        // An `accept` stopped after it wrote manifest.toml and before it wrote enrolment.json.
+        home.write("manifest.toml", with_password_rule(&toml).as_bytes())
+            .unwrap();
+        let error = require_same_registration(&home, &waited).unwrap_err();
+        assert!(format!("{error:#}").contains("disagree"), "{error:#}");
+    }
+
+    /// The state that a `check` saved while a poll was on the network: a newer checkpoint, and
+    /// the status Approved.
+    fn save_newer_state(home: &Home, checkpoint: &str) {
+        let lock = home_lock::exclusive(&home.0).expect("the poll holds no home lock");
+        home.write(LOG_CHECKPOINT, checkpoint.as_bytes()).unwrap();
+        let mut enrolment = home.enrolment().unwrap();
+        enrolment.last_status = Some(DeviceStatus::Approved);
+        home.write(
+            "enrolment.json",
+            &serde_json::to_vec_pretty(&enrolment).unwrap(),
+        )
+        .unwrap();
+        drop(lock);
+    }
+
+    /// Polls once while `save_newer_state` runs on the network wait of the first status answer.
+    /// The first poll learns `first`; every later poll learns that the device is approved, with
+    /// the checkpoint `approved`. Gives the result, the gateway and the home.
+    async fn poll_that_meets_newer_state(
+        first_status: &'static str,
+        first_checkpoint: impl FnOnce(&Company, &Witness, &[Entry]) -> Option<String>,
+    ) -> (
+        std::result::Result<ApprovalProgress, WaitError>,
+        FakeGateway,
+        Home,
+        (String, String),
+        tempfile::TempDir,
+    ) {
+        let company = Company::new();
+        let witness = Witness::new();
+        let toml = witnessed_manifest(&witness);
+        let dir = tempfile::tempdir().unwrap();
+        let home = enrolled_home_with(dir.path(), "", &company, &toml);
+        let (manifest, mut enrolment, entries, _, approved) =
+            approval_fixture(&home, &company, &witness);
+        let first =
+            first_checkpoint(&company, &witness, &entries).unwrap_or_else(|| approved.clone());
+        let log_key = company.log.vkey();
+        let (later, first_mine) = (
+            my_entries_response(&approved, &entries, 3),
+            my_entries_response(&first, &entries, 3),
+        );
+        let gateway = FakeGateway::start_with({
+            let approved = approved.clone();
+            move |line, nth| match line {
+                "GET /v1/log/key" => Reply::new(200, format!("{log_key}\n")),
+                "GET /v1/log/checkpoint" => Reply::new(200, approved.clone()),
+                "POST /v1/nonce" => {
+                    Reply::new(200, json!({"nonce":format!("poll-{nth}")}).to_string())
+                }
+                // The first answer comes late: the poll is on the network meanwhile.
+                "POST /v1/device/status" if nth == 0 => {
+                    Reply::new(200, json!({"state": first_status}).to_string())
+                        .delayed(Duration::from_millis(700))
+                }
+                "POST /v1/device/status" => {
+                    Reply::new(200, json!({"state":"approved"}).to_string())
+                }
+                "POST /v1/log/mine" if nth == 0 => Reply::new(200, first_mine.clone()),
+                "POST /v1/log/mine" => Reply::new(200, later.clone()),
+                _ => {
+                    let (status, body) = serve_log(&entries, line).unwrap_or_else(not_found);
+                    Reply::new(status, body)
+                }
+            }
+        })
+        .await;
+        put_gateway_in_enrolment(&home, &mut enrolment, &gateway.url);
+        home_lock::set_wait_for_tests(Duration::from_secs(10));
+        let http = http_client().unwrap();
+        let lease = home_lock::Lease::new(&home.0, home_lock::writer(&home.0).await.unwrap());
+        let polled = Home(home.0.clone());
+        let poll = home_lock::scoped(lease, poll_approval(&http, &polled, &enrolment, &manifest));
+        tokio::pin!(poll);
+        let check = async {
+            while !gateway
+                .requests()
+                .iter()
+                .any(|line| line == "POST /v1/device/status")
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            // The poll is on the network. A check saves newer state, as it would between two polls.
+            save_newer_state(&home, &approved);
+        };
+        let ended = tokio::select! {
+            ended = &mut poll => panic!("the poll ended before the check saved: {ended:?}"),
+            () = check => poll.await,
+        };
+        (ended, gateway, home, (approved, first), dir)
+    }
+
+    fn status_polls(gateway: &FakeGateway) -> usize {
+        gateway
+            .requests()
+            .iter()
+            .filter(|line| *line == "POST /v1/device/status")
+            .count()
+    }
+
+    #[tokio::test]
+    async fn a_poll_that_met_a_newer_status_drops_its_pending_and_polls_again() {
+        let (ended, gateway, home, _, _dir) =
+            poll_that_meets_newer_state("pending", |_, _, _| None).await;
+        // The first poll learned Pending. A check had saved Approved meanwhile: Pending is not
+        // written over it, and the poll runs again and ends with the newer state.
+        assert!(matches!(ended, Ok(ApprovalProgress::Approved)), "{ended:?}");
+        assert_eq!(status_polls(&gateway), 2);
+        assert_eq!(
+            home.enrolment().unwrap().last_status,
+            Some(DeviceStatus::Approved)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_poll_that_met_a_newer_checkpoint_drops_its_older_one_and_polls_again() {
+        // The first poll is approved with a checkpoint that is older than the one a check saved
+        // meanwhile (the same log, an earlier witness time).
+        let (ended, gateway, home, (approved, older), _dir) =
+            poll_that_meets_newer_state("approved", |company, witness, entries| {
+                let mut older = company.sign(&checkpoint_of(company.log.origin(), entries, 3));
+                let now = u64::try_from(time::OffsetDateTime::now_utc().unix_timestamp()).unwrap();
+                witness.cosign(&mut older, now - 60);
+                Some(older.to_string())
+            })
+            .await;
+        assert_ne!(older, approved, "the first poll holds another checkpoint");
+        assert!(matches!(ended, Ok(ApprovalProgress::Approved)), "{ended:?}");
+        assert_eq!(status_polls(&gateway), 2, "the first result was dropped");
+        assert_eq!(
+            home.read_text(LOG_CHECKPOINT).unwrap().as_deref(),
+            Some(approved.as_str()),
+            "the newer checkpoint is not replaced by an older one"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_scan_result_is_dropped_when_the_folders_changed_while_it_ran() {
+        let company = Company::new();
+        let witness = Witness::new();
+        let toml = witnessed_manifest(&witness);
+        let dir = tempfile::tempdir().unwrap();
+        let home_path = dir.path().join("client");
+        std::fs::create_dir_all(&home_path).unwrap();
+        let home = enrolled_home_with(&home_path, "", &company, &toml);
+        let manifest = Manifest::parse(toml.as_bytes()).unwrap();
+        let enrolment = home.enrolment().unwrap();
+        home_lock::set_wait_for_tests(Duration::from_secs(10));
+        let scan = checks::repos::RepoScan {
+            scanned_at: time::OffsetDateTime::now_utc().unix_timestamp(),
+            managed_repos_outside: 0,
+            managed_repos_total: 1,
+            outside_paths: Vec::new(),
+            managed_paths: Some(vec![PathBuf::from("/example/work/one")]),
+            partial: false,
+            access_denied: false,
+            causes: Vec::new(),
+        };
+        let lease = home_lock::Lease::new(&home.0, home_lock::writer(&home.0).await.unwrap());
+        home_lock::scoped(lease, async {
+            home_lock::set_down();
+            // The scan starts from these folders.
+            let started = ScanStart::read(&home);
+            // Another command adds a folder while the scan runs.
+            let mut config = DeviceConfig::load(&home).unwrap();
+            config.folders.push(PathBuf::from("/example/other"));
+            config.save(&home).unwrap();
+            let stored = store_scan(&home, &enrolment, &manifest, Some(&scan), &started)
+                .await
+                .unwrap();
+            assert!(!stored, "the result is older than the folders");
+            assert!(!home.file("repo-scan.json").exists(), "nothing was stored");
+            // From the folders of now, the result is stored.
+            let started = ScanStart::read(&home);
+            let stored = store_scan(&home, &enrolment, &manifest, Some(&scan), &started)
+                .await
+                .unwrap();
+            assert!(stored);
+            assert!(home.file("repo-scan.json").is_file());
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_scan_written_in_the_same_second_is_not_replaced() {
+        let company = Company::new();
+        let witness = Witness::new();
+        let toml = witnessed_manifest(&witness);
+        let dir = tempfile::tempdir().unwrap();
+        let home_path = dir.path().join("client");
+        std::fs::create_dir_all(&home_path).unwrap();
+        let home = enrolled_home_with(&home_path, "", &company, &toml);
+        let manifest = Manifest::parse(toml.as_bytes()).unwrap();
+        let enrolment = home.enrolment().unwrap();
+        home_lock::set_wait_for_tests(Duration::from_secs(10));
+        let at = time::OffsetDateTime::now_utc().unix_timestamp();
+        let scan = |total: i32| checks::repos::RepoScan {
+            scanned_at: at,
+            managed_repos_outside: 0,
+            managed_repos_total: total,
+            outside_paths: Vec::new(),
+            managed_paths: Some(Vec::new()),
+            partial: false,
+            access_denied: false,
+            causes: Vec::new(),
+        };
+        checks::repos::store(&home.0, &scan(1)).unwrap();
+        let lease = home_lock::Lease::new(&home.0, home_lock::writer(&home.0).await.unwrap());
+        home_lock::scoped(lease, async {
+            home_lock::set_down();
+            let started = ScanStart::read(&home);
+            // A `check` stores another result in the same second while the scan runs.
+            checks::repos::store(&home.0, &scan(2)).unwrap();
+            let stored = store_scan(&home, &enrolment, &manifest, Some(&scan(3)), &started)
+                .await
+                .unwrap();
+            assert!(
+                !stored,
+                "the result of the scan is older than what is stored"
+            );
+            assert_eq!(
+                checks::repos::load_attempt(&home.0)
+                    .unwrap()
+                    .unwrap()
+                    .managed_repos_total,
+                2,
+                "the stored scan stays"
+            );
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_poll_that_meets_newer_state_every_time_stops_after_five_polls_again() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        let company = Company::new();
+        let witness = Witness::new();
+        let toml = witnessed_manifest(&witness);
+        let dir = tempfile::tempdir().unwrap();
+        let home = enrolled_home_with(dir.path(), "", &company, &toml);
+        let (manifest, mut enrolment, _, _, _) = approval_fixture(&home, &company, &witness);
+        let other_command = std::sync::Arc::new(AtomicBool::new(true));
+        let answers = std::sync::Arc::new(AtomicUsize::new(0));
+        let gateway = FakeGateway::start_with({
+            let home = Home(home.0.clone());
+            let (other_command, answers) = (other_command.clone(), answers.clone());
+            move |line, nth| match line {
+                "POST /v1/nonce" => crate::fake_gateway::Reply::new(
+                    200,
+                    json!({"nonce":format!("n-{nth}")}).to_string(),
+                ),
+                "POST /v1/device/status" => {
+                    // Another command saves a different status during every poll.
+                    if other_command.load(Ordering::SeqCst) {
+                        let status = if answers.fetch_add(1, Ordering::SeqCst) % 2 == 0 {
+                            DeviceStatus::Approved
+                        } else {
+                            DeviceStatus::Revoked
+                        };
+                        let mut enrolment = home.enrolment().unwrap();
+                        enrolment.last_status = Some(status);
+                        home.write(
+                            "enrolment.json",
+                            &serde_json::to_vec_pretty(&enrolment).unwrap(),
+                        )
+                        .unwrap();
+                    }
+                    crate::fake_gateway::Reply::new(200, json!({"state":"pending"}).to_string())
+                }
+                _ => crate::fake_gateway::Reply::new(404, "{}"),
+            }
+        })
+        .await;
+        put_gateway_in_enrolment(&home, &mut enrolment, &gateway.url);
+        home_lock::set_wait_for_tests(Duration::from_secs(10));
+        let http = http_client().unwrap();
+        let lease = home_lock::Lease::new(&home.0, home_lock::writer(&home.0).await.unwrap());
+        let polled = Home(home.0.clone());
+        let ended =
+            home_lock::scoped(lease, poll_approval(&http, &polled, &enrolment, &manifest)).await;
+        let Err(WaitError::Fatal(error)) = ended else {
+            panic!("the poll must stop with an error: {ended:?}");
+        };
+        assert!(format!("{error:#}").contains("Run join again"), "{error:#}");
+        assert_eq!(status_polls(&gateway), 1 + MAX_IMMEDIATE_REPOLLS);
+        // The home is as the other command left it, and a new join polls from it.
+        other_command.store(false, Ordering::SeqCst);
+        let lease = home_lock::Lease::new(&home.0, home_lock::writer(&home.0).await.unwrap());
+        let resumed =
+            home_lock::scoped(lease, poll_approval(&http, &polled, &enrolment, &manifest)).await;
+        assert!(
+            matches!(resumed, Ok(ApprovalProgress::Pending)),
+            "{resumed:?}"
+        );
+        assert_eq!(
+            home.enrolment().unwrap().last_status,
+            Some(DeviceStatus::Pending)
+        );
+    }
+
+    /// A first poll that ends for good (a reply that is no answer, or an alarm of the log)
+    /// ends the join at once, after a new enrolment as after a resume: no waiting status reaches an app before the error.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_first_poll_that_ends_for_good_shows_no_waiting_status() {
+        for (alarm, origin) in [
+            (false, JoinOrigin::Resumed),
+            (true, JoinOrigin::Resumed),
+            (false, JoinOrigin::Enrolled),
+            (true, JoinOrigin::Enrolled),
+        ] {
+            let company = Company::new();
+            let witness = Witness::new();
+            let toml = witnessed_manifest(&witness);
+            let dir = tempfile::tempdir().unwrap();
+            let home = enrolled_home_with(dir.path(), "", &company, &toml);
+            let (manifest, mut enrolment, entries, _, approved_checkpoint) =
+                approval_fixture(&home, &company, &witness);
+            let entries_for_log = entries.clone();
+            let log_key = company.log.vkey();
+            // The private entries do not match the checkpoint: the check raises the alarm.
+            let mut tampered = entries.clone();
+            tampered[1].data = json!({ "commitment": "tampered" });
+            let tampered = my_entries_response(&approved_checkpoint, &tampered, 3);
+            let gateway = FakeGateway::start(move |line, nth| match line {
+                "GET /v1/log/key" => (200, format!("{log_key}\n")),
+                "GET /v1/log/checkpoint" => (200, approved_checkpoint.clone()),
+                "POST /v1/nonce" if !alarm => (200, "not json".into()),
+                "POST /v1/nonce" => (200, json!({"nonce":format!("ended-{nth}")}).to_string()),
+                "POST /v1/device/status" => (200, json!({"state":"approved"}).to_string()),
+                "POST /v1/log/mine" => (200, tampered.clone()),
+                _ => serve_log(&entries_for_log, line).unwrap_or_else(not_found),
+            })
+            .await;
+            put_gateway_in_enrolment(&home, &mut enrolment, &gateway.url);
+            let steps = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let seen = steps.clone();
+            let http = http_client().unwrap();
+            let result = json_out::scope(
+                json_out::Json::observed(json_out::Answers::default(), move |step| {
+                    seen.lock().unwrap().push(step)
+                }),
+                wait_after_join(
+                    &http,
+                    &home,
+                    &enrolment,
+                    &manifest,
+                    JoinOptions {
+                        insecure_dev: true,
+                        executable: &std::env::current_exe().unwrap(),
+                        no_wait: false,
+                        poll_interval: Duration::from_millis(1),
+                    },
+                    true,
+                    origin,
+                ),
+            )
+            .await;
+            let seen = steps.lock().unwrap();
+            assert!(
+                seen.iter().any(|step| step.step == 4),
+                "step 4 opened: {seen:?}"
+            );
+            assert!(
+                !seen
+                    .iter()
+                    .any(|step| step.state == json_out::StepState::Waiting),
+                "alarm={alarm} {origin:?}: no waiting status before the end: {seen:?}"
+            );
+            assert!(
+                result.is_err() || result.as_ref().is_ok_and(|code| *code != ExitCode::SUCCESS),
+                "alarm={alarm} {origin:?}: {result:?}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_job_that_changed_under_the_schedule_lock_gives_plan_changed_not_setup_failed() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home(dir.path().join("client"));
+        std::fs::create_dir_all(&home.0).unwrap();
+        let stop = device_config::StoppedJob {
+            id: "org.open-pact.report.0123456789abcdef".into(),
+            identity: Some("registration-a".into()),
+            system: false,
+        };
+        let choices = SetupChoices {
+            auto_send: false,
+            run_as: device_config::RunAs::User,
+            folders: Vec::new(),
+            stop: Some(stop),
+        };
+        // The read under the claim lock finds the approved job. Another process registers it
+        // again before the removal reads it under the schedule lock.
+        let _jobs = schedule::FakeJobs::always(schedule::fake_user_job(Some("registration-a")));
+        let _identity = schedule::FakeIdentity::now(Some("registration-b"));
+        let error = apply_setup(&home, choices, &std::env::current_exe().unwrap())
+            .await
+            .unwrap_err();
+        // `setup_device` turns this typed error into the list that is true now.
+        assert!(error.is::<JobChanged>(), "{error:#}");
+        assert!(!error.is::<SetupFailed>(), "{error:#}");
+        assert!(!DeviceConfig::load(&home).unwrap().setup_answered);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_join_that_waits_for_it_gives_the_home_lock_to_every_other_writer() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let company = Company::new();
+        let witness = Witness::new();
+        let toml = witnessed_manifest(&witness);
+        let dir = tempfile::tempdir().unwrap();
+        let home = enrolled_home_with(dir.path(), "", &company, &toml);
+        let (manifest, mut enrolment, entries, _, approved_checkpoint) =
+            approval_fixture(&home, &company, &witness);
+        let entries_for_log = entries.clone();
+        let log_key = company.log.vkey();
+        let polls = std::sync::Arc::new(AtomicUsize::new(0));
+        let counted = polls.clone();
+        let mine = my_entries_response(&approved_checkpoint, &entries, 3);
+        let gateway = FakeGateway::start(move |line, nth| match line {
+            "GET /v1/log/key" => (200, format!("{log_key}\n")),
+            "GET /v1/log/checkpoint" => (200, approved_checkpoint.clone()),
+            "POST /v1/nonce" => (200, json!({"nonce":format!("wait-{nth}")}).to_string()),
+            // The first poll finds the device pending, every later one finds it approved.
+            "POST /v1/device/status" => {
+                let state = if counted.fetch_add(1, Ordering::SeqCst) == 0 {
+                    "pending"
+                } else {
+                    "approved"
+                };
+                (200, json!({"state": state}).to_string())
+            }
+            "POST /v1/log/mine" => (200, mine.clone()),
+            _ => serve_log(&entries_for_log, line).unwrap_or_else(not_found),
+        })
+        .await;
+        put_gateway_in_enrolment(&home, &mut enrolment, &gateway.url);
+        home_lock::set_wait_for_tests(Duration::from_secs(10));
+        let http = http_client().unwrap();
+        let program = std::env::current_exe().unwrap();
+        let lease = home_lock::Lease::new(&home.0, home_lock::writer(&home.0).await.unwrap());
+        let join = home_lock::scoped(
+            lease,
+            wait_after_join(
+                &http,
+                &home,
+                &enrolment,
+                &manifest,
+                JoinOptions {
+                    insecure_dev: true,
+                    executable: &program,
+                    no_wait: false,
+                    poll_interval: Duration::from_millis(150),
+                },
+                false,
+                JoinOrigin::Resumed,
+            ),
+        );
+        tokio::pin!(join);
+        // The first poll found the device pending and stored that, before the other command comes.
+        tokio::select! {
+            _ = &mut join => panic!("the join waits for IT"),
+            () = async {
+                while home.enrolment().unwrap().last_status != Some(DeviceStatus::Pending) {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            } => {}
+        }
+        // Another command of the same user: it gets the lock while the join waits for IT.
+        let other = async {
+            let started = std::time::Instant::now();
+            loop {
+                if let Some(lock) = home_lock::tick(&home.0).unwrap() {
+                    return (lock, started.elapsed());
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        let (lock, took) = tokio::select! {
+            _ = &mut join => panic!("the join waits for IT"),
+            got = other => got,
+        };
+        assert!(took < Duration::from_secs(2), "{took:?}");
+        // The other command holds the lock: the join does not fail. A poll that is on the
+        // network needs no lock, and its write waits for the lock. The second poll finds the
+        // device approved: that is not written while the other command holds the lock, and the
+        // join does not go on.
+        tokio::select! {
+            _ = &mut join => panic!("the join must wait for the lock of the other command"),
+            () = async {
+                while polls.load(Ordering::SeqCst) < 2 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            } => {}
+            () = tokio::time::sleep(Duration::from_secs(5)) => {
+                panic!("a second poll must run while the other command holds the lock")
+            }
+        }
+        // The second poll found the device approved. Its write waits for the lock.
+        assert_eq!(
+            home.enrolment().unwrap().last_status,
+            Some(DeviceStatus::Pending),
+            "the write of the poll waits for the lock"
+        );
+        tokio::select! {
+            _ = &mut join => panic!("the join must wait for the lock of the other command"),
+            () = tokio::time::sleep(Duration::from_millis(300)) => {}
+        }
+        let held = polls.load(Ordering::SeqCst);
+        tokio::select! {
+            _ = &mut join => panic!("the join must wait for the lock of the other command"),
+            () = tokio::time::sleep(Duration::from_millis(600)) => {}
+        }
+        assert_eq!(
+            polls.load(Ordering::SeqCst),
+            held,
+            "no new poll while another command holds the lock"
+        );
+        drop(lock);
+        // The lock is free again: the write of the poll goes through and the join ends.
+        let code = tokio::time::timeout(Duration::from_secs(10), &mut join)
+            .await
+            .expect("the join ends when the lock is free")
+            .unwrap();
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert_eq!(
+            home.enrolment().unwrap().last_status,
+            Some(DeviceStatus::Approved),
+            "the deferred write was done"
+        );
+    }
+
+    #[test]
+    fn a_join_that_waited_goes_on_only_for_the_device_that_waited() {
+        let company = Company::new();
+        let witness = Witness::new();
+        let toml = witnessed_manifest(&witness);
+        let dir = tempfile::tempdir().unwrap();
+        let home = enrolled_home_with(dir.path(), "", &company, &toml);
+        let waited = home.enrolment().unwrap();
+        require_same_registration(&home, &waited).unwrap();
+        // The device enrolled again with another key while the join waited.
+        let mut other = waited.clone();
+        other.device = Pseudonym::of(&PublicKey::from(&dev_key::generate()));
+        home.write("enrolment.json", &serde_json::to_vec(&other).unwrap())
+            .unwrap();
+        let error = require_same_registration(&home, &waited).unwrap_err();
+        assert!(format!("{error:#}").contains("enrolled again"), "{error:#}");
+        // An uninstall removed it.
+        std::fs::remove_file(home.file("enrolment.json")).unwrap();
+        let error = require_same_registration(&home, &waited).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("not enrolled anymore"),
+            "{error:#}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_manifest_that_accept_signed_during_the_wait_ends_the_join_and_writes_nothing() {
+        let company = Company::new();
+        let witness = Witness::new();
+        let toml = witnessed_manifest(&witness);
+        let new_toml = with_password_rule(&toml);
+        let new = Manifest::parse(new_toml.as_bytes()).unwrap();
+        let published = Company::published(&new_toml, &company.key);
+        let dir = tempfile::tempdir().unwrap();
+        let home = enrolled_home_with(dir.path(), "", &company, &toml);
+        dev_key::save(&dir.path().join("owner-dev.pem"), &dev_key::generate()).unwrap();
+        let (manifest, mut enrolment, entries, _, approved_checkpoint) =
+            approval_fixture(&home, &company, &witness);
+        let reply =
+            json!({"status":"accepted","state":"approved","manifest": new.hash()}).to_string();
+        let entries_for_log = entries.clone();
+        let log_key = company.log.vkey();
+        let gateway = FakeGateway::start(move |line, nth| match line {
+            "GET /v1/manifest" => (200, published.clone()),
+            "GET /v1/log/key" => (200, format!("{log_key}\n")),
+            "GET /v1/log/checkpoint" => (200, approved_checkpoint.clone()),
+            "POST /v1/nonce" => (200, json!({"nonce":format!("changed-{nth}")}).to_string()),
+            "POST /v1/device/accept" => (200, reply.clone()),
+            "POST /v1/device/status" => (200, json!({"state":"pending"}).to_string()),
+            _ => serve_log(&entries_for_log, line).unwrap_or_else(not_found),
+        })
+        .await;
+        put_gateway_in_enrolment(&home, &mut enrolment, &gateway.url);
+        // The owner approved the list for the manifest they signed.
+        save_approval(&home, false, &[]);
+        home_lock::set_wait_for_tests(Duration::from_secs(10));
+        let http = http_client().unwrap();
+        let program = std::env::current_exe().unwrap();
+        let lease = home_lock::Lease::new(&home.0, home_lock::writer(&home.0).await.unwrap());
+        let join = json_out::scope(
+            json_out::Json::observed(json_out::Answers::default(), |_| {}),
+            home_lock::scoped(
+                lease,
+                wait_after_join(
+                    &http,
+                    &home,
+                    &enrolment,
+                    &manifest,
+                    JoinOptions {
+                        insecure_dev: true,
+                        executable: &program,
+                        no_wait: false,
+                        poll_interval: Duration::from_millis(100),
+                    },
+                    true,
+                    JoinOrigin::Resumed,
+                ),
+            ),
+        );
+        tokio::pin!(join);
+        // While the join waits, the real `accept` signs the other manifest: manifest.toml and
+        // the enrolment name it now. The saved approval is for the old one.
+        let signed = std::sync::Mutex::new(None);
+        let accept = async {
+            let lock = home_lock::writer(&home.0).await.unwrap();
+            let code = accept(&home, true, false, &program).await.unwrap();
+            assert_eq!(code, ExitCode::SUCCESS);
+            drop(lock);
+            *signed.lock().unwrap() = Some(listing(dir.path()));
+            std::future::pending::<()>().await
+        };
+        let outcome = tokio::select! {
+            outcome = &mut join => outcome,
+            () = accept => unreachable!(),
+            () = tokio::time::sleep(Duration::from_secs(20)) => panic!("the join did not end"),
+        };
+        // The next poll finds another signed manifest: it writes nothing, and the join ends.
+        let error = outcome.expect_err("the join stops at its next write");
+        assert!(
+            format!("{error:#}").contains("manifest this device signed changed"),
+            "{error:#}"
+        );
+        assert_eq!(&home.enrolment().unwrap().manifest, new.hash());
+        assert_eq!(
+            Some(listing(dir.path())),
+            signed.lock().unwrap().take(),
+            "the join wrote nothing after accept"
+        );
+        // The next join reads the manifest that was signed, and step 5 asks the owner again:
+        // the saved approval is for the other manifest.
+        let error = json_out::scope(
+            json_out::Json::observed(json_out::Answers::default(), |_| {}),
+            setup_device(&home, false, &program),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            error.is::<ApprovalNeeded>() || error.is::<PlanChanged>(),
+            "{error:#}"
+        );
+        assert!(!DeviceConfig::load(&home).unwrap().setup_answered);
+    }
+
+    #[tokio::test]
+    async fn an_uninstall_during_the_network_poll_gets_the_lock_and_the_poll_ends_clearly() {
+        let company = Company::new();
+        let witness = Witness::new();
+        let toml = witnessed_manifest(&witness);
+        let dir = tempfile::tempdir().unwrap();
+        let home = enrolled_home_with(dir.path(), "", &company, &toml);
+        let (manifest, mut enrolment, _, _, _) = approval_fixture(&home, &company, &witness);
+        let gateway = FakeGateway::start_with(|line, nth| match line {
+            "POST /v1/nonce" => crate::fake_gateway::Reply::new(
+                200,
+                json!({"nonce":format!("n-{nth}")}).to_string(),
+            ),
+            // The answer comes late: the poll is on the network meanwhile.
+            "POST /v1/device/status" => {
+                crate::fake_gateway::Reply::new(200, json!({"state":"pending"}).to_string())
+                    .delayed(Duration::from_millis(800))
+            }
+            _ => crate::fake_gateway::Reply::new(404, "{}"),
+        })
+        .await;
+        put_gateway_in_enrolment(&home, &mut enrolment, &gateway.url);
+        home_lock::set_wait_for_tests(Duration::from_secs(10));
+        let http = http_client().unwrap();
+        let lease = home_lock::Lease::new(&home.0, home_lock::writer(&home.0).await.unwrap());
+        let poll = home_lock::scoped(lease, poll_approval(&http, &home, &enrolment, &manifest));
+        tokio::pin!(poll);
+        let uninstall = async {
+            while !gateway
+                .requests()
+                .iter()
+                .any(|line| line == "POST /v1/device/status")
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            // The poll is on the network. The uninstall takes the lock at once, as it would
+            // while the join sleeps between two polls.
+            let lock = home_lock::exclusive(&home.0).expect("the poll holds no home lock");
+            std::fs::remove_file(home.file("enrolment.json")).unwrap();
+            drop(lock);
+        };
+        let ended = tokio::select! {
+            ended = &mut poll => panic!("the poll ended before the uninstall ran: {ended:?}"),
+            () = uninstall => poll.await,
+        };
+        // The answer arrived after the uninstall: nothing is written, and the message is clear.
+        let Err(WaitError::Fatal(error)) = ended else {
+            panic!("the poll must end with the clear error: {ended:?}");
+        };
+        assert!(
+            format!("{error:#}").contains("not enrolled anymore"),
+            "{error:#}"
+        );
+        assert!(!home.file("enrolment.json").exists(), "written again");
+    }
+
+    #[tokio::test]
+    async fn a_scan_that_ends_after_an_uninstall_does_not_make_the_home_again() {
+        let company = Company::new();
+        let witness = Witness::new();
+        let toml = witnessed_manifest(&witness);
+        let dir = tempfile::tempdir().unwrap();
+        let home_path = dir.path().join("client");
+        std::fs::create_dir_all(&home_path).unwrap();
+        let home = enrolled_home_with(&home_path, "", &company, &toml);
+        let manifest = Manifest::parse(toml.as_bytes()).unwrap();
+        let enrolment = home.enrolment().unwrap();
+        home_lock::set_wait_for_tests(Duration::from_secs(10));
+        let program = std::env::current_exe().unwrap();
+        let _jobs = schedule::FakeJobs::always(schedule::fake_no_job());
+        let lease = home_lock::Lease::new(&home.0, home_lock::writer(&home.0).await.unwrap());
+        let scan = checks::repos::RepoScan {
+            scanned_at: time::OffsetDateTime::now_utc().unix_timestamp(),
+            managed_repos_outside: 0,
+            managed_repos_total: 1,
+            outside_paths: Vec::new(),
+            managed_paths: Some(vec![PathBuf::from("/example/work/one")]),
+            partial: false,
+            access_denied: false,
+            causes: Vec::new(),
+        };
+        let started = ScanStart::read(&home);
+        home_lock::scoped(lease, async {
+            // The join waits for IT and its scan still runs: the lock is down.
+            home_lock::set_down();
+            // Another process uninstalls: it gets the lock and removes the home.
+            let plan = uninstall::plan(&home, &program).unwrap();
+            uninstall::run(&home, &plan, &program).await.unwrap();
+            assert!(!home.0.exists(), "the uninstall removed the home");
+            // The scan ends now: its result is dropped, and the join ends with a clear message.
+            let error = store_scan(&home, &enrolment, &manifest, Some(&scan), &started)
+                .await
+                .unwrap_err();
+            assert!(
+                format!("{error:#}").contains("not enrolled anymore"),
+                "{error:#}"
+            );
+            assert!(!home.0.exists(), "the scan made the home again");
+            assert!(!home_lock::is_held(), "the lock is set down again");
+        })
+        .await;
+    }
+
+    /// Every file below `root` with its content: a read of the folder that the test compares.
+    fn listing(root: &Path) -> Vec<(String, Vec<u8>)> {
+        fn walk(root: &Path, path: &Path, found: &mut Vec<(String, Vec<u8>)>) {
+            let mut entries: Vec<_> = std::fs::read_dir(path)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .collect();
+            entries.sort();
+            for path in entries {
+                let name = path.strip_prefix(root).unwrap().display().to_string();
+                if path.is_dir() {
+                    found.push((format!("{name}/"), Vec::new()));
+                    walk(root, &path, found);
+                } else {
+                    found.push((name, std::fs::read(&path).unwrap_or_default()));
+                }
+            }
+        }
+        let mut found = Vec::new();
+        walk(root, root, &mut found);
+        found
+    }
+
+    #[tokio::test]
+    async fn a_command_that_reads_writes_nothing_where_the_vpn_files_are() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home(dir.path().join("client"));
+        // A home that an interrupted VPN install left: a removal that is marked and not finished, a
+        // flat copy and a generation. A command that holds the home lock repairs it; no other one
+        // does, whatever its flags say.
+        std::fs::create_dir_all(home.file("vpn/111-22")).unwrap();
+        std::fs::write(home.file("vpn/111-22/ca.pem"), "ca").unwrap();
+        std::fs::write(home.file("vpn/111-22/vpn-cert.pem"), "certificate").unwrap();
+        std::fs::write(home.file("vpn/current"), "111-22").unwrap();
+        std::fs::write(home.file(VPN_REMOVAL_MARKER), "removing\n").unwrap();
+        std::fs::write(home.file(VPN_FILES[0]), "interrupted flat copy").unwrap();
+        let before = listing(dir.path());
+        let commands = [
+            Command::Check {
+                dry_run: true,
+                timings: false,
+                json: false,
+            },
+            Command::Schedule {
+                command: schedule::Command::Status,
+            },
+            Command::Schedule {
+                command: schedule::Command::On {
+                    system: false,
+                    user: true,
+                    dry_run: true,
+                    user_home: None,
+                },
+            },
+            Command::Schedule {
+                command: schedule::Command::Off { dry_run: true },
+            },
+            Command::Folders {
+                command: FoldersCommand::List,
+            },
+            Command::Log {
+                command: LogCommand::Head,
+            },
+            Command::Log {
+                command: LogCommand::Show,
+            },
+            Command::Uninstall {
+                dry_run: true,
+                yes: false,
+                json: true,
+            },
+        ];
+        for command in commands {
+            assert!(
+                !recovers_vpn_first(&command),
+                "{command:?} must not repair the VPN files"
+            );
+            let _ = run(
+                Invocation {
+                    home: Some(home.0.clone()),
+                    insecure_dev: false,
+                    command: command.clone(),
+                },
+                &executable(),
+            )
+            .await;
+            assert_eq!(
+                listing(dir.path()),
+                before,
+                "{command:?} wrote a file, a marker or a lock file"
+            );
+        }
+    }
+
+    #[test]
+    fn an_older_approval_without_a_manifest_applies_to_no_manifest() {
+        let old: device_config::JoinApproval = serde_json::from_str(
+            r#"{"auto_send":true,"run_as":"user","folders":[],"stops_job":true}"#,
+        )
+        .unwrap();
+        assert_eq!(old.manifest, None);
+        assert_eq!(old.stops_job, None);
+    }
+
+    #[tokio::test]
+    async fn a_failed_job_install_ends_step_5_with_its_code_and_keeps_the_approved_choices() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home(dir.path().to_path_buf());
+        save_approval(&home, true, &["/example/approved"]);
+        // No enrolment, so the job cannot be installed.
+        let error = apply_setup(
+            &home,
+            SetupChoices {
+                auto_send: true,
+                run_as: device_config::RunAs::User,
+                folders: vec![PathBuf::from("/example/approved")],
+                stop: None,
+            },
+            &std::env::current_exe().unwrap(),
+        )
+        .await
+        .unwrap_err();
+        assert!(error.is::<SetupFailed>(), "{error:#}");
+        let (capture, json) = json_capture();
+        json_out::scope(json, async {
+            let _ = json_out::failed_error(&error);
+        })
+        .await;
+        assert_eq!(capture.lines().last().unwrap()["code"], SETUP_FAILED_CODE);
+        let saved = DeviceConfig::load(&home).unwrap();
+        assert!(!saved.setup_answered, "step 5 is not done");
+        assert!(saved.join_approval.is_some(), "the approved choices stay");
+    }
+
+    #[tokio::test]
+    async fn an_old_record_in_json_mode_stops_with_the_remaining_steps_and_changes_nothing() {
+        let fixture = claim_fixture_replying(
+            None,
+            |signed| signed.to_string(),
+            grown_checkpoint,
+            valid_pair,
+            None,
+            None,
+        )
+        .await;
+        let (capture, json) = json_capture();
+        let error = json_out::scope(json, async {
+            let error = setup_device(&fixture.home, false, &std::env::current_exe().unwrap())
+                .await
+                .unwrap_err();
+            let _ = json_out::failed_error(&error);
+            error
+        })
+        .await;
+
+        let needed = error.downcast_ref::<ApprovalNeeded>().expect("typed error");
+        assert!(!needed.steps.is_empty(), "the steps are listed");
+        let lines = capture.lines();
+        assert_eq!(
+            lines.last().unwrap()["code"],
+            APPROVAL_NEEDED_CODE,
+            "{lines:?}"
+        );
+        let saved = DeviceConfig::load(&fixture.home).unwrap();
+        assert!(
+            !saved.setup_answered && !saved.auto_send,
+            "nothing was done"
+        );
+        assert!(
+            !fixture
+                .gateway
+                .posts()
+                .contains(&"POST /v1/claim".to_string()),
+            "no claim"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_old_record_in_json_mode_goes_on_when_the_caller_approved_the_list() {
+        let fixture = claim_fixture_replying(
+            None,
+            |signed| signed.to_string(),
+            grown_checkpoint,
+            valid_pair,
+            None,
+            None,
+        )
+        .await;
+        let answers = json_out::Answers {
+            auto_send: false,
+            approved: json_out::Approval::Flags,
+            ..json_out::Answers::default()
+        };
+
+        let code = json_out::scope(
+            json_out::Json::observed(answers, |_| {}),
+            setup_device(&fixture.home, false, &std::env::current_exe().unwrap()),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(DeviceConfig::load(&fixture.home).unwrap().setup_answered);
+    }
+
+    #[tokio::test]
+    async fn the_approved_list_is_saved_before_the_enrolment_so_a_crash_cannot_lose_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home(dir.path().join("client"));
+        std::fs::create_dir_all(&home.0).unwrap();
+        let enrolment = Enrolment {
+            gateway: "https://gateway.example".into(),
+            manifest: open_pact_core::ManifestHash::of(b"manifest"),
+            device: Pseudonym::of(
+                &DeviceKey::load_or_create(&home.0, true)
+                    .unwrap()
+                    .public_key(),
+            ),
+            salt: "salt".into(),
+            log_entries: None,
+            last_status: None,
+        };
+        // The enrolment file cannot be written: a folder holds its name. The process ends there.
+        std::fs::create_dir(home.file("enrolment.json")).unwrap();
+        let approval = device_config::JoinApproval {
+            manifest: None,
+            auto_send: false,
+            run_as: device_config::RunAs::User,
+            folders: vec![PathBuf::from("/example/approved")],
+            stops_job: None,
+        };
+
+        let outcome = keep_enrolment(&home, approval, &enrolment).await;
+
+        assert!(outcome.is_err(), "the write of the enrolment failed");
+        let saved = DeviceConfig::load(&home).unwrap();
+        assert_eq!(
+            saved.join_approval.expect("the list survived").folders,
+            [PathBuf::from("/example/approved")]
+        );
+    }
+
+    #[tokio::test]
+    async fn an_old_record_without_an_approved_list_asks_once_before_it_does_step_5() {
+        let fixture = claim_fixture_replying(
+            None,
+            |signed| signed.to_string(),
+            grown_checkpoint,
+            valid_pair,
+            None,
+            None,
+        )
+        .await;
+        let asked = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let flags = json_out::Answers {
+            auto_send: false,
+            ..json_out::Answers::default()
+        };
+
+        let code = JOIN_ANSWERS
+            .scope(
+                flags,
+                host::with_host(
+                    counting_host("n\n", &asked),
+                    after_approval(
+                        &fixture.home,
+                        false,
+                        &std::env::current_exe().unwrap(),
+                        true,
+                    ),
+                ),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(code, ExitCode::FAILURE);
+        assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(
+            !DeviceConfig::load(&fixture.home).unwrap().setup_answered,
+            "nothing was done on a no"
+        );
+        assert!(
+            !fixture
+                .gateway
+                .posts()
+                .contains(&"POST /v1/claim".to_string()),
+            "no claim on a no"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_join_refuses_to_sign_a_manifest_that_changed_after_the_owner_read_it() {
+        let (gateway, invitation) = witnessed_join_fixture().await;
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home(dir.path().join("client"));
+        let executable = std::env::current_exe().unwrap();
+        let answers = json_out::Answers {
+            auto_send: true,
+            manifest: Some(ManifestHash::of(b"the manifest that the owner read\n")),
+            ..json_out::Answers::default()
+        };
+
+        let error = json_out::scope(
+            json_out::Json::observed(answers, |_| {}),
+            host::with_host(
+                Host::closed(),
+                join(&home, &invitation, true, true, join_options(&executable)),
+            ),
+        )
+        .await
+        .unwrap_err();
+
+        assert!(
+            format!("{error:#}").contains("changed the manifest after you read it"),
+            "{error:#}"
+        );
+        assert!(
+            error.is::<ManifestChanged>(),
+            "an app maps the refusal to a new review"
+        );
+        assert!(gateway.posts().is_empty(), "nothing was sent");
+        assert!(!home.file("enrolment.json").exists());
+        assert!(!home.file("owner-dev.pem").exists(), "nothing was signed");
+    }
+
+    #[test]
+    fn a_join_that_stops_before_the_approval_lists_the_rest_as_a_later_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home(dir.path().join("client"));
+        let manifest = Manifest::parse(demo_manifest().as_bytes()).unwrap();
+        let current = DeviceConfig::default();
+        let mut inputs = plan_inputs(&home, &manifest, &current, Os::Linux);
+        inputs.waits = false;
+        inputs.finishes = false;
+        let plan = join_plan(&inputs).unwrap();
+        assert_eq!(
+            action_names(&plan),
+            [
+                "\"sign_manifest\"",
+                "\"create_device_key\"",
+                "\"enrol\"",
+                "\"deferred\""
+            ]
+        );
+        let lines: Vec<String> = plan.iter().map(ToString::to_string).collect();
+        assert!(
+            lines[2].contains("does not wait for IT to approve it"),
+            "{}",
+            lines[2]
+        );
+        assert!(
+            lines[3].contains("After IT approves the device, run"),
+            "{}",
+            lines[3]
+        );
+        assert!(lines[3].contains("send the first claim"), "{}", lines[3]);
+        // A run that waits for IT but has no terminal to ask on also leaves the rest for later.
+        inputs.waits = true;
+        let plan = join_plan(&inputs).unwrap();
+        assert!(plan[2].to_string().contains("wait until IT approves it"));
+        assert!(matches!(plan[3], JoinAction::Deferred { .. }));
+    }
+
+    #[tokio::test]
+    async fn the_preview_lists_what_the_flags_it_gets_would_do() {
+        let company = Company::new();
+        let toml = DEMO_MANIFEST.to_string();
+        let (_gateway, invitation) = preview_gateway(&company, &toml).await;
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home(dir.path().to_path_buf());
+        let (capture, json) = json_capture();
+
+        let code = join_preview_json(
+            &home,
+            &invitation.encode(),
+            false,
+            &PreviewChoices {
+                software_key: true,
+                auto_send: false,
+                folders: vec![PathBuf::from("/example/chosen")],
+                no_wait: true,
+                answered: false,
+                unattended: false,
+            },
+            json,
+        )
+        .await;
+
+        assert_eq!(code, ExitCode::SUCCESS);
+        let preview: Value = serde_json::from_str(&capture.text()).unwrap();
+        let names: Vec<&str> = preview["plan"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|action| action["action"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            names,
+            ["sign_manifest", "create_device_key", "enrol", "deferred"]
+        );
+        assert_eq!(preview["plan"][1]["store"], "file");
+        assert_eq!(preview["plan"][2]["waits"], false);
+        let later = preview["plan"][3]["actions"].as_array().unwrap();
+        assert!(!later.iter().any(|action| action["action"] == "turn_on_job"));
+        let scan = later
+            .iter()
+            .find(|action| action["action"] == "scan_folders")
+            .expect("the folder scan is on the list");
+        assert!(
+            scan["folders"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("/example/chosen")),
+            "{scan}"
+        );
+        assert!(
+            preview["folders"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("/example/chosen"))
+        );
+    }
+
+    #[tokio::test]
+    async fn the_steps_after_approval_ask_nothing() {
+        let fixture = claim_fixture_replying(
+            None,
+            |signed| signed.to_string(),
+            grown_checkpoint,
+            valid_pair,
+            None,
+            None,
+        )
+        .await;
+        let asked = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let answers = json_out::Answers {
+            auto_send: false,
+            folders: Vec::new(),
+            ..json_out::Answers::default()
+        };
+        save_approval(&fixture.home, false, &[]);
+
+        let code = JOIN_ANSWERS
+            .scope(
+                answers,
+                host::with_host(
+                    counting_host("", &asked),
+                    after_approval(
+                        &fixture.home,
+                        false,
+                        &std::env::current_exe().unwrap(),
+                        true,
+                    ),
+                ),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert_eq!(
+            asked.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "setup and the first claim read no answer"
+        );
+        let saved = DeviceConfig::load(&fixture.home).unwrap();
+        assert!(saved.setup_answered);
+        assert!(saved.join_approval.is_none(), "the approval is used up");
+        assert!(
+            fixture
+                .gateway
+                .posts()
+                .contains(&"POST /v1/claim".to_string())
+        );
+    }
+
+    #[test]
+    fn the_folders_the_cli_found_count_only_when_the_owner_saw_them() {
+        let mut context = setup_context(&demo_manifest(), Os::Macos);
+        context.current.folders = vec![PathBuf::from("/srv/kept")];
+        context.legacy = vec![PathBuf::from("/srv/old")];
+        context.suggested = vec![PathBuf::from("/srv/found"), PathBuf::from("/srv/kept")];
+        let answers = json_out::Answers {
+            auto_send: true,
+            folders: vec![PathBuf::from("/srv/chosen")],
+            ..json_out::Answers::default()
+        };
+        assert_eq!(
+            setup_answers(&context, &answers, true).folders,
+            [
+                PathBuf::from("/srv/kept"),
+                PathBuf::from("/srv/old"),
+                PathBuf::from("/srv/found"),
+                PathBuf::from("/srv/chosen")
+            ]
+        );
+        assert_eq!(
+            setup_answers(&context, &answers, false).folders,
+            [PathBuf::from("/srv/kept"), PathBuf::from("/srv/chosen")],
+            "an app lists the folders it wants"
+        );
+        let none = setup_context(&without_repository_controls(), Os::Macos);
+        assert!(setup_answers(&none, &answers, true).folders.is_empty());
     }
 
     #[tokio::test]
@@ -10795,6 +15496,7 @@ grace = "1d"
             &Home(dir.path().to_path_buf()),
             &wrong.encode(),
             false,
+            &PreviewChoices::default(),
             json,
         )
         .await;
@@ -10815,6 +15517,7 @@ grace = "1d"
             &Home(dir.path().to_path_buf()),
             "not an invitation",
             false,
+            &PreviewChoices::default(),
             json,
         )
         .await;
@@ -10842,7 +15545,14 @@ grace = "1d"
         let before = snapshot(dir.path());
         let (capture, json) = json_capture();
 
-        let code = join_preview_json(&home, &invitation.encode(), false, json).await;
+        let code = join_preview_json(
+            &home,
+            &invitation.encode(),
+            false,
+            &PreviewChoices::default(),
+            json,
+        )
+        .await;
 
         assert_eq!(code, ExitCode::SUCCESS);
         let preview: Value = serde_json::from_str(&capture.text()).unwrap();
@@ -10852,6 +15562,11 @@ grace = "1d"
 
     /// A gateway that serves a witnessed manifest and enrols a device as pending, and an invitation to it.
     async fn witnessed_join_fixture() -> (FakeGateway, String) {
+        join_fixture(false).await
+    }
+
+    /// `waiting`: the gateway answers the status calls of a device that IT has not approved yet.
+    async fn join_fixture(waiting: bool) -> (FakeGateway, String) {
         let witness = Witness::new();
         let toml = witnessed_manifest(&witness);
         let company = Company::new();
@@ -10875,6 +15590,8 @@ grace = "1d"
                 200,
                 json!({"salt":"11".repeat(32),"state":"pending"}).to_string(),
             ),
+            "POST /v1/nonce" if waiting => (200, json!({"nonce":"waiting"}).to_string()),
+            "POST /v1/device/status" if waiting => (200, json!({"state":"pending"}).to_string()),
             _ => not_found(),
         })
         .await;
@@ -11056,6 +15773,9 @@ grace = "1d"
             json_out::Answers {
                 auto_send: false,
                 folders: vec![PathBuf::from("/example/work")],
+                // The flags of `join --json` are the answers: they approve the list.
+                approved: json_out::Approval::Flags,
+                ..json_out::Answers::default()
             },
         );
 
@@ -11107,11 +15827,11 @@ grace = "1d"
                 folders: vec![PathBuf::from("/example/kept")],
                 ..DeviceConfig::default()
             },
-            overview: String::new(),
             suggested: Vec::new(),
             legacy: Vec::new(),
-            user_home: None,
             elevated: false,
+            stop: None,
+            stop_error: None,
         };
         let answers = json_out::Answers {
             auto_send: true,
@@ -11119,16 +15839,21 @@ grace = "1d"
                 PathBuf::from("/example/new"),
                 PathBuf::from("/example/kept"),
             ],
+            ..json_out::Answers::default()
         };
 
-        let plain = setup_answers(&context(&witnessed_manifest(&Witness::new())), &answers);
+        let plain = setup_answers(
+            &context(&witnessed_manifest(&Witness::new())),
+            &answers,
+            false,
+        );
         assert!(
             plain.auto_send,
             "the demo manifest defines automatic sending"
         );
         assert_eq!(plain.folders, [PathBuf::from("/example/kept")]);
 
-        let repositories = setup_answers(&context(DEMO_MANIFEST), &answers);
+        let repositories = setup_answers(&context(DEMO_MANIFEST), &answers, false);
         assert_eq!(
             repositories.folders,
             [
@@ -11137,7 +15862,11 @@ grace = "1d"
             ]
         );
 
-        let off = setup_answers(&context(DEMO_MANIFEST), &json_out::Answers::default());
+        let off = setup_answers(
+            &context(DEMO_MANIFEST),
+            &json_out::Answers::default(),
+            false,
+        );
         assert!(
             !off.auto_send,
             "automatic sending is off unless the flag says on"
@@ -11383,7 +16112,14 @@ grace = "1d"
         let home = Home(dir.path().to_path_buf());
         let json = json_out::Json::new(Broken, json_out::Answers::default());
 
-        let code = join_preview_json(&home, &invitation.encode(), false, json).await;
+        let code = join_preview_json(
+            &home,
+            &invitation.encode(),
+            false,
+            &PreviewChoices::default(),
+            json,
+        )
+        .await;
 
         assert_eq!(code, ExitCode::FAILURE);
     }
@@ -11530,7 +16266,11 @@ grace = "1d"
             ),
             "POST /v1/nonce" => (200, json!({"nonce":format!("wait-{nth}")}).to_string()),
             "POST /v1/device/status" => {
-                requested.notify_one();
+                // The first status is read before the join shows step 4 as waiting. The second
+                // request comes after that status, so the cancel arrives while the join waits.
+                if nth >= 1 {
+                    requested.notify_one();
+                }
                 (200, r#"{"state":"pending"}"#.into())
             }
             _ => not_found(),
@@ -11547,7 +16287,7 @@ grace = "1d"
         let session = session_of(&Home(dir.path().to_path_buf()));
         let (steps, on_step) = step_log();
 
-        // Cancels at the first status request. The join logs step 4 Waiting before it sends that request.
+        // Cancels at the second status request. The join logs step 4 Waiting before it sends it.
         let error = tokio::time::timeout(
             std::time::Duration::from_secs(30),
             session.join(
@@ -11681,6 +16421,131 @@ grace = "1d"
             "{error:#}"
         );
         assert!(gateway.requests().is_empty(), "{:?}", gateway.requests());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_session_works_while_a_join_waits_for_it() {
+        let (gateway, invitation) = join_fixture(true).await;
+        let dir = tempfile::tempdir().unwrap();
+        let session = session_of(&Home(dir.path().join("client")));
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let join = session.join(
+            &invitation,
+            JoinChoices {
+                software_key: true,
+                ..JoinChoices::default()
+            },
+            async move {
+                let _ = stopped.await;
+            },
+            |_| {},
+        );
+        tokio::pin!(join);
+        // Once the join polled for the approval, it waits ten seconds before the next poll. The
+        // lock is down for that wait: the other calls of the app do not wait for IT.
+        let other = async {
+            loop {
+                if gateway
+                    .posts()
+                    .iter()
+                    .any(|post| post == "POST /v1/device/status")
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            let started = std::time::Instant::now();
+            let folder = PathBuf::from("/fictional/work");
+            // A call that writes the home takes the lock at once...
+            let added = session.add_folder(&folder).await.unwrap();
+            // ...and so does the uninstall, which fails when the lock is held. (On Windows it asks
+            // the task scheduler, which takes longer than the wait of the join between two polls:
+            // the join then polls without the lock, and its write waits for the uninstall.)
+            let plan = session.uninstall_plan().unwrap();
+            let run = session.uninstall(&plan).await.map(|run| run.done.len());
+            (added, run, started.elapsed())
+        };
+        // The task scheduler of Windows is slow: its time limit is longer.
+        let limit = Duration::from_secs(if cfg!(windows) { 120 } else { 9 });
+        // The join runs on while the other calls work; the stop reaches it when they are done. A
+        // slow uninstall can outlast the 10 seconds between two polls: the poll that finds the
+        // home removed ends the join with its clear message, which is no failure of the test.
+        let calls = async {
+            let done = tokio::time::timeout(limit, other).await;
+            let _ = stop.send(());
+            done
+        };
+        let (done, joined) = tokio::join!(calls, &mut join);
+        let (added, run, took) = done.expect("the calls of the app do not wait for the join");
+        assert!(added);
+        assert!(took < limit, "{took:?}");
+        // The uninstall is not refused because of the lock. (It removes the home of the join.)
+        assert!(run.is_ok(), "{run:?}");
+        // It did remove it, and the join did not make it again: no enrolment, no home.
+        let client = dir.path().join("client");
+        assert!(
+            !client.join("enrolment.json").exists(),
+            "enrolment.json is left"
+        );
+        assert!(!client.exists(), "the home is left");
+        let error = joined.unwrap_err();
+        assert!(
+            error.is::<Cancelled>() || format!("{error:#}").contains("enrol"),
+            "{error:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_session_check_and_accept_say_when_they_wait_for_the_home_lock() {
+        let fixture = claim_fixture_replying(
+            None,
+            |signed| signed.to_string(),
+            grown_checkpoint,
+            valid_pair,
+            None,
+            None,
+        )
+        .await;
+        let session = session_of(&fixture.home);
+        home_lock::set_wait_for_tests(Duration::from_secs(10));
+        // Another command holds the home lock.
+        let held = home_lock::exclusive(&fixture.home.0).unwrap();
+        let says_waiting = |notify: std::sync::Arc<tokio::sync::Notify>| {
+            move |step: JoinStep| {
+                if step.title == json_out::WAITING_FOR_JOB {
+                    notify.notify_one();
+                }
+            }
+        };
+        let waiting = std::sync::Arc::new(tokio::sync::Notify::new());
+        {
+            let call = session.check_with(says_waiting(waiting.clone()));
+            tokio::pin!(call);
+            tokio::select! {
+                _ = &mut call => panic!("check waits for the home lock"),
+                waited = tokio::time::timeout(Duration::from_secs(5), waiting.notified()) => {
+                    waited.expect("check tells the app that it waits");
+                }
+            }
+        }
+        {
+            let call = session.accept_with(says_waiting(waiting.clone()));
+            tokio::pin!(call);
+            tokio::select! {
+                _ = &mut call => panic!("accept waits for the home lock"),
+                waited = tokio::time::timeout(Duration::from_secs(5), waiting.notified()) => {
+                    waited.expect("accept tells the app that it waits");
+                }
+            }
+        }
+        drop(held);
+        assert!(
+            !fixture
+                .gateway
+                .posts()
+                .contains(&"POST /v1/claim".to_string()),
+            "nothing ran while the lock was held"
+        );
     }
 
     #[tokio::test]

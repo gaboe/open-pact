@@ -13,7 +13,7 @@ pub(crate) const LEGACY_FILE: &str = "open-pact.toml";
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]
-pub(crate) enum RunAs {
+pub enum RunAs {
     #[default]
     User,
     System,
@@ -68,6 +68,87 @@ pub(crate) struct DeviceConfig {
     /// only when the install succeeds.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) system_job_pending: bool,
+    /// What the owner approved when they signed, until the first send (step 6) is done. A join
+    /// that waits for IT and resumes later does this and nothing else: not what the flags or the
+    /// elevation of the later run would choose. A resume of the first send asks again when the
+    /// signed manifest is not the one that the approval is for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) join_approval: Option<JoinApproval>,
+    /// A claim of this device was accepted and its log checkpoint passed the verification. The
+    /// first send (step 6) is done and asks nothing more. It is set under the claim lock, after the
+    /// check, so a send that was cut off before the check never sets it. A file without it reads
+    /// as false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) verified_send: bool,
+}
+
+/// The choices of wizard step 5 that the owner approved with the list they signed.
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct JoinApproval {
+    /// The manifest the owner signed. An approval is for that manifest only: when the signed
+    /// manifest is another one at resume (`accept` ran while the join waited), the approval does
+    /// not apply and the owner approves the list again. A record without it applies to nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) manifest: Option<open_pact_core::ManifestHash>,
+    pub(crate) auto_send: bool,
+    pub(crate) run_as: RunAs,
+    pub(crate) folders: Vec<PathBuf>,
+    /// The job that the list stops, because sending is off: the registration that the OS had when
+    /// the owner approved. Step 5 stops it only while it is registered the same way, and a job
+    /// that the list did not name asks again.
+    #[serde(
+        default,
+        deserialize_with = "stopped_job",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub(crate) stops_job: Option<StoppedJob>,
+}
+
+/// An OS job that the approved list stops, as the OS registers it.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct StoppedJob {
+    pub(crate) id: String,
+    /// How the OS registers the user job (see `schedule::installed_jobs`). A SYSTEM job has none:
+    /// this account cannot read it, and an elevated command removes it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) identity: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) system: bool,
+}
+
+impl StoppedJob {
+    /// The job as one text, for the comparison of what an app showed with what would run: its name,
+    /// how the OS registers it, and whether it runs as SYSTEM.
+    pub(crate) fn text(&self) -> String {
+        format!(
+            "{}; {}; {}",
+            self.id,
+            self.identity
+                .as_deref()
+                .unwrap_or("not readable by this account"),
+            if self.system { "SYSTEM" } else { "user" }
+        )
+    }
+}
+
+/// Reads `stops_job`. A record that an earlier build wrote holds a flag instead of a job: it names
+/// no job, and its missing manifest makes the whole approval void anyway.
+fn stopped_job<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<StoppedJob>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Stored {
+        Job(StoppedJob),
+        #[allow(dead_code)]
+        Flag(bool),
+    }
+    Ok(match Option::<Stored>::deserialize(deserializer)? {
+        Some(Stored::Job(job)) => Some(job),
+        Some(Stored::Flag(_)) | None => None,
+    })
 }
 
 impl DeviceConfig {

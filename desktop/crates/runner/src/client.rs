@@ -1,6 +1,7 @@
 //! Where the command line tool lives on this computer: the copy bundled with an app, the copy the
 //! client app installs for the OS job, and the PATH entry that makes it work in a terminal.
 
+use crate::words::Words;
 use crate::{Runner, args, find_on_path};
 use std::path::{Path, PathBuf};
 
@@ -279,6 +280,13 @@ fn temporary_path(destination: &Path) -> PathBuf {
     destination.with_extension("new")
 }
 
+/// The line that puts `directory` first on the PATH of a login shell.
+#[cfg(unix)]
+fn path_line(directory: &Path) -> String {
+    let quoted = directory.to_string_lossy().replace('\'', "'\\''");
+    format!("export PATH='{quoted}':\"$PATH\"")
+}
+
 #[cfg(unix)]
 pub fn terminal_path(profile: &Path, directory: &Path) -> Result<(), String> {
     use std::io::Write;
@@ -287,9 +295,13 @@ pub fn terminal_path(profile: &Path, directory: &Path) -> Result<(), String> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(error) => return Err(error.to_string()),
     };
-    let quoted = directory.to_string_lossy().replace('\'', "'\\''");
-    let line = format!("export PATH='{quoted}':\"$PATH\"");
-    if existing.lines().any(|row| row == line) {
+    // The owner may have this line already, or an earlier version wrote it without the comment.
+    // Either way it stays as it is, and the removal never takes it.
+    let line = path_line(directory);
+    if existing
+        .lines()
+        .any(|row| row == line || row == marked_path_line(directory))
+    {
         return Ok(());
     }
     let mut file = std::fs::OpenOptions::new()
@@ -300,7 +312,7 @@ pub fn terminal_path(profile: &Path, directory: &Path) -> Result<(), String> {
     if !existing.is_empty() && !existing.ends_with('\n') {
         writeln!(file).map_err(|e| e.to_string())?;
     }
-    writeln!(file, "{line}").map_err(|e| e.to_string())
+    writeln!(file, "{}", marked_path_line(directory)).map_err(|e| e.to_string())
 }
 
 /// zsh reads ~/.zprofile. A login bash reads ~/.bash_profile when it exists and skips ~/.profile.
@@ -355,6 +367,11 @@ pub fn enable_terminal(destination: &Path) -> Result<(), String> {
                 },
             )
             .map_err(|e| e.to_string())?;
+        // Record that this app added the entry, so that the removal takes only this one.
+        let (record, _) = HKCU.create_subkey(RECORD_KEY).map_err(|e| e.to_string())?;
+        record
+            .set_value(RECORD_VALUE, &directory.to_string())
+            .map_err(|e| e.to_string())?;
         broadcast_environment_change();
         Ok(())
     }
@@ -395,9 +412,184 @@ fn broadcast_environment_change() {
     }
 }
 
+/// The comment that ends the PATH line this app writes. The owner can find the line by it.
+pub const PATH_COMMENT: &str = "# added by open-pact";
+
+/// Where this app records the PATH entry it added.
+#[cfg(windows)]
+const RECORD_KEY: &str = "Software\\open-pact";
+#[cfg(windows)]
+const RECORD_VALUE: &str = "PathEntry";
+
+/// The PATH line this app writes: the line, then its comment.
+#[cfg(unix)]
+fn marked_path_line(directory: &Path) -> String {
+    format!("{} {PATH_COMMENT}", path_line(directory))
+}
+
+/// How the client app came onto this computer, from where it runs. The uninstall never removes the
+/// app: each kind has its own way, which the plan names.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AppInstall {
+    /// The Scoop package `open-pact-desktop`, which holds both apps.
+    Scoop,
+    /// The Windows MSI: the app sits in Program Files beside the machine client, and the MSI
+    /// uninstall removes both.
+    WindowsInstaller,
+    /// The Windows zip: a folder that the owner unpacked.
+    WindowsFolder(PathBuf),
+    /// A macOS app bundle that a person put there.
+    MacosBundle(PathBuf),
+    /// The client app that the macOS package installed to /Applications.
+    MacosPackage,
+    /// Anything else, such as a build that runs from its source folder.
+    Other(PathBuf),
+}
+
+/// The kind of install of the app at `app`. `kind` says whether a macOS package installed it.
+pub fn app_install(app: &Path, windows: bool, kind: InstallKind) -> AppInstall {
+    if windows {
+        let lowered = app
+            .to_string_lossy()
+            .to_ascii_lowercase()
+            .replace('\\', "/");
+        if lowered.contains("/scoop/apps/open-pact-desktop/") {
+            AppInstall::Scoop
+        } else if lowered.contains("/program files") {
+            AppInstall::WindowsInstaller
+        } else if let Some(folder) = app.parent() {
+            AppInstall::WindowsFolder(folder.to_path_buf())
+        } else {
+            AppInstall::Other(app.to_path_buf())
+        }
+    } else if kind == InstallKind::MacPackage(Package::Client) {
+        AppInstall::MacosPackage
+    } else if let Some(bundle) = app
+        .ancestors()
+        .find(|path| path.extension().is_some_and(|extension| extension == "app"))
+    {
+        AppInstall::MacosBundle(bundle.to_path_buf())
+    } else {
+        AppInstall::Other(app.to_path_buf())
+    }
+}
+
+/// One note of the removal screens: what stays after the run, or what the owner removes by hand.
+/// A note keeps its kind and its data, and the words are picked when the screen is drawn, so that
+/// a language switch changes a note that is on screen.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RemovalNote {
+    /// How the app itself is removed.
+    App(AppInstall),
+    /// The command line tool copy that the app installed.
+    CliCopy(PathBuf),
+    /// The folder that the app added to PATH on Windows.
+    PathWindows(PathBuf),
+    /// A shell profile that holds the PATH line this app wrote.
+    PathLine(PathBuf),
+    /// A folder that the run kept because it is not the folder of the approved list.
+    Kept(PathBuf),
+    /// The computer could not be read again after the run. The reason is the error of the library.
+    ReadAgainFailed(String),
+    /// A line that the client library wrote. It stays in English.
+    Library(String),
+}
+
+impl RemovalNote {
+    pub fn text(&self, w: &Words) -> String {
+        let shown = |path: &Path| path.display().to_string();
+        match self {
+            Self::App(AppInstall::Scoop) => w.notes.scoop.to_owned(),
+            Self::App(AppInstall::WindowsInstaller) => w.notes.windows_installer.to_owned(),
+            Self::App(AppInstall::WindowsFolder(folder)) => {
+                (w.notes.windows_folder)(&shown(folder))
+            }
+            Self::App(AppInstall::MacosBundle(bundle)) => (w.notes.mac_bundle)(&shown(bundle)),
+            Self::App(AppInstall::MacosPackage) => {
+                (w.notes.mac_package)(Package::Client.app(), PATHS_FILE, Package::Client.id())
+            }
+            Self::App(AppInstall::Other(path)) => (w.notes.other)(&shown(path)),
+            Self::CliCopy(path) => (w.notes.cli_copy)(&shown(path)),
+            Self::PathWindows(folder) => (w.notes.path_windows)(&shown(folder)),
+            Self::PathLine(profile) => (w.notes.path_line)(PATH_COMMENT, &shown(profile)),
+            Self::Kept(path) => (w.remove.kept)(&shown(path)),
+            Self::ReadAgainFailed(error) => (w.remove.read_again_failed)(error),
+            Self::Library(line) => line.clone(),
+        }
+    }
+}
+
+/// What the owner removes by hand after the uninstall, because the client uninstall takes only what
+/// this user's client owns: the app, and the command line tool copy that the app installed with its
+/// PATH line. `profiles` are the shell profiles that hold the PATH line this app wrote.
+pub fn removal_notes(
+    app: &Path,
+    kind: InstallKind,
+    installed: Option<&Path>,
+    profiles: &[PathBuf],
+    windows: bool,
+) -> Vec<RemovalNote> {
+    let mut notes = vec![RemovalNote::App(app_install(app, windows, kind))];
+    if let Some(installed) = installed.filter(|path| path.is_file()) {
+        notes.extend(cli_copy_notes(installed, profiles, windows));
+    }
+    notes
+}
+
+/// The notes of the command line tool copy that the app installed, and of its PATH line.
+pub fn cli_copy_notes(installed: &Path, profiles: &[PathBuf], windows: bool) -> Vec<RemovalNote> {
+    let mut notes = vec![RemovalNote::CliCopy(installed.to_path_buf())];
+    if windows {
+        if let Some(directory) = installed.parent() {
+            notes.push(RemovalNote::PathWindows(directory.to_path_buf()));
+        }
+    } else {
+        notes.extend(profiles.iter().cloned().map(RemovalNote::PathLine));
+    }
+    notes
+}
+
+/// The shell profiles of `home` that hold the PATH line this app wrote for `directory`.
+#[cfg(unix)]
+pub fn path_line_profiles(home: &Path, directory: &Path) -> Vec<PathBuf> {
+    let line = marked_path_line(directory);
+    [".zprofile", ".bash_profile", ".profile"]
+        .into_iter()
+        .map(|name| home.join(name))
+        .filter(|profile| {
+            std::fs::read_to_string(profile).is_ok_and(|text| text.lines().any(|row| row == line))
+        })
+        .collect()
+}
+
+#[cfg(not(unix))]
+pub fn path_line_profiles(_home: &Path, _directory: &Path) -> Vec<PathBuf> {
+    Vec::new()
+}
+
+/// The notes for the app that runs now. Read-only: it lists what is there and removes nothing.
+pub fn app_removal_notes(runner: &Runner, app: &Path) -> Vec<RemovalNote> {
+    let installed = installed_path().ok();
+    let profiles = match (
+        dirs::home_dir(),
+        installed.as_deref().and_then(Path::parent),
+    ) {
+        (Some(home), Some(directory)) => path_line_profiles(&home, directory),
+        _ => Vec::new(),
+    };
+    removal_notes(
+        app,
+        install_kind(runner, app),
+        installed.as_deref(),
+        &profiles,
+        cfg!(windows),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::words::{CS, EN};
 
     /// The comparison that kind_from made before it took `same`: two paths are one folder only
     /// when their text is equal.
@@ -769,6 +961,187 @@ mod tests {
             let exe = app.join("Contents/MacOS/open-pact");
             assert_eq!(bundled_path(&exe).unwrap(), Path::new(package.cli()));
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_path_line_carries_its_comment_and_an_owner_line_is_not_doubled() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = dir.path().join(".zprofile");
+        let folder = Path::new("/home/example/.local/bin");
+        std::fs::write(
+            &profile,
+            "export A=1
+",
+        )
+        .unwrap();
+        terminal_path(&profile, folder).unwrap();
+        let written = std::fs::read_to_string(&profile).unwrap();
+        assert!(
+            written.ends_with(&format!(
+                "{PATH_COMMENT}
+"
+            )),
+            "{written}"
+        );
+        terminal_path(&profile, folder).unwrap();
+        assert_eq!(std::fs::read_to_string(&profile).unwrap(), written);
+        let owner = dir.path().join(".profile");
+        std::fs::write(
+            &owner,
+            format!(
+                "{}
+",
+                path_line(folder)
+            ),
+        )
+        .unwrap();
+        terminal_path(&owner, folder).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&owner).unwrap(),
+            format!(
+                "{}
+",
+                path_line(folder)
+            ),
+            "the owner's own line stays as it is"
+        );
+        assert_eq!(path_line_profiles(dir.path(), folder), [profile]);
+    }
+
+    fn app_text(app: &str, windows: bool, kind: InstallKind, w: &Words) -> String {
+        RemovalNote::App(app_install(Path::new(app), windows, kind)).text(w)
+    }
+
+    #[test]
+    fn every_install_kind_gets_its_own_note() {
+        let kinds = [
+            (
+                "C:/Users/Ana/scoop/apps/open-pact-desktop/current/open-pact.exe",
+                true,
+                InstallKind::Direct,
+                "scoop uninstall open-pact-desktop",
+            ),
+            (
+                "C:/Program Files/open-pact-client/open-pact.exe",
+                true,
+                InstallKind::Direct,
+                "Installed apps",
+            ),
+            (
+                "D:/tools/open-pact/open-pact.exe",
+                true,
+                InstallKind::Direct,
+                "delete these files from D:/tools/open-pact: open-pact.exe, open-pact-admin.exe and open-pact-client.exe",
+            ),
+            (
+                "/Users/ana/Applications/open-pact.app/Contents/MacOS/open-pact",
+                false,
+                InstallKind::Direct,
+                "move /Users/ana/Applications/open-pact.app to the Trash",
+            ),
+            (
+                "/Applications/open-pact.app/Contents/MacOS/open-pact",
+                false,
+                InstallKind::MacPackage(Package::Client),
+                "sudo pkgutil --forget org.open-pact.pkg.open-pact",
+            ),
+            (
+                "/home/ana/build/open-pact",
+                false,
+                InstallKind::Direct,
+                "runs from /home/ana/build/open-pact",
+            ),
+        ];
+        for (app, windows, kind, expected) in kinds {
+            let note = app_text(app, windows, kind, &EN);
+            assert!(note.contains(expected), "{app}: {note}");
+            // The same note in Czech names the same path and the same commands.
+            let czech = app_text(app, windows, kind, &CS);
+            assert_ne!(note, czech, "{app}");
+        }
+    }
+
+    #[test]
+    fn a_package_app_is_removed_with_the_two_commands_of_the_install_guide() {
+        let note = app_text(
+            "/Applications/open-pact.app/Contents/MacOS/open-pact",
+            false,
+            InstallKind::MacPackage(Package::Client),
+            &EN,
+        );
+        assert!(
+            note.contains(
+                "sudo rm -rf /Applications/open-pact.app /etc/paths.d/open-pact and sudo pkgutil --forget org.open-pact.pkg.open-pact"
+            ),
+            "{note}"
+        );
+        assert!(!note.contains("Trash"), "{note}");
+        // The package app is root's: a copy that the user owns is a plain bundle.
+        let direct = app_text(
+            "/Applications/open-pact.app/Contents/MacOS/open-pact",
+            false,
+            InstallKind::Direct,
+            &EN,
+        );
+        assert!(direct.contains("Trash"), "{direct}");
+    }
+
+    #[test]
+    fn the_msi_note_says_the_msi_holds_the_app_and_points_it_to_the_machine_install_guide() {
+        for w in [&EN, &CS] {
+            let note = app_text(
+                "C:/Program Files/open-pact-client/open-pact.exe",
+                true,
+                InstallKind::Direct,
+                w,
+            );
+            assert!(note.contains("docs/windows-machine-install.md"), "{note}");
+            assert!(note.contains("open-pact client"), "{note}");
+            assert!(note.contains("MSI"), "{note}");
+        }
+    }
+
+    #[test]
+    fn the_notes_name_the_cli_copy_and_the_path_line_and_remove_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let installed = dir.path().join("bin").join("open-pact-client");
+        std::fs::create_dir_all(installed.parent().unwrap()).unwrap();
+        std::fs::write(&installed, b"tool").unwrap();
+        let profile = dir.path().join(".zprofile");
+        let notes = removal_notes(
+            Path::new("/Users/ana/Applications/open-pact.app/Contents/MacOS/open-pact"),
+            InstallKind::Direct,
+            Some(&installed),
+            std::slice::from_ref(&profile),
+            false,
+        );
+        assert_eq!(notes.len(), 3, "{notes:?}");
+        for w in [&EN, &CS] {
+            assert!(notes[1].text(w).contains(&installed.display().to_string()));
+            assert!(
+                notes[2].text(w).contains(PATH_COMMENT) && notes[2].text(w).contains(".zprofile")
+            );
+        }
+        assert!(installed.is_file(), "a note removes nothing");
+        let none = removal_notes(
+            Path::new("/x/open-pact"),
+            InstallKind::Direct,
+            None,
+            &[],
+            false,
+        );
+        assert_eq!(none.len(), 1, "no copy, no note about it");
+    }
+
+    #[test]
+    fn a_kept_folder_is_worded_in_each_language() {
+        let kept = RemovalNote::Kept(PathBuf::from("/fictional/home"));
+        assert_eq!(
+            kept.text(&EN),
+            "Kept /fictional/home: it is not the folder of the list you approved anymore."
+        );
+        assert!(kept.text(&CS).starts_with("Ponecháno /fictional/home"));
     }
 
     #[test]

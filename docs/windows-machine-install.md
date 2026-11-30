@@ -125,6 +125,8 @@ For a device that ran a SYSTEM job before 0.9.0, take both values from the old t
 
 ## Remove the package
 
+A device owner who runs the client for their own account uses `open-pact-client uninstall` instead; see [Remove open-pact](client.md#remove-open-pact). That command never elevates and never removes a SYSTEM task: its list only names the task in a note, and the steps below remove it. The steps below are for IT, for a task or a package without a client home.
+
 Run every command in an elevated Windows PowerShell 5.1 prompt. Uninstalling the package does not remove SYSTEM tasks. Remove each task first.
 
 1. List the SYSTEM tasks. The command selects tasks by their principal and by the program that they run. It never selects a limited user task by the name prefix alone. Write down the task name, the number of actions, the program and the `--home` value of each task:

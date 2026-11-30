@@ -6,8 +6,9 @@ use open_pact_client::status::{
     ScheduledClaim, Urgency, Verdict,
 };
 use open_pact_client::{
-    AcceptPreview, ClaimReport, ControlReport, JobStatus, JoinPreview, ManifestChange, Notice,
-    PreviewCompany, PreviewControl,
+    AcceptPreview, ClaimReport, ControlReport, Enrolled, JobStatus, JoinAction, JoinPreview,
+    KeyStore, ManifestChange, Notice, PreviewCompany, PreviewControl, RunAs, UninstallPlan,
+    UninstallStep,
 };
 use open_pact_core::{ControlValue, DeviceStatus, ManifestHash, Schedule};
 use std::collections::BTreeMap;
@@ -300,6 +301,38 @@ pub fn denied_check() -> ClaimReport {
 
 /// What joining Example Company would sign.
 pub fn preview() -> JoinPreview {
+    let schedule = serde_json::from_value::<Schedule>(serde_json::json!({
+        "mode": "vpn",
+        "vpn_probe": "10.0.0.1:443",
+        "interval": "55m",
+    }))
+    .expect("a fictional schedule");
+    let home = "/Users/example/.config/open-pact";
+    let job = "org.open-pact.report.0123456789abcdef";
+    let plan = vec![
+        JoinAction::SignManifest {
+            owner_key: format!("{home}/owner-dev.pem").into(),
+            manifest_hash: hash("97e1594a"),
+        },
+        JoinAction::CreateDeviceKey {
+            store: KeyStore::SecureEnclave,
+            path: format!("{home}/device-se.key").into(),
+        },
+        JoinAction::Enrol {
+            gateway: "https://gateway.example.invalid".into(),
+            waits: true,
+        },
+        JoinAction::TurnOnJob {
+            consent: schedule.to_string(),
+            job: job.into(),
+            runs_as: RunAs::User,
+            location: format!("LaunchAgent /Users/example/Library/LaunchAgents/{job}.plist"),
+        },
+        JoinAction::ScanFolders {
+            folders: vec!["~/Documents".into()],
+        },
+        JoinAction::FirstClaim,
+    ];
     let control = |id: &str, title: &str, requirement: &str| PreviewControl {
         id: id.into(),
         title: title.into(),
@@ -335,16 +368,76 @@ pub fn preview() -> JoinPreview {
             "OS".into(),
             "a pseudonym for this device".into(),
         ],
-        schedule: Some(
-            serde_json::from_value::<Schedule>(serde_json::json!({
-                "mode": "vpn",
-                "vpn_probe": "10.0.0.1:443",
-                "interval": "55m",
-            }))
-            .expect("a fictional schedule"),
-        ),
+        schedule: Some(schedule),
         folders: vec!["~/Documents".into()],
+        plan,
     }
+}
+
+/// What removing open-pact from a Mac lists: the client library's steps, and the notes of the app
+/// (how to remove the app, the command line tool copy and its PATH line by hand).
+pub fn uninstall_plan() -> (UninstallPlan, Vec<crate::client::RemovalNote>) {
+    use crate::client::{AppInstall, InstallKind, removal_notes};
+    let home = "/Users/example/.config/open-pact";
+    let job = "org.open-pact.report.0123456789abcdef";
+    let plan = UninstallPlan {
+        steps: vec![
+            UninstallStep::StopJob {
+                job: job.into(),
+                location: format!("LaunchAgent /Users/example/Library/LaunchAgents/{job}.plist"),
+                identity: None,
+            },
+            UninstallStep::DeleteDeviceKey {
+                store: KeyStore::SecureEnclave,
+                paths: vec![format!("{home}/device-se.key").into()],
+                tpm_key: None,
+                identities: Vec::new(),
+            },
+            UninstallStep::RemoveFiles {
+                home: home.into(),
+                files: [
+                    "claim.lock",
+                    "claims.jsonl",
+                    "device-key.lock",
+                    "device.json",
+                    "enrolment.json",
+                    "manifest.toml",
+                    "owner-dev.pem",
+                    "report-schedule.lock",
+                    "vpn/1700000000-4242/ca.pem",
+                    "vpn/1700000000-4242/vpn-cert.pem",
+                    "vpn/current",
+                ]
+                .map(String::from)
+                .to_vec(),
+                folders: ["vpn/1700000000-4242", "vpn"].map(String::from).to_vec(),
+            },
+            UninstallStep::RemoveHome { home: home.into() },
+        ],
+        kept: Vec::new(),
+        key_note: None,
+        gateway: Some(Enrolled {
+            gateway: "https://gateway.example.invalid".into(),
+            device: "pseudonym:7bfd0e4453f4".into(),
+        }),
+        system_job: None,
+        package: None,
+        lock_file: Some("/Users/example/.config/.open-pact-home-0123456789abcdef.lock".into()),
+        identity: Default::default(),
+    };
+    let app =
+        std::path::Path::new("/Users/example/Applications/open-pact.app/Contents/MacOS/open-pact");
+    debug_assert!(matches!(
+        crate::client::app_install(app, false, InstallKind::Direct),
+        AppInstall::MacosBundle(_)
+    ));
+    let mut notes = removal_notes(app, InstallKind::Direct, None, &[], false);
+    notes.extend(crate::client::cli_copy_notes(
+        std::path::Path::new("/Users/example/.local/bin/open-pact-client"),
+        &["/Users/example/.zprofile".into()],
+        false,
+    ));
+    (plan, notes)
 }
 
 /// The manifest the company enforces changed two lines against the one this device signed.
@@ -378,5 +471,9 @@ mod tests {
         denied_check();
         assert_eq!(changes().changes.len(), 2);
         assert!(preview().schedule.is_some());
+        assert_eq!(preview().plan.len(), 6);
+        let (plan, notes) = uninstall_plan();
+        assert_eq!(plan.steps.len(), 4);
+        assert_eq!(notes.len(), 3);
     }
 }

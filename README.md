@@ -7,7 +7,7 @@ Status: proof of concept, not for production. On macOS, `join` tries a Secure En
 ## Layout
 
 - `crates/open-pact-core` manifest, signatures, narrowing, claims (RFC 8785 + JWS), evaluation, the Merkle transparency log and signed checkpoints
-- `crates/open-pact-client` CLI: `join <invitation>`, `check`, `status [--online] [--json]`, `accept`, `manifest show`, `schedule on|off|status`, `folders list|add|remove`, `log head`, `log prove`, `log show`, `stop`
+- `crates/open-pact-client` CLI: `join <invitation>`, `check`, `status [--online] [--json]`, `accept`, `manifest show`, `schedule on|off|status`, `folders list|add|remove`, `log head`, `log prove`, `log show`, `uninstall [--dry-run] [--yes] [--json]`
 - `crates/open-pact-gateway` HTTP gateway, small CA and transparency log, backed by PostgreSQL; admin commands `invite` and `devices`
 - `deploy/helm/open-pact` Helm chart (values use placeholders)
 
@@ -69,7 +69,7 @@ On Windows, `vpn/current` is a text pointer, not a directory. A pair reader read
 
 Windows replaces the flat copies sequentially, so they can briefly differ. The selected pair stays complete because readers use `vpn/current` and `vpn/<generation>/`. If a program holds a flat copy open, replacement can fail. The client keeps the new generation selected, marks the flat copies stale, and reports the locked file. Close the program that holds it and run `check` again. Every later start retries the flat-copy refresh. Startup recovery tries the VPN lock without waiting. If another process holds it, recovery warns and continues. `schedule` and `log` never wait for the VPN lock. `install` and `check` take the lock. New Windows files and directories inherit the home ACL. The client does not preserve an explicit ACL from a replaced file.
 
-No scheduled job runs until the signed manifest defines `[schedule]` and you run `open-pact-client schedule on` or answer yes in the join wizard. Before you delete the binary or client home, remove the schedule. For a job that runs as you, run `open-pact-client schedule off`. For a Windows SYSTEM job, follow [Stop the scheduled claims](docs/client.md#stop-the-scheduled-claims-and-remove-the-client). To remove the device key, run `open-pact-client --home <home> delete-device-key` before you delete the home or uninstall the package.
+No scheduled job runs until the signed manifest defines `[schedule]` and you approve the list that `join` prints (automatic sending is part of it, on by default) or run `open-pact-client schedule on`. To remove open-pact from a computer, run `open-pact-client uninstall`. It prints one list of everything it removes (the job, the device key, the client files), asks once, and does it. Add `--dry-run` to read the list only. See [Remove open-pact](docs/client.md#remove-open-pact). The company is not told: ask IT to revoke the device.
 
 ## Install the client
 
@@ -260,7 +260,7 @@ It prints the `opi1:` string on stdout and a readable form on stderr. The string
 
 The owner runs `open-pact-client join 'opi1:...'`. Before it shows the manifest or sends anything, the client checks that the gateway serves the company key and the log key that the invitation names, and verifies the signed checkpoint. Then it pins both keys. The owner key and the device key both sign one statement over the manifest hash, the invitation hash and both public keys. The gateway checks both signatures, its own company key and the enforced manifest. Then it consumes the invitation and stores the device as `pending`, in one transaction. Running `join` again with the same invitation from the same device changes nothing. A device enrolled before invitations existed stays approved, but the client has no pinned keys; the owner joins again with a new invitation, which binds to the device and keeps its state.
 
-After `join` prints the device code, it checks for IT approval every 10 seconds. It reports approval only after it verifies this device's `device_approved` entry in the signed log. Press Ctrl+C to stop waiting. The enrolment stays on disk, so run `join` again or run `check` later. Pass `--no-wait` to print the code and exit without polling.
+After `join` prints the device code, it checks for IT approval every 10 seconds. It reports approval only after it verifies this device's `device_approved` entry in the signed log. Press Ctrl+C to stop waiting. The enrolment stays on disk, so run `join` again or run `check` later. Pass `--no-wait` to print the code and exit without polling. The later `join` does the rest of the list you approved and asks nothing again.
 
 IT approves the device by the code that `join` prints, which is the first 12 hex digits of the pseudonym. The owner reads it out:
 
@@ -500,11 +500,11 @@ The ClamAV parser uses the [documented database header](https://docs.clamav.net/
 
 ## Configure the device
 
-You edit no settings file. The company's rules are in the signed manifest. `join` prints the absolute path of a file with the whole manifest, and `accept` and `manifest show` do the same, so you can read all of it before you sign. After IT approves the device, the join wizard asks only for your own choices:
+You edit no settings file. The company's rules are in the signed manifest. `join` prints the absolute path of a file with the whole manifest, and `accept` and `manifest show` do the same, so you can read all of it before you sign. Before it signs, `join` prints one list of everything it will do and asks one question. The list holds your own choices too:
 
-- whether to send claims automatically, only when the manifest has `[schedule]`;
+- whether to send claims automatically (on by default; `--auto-send off` leaves it out), only when the manifest has `[schedule]`;
 - on Windows, whether the job runs as you or as SYSTEM;
-- the folders that hold your repositories, only when the manifest counts repositories.
+- the folders that hold your repositories (`--folder <path>`, repeatable, adds one to the folders the device has and the scan finds; the desktop app sends the folders in its boxes as the whole list), only when the manifest counts repositories.
 
 The client keeps the answers in `device.json` in the client home. It writes the file atomically and does not expect you to edit it. Change the answers later with commands:
 
@@ -519,7 +519,7 @@ open-pact-client folders remove ~/projects
 
 These commands suit a job that runs as you. The `folders` commands run with your own token for either job mode, so they need no elevation. Start and stop a Windows SYSTEM job only from an elevated prompt, with the full-path commands in [Use Windows SYSTEM checks](docs/client.md#use-windows-system-checks).
 
-An `open-pact.toml` from an earlier client is ignored. The first time the client reads a home that has no `device.json`, it carries over what your earlier choices were: the folders of `[managed_repos]` go into `device.json` (they were your own choice, so `folders list` shows them and the wizard still asks step 5), and on Windows an installed SYSTEM job keeps `run_as` SYSTEM. `check` and the job print once that the file is ignored and where each value went. For a SYSTEM job the notice prints the exact command to run from an elevated PowerShell prompt, `schedule on --system` with the full path of the client. The client never deletes the file. The commands `apply`, `finish` and `config example` no longer exist. `~` expands to your user home, folder paths stay on the device, and the folders feed the managed repository checks.
+An `open-pact.toml` from an earlier client is ignored. The first time the client reads a home that has no `device.json`, it carries over what your earlier choices were: the folders of `[managed_repos]` go into `device.json` (they were your own choice, so `folders list` shows them and the `join` list names them), and on Windows an installed SYSTEM job keeps `run_as` SYSTEM. `check` and the job print once that the file is ignored and where each value went. For a SYSTEM job the notice prints the exact command to run from an elevated PowerShell prompt, `schedule on --system` with the full path of the client. The client never deletes the file. The commands `apply`, `finish` and `config example` no longer exist. `~` expands to your user home, folder paths stay on the device, and the folders feed the managed repository checks.
 
 `check` prints each manifest control, its requirement for this OS, the device setting that feeds it, and the result.
 
@@ -547,7 +547,7 @@ open-pact-client schedule on --user
 
 Use the same absolute `--home` for each command. The scheduled run reads the policy from the manifest you signed every time. When the company changes the manifest and you have not yet run `accept`, the job keeps the policy you signed and writes the accept notice to `schedule.log`. To stop a job that runs as your user, run `open-pact-client schedule off`. The command removes the job and its state. It saves automatic sending as off. To stop a Windows SYSTEM job, follow [Stop the scheduled claims](docs/client.md#stop-the-scheduled-claims-and-remove-the-client). If the entire client home is already missing, it removes the remaining job without recreating that home.
 
-On Windows, choose SYSTEM in the wizard. You can also start the SYSTEM job by hand. Install the package first. See [Install the machine client](docs/client.md#install-the-machine-client-for-the-system-job). Then run the commands in [Use Windows SYSTEM checks](docs/client.md#use-windows-system-checks) from an elevated Windows PowerShell 5.1 prompt. They call the machine client by its full path, so an older client on PATH never runs.
+On Windows, the list that `join` prints says whether the job runs as SYSTEM. You can also start the SYSTEM job by hand. Install the package first. See [Install the machine client](docs/client.md#install-the-machine-client-for-the-system-job). Then run the commands in [Use Windows SYSTEM checks](docs/client.md#use-windows-system-checks) from an elevated Windows PowerShell 5.1 prompt. They call the machine client by its full path, so an older client on PATH never runs.
 
 Without elevation, `schedule on --system` prints the exact elevated command and changes nothing. When the package is missing, a client that can run prints the install block before it checks for elevation. The start commands in the guide stop with a short message in that case. Other operating systems reject `--system`.
 
@@ -581,7 +581,7 @@ To upgrade a Windows SYSTEM job from 0.8.5 or earlier, follow the [0.9.0 release
 
 A held state lock stops removal before the task changes and asks you to retry. Incomplete cleanup returns an error and lists the remaining files. Lock files remain. Retry with the same full-path command after the client stops or Windows restarts.
 
-`stop` prints removal instructions. For a SYSTEM job it prints the full path of the client when the machine client can run. When it cannot, `stop` prints a block that uses Windows tools only and has no client path. Either way, a SYSTEM job needs an elevated PowerShell prompt.
+`uninstall --dry-run` prints the removal list (`stop` is an older name for it). A SYSTEM job on Windows needs an elevated PowerShell prompt of IT, and `uninstall` does not remove it.
 
 On Unix, new scheduler homes use mode `0700`. State files use mode `0600` or keep stricter owner permissions.
 
@@ -603,7 +603,7 @@ The home stores only the TPM key name in `device-tpm.key`. Keep this marker with
 TPM claims request `L1`, like Secure Enclave claims. The gateway verifies them as `L0`
 until hardware attestation is supported. Real TPM signing is unverified on hosted CI.
 See [platform support](docs/platform-support.md#key-protection) for the test limits.
-For full uninstall, keep this order. First remove the schedule. For a Windows SYSTEM job, remove the task of each home only, as [Stop the scheduled claims](docs/client.md#stop-the-scheduled-claims-and-remove-the-client) describes. Skip its last step, the package uninstall. Then run `open-pact-client --home <home> delete-device-key` for each home. On Windows, run it with the machine client's full path, from the account that joined the device. Uninstall the package and delete the home only after that.
+For full uninstall, run `open-pact-client --home <home> uninstall` for each home. It lists the job that runs as you, the device key and the client files, and removes them in the right order after one approval. It never elevates and does not touch a SYSTEM job: IT removes that before the package is uninstalled, because the package uninstall does not remove it. It prints the package-manager command that removes the package and does not run it; run that command after `uninstall`. To do the steps by hand, remove the schedule first (for a Windows SYSTEM job, the task of each home only, as [Stop the scheduled claims](docs/client.md#stop-the-scheduled-claims-and-remove-the-client) describes, skipping its last step), then run `open-pact-client --home <home> delete-device-key` for each home, then uninstall the package and delete the home.
 Schedule removal keeps the device key. Key deletion removes the persisted CNG key, its marker, and any software device key file.
 On Windows, run key deletion as the user who created the key or as SYSTEM. A different administrator has no explicit key access.
 Windows CI checks creator deletion after removal of administrator membership, SYSTEM deletion, and refusal for a different administrator through the software CNG provider.

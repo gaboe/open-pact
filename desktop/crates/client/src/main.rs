@@ -9,12 +9,13 @@ use gpui_component::{
     switch::Switch,
 };
 use open_pact_client::{
-    AcceptPreview, ClaimReport, JoinChoices, JoinPreview, JoinStep, Session, StepState,
-    WAITING_FOR_JOB, status::Report,
+    AcceptPreview, ApprovedSetup, ClaimReport, JoinChoices, JoinPreview, JoinStep, Session,
+    StepState, UninstallPlan, WAITING_FOR_JOB, status::Report,
 };
 use open_pact_core::{DeviceStatus, Schedule};
 use runner::{
-    Runner, client,
+    Runner,
+    client::{self, RemovalNote},
     desktop::*,
     engine::{self, Engine, Opened, Reply, owns_progress},
     lang::{self, Lang},
@@ -48,6 +49,32 @@ enum Screen {
     Unreadable,
     Status(Arc<Report>),
     Changed(Arc<AcceptPreview>),
+    /// The list of what removing open-pact does: the client library's steps, and the notes of the
+    /// app: how the owner removes the app and the command line tool copy by hand.
+    Uninstall(Arc<(UninstallPlan, Vec<RemovalNote>)>),
+    /// The removal stopped and the new list could not be made. Nothing here runs a removal: a new
+    /// list has to come first.
+    UninstallLost(String),
+    /// open-pact is removed: what was done, what is still there, and what the owner still does.
+    Removed(Removed),
+    /// IT approved the device, but the list of what comes next was not approved as a whole: the
+    /// steps that are left, for the owner to approve.
+    Approve(ApprovedSetup),
+}
+
+/// What a removal did, by its real result.
+#[derive(Clone, Default)]
+struct Removed {
+    /// The steps that finished.
+    done: Vec<String>,
+    /// What is still there after the run.
+    left: Vec<String>,
+    notes: Vec<RemovalNote>,
+    /// The disk was read again after the run. Without it the result is not confirmed, and the
+    /// screen does not say that open-pact is removed.
+    verified: bool,
+    /// A TPM key that this account cannot delete stays. Open-pact is not removed while it does.
+    key_kept: bool,
 }
 
 /// What became of a join link that the system gave the app.
@@ -62,7 +89,15 @@ enum Operation {
     Open,
     Install(bool),
     Preview(String),
-    Join(String, Vec<String>, bool),
+    /// The invitation the owner reviewed (empty to resume), the folders the owner approved, the
+    /// manifest they read, and the approved steps that follow the enrolment (a resume of an older
+    /// record, or the Approve screen).
+    Join(
+        String,
+        Vec<PathBuf>,
+        Option<open_pact_core::ManifestHash>,
+        Option<ApprovedSetup>,
+    ),
     /// Starts this app again through the UAC prompt, then quits this instance. The join link, when
     /// the join started from one, goes to the new process.
     Restart(Option<String>),
@@ -73,6 +108,8 @@ enum Operation {
     Schedule(bool),
     UpdateCli(String),
     RemoveCopy(OtherCopy),
+    UninstallPreview,
+    Uninstall(Arc<(UninstallPlan, Vec<RemovalNote>)>),
 }
 
 enum Outcome {
@@ -97,6 +134,125 @@ enum Outcome {
     Unreadable(Unreadable),
     /// The join failed. The report is the saved state after the failure, and the text is why.
     JoinFailed(Report, String),
+    UninstallPreview(UninstallPlan, Vec<RemovalNote>),
+    /// What the removal did, by its real result.
+    Uninstalled(Removed),
+    /// The removal stopped with this error. The list is made again from what is left, so that the
+    /// next press does what the screen says.
+    UninstallFailed(String, UninstallPlan, Vec<RemovalNote>),
+    /// The removal stopped, and no new list could be made: the error, and nothing to run.
+    UninstallLost(String),
+    /// The join signed nothing: the company published another manifest after the owner read one.
+    /// The text, and the invitation that the owner reviewed: the new review is made from it.
+    ManifestChanged(String, String),
+    /// The steps after the enrolment need the owner's approval first: the list to show, with the
+    /// settings it was made from. A list that changed after it was shown comes back the same way.
+    ApprovalNeeded(ApprovedSetup),
+}
+
+/// The join action as the folder boxes say it: the scan line lists the folders typed now.
+fn with_folders(
+    action: &open_pact_client::JoinAction,
+    folders: &[PathBuf],
+) -> open_pact_client::JoinAction {
+    use open_pact_client::JoinAction;
+    match action {
+        JoinAction::ScanFolders { .. } => JoinAction::ScanFolders {
+            folders: folders.to_vec(),
+        },
+        JoinAction::Deferred { command, actions } => JoinAction::Deferred {
+            command: command.clone(),
+            actions: actions
+                .iter()
+                .map(|inner| with_folders(inner, folders))
+                .collect(),
+        },
+        other => other.clone(),
+    }
+}
+
+/// Does the list the owner approved: the client library's steps, which remove only what this
+/// user's client owns and never elevate. Then it reads what is left, so that the result shows what
+/// is done and what is still there. The notes say what the owner removes by hand: the app, and the
+/// command line tool copy.
+/// What the screen shows after a removal stopped: the list made again from what is left, so that
+/// the next press does what the screen says. When no new list can be made, there is nothing to run.
+fn after_failed_removal(
+    error: String,
+    left: Result<UninstallPlan, String>,
+    notes: Vec<RemovalNote>,
+) -> Outcome {
+    match left {
+        Ok(plan) => Outcome::UninstallFailed(error, plan, notes),
+        Err(again) => Outcome::UninstallLost(format!("{error} {again}")),
+    }
+}
+
+/// How the owner removes the app and the command line tool copy by hand, for the app that runs.
+fn app_notes(runner: &Runner) -> Vec<RemovalNote> {
+    std::env::current_exe()
+        .map(|exe| client::app_removal_notes(runner, &exe))
+        .unwrap_or_default()
+}
+
+/// The lines that the client library wrote, as notes. They stay in English.
+fn library_notes(lines: Vec<String>) -> impl Iterator<Item = RemovalNote> {
+    lines.into_iter().map(RemovalNote::Library)
+}
+
+/// What the removal screen says first. Only a confirmed read with nothing left and no kept TPM key
+/// says that open-pact is removed.
+fn removed_title(removed: &Removed, w: &Words) -> &'static str {
+    if !removed.verified {
+        w.remove.unconfirmed
+    } else if removed.left.is_empty() && !removed.key_kept {
+        w.remove.removed
+    } else {
+        w.remove.partly_removed
+    }
+}
+
+async fn remove_everything(
+    session: &Session,
+    plan: &UninstallPlan,
+    app_notes: &[RemovalNote],
+) -> Result<Outcome, String> {
+    let finished = session
+        .uninstall(plan)
+        .await
+        .map_err(|e| format!("{e:#}"))?;
+    // `finished` holds what the run really removed. What is left, and what stays, come from a new
+    // read of the disk, never from the list before the run.
+    let mut removed = Removed {
+        done: finished.done.iter().map(ToString::to_string).collect(),
+        ..Removed::default()
+    };
+    removed
+        .notes
+        .extend(finished.kept.iter().cloned().map(RemovalNote::Kept));
+    match session.uninstall_plan() {
+        Ok(left) => {
+            removed.verified = true;
+            removed.left = left.steps.iter().map(ToString::to_string).collect();
+            // A TPM key that this account cannot delete stays: the screen never says that
+            // open-pact is removed while it is there.
+            removed.key_kept = left.key_note.is_some();
+            // The gateway note is the one of the list before the run: the run deleted the
+            // enrolment, and a device that another process enrolled meanwhile is not the one that
+            // was removed.
+            removed
+                .notes
+                .extend(library_notes(left.notes_for(plan.gateway_note())));
+        }
+        Err(error) => {
+            removed
+                .notes
+                .push(RemovalNote::ReadAgainFailed(format!("{error:#}")));
+            removed.notes.extend(library_notes(plan.notes()));
+        }
+    }
+    removed.notes.extend(app_notes.iter().cloned());
+    Ok(Outcome::Uninstalled(removed))
 }
 
 impl Outcome {
@@ -130,6 +286,23 @@ impl Outcome {
             Self::Check(check, _) => format!("denied: {}", check.reasons.join("; ")),
             Self::Changes(changes) => format!("{} changes", changes.changes.len()),
             Self::Removed(output, _) => output.lines().next().unwrap_or_default().to_owned(),
+            Self::UninstallPreview(plan, notes) => {
+                format!("{} steps, {} notes", plan.steps.len(), notes.len())
+            }
+            Self::Uninstalled(removed) => format!(
+                "{} steps done, {} left",
+                removed.done.len(),
+                removed.left.len()
+            ),
+            Self::UninstallFailed(error, ..) | Self::UninstallLost(error) => {
+                format!("failed: {}", error.lines().next().unwrap_or_default())
+            }
+            Self::ManifestChanged(..) => {
+                "the company changed the manifest; nothing was signed".into()
+            }
+            Self::ApprovalNeeded(approved) => {
+                format!("{} steps wait for approval", approved.steps.len())
+            }
             Self::Unreadable(unreadable) => format!(
                 "unknown: {}",
                 unreadable
@@ -254,7 +427,6 @@ struct AppView {
     /// hands the link on, while the input still holds this text.
     link: Option<String>,
     folders: Vec<Entity<InputState>>,
-    automatic: bool,
     also_terminal: bool,
     busy: bool,
     /// The number of the operation in flight, or the last one. Each operation's progress loop
@@ -295,6 +467,8 @@ struct AppView {
     language_load: Option<lang::Failure>,
     /// The zip copy of this app that an earlier install left behind, when this one is the package.
     old_copy: Option<PathBuf>,
+    /// The client uninstall has a step to do here. The invitation screen offers the removal then.
+    removable: bool,
 }
 
 impl AppView {
@@ -316,7 +490,6 @@ impl AppView {
             invitation: cx.new(|cx| InputState::new(window, cx).placeholder("opi1:…")),
             link: None,
             folders: Vec::new(),
-            automatic: false,
             also_terminal: true,
             busy: false,
             operation: 0,
@@ -338,6 +511,7 @@ impl AppView {
             language_save: None,
             language_load: None,
             old_copy: None,
+            removable: false,
         }
     }
 
@@ -401,7 +575,7 @@ impl AppView {
                     preview_of(&engine::session(&installed)?, &invitation).await
                 })
             }
-            Operation::Join(invitation, folders, auto_send) => engine.call(
+            Operation::Join(invitation, folders, manifest_hash, approved) => engine.call(
                 if invitation.is_empty() {
                     "Resume join"
                 } else {
@@ -410,11 +584,25 @@ impl AppView {
                 Outcome::summary,
                 async move {
                     let session = engine::session(&installed)?;
+                    // A resume keeps the folders of the device. Else the list that the Review
+                    // screen showed is the whole list the owner approved.
+                    let folders = if invitation.is_empty() && folders.is_empty() {
+                        session.folders().map_err(|e| format!("{e:#}"))?
+                    } else {
+                        folders
+                    };
                     let choices = JoinChoices {
                         software_key: false,
                         no_wait: false,
-                        auto_send,
-                        folders: folders.into_iter().map(PathBuf::from).collect(),
+                        // The owner approved the list, with its job, when they signed. A list that
+                        // was approved on the Approve screen carries its own choice.
+                        auto_send: approved.as_ref().is_none_or(|approved| approved.auto_send),
+                        folders,
+                        // The join signs the manifest the owner read, or nothing.
+                        manifest_hash,
+                        // A join that holds no saved list asks for approval first. The command does
+                        // the list that was shown only while it is still that list.
+                        approved,
                     };
                     let cancel = std::future::pending::<()>();
                     let joined = if invitation.is_empty() {
@@ -425,7 +613,7 @@ impl AppView {
                     let joined = match joined {
                         Ok(joined) => joined,
                         Err(error) => {
-                            let failure = join_failure(&error);
+                            let failure = join_failure(&error, &invitation);
                             if failure.is_ok() {
                                 return failure;
                             }
@@ -515,6 +703,30 @@ impl AppView {
                         .map(Outcome::Status)
                 },
             ),
+            Operation::UninstallPreview => {
+                engine.call("Remove preview", Outcome::summary, async move {
+                    let plan = engine::session(&installed)?
+                        .uninstall_plan()
+                        .map_err(|e| format!("{e:#}"))?;
+                    Ok(Outcome::UninstallPreview(plan, app_notes(&runner)))
+                })
+            }
+            Operation::Uninstall(view) => {
+                engine.call("Remove open-pact", Outcome::summary, async move {
+                    let session = engine::session(&installed)?;
+                    let (plan, notes) = (&view.0, &view.1);
+                    match remove_everything(&session, plan, notes).await {
+                        Ok(outcome) => Ok(outcome),
+                        // Show what is left, not the list that was approved before this run.
+                        // When no new list can be made, no run button stays on the screen.
+                        Err(error) => Ok(after_failed_removal(
+                            error,
+                            session.uninstall_plan().map_err(|e| format!("{e:#}")),
+                            app_notes(&runner),
+                        )),
+                    }
+                })
+            }
             Operation::RemoveCopy(copy) => {
                 engine.call("Remove another copy", Outcome::summary, async move {
                     let (run, target, home) = (runner.clone(), copy, installed.clone());
@@ -604,14 +816,13 @@ impl AppView {
                 let resume = opened.resume_join();
                 let warning = opened.warning.clone();
                 self.adopt(opened);
-                if let Some(automatic) = resume {
-                    self.run(Operation::Join(String::new(), Vec::new(), automatic), cx);
+                if resume.is_some() {
+                    self.run(Operation::Join(String::new(), Vec::new(), None, None), cx);
                     // Starting an operation clears the error; the warning of the open stays.
                     self.error = self.error.take().or(warning.map(Notice::Text));
                 }
             }
             Ok(Outcome::Preview(preview, invitation)) => {
-                self.automatic = false;
                 self.folders.clear();
                 self.screen = Screen::Review(Arc::new(preview), invitation);
             }
@@ -644,6 +855,31 @@ impl AppView {
                 self.removal_output = Some(output);
                 self.others = others;
             }
+            Ok(Outcome::UninstallPreview(plan, notes)) => {
+                self.removable = !plan.steps.is_empty();
+                self.screen = Screen::Uninstall(Arc::new((plan, notes)));
+            }
+            Ok(Outcome::UninstallFailed(error, plan, notes)) => {
+                self.removable = !plan.steps.is_empty();
+                self.screen = Screen::Uninstall(Arc::new((plan, notes)));
+                self.error = Some(Notice::Text(error));
+            }
+            // A run that could not be checked again leaves no list to run: the owner asks for a
+            // new one, and the run button comes back only with a list that was made.
+            Ok(Outcome::UninstallLost(error)) => {
+                self.screen = Screen::UninstallLost(error);
+            }
+            Ok(Outcome::Uninstalled(removed)) => {
+                self.removable = !removed.verified || !removed.left.is_empty();
+                self.screen = Screen::Removed(removed);
+            }
+            // Nothing was signed: read the manifest that the company publishes now.
+            Ok(Outcome::ManifestChanged(text, invitation)) => {
+                self.screen = Screen::Invitation;
+                self.run(Operation::Preview(invitation), cx);
+                self.error = Some(Notice::Text(text));
+            }
+            Ok(Outcome::ApprovalNeeded(approved)) => self.screen = Screen::Approve(approved),
             Ok(Outcome::Unreadable(unreadable)) => {
                 self.screen = Screen::Unreadable;
                 self.error = Some(Notice::Unreadable(unreadable));
@@ -720,6 +956,7 @@ impl AppView {
 
     /// The device status that the app found when it opened, with the other copies of the tool.
     fn adopt(&mut self, opened: Opened) {
+        self.removable = opened.removable;
         self.others = opened.others;
         self.active = opened.active;
         self.error = opened.warning.map(Notice::Text);
@@ -872,14 +1109,18 @@ impl AppView {
                         .child(Checkbox::new("also-terminal").label("Also use it in Terminal").checked(self.also_terminal).disabled(self.busy)
                             .on_click(cx.listener(|this, checked: &bool, _, cx| { this.also_terminal = *checked; cx.notify(); })))
                         .child(note("Adds the folder to your PATH. You can skip this. Open a new Terminal after installation.").pl(px(26.))))
-                    .child(actions().child(self.action("install", "Install and continue", |this, _| Operation::Install(this.also_terminal), cx)))
+                    .child(actions()
+                        .child(self.button("uninstall-from-install", w.remove.button, |_, _| Operation::UninstallPreview, false, cx).ghost())
+                        .child(self.action("install", "Install and continue", |this, _| Operation::Install(this.also_terminal), cx)))
                     .child(runs("copies the bundled tool, then runs", "open-pact-client --version"))
             }
             Screen::Invitation => column()
                 .child(title("Join your company"))
                 .child(div().text_color(rgb(INK_2)).child(w.link.invitation_instruction))
                 .child(column().gap_1p5().child(label("Invitation")).child(Input::new(&self.invitation)))
-                .child(actions().child(self.action("continue", "Continue", |this, cx| Operation::Preview(this.invitation.read(cx).value().to_string()), cx))),
+                .child(actions()
+                    .when(self.removable, |actions| actions.child(self.button("uninstall-from-invitation", w.remove.button, |_, _| Operation::UninstallPreview, false, cx).ghost()))
+                    .child(self.action("continue", "Continue", |this, cx| Operation::Preview(this.invitation.read(cx).value().to_string()), cx))),
             Screen::Unreadable => column().gap(px(14.))
                 .child(title(w.link.unreadable_title))
                 .child(div().text_color(rgb(INK_2)).child(w.link.unreadable_body))
@@ -910,13 +1151,18 @@ impl AppView {
                 if !self.folders.is_empty() {
                     view = view.child(column().gap_1p5().child(label("Folders to scan")).children(self.folders.iter().map(Input::new)));
                 }
-                view.child(column().gap_1()
-                        .child(Checkbox::new("automatic").label("Send results automatically").checked(self.automatic).disabled(preview.schedule.is_none() || self.busy)
-                            .on_click(cx.listener(|this, checked: &bool, _, cx| { this.automatic = *checked; cx.notify(); })))
-                        .child(note(preview.schedule.as_ref().map(schedule_text).unwrap_or_else(|| "No automatic sending schedule.".into())).pl(px(26.))))
+                // The scan line shows the folders as they are in the boxes now, which is what signing sends.
+                let typed = typed_folders(&self.folders.iter().map(|p| p.read(cx).value().to_string()).collect::<Vec<_>>());
+                let lines: Vec<String> = preview.plan.iter().map(|action| with_folders(action, &typed).to_string()).collect();
+                let manifest = preview.manifest_hash.clone();
+                view.child(plan_list(w.setup.plan_heading, lines))
+                    .child(note(match &preview.schedule {
+                        Some(schedule) => (w.setup.schedule_note)(&schedule_text(schedule)),
+                        None => w.setup.no_schedule.to_owned(),
+                    }))
                     .child(actions()
                         .child(Button::new("cancel").label("Cancel").disabled(self.busy).on_click(cx.listener(|this, _, _, cx| { this.screen = Screen::Invitation; cx.notify(); })))
-                        .child(self.action("join", "Sign and join", move |this, cx| Operation::Join(reviewed.clone(), this.folders.iter().map(|p| p.read(cx).value().to_string()).collect(), this.automatic), cx).disabled(self.busy || !matches)))
+                        .child(self.action("join", "Sign and join", move |this, cx| Operation::Join(reviewed.clone(), typed_folders(&this.folders.iter().map(|p| p.read(cx).value().to_string()).collect::<Vec<_>>()), Some(manifest.clone()), None), cx).disabled(self.busy || !matches)))
             }
             Screen::NeedsAdmin => column().gap(px(14.))
                 .child(title("Administrator rights are needed"))
@@ -930,7 +1176,10 @@ impl AppView {
                 .child(actions().child(self.action("reload", "Refresh status", |_, _| Operation::Status, cx))),
             Screen::Status(status) => {
                 if status.approval.state == Some(DeviceStatus::Revoked) {
-                    return column().child(verdict(Tone::Bad, "IT removed this device", "Ask IT if this is a mistake."));
+                    // The owner can still remove what this client left on the computer.
+                    return column()
+                        .child(verdict(Tone::Bad, "IT removed this device", "Ask IT if this is a mistake."))
+                        .when(self.removable, |view| view.child(actions().child(self.button("uninstall-from-revoked", w.remove.button, |_, _| Operation::UninstallPreview, false, cx).ghost())));
                 }
                 let head = headline(&status);
                 let mut view = column().child(verdict(head.tone, head.heading, head.detail));
@@ -1018,8 +1267,46 @@ impl AppView {
                 }
                 view.child(div().flex().gap_1()
                         .child(self.button("refresh", "Refresh status", |_, _| Operation::Status, false, cx).ghost().small())
-                        .child(self.button("changes", "Review changes", |_, _| Operation::Changes, false, cx).ghost().small()))
+                        .child(self.button("changes", "Review changes", |_, _| Operation::Changes, false, cx).ghost().small())
+                        .child(self.button("uninstall", w.remove.button, |_, _| Operation::UninstallPreview, false, cx).ghost().small()))
             }
+            Screen::Uninstall(view) => {
+                let (plan, app_notes) = (&view.0, &view.1);
+                let steps: Vec<String> = plan.steps.iter().map(ToString::to_string).collect();
+                let notes: Vec<String> = library_notes(plan.notes()).chain(app_notes.iter().cloned()).map(|note| note.text(w)).collect();
+                let nothing = plan.steps.is_empty();
+                let view = view.clone();
+                column().gap(px(14.))
+                    .child(title(w.remove.title))
+                    .child(div().text_color(rgb(INK_2)).child(w.remove.intro))
+                    .child(if nothing { note(w.remove.nothing_left).into_any_element() } else { plan_list(w.remove.list_heading, steps).into_any_element() })
+                    .children(notes.into_iter().map(note))
+                    .child(actions()
+                        .child(Button::new("cancel-uninstall").label(w.remove.cancel).disabled(self.busy).on_click(cx.listener(|this, _, _, cx| this.run(Operation::Status, cx))))
+                        .child(Button::new("uninstall-everything").label(w.remove.run).danger().disabled(self.busy || nothing)
+                            .on_click(cx.listener(move |this, _, _, cx| this.run(Operation::Uninstall(view.clone()), cx)))))
+            }
+            Screen::UninstallLost(error) => column().gap(px(14.))
+                .child(title(w.remove.lost_title))
+                .child(div().text_color(rgb(INK_2)).child((w.remove.lost_body)(&error)))
+                .child(actions()
+                    .child(Button::new("cancel-uninstall").label(w.remove.cancel).disabled(self.busy).on_click(cx.listener(|this, _, _, cx| this.run(Operation::Status, cx))))
+                    .child(self.action("uninstall-again", w.remove.new_list, |_, _| Operation::UninstallPreview, cx))),
+            Screen::Removed(removed) => column().gap(px(14.))
+                .child(title(removed_title(&removed, w)))
+                .child(plan_list(w.remove.done_heading, removed.done))
+                .when(!removed.left.is_empty(), |view| view.child(plan_list(w.remove.left_heading, removed.left)))
+                .children(removed.notes.iter().map(|removal| note(removal.text(w))))
+                .child(actions().child(Button::new("close").label(w.remove.close).on_click(cx.listener(|_, _, _, cx| cx.quit())))),
+            Screen::Approve(approved) => column().gap(px(14.))
+                .child(title(w.setup.approve_title))
+                .child(div().text_color(rgb(INK_2)).child(w.setup.approve_body))
+                .child(plan_list(w.setup.approve_heading, approved.steps.clone()))
+                .child(actions()
+                    .child(self.button("approve-later", w.setup.approve_later, |_, _| Operation::Status, false, cx))
+                    // The button sends the list that this screen shows, not a plain yes: the join
+                    // does it only while the device would still do the same.
+                    .child(self.action("approve-rest", w.setup.approve_run, move |_, _| Operation::Join(String::new(), approved.folders.clone(), None, Some(approved.clone())), cx))),
             Screen::Changed(changes) => {
                 let mut list = table();
                 for change in &changes.changes {
@@ -1166,6 +1453,33 @@ fn step_view(event: &JoinStep) -> Div {
     )
 }
 
+/// A heading and one numbered note per line: what the owner approves with one button.
+fn plan_list(heading: &str, lines: Vec<String>) -> Div {
+    column()
+        .gap_1p5()
+        .child(label(heading.to_owned()))
+        .children(lines.into_iter().enumerate().map(|(at, text)| {
+            div()
+                .flex()
+                .gap_2()
+                .child(
+                    div()
+                        .flex_none()
+                        .w(px(22.))
+                        .text_color(rgb(MUTED))
+                        .child(format!("{}.", at + 1)),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(px(14.))
+                        .text_color(rgb(INK_2))
+                        .child(text),
+                )
+        }))
+}
+
 fn schedule_text(schedule: &Schedule) -> String {
     let line = schedule.to_string();
     let line = line.strip_prefix("Automatic claims: ").unwrap_or(&line);
@@ -1174,18 +1488,25 @@ fn schedule_text(schedule: &Schedule) -> String {
         .next()
         .map(|c| c.to_uppercase().collect::<String>())
         .unwrap_or_default();
-    format!(
-        "{first}{}. You can turn it off later.",
-        letters.as_str().trim_end_matches('.')
-    )
+    format!("{first}{}.", letters.as_str().trim_end_matches('.'))
 }
 
 /// The device status with the online parts, as the status screen shows it.
 /// A join that stopped for lack of administrator rights, before it sent anything, is a screen with
 /// a restart button. Any other failure is a text.
-fn join_failure(error: &anyhow::Error) -> Result<Outcome, String> {
+fn join_failure(error: &anyhow::Error, invitation: &str) -> Result<Outcome, String> {
     if error.is::<open_pact_client::NeedsElevation>() {
         Ok(Outcome::NeedsElevation)
+    } else if let Some(needed) = error.downcast_ref::<open_pact_client::ApprovalNeeded>() {
+        Ok(Outcome::ApprovalNeeded(needed.approved()))
+    } else if let Some(changed) = error.downcast_ref::<open_pact_client::PlanChanged>() {
+        // The device would do something else now than the list that was shown: show the new list.
+        Ok(Outcome::ApprovalNeeded(changed.approved()))
+    } else if error.is::<open_pact_client::ManifestChanged>() {
+        Ok(Outcome::ManifestChanged(
+            format!("{error:#}"),
+            invitation.to_owned(),
+        ))
     } else {
         Err(format!("{error:#}"))
     }
@@ -1333,6 +1654,19 @@ async fn preview_of(session: &Session, invitation: &str) -> Result<Outcome, Stri
         .await
         .map(|preview| Outcome::Preview(preview, invitation.to_owned()))
         .map_err(|e| format!("{e:#}"))
+}
+
+/// The folders in the boxes, trimmed and normalized as a join takes them. The Review screen shows
+/// these paths and the join gets the same ones, so the list that the owner approves is the list
+/// that runs.
+fn typed_folders(boxes: &[String]) -> Vec<PathBuf> {
+    let trimmed: Vec<PathBuf> = boxes
+        .iter()
+        .map(|text| text.trim())
+        .filter(|text| !text.is_empty())
+        .map(PathBuf::from)
+        .collect();
+    open_pact_client::normalize_folders(&trimmed).unwrap_or(trimmed)
 }
 
 async fn status_of(session: &Session) -> Result<Report, String> {
@@ -1522,6 +1856,14 @@ fn main() {
     });
 }
 
+/// The sample removal list with the note about how the app is removed replaced by `app`.
+#[cfg(all(feature = "snapshot", target_os = "macos"))]
+fn with_app_note(app: client::AppInstall) -> (UninstallPlan, Vec<RemovalNote>) {
+    let (plan, mut notes) = runner::samples::uninstall_plan();
+    notes[0] = RemovalNote::App(app);
+    (plan, notes)
+}
+
 #[cfg(all(feature = "snapshot", target_os = "macos"))]
 fn snapshots(output: PathBuf) {
     use runner::samples;
@@ -1531,8 +1873,11 @@ fn snapshots(output: PathBuf) {
         state,
         detail: None,
     };
-    let mut revoked = samples::report(open_pact_client::status::Verdict::ActionNeeded, 2);
-    revoked.approval.state = Some(DeviceStatus::Revoked);
+    let revoked = || {
+        let mut report = samples::report(open_pact_client::status::Verdict::ActionNeeded, 2);
+        report.approval.state = Some(DeviceStatus::Revoked);
+        report
+    };
     let status = || samples::report(open_pact_client::status::Verdict::ActionNeeded, 2);
     let copy = OtherCopy::new(
         "/opt/fictional/bin/open-pact-client".into(),
@@ -1551,6 +1896,30 @@ fn snapshots(output: PathBuf) {
         (
             "client-2-review-cs",
             Screen::Review(Arc::new(samples::preview()), "opi1:fictional".into()),
+        ),
+        (
+            "client-g-uninstall",
+            Screen::Uninstall(Arc::new(samples::uninstall_plan())),
+        ),
+        (
+            "client-g-uninstall-cs",
+            Screen::Uninstall(Arc::new(samples::uninstall_plan())),
+        ),
+        (
+            "client-g2-uninstall-package",
+            Screen::Uninstall(Arc::new(with_app_note(client::AppInstall::MacosPackage))),
+        ),
+        (
+            "client-g2-uninstall-package-cs",
+            Screen::Uninstall(Arc::new(with_app_note(client::AppInstall::MacosPackage))),
+        ),
+        (
+            "client-g3-uninstall-msi",
+            Screen::Uninstall(Arc::new(with_app_note(client::AppInstall::WindowsInstaller))),
+        ),
+        (
+            "client-g3-uninstall-msi-cs",
+            Screen::Uninstall(Arc::new(with_app_note(client::AppInstall::WindowsInstaller))),
         ),
         (
             "client-3-joining",
@@ -1582,7 +1951,8 @@ fn snapshots(output: PathBuf) {
             "client-6-changed",
             Screen::Changed(Arc::new(samples::changes())),
         ),
-        ("client-7-revoked", Screen::Status(Arc::new(revoked))),
+        ("client-7-revoked", Screen::Status(Arc::new(revoked()))),
+        ("client-7-revoked-cs", Screen::Status(Arc::new(revoked()))),
         ("client-8-denied", Screen::Status(Arc::new(status()))),
         ("client-8-denied-1512", Screen::Status(Arc::new(status()))),
         ("client-8-denied-2560", Screen::Status(Arc::new(status()))),
@@ -1613,9 +1983,89 @@ fn snapshots(output: PathBuf) {
         ("client-e-waiting", Screen::Status(Arc::new(status()))),
         ("client-f-operations", Screen::Status(Arc::new(status()))),
         ("client-f-operations-cs", Screen::Status(Arc::new(status()))),
+        (
+            "client-h-removed",
+            Screen::Removed(Removed {
+                done: vec![
+                    "Stop the scheduled job".into(),
+                    "Delete the device key".into(),
+                ],
+                left: vec![
+                    "Delete the empty folder /home/example/.config/open-pact".into(),
+                ],
+                notes: vec![
+                    RemovalNote::Library("Keep /home/example/.config/open-pact/notes.txt: it is not a file of open-pact.".into()),
+                    RemovalNote::App(client::AppInstall::MacosBundle("/Users/example/Applications/open-pact.app".into())),
+                ],
+                verified: true,
+                key_kept: false,
+            }),
+        ),
+        (
+            "client-h-removed-cs",
+            Screen::Removed(Removed {
+                done: vec![
+                    "Stop the scheduled job".into(),
+                    "Delete the device key".into(),
+                ],
+                left: vec![
+                    "Delete the empty folder /home/example/.config/open-pact".into(),
+                ],
+                notes: vec![
+                    RemovalNote::Library("Keep /home/example/.config/open-pact/notes.txt: it is not a file of open-pact.".into()),
+                    RemovalNote::App(client::AppInstall::MacosBundle("/Users/example/Applications/open-pact.app".into())),
+                ],
+                verified: true,
+                key_kept: false,
+            }),
+        ),
+        ("client-1b-invitation-removable", Screen::Invitation),
+        ("client-1b-invitation-removable-cs", Screen::Invitation),
+        (
+            "client-i-approve",
+            Screen::Approve(ApprovedSetup {
+                auto_send: true,
+                folders: vec![PathBuf::from("/Users/example/Documents")],
+                steps: vec![
+                    "Turn on automatic sending: a job that runs as you".into(),
+                    "Scan ~/Documents for repositories".into(),
+                    "Send the first claim".into(),
+                ],
+                identity: open_pact_client::SetupIdentity {
+                    manifest: open_pact_core::ManifestHash::of(b"fictional manifest"),
+                    job: None,
+                },
+            }),
+        ),
+        (
+            "client-i-approve-cs",
+            Screen::Approve(ApprovedSetup {
+                auto_send: true,
+                folders: vec![PathBuf::from("/Users/example/Documents")],
+                steps: vec![
+                    "Turn on automatic sending: a job that runs as you".into(),
+                    "Scan ~/Documents for repositories".into(),
+                    "Send the first claim".into(),
+                ],
+                identity: open_pact_client::SetupIdentity {
+                    manifest: open_pact_core::ManifestHash::of(b"fictional manifest"),
+                    job: None,
+                },
+            }),
+        ),
+        (
+            "client-j-uninstall-lost",
+            Screen::UninstallLost("The removal stopped: the job changed while it ran".into()),
+        ),
+        (
+            "client-j-uninstall-lost-cs",
+            Screen::UninstallLost("The removal stopped: the job changed while it ran".into()),
+        ),
     ] {
         let (width, height) = match name {
             "client-9-actions" | "client-a-vpn-only" => (1100., 980.),
+            "client-2-review" | "client-2-review-cs" => (520., 1240.),
+            _ if name.starts_with("client-g") => (520., 1240.),
             _ if name.ends_with("-1512") => (1512., 982.),
             _ if name.ends_with("-2560") => (2560., 1440.),
             _ => (520., 740.),
@@ -1674,6 +2124,11 @@ fn snapshots(output: PathBuf) {
                     if name == "client-d2-old-zip-copy" {
                         app.old_copy = Some("/Users/fictional/Applications/open-pact.app".into());
                     }
+                    if name.starts_with("client-1b-invitation-removable")
+                        || name.starts_with("client-7-revoked")
+                    {
+                        app.removable = true;
+                    }
                     if name == "client-d-other-copy" {
                         app.others = vec![copy.clone()];
                     }
@@ -1706,8 +2161,9 @@ mod tests {
     #[cfg(feature = "snapshot")]
     use super::status_after_read;
     use super::{
-        Enrolment, IncomingStep, LinkDecision, LinkNotice, Notice, Outcome, Reason, Screen,
-        Unreadable, failed_join, incoming_step, join_failure, link_decision, link_waits,
+        Enrolment, IncomingStep, LinkDecision, LinkNotice, Notice, Outcome, Reason, Removed,
+        Screen, Unreadable, after_failed_removal, failed_join, incoming_step, join_failure,
+        link_decision, link_waits, remove_everything, removed_title, typed_folders,
     };
     #[cfg(feature = "snapshot")]
     use runner::lang::Lang;
@@ -1718,7 +2174,8 @@ mod tests {
     #[cfg(feature = "snapshot")]
     use runner::{ownership, samples};
     #[cfg(feature = "snapshot")]
-    use std::path::{Path, PathBuf};
+    use std::path::Path;
+    use std::path::PathBuf;
 
     #[cfg(feature = "snapshot")]
     /// What the app protects after `outcome`, given what it protected before.
@@ -1763,12 +2220,15 @@ mod tests {
     fn a_refusal_for_lack_of_elevation_maps_to_the_administrator_step() {
         let refusal = anyhow::Error::new(open_pact_client::NeedsElevation);
         assert!(matches!(
-            join_failure(&refusal),
+            join_failure(&refusal, "opi1:fictional"),
             Ok(Outcome::NeedsElevation)
         ));
         let wrapped = refusal.context("join");
         assert!(
-            matches!(join_failure(&wrapped), Ok(Outcome::NeedsElevation)),
+            matches!(
+                join_failure(&wrapped, "opi1:fictional"),
+                Ok(Outcome::NeedsElevation)
+            ),
             "a context layer keeps the refusal"
         );
     }
@@ -2005,9 +2465,205 @@ mod tests {
     }
 
     #[test]
+    fn an_approval_that_is_missing_and_a_changed_manifest_map_to_their_screens() {
+        let identity = open_pact_client::SetupIdentity {
+            manifest: open_pact_core::ManifestHash::of(b"fictional manifest"),
+            job: None,
+        };
+        let needed = anyhow::Error::new(open_pact_client::ApprovalNeeded {
+            steps: vec!["Turn on automatic sending".into()],
+            auto_send: true,
+            folders: vec![PathBuf::from("/fictional/one")],
+            identity: identity.clone(),
+        })
+        .context("join");
+        match join_failure(&needed, "opi1:fictional") {
+            Ok(Outcome::ApprovalNeeded(approved)) => {
+                assert_eq!(approved.steps, ["Turn on automatic sending"]);
+                assert_eq!(approved.folders, [PathBuf::from("/fictional/one")]);
+                assert!(approved.auto_send);
+                // The confirmation carries what the steps are for: the button sends it back whole.
+                assert_eq!(approved.identity, identity);
+            }
+            _ => panic!("the steps wait for approval"),
+        }
+        // A list that changed after it was shown shows the new list the same way.
+        let changed = anyhow::Error::new(open_pact_client::PlanChanged {
+            steps: vec!["Stop the job that runs now".into()],
+            auto_send: false,
+            folders: Vec::new(),
+            identity,
+        });
+        match join_failure(&changed, "opi1:fictional") {
+            Ok(Outcome::ApprovalNeeded(approved)) => {
+                assert_eq!(approved.steps, ["Stop the job that runs now"]);
+                assert!(!approved.auto_send);
+            }
+            _ => panic!("a new preview follows a changed list"),
+        }
+        let hash = |text: &[u8]| open_pact_core::ManifestHash::of(text);
+        let changed = anyhow::Error::new(open_pact_client::ManifestChanged {
+            approved: hash(b"one"),
+            now: hash(b"two"),
+        });
+        match join_failure(&changed, "opi1:fictional") {
+            Ok(Outcome::ManifestChanged(text, invitation)) => {
+                assert!(text.contains("changed the manifest"), "{text}");
+                assert_eq!(invitation, "opi1:fictional");
+            }
+            _ => panic!("a new review follows"),
+        }
+    }
+
+    #[test]
+    fn the_review_shows_and_runs_the_same_trimmed_paths() {
+        let boxes = vec![
+            "  /fictional/one  ".to_owned(),
+            "   ".to_owned(),
+            String::new(),
+        ];
+        assert_eq!(typed_folders(&boxes), [PathBuf::from("/fictional/one")]);
+        let relative = typed_folders(&["fictional/two".to_owned()]);
+        assert!(relative[0].is_absolute(), "{relative:?}");
+        assert!(typed_folders(&[]).is_empty());
+    }
+
+    /// Runs a future that needs no reactor: the removal waits for nothing but the disk.
+    fn block_on<T>(future: impl std::future::Future<Output = T>) -> T {
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        let mut future = std::pin::pin!(future);
+        loop {
+            if let std::task::Poll::Ready(value) = future.as_mut().poll(&mut context) {
+                return value;
+            }
+            std::thread::yield_now();
+        }
+    }
+
+    #[test]
+    fn the_result_of_a_removal_names_the_lock_file_that_stays_and_the_device_of_the_list() {
+        // A folder of its own, so that the lock file next to the home is removed with it.
+        let base = std::env::temp_dir().join(format!(
+            "open-pact-app-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let home = base.join("client");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(home.join("claims.jsonl"), "x").unwrap();
+        let session = open_pact_client::Session::open(
+            Some(home.clone()),
+            PathBuf::from("/fictional/open-pact-client"),
+        )
+        .unwrap();
+        let mut plan = session.uninstall_plan().unwrap();
+        assert!(!plan.steps.is_empty());
+        plan.gateway = Some(open_pact_client::Enrolled {
+            gateway: "https://gateway.example.invalid".into(),
+            device: "pseudonym:7bfd0e4453f4".into(),
+        });
+
+        let Ok(Outcome::Uninstalled(removed)) = block_on(remove_everything(&session, &plan, &[]))
+        else {
+            panic!("the removal ran");
+        };
+
+        // The home is gone and the lock file next to it is not: the screen says so before it says
+        // that open-pact is removed.
+        assert!(!home.exists());
+        assert!(
+            removed.verified && removed.left.is_empty(),
+            "{:?}",
+            removed.left
+        );
+        assert_eq!(removed_title(&removed, &EN), "open-pact is removed.");
+        let lock = removed
+            .notes
+            .iter()
+            .map(|note| note.text(&EN))
+            .find(|note| note.contains(".open-pact-home-"))
+            .expect("a note names the lock file");
+        assert!(lock.contains("stays"), "{lock}");
+        assert!(
+            removed
+                .notes
+                .iter()
+                .any(|note| note.text(&EN).contains("7bfd0e4453f4")),
+            "{:?}",
+            removed.notes
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_kept_tpm_key_never_shows_that_open_pact_is_removed() {
+        let removed = |verified, left: &[&str], key_kept| Removed {
+            left: left.iter().map(|step| step.to_string()).collect(),
+            verified,
+            key_kept,
+            ..Removed::default()
+        };
+        assert_eq!(
+            removed_title(&removed(true, &[], false), &EN),
+            "open-pact is removed."
+        );
+        assert_eq!(
+            removed_title(&removed(true, &[], true), &EN),
+            "Some of open-pact is still here."
+        );
+        assert_eq!(
+            removed_title(&removed(true, &["Delete the empty folder"], false), &EN),
+            "Some of open-pact is still here."
+        );
+        assert_eq!(
+            removed_title(&removed(false, &[], false), &EN),
+            "The removal ran. The result is not confirmed."
+        );
+        // Every title has its Czech wording, so a switch changes it.
+        assert_eq!(
+            removed_title(&removed(true, &[], false), &CS),
+            "open-pact je odebrán."
+        );
+        assert_ne!(
+            removed_title(&removed(true, &[], true), &EN),
+            removed_title(&removed(true, &[], true), &CS)
+        );
+    }
+
+    #[test]
+    fn a_removal_that_stopped_gives_a_new_list_or_no_run_button_at_all() {
+        let plan = open_pact_client::UninstallPlan {
+            steps: vec![open_pact_client::UninstallStep::RemoveHome {
+                home: "/fictional/open-pact".into(),
+            }],
+            kept: Vec::new(),
+            key_note: None,
+            gateway: None,
+            system_job: None,
+            package: None,
+            lock_file: None,
+            identity: Default::default(),
+        };
+        match after_failed_removal("it stopped".into(), Ok(plan), Vec::new()) {
+            Outcome::UninstallFailed(error, plan, _) => {
+                assert_eq!(error, "it stopped");
+                assert!(!plan.steps.is_empty());
+            }
+            _ => panic!("a new list replaces the old one"),
+        }
+        match after_failed_removal("it stopped".into(), Err("no list".into()), Vec::new()) {
+            Outcome::UninstallLost(text) => assert_eq!(text, "it stopped no list"),
+            _ => panic!("no list, nothing to run"),
+        }
+    }
+
+    #[test]
     fn any_other_failure_stays_a_text() {
         let other = anyhow::anyhow!("fictional failure");
-        match join_failure(&other) {
+        match join_failure(&other, "opi1:fictional") {
             Err(text) => assert_eq!(text, "fictional failure"),
             Ok(_) => panic!("a plain failure must not open the administrator step"),
         }

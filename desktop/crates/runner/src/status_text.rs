@@ -400,14 +400,14 @@ pub fn check_is_superseded(check_sent_at: &str, status_claim: Option<&ClaimEvide
 
 /// The join resumes when IT approves a device while the app is closed. A saved "pending" or a
 /// live "approved" with no claim yet means the wizard steps for the first claim are still open.
-/// Returns the automatic-sending choice to resume with.
-pub fn resume_join(status: &Report) -> Option<bool> {
+/// The owner approved those steps when they signed, so the resume carries no choice.
+pub fn resume_join(status: &Report) -> Option<()> {
     let open = match status.approval.state {
         Some(DeviceStatus::Pending) => true,
         Some(DeviceStatus::Approved) => status.last_claim.is_none(),
         _ => false,
     };
-    open.then(|| status.schedule.owner_consented == Some(true))
+    open.then_some(())
 }
 
 /// How the app turns on automatic sending, from the owner's choice that the report holds.
@@ -663,13 +663,14 @@ mod tests {
         let approved = samples::report_approved_without_claim();
         assert_eq!(approved.approval.state, Some(DeviceStatus::Approved));
         assert!(approved.approval.live && approved.last_claim.is_none());
-        assert_eq!(resume_join(&approved), Some(true));
-        let mut declined = samples::report_approved_without_claim();
-        declined.schedule.owner_consented = Some(false);
-        assert_eq!(resume_join(&declined), Some(false));
+        assert_eq!(resume_join(&approved), Some(()));
+        // The owner approved the steps when they signed: a switch left off changes nothing.
+        let mut switch_off = samples::report_approved_without_claim();
+        switch_off.schedule.owner_consented = Some(false);
+        assert_eq!(resume_join(&switch_off), Some(()));
         let mut pending = report(Verdict::ActionNeeded, 0);
         pending.approval.state = Some(DeviceStatus::Pending);
-        assert_eq!(resume_join(&pending), Some(true));
+        assert_eq!(resume_join(&pending), Some(()));
         pending.approval.state = Some(DeviceStatus::Revoked);
         assert_eq!(resume_join(&pending), None);
     }

@@ -56,18 +56,21 @@ enum Command {
         #[arg(
             long,
             requires = "invitation",
-            conflicts_with_all = ["yes", "software_key", "no_wait", "json"]
+            conflicts_with_all = ["yes", "json"]
         )]
         preview: bool,
         /// Print one JSON line per wizard step event. Needs --yes; nothing is asked
         #[arg(long, requires = "yes")]
         json: bool,
-        /// With --json: a folder that holds your repositories, for the manifest's repository checks. Repeatable
-        #[arg(long = "folder", requires = "json")]
+        /// A folder that holds your repositories, for the manifest's repository checks. Repeatable
+        #[arg(long = "folder")]
         folders: Vec<PathBuf>,
-        /// With --json: send claims automatically (on) or not (off) [default: off]
-        #[arg(long, requires = "json", value_enum)]
+        /// Send claims automatically (on) or not (off), as the manifest allows [default: on]
+        #[arg(long, value_enum)]
         auto_send: Option<Toggle>,
+        /// With --json: confirm the first send for the manifest hash that an approval_needed error named, after the signed manifest changed
+        #[arg(long, requires = "json", value_name = "MANIFEST_HASH", value_parser = parse_manifest_hash)]
+        confirm_first_send: Option<open_pact_core::ManifestHash>,
     },
     /// Run the manifest's checks, send a signed claim and fetch a VPN certificate
     Check {
@@ -111,7 +114,20 @@ enum Command {
         #[command(subcommand)]
         command: LogCommand,
     },
-    /// Show how to stop the scheduled claims and remove the client
+    /// Remove this device from open-pact: the scheduled job, the device key and the client home
+    Uninstall {
+        /// Show the list and change nothing
+        #[arg(long)]
+        dry_run: bool,
+        /// Remove without asking. Read the list with --dry-run first
+        #[arg(long, conflicts_with = "dry_run")]
+        yes: bool,
+        /// Print the list (with --dry-run) or the result as JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show what `uninstall` would remove. An older name for `uninstall --dry-run`
+    #[command(hide = true)]
     Stop,
     /// Destroy the device key before full uninstall or rotation
     DeleteDeviceKey,
@@ -231,6 +247,7 @@ impl From<Command> for client::Command {
                 json,
                 folders,
                 auto_send,
+                confirm_first_send,
             } => client::Command::Join {
                 invitation,
                 yes,
@@ -243,6 +260,7 @@ impl From<Command> for client::Command {
                     Toggle::On => client::Toggle::On,
                     Toggle::Off => client::Toggle::Off,
                 }),
+                confirm_first_send,
             },
             Command::Check {
                 dry_run,
@@ -300,7 +318,14 @@ impl From<Command> for client::Command {
                     LogCommand::Show => client::LogCommand::Show,
                 },
             },
-            Command::Stop => client::Command::Stop,
+            Command::Uninstall { dry_run, yes, json } => {
+                client::Command::Uninstall { dry_run, yes, json }
+            }
+            Command::Stop => client::Command::Uninstall {
+                dry_run: true,
+                yes: false,
+                json: false,
+            },
             Command::DeleteDeviceKey => client::Command::DeleteDeviceKey,
         }
     }
@@ -337,6 +362,11 @@ fn terminal() -> client::Host {
             })
         },
     )
+}
+
+/// A manifest hash as the `approval_needed` text prints it: `sha256:` and 64 lowercase hex digits.
+fn parse_manifest_hash(text: &str) -> Result<open_pact_core::ManifestHash, String> {
+    open_pact_core::ManifestHash::try_from(text.to_owned())
 }
 
 fn main() -> ExitCode {
@@ -440,6 +470,20 @@ mod tests {
             Cli::try_parse_from(all).map(|_| ())
         };
         assert!(parse(&["join", "--preview", "opi1:x"]).is_ok());
+        assert!(parse(&["join", "--preview", "--software-key", "opi1:x"]).is_ok());
+        assert!(parse(&["join", "--preview", "--no-wait", "opi1:x"]).is_ok());
+        assert!(
+            parse(&[
+                "join",
+                "--preview",
+                "--software-key",
+                "--no-wait",
+                "--auto-send",
+                "off",
+                "opi1:x"
+            ])
+            .is_ok()
+        );
         assert!(
             parse(&["join", "--preview"]).is_err(),
             "preview needs the invitation"
@@ -461,8 +505,31 @@ mod tests {
             parse(&["join", "--json"]).is_err(),
             "--json asks nothing, so it needs --yes"
         );
-        assert!(parse(&["join", "--yes", "--folder", "/a"]).is_err());
-        assert!(parse(&["join", "--yes", "--auto-send", "on"]).is_err());
+        assert!(
+            parse(&["join", "--yes", "--folder", "/a"]).is_ok(),
+            "the terminal join takes the same answers as the JSON join"
+        );
+        assert!(parse(&["join", "--yes", "--auto-send", "off"]).is_ok());
+        let hash = format!("sha256:{}", "ab".repeat(32));
+        assert!(
+            parse(&["join", "--json", "--yes", "--confirm-first-send", &hash]).is_ok(),
+            "the confirming call of the first send"
+        );
+        assert!(
+            parse(&["join", "--yes", "--confirm-first-send", &hash]).is_err(),
+            "the hash confirms only for --json"
+        );
+        assert!(
+            parse(&[
+                "join",
+                "--json",
+                "--yes",
+                "--confirm-first-send",
+                "sha256:abc"
+            ])
+            .is_err(),
+            "a hash that is not sha256:<64 hex>"
+        );
         assert!(parse(&["join", "--json", "--yes", "--auto-send", "maybe"]).is_err());
         assert!(parse(&["check", "--json"]).is_ok());
         assert!(parse(&["check", "--json", "--dry-run"]).is_err());
@@ -475,7 +542,7 @@ mod tests {
         assert!(parse(&["accept", "--preview", "--yes"]).is_err());
     }
     #[test]
-    fn startup_vpn_recovery_skips_the_commands_that_write_no_file() {
+    fn startup_vpn_recovery_runs_only_for_the_commands_that_hold_the_home_lock() {
         let parse = |args: &[&str]| {
             let mut all = vec!["open-pact-client"];
             all.extend_from_slice(args);
@@ -487,6 +554,15 @@ mod tests {
             &["join", "--preview", "opi1:fictional"],
             &["accept", "--preview"],
             &["schedule", "run", "--system", "--user-home", "fictional"],
+            &["check", "--dry-run"],
+            &["schedule", "status"],
+            &["schedule", "on", "--dry-run"],
+            &["schedule", "off", "--dry-run"],
+            &["folders", "list"],
+            &["log", "head"],
+            &["log", "show"],
+            &["uninstall", "--dry-run"],
+            &["uninstall", "--yes"],
         ] {
             assert!(
                 !client::recovers_vpn_first(&parse(skipped).into_invocation().command),
@@ -499,6 +575,9 @@ mod tests {
             &["join", "opi1:fictional"],
             &["accept"],
             &["schedule", "run"],
+            &["schedule", "on"],
+            &["folders", "add", "fictional"],
+            &["log", "prove"],
         ] {
             assert!(
                 client::recovers_vpn_first(&parse(recovering).into_invocation().command),
@@ -572,6 +651,19 @@ mod schedule {
             }
             assert!(
                 Cli::try_parse_from(["client", "schedule", "on", "--system", "--user"]).is_err()
+            );
+            for args in [
+                vec!["client", "uninstall"],
+                vec!["client", "uninstall", "--dry-run"],
+                vec!["client", "uninstall", "--dry-run", "--json"],
+                vec!["client", "uninstall", "--yes"],
+                vec!["client", "stop"],
+            ] {
+                assert!(Cli::try_parse_from(args).is_ok());
+            }
+            assert!(
+                Cli::try_parse_from(["client", "uninstall", "--yes", "--dry-run"]).is_err(),
+                "a removal and a dry run exclude each other"
             );
         }
     }

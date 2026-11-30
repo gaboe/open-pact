@@ -718,6 +718,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "client")]
     #[test]
     fn removing_a_scoop_copy_that_the_active_job_runs_through_its_shim_is_refused() {
         use crate::engine::remove_copy;

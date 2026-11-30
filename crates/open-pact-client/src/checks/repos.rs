@@ -108,7 +108,7 @@ pub(crate) fn lower_process_priority() {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub(crate) struct RepoScan {
     pub(crate) scanned_at: i64,
     pub(crate) managed_repos_outside: i32,
@@ -124,7 +124,7 @@ pub(crate) struct RepoScan {
     pub(crate) causes: Vec<ScanCause>,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub(crate) struct ScanCause {
     pub(crate) path: PathBuf,
     pub(crate) kind: String,

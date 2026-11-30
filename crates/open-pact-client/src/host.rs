@@ -66,7 +66,9 @@ tokio::task_local! {
 
 /// Runs `future` with `host` as the one that provides input, terminal state and interrupts.
 pub async fn with_host<F: Future>(host: Host, future: F) -> F::Output {
-    HOST.scope(Arc::new(host), future).await
+    // The future lives on the heap: the poll frames of a debug build copy a large future several
+    // times, and a join polls through several of these scopes (see `Session::join`).
+    HOST.scope(Arc::new(host), Box::pin(future)).await
 }
 
 /// How to start a reader of the standard input; the reader is empty without a host. Call the

@@ -228,11 +228,7 @@ impl WindowsKey {
         ensure!(is_elevated()?, "TPM protection requires an elevated join");
         let provider = provider(name).map_err(|error| error.context(super::ProviderUnavailable))?;
         let home_name = std::fs::canonicalize(home)?;
-        let id = format!(
-            "open-pact-{}-{}",
-            hex::encode(Sha256::digest(home_name.as_os_str().as_encoded_bytes())),
-            uuid::Uuid::new_v4()
-        );
+        let id = super::tpm_key_name(home_name.as_os_str(), &uuid::Uuid::new_v4());
         let mut raw = 0;
         check(unsafe {
             NCryptCreatePersistedKey(
@@ -306,34 +302,116 @@ impl WindowsKey {
     }
 
     pub fn delete(home: &Path) -> Result<()> {
-        Self::delete_with_provider(home, PLATFORM)
+        Self::delete_with_provider(home, PLATFORM, None)
     }
 
-    fn delete_with_provider(home: &Path, name: &str) -> Result<()> {
+    /// Deletes the key that an uninstall list approved: the marker must still name `approved_key`,
+    /// and it goes only when it is still the file `marker` names.
+    pub(crate) fn delete_approved(
+        home: &Path,
+        approved_key: &str,
+        marker: crate::home_fs::FileId,
+    ) -> Result<()> {
+        Self::delete_with_provider(home, PLATFORM, Some((approved_key, marker)))
+    }
+
+    /// The account that may delete the key of `home`, in words: the account that made it (the owner
+    /// of its marker, by SID) or SYSTEM.
+    pub(crate) fn owner(home: &Path) -> Result<String> {
+        let sid = file_owner_sid(&home.join(super::TPM_FILE))?;
+        Ok(format!(
+            "the account with the SID {sid} (the account that made the key), or SYSTEM"
+        ))
+    }
+
+    /// Whether this process may delete the key that the marker names: it is the account that made
+    /// the key, or SYSTEM, and the key store does not refuse it. A key that is gone already can be
+    /// cleaned up by the same account.
+    pub(crate) fn can_delete(home: &Path) -> Result<bool> {
+        let marker = home.join(super::TPM_FILE);
+        let id = String::from_utf8(crate::home_fs::read(&marker)?)?;
+        ensure!(
+            !id.contains('\0') && id.starts_with("open-pact-"),
+            "invalid TPM key name"
+        );
+        let sid = current_sid()?;
+        if sid != "S-1-5-18" && sid != file_owner_sid(&marker)? {
+            return Ok(false);
+        }
+        let Ok(provider) = provider(PLATFORM) else {
+            return Ok(false);
+        };
+        let mut raw = 0;
+        let status = unsafe { NCryptOpenKey(provider.0, &mut raw, wide(&id).as_ptr(), 0, FLAGS) };
+        if status == 0 {
+            drop(Handle(raw));
+            return Ok(true);
+        }
+        // NTE_PERM, and E_ACCESSDENIED as the key store may say it.
+        Ok(!(status == NTE_PERM || status as u32 == 0x8007_0005))
+    }
+
+    fn delete_with_provider(
+        home: &Path,
+        name: &str,
+        approved: Option<(&str, crate::home_fs::FileId)>,
+    ) -> Result<()> {
         let result = (|| {
             let marker = home.join(super::TPM_FILE);
             let id = String::from_utf8(crate::home_fs::read(&marker)?)?;
+            if let Some((approved_key, _)) = approved {
+                ensure!(
+                    id == approved_key,
+                    "the TPM marker names another key than the list approved"
+                );
+            }
+            // The marker goes only when it is still the file that the list approved.
+            let remove_marker = || -> Result<()> {
+                match approved {
+                    Some((_, file)) => match crate::home_fs::remove_file_if_same(&marker, file) {
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                        result => Ok(result?),
+                    },
+                    None => super::remove_if_present(&marker),
+                }
+            };
             ensure!(
                 !id.contains('\0') && id.starts_with("open-pact-"),
                 "invalid TPM key name"
+            );
+            // The marker names the key, and a user can rewrite a marker that another account
+            // owns. Only a key that was made for this home is deleted: its name holds the hash of
+            // this home's path, as at its creation.
+            let home_name = std::fs::canonicalize(home)?;
+            ensure!(
+                super::tpm_key_belongs_to(&id, home_name.as_os_str()),
+                "the TPM key named in the marker was not made for this home"
             );
             let provider = provider(name)?;
             let mut raw = 0;
             let status =
                 unsafe { NCryptOpenKey(provider.0, &mut raw, wide(&id).as_ptr(), 0, FLAGS) };
-            if status == NTE_BAD_KEYSET || status == NTE_NOT_FOUND {
+            // The marker names the key, and a user can write a marker. Only the account that
+            // created it, or SYSTEM, deletes the key it names, found or not.
+            let owned = || -> Result<bool> {
                 let sid = current_sid()?;
-                if sid != "S-1-5-18" && sid != file_owner_sid(&marker)? {
+                Ok(sid == "S-1-5-18" || sid == file_owner_sid(&marker)?)
+            };
+            if status == NTE_BAD_KEYSET || status == NTE_NOT_FOUND {
+                if !owned()? {
                     check(NTE_PERM)?;
                 }
-                return super::remove_if_present(&marker);
+                return remove_marker();
             }
             check(status)?;
             let key = Handle(raw);
+            if !owned()? {
+                check(NTE_PERM)?;
+            }
             Self::export_public(&key)?;
             check(unsafe { NCryptDeleteKey(key.0, NCRYPT_SILENT_FLAG) })?;
             std::mem::forget(key);
-            super::remove_if_present(&marker)
+            remove_marker()
         })();
         result.context("delete persisted device key; use the creating user or SYSTEM")
     }
@@ -467,7 +545,7 @@ mod tests {
             check(unsafe { NCryptDeleteKey(key.key.0, NCRYPT_SILENT_FLAG) }).unwrap();
             std::mem::forget(key.key);
             assert!(home.join(super::super::TPM_FILE).exists());
-            WindowsKey::delete_with_provider(&home, SOFTWARE).unwrap();
+            WindowsKey::delete_with_provider(&home, SOFTWARE, None).unwrap();
             assert!(!home.join(super::super::TPM_FILE).exists());
             assert!(WindowsKey::load_with_provider(&home, SOFTWARE).is_err());
             return;
@@ -482,7 +560,7 @@ mod tests {
                 return;
             }
             "deny-delete" => {
-                let error = match WindowsKey::delete_with_provider(&home, SOFTWARE) {
+                let error = match WindowsKey::delete_with_provider(&home, SOFTWARE, None) {
                     Ok(()) => panic!("unrelated administrator deleted the device key"),
                     Err(error) => error,
                 };
@@ -512,7 +590,7 @@ mod tests {
                 unreachable!()
             };
             drop(key);
-            WindowsKey::delete_with_provider(&home, SOFTWARE).unwrap();
+            WindowsKey::delete_with_provider(&home, SOFTWARE, None).unwrap();
             assert!(!home.join(super::super::TPM_FILE).exists());
             assert!(WindowsKey::load_with_provider(&home, SOFTWARE).is_err());
         }

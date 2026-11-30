@@ -17,6 +17,9 @@ pub struct Words {
     pub time: TimeWords,
     pub link: LinkWords,
     pub failing: FailingWords,
+    pub remove: RemoveWords,
+    pub notes: NoteWords,
+    pub setup: SetupWords,
 }
 
 /// The app menu and the Window menu. The app name is passed in.
@@ -91,6 +94,71 @@ pub struct LinkWords {
     pub invitation_instruction: &'static str,
 }
 
+/// The screens that remove open-pact from the computer. The steps of the list and their notes
+/// come from the client library in English; these are the words around them.
+pub struct RemoveWords {
+    /// The button that opens the screen.
+    pub button: &'static str,
+    pub title: &'static str,
+    pub intro: &'static str,
+    pub nothing_left: &'static str,
+    pub list_heading: &'static str,
+    pub cancel: &'static str,
+    pub run: &'static str,
+    pub lost_title: &'static str,
+    /// The reason is the error of the library. The line also says that the app cannot tell what is
+    /// left.
+    pub lost_body: fn(&str) -> String,
+    pub new_list: &'static str,
+    pub done_heading: &'static str,
+    pub left_heading: &'static str,
+    pub close: &'static str,
+    /// The title of a removal that ran but whose result could not be read again.
+    pub unconfirmed: &'static str,
+    pub removed: &'static str,
+    pub partly_removed: &'static str,
+    /// A folder that the run kept because it is not the folder of the approved list. The argument
+    /// is its path.
+    pub kept: fn(&str) -> String,
+    /// The computer could not be read again after the run. The argument is the error.
+    pub read_again_failed: fn(&str) -> String,
+}
+
+/// What the owner removes by hand after the removal: the app, the command line tool copy and its
+/// PATH entry.
+pub struct NoteWords {
+    pub scoop: &'static str,
+    /// The Windows installer package: it holds the machine client and this app.
+    pub windows_installer: &'static str,
+    /// The folder of the unpacked Windows zip is passed in.
+    pub windows_folder: fn(&str) -> String,
+    /// The path of the app is passed in.
+    pub mac_bundle: fn(&str) -> String,
+    /// The app that the macOS package installed. The arguments are the app, the PATH file and the
+    /// receipt.
+    pub mac_package: fn(&str, &str, &str) -> String,
+    pub other: fn(&str) -> String,
+    /// The path of the command line tool copy is passed in.
+    pub cli_copy: fn(&str) -> String,
+    /// The folder that the app added to PATH on Windows is passed in.
+    pub path_windows: fn(&str) -> String,
+    /// The comment that ends the line and the profile that holds it are passed in.
+    pub path_line: fn(&str, &str) -> String,
+}
+
+/// The review of a join and the screen that finishes one: the plan the owner approves.
+pub struct SetupWords {
+    pub plan_heading: &'static str,
+    /// The policy line of the manifest is passed in.
+    pub schedule_note: fn(&str) -> String,
+    pub no_schedule: &'static str,
+    pub approve_title: &'static str,
+    pub approve_body: &'static str,
+    pub approve_heading: &'static str,
+    pub approve_later: &'static str,
+    pub approve_run: &'static str,
+}
+
 pub struct TimeWords {
     /// The date and time of an instant in the shown zone, or `None` when it cannot be formatted.
     pub date_time: fn(OffsetDateTime) -> Option<String>,
@@ -143,6 +211,30 @@ mod tests {
             (EN.chrome.working, CS.chrome.working),
             (EN.chrome.waiting_for_job, CS.chrome.waiting_for_job),
             (EN.failing.label, CS.failing.label),
+            (EN.remove.button, CS.remove.button),
+            (EN.remove.title, CS.remove.title),
+            (EN.remove.intro, CS.remove.intro),
+            (EN.remove.nothing_left, CS.remove.nothing_left),
+            (EN.remove.list_heading, CS.remove.list_heading),
+            (EN.remove.cancel, CS.remove.cancel),
+            (EN.remove.run, CS.remove.run),
+            (EN.remove.lost_title, CS.remove.lost_title),
+            (EN.remove.new_list, CS.remove.new_list),
+            (EN.remove.done_heading, CS.remove.done_heading),
+            (EN.remove.left_heading, CS.remove.left_heading),
+            (EN.remove.close, CS.remove.close),
+            (EN.remove.unconfirmed, CS.remove.unconfirmed),
+            (EN.remove.removed, CS.remove.removed),
+            (EN.remove.partly_removed, CS.remove.partly_removed),
+            (EN.notes.scoop, CS.notes.scoop),
+            (EN.notes.windows_installer, CS.notes.windows_installer),
+            (EN.setup.plan_heading, CS.setup.plan_heading),
+            (EN.setup.no_schedule, CS.setup.no_schedule),
+            (EN.setup.approve_title, CS.setup.approve_title),
+            (EN.setup.approve_body, CS.setup.approve_body),
+            (EN.setup.approve_heading, CS.setup.approve_heading),
+            (EN.setup.approve_later, CS.setup.approve_later),
+            (EN.setup.approve_run, CS.setup.approve_run),
             (EN.link.not_join, CS.link.not_join),
             (EN.link.no_invitation, CS.link.no_invitation),
             (EN.link.too_long, CS.link.too_long),
@@ -192,6 +284,21 @@ mod tests {
             (CS.link.invalid)("fictional reason"),
             (CS.link.gateway)("pact.example.com"),
             (CS.link.unreadable)("fictional reason"),
+            (CS.remove.lost_body)("fictional error"),
+            (CS.remove.kept)("/fictional/folder"),
+            (CS.remove.read_again_failed)("fictional error"),
+            (CS.notes.windows_folder)("D:/fictional"),
+            (CS.notes.mac_bundle)("/fictional/open-pact.app"),
+            (CS.notes.mac_package)(
+                "/fictional/open-pact.app",
+                "/fictional/paths",
+                "fictional.receipt",
+            ),
+            (CS.notes.other)("/fictional/open-pact"),
+            (CS.notes.cli_copy)("/fictional/open-pact-client"),
+            (CS.notes.path_windows)("C:/fictional"),
+            (CS.notes.path_line)("# fictional", "/fictional/.profile"),
+            (CS.setup.schedule_note)("fictional policy."),
             (CS.link.link_unused_unreadable)("fictional reason"),
         ];
         for text in texts {

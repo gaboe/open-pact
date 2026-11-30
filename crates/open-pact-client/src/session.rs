@@ -15,7 +15,7 @@ use crate::device_key::DeviceKey;
 use crate::json_out::{self, Answers, Json};
 use crate::{
     APPROVAL_POLL_INTERVAL, AcceptPreview, ClaimReport, Home, Host, JoinOptions, JoinPreview,
-    JoinResult, JoinStep, host, status,
+    JoinResult, JoinStep, PreviewChoices, home_lock, host, status,
 };
 
 /// The owner's answers to the questions of `join`, which the CLI asks on a terminal.
@@ -29,8 +29,19 @@ pub struct JoinChoices {
     pub no_wait: bool,
     /// Send claims automatically, as the signed manifest allows.
     pub auto_send: bool,
-    /// Folders that hold the owner's repositories, for the manifest's repository checks.
+    /// Folders that hold the owner's repositories, for the manifest's repository checks. This is
+    /// the whole list the owner approved: it replaces the folders the device holds already.
     pub folders: Vec<PathBuf>,
+    /// The manifest the owner read (`JoinPreview::manifest_hash`). When the company publishes
+    /// another one before the owner signs, the join refuses and signs nothing. `None` signs
+    /// whatever the gateway publishes.
+    pub manifest_hash: Option<open_pact_core::ManifestHash>,
+    /// What the owner approved of the steps that come after IT approves the device (the job, the
+    /// folders and the first claim). A fresh join saves the list it signed. A join that resumes an
+    /// older record without that list ends with [`crate::ApprovalNeeded`], which carries the list
+    /// to show. Pass that list back here: the join does it only while it is still the list that
+    /// the device would do now, and else ends with [`crate::PlanChanged`] and the new list.
+    pub approved: Option<crate::ApprovedSetup>,
 }
 
 /// The error of a call that its caller's cancel future ended.
@@ -100,9 +111,28 @@ impl Session {
 
     /// What joining would sign. Makes GET requests only and writes no file.
     pub async fn join_preview(&self, invitation: &str) -> Result<JoinPreview> {
+        self.join_preview_with(invitation, &JoinChoices::default())
+            .await
+    }
+
+    /// `join_preview` for the choices the owner made: the list in `plan` is the one that a
+    /// `join` with these choices does.
+    pub async fn join_preview_with(
+        &self,
+        invitation: &str,
+        choices: &JoinChoices,
+    ) -> Result<JoinPreview> {
+        let preview = PreviewChoices {
+            software_key: choices.software_key,
+            auto_send: choices.auto_send,
+            folders: join_folders(choices.folders.clone())?,
+            no_wait: choices.no_wait,
+            answered: false,
+            unattended: false,
+        };
         let (preview, _) = json_out::scope(
             Json::observed(Answers::default(), |_| {}),
-            crate::join_preview(&self.home, invitation, self.insecure_dev),
+            crate::join_preview(&self.home, invitation, self.insecure_dev, &preview),
         )
         .await?;
         Ok(preview)
@@ -146,22 +176,38 @@ impl Session {
             no_wait,
             auto_send,
             folders,
+            manifest_hash,
+            approved,
         } = choices;
         // The CLI normalizes its folders before the join starts. So does a session, so that the
         // folder API finds the same paths again.
         let folders = join_folders(folders)?;
-        let json = Json::observed(Answers { auto_send, folders }, on_step);
+        let answers = Answers {
+            auto_send,
+            folders,
+            exact_folders: true,
+            manifest: manifest_hash,
+            approved: approved.map_or(json_out::Approval::No, json_out::Approval::Shown),
+            first_send: None,
+        };
+        let json = Json::observed(answers, on_step);
         let options = JoinOptions {
             insecure_dev: self.insecure_dev,
             executable: &self.cli,
             no_wait,
             poll_interval: APPROVAL_POLL_INTERVAL,
         };
-        // The join future is large: it lives on the heap, not on the caller's stack.
-        let flow = Box::pin(json_out::scope(
-            json,
-            crate::join_run(&self.home, invitation, software_key, options),
-        ));
+        // The join future is large: it lives on the heap, not on the caller's stack. The home lock
+        // is part of it, so a cancel ends the wait for the lock too. The join sets the lock down
+        // while it waits for IT (see `home_lock::Lease`), so the other calls of the app work then.
+        let flow = Box::pin(json_out::scope(json, async {
+            let lease = home_lock::Lease::new(&self.home.0, home_lock::writer(&self.home.0).await?);
+            home_lock::scoped(
+                lease,
+                crate::join_run(&self.home, invitation, software_key, options),
+            )
+            .await
+        }));
         let run = Self::until(cancel, flow).await?;
         run.finished.map_err(|text| anyhow!(text))
     }
@@ -176,10 +222,11 @@ impl Session {
         &self,
         on_step: impl FnMut(JoinStep) + Send + 'static,
     ) -> Result<ClaimReport> {
-        let run = json_out::scope(
-            Json::observed(Answers::default(), on_step),
-            crate::check_report(&self.home, self.insecure_dev, &self.cli),
-        )
+        // The lock is taken inside the scope, so that a wait for the scheduled job reaches `on_step`.
+        let run = json_out::scope(Json::observed(Answers::default(), on_step), async {
+            let _lock = home_lock::writer(&self.home.0).await?;
+            crate::check_report(&self.home, self.insecure_dev, &self.cli).await
+        })
         .await?;
         run.report.map_err(|text| anyhow!(text))
     }
@@ -201,8 +248,13 @@ impl Session {
 
     /// `accept`, and `on_step` hears when the call waits for the scheduled job.
     pub async fn accept_with(&self, on_step: impl FnMut(JoinStep) + Send + 'static) -> Result<()> {
+        // The lock is taken inside the scope, so that a wait for the scheduled job reaches `on_step`.
         let code = json_out::scope(Json::observed(Answers::default(), on_step), async {
-            let code = crate::accept(&self.home, true, self.insecure_dev, &self.cli).await;
+            let code = async {
+                let _lock = home_lock::writer(&self.home.0).await?;
+                crate::accept(&self.home, true, self.insecure_dev, &self.cli).await
+            }
+            .await;
             (code, json_out::last_note())
         })
         .await;
@@ -217,6 +269,7 @@ impl Session {
 
     /// Turns automatic sending on or off, and installs or removes the OS job that runs `cli`.
     pub async fn schedule(&self, on: bool) -> Result<()> {
+        let _lock = home_lock::writer(&self.home.0).await?;
         json_out::scope(Json::observed(Answers::default(), |_| {}), async {
             if on {
                 crate::schedule::turn_on(&self.home, None, false, &self.cli, None).await
@@ -224,6 +277,26 @@ impl Session {
                 crate::schedule::turn_off(&self.home, false, &self.cli).await
             }
         })
+        .await
+    }
+
+    /// What `uninstall` would do on this computer: the list the owner approves. Changes nothing.
+    pub fn uninstall_plan(&self) -> Result<crate::UninstallPlan> {
+        crate::uninstall::plan(&self.home, &self.cli)
+    }
+
+    /// Does the steps of `plan` and gives the ones that finished. Call it only after the owner
+    /// approved the list that `uninstall_plan` gave. It removes only what this user's client owns
+    /// and never elevates. Under the home lock it checks again that the job, the key, the home
+    /// and the folders it deletes are the ones the plan lists; when the job, the key or the home
+    /// changed it refuses and the app asks for a new plan, and a folder that is another one now
+    /// stays and comes back in `kept`. A step whose target is gone does nothing, so a second call
+    /// removes nothing.
+    pub async fn uninstall(&self, plan: &crate::UninstallPlan) -> Result<crate::UninstallRun> {
+        json_out::scope(
+            Json::observed(Answers::default(), |_| {}),
+            crate::uninstall::run(&self.home, plan, &self.cli),
+        )
         .await
     }
 
@@ -240,11 +313,13 @@ impl Session {
 
     /// Adds a folder. Gives `false` when it was listed already.
     pub async fn add_folder(&self, path: &Path) -> Result<bool> {
+        let _lock = home_lock::writer(&self.home.0).await?;
         Ok(crate::folder_add(&self.home, path).await?.1)
     }
 
     /// Removes a folder. Fails when it is not listed.
     pub async fn remove_folder(&self, path: &Path) -> Result<()> {
+        let _lock = home_lock::writer(&self.home.0).await?;
         crate::folder_remove(&self.home, path).await?;
         Ok(())
     }
@@ -270,6 +345,13 @@ impl Session {
             }
         })
     }
+}
+
+/// The folders of a join, as a join takes them: normalized as the CLI normalizes its `--folder`
+/// choices. An app shows these paths and passes the same ones, so the list that the owner approves
+/// is the list that runs.
+pub fn normalize_folders(folders: &[PathBuf]) -> Result<Vec<PathBuf>> {
+    join_folders(folders.to_vec())
 }
 
 /// The folders of a join, normalized as the CLI normalizes its `--folder` choices: a `~` path

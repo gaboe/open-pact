@@ -260,6 +260,7 @@ async fn join_with(invitation: String) -> (Device, anyhow::Result<ExitCode>) {
                 json: false,
                 folders: vec![],
                 auto_send: None,
+                confirm_first_send: None,
             },
         },
         std::path::Path::new("open-pact-client"),

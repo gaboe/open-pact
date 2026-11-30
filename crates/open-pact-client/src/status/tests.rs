@@ -1423,7 +1423,20 @@ async fn an_online_pending_system_job_reports_the_machine_client_and_the_task() 
 
 #[tokio::test]
 async fn a_local_report_of_a_revoked_system_job_starts_no_machine_probe_and_an_online_one_does() {
-    for online in [false, true] {
+    // The machine client is a controlled answer, not the one installed where the test runs. An
+    // online report names the machine client when it is usable, else the Windows tools. A local
+    // report never probes and names the Windows tools.
+    let present = crate::machine::MachineClient::Present {
+        version: crate::machine::running_version(),
+    };
+    for (online, client) in [
+        (false, crate::machine::MachineClient::Missing),
+        (false, present.clone()),
+        (true, crate::machine::MachineClient::Missing),
+        (true, present),
+    ] {
+        let usable = matches!(client, crate::machine::MachineClient::Present { .. });
+        let _client = crate::machine::FakeMachineClient::is(client);
         let fixture = Fixture::new("revoked").await;
         let mut config = DeviceConfig::load(&fixture.home).unwrap();
         config.auto_send = true;
@@ -1446,7 +1459,12 @@ async fn a_local_report_of_a_revoked_system_job_starts_no_machine_probe_and_an_o
             .find(|issue| issue.message.contains("IT revoked this device"))
             .expect("the revoked issue");
         let stop = revoked.stop_job_command.as_deref().unwrap();
-        assert!(stop.contains("schtasks.exe"), "{stop}");
+        if online && usable {
+            assert!(stop.contains("schedule off"), "{stop}");
+            assert!(!stop.contains("schtasks.exe"), "{stop}");
+        } else {
+            assert!(stop.contains("schtasks.exe"), "{stop}");
+        }
         // The offline answer is the plain removal block: Windows tools only, no machine client.
         assert_eq!(
             crate::machine::PROBES.with(std::cell::Cell::get),

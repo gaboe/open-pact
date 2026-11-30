@@ -4,10 +4,13 @@
 use std::io::Write;
 use std::path::Path;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
+use open_pact_core::Os;
 use open_pact_core::{
     Claim, PublicKey, Signature, SigningKey, TrustLevel, dev_key, sign_claim_with,
 };
+use serde::Serialize;
+use sha2::{Digest, Sha256};
 
 #[cfg(target_os = "macos")]
 use crate::secure_enclave::SecureEnclaveKey;
@@ -19,6 +22,55 @@ mod windows_key;
 const TPM_FILE: &str = "device-tpm.key";
 const SOFTWARE_FILE: &str = "device-dev.pem";
 const SECURE_ENCLAVE_FILE: &str = "device-se.key";
+
+/// Where a device key lives. The key file of the home names it, so `join` and `uninstall` can
+/// say it before they touch it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KeyStore {
+    SecureEnclave,
+    Tpm,
+    File,
+}
+
+impl KeyStore {
+    /// The file in the client home that holds the key, or names it in the TPM.
+    pub(crate) fn marker(self) -> &'static str {
+        match self {
+            Self::SecureEnclave => SECURE_ENCLAVE_FILE,
+            Self::Tpm => TPM_FILE,
+            Self::File => SOFTWARE_FILE,
+        }
+    }
+}
+
+impl std::fmt::Display for KeyStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::SecureEnclave => "Secure Enclave",
+            Self::Tpm => "TPM",
+            Self::File => "key file",
+        })
+    }
+}
+
+/// What a key marker of the home was when the owner approved an uninstall list: the file it was
+/// (volume, number and size) and the SHA-256 of what it held. A marker that another process
+/// replaced since then, with a key of the same kind, differs here, so the run refuses before it
+/// deletes anything.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MarkerIdentity {
+    marker: &'static str,
+    file: crate::home_fs::FileId,
+    sha256: String,
+}
+
+impl MarkerIdentity {
+    /// The file in the home that the marker is.
+    pub(crate) fn marker(&self) -> &'static str {
+        self.marker
+    }
+}
 
 /// The code that `join --json` puts on the error line of a [`NeedsElevation`] refusal.
 pub const NEEDS_ELEVATION_CODE: &str = "needs_elevation";
@@ -42,6 +94,34 @@ impl std::fmt::Display for NeedsElevation {
 }
 
 impl std::error::Error for NeedsElevation {}
+
+/// The name of a TPM key: `open-pact-<sha256 of the home path>-<uuid>`. The code that creates the
+/// key and the code that deletes it share this form.
+#[cfg(any(windows, test))]
+pub(super) fn tpm_key_name(home_path: &std::ffi::OsStr, unique: &uuid::Uuid) -> String {
+    format!(
+        "open-pact-{}-{unique}",
+        hex::encode(Sha256::digest(home_path.as_encoded_bytes()))
+    )
+}
+
+/// Whether `name` is a TPM key name that was made for the home at `home_path`: the hash in it is
+/// the hash of that path. A marker can be rewritten, so a delete checks this before it deletes the
+/// key that the marker names.
+#[cfg(any(windows, test))]
+pub(super) fn tpm_key_belongs_to(name: &str, home_path: &std::ffi::OsStr) -> bool {
+    let Some(rest) = name.strip_prefix("open-pact-") else {
+        return false;
+    };
+    let Some((hash, unique)) = rest.split_at_checked(64) else {
+        return false;
+    };
+    let Some(unique) = unique.strip_prefix('-') else {
+        return false;
+    };
+    uuid::Uuid::parse_str(unique).is_ok_and(|unique| tpm_key_name(home_path, &unique) == name)
+        && hash == hex::encode(Sha256::digest(home_path.as_encoded_bytes()))
+}
 
 /// True when a join must stop: the process is not elevated, the owner did not ask for a software
 /// key, and the home holds no device key yet. A home with a key keeps using it.
@@ -110,18 +190,13 @@ fn write_marker_with(
 }
 
 fn key_lock(home: &Path) -> Result<std::fs::File> {
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(home.join("device-key.lock"))?;
+    let file = crate::home_fs::open(&home.join("device-key.lock"), crate::home_fs::Open::Lock)?;
     file.lock()?;
     Ok(file)
 }
 
 fn remove_if_present(path: &Path) -> Result<()> {
-    match std::fs::remove_file(path) {
+    match crate::home_fs::remove_file(path) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error.into()),
@@ -188,6 +263,31 @@ impl DeviceKey {
         false
     }
 
+    /// The store of the key that `home` holds, with the file that names it. `None` without a key.
+    pub(crate) fn existing_store(home: &Path) -> Option<KeyStore> {
+        [KeyStore::Tpm, KeyStore::SecureEnclave, KeyStore::File]
+            .into_iter()
+            .find(|store| home.join(store.marker()).exists())
+    }
+
+    /// The store a join creates the device key in, or `None` when `home` holds a key already. A
+    /// Mac without a usable Secure Enclave, or a TPM that is not there, ends with a key file.
+    pub(crate) fn planned_store(
+        home: &Path,
+        software: bool,
+        os: Os,
+        elevated: bool,
+    ) -> Option<KeyStore> {
+        if Self::existing_store(home).is_some() {
+            return None;
+        }
+        Some(match os {
+            Os::Macos if !software => KeyStore::SecureEnclave,
+            Os::Windows if !software && elevated => KeyStore::Tpm,
+            _ => KeyStore::File,
+        })
+    }
+
     /// Reuses the existing key. Tries platform hardware for a new key unless `software`.
     pub fn load_or_create(home: &Path, software: bool) -> Result<Self> {
         let _lock = key_lock(home)?;
@@ -230,6 +330,178 @@ impl DeviceKey {
             }
         }
         Ok(Self::Software(dev_key::load_or_create(&pem)?))
+    }
+
+    /// The key stores whose marker is in `home` now. The names come through the checked home when
+    /// it is protected.
+    pub(crate) fn markers_now(home: &Path) -> Vec<KeyStore> {
+        [KeyStore::Tpm, KeyStore::SecureEnclave, KeyStore::File]
+            .into_iter()
+            .filter(|store| crate::home_fs::exists(&home.join(store.marker())))
+            .collect()
+    }
+
+    /// The identity of every key marker that is in `home` now, in the order of the stores. The
+    /// names and the contents come through the checked home when it is protected. A marker that
+    /// changes while it is read fails the read.
+    pub(crate) fn marker_identities(home: &Path) -> Result<Vec<MarkerIdentity>> {
+        let mut identities = Vec::new();
+        for store in Self::markers_now(home) {
+            let path = home.join(store.marker());
+            let before = match crate::home_fs::identity(&path) {
+                Ok(id) => id,
+                // Gone since the listing.
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error.into()),
+            };
+            let bytes = crate::home_fs::read(&path)?;
+            if crate::home_fs::identity(&path)? != before {
+                bail!("{} changed while it was read", path.display());
+            }
+            identities.push(MarkerIdentity {
+                marker: store.marker(),
+                file: before,
+                sha256: hex::encode(Sha256::digest(&bytes)),
+            });
+        }
+        Ok(identities)
+    }
+
+    /// Whether the markers of `home` are the ones `approved` names, each one the same file with
+    /// the same content. A marker that is gone already is fine: its delete does nothing.
+    /// A TPM marker that the list does not delete (`stores` lacks the TPM store) is the one the
+    /// uninstall keeps, because this account cannot delete the key: it is no target and no
+    /// change, so it does not count.
+    fn same_identities(
+        home: &Path,
+        approved: &[MarkerIdentity],
+        stores: &[KeyStore],
+    ) -> Result<bool> {
+        let kept_tpm = !stores.contains(&KeyStore::Tpm);
+        Ok(Self::marker_identities(home)?
+            .iter()
+            .filter(|now| !(kept_tpm && now.marker == KeyStore::Tpm.marker()))
+            .all(|now| approved.contains(now)))
+    }
+
+    /// Whether the markers of `home` that the list deletes (`stores`) are still the ones it
+    /// approved.
+    pub(crate) fn unchanged_since(
+        home: &Path,
+        approved: &[MarkerIdentity],
+        stores: &[KeyStore],
+    ) -> Result<bool> {
+        Self::same_identities(home, approved, stores)
+    }
+
+    /// The account that may delete the TPM key of `home`, in words: the account that made the
+    /// key, or SYSTEM. `None` where no TPM key exists to name.
+    #[cfg(windows)]
+    pub(crate) fn tpm_key_owner(home: &Path) -> Option<String> {
+        windows_key::WindowsKey::owner(home).ok()
+    }
+
+    /// The account that may delete the TPM key of `home`. Only Windows has one.
+    #[cfg(not(windows))]
+    pub(crate) fn tpm_key_owner(_home: &Path) -> Option<String> {
+        None
+    }
+
+    /// Whether this process may delete the TPM key that the marker of `home` names. A key that
+    /// another account made is not deletable here: an administrator removes it.
+    #[cfg(windows)]
+    pub(crate) fn tpm_key_deletable(home: &Path) -> bool {
+        windows_key::WindowsKey::can_delete(home).unwrap_or(false)
+    }
+
+    /// Whether this process may delete the TPM key that the marker of `home` names. Only Windows
+    /// has one, and its delete there is a refusal.
+    #[cfg(not(windows))]
+    pub(crate) fn tpm_key_deletable(_home: &Path) -> bool {
+        true
+    }
+
+    /// Deletes the key that an uninstall list approved, and nothing else. Under the key lock it
+    /// reads the markers again: when the stores are not the approved ones, a marker is another
+    /// file or holds other content than `identities` says, or the TPM marker names another key
+    /// than `tpm_key`, it refuses and deletes nothing. Each marker goes only when it is still the
+    /// file that was verified. Gives whether it deleted.
+    pub(crate) fn delete_approved(
+        home: &Path,
+        approved: &[KeyStore],
+        tpm_key: Option<&str>,
+        identities: &[MarkerIdentity],
+    ) -> Result<bool> {
+        const CHANGED: &str = "The device key is not the one in the list you approved. Nothing was removed. Run uninstall again for a new list.";
+        // The markers are the approved ones, or the key is gone already.
+        let markers = |home: &Path| -> Result<Vec<KeyStore>> {
+            // The TPM marker that an uninstall keeps is not a target: it stays whatever it is.
+            let now: Vec<KeyStore> = Self::markers_now(home)
+                .into_iter()
+                .filter(|store| *store != KeyStore::Tpm || approved.contains(&KeyStore::Tpm))
+                .collect();
+            if !now.is_empty()
+                && (now.len() != approved.len()
+                    || !now.iter().all(|store| approved.contains(store)))
+            {
+                bail!(CHANGED);
+            }
+            Ok(now)
+        };
+        // A key that is gone already, or another one, is seen before the lock is made: a lock
+        // file that a refusal leaves behind would be a change.
+        if markers(home)?.is_empty() {
+            return Ok(false);
+        }
+        let _lock = key_lock(home)?;
+        let now = markers(home)?;
+        if now.is_empty() {
+            return Ok(false);
+        }
+        if !Self::same_identities(home, identities, approved)? {
+            bail!(CHANGED);
+        }
+        let verified = |store: KeyStore| {
+            identities
+                .iter()
+                .find(|identity| identity.marker == store.marker())
+        };
+        if now.contains(&KeyStore::Tpm) {
+            let marker = home.join(TPM_FILE);
+            let name = String::from_utf8(crate::home_fs::read(&marker)?)?;
+            if Some(name.as_str()) != tpm_key {
+                bail!(CHANGED);
+            }
+            let Some(verified) = verified(KeyStore::Tpm) else {
+                bail!(CHANGED);
+            };
+            #[cfg(windows)]
+            windows_key::WindowsKey::delete_approved(home, &name, verified.file)?;
+            #[cfg(not(windows))]
+            {
+                let _ = verified;
+                bail!("delete this home's TPM key on Windows before removing its marker");
+            }
+        }
+        for store in [KeyStore::SecureEnclave, KeyStore::File] {
+            if now.contains(&store) {
+                let Some(verified) = verified(store) else {
+                    bail!(CHANGED);
+                };
+                match crate::home_fs::remove_file_if_same(&home.join(store.marker()), verified.file)
+                {
+                    Ok(()) => {}
+                    // Gone since it was verified: nothing is left to delete.
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => {
+                        return Err(error).with_context(|| {
+                            format!("delete {}: {CHANGED}", home.join(store.marker()).display())
+                        });
+                    }
+                }
+            }
+        }
+        Ok(true)
     }
 
     /// Destroy the device credential before full uninstall or rotation.
@@ -312,6 +584,129 @@ mod tests {
     };
 
     use super::*;
+
+    #[test]
+    fn a_tpm_key_name_belongs_only_to_the_home_it_was_made_for() {
+        let home = std::ffi::OsStr::new(r"\\?\C:\Users\example\.config\open-pact");
+        let other = std::ffi::OsStr::new(r"\\?\C:\Users\example\.config\other");
+        let unique = uuid::Uuid::new_v4();
+        let name = tpm_key_name(home, &unique);
+        assert!(tpm_key_belongs_to(&name, home));
+        assert!(
+            !tpm_key_belongs_to(&name, other),
+            "the hash is another home's"
+        );
+        // A marker that a user rewrote to name another key, or only starts like one of ours.
+        for bad in [
+            "open-pact-",
+            "open-pact-abc",
+            "other-key",
+            &format!("open-pact-{}-notauuid", "0".repeat(64)),
+            &format!("open-pact-{}-{unique}", "0".repeat(64)),
+            &format!("{name}x"),
+            &name.replacen("open-pact-", "open-pact-1", 1),
+        ] {
+            assert!(!tpm_key_belongs_to(bad, home), "{bad}");
+        }
+    }
+
+    #[test]
+    fn deleting_the_approved_key_removes_that_key_and_refuses_any_other() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        std::fs::write(home.join(SOFTWARE_FILE), "x").unwrap();
+        // A second marker that the list did not name: refused, and nothing goes.
+        std::fs::write(home.join(SECURE_ENCLAVE_FILE), "x").unwrap();
+        let identities = DeviceKey::marker_identities(home).unwrap();
+        let error =
+            DeviceKey::delete_approved(home, &[KeyStore::File], None, &identities).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("Run uninstall again for a new list"),
+            "{error:#}"
+        );
+        assert!(home.join(SOFTWARE_FILE).exists() && home.join(SECURE_ENCLAVE_FILE).exists());
+        // A marker that the list names and that is gone: refused too, unless nothing is left.
+        let error =
+            DeviceKey::delete_approved(home, &[KeyStore::File, KeyStore::Tpm], None, &identities)
+                .unwrap_err();
+        assert!(format!("{error:#}").contains("not the one"), "{error:#}");
+        // The approved markers go, and only they.
+        assert!(
+            DeviceKey::delete_approved(
+                home,
+                &[KeyStore::File, KeyStore::SecureEnclave],
+                None,
+                &identities
+            )
+            .unwrap()
+        );
+        assert!(!home.join(SOFTWARE_FILE).exists() && !home.join(SECURE_ENCLAVE_FILE).exists());
+        assert!(
+            home.join("device-key.lock").exists(),
+            "the lock stays for the files step"
+        );
+        // Gone already is no change.
+        assert!(!DeviceKey::delete_approved(home, &[KeyStore::File], None, &identities).unwrap());
+    }
+
+    #[test]
+    fn a_key_file_that_another_process_replaced_since_the_list_deletes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        std::fs::write(home.join(SOFTWARE_FILE), "first key").unwrap();
+        let identities = DeviceKey::marker_identities(home).unwrap();
+        // Another key of the same kind with other content takes the place of the first.
+        std::fs::write(home.join("new.pem"), "second key").unwrap();
+        std::fs::rename(home.join("new.pem"), home.join(SOFTWARE_FILE)).unwrap();
+        let error =
+            DeviceKey::delete_approved(home, &[KeyStore::File], None, &identities).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("not the one in the list you approved"),
+            "{error:#}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(home.join(SOFTWARE_FILE)).unwrap(),
+            "second key",
+            "the new key stays"
+        );
+        assert!(!DeviceKey::unchanged_since(home, &identities, &[KeyStore::File]).unwrap());
+        // The same bytes in another file are another file too.
+        let identities = DeviceKey::marker_identities(home).unwrap();
+        std::fs::write(home.join("copy.pem"), "second key").unwrap();
+        std::fs::rename(home.join("copy.pem"), home.join(SOFTWARE_FILE)).unwrap();
+        assert!(
+            DeviceKey::delete_approved(home, &[KeyStore::File], None, &identities).is_err(),
+            "the volume and file number differ"
+        );
+        assert!(home.join(SOFTWARE_FILE).exists());
+        // The file that was approved goes.
+        let identities = DeviceKey::marker_identities(home).unwrap();
+        assert!(DeviceKey::delete_approved(home, &[KeyStore::File], None, &identities).unwrap());
+        assert!(!home.join(SOFTWARE_FILE).exists());
+    }
+
+    #[test]
+    fn a_tpm_marker_that_names_another_key_than_the_approved_one_deletes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        std::fs::write(home.join(TPM_FILE), "open-pact-other").unwrap();
+        let identities = DeviceKey::marker_identities(home).unwrap();
+        let error = DeviceKey::delete_approved(
+            home,
+            &[KeyStore::Tpm],
+            Some("open-pact-approved"),
+            &identities,
+        )
+        .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("not the one in the list you approved"),
+            "{error:#}"
+        );
+        assert!(home.join(TPM_FILE).exists());
+        let error =
+            DeviceKey::delete_approved(home, &[KeyStore::Tpm], None, &identities).unwrap_err();
+        assert!(format!("{error:#}").contains("not the one"), "{error:#}");
+    }
 
     pub(super) fn claim_for(key: &DeviceKey, nonce: usize) -> Claim {
         let device_key = key.public_key();
@@ -520,5 +915,30 @@ mod tests {
         let other = tempfile::tempdir().unwrap();
         let foreign = DeviceKey::load_or_create(other.path(), false).unwrap();
         assert!(reloaded.sign_claim(&claim_for(&foreign, 0)).is_err());
+    }
+
+    #[test]
+    fn a_kept_tpm_marker_is_no_target_and_no_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        std::fs::write(home.join(SOFTWARE_FILE), "software key").unwrap();
+        std::fs::write(home.join(TPM_FILE), "open-pact-fictional").unwrap();
+        let identities = DeviceKey::marker_identities(home).unwrap();
+        let file_only: Vec<MarkerIdentity> = identities
+            .iter()
+            .filter(|identity| identity.marker == KeyStore::File.marker())
+            .cloned()
+            .collect();
+        assert_eq!(identities.len(), 2);
+        // The list deletes the file marker and keeps the TPM marker.
+        assert!(DeviceKey::unchanged_since(home, &file_only, &[KeyStore::File]).unwrap());
+        // A list that deletes the TPM marker too does not approve this one.
+        assert!(
+            !DeviceKey::unchanged_since(home, &file_only, &[KeyStore::File, KeyStore::Tpm])
+                .unwrap()
+        );
+        assert!(DeviceKey::delete_approved(home, &[KeyStore::File], None, &file_only).unwrap());
+        assert!(!home.join(SOFTWARE_FILE).exists());
+        assert!(home.join(TPM_FILE).exists(), "the kept marker stays");
     }
 }

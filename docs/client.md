@@ -256,9 +256,9 @@ Get a one-time `opi1:` invitation from the gateway operator. Confirm the gateway
 open-pact-client join 'opi1:replace-with-your-invitation'
 ```
 
-The client checks the gateway keys and transparency checkpoint before it displays the manifest. Read the manifest before you approve the signature prompt. The owner key signs the manifest hash and the device enrolment statement. The gateway leaves the device pending until an operator approves its device code. After it prints the code, `join` checks for approval every 10 seconds. It reports approval only after it verifies the device's `device_approved` entry in the signed log. Press Ctrl+C to stop waiting. The enrolment stays on disk, so run `join` again or run `check` later. Pass `--no-wait` to print the code and exit without polling.
+The client checks the gateway keys and transparency checkpoint before it displays the manifest. Read the manifest before you approve the signature prompt. The owner key signs the manifest hash and the device enrolment statement. The gateway leaves the device pending until an operator approves its device code. After it prints the code, `join` checks for approval every 10 seconds. It reports approval only after it verifies the device's `device_approved` entry in the signed log. Press Ctrl+C to stop waiting. The enrolment stays on disk, so run `join` again or run `check` later. Pass `--no-wait` to print the code and exit without polling. The command that finishes the join later is `join` again: it does the rest of the list you approved, with the same choices (automatic sending, the job account and the folders). It asks nothing again. `check` and `schedule on` alone do not do that list, so use `join`. A device that holds no saved list (an older client enrolled it, or the process ended between the two writes) shows the remaining steps once and waits for your approval; the desktop app has a screen for it, and `join --json` ends with the code `approval_needed` until you pass the answers with the flags.
 
-Before you sign, step 2 of `join` prints the manifest summary and the absolute path of a file that holds the whole text. Open that file and read all of it. The company wrote it; it is the one file that says what is checked, what is sent and when. After an interactive `join` verifies approval, the wizard asks only for your own choices: whether to send claims automatically (only when the manifest defines automatic sending), on Windows whether the job runs as you or as SYSTEM, and the folders that hold your repositories (only when the manifest counts repositories). It then installs the job if you said yes and offers the first claim. You edit no file. If you stop, run `join` again to resume.
+Before you sign, step 2 of `join` prints the manifest summary and the absolute path of a file that holds the whole text. Open that file and read all of it. The company wrote it; it is the one file that says what is checked, what is sent and when. `join` then prints one list, "Joining does all of this", and asks one question: "Sign the manifest and do all of this?" The list names every step: the manifest signature with your owner key, the device key and where it lives, the enrolment at the gateway, automatic sending and the job that carries it (on by default, only when the manifest defines automatic sending), the folders it counts (only when the manifest counts repositories), and the first claim. On Windows the list also says whether the job runs as you or as SYSTEM. One yes approves the whole list, and nothing outside the list happens. Pass `--auto-send off` to leave the job out, and `--folder <path>` (repeatable) to add a folder. Both work in an interactive `join` too. You edit no file. If you stop, run `join` again to resume: the resumed `join` does the list you approved and asks nothing again. A device that stopped under an older client, with no saved approval, gets the list once more.
 
 On macOS, `join` reuses an existing device key. It creates a Secure Enclave key only when no key exists and creation succeeds. If creation fails, the client warns and uses a software key. Pass `--software-key` to select a software key for a new device. On Windows, a new join needs an elevated administrator process and tries a TPM key. A non-elevated join stops before it sends anything, unless the home already holds a device key or `--software-key` is set; open PowerShell with Run as administrator and run the same command again. An unavailable provider uses a software key. Marker write and key ACL failures stop join. Linux uses software keys. The owner key and the VPN certificate key are software keys on every platform.
 
@@ -313,7 +313,7 @@ Run `open-pact-client manifest show` to review the signed manifest stored on thi
 
 You edit no settings file. The company's rules are in the signed manifest. Your own choices are in `device.json` in the client home. The client writes that file atomically and does not expect you to edit it. It holds three things: whether automatic sending is on, on Windows who runs the job (you or SYSTEM), and the repository folders.
 
-The wizard asks for the folders only when the manifest has a repository control. Change them later with:
+`join` lists the folders only when the manifest has a repository control. Change them later with:
 
 ```sh
 open-pact-client folders list
@@ -493,7 +493,7 @@ For a deployment with Intune or Group Policy, see [Windows machine install](wind
 
 ### Use Windows SYSTEM checks
 
-The wizard asks whether the job runs as SYSTEM. Later, choose SYSTEM with `schedule on --system`. Run it from an elevated Windows PowerShell 5.1 prompt. Call the machine client by its full path, so that an older client on PATH never runs. Pass the profile of the user. The commands stop when the client file is missing or when the command fails.
+The `join` list says whether the job runs as SYSTEM. Later, choose SYSTEM with `schedule on --system`. Run it from an elevated Windows PowerShell 5.1 prompt. Call the machine client by its full path, so that an older client on PATH never runs. Pass the profile of the user. The commands stop when the client file is missing or when the command fails.
 
 To go back to a job that runs as you, do two steps for this one home. Do not uninstall the package.
 
@@ -533,13 +533,30 @@ The SYSTEM job runs with `--system --user-home <profile>`. It reads the selected
 
 A SYSTEM job reads repositories only below the user profile. A worktree whose repository lies outside it, for example on `D:\`, makes the repository counts unknown. Keep the repository below the profile. To run the job as you instead, follow the two steps above, and remove the SYSTEM task first.
 
+### Remove open-pact
+
+`uninstall` removes this device from open-pact in one approved step. It prints the whole list first, then asks one question, then does everything on the list:
+
+```sh
+open-pact-client uninstall --dry-run
+open-pact-client uninstall
+```
+
+`--dry-run` prints the list and changes nothing. Without `--yes` the command asks "Remove all of this?". `--yes` removes without asking, so read the list with `--dry-run` first. `--dry-run --json` prints the list as JSON (see the table below). `uninstall` removes only what this user's own client owns, in this user's client home, and it never asks for administrator rights. The list names only what exists on this computer: the scheduled job that runs as you, the device key that this home created, the client files in the client home (only files with the names that open-pact writes: a file you put there stays and is listed as kept) and the empty client home. A home that is a symbolic link or a junction is refused. Run `uninstall` again and it finds nothing to do. When the job or the key changes between the list and the removal, the command refuses and you read a new list.
+
+`uninstall` does not tell the company. The gateway keeps the device enrolled until IT revokes it, and the list says so. Ask IT to revoke the device. It does not delete the program: the package, the app, the command line tool copy and its PATH line stay. The list names how to remove each one by hand: `brew uninstall open-pact` for a Homebrew copy, `scoop uninstall open-pact-desktop` for the Scoop desktop apps, Windows Settings, Apps for the Windows MSI (it holds the machine client and the desktop app `open-pact.exe`, so its uninstall removes both), the Trash for a macOS app. The command prints a package-manager command and does not run it. It keeps files it does not know, and it lists them. The `open-pact admin` app is a separate app and stays.
+
+Every command that writes the client home takes one lock first, the home lock: `join`, `check`, `accept`, `folders add`, `folders remove`, `log prove`, `delete-device-key`, `schedule on`, `schedule off`, the tick of the user job and `uninstall`, and each writing call of an app. It is taken once at the entry, before the lock of one operation and before the VPN recovery of Windows, so two writers never overlap and `uninstall` never runs beside one. A writer that finds the lock held says "Waiting for the scheduled job" (an app shows it as a step), waits up to 60 seconds and then stops with an error before it changes anything; the tick of the job skips its run, and `uninstall` stops at once. `join` holds the lock only while it writes: it takes it for the enrolment, and gives it back while it waits for IT to approve and during every call to the gateway (hours can pass, and every other writer, `uninstall` too, gets the lock at once). It takes the lock again for each write it makes while it waits (the scan result, the device status, the log checkpoint) and before step 5, and before each of them it checks that the device on disk is still the one that waited, for the manifest that it waited for. When an `uninstall` or a new join removed the device, or an `accept` signed another manifest, the join writes nothing, drops what it read, and ends with a message that says so; the next `join` starts from what is on disk. The approval of the owner stays until the first send is done. When `accept` signed another manifest after a first send failed, the next `join` asks again before it sends (an app gets the one line to show, as `approval_needed`). The VPN recovery of Windows runs only in a command that holds the lock; a read-only command and every `--dry-run` never run it. On Windows, a process with administrator rights refuses a client home that is a link before it opens the lock file. `--dry-run`, `--preview`, `status` and the listing commands take no lock and create no lock file. The lock file sits next to the client home, in the folder that holds it (for the default home, `~/.config`), named by the hash of the canonical path of the home, so the CLI, the app and the job reach the same file whatever way each spells the path (a relative path, a link, the `\\?\` form on Windows). It is private to the user (mode 0600, never followed through a link), and a lock file that another user owns is refused. `uninstall` leaves it in place, names it in its notes and says that it stays.
+
+A SYSTEM job on Windows is not part of this removal. It belongs to an administrator: `uninstall` names it in a note ("stays") and does not touch it, its state or the machine client. IT removes it, as the steps below describe, before the MSI is uninstalled: the MSI uninstall does not remove it.
+
 ### Stop the scheduled claims and remove the client
 
-For a job that you run as your user, run `open-pact-client schedule off` with the same absolute `--home` before deleting the binary or client home. For a SYSTEM job on Windows, follow the steps below instead.
+The steps below are the manual path, and the only path for a SYSTEM job. For a job that you run as your user, run `open-pact-client schedule off` with the same absolute `--home` before deleting the binary or client home. For a SYSTEM job on Windows, follow the steps below instead.
 
 `schedule off` removes the job, the applied-settings receipt, and the job state. It saves automatic sending as off in an existing client home.
 
-Run `stop` to print these instructions. For a SYSTEM job on Windows, `stop` prints the full path of the client when the machine client can run. When it cannot, `stop` prints a block that uses Windows tools only and has no client path. Either way, a SYSTEM job needs an elevated PowerShell prompt.
+Run `uninstall --dry-run` to print the list of what removal does. `stop` is an older name for it. A SYSTEM job on Windows needs an elevated PowerShell prompt, and `uninstall` does not remove it.
 
 On Windows, remove each SYSTEM task before you uninstall the package. Uninstalling the package does not remove SYSTEM tasks. Run every command in an elevated Windows PowerShell 5.1 prompt.
 
@@ -638,10 +655,12 @@ A desktop app can drive the client through these flags. Each prints JSON on stdo
 
 | Command | Prints |
 | --- | --- |
-| `join --preview 'opi1:…'` | One document, then exit 0. It does what `join` does up to the manifest: it checks the invitation, the gateway, the company key against the invitation, and the manifest and its signature. It signs nothing, writes no file and sends no POST. |
+| `join --preview 'opi1:…'` | One document, then exit 0. It does what `join` does up to the manifest: it checks the invitation, the gateway, the company key against the invitation, and the manifest and its signature. It signs nothing, writes no file and sends no POST. It accepts `--software-key`, `--no-wait`, `--auto-send` and `--folder`, so the list it shows is the list that a `join` with the same flags does. |
 | `join --yes --json ['opi1:…']` | One line per wizard step event, then a last line. Nothing is asked. |
 | `check --json` | One document after the claim was sent. |
 | `accept --preview` | One document. It signs nothing, writes no file and sends only GET requests. |
+| `uninstall --dry-run --json` | One document: `steps` (each with an `action`), `kept` (paths it leaves), `gateway` (the gateway that still lists the device, or null), `system_job` (a note that a SYSTEM job stays, or null), `key_note` (a note that a TPM key stays because this account cannot delete it, or null) and `package` (the command that removes a package-manager copy, or null). It changes nothing, exit 0. |
+| `uninstall --yes --json` | One document after the removal, with the same keys for an empty and a full removal: `removed` (the steps it did, with the files and folders it really removed; empty when nothing was left), `remaining` (the steps that a new read of the home after the run still finds), `verified` (false when that new read failed: `kept` is then the list from before the run and the result is not confirmed), `kept` (what is in the home now, and the folders the run left because they were swapped), `gateway` (from the list before the run: the run deletes the enrolment, so only that list names the device that IT removes), `system_job`, `key_note` (a TPM key that this account cannot delete, and the account that may), `lock_file` (the lock file that stays next to the home, or null) and `package`. It never elevates and has no `--expect`. It holds the home lock, which every command that writes the home also takes (see below), so none of them runs during the removal; it refuses when one of them is running. When the job, the key or the home changed after the list was read (another registration of the job, another key file, another folder at the path of the home), it refuses or skips that item and removes nothing outside the list. The list records who the home and each folder it deletes are (volume and number). Before its first change the run reads them again: another home refuses the run, and another folder stays with everything in it and is reported as kept. On Unix a process of the same user can still swap a name between the check of a file and its `unlinkat`, because `unlinkat` takes a name; Windows deletes through the handle it checked. |
 
 ### `join --preview`
 
@@ -655,21 +674,28 @@ A desktop app can drive the client through these flags. Each prints JSON on stdo
   ],
   "disclosed_metadata": ["os", "client_version"],
   "schedule": {"mode": "vpn", "vpn_probe": "10.0.0.1:443", "interval": "55m"},
-  "folders": ["/home/example/work"]
+  "folders": ["/home/example/work"],
+  "plan": [
+    {"action": "sign_manifest", "owner_key": "/home/example/.config/open-pact/owner.key", "manifest_hash": "sha256:…"},
+    {"action": "enrol", "gateway": "https://pact.example.com", "waits": true},
+    {"action": "scan_folders", "folders": ["/home/example/work"]}
+  ]
 }
 ```
 
 - `company.name` is the manifest issuer. `matches_invitation` is false when the gateway's company key or log key differs from the invitation. The command still prints the document, then exits 1. Do not sign.
 - `title` is the control id in words. `requirement` is the rule for this operating system, `n/a`, or `report only`. `rationale` appears only when the manifest has one.
 - `schedule` is the manifest's `[schedule]` table, or null when the manifest defines no automatic sending.
+- `plan` is everything joining does, in order. Signing approves all of it. `join --preview` takes the same `--folder`, `--auto-send`, `--software-key` and `--no-wait` flags as `join` and shows the plan for them. The list above is an example; the actions depend on the manifest and on your choices.
 - `folders` lists the folders the repository checks would use: the folders already chosen on this device plus the folders that hold the managed repositories a read-only scan finds. It is empty when the manifest has no repository control. The scan stores nothing.
 
 ### `join --json`
 
-`--json` needs `--yes`. Give the answers that step 5 asks for as flags:
+`--json` needs `--yes`: `--yes` approves the list that an interactive `join` prints. Give the choices as flags:
 
-- `--folder <path>`, repeatable: a folder that holds your repositories. The client uses it only when the manifest counts repositories.
-- `--auto-send on|off`: send claims automatically. The default is `off`. The client turns it on only when the manifest defines automatic sending.
+- `--folder <path>`, repeatable: a folder that holds your repositories. The client uses it only when the manifest counts repositories. On the command line the folders you give are added to the folders the device has and the folders the scan finds. The desktop app sends the folders in its boxes as the whole list.
+- `--auto-send on|off`: send claims automatically. The default is `on`. The client turns it on only when the manifest defines automatic sending. Pass `off` to leave the job out.
+- `--confirm-first-send <manifest hash>`: confirm the first send (step 6) for the manifest you signed now. Use it only after `approval_needed` named that hash. See below.
 
 Every step prints `{"step": 1-6, "title": "...", "state": "started"|"done"|"waiting"|"skipped", "detail": {...}}`. `detail` is optional. Step 4 prints `waiting` with `{"device_code": "..."}` while it waits for IT; give the code to IT. Steps that do not run, for example because the device is enrolled already, print `skipped`. The last line is `{"result": "enrolled"|"approved"|"done", "device": "pseudonym:…", "manifest_hash": "sha256:…"}`:
 
@@ -677,7 +703,7 @@ Every step prints `{"step": 1-6, "title": "...", "state": "started"|"done"|"wait
 - `approved`: IT approved the device, but setup did not finish or the first claim was denied. A denied first claim exits 1; its reasons are in the `detail` of step 6.
 - `done`: setup is complete and the first claim was accepted.
 
-On a failure the last line is `{"error": "..."}`. A failure that an app can act on adds a fixed `"code"`: `"needs_elevation"` means a new Windows join ran without administrator rights and sent nothing. When the command has no error of its own, the text is the last message it would have printed. Ctrl+C prints `{"error": "interrupted"}` and exits 130. Run `join --json` without the invitation to resume an enrolled device.
+On a failure the last line is `{"error": "..."}`. A failure that an app can act on adds a fixed `"code"`: `"needs_elevation"` means a new Windows join ran without administrator rights and sent nothing. `"manifest_changed"` means the company published another manifest after the owner read one: nothing was signed. `"approval_needed"` means the join resumes a device that holds no saved approval: nothing was done, and the text lists the steps that wait for it. `--auto-send on|off` is the explicit answer that approves them: `join --yes --json` without it never approves a device that has no saved list. `"plan_changed"` means the list that an app showed is no longer what the device would do (a folder or the job changed since), or that `--auto-send` asks for something else than a saved approval that is out of date: nothing was done, and the text lists the new steps. The first send (step 6) has its own consent. It is asked again when `accept` signed another manifest after the owner approved the first send, and when an older client left no saved approval. `join --json` then ends with `approval_needed` and the line `Send the first check under the manifest sha256:…`, and sends nothing. Run `join --yes --json --confirm-first-send sha256:…` with the hash from that line to send the first claim for that manifest. A hash that is not the manifest you signed now confirms nothing, and `join` ends with `approval_needed` again. `--auto-send` does not confirm the first send. A saved approval holds for the manifest the owner signed and for the job it names, by how the OS registers it. After `accept` moved the device to another manifest, or when the job is registered another way, the approval does not run: `join --json` ends with `approval_needed` and the steps for the manifest and the job of now. With an explicit `--auto-send` it drops that approval and ends with `plan_changed`, and the same flags on the next call approve the new list. The step that stops a job comes from the registration the OS has (the plist, the unit or the task), not from the saved flag, and a job that is loaded without a file is refused as one that cannot be told apart. `"setup_failed"` means step 5 could not install or remove the job: the choices that you approved stay, and `join` does them again. When the command has no error of its own, the text is the last message it would have printed. Ctrl+C prints `{"error": "interrupted"}` and exits 130. Run `join --json` without the invitation to resume an enrolled device.
 
 ### `check --json`
 
@@ -772,7 +798,7 @@ The exit code tells a script what to do:
 
 ## Remove the device key
 
-To rotate or remove the device key, remove the schedule first. For a job that runs as you, run `open-pact-client schedule off`. For a Windows SYSTEM job, remove the task of this home only, as [Stop the scheduled claims and remove the client](#stop-the-scheduled-claims-and-remove-the-client) describes. Do not uninstall the package. Then run `open-pact-client --home <home> delete-device-key` before you delete the home or binary. Schedule removal alone keeps the key.
+To rotate or remove the device key, remove the schedule first. For a job that runs as you, run `open-pact-client schedule off`. For a Windows SYSTEM job, remove the task of this home only, as [Stop the scheduled claims and remove the client](#stop-the-scheduled-claims-and-remove-the-client) describes. Do not uninstall the package. Then run `open-pact-client --home <home> delete-device-key` before you delete the home or binary. Schedule removal alone keeps the key. `uninstall` deletes the key as one step of its list.
 
 On Windows, use the account that created the CNG key or SYSTEM. A different administrator has no explicit access to the key. Windows CI tests deletion with the software CNG provider. Hosted runners do not verify deletion from a real TPM.
 

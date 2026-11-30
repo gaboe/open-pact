@@ -255,10 +255,41 @@ thread_local! {
     pub(crate) static PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+// What the probe answers in a test that must not depend on the client installed on the machine
+// that runs it (a Windows VM holds one).
+#[cfg(test)]
+thread_local! {
+    static FAKE_CLIENT: std::cell::RefCell<Option<MachineClient>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Makes `read_machine_client` answer `client` on this thread until the guard drops.
+#[cfg(test)]
+pub(crate) struct FakeMachineClient;
+
+#[cfg(test)]
+impl FakeMachineClient {
+    pub(crate) fn is(client: MachineClient) -> Self {
+        FAKE_CLIENT.with(|fake| *fake.borrow_mut() = Some(client));
+        Self
+    }
+}
+
+#[cfg(test)]
+impl Drop for FakeMachineClient {
+    fn drop(&mut self) {
+        FAKE_CLIENT.with(|fake| *fake.borrow_mut() = None);
+    }
+}
+
 /// Reads the machine client. One PowerShell start for the protection, then `Q --version`.
 pub(crate) fn read_machine_client() -> MachineClient {
     #[cfg(test)]
     PROBES.with(|probes| probes.set(probes.get() + 1));
+    #[cfg(test)]
+    if let Some(client) = FAKE_CLIENT.with(|fake| fake.borrow().clone()) {
+        return client;
+    }
     let machine = match machine_executable() {
         Ok(machine) => machine,
         Err(error) => {

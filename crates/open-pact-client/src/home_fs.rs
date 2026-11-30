@@ -9,6 +9,10 @@
 //! and a folder where a file belongs, before it reads or changes anything. The job's own log goes
 //! to the protected state folder instead (`job_log_home`).
 //!
+//! On Unix a protection refuses a home that is a symbolic link, and lists, reads, opens, deletes and
+//! checks every name below it through the open home folder (`openat` and `unlinkat`, never a link
+//! followed). The home itself goes last, through its open handle, and only when it is empty.
+//!
 //! Without a protection, each operation is the one of `std::fs`: a user run follows a link as
 //! `std::fs` does.
 
@@ -26,7 +30,6 @@ struct Protected {
     home: PathBuf,
     job_log: PathBuf,
     /// The home, opened once and checked. Every protected operation starts here.
-    #[cfg_attr(not(windows), allow(dead_code))]
     root: Arc<File>,
 }
 
@@ -36,12 +39,13 @@ fn protected_homes() -> MutexGuard<'static, Vec<Protected>> {
     PROTECTED.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Keeps `home` protected until it drops.
-pub(crate) struct Protection(PathBuf);
+/// Keeps `home` protected until it drops. Two protections of one home are two entries: dropping
+/// one leaves the other.
+pub(crate) struct Protection(Arc<File>);
 
 impl Drop for Protection {
     fn drop(&mut self) {
-        protected_homes().retain(|protected| protected.home != self.0);
+        protected_homes().retain(|protected| !Arc::ptr_eq(&protected.root, &self.0));
     }
 }
 
@@ -51,14 +55,38 @@ pub(crate) fn protect(home: &Path, job_log: &Path) -> Result<Protection> {
     #[cfg(windows)]
     let root = sys::open_root(home)
         .with_context(|| format!("refuse the client home {}", home.display()))?;
-    #[cfg(not(windows))]
-    let root = File::open(home).with_context(|| home.display().to_string())?;
+    // A home that is a symbolic link is refused, as a junction is on Windows. The handle that this
+    // opens is the one every operation below starts from.
+    #[cfg(unix)]
+    let root = sys::open_root(home)
+        .with_context(|| format!("refuse the client home {}", home.display()))?;
+    let root = Arc::new(root);
     protected_homes().push(Protected {
         home: home.to_path_buf(),
         job_log: job_log.to_path_buf(),
-        root: Arc::new(root),
+        root: root.clone(),
     });
-    Ok(Protection(home.to_path_buf()))
+    Ok(Protection(root))
+}
+
+/// `protect` for a run that removes the home at its end. On Windows the home opens with the right
+/// to delete it, so the removal goes through this one checked handle and not through a second open
+/// of the path. A home that the user may not delete opens without that right, and the removal then
+/// fails with the error of Windows.
+pub(crate) fn protect_for_removal(home: &Path, job_log: &Path) -> Result<Protection> {
+    #[cfg(windows)]
+    let root = sys::open_root_removable(home)
+        .with_context(|| format!("refuse the client home {}", home.display()))?;
+    #[cfg(unix)]
+    let root = sys::open_root(home)
+        .with_context(|| format!("refuse the client home {}", home.display()))?;
+    let root = Arc::new(root);
+    protected_homes().push(Protected {
+        home: home.to_path_buf(),
+        job_log: job_log.to_path_buf(),
+        root: root.clone(),
+    });
+    Ok(Protection(root))
 }
 
 /// The folder for the job log of `home`: the protected state folder of a SYSTEM job, else the home.
@@ -89,7 +117,6 @@ fn names_below<'a>(home: &Path, path: &'a Path) -> Option<io::Result<Vec<&'a OsS
 }
 
 /// The open home and the names below it when `path` is in a protected home.
-#[cfg_attr(not(windows), allow(dead_code))]
 fn protected(path: &Path) -> Option<io::Result<(Arc<File>, Vec<std::ffi::OsString>)>> {
     let homes = protected_homes();
     homes.iter().find_map(|protected| {
@@ -168,18 +195,21 @@ pub(crate) fn check(opened: Opened, kind: Kind) -> io::Result<()> {
 /// ignore case; the `\\?\` prefix and a final separator do not count.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn same_path(final_path: &str, expected: &str) -> bool {
-    fn plain(path: &str) -> String {
-        let path = path.replace('/', "\\");
-        let path = if let Some(rest) = path.strip_prefix(r"\\?\UNC\") {
-            format!(r"\\{rest}")
-        } else if let Some(rest) = path.strip_prefix(r"\\?\") {
-            rest.to_owned()
-        } else {
-            path
-        };
-        path.trim_end_matches('\\').to_lowercase()
-    }
-    plain(final_path) == plain(expected)
+    plain_path(final_path) == plain_path(expected)
+}
+
+/// The text that two Windows spellings of one path share: one kind of separator, no `\\?\` prefix,
+/// no final separator, lower case. Equal text is `same_path`.
+pub(crate) fn plain_path(path: &str) -> String {
+    let path = path.replace('/', "\\");
+    let path = if let Some(rest) = path.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = path.strip_prefix(r"\\?\") {
+        rest.to_owned()
+    } else {
+        path
+    };
+    path.trim_end_matches('\\').to_lowercase()
 }
 
 /// How `open` opens a file.
@@ -198,6 +228,15 @@ pub(crate) enum Open {
 /// Reads a whole file of the home.
 pub(crate) fn read(path: &Path) -> io::Result<Vec<u8>> {
     #[cfg(windows)]
+    if let Some(target) = protected(path) {
+        use std::io::Read;
+        let (root, names) = target?;
+        let mut file = sys::open_file(&root, &names, sys::Access::Read)?;
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        return Ok(bytes);
+    }
+    #[cfg(unix)]
     if let Some(target) = protected(path) {
         use std::io::Read;
         let (root, names) = target?;
@@ -271,6 +310,15 @@ pub(crate) fn list(path: &Path) -> io::Result<Vec<Entry>> {
             .map(|(name, directory)| Entry { name, directory })
             .collect());
     }
+    #[cfg(unix)]
+    if let Some(target) = protected(path) {
+        let (root, names) = target?;
+        let folder = sys::open_dir(&root, &names)?;
+        return Ok(sys::entries(&folder)?
+            .into_iter()
+            .map(|(name, directory)| Entry { name, directory })
+            .collect());
+    }
     std::fs::read_dir(path)?
         .map(|entry| {
             let entry = entry?;
@@ -291,6 +339,12 @@ pub(crate) fn exists(path: &Path) -> bool {
             .and_then(|(root, names)| sys::exists(&root, &names))
             .unwrap_or(true);
     }
+    #[cfg(unix)]
+    if let Some(target) = protected(path) {
+        return target
+            .and_then(|(root, names)| sys::exists(&root, &names))
+            .unwrap_or(true);
+    }
     std::fs::symlink_metadata(path).is_ok()
 }
 
@@ -304,6 +358,11 @@ pub(crate) fn open(path: &Path, how: Open) -> io::Result<File> {
             file.set_len(0)?;
         }
         return Ok(file);
+    }
+    #[cfg(unix)]
+    if let Some(target) = protected(path) {
+        let (root, names) = target?;
+        return sys::open_file(&root, &names, sys::Access::Open(how));
     }
     let mut options = std::fs::OpenOptions::new();
     match how {
@@ -344,6 +403,129 @@ pub(crate) fn rename(from: &Path, to: &Path) -> io::Result<()> {
     std::fs::rename(from, to)
 }
 
+/// Who a file is: its volume, its number on the volume, and its size. Two reads that give the same
+/// `dev` and `ino` read the same file, whatever its name is now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FileId {
+    pub(crate) dev: u64,
+    pub(crate) ino: u64,
+    pub(crate) size: u64,
+}
+
+fn replaced() -> io::Error {
+    io::Error::other("the file is not the one that was read before")
+}
+
+#[cfg(unix)]
+fn plain_identity(path: &Path) -> io::Result<FileId> {
+    use std::os::unix::fs::MetadataExt;
+    let info = std::fs::symlink_metadata(path)?;
+    if !info.is_file() {
+        return Err(refused("not a plain file"));
+    }
+    Ok(FileId {
+        dev: info.dev(),
+        ino: info.ino(),
+        size: info.len(),
+    })
+}
+
+#[cfg(windows)]
+fn plain_identity(path: &Path) -> io::Result<FileId> {
+    sys::file_id(&File::open(path)?)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn plain_identity(_path: &Path) -> io::Result<FileId> {
+    Err(io::Error::from(io::ErrorKind::Unsupported))
+}
+
+/// Who the file at `path` is. A link, a folder or a file that is not plain fails. In a protected
+/// home the file is opened through the checked home.
+pub(crate) fn identity(path: &Path) -> io::Result<FileId> {
+    #[cfg(windows)]
+    if let Some(target) = protected(path) {
+        let (root, names) = target?;
+        return sys::file_id(&sys::open_file(&root, &names, sys::Access::Read)?);
+    }
+    #[cfg(unix)]
+    if let Some(target) = protected(path) {
+        let (root, names) = target?;
+        return sys::file_id(&root, &names);
+    }
+    plain_identity(path)
+}
+
+/// Who the folder at `path` is: its volume and its number on the volume (`size` is 0). A link or a
+/// file fails. In a protected home the folder is opened through the checked home.
+pub(crate) fn dir_identity(path: &Path) -> io::Result<FileId> {
+    #[cfg(windows)]
+    if let Some(target) = protected(path) {
+        let (root, names) = target?;
+        return sys::file_id(&sys::open_dir(&root, &names, sys::Folder::Open)?);
+    }
+    #[cfg(unix)]
+    if let Some(target) = protected(path) {
+        let (root, names) = target?;
+        return sys::dir_id(&sys::open_dir(&root, &names)?);
+    }
+    plain_dir_identity(path)
+}
+
+#[cfg(unix)]
+fn plain_dir_identity(path: &Path) -> io::Result<FileId> {
+    use std::os::unix::fs::MetadataExt;
+    let info = std::fs::symlink_metadata(path)?;
+    if !info.is_dir() {
+        return Err(refused("not a folder"));
+    }
+    Ok(FileId {
+        dev: info.dev(),
+        ino: info.ino(),
+        size: 0,
+    })
+}
+
+#[cfg(windows)]
+fn plain_dir_identity(path: &Path) -> io::Result<FileId> {
+    sys::file_id(&sys::open_root(path)?)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn plain_dir_identity(_path: &Path) -> io::Result<FileId> {
+    Err(io::Error::from(io::ErrorKind::Unsupported))
+}
+
+/// Deletes the file at `path` only when it is still the file `expected` names (volume and
+/// number). On Windows the check and the delete use one open handle. On Unix the name is read
+/// once more right before `unlinkat`.
+pub(crate) fn remove_file_if_same(path: &Path, expected: FileId) -> io::Result<()> {
+    #[cfg(windows)]
+    if let Some(target) = protected(path) {
+        let (root, names) = target?;
+        let file = sys::open_file(&root, &names, sys::Access::Delete)?;
+        let now = sys::file_id(&file)?;
+        if now.dev != expected.dev || now.ino != expected.ino {
+            return Err(replaced());
+        }
+        return sys::delete(&file);
+    }
+    #[cfg(unix)]
+    if let Some(target) = protected(path) {
+        let (root, names) = target?;
+        let now = sys::file_id(&root, &names)?;
+        if now.dev != expected.dev || now.ino != expected.ino {
+            return Err(replaced());
+        }
+        return sys::unlink(&root, &names, false);
+    }
+    let now = plain_identity(path)?;
+    if now.dev != expected.dev || now.ino != expected.ino {
+        return Err(replaced());
+    }
+    std::fs::remove_file(path)
+}
+
 /// Deletes a file, or the link itself when the home is not protected.
 pub(crate) fn remove_file(path: &Path) -> io::Result<()> {
     #[cfg(windows)]
@@ -352,7 +534,65 @@ pub(crate) fn remove_file(path: &Path) -> io::Result<()> {
         let file = sys::open_file(&root, &names, sys::Access::Delete)?;
         return sys::delete(&file);
     }
+    #[cfg(unix)]
+    if let Some(target) = protected(path) {
+        let (root, names) = target?;
+        return sys::unlink(&root, &names, false);
+    }
     std::fs::remove_file(path)
+}
+
+/// Deletes an empty folder of the home. A folder with anything in it fails with
+/// `DirectoryNotEmpty` and stays. The home itself is not removed through a protection: drop it
+/// first, because the open handle holds the folder.
+pub(crate) fn remove_dir(path: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    if let Some(target) = protected(path) {
+        let (root, names) = target?;
+        let folder = sys::open_dir(&root, &names, sys::Folder::Delete)?;
+        if !sys::entries(&folder)?.is_empty() {
+            return Err(io::Error::from(io::ErrorKind::DirectoryNotEmpty));
+        }
+        return sys::delete(&folder);
+    }
+    #[cfg(unix)]
+    if let Some(target) = protected(path) {
+        let (root, names) = target?;
+        return sys::unlink(&root, &names, true);
+    }
+    std::fs::remove_dir(path)
+}
+
+/// Deletes the client home itself, and only when it holds nothing: a folder with anything in it
+/// fails with `DirectoryNotEmpty` and stays. It goes through a protection of this home: the
+/// handle that was checked when the protection began says which folder this is, so a link or
+/// another folder that replaced the home or a folder above it since then is never followed and
+/// never removed (`Replaced`). On Windows the folder goes through that same handle. On Unix the
+/// name is compared with the handle right before `unlinkat`. Without a protection this is
+/// `std::fs::remove_dir`.
+pub(crate) fn remove_home(path: &Path) -> io::Result<HomeRemoval> {
+    let target =
+        protected(path).filter(|target| matches!(target, Ok((_, names)) if names.is_empty()));
+    #[cfg(windows)]
+    if let Some(target) = target {
+        let (root, _) = target?;
+        return sys::remove_home(&root, path);
+    }
+    #[cfg(unix)]
+    if let Some(target) = target {
+        let (root, _) = target?;
+        return sys::remove_home(&root, path);
+    }
+    std::fs::remove_dir(path).map(|()| HomeRemoval::Removed)
+}
+
+/// What `remove_home` did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HomeRemoval {
+    Removed,
+    /// The path names another folder than the one that was checked when the protection began, so
+    /// nothing was removed.
+    Replaced,
 }
 
 /// Creates one folder; its parent must exist.
@@ -398,6 +638,304 @@ pub(crate) fn remove_dir_all(path: &Path) -> io::Result<()> {
     std::fs::remove_dir_all(path)
 }
 
+/// The Unix side of a protected home: every name is opened, listed or deleted from the open home
+/// folder, one name at a time, and a symbolic link is never followed.
+#[cfg(unix)]
+mod sys {
+    use std::ffi::{CStr, CString, OsStr, OsString};
+    use std::fs::File;
+    use std::io;
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+    use std::os::unix::fs::MetadataExt;
+    use std::path::Path;
+
+    use super::{FileId, HomeRemoval, Open, refused};
+
+    /// What a protected file operation needs from its handle.
+    #[derive(Clone, Copy)]
+    pub(super) enum Access {
+        Read,
+        Open(Open),
+    }
+
+    /// Who the open folder is.
+    pub(super) fn dir_id(folder: &File) -> io::Result<FileId> {
+        let info = folder.metadata()?;
+        Ok(FileId {
+            dev: info.dev(),
+            ino: info.ino(),
+            size: 0,
+        })
+    }
+
+    /// Who the plain file that `names` lead to is, read from its open parent folder. A link or a
+    /// folder is refused.
+    pub(super) fn file_id(root: &File, names: &[OsString]) -> io::Result<FileId> {
+        let (name, folders) = names
+            .split_last()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "the home is no file"))?;
+        let parent = open_dir(root, folders)?;
+        let info = stat_at(&parent, name)?;
+        if info.st_mode & libc::S_IFMT != libc::S_IFREG {
+            return Err(refused("not a plain file"));
+        }
+        Ok(FileId {
+            dev: info.st_dev as u64,
+            ino: info.st_ino as u64,
+            size: info.st_size as u64,
+        })
+    }
+
+    fn check(result: libc::c_int) -> io::Result<libc::c_int> {
+        if result < 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(result)
+        }
+    }
+
+    /// One plain name: no separator, no NUL, and neither `.` nor `..`.
+    fn name_of(name: &OsStr) -> io::Result<CString> {
+        let bytes = name.as_bytes();
+        if bytes.is_empty() || bytes == b"." || bytes == b".." || bytes.contains(&b'/') {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "not one plain name",
+            ));
+        }
+        CString::new(bytes)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "not one plain name"))
+    }
+
+    /// Opens the home by its path. A home that is a symbolic link fails.
+    pub(super) fn open_root(path: &Path) -> io::Result<File> {
+        let path = CString::new(path.as_os_str().as_bytes())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path has a NUL"))?;
+        // SAFETY: `path` is a NUL-terminated string; the flags are plain values.
+        let fd = check(unsafe {
+            libc::open(
+                path.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        })
+        .map_err(|error| {
+            if error.raw_os_error() == Some(libc::ELOOP)
+                || error.raw_os_error() == Some(libc::ENOTDIR)
+            {
+                refused("the client home is a link or no folder")
+            } else {
+                error
+            }
+        })?;
+        // SAFETY: `fd` is a new open descriptor that only this `File` owns.
+        Ok(unsafe { File::from_raw_fd(fd) })
+    }
+
+    /// Opens `name` in the open folder `parent`. A link at the name fails.
+    fn open_at(parent: &File, name: &OsStr, flags: libc::c_int, mode: u32) -> io::Result<File> {
+        let name = name_of(name)?;
+        // SAFETY: `name` is a NUL-terminated string and `parent` is an open descriptor.
+        let fd = check(unsafe {
+            libc::openat(
+                parent.as_raw_fd(),
+                name.as_ptr(),
+                flags | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                mode as libc::c_uint,
+            )
+        })?;
+        // SAFETY: `fd` is a new open descriptor that only this `File` owns.
+        Ok(unsafe { File::from_raw_fd(fd) })
+    }
+
+    /// Opens the folder that `names` lead to from the home, one folder at a time.
+    pub(super) fn open_dir(root: &File, names: &[OsString]) -> io::Result<File> {
+        let mut folder = root.try_clone()?;
+        for name in names {
+            folder = open_at(&folder, name, libc::O_RDONLY | libc::O_DIRECTORY, 0)?;
+        }
+        Ok(folder)
+    }
+
+    /// Opens the file that `names` lead to from the home.
+    pub(super) fn open_file(root: &File, names: &[OsString], access: Access) -> io::Result<File> {
+        let (name, folders) = names
+            .split_last()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "the home is no file"))?;
+        let parent = open_dir(root, folders)?;
+        let flags = match access {
+            Access::Read => libc::O_RDONLY,
+            Access::Open(Open::Lock) => libc::O_RDWR | libc::O_CREAT,
+            Access::Open(Open::Append) => libc::O_RDWR | libc::O_APPEND | libc::O_CREAT,
+            Access::Open(Open::CreateNew) => libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL,
+            Access::Open(Open::Truncate) => libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC,
+        };
+        open_at(&parent, name, flags, 0o600)
+    }
+
+    fn stat_at(parent: &File, name: &OsStr) -> io::Result<libc::stat> {
+        let name = name_of(name)?;
+        // SAFETY: zero is a valid value of this plain C struct.
+        let mut info: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: `name` is NUL-terminated and `info` is writable.
+        check(unsafe {
+            libc::fstatat(
+                parent.as_raw_fd(),
+                name.as_ptr(),
+                &mut info,
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        })?;
+        Ok(info)
+    }
+
+    /// Whether `names` lead to an item. The folders on the way are opened without a link; the
+    /// item is not followed, so a link at the last name exists as itself.
+    pub(super) fn exists(root: &File, names: &[OsString]) -> io::Result<bool> {
+        let Some((name, folders)) = names.split_last() else {
+            return Ok(true);
+        };
+        let parent = open_dir(root, folders)?;
+        match stat_at(&parent, name) {
+            Ok(_) => Ok(true),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Deletes the file, link or empty folder that `names` lead to, from its open parent folder.
+    /// A folder with anything in it fails with `DirectoryNotEmpty`.
+    pub(super) fn unlink(root: &File, names: &[OsString], folder: bool) -> io::Result<()> {
+        let (name, folders) = names.split_last().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "the home is not removed here")
+        })?;
+        let parent = open_dir(root, folders)?;
+        unlink_in(&parent, name, folder)
+    }
+
+    fn unlink_in(parent: &File, name: &OsStr, folder: bool) -> io::Result<()> {
+        let name = name_of(name)?;
+        // SAFETY: `name` is NUL-terminated and `parent` is an open descriptor.
+        check(unsafe {
+            libc::unlinkat(
+                parent.as_raw_fd(),
+                name.as_ptr(),
+                if folder { libc::AT_REMOVEDIR } else { 0 },
+            )
+        })
+        .map(|_| ())
+    }
+
+    /// The names in an open folder and whether each is a folder. A link is no folder.
+    pub(super) fn entries(folder: &File) -> io::Result<Vec<(OsString, bool)>> {
+        // SAFETY: the descriptor is open.
+        let fd = check(unsafe { libc::dup(folder.as_raw_fd()) })?;
+        // SAFETY: `fd` is a new descriptor; `fdopendir` owns it on success.
+        let stream = unsafe { libc::fdopendir(fd) };
+        if stream.is_null() {
+            let error = io::Error::last_os_error();
+            // SAFETY: `fd` is still ours, because `fdopendir` failed.
+            unsafe { libc::close(fd) };
+            return Err(error);
+        }
+        let mut names = Vec::new();
+        // SAFETY: `stream` is an open directory stream until `closedir` below.
+        unsafe { libc::rewinddir(stream) };
+        let result = loop {
+            clear_errno();
+            // SAFETY: `stream` is open; the entry is read before the next call.
+            let entry = unsafe { libc::readdir(stream) };
+            if entry.is_null() {
+                let error = io::Error::last_os_error();
+                break match error.raw_os_error() {
+                    Some(0) | None => Ok(()),
+                    Some(_) => Err(error),
+                };
+            }
+            // SAFETY: `d_name` is a NUL-terminated name inside the entry.
+            let name = OsString::from_vec(
+                unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) }
+                    .to_bytes()
+                    .to_vec(),
+            );
+            if name != "." && name != ".." {
+                names.push(name);
+            }
+        };
+        // SAFETY: `stream` is open and closed once.
+        unsafe { libc::closedir(stream) };
+        result?;
+        names
+            .into_iter()
+            .map(|name| {
+                let directory = match stat_at(folder, &name) {
+                    Ok(info) => info.st_mode & libc::S_IFMT == libc::S_IFDIR,
+                    // Gone since the listing.
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+                    Err(error) => return Err(error),
+                };
+                Ok((name, directory))
+            })
+            .collect()
+    }
+
+    #[cfg(target_os = "macos")]
+    fn clear_errno() {
+        // SAFETY: `__error` gives this thread's errno.
+        unsafe { *libc::__error() = 0 };
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn clear_errno() {
+        // SAFETY: `__errno_location` gives this thread's errno.
+        unsafe { *libc::__errno_location() = 0 };
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "android")))]
+    fn clear_errno() {}
+
+    /// Deletes the home through its open handle `root`. The folder that holds the home opens
+    /// first. The home goes only when it is empty and when that folder still names the same folder
+    /// as `root` does, read right before `unlinkat`. `unlinkat` removes no link: so a link or a
+    /// folder that replaced the home since the protection began is neither followed nor removed.
+    pub(super) fn remove_home(root: &File, path: &Path) -> io::Result<HomeRemoval> {
+        let name = path
+            .file_name()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "the home has no name"))?;
+        let parent_path = match path.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent,
+            _ => Path::new("."),
+        };
+        let parent = open_dir_path(parent_path)?;
+        let home = root.metadata()?;
+        if !entries(root)?.is_empty() {
+            return Err(io::Error::from(io::ErrorKind::DirectoryNotEmpty));
+        }
+        // The last read before the removal.
+        let named = stat_at(&parent, name)?;
+        if named.st_dev as u64 != home.dev() || named.st_ino as u64 != home.ino() {
+            return Ok(HomeRemoval::Replaced);
+        }
+        unlink_in(&parent, name, true)?;
+        Ok(HomeRemoval::Removed)
+    }
+
+    /// The folder that holds the home, by its path. It may be reached through links of the owner.
+    fn open_dir_path(path: &Path) -> io::Result<File> {
+        let path = CString::new(path.as_os_str().as_bytes())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path has a NUL"))?;
+        // SAFETY: `path` is a NUL-terminated string; the flags are plain values.
+        let fd = check(unsafe {
+            libc::open(
+                path.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            )
+        })?;
+        // SAFETY: `fd` is a new open descriptor that only this `File` owns.
+        Ok(unsafe { File::from_raw_fd(fd) })
+    }
+}
+
 #[cfg(windows)]
 mod sys {
     use std::ffi::{OsStr, OsString};
@@ -418,9 +956,9 @@ mod sys {
         NtSetInformationFile,
     };
     use windows_sys::Win32::Foundation::{
-        ERROR_FILE_NOT_FOUND, ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED, ERROR_PATH_NOT_FOUND,
-        HANDLE, INVALID_HANDLE_VALUE, NTSTATUS, OBJ_CASE_INSENSITIVE, RtlNtStatusToDosError,
-        UNICODE_STRING,
+        ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED,
+        ERROR_PATH_NOT_FOUND, HANDLE, INVALID_HANDLE_VALUE, NTSTATUS, OBJ_CASE_INSENSITIVE,
+        RtlNtStatusToDosError, UNICODE_STRING,
     };
     use windows_sys::Win32::Storage::FileSystem::{
         BY_HANDLE_FILE_INFORMATION, CreateFileW, DELETE, FILE_APPEND_DATA,
@@ -438,7 +976,7 @@ mod sys {
     };
     use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 
-    use super::{Kind, Open, Opened, check, is_link, refused, same_path};
+    use super::{FileId, HomeRemoval, Kind, Open, Opened, check, is_link, refused, same_path};
 
     const SHARE_ALL: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
     const FOLDER_ACCESS: u32 = FILE_LIST_DIRECTORY | FILE_TRAVERSE | FILE_READ_ATTRIBUTES;
@@ -555,12 +1093,44 @@ mod sys {
     /// Opens the home by its path and checks that neither it nor any folder above it is a link:
     /// the path Windows resolved must be the path the job was given.
     pub(super) fn open_root(path: &Path) -> io::Result<File> {
+        open_root_with(path, FOLDER_ACCESS)
+    }
+
+    /// `open_root` with the right to delete the home, for the run that removes it. A user who may
+    /// not delete it gets the plain open, and the removal fails later with the error of Windows.
+    pub(super) fn open_root_removable(path: &Path) -> io::Result<File> {
+        match open_root_with(path, FOLDER_ACCESS | DELETE) {
+            Err(error) if error.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) => {
+                open_root_with(path, FOLDER_ACCESS)
+            }
+            result => result,
+        }
+    }
+
+    /// Who the item behind an open handle is: its volume serial number, its file index and its
+    /// size.
+    pub(super) fn file_id(file: &File) -> io::Result<FileId> {
+        // SAFETY: zero is a valid value of this plain C struct.
+        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { zeroed() };
+        // SAFETY: the handle is open for the life of `file`, and `info` is writable.
+        if unsafe { GetFileInformationByHandle(file.as_raw_handle() as HANDLE, &mut info) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(FileId {
+            dev: u64::from(info.dwVolumeSerialNumber),
+            ino: (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
+            size: (u64::from(info.nFileSizeHigh) << 32) | u64::from(info.nFileSizeLow),
+        })
+    }
+
+    /// `open_root` with the rights `access` names.
+    fn open_root_with(path: &Path, access: u32) -> io::Result<File> {
         let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
         // SAFETY: `wide` is a NUL-terminated path; the other arguments are plain values.
         let handle = unsafe {
             CreateFileW(
                 wide.as_ptr(),
-                FOLDER_ACCESS | SYNCHRONIZE,
+                access | SYNCHRONIZE,
                 SHARE_ALL,
                 null(),
                 OPEN_EXISTING,
@@ -777,6 +1347,31 @@ mod sys {
             }
             result => result,
         }
+    }
+
+    /// Deletes the home when it is empty, through `root`, the handle that the protection opened
+    /// and checked at the start. The path is opened once more, with the same checks, only to say
+    /// which folder it names now: when its volume and file index are not those of `root`, the
+    /// home was replaced and nothing is removed. A link that replaced a folder above the home is
+    /// refused, not followed.
+    pub(super) fn remove_home(root: &File, path: &Path) -> io::Result<HomeRemoval> {
+        if !entries(root)?.is_empty() {
+            return Err(io::Error::from(io::ErrorKind::DirectoryNotEmpty));
+        }
+        let named = match open_root_with(path, FOLDER_ACCESS) {
+            Ok(named) => named,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Ok(HomeRemoval::Replaced);
+            }
+            Err(error) => return Err(error),
+        };
+        let (named_id, home_id) = (file_id(&named)?, file_id(root)?);
+        drop(named);
+        if named_id.dev != home_id.dev || named_id.ino != home_id.ino {
+            return Ok(HomeRemoval::Replaced);
+        }
+        delete(root)?;
+        Ok(HomeRemoval::Removed)
     }
 
     /// Deletes what the open handle names, which needs `DELETE` access.
@@ -1013,6 +1608,165 @@ mod tests {
         assert_eq!(job_log_home(other.path()), other.path());
         drop(protection);
         assert_eq!(job_log_home(home.path()), home.path());
+    }
+
+    #[test]
+    fn dropping_one_of_two_protections_of_a_home_keeps_the_other() {
+        let home = tempfile::tempdir().unwrap();
+        let outer = protect(home.path(), home.path()).unwrap();
+        let inner = protect(home.path(), home.path()).unwrap();
+        drop(inner);
+        assert!(is_protected(&home.path().join("device.json")));
+        drop(outer);
+        assert!(!is_protected(&home.path().join("device.json")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_home_that_is_a_symbolic_link_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        let link = dir.path().join("home");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let error = protect(&link, &link).err().expect("a link is no home");
+        assert!(
+            format!("{error:#}").contains("refuse the client home"),
+            "{error:#}"
+        );
+        assert!(!is_protected(&link.join("device.json")));
+        // A link above the home is the owner's own: only the home itself is checked.
+        let below = link.join("inner");
+        std::fs::create_dir(&below).unwrap();
+        assert!(protect(&below, &below).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_protected_home_reads_lists_and_deletes_through_its_open_folder_and_follows_no_link() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(home.join("vpn")).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("secret.txt"), "outside").unwrap();
+        std::fs::write(home.join("device.json"), "inside").unwrap();
+        std::fs::write(home.join("vpn/ca.pem"), "ca").unwrap();
+        symlink(outside.join("secret.txt"), home.join("linked.txt")).unwrap();
+        symlink(&outside, home.join("linked-folder")).unwrap();
+        let protection = protect(&home, &home).unwrap();
+
+        assert_eq!(read(&home.join("device.json")).unwrap(), b"inside");
+        assert_eq!(read(&home.join("vpn/ca.pem")).unwrap(), b"ca");
+        assert!(
+            read(&home.join("linked.txt")).is_err(),
+            "a link is not read"
+        );
+        assert!(read(&home.join("linked-folder/secret.txt")).is_err());
+        let mut names: Vec<_> = list(&home)
+            .unwrap()
+            .into_iter()
+            .map(|entry| (entry.name.to_string_lossy().into_owned(), entry.directory))
+            .collect();
+        names.sort();
+        assert_eq!(
+            names,
+            [
+                ("device.json".to_owned(), false),
+                ("linked-folder".to_owned(), false),
+                ("linked.txt".to_owned(), false),
+                ("vpn".to_owned(), true),
+            ],
+            "a link is no folder"
+        );
+        assert!(list(&home.join("linked-folder")).is_err());
+        assert!(exists(&home.join("linked.txt")), "a link exists as itself");
+        assert!(!exists(&home.join("missing")));
+        // The link goes, and what it led to stays.
+        remove_file(&home.join("linked.txt")).unwrap();
+        remove_file(&home.join("linked-folder")).unwrap();
+        assert!(outside.join("secret.txt").exists());
+        assert_eq!(
+            remove_dir(&home.join("vpn")).unwrap_err().kind(),
+            io::ErrorKind::DirectoryNotEmpty
+        );
+        remove_file(&home.join("vpn/ca.pem")).unwrap();
+        remove_dir(&home.join("vpn")).unwrap();
+        assert_eq!(
+            remove_file(&home.join("vpn/ca.pem")).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+        // A name that climbs never leaves the home.
+        assert!(read(&home.join("../outside/secret.txt")).is_err());
+        assert!(remove_file(&home.join("../outside/secret.txt")).is_err());
+        assert!(outside.join("secret.txt").exists());
+        // The home goes last, only when it is empty.
+        assert_eq!(
+            remove_home(&home).unwrap_err().kind(),
+            io::ErrorKind::DirectoryNotEmpty
+        );
+        remove_file(&home.join("device.json")).unwrap();
+        remove_home(&home).unwrap();
+        assert!(!home.exists());
+        drop(protection);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_that_replaced_the_checked_home_is_not_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        std::fs::create_dir(&home).unwrap();
+        let protection = protect(&home, &home).unwrap();
+        // The checked folder moves away and another, empty folder takes its name.
+        let moved = dir.path().join("moved");
+        std::fs::rename(&home, &moved).unwrap();
+        std::fs::create_dir(&home).unwrap();
+
+        let result = remove_home(&home);
+
+        assert!(
+            matches!(result, Ok(HomeRemoval::Replaced)),
+            "the other folder stays: {result:?}"
+        );
+        assert!(home.is_dir(), "the folder at the name is untouched");
+        assert!(moved.is_dir());
+        drop(protection);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_protected_open_creates_its_file_in_the_checked_folder_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        std::fs::create_dir(&home).unwrap();
+        std::os::unix::fs::symlink(dir.path().join("elsewhere"), home.join("lock")).unwrap();
+        let _protection = protect(&home, &home).unwrap();
+        assert!(
+            open(&home.join("lock"), Open::Lock).is_err(),
+            "a link at the name is not opened or created through"
+        );
+        assert!(!dir.path().join("elsewhere").exists());
+        let file = open(&home.join("fresh.lock"), Open::Lock).unwrap();
+        drop(file);
+        assert!(home.join("fresh.lock").is_file());
+    }
+
+    #[test]
+    fn remove_dir_deletes_an_empty_folder_and_keeps_one_with_a_file() {
+        let home = tempfile::tempdir().unwrap();
+        let _protection = protect(home.path(), home.path()).unwrap();
+        let empty = home.path().join("empty");
+        let full = home.path().join("full");
+        std::fs::create_dir_all(&empty).unwrap();
+        std::fs::create_dir_all(&full).unwrap();
+        std::fs::write(full.join("mine.txt"), "x").unwrap();
+        remove_dir(&empty).unwrap();
+        assert!(!empty.exists());
+        let error = remove_dir(&full).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::DirectoryNotEmpty);
+        assert!(full.join("mine.txt").exists());
     }
 
     /// A home that SYSTEM protects, a folder outside it that holds what a user must not reach

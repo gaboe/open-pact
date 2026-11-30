@@ -28,6 +28,32 @@ const TITLES: [&str; 6] = [
 pub(crate) struct Answers {
     pub(crate) auto_send: bool,
     pub(crate) folders: Vec<PathBuf>,
+    /// `folders` is the whole list the owner approved: it replaces the folders the device
+    /// holds already. An app that shows the list and lets the owner edit it sets this.
+    pub(crate) exact_folders: bool,
+    /// The manifest the owner read. A join refuses to sign another one.
+    pub(crate) manifest: Option<open_pact_core::ManifestHash>,
+    /// What the caller approved of the steps after the enrolment. Without it, a resumed join that
+    /// holds no saved approval stops with `ApprovalNeeded`.
+    pub(crate) approved: Approval,
+    /// The manifest hash that the caller confirms the first send for (step 6), after a
+    /// `join` that stopped with `ApprovalNeeded` for it. The send goes on only while this is the
+    /// manifest the device has signed now.
+    pub(crate) first_send: Option<open_pact_core::ManifestHash>,
+}
+
+/// How a caller of a resumed join approved the steps that come after the enrolment.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Approval {
+    /// Not at all: a join without a saved approval asks first.
+    #[default]
+    No,
+    /// By its own flags: `--auto-send` is the owner's explicit answer for sending, and the
+    /// folders it names are the folders it approves.
+    Flags,
+    /// By the list that an app showed: step 5 does it only when it is still the list that the
+    /// device would do now, else it asks again with `PlanChanged`.
+    Shown(crate::ApprovedSetup),
 }
 
 /// Where a wizard step stands.
@@ -215,7 +241,8 @@ fn with<R>(f: impl FnOnce(&Json) -> R) -> Option<R> {
 
 /// Runs `future` with JSON output on.
 pub(crate) async fn scope<F: Future>(json: Arc<Json>, future: F) -> F::Output {
-    JSON.scope(json, future).await
+    // On the heap, for the reason given at `host::with_host`.
+    JSON.scope(json, Box::pin(future)).await
 }
 
 /// A command runs under [`scope`]: its text output is not printed.
@@ -382,7 +409,27 @@ pub(crate) fn failed_error(error: &anyhow::Error) -> ExitCode {
     let text = format!("{error:#}");
     let code = error
         .is::<crate::NeedsElevation>()
-        .then_some(crate::NEEDS_ELEVATION_CODE);
+        .then_some(crate::NEEDS_ELEVATION_CODE)
+        .or_else(|| {
+            error
+                .is::<crate::ApprovalNeeded>()
+                .then_some(crate::APPROVAL_NEEDED_CODE)
+        })
+        .or_else(|| {
+            error
+                .is::<crate::PlanChanged>()
+                .then_some(crate::PLAN_CHANGED_CODE)
+        })
+        .or_else(|| {
+            error
+                .is::<crate::SetupFailed>()
+                .then_some(crate::SETUP_FAILED_CODE)
+        })
+        .or_else(|| {
+            error
+                .is::<crate::ManifestChanged>()
+                .then_some(crate::MANIFEST_CHANGED_CODE)
+        });
     with(|json| json.line(&ErrorDocument { error: &text, code }, false));
     ExitCode::FAILURE
 }

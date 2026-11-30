@@ -20,13 +20,13 @@ const STATE: &str = "report-state.json";
 const JOB_LOG: &str = "schedule.log";
 const JOB_LOG_LIMIT: u64 = 256 * 1024;
 /// Files an earlier client left. `schedule off` removes them.
-const HOME_LEFTOVER_FILES: &[&str] = &[
+pub(crate) const HOME_LEFTOVER_FILES: &[&str] = &[
     "report-schedule.json",
     STATE,
     "reports.jsonl",
     "reports.jsonl.tmp",
 ];
-const HOME_REMOVE_FILES: &[&str] = &[
+pub(crate) const HOME_REMOVE_FILES: &[&str] = &[
     "report-schedule.json",
     STATE,
     "report-state.json.tmp",
@@ -1062,7 +1062,7 @@ fn user_home() -> Result<PathBuf> {
         .context("HOME is not set")
 }
 
-fn schedule_home(path: &Path, allow_missing: bool) -> Result<PathBuf> {
+pub(crate) fn schedule_home(path: &Path, allow_missing: bool) -> Result<PathBuf> {
     match std::fs::canonicalize(path) {
         Ok(path) => Ok(path),
         Err(error) if allow_missing && error.kind() == std::io::ErrorKind::NotFound => {
@@ -1101,7 +1101,7 @@ fn schedule_home(path: &Path, allow_missing: bool) -> Result<PathBuf> {
 /// Fails closed when a link leads to the `--home` of a SYSTEM run. Install stored the resolved
 /// path, so a home that resolves elsewhere now is a junction or symbolic link that a user planted
 /// in the home or above it. Nothing may open the target, not even to create a lock.
-fn require_home_without_link(given: &Path, resolved: &Path) -> Result<()> {
+pub(crate) fn require_home_without_link(given: &Path, resolved: &Path) -> Result<()> {
     if home_resolves_to_itself(given, resolved) {
         return Ok(());
     }
@@ -1669,6 +1669,22 @@ if ($null -ne $task -and (IsSystemTask $task)) {{
     if (-not {system}) {{ throw 'run `schedule on` or `schedule off` from an elevated prompt' }}
     if (-not (IsOurs $task $machine)) {{ throw 'a SYSTEM task for this home does not run the machine client alone, so open-pact does not change it' }}
 }}
+if ($null -ne $task -and -not (IsSystemTask $task)) {{
+    # A user task: no new start, end the running one, and wait until it is over before anything goes.
+    # Each step is confirmed by reading the task again. A step that fails ends the script here.
+    try {{ $task.Enabled = $false }} catch {{ throw ('open-pact could not turn the job off, so it did not remove it: {name}. ' + $_.Exception.Message) }}
+    $task = $folder.GetTask({id})
+    if ($task.Enabled) {{ throw 'the job is still turned on, so open-pact did not remove it: {name}' }}
+    try {{ $task.Stop(0) }} catch {{}}
+    $deadline = (Get-Date).AddSeconds(15)
+    do {{
+        $task = $folder.GetTask({id})
+        $running = [int]$task.GetInstances(0).Count
+        if ($running -eq 0 -and [int]$task.State -ne 4) {{ break }}
+        Start-Sleep -Milliseconds 250
+    }} while ((Get-Date) -lt $deadline)
+    if ($running -ne 0 -or [int]$task.State -eq 4) {{ throw 'the job still runs, so open-pact did not remove it: {name}' }}
+}}
 if ($null -ne $task) {{ $folder.DeleteTask({id},0) }}
 try {{
     $task = $folder.GetTask({id})
@@ -2037,6 +2053,18 @@ pub(crate) async fn tick_with_scan(
         let outcome = prepared
             .send(home, || may_send(schedule, executable))
             .await?;
+        // The first send of a join that was approved is spent when a claim is accepted, whichever
+        // command sent it. The claim lock of this run is held.
+        if matches!(outcome, Outcome::Accepted { .. })
+            && let Err(error) = crate::record_verified_send(home, user_home)
+        {
+            job_log(
+                home,
+                &format!(
+                    "warning: could not clear the saved approval of the first send: {error:#}"
+                ),
+            );
+        }
         note_outcome(home, &mut state, trigger, &outcome);
         state.record(
             &outcome,
@@ -3030,6 +3058,37 @@ pub(crate) async fn change_job(
     executable: &Path,
     user_home: Option<&Path>,
 ) -> Result<()> {
+    change_job_approved(home, wanted, dry_run, executable, user_home, None).await
+}
+
+/// Refuses to remove a job that is registered differently than the list the owner approved says.
+/// It runs under the schedule lock, right before the removal. A job that is gone is no change.
+fn verify_approved_stop(
+    home: &Home,
+    executable: &Path,
+    approved: &device_config::StoppedJob,
+) -> Result<()> {
+    // A job without the registration that the owner approved is not one this client can tell
+    // apart from another: nothing removes it.
+    let Some(identity) = approved.identity.as_deref() else {
+        return Err(crate::JobChanged.into());
+    };
+    match job_identity(home, crate::current_os()?, executable)? {
+        Some(now) if now != identity => Err(crate::JobChanged.into()),
+        _ => Ok(()),
+    }
+}
+
+/// `change_job`, and when `approved` names the job that the owner approved to stop, the removal
+/// checks under the schedule lock that the job is registered the way the owner approved.
+async fn change_job_approved(
+    home: &Home,
+    wanted: Wanted,
+    dry_run: bool,
+    executable: &Path,
+    user_home: Option<&Path>,
+    approved: Option<&device_config::StoppedJob>,
+) -> Result<()> {
     let home_exists = home.0.try_exists()?;
     let requested_system = wanted == Wanted::On(RunAs::System);
     if user_home.is_some() && !requested_system {
@@ -3164,6 +3223,9 @@ pub(crate) async fn change_job(
         &observed.system_task(&machine, &home.0, None),
         explicit_profile.as_deref(),
     )?;
+    if !dry_run && let Some(approved) = approved {
+        verify_approved_stop(&home, executable, approved)?;
+    }
     let applied = read_applied(&home)?;
     let change = reconcile(desired.as_ref(), applied.as_ref(), &observed);
     match change {
@@ -3260,7 +3322,26 @@ pub(crate) async fn turn_on(
 
 /// `schedule off`: removes the job and remembers the owner's no.
 pub(crate) async fn turn_off(home: &Home, dry_run: bool, executable: &Path) -> Result<()> {
-    change_job(home, Wanted::Off, dry_run, executable, None).await?;
+    turn_off_checked(home, dry_run, executable, None).await
+}
+
+/// `schedule off` for the job that a join approved to stop: it removes only a job that is
+/// registered the way the owner approved (see `verify_approved_stop`).
+pub(crate) async fn turn_off_approved(
+    home: &Home,
+    executable: &Path,
+    approved: &device_config::StoppedJob,
+) -> Result<()> {
+    turn_off_checked(home, false, executable, Some(approved)).await
+}
+
+async fn turn_off_checked(
+    home: &Home,
+    dry_run: bool,
+    executable: &Path,
+    approved: Option<&device_config::StoppedJob>,
+) -> Result<()> {
+    change_job_approved(home, Wanted::Off, dry_run, executable, None, approved).await?;
     if !dry_run && home.0.is_dir() {
         let _claim_lock = claim::lock(home).await?;
         let mut config = DeviceConfig::load(home)?;
@@ -3271,6 +3352,473 @@ pub(crate) async fn turn_off(home: &Home, dry_run: bool, executable: &Path) -> R
         }
     }
     Ok(())
+}
+
+/// The id of the OS job of `home` and where `run_as` has it on `os`, in words for the list that
+/// the owner approves.
+pub(crate) fn job_description(
+    home: &Path,
+    run_as: RunAs,
+    os: open_pact_core::Os,
+) -> Result<(String, String)> {
+    let id = task_id(&schedule_home(home, true)?)?;
+    let location = match os {
+        open_pact_core::Os::Macos => format!(
+            "LaunchAgent {}",
+            user_home()?
+                .join("Library/LaunchAgents")
+                .join(format!("{id}.plist"))
+                .display()
+        ),
+        open_pact_core::Os::Linux => format!(
+            "systemd user timer {} and its service {id}.service",
+            systemd_dir()?.join(format!("{id}.timer")).display()
+        ),
+        open_pact_core::Os::Windows if run_as == RunAs::System => format!(
+            "Task Scheduler task {id}, which runs as SYSTEM with %ProgramFiles%\\open-pact-client\\open-pact-client.exe"
+        ),
+        open_pact_core::Os::Windows => format!("Task Scheduler task {id}, which runs as you"),
+    };
+    Ok((id, location))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// What `installed_jobs` answers in a test that stands in for the OS registration: one answer
+    /// per read, and the last one for every read after it.
+    static FAKE_JOBS: std::cell::RefCell<std::collections::VecDeque<InstalledJobs>> =
+        const { std::cell::RefCell::new(std::collections::VecDeque::new()) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// What `job_identity` answers in a test that stands in for the registration of the OS.
+    static FAKE_IDENTITY: std::cell::RefCell<Option<Option<String>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Makes `job_identity` answer `identity` on this thread until the guard drops.
+#[cfg(test)]
+pub(crate) struct FakeIdentity;
+
+#[cfg(test)]
+impl FakeIdentity {
+    pub(crate) fn now(identity: Option<&str>) -> Self {
+        FAKE_IDENTITY.with(|fake| *fake.borrow_mut() = Some(identity.map(str::to_owned)));
+        Self
+    }
+}
+
+#[cfg(test)]
+impl Drop for FakeIdentity {
+    fn drop(&mut self) {
+        FAKE_IDENTITY.with(|fake| *fake.borrow_mut() = None);
+    }
+}
+
+/// Makes `installed_jobs` answer from a list on this thread until the guard drops.
+#[cfg(test)]
+pub(crate) struct FakeJobs;
+
+#[cfg(test)]
+impl FakeJobs {
+    /// The registration that the OS has: the same answer for every read.
+    pub(crate) fn always(jobs: InstalledJobs) -> Self {
+        Self::reads(vec![jobs])
+    }
+
+    /// One answer per read, and the last one after that: another process changes the job between
+    /// two reads.
+    pub(crate) fn reads(jobs: Vec<InstalledJobs>) -> Self {
+        FAKE_JOBS.with(|fake| *fake.borrow_mut() = jobs.into());
+        Self
+    }
+}
+
+#[cfg(test)]
+impl Drop for FakeJobs {
+    fn drop(&mut self) {
+        FAKE_JOBS.with(|fake| fake.borrow_mut().clear());
+    }
+}
+
+/// The user job that a fake registration holds.
+#[cfg(test)]
+pub(crate) fn fake_user_job(identity: Option<&str>) -> InstalledJobs {
+    InstalledJobs {
+        user: Some((
+            "org.open-pact.report.0123456789abcdef".into(),
+            "LaunchAgent /fictional/org.open-pact.report.0123456789abcdef.plist".into(),
+        )),
+        user_identity: identity.map(str::to_owned),
+        system: None,
+        system_registration: None,
+    }
+}
+
+/// No job at all.
+#[cfg(test)]
+pub(crate) fn fake_no_job() -> InstalledJobs {
+    InstalledJobs {
+        user: None,
+        user_identity: None,
+        system: None,
+        system_registration: None,
+    }
+}
+
+/// The SYSTEM job that a fake registration holds: read by an elevated account, or unreadable.
+#[cfg(test)]
+pub(crate) fn fake_system_job(registration: SystemRegistration) -> InstalledJobs {
+    InstalledJobs {
+        user: None,
+        user_identity: None,
+        system: Some("A SYSTEM job runs for this device. It stays.".into()),
+        system_registration: Some(registration),
+    }
+}
+
+/// The OS jobs that exist now for `home`. Files that a job left in the home are not a job.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct InstalledJobs {
+    /// The job that runs as the user: its id and where it is. Uninstall removes it.
+    pub(crate) user: Option<(String, String)>,
+    /// What registers the user job, read when the list is made: the run refuses a job that is
+    /// registered differently now (see `job_identity`).
+    pub(crate) user_identity: Option<String>,
+    /// What an uninstall says about a SYSTEM job: it stays. Present when a SYSTEM task, its state
+    /// or the config of one is seen, or when this account cannot read SYSTEM tasks.
+    pub(crate) system: Option<String>,
+    /// How this account sees the SYSTEM task of the home, from the registration and not from the
+    /// device config: a join with sending off stops a SYSTEM task that is registered, whatever the
+    /// flag `auto_send` says.
+    pub(crate) system_registration: Option<SystemRegistration>,
+}
+
+/// How this account sees the SYSTEM task of the home.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum SystemRegistration {
+    /// The task is read, and this is how Task Scheduler registers it (the same text as the one
+    /// of a user job: task XML hash, account, command). `None` when the registration gave no
+    /// text: it cannot be checked either.
+    Read(Option<String>),
+    /// This account cannot read SYSTEM tasks. It cannot tell whether one runs for this device or
+    /// how it is registered: IT verifies it from an elevated prompt.
+    Unreadable,
+}
+
+/// What an uninstall does with the jobs of `home`: a user job is removed, a SYSTEM job is only
+/// named, because an administrator owns it and only the package uninstall or IT removes it.
+pub(crate) fn installed_jobs(home: &Home, executable: &Path) -> Result<InstalledJobs> {
+    #[cfg(test)]
+    if let Some(fake) = FAKE_JOBS.with(|fake| {
+        let mut reads = fake.borrow_mut();
+        if reads.len() > 1 {
+            reads.pop_front()
+        } else {
+            reads.front().cloned()
+        }
+    }) {
+        return Ok(fake);
+    }
+    let home = Home(schedule_home(&home.0, true)?);
+    let os = crate::current_os()?;
+    let elevated = os == open_pact_core::Os::Windows && crate::DeviceKey::process_is_elevated();
+    let observed = observe(&home, None, elevated, executable);
+    let configured_system = DeviceConfig::load(&home)
+        .is_ok_and(|config| config.run_as == RunAs::System && config.auto_send);
+    let seen = seen_job(observed, os, elevated, configured_system)?;
+    let mut jobs = jobs_of(seen, &home.0, os)?;
+    if jobs.user.is_some() {
+        jobs.user_identity = job_identity(&home, os, executable)?;
+    }
+    jobs.system_registration = system_registration(seen, || job_identity(&home, os, executable))?;
+    Ok(jobs)
+}
+
+/// How the account sees the SYSTEM task that `seen` found. `identity` reads the registration, and
+/// runs only for a task that this account can read.
+fn system_registration(
+    seen: Seen,
+    identity: impl FnOnce() -> Result<Option<String>>,
+) -> Result<Option<SystemRegistration>> {
+    Ok(match seen {
+        Seen::System => Some(SystemRegistration::Read(identity()?)),
+        Seen::Unconfirmed => Some(SystemRegistration::Unreadable),
+        Seen::Nothing | Seen::User | Seen::StateOnly => None,
+    })
+}
+
+/// The text between each `open` and the `close` after it.
+fn between<'a>(text: &'a str, open: &str, close: &str) -> Vec<&'a str> {
+    let mut found = Vec::new();
+    let mut rest = text;
+    while let Some((_, after)) = rest.split_once(open) {
+        let Some((inside, next)) = after.split_once(close) else {
+            break;
+        };
+        found.push(inside);
+        rest = next;
+    }
+    found
+}
+
+fn hex_sha256(text: &str) -> String {
+    hex::encode(Sha256::digest(text.as_bytes()))
+}
+
+/// What the LaunchAgent file is: its hash, and the program it runs with its arguments.
+fn plist_identity(plist: &str) -> String {
+    let arguments = plist
+        .split_once("<key>ProgramArguments</key>")
+        .and_then(|(_, after)| after.split_once("</array>"))
+        .map(|(array, _)| between(array, "<string>", "</string>").join(" "))
+        .unwrap_or_default();
+    format!(
+        "LaunchAgent plist {}; ProgramArguments {arguments}",
+        hex_sha256(plist)
+    )
+}
+
+/// What the systemd user unit files are: their hashes, and the command the service runs.
+fn unit_identity(service: Option<&str>, timer: Option<&str>) -> String {
+    let command = service
+        .and_then(|service| {
+            service
+                .lines()
+                .find_map(|line| line.strip_prefix("ExecStart="))
+        })
+        .unwrap_or_default();
+    format!(
+        "systemd units service {} timer {}; ExecStart {command}",
+        service.map(hex_sha256).unwrap_or_default(),
+        timer.map(hex_sha256).unwrap_or_default()
+    )
+}
+
+/// The script that prints how Task Scheduler registers the task of `job`: the hash of its XML,
+/// the SID of the account that runs it, and the one command it runs. The SID, not only "a user":
+/// another account that holds the same task name is another job.
+fn windows_identity_script(job: &Job) -> String {
+    let query = windows_task_query_script(job);
+    format!(
+        r#"{query}
+if ($null -eq $task) {{ Write-Output '{{"exists":false}}'; return }}
+$user = [string]$task.Definition.Principal.UserId
+$sid = $user
+try {{ $sid = (New-Object System.Security.Principal.NTAccount($user)).Translate([System.Security.Principal.SecurityIdentifier]).Value }} catch {{}}
+$xml = ''
+try {{ $xml = [string]$task.Xml }} catch {{}}
+$sha = [System.Security.Cryptography.SHA256]::Create()
+$hash = ([BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($xml)))).Replace('-', '').ToLowerInvariant()
+$actions = @($task.Definition.Actions | ForEach-Object {{ ([string]$_.Path) + ' ' + ([string]$_.Arguments) }})
+$answer = [ordered]@{{ exists = $true; sid = $sid; xml_sha256 = $hash; command = ($actions -join ' | ') }}
+Write-Output ($answer | ConvertTo-Json -Compress)
+"#
+    )
+}
+
+/// How the user job of the home is registered with the OS now, in one text: the same text for the
+/// same registration. `None` when there is no job file or task to read. An uninstall list records
+/// it, and the run refuses when the job was registered again since, for example with another
+/// program or by another account.
+fn job_identity(home: &Home, os: open_pact_core::Os, executable: &Path) -> Result<Option<String>> {
+    #[cfg(test)]
+    if let Some(fake) = FAKE_IDENTITY.with(|fake| fake.borrow().clone()) {
+        return Ok(fake);
+    }
+    let job = Job::new(executable, &home.0)?;
+    match os {
+        open_pact_core::Os::Macos => {
+            let path = user_home()?
+                .join("Library/LaunchAgents")
+                .join(format!("{}.plist", job.id));
+            Ok(read_text_if_exists(&path)?.map(|plist| plist_identity(&plist)))
+        }
+        open_pact_core::Os::Linux => {
+            let dir = systemd_dir()?;
+            let service = read_text_if_exists(&dir.join(format!("{}.service", job.id)))?;
+            let timer = read_text_if_exists(&dir.join(format!("{}.timer", job.id)))?;
+            if service.is_none() && timer.is_none() {
+                return Ok(None);
+            }
+            Ok(Some(unit_identity(service.as_deref(), timer.as_deref())))
+        }
+        open_pact_core::Os::Windows => {
+            let output = windows_powershell(&windows_identity_script(&job))?;
+            let answer: serde_json::Value = serde_json::from_str(output.trim())
+                .context("Task Scheduler gave an answer that is not one JSON object")?;
+            if answer["exists"] != serde_json::Value::Bool(true) {
+                return Ok(None);
+            }
+            let field = |name: &str| answer[name].as_str().unwrap_or_default().to_owned();
+            Ok(Some(format!(
+                "Task Scheduler task XML {}; account {}; runs {}",
+                field("xml_sha256"),
+                field("sid"),
+                field("command")
+            )))
+        }
+    }
+}
+
+fn jobs_of(seen: Seen, home: &Path, os: open_pact_core::Os) -> Result<InstalledJobs> {
+    let stays = "It stays. This client never removes it or its state. IT removes it before the MSI is uninstalled, because the MSI uninstall does not remove it: see docs/windows-machine-install.md, section Remove the package.";
+    let (user, system) = match seen {
+        Seen::Nothing => (None, None),
+        Seen::User => (Some(job_description(home, RunAs::User, os)?), None),
+        Seen::System => {
+            let (id, _) = job_description(home, RunAs::System, os)?;
+            (
+                None,
+                Some(format!("A SYSTEM job ({id}) runs for this device. {stays}")),
+            )
+        }
+        Seen::Unconfirmed => {
+            let (id, _) = job_description(home, RunAs::System, os)?;
+            (
+                None,
+                Some(format!(
+                    "This account cannot read SYSTEM jobs. If the SYSTEM job {id} runs for this device, {}",
+                    stays.replacen("It stays", "it stays", 1)
+                )),
+            )
+        }
+        Seen::StateOnly => {
+            let (id, _) = job_description(home, RunAs::System, os)?;
+            (
+                None,
+                Some(format!(
+                    "State of the SYSTEM job {id} is left under %ProgramData%\\open-pact\\system. {stays}"
+                )),
+            )
+        }
+    };
+    Ok(InstalledJobs {
+        user,
+        user_identity: None,
+        system,
+        system_registration: None,
+    })
+}
+
+/// Removes the user job that the owner approved, and nothing else. Under the schedule lock it reads
+/// the job again: when the job is another one than `approved_id`, is registered differently than
+/// `approved_identity` says, or a SYSTEM job now holds the task, it refuses and asks for a new
+/// list. A job that is gone already is no change. Returns whether it removed one.
+pub(crate) fn remove_user_job(
+    home: &Home,
+    approved_id: &str,
+    approved_identity: Option<&str>,
+    executable: &Path,
+) -> Result<bool> {
+    let absolute = Home(schedule_home(&home.0, true)?);
+    let os = crate::current_os()?;
+    let elevated = os == open_pact_core::Os::Windows && crate::DeviceKey::process_is_elevated();
+    let _lock = if absolute.0.try_exists()? {
+        Some(lock(&absolute)?)
+    } else {
+        None
+    };
+    let configured_system = DeviceConfig::load(&absolute)
+        .is_ok_and(|config| config.run_as == RunAs::System && config.auto_send);
+    let seen = seen_job(
+        observe(&absolute, None, elevated, executable),
+        os,
+        elevated,
+        configured_system,
+    )?;
+    let job = Job::new(executable, &absolute.0)?;
+    if !approved_removal(seen, &job.id, approved_id)? {
+        return Ok(false);
+    }
+    require_registration(approved_identity)?;
+    verify_job_identity(&absolute, os, executable, approved_identity)?;
+    register(&job, RegistrationAction::Uninstall)?;
+    Ok(true)
+}
+
+/// Refuses a job whose registration the list did not record: a job that is loaded without a file
+/// cannot be told apart from another one, so the owner approved nothing that this client can check.
+/// `schedule off` removes it.
+pub(crate) fn require_registration(approved: Option<&str>) -> Result<()> {
+    if approved.is_some() {
+        return Ok(());
+    }
+    bail!(
+        "The job is loaded but its file is missing, so this client cannot tell how it is registered and does not remove it. Nothing was removed. Run `schedule off` to remove it, then run uninstall again."
+    )
+}
+
+/// Refuses a user job that is registered differently from the list the owner approved.
+pub(crate) fn verify_job_identity(
+    home: &Home,
+    os: open_pact_core::Os,
+    executable: &Path,
+    approved: Option<&str>,
+) -> Result<()> {
+    let home = Home(schedule_home(&home.0, true)?);
+    // A job that is gone already is fine: its step does nothing.
+    match job_identity(&home, os, executable)? {
+        Some(now) if Some(now.as_str()) != approved => bail!(
+            "The job is registered differently than in the list you approved. Nothing was removed. Run uninstall again for a new list."
+        ),
+        _ => Ok(()),
+    }
+}
+
+/// Whether the job that an uninstall list approved is to be removed now. A job that is gone is no
+/// change (`false`). The user job of the approved id is removed (`true`). Anything else is not
+/// the list the owner approved: a SYSTEM job holds the task, or the id differs.
+fn approved_removal(seen: Seen, current_id: &str, approved_id: &str) -> Result<bool> {
+    match seen {
+        Seen::Nothing | Seen::StateOnly => Ok(false),
+        Seen::User if current_id == approved_id => Ok(true),
+        Seen::User => bail!(
+            "The job is not the one in the list you approved. Nothing was removed. Run uninstall again for a new list."
+        ),
+        Seen::System | Seen::Unconfirmed => bail!(
+            "A SYSTEM job holds the job of this device now. This client does not remove it. Nothing was removed. Run uninstall again for a new list."
+        ),
+    }
+}
+
+/// What a look at the OS found for the uninstall list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Seen {
+    Nothing,
+    User,
+    System,
+    /// A SYSTEM job that this process could not read. An elevated process checks it.
+    Unconfirmed,
+    /// No task, but the protected state of a SYSTEM job is still there.
+    StateOnly,
+}
+
+/// Turns the observation into what the list shows. A standard user on Windows cannot read a
+/// SYSTEM task: when the device config says it runs one, or Windows says access is denied, the
+/// list shows the job as a step that needs elevation, never as an error and never as nothing.
+fn seen_job(
+    observed: Result<Observed>,
+    os: open_pact_core::Os,
+    elevated: bool,
+    configured_system: bool,
+) -> Result<Seen> {
+    match observed {
+        Ok(observed) if observed.exists && observed.system => Ok(Seen::System),
+        Ok(observed) if observed.exists => Ok(Seen::User),
+        Ok(observed) if observed.protected_leftovers => Ok(Seen::StateOnly),
+        Ok(_) => Ok(Seen::Nothing),
+        Err(error)
+            if os == open_pact_core::Os::Windows
+                && !elevated
+                && (configured_system
+                    || format!("{error:#}").to_ascii_lowercase().contains("denied")) =>
+        {
+            Ok(Seen::Unconfirmed)
+        }
+        Err(error) => Err(error),
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -3828,6 +4376,7 @@ pub(crate) async fn run(home: &Home, command: Command, executable: &Path) -> Res
         Command::Off { dry_run } => turn_off(home, dry_run, executable).await,
         Command::Status => status(home, executable).await,
         Command::Run { system, user_home } => {
+            // The home lock of a user tick is held by the dispatch of `run`.
             operate(
                 home,
                 Operation::Run { system, user_home },
@@ -7335,6 +7884,14 @@ $script:program = Join-Path $env:TEMP 'open-pact-fictional-program-files'
 function ProgramFilesPath { return $script:program }
 function AssertProtected($path) {}
 function RemovePendingDeletes($path, $strict = $false) {}
+function NewFakeTask($id, $userId) {
+    if ($null -eq $script:taskEnabled) { $script:taskEnabled = $true }
+    $task = [pscustomobject]@{ Name = $id; State = 3; Definition = [pscustomobject]@{ Principal = [pscustomobject]@{ UserId = $userId } } }
+    $task | Add-Member ScriptProperty Enabled { $script:taskEnabled } { param($value) $script:taskEnabled = [bool]$value }
+    $task | Add-Member ScriptMethod Stop { param($flags) }
+    $task | Add-Member ScriptMethod GetInstances { param($flags) return ,@() }
+    return $task
+}
 function New-Object {
     param([string]$ComObject)
     if ($ComObject -ne 'Schedule.Service') { throw 'unexpected COM creation' }
@@ -7343,7 +7900,7 @@ function New-Object {
         param($id)
         if ($script:deleted) { throw [Runtime.InteropServices.COMException]::new('missing', -2147024894) }
         if ($script:failure -ne 0) { throw [Runtime.InteropServices.COMException]::new('Přístup byl odepřen', (0x80070000L + $script:failure - 0x100000000L)) }
-        return [pscustomobject]@{ Name = $id; Definition = [pscustomobject]@{ Principal = [pscustomobject]@{ UserId = $script:userId } } }
+        return NewFakeTask $id $script:userId
     }
     $folder | Add-Member ScriptMethod DeleteTask { param($id,$flags); $script:deleted = $true }
     $folder | Add-Member ScriptMethod GetTasks { param($flags); return ,([pscustomobject]@{ Name = 'org.open-pact.report.other'; Definition = [pscustomobject]@{ Principal = [pscustomobject]@{ UserId = 'EXAMPLE\\user' } } }) }
@@ -7398,11 +7955,19 @@ foreach ($sid in @('S-1-5-18','S-1-5-32-544')) {
 [IO.Directory]::CreateDirectory($install,$acl) | Out-Null
 function ProgramFilesPath { return $script:program }
 function AssertProtected($path) { throw 'current-user uninstall checked an admin-only path' }
+function NewFakeTask($id, $userId) {
+    if ($null -eq $script:taskEnabled) { $script:taskEnabled = $true }
+    $task = [pscustomobject]@{ Name = $id; State = 3; Definition = [pscustomobject]@{ Principal = [pscustomobject]@{ UserId = $userId } } }
+    $task | Add-Member ScriptProperty Enabled { $script:taskEnabled } { param($value) $script:taskEnabled = [bool]$value }
+    $task | Add-Member ScriptMethod Stop { param($flags) }
+    $task | Add-Member ScriptMethod GetInstances { param($flags) return ,@() }
+    return $task
+}
 function New-Object {
     param([string]$ComObject)
     if ($ComObject -ne 'Schedule.Service') { throw 'unexpected COM creation' }
     $folder = [pscustomobject]@{}
-    $folder | Add-Member ScriptMethod GetTask { param($id); if ($script:deleted) { throw [Runtime.InteropServices.COMException]::new('missing', -2147024894) }; return [pscustomobject]@{ Name = $id; Definition = [pscustomobject]@{ Principal = [pscustomobject]@{ UserId = 'EXAMPLE\\user' } } } }
+    $folder | Add-Member ScriptMethod GetTask { param($id); if ($script:deleted) { throw [Runtime.InteropServices.COMException]::new('missing', -2147024894) }; return NewFakeTask $id 'EXAMPLE\\user' }
     $folder | Add-Member ScriptMethod DeleteTask { param($id,$flags); $script:deleted = $true }
     $folder | Add-Member ScriptMethod GetTasks { param($flags); return ,@() }
     $service = [pscustomobject]@{ Folder = $folder }
@@ -8888,6 +9453,220 @@ Write-Output 'refused'
     }
 
     #[test]
+    fn a_user_task_is_stopped_and_has_ended_before_it_is_deleted() {
+        let job = Job::new(Path::new("client.exe"), Path::new("fixture-home")).unwrap();
+        let script = windows_uninstall_script(&job, false, Path::new(MACHINE));
+        let disable = script.find("$task.Enabled = $false").unwrap();
+        let confirmed = script.find("the job is still turned on").unwrap();
+        let stop = script.find("$task.Stop(0)").unwrap();
+        let wait = script.find("GetInstances(0).Count").unwrap();
+        let still_running = script.find("the job still runs").unwrap();
+        let delete = script.find("$folder.DeleteTask").unwrap();
+        assert!(
+            disable < confirmed
+                && confirmed < stop
+                && stop < wait
+                && wait < still_running
+                && still_running < delete
+        );
+        // A turn-off that fails stops the script. Nothing swallows it.
+        assert!(!script.contains("$task.Enabled = $false }} catch {{}}"));
+        assert!(!script.contains("$task.Enabled = $false } catch {}"));
+        assert!(script.contains("open-pact could not turn the job off"));
+        // Only a user task is stopped here: a SYSTEM task has its own held removal.
+        assert!(script.contains("-not (IsSystemTask $task)"));
+    }
+
+    fn observed_for_listing(exists: bool, system: bool, leftovers: bool) -> Observed {
+        Observed {
+            exists,
+            matches: false,
+            system,
+            leftovers,
+            protected_leftovers: leftovers,
+            windows_task: None,
+        }
+    }
+
+    #[test]
+    fn the_list_shows_a_system_job_that_a_standard_user_cannot_read_instead_of_failing() {
+        let windows = open_pact_core::Os::Windows;
+        let denied = || Err(anyhow::anyhow!("Access is denied"));
+        // A standard user whose config says SYSTEM, or whom Windows denies: unconfirmed.
+        assert_eq!(
+            seen_job(denied(), windows, false, true).unwrap(),
+            Seen::Unconfirmed
+        );
+        assert_eq!(
+            seen_job(denied(), windows, false, false).unwrap(),
+            Seen::Unconfirmed
+        );
+        // An elevated process, or another failure, still fails: nothing is guessed.
+        assert!(seen_job(denied(), windows, true, true).is_err());
+        assert!(seen_job(Err(anyhow::anyhow!("no powershell")), windows, false, false).is_err());
+        assert!(seen_job(denied(), open_pact_core::Os::Linux, false, true).is_err());
+    }
+
+    #[test]
+    fn the_list_names_the_state_that_a_removed_system_task_left() {
+        let linux = open_pact_core::Os::Linux;
+        assert_eq!(
+            seen_job(
+                Ok(observed_for_listing(false, false, true)),
+                linux,
+                true,
+                false
+            )
+            .unwrap(),
+            Seen::StateOnly
+        );
+        assert_eq!(
+            seen_job(
+                Ok(observed_for_listing(true, true, false)),
+                linux,
+                true,
+                false
+            )
+            .unwrap(),
+            Seen::System
+        );
+        assert_eq!(
+            seen_job(
+                Ok(observed_for_listing(true, false, false)),
+                linux,
+                true,
+                false
+            )
+            .unwrap(),
+            Seen::User
+        );
+        assert_eq!(
+            seen_job(
+                Ok(observed_for_listing(false, false, false)),
+                linux,
+                true,
+                false
+            )
+            .unwrap(),
+            Seen::Nothing
+        );
+    }
+
+    #[test]
+    fn a_system_task_is_seen_through_its_registration_and_never_through_the_config() {
+        let read = |seen| system_registration(seen, || Ok(Some("task-xml-a".into()))).unwrap();
+        assert_eq!(
+            read(Seen::System),
+            Some(SystemRegistration::Read(Some("task-xml-a".into())))
+        );
+        // A standard account cannot read a SYSTEM task: it never calls the reader.
+        let unreadable =
+            system_registration(Seen::Unconfirmed, || panic!("nothing is read")).unwrap();
+        assert_eq!(unreadable, Some(SystemRegistration::Unreadable));
+        for seen in [Seen::Nothing, Seen::User, Seen::StateOnly] {
+            assert_eq!(read(seen), None, "{seen:?}");
+        }
+        assert!(system_registration(Seen::System, || bail!("denied")).is_err());
+    }
+
+    #[test]
+    fn the_removal_checks_the_registration_that_the_owner_approved() {
+        let home = Home(PathBuf::from("/home/example/.config/open-pact"));
+        let executable = Path::new("/fictional/open-pact-client");
+        let approved = |identity: Option<&str>| device_config::StoppedJob {
+            id: "org.open-pact.report.0123456789abcdef".into(),
+            identity: identity.map(str::to_owned),
+            system: false,
+        };
+        let _now = FakeIdentity::now(Some("registration-a"));
+        verify_approved_stop(&home, executable, &approved(Some("registration-a"))).unwrap();
+        // Registered another way now: another process replaced it since the owner approved.
+        let error =
+            verify_approved_stop(&home, executable, &approved(Some("registration-b"))).unwrap_err();
+        assert!(error.is::<crate::JobChanged>(), "{error:#}");
+        // A job without a recorded registration cannot be checked: it is refused.
+        let error = verify_approved_stop(&home, executable, &approved(None)).unwrap_err();
+        assert!(error.is::<crate::JobChanged>(), "{error:#}");
+        // A job that is gone already is no change.
+        drop(_now);
+        let _gone = FakeIdentity::now(None);
+        verify_approved_stop(&home, executable, &approved(Some("registration-a"))).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_join_that_stops_a_job_checks_its_registration_under_the_schedule_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home(dir.path().join("client"));
+        std::fs::create_dir_all(&home.0).unwrap();
+        let executable = std::env::current_exe().unwrap();
+        let approved = device_config::StoppedJob {
+            id: "org.open-pact.report.0123456789abcdef".into(),
+            identity: Some("registration-a".into()),
+            system: false,
+        };
+        // Another process registered the job again between the list and the removal.
+        let _now = FakeIdentity::now(Some("registration-b"));
+        let error = turn_off_approved(&home, &executable, &approved)
+            .await
+            .unwrap_err();
+        assert!(error.is::<crate::JobChanged>(), "{error:#}");
+        // The job that was approved is the one that is there: the step goes on.
+        drop(_now);
+        let _same = FakeIdentity::now(Some("registration-a"));
+        turn_off_approved(&home, &executable, &approved)
+            .await
+            .unwrap();
+    }
+
+    #[test]
+    fn an_uninstall_removes_the_user_job_and_only_names_a_system_job() {
+        let home = Path::new("/home/example/.config/open-pact");
+        let windows = open_pact_core::Os::Windows;
+        let user = jobs_of(Seen::User, home, windows).unwrap();
+        let (id, location) = user.user.clone().expect("the user job is listed");
+        assert!(location.contains("runs as you"), "{location}");
+        assert_eq!(user.system, None);
+        for seen in [Seen::System, Seen::Unconfirmed, Seen::StateOnly] {
+            let jobs = jobs_of(seen, home, windows).unwrap();
+            assert_eq!(jobs.user, None, "{seen:?} is never removed");
+            let note = jobs.system.expect("a SYSTEM job is named");
+            assert!(note.contains(&id) && note.contains("stays"), "{note}");
+            assert!(
+                note.contains("MSI") || note.contains("package uninstall"),
+                "{note}"
+            );
+        }
+        assert_eq!(
+            jobs_of(Seen::Nothing, home, windows).unwrap(),
+            InstalledJobs {
+                user: None,
+                user_identity: None,
+                system_registration: None,
+                system: None
+            }
+        );
+    }
+
+    #[test]
+    fn only_the_approved_user_job_is_removed_and_any_other_state_is_a_new_list() {
+        assert!(approved_removal(Seen::User, "job-a", "job-a").unwrap());
+        assert!(!approved_removal(Seen::Nothing, "job-a", "job-a").unwrap());
+        assert!(!approved_removal(Seen::StateOnly, "job-a", "job-a").unwrap());
+        for (seen, current) in [
+            (Seen::User, "job-b"),
+            (Seen::System, "job-a"),
+            (Seen::Unconfirmed, "job-a"),
+        ] {
+            let error = approved_removal(seen, current, "job-a").unwrap_err();
+            assert!(
+                format!("{error:#}").contains("Run uninstall again for a new list"),
+                "{seen:?}: {error:#}"
+            );
+        }
+    }
+
+    #[test]
     fn every_change_of_a_system_task_checks_who_runs_it_in_the_same_script() {
         let job = Job::new(Path::new("client.exe"), Path::new("fixture-home")).unwrap();
         let machine = Path::new(MACHINE);
@@ -9776,5 +10555,34 @@ Write-Output 'refused'
             claim::try_lock(&home).unwrap().is_some(),
             "the job released the lock when its tick ended"
         );
+    }
+
+    #[test]
+    fn the_launch_agent_identity_changes_with_the_file_and_names_its_program() {
+        let plist = "<plist><dict><key>ProgramArguments</key><array><string>/opt/open-pact</string><string>check</string></array></dict></plist>";
+        let same = plist_identity(plist);
+        assert_eq!(same, plist_identity(plist));
+        assert!(same.contains("/opt/open-pact check"), "{same}");
+        let other = plist.replace("/opt/open-pact", "/tmp/evil");
+        assert_ne!(same, plist_identity(&other));
+        assert!(plist_identity(&other).contains("/tmp/evil check"));
+    }
+
+    #[test]
+    fn the_systemd_identity_changes_with_either_unit_and_names_the_command() {
+        let service = "[Service]\nExecStart=/opt/open-pact check\n";
+        let timer = "[Timer]\nOnCalendar=hourly\n";
+        let same = unit_identity(Some(service), Some(timer));
+        assert_eq!(same, unit_identity(Some(service), Some(timer)));
+        assert!(same.contains("ExecStart /opt/open-pact check"), "{same}");
+        assert_ne!(
+            same,
+            unit_identity(Some("[Service]\nExecStart=/tmp/evil\n"), Some(timer))
+        );
+        assert_ne!(
+            same,
+            unit_identity(Some(service), Some("[Timer]\nOnCalendar=daily\n"))
+        );
+        assert_ne!(same, unit_identity(Some(service), None));
     }
 }

@@ -189,13 +189,15 @@ pub struct Opened {
     /// The executable that the user job records and still runs after the open: never removed.
     pub active: Option<PathBuf>,
     pub warning: Option<String>,
+    /// The client uninstall has a step to do on this computer.
+    pub removable: bool,
 }
 
 impl Opened {
     /// The join continues when this device still has steps open, whether the app found the device
-    /// on start or installed its command line tool first. Gives the automatic-sending choice to
-    /// continue with.
-    pub fn resume_join(&self) -> Option<bool> {
+    /// on start or installed its command line tool first. The owner approved those steps when they
+    /// signed, so the resume carries no choice.
+    pub fn resume_join(&self) -> Option<()> {
         crate::status_text::resume_join(&self.status)
     }
 }
@@ -400,6 +402,13 @@ pub async fn inspect(
             }
         }
     }
+    // Something of this user's client is left to remove: a job, a key, or client data. The
+    // invitation screen offers the removal only then. A list that could not be made is no proof
+    // that nothing is left, so the entry stays: the screen it opens makes the list again, and the
+    // run button exists only for a list that was made.
+    let removable = session
+        .uninstall_plan()
+        .map_or(true, |plan| !plan.steps.is_empty());
     let others =
         tokio::task::spawn_blocking(move || find_other_copies(&runner, &installed, &bundled))
             .await
@@ -409,6 +418,7 @@ pub async fn inspect(
         others,
         active: job.filter(|_| !moved),
         warning,
+        removable,
     })
 }
 
@@ -657,13 +667,15 @@ mod tests {
             others: Vec::new(),
             active: None,
             warning: None,
+            removable: false,
         };
-        assert_eq!(opened.resume_join(), Some(true));
+        assert_eq!(opened.resume_join(), Some(()));
         let settled = Opened {
             status: samples::report_good(),
             others: Vec::new(),
             active: None,
             warning: None,
+            removable: false,
         };
         assert_eq!(settled.resume_join(), None);
     }
