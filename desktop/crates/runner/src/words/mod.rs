@@ -5,7 +5,7 @@
 mod cs;
 mod en;
 
-use time::OffsetDateTime;
+use time::{OffsetDateTime, UtcOffset};
 
 pub use cs::WORDS as CS;
 pub use en::WORDS as EN;
@@ -16,6 +16,7 @@ pub struct Words {
     pub update: UpdateWords,
     pub time: TimeWords,
     pub link: LinkWords,
+    pub failing: FailingWords,
 }
 
 /// The app menu and the Window menu. The app name is passed in.
@@ -95,6 +96,33 @@ pub struct TimeWords {
     pub date_time: fn(OffsetDateTime) -> Option<String>,
     /// A number with a unit letter (s, m, h or d), or `None` for another unit.
     pub duration: fn(&str, &str) -> Option<String>,
+    /// The offset of a zone from UTC, such as `UTC+1`. See `utc_offset`.
+    pub offset: fn(UtcOffset) -> String,
+}
+
+/// The offset of a zone from UTC: `UTC` for zero, `UTC+1` for one hour east, `UTC-3:30` for three
+/// and a half hours west. The same text in every language.
+pub fn utc_offset(offset: UtcOffset) -> String {
+    let (hours, minutes, _) = offset.as_hms();
+    let sign = if hours < 0 || minutes < 0 { '-' } else { '+' };
+    match (hours.unsigned_abs(), minutes.unsigned_abs()) {
+        (0, 0) => "UTC".into(),
+        (h, 0) => format!("UTC{sign}{h}"),
+        (h, m) => format!("UTC{sign}{h}:{m:02}"),
+    }
+}
+
+/// The device detail row of the failing controls and the line of each control in it.
+pub struct FailingWords {
+    /// The label of the row.
+    pub label: &'static str,
+    /// One line per failing control. The arguments are the control, when it began to fail, its
+    /// elapsed time (`None` when the start is unknown) and its deadline.
+    pub line: fn(&str, &str, Option<&str>, &str) -> String,
+    /// How long a control has failed, from whole days and whole hours (0 to 23).
+    pub elapsed: fn(i64, i64) -> String,
+    /// The deadline when the gateway does not know one.
+    pub no_deadline: &'static str,
 }
 
 #[cfg(test)]
@@ -114,6 +142,7 @@ mod tests {
             (EN.chrome.failed, CS.chrome.failed),
             (EN.chrome.working, CS.chrome.working),
             (EN.chrome.waiting_for_job, CS.chrome.waiting_for_job),
+            (EN.failing.label, CS.failing.label),
             (EN.link.not_join, CS.link.not_join),
             (EN.link.no_invitation, CS.link.no_invitation),
             (EN.link.too_long, CS.link.too_long),

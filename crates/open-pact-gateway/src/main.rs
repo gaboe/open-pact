@@ -1401,6 +1401,8 @@ async fn claim(
         decision,
         controls,
         first_failures,
+        grace_ends,
+        omitted,
     } = evaluate_under(&consented, &app.manifest, claim, now, &first_failures);
     clock.mark(metrics::Stage::Evaluate);
     let oversharing = matches!(&decision, Decision::Deny { reasons } if reasons.iter().any(Reason::breaks_disclosure_contract));
@@ -1450,10 +1452,27 @@ async fn claim(
     }
     clock.mark(metrics::Stage::Certificate);
     if enrolled {
-        grace::save(&mut tx, &claim.device, manifest_hash, &first_failures)
-            .await
-            .map_err(internal)?;
         let (result, listed) = devices::claim_outcome(&warnings, &reasons, oversharing);
+        // A claim that ends denied, here or at the certificate step, leaves no grace to count.
+        let grace_ends = if result == devices::ClaimResult::Denied {
+            first_failures.keys().map(|id| (id.clone(), None)).collect()
+        } else {
+            grace_ends
+        };
+        grace::save(
+            &mut tx,
+            &claim.device,
+            manifest_hash,
+            &first_failures,
+            &grace_ends,
+        )
+        .await
+        .map_err(internal)?;
+        if let Some(omitted) = &omitted {
+            grace::save_omissions(&mut tx, &claim.device, manifest_hash, omitted, now)
+                .await
+                .map_err(internal)?;
+        }
         devices::record_claim(
             &mut tx,
             &claim.device,
@@ -1999,7 +2018,11 @@ fn startup_manifest_hash() -> anyhow::Result<Option<String>> {
 async fn admin_devices(db: &PgPool, command: DevicesCommand) -> anyhow::Result<()> {
     let (device, action) = match command {
         DevicesCommand::List { json: false } => {
-            print!("{}", devices::list(db).await?);
+            let startup = serving_manifest(db, &manifest_path()).await?;
+            print!(
+                "{}",
+                devices::list(db, startup.as_ref(), inactive_after()?).await?
+            );
             return Ok(());
         }
         DevicesCommand::List { json: true } => {
@@ -2634,6 +2657,38 @@ mod tests {
         let listed = devices::list_json(&db, None, None).await.unwrap();
         assert!(!listed.contains("fictional_private_marker"), "{listed}");
         assert!(!listed.contains("fictional-private-value"), "{listed}");
+    }
+
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL"]
+    async fn an_early_denial_clears_the_grace_ends_a_claim_stored() {
+        let (app, db) = test_app_with(DEMO, 10, 100).await;
+        let a = manifest_a();
+        let owned = device_on(&db, &a).await;
+        let hash = Manifest::parse(a.as_bytes()).unwrap().hash().to_string();
+        sqlx::query(
+            "INSERT INTO control_failures (pseudonym, manifest_hash, control, first_failed_at, grace_ends_at) \
+             VALUES ($1, $2, 'firewall', now() - interval '1 day', now() + interval '3 days')",
+        )
+        .bind(owned.pseudonym.as_str())
+        .bind(&hash)
+        .execute(&db)
+        .await
+        .unwrap();
+        let claim = claim_under(&app, &owned.device, &a).await;
+        // The enforced manifest changed and the client sent no manifest_toml: denied before evaluation.
+        let (status, _) = send_claim(&app, &owned.device, &claim, None).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let ends: Vec<Option<OffsetDateTime>> =
+            sqlx::query_scalar("SELECT grace_ends_at FROM control_failures WHERE pseudonym = $1")
+                .bind(owned.pseudonym.as_str())
+                .fetch_all(&db)
+                .await
+                .unwrap();
+        assert_eq!(ends, [None]);
+        let listed: Value =
+            serde_json::from_str(&devices::list_json(&db, None, None).await.unwrap()).unwrap();
+        assert_eq!(listed[0]["failing"][0]["deadline"], Value::Null, "{listed}");
     }
 
     #[tokio::test]
@@ -5239,6 +5294,616 @@ grace = "1d"
         assert!(!printed["error"].as_str().unwrap().is_empty());
         assert_eq!(printed.as_object().unwrap().len(), 1);
     }
+    /// What a gateway pod of an earlier version stores for one claim of an enrolled device: the
+    /// statements of `origin/main` (`grace::save` and `devices::record_claim`), which know neither
+    /// `grace_ends_at` nor `control_omissions`, in one transaction that holds the registration lock
+    /// as the claim handler does. `failing` is the failing controls with their starts.
+    async fn old_pod_claim(
+        db: &PgPool,
+        pseudonym: &Pseudonym,
+        at: OffsetDateTime,
+        result: devices::ClaimResult,
+        failing: &[(&str, OffsetDateTime)],
+    ) {
+        let manifest: String =
+            sqlx::query_scalar("SELECT manifest_hash FROM devices WHERE pseudonym = $1")
+                .bind(pseudonym.as_str())
+                .fetch_one(db)
+                .await
+                .unwrap();
+        let controls: Vec<String> = failing.iter().map(|(c, _)| (*c).to_owned()).collect();
+        let starts: Vec<OffsetDateTime> = failing.iter().map(|(_, t)| *t).collect();
+        let mut tx = db.begin().await.unwrap();
+        sqlx::query(
+            "SELECT state FROM devices WHERE pseudonym = $1 AND manifest_hash = $2 FOR UPDATE",
+        )
+        .bind(pseudonym.as_str())
+        .bind(&manifest)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+        sqlx::query(
+            "DELETE FROM control_failures WHERE pseudonym = $1 AND manifest_hash = $2 AND NOT (control = ANY($3))",
+        )
+        .bind(pseudonym.as_str())
+        .bind(&manifest)
+        .bind(&controls)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO control_failures (pseudonym, manifest_hash, control, first_failed_at) \
+             SELECT $1, $2, * FROM unnest($3::text[], $4::timestamptz[]) ON CONFLICT DO NOTHING",
+        )
+        .bind(pseudonym.as_str())
+        .bind(&manifest)
+        .bind(&controls)
+        .bind(&starts)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        sqlx::query(
+            "UPDATE devices SET last_claim_at = $3, last_result = $4, last_reasons = $5, \
+             last_access_until = $6 WHERE pseudonym = $1 AND manifest_hash = $2",
+        )
+        .bind(pseudonym.as_str())
+        .bind(&manifest)
+        .bind(at)
+        .bind(result.as_str())
+        .bind(Vec::<String>::new())
+        .bind(match result {
+            devices::ClaimResult::Denied => None,
+            _ => Some(at),
+        })
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+    }
+
+    /// A claim that does not report a required control is denied at once. `devices list --json`
+    /// shows that control with the time of the miss and no deadline. A claim that reports it again
+    /// clears the miss.
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL and LOG_ORIGIN"]
+    async fn a_claim_missing_a_required_control_lists_it_without_a_deadline() {
+        let (app, db) = test_app_with(DEMO, 10, 100).await;
+        let (key, first) = enrolled_claim(&app, &db, DEMO).await;
+        let pseudonym = Pseudonym::of(&PublicKey::from(&key));
+        let startup = Manifest::parse(DEMO.as_bytes()).unwrap();
+        let row_of = |listed: &Value| {
+            listed
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["pseudonym"] == pseudonym.as_str())
+                .unwrap()
+                .clone()
+        };
+
+        let mut missing = first.clone();
+        missing.results.remove("firewall");
+        let (_status, _body) = send_claim(&app, &key, &missing, None).await;
+        let listed: Value =
+            serde_json::from_str(&devices::list_json(&db, Some(&startup), None).await.unwrap())
+                .unwrap();
+        let row = row_of(&listed);
+        assert_eq!(row["last_result"], "denied", "{row}");
+        let (stored, seen, claimed): (OffsetDateTime, OffsetDateTime, OffsetDateTime) =
+            sqlx::query_as(
+                "SELECT o.missing_since, o.seen_at, d.last_claim_at FROM control_omissions o \
+                 JOIN devices d ON d.pseudonym = o.pseudonym AND d.manifest_hash = o.manifest_hash \
+                 WHERE o.pseudonym = $1 AND o.control = 'firewall'",
+            )
+            .bind(pseudonym.as_str())
+            .fetch_one(&db)
+            .await
+            .unwrap();
+        assert_eq!(
+            (stored, seen),
+            (claimed, claimed),
+            "the gateway stores one decision time for the claim: missing_since, seen_at and last_claim_at"
+        );
+        assert_eq!(
+            row["failing"],
+            json!([{
+                "control": "firewall",
+                "first_failed_at": open_pact_core::timestamp::rfc3339_secs(stored),
+                "deadline": null,
+            }]),
+            "{row}"
+        );
+
+        let (_, nonce) = post_json(&app, "/v1/nonce", &Value::Null).await;
+        let mut clean = first.clone();
+        clean.nonce = nonce["nonce"].as_str().unwrap().into();
+        let (status, body) = send_claim(&app, &key, &clean, None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let listed: Value =
+            serde_json::from_str(&devices::list_json(&db, Some(&startup), None).await.unwrap())
+                .unwrap();
+        assert_eq!(row_of(&listed)["failing"], json!([]), "{listed}");
+        let left: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM control_omissions WHERE pseudonym = $1")
+                .bind(pseudonym.as_str())
+                .fetch_one(&db)
+                .await
+                .unwrap();
+        assert_eq!(left, 0, "a control that reports again leaves the table");
+    }
+
+    /// Migrations 0016 and 0017 write no omission. A control that a device missed before the upgrade is
+    /// listed from the first claim after it, at the time of that claim.
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL and LOG_ORIGIN"]
+    async fn the_first_claim_after_the_upgrade_stores_a_miss_at_its_own_time() {
+        let (app, db) = test_app_with(DEMO, 10, 100).await;
+        let (key, first) = enrolled_claim(&app, &db, DEMO).await;
+        let pseudonym = Pseudonym::of(&PublicKey::from(&key));
+        let startup = Manifest::parse(DEMO.as_bytes()).unwrap();
+        // The state an earlier gateway left: the last claim was denied for the miss, no omission row.
+        sqlx::query(
+            "UPDATE devices SET last_claim_at = now() - interval '2 days', last_result = 'denied', \
+             last_reasons = ARRAY['firewall missing, required on macos'] WHERE pseudonym = $1",
+        )
+        .bind(pseudonym.as_str())
+        .execute(&db)
+        .await
+        .unwrap();
+        let failing = || async {
+            let listed: Vec<Value> =
+                serde_json::from_str(&devices::list_json(&db, Some(&startup), None).await.unwrap())
+                    .unwrap();
+            listed
+                .into_iter()
+                .find(|row| row["pseudonym"] == pseudonym.as_str())
+                .unwrap()["failing"]
+                .clone()
+        };
+        assert_eq!(failing().await, json!([]), "no claim has made the miss yet");
+
+        let mut missing = first.clone();
+        missing.results.remove("firewall");
+        let before = OffsetDateTime::now_utc() - time::Duration::milliseconds(1);
+        let (_status, _body) = send_claim(&app, &key, &missing, None).await;
+        let after = OffsetDateTime::now_utc();
+        let stored: OffsetDateTime = sqlx::query_scalar(
+            "SELECT missing_since FROM control_omissions WHERE pseudonym = $1 AND control = 'firewall'",
+        )
+        .bind(pseudonym.as_str())
+        .fetch_one(&db)
+        .await
+        .unwrap();
+        assert!(
+            before <= stored && stored <= after,
+            "the miss starts at the time of the claim that made it: {stored} not in {before}..{after}"
+        );
+        assert_eq!(
+            failing().await,
+            json!([{
+                "control": "firewall",
+                "first_failed_at": open_pact_core::timestamp::rfc3339_secs(stored),
+                "deadline": null,
+            }])
+        );
+    }
+
+    /// A failure row that a gateway pod of an earlier version inserted during a rolling update has
+    /// no grace end. The list shows no end, and the next claim that a new pod stores sets it. A row
+    /// that already holds an end keeps it when such a pod writes it again.
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL and LOG_ORIGIN"]
+    async fn a_failure_row_without_a_grace_end_lists_no_end_until_the_next_claim_stores_it() {
+        let (app, db) = test_app_with(DEMO, 10, 100).await;
+        let (key, first) = enrolled_claim(&app, &db, DEMO).await;
+        let pseudonym = Pseudonym::of(&PublicKey::from(&key));
+        let startup = Manifest::parse(DEMO.as_bytes()).unwrap();
+        let mut stale = first.clone();
+        stale.results.insert("os_patch_age_days".into(), 40.into());
+        let (status, body) = send_claim(&app, &key, &stale, None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        // An old pod saw the control pass and fail again: its own statements delete the row and insert
+        // it as a new one, which knows no end.
+        let start: OffsetDateTime =
+            sqlx::query_scalar("SELECT first_failed_at FROM control_failures WHERE pseudonym = $1")
+                .bind(pseudonym.as_str())
+                .fetch_one(&db)
+                .await
+                .unwrap();
+        let now = OffsetDateTime::now_utc();
+        old_pod_claim(&db, &pseudonym, now, devices::ClaimResult::Accepted, &[]).await;
+        old_pod_claim(
+            &db,
+            &pseudonym,
+            now,
+            devices::ClaimResult::AcceptedWithWarnings,
+            &[("os_patch_age_days", start)],
+        )
+        .await;
+        let stored: Option<OffsetDateTime> =
+            sqlx::query_scalar("SELECT grace_ends_at FROM control_failures WHERE pseudonym = $1")
+                .bind(pseudonym.as_str())
+                .fetch_one(&db)
+                .await
+                .unwrap();
+        assert_eq!(stored, None, "the old pod inserted the row without an end");
+        let row = || async {
+            let listed: Vec<Value> =
+                serde_json::from_str(&devices::list_json(&db, Some(&startup), None).await.unwrap())
+                    .unwrap();
+            listed
+                .into_iter()
+                .find(|row| row["pseudonym"] == pseudonym.as_str())
+                .unwrap()
+        };
+        let before = row().await;
+        assert_eq!(before["failing"][0]["deadline"], Value::Null, "{before}");
+        let text = devices::list(&db, Some(&startup), None).await.unwrap();
+        assert!(
+            text.lines()
+                .any(|line| line.starts_with("    os_patch_age_days since ")
+                    && !line.contains("grace ends")),
+            "{text}"
+        );
+
+        let (_, nonce) = post_json(&app, "/v1/nonce", &Value::Null).await;
+        let mut next = stale.clone();
+        next.nonce = nonce["nonce"].as_str().unwrap().into();
+        let (status, body) = send_claim(&app, &key, &next, None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let stored: Option<OffsetDateTime> =
+            sqlx::query_scalar("SELECT grace_ends_at FROM control_failures WHERE pseudonym = $1")
+                .bind(pseudonym.as_str())
+                .fetch_one(&db)
+                .await
+                .unwrap();
+        let stored = stored.expect("the next claim stores the end");
+        let after = row().await;
+        assert_eq!(
+            after["failing"][0]["deadline"],
+            json!(open_pact_core::timestamp::rfc3339_secs(stored)),
+            "{after}"
+        );
+        assert_eq!(
+            after["failing"][0]["first_failed_at"], before["failing"][0]["first_failed_at"],
+            "the start stays"
+        );
+
+        // The old pod writes the same failure again: the existing row keeps its start and its end.
+        old_pod_claim(
+            &db,
+            &pseudonym,
+            OffsetDateTime::now_utc(),
+            devices::ClaimResult::AcceptedWithWarnings,
+            &[("os_patch_age_days", start + time::Duration::hours(5))],
+        )
+        .await;
+        assert_eq!(
+            row().await["failing"],
+            after["failing"],
+            "an old pod leaves the stored end"
+        );
+    }
+
+    /// A miss that spans a claim an old pod handled restarts at the next claim a new pod stores:
+    /// the old pod records no omission, so the list must not join two separate misses.
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL and LOG_ORIGIN"]
+    async fn a_miss_that_spans_a_claim_an_old_pod_handled_restarts_at_the_next_new_pod_claim() {
+        let (app, db) = test_app_with(DEMO, 10, 100).await;
+        let (key, first) = enrolled_claim(&app, &db, DEMO).await;
+        let pseudonym = Pseudonym::of(&PublicKey::from(&key));
+        let startup = Manifest::parse(DEMO.as_bytes()).unwrap();
+        let listed_start = || async {
+            let listed: Vec<Value> =
+                serde_json::from_str(&devices::list_json(&db, Some(&startup), None).await.unwrap())
+                    .unwrap();
+            let failing = listed
+                .into_iter()
+                .find(|row| row["pseudonym"] == pseudonym.as_str())
+                .unwrap()["failing"]
+                .clone();
+            failing[0]["first_failed_at"].clone()
+        };
+        let stored_start = || async {
+            let at: OffsetDateTime = sqlx::query_scalar(
+                "SELECT missing_since FROM control_omissions WHERE pseudonym = $1 AND control = 'firewall'",
+            )
+            .bind(pseudonym.as_str())
+            .fetch_one(&db)
+            .await
+            .unwrap();
+            at
+        };
+        let mut missing = first.clone();
+        missing.results.remove("firewall");
+
+        let (_status, _body) = send_claim(&app, &key, &missing, None).await;
+        let second = stored_start().await;
+        assert_eq!(
+            listed_start().await,
+            json!(open_pact_core::timestamp::rfc3339_secs(second))
+        );
+
+        // An old pod handles the next claim, which reports the control again: it knows no omissions.
+        tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+        old_pod_claim(
+            &db,
+            &pseudonym,
+            OffsetDateTime::now_utc(),
+            devices::ClaimResult::Accepted,
+            &[],
+        )
+        .await;
+
+        tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+        let (_, nonce) = post_json(&app, "/v1/nonce", &Value::Null).await;
+        missing.nonce = nonce["nonce"].as_str().unwrap().into();
+        let (_status, _body) = send_claim(&app, &key, &missing, None).await;
+        let (third, seen, claimed): (OffsetDateTime, OffsetDateTime, OffsetDateTime) =
+            sqlx::query_as(
+                "SELECT o.missing_since, o.seen_at, d.last_claim_at FROM control_omissions o \
+                 JOIN devices d ON d.pseudonym = o.pseudonym AND d.manifest_hash = o.manifest_hash \
+                 WHERE o.pseudonym = $1 AND o.control = 'firewall'",
+            )
+            .bind(pseudonym.as_str())
+            .fetch_one(&db)
+            .await
+            .unwrap();
+        assert!(
+            third > second,
+            "the miss starts again: {third} is not after {second}"
+        );
+        assert_eq!((third, seen), (claimed, claimed));
+        assert_eq!(
+            listed_start().await,
+            json!(open_pact_core::timestamp::rfc3339_secs(third)),
+            "the list shows the third claim's time"
+        );
+
+        // Two claims that a new pod stores one after the other keep the start.
+        tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+        let (_, nonce) = post_json(&app, "/v1/nonce", &Value::Null).await;
+        missing.nonce = nonce["nonce"].as_str().unwrap().into();
+        let (_status, _body) = send_claim(&app, &key, &missing, None).await;
+        assert_eq!(stored_start().await, third, "the miss keeps its start");
+    }
+
+    /// The list shows a miss only while the newest claim still misses it. A claim an old pod handled
+    /// reports the control as passing. The device also holds an enrolment under an older manifest, and
+    /// a signed claim under that manifest, sent without manifest_toml, is denied at the claim endpoint
+    /// before it evaluates anything: the omission stays stored, but no claim has missed the control
+    /// since, so the list does not show it.
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL and LOG_ORIGIN"]
+    async fn the_list_hides_a_miss_after_an_old_pod_claim_and_a_new_pod_denial_before_evaluation() {
+        let (app, db) = test_app_with(DEMO, 10, 100).await;
+        let (key, first) = enrolled_claim(&app, &db, DEMO).await;
+        let pseudonym = Pseudonym::of(&PublicKey::from(&key));
+        let startup = Manifest::parse(DEMO.as_bytes()).unwrap();
+        let demo_hash = startup.hash().as_str().to_owned();
+        let failing = || async {
+            let listed: Vec<Value> =
+                serde_json::from_str(&devices::list_json(&db, Some(&startup), None).await.unwrap())
+                    .unwrap();
+            let text = devices::list(&db, Some(&startup), None).await.unwrap();
+            let row = listed
+                .into_iter()
+                .find(|row| {
+                    row["pseudonym"] == pseudonym.as_str()
+                        && row["manifest_hash"] == demo_hash.as_str()
+                })
+                .unwrap();
+            (row["failing"].clone(), text)
+        };
+        let mut missing = first.clone();
+        missing.results.remove("firewall");
+        let (_status, _body) = send_claim(&app, &key, &missing, None).await;
+        let (listed, text) = failing().await;
+        assert_eq!(listed[0]["control"], "firewall", "{listed}");
+        assert!(text.contains("firewall since"), "{text}");
+
+        // An old pod handles the next claim, which reports the control as passing.
+        old_pod_claim(
+            &db,
+            &pseudonym,
+            OffsetDateTime::now_utc(),
+            devices::ClaimResult::Accepted,
+            &[],
+        )
+        .await;
+
+        // The device also holds an enrolment under an older manifest. A claim under it, sent without
+        // manifest_toml, is denied by the new pod at the claim endpoint before evaluation.
+        let older = manifest_a();
+        let older_hash = Manifest::parse(older.as_bytes())
+            .unwrap()
+            .hash()
+            .as_str()
+            .to_owned();
+        testdb::enrolled_device(&db, pseudonym.as_str(), &older_hash).await;
+        let older_claim = claim_under(&app, &key, &older).await;
+        let (status, _) = send_claim(&app, &key, &older_claim, None).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let (result, reasons): (String, Vec<String>) = sqlx::query_as(
+            "SELECT last_result, last_reasons FROM devices WHERE pseudonym = $1 AND manifest_hash = $2",
+        )
+        .bind(pseudonym.as_str())
+        .bind(&older_hash)
+        .fetch_one(&db)
+        .await
+        .unwrap();
+        assert_eq!(result, "denied");
+        assert!(!reasons.is_empty(), "the denial keeps its reasons");
+
+        let stored: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM control_omissions WHERE pseudonym = $1 AND control = 'firewall'",
+        )
+        .bind(pseudonym.as_str())
+        .fetch_one(&db)
+        .await
+        .unwrap();
+        assert_eq!(stored, 1, "the omission row stays until a claim evaluates");
+        let (listed, text) = failing().await;
+        assert_eq!(
+            listed,
+            json!([]),
+            "no claim since the miss has missed the control"
+        );
+        assert!(!text.contains("firewall since"), "{text}");
+    }
+
+    /// A claim that the gateway denies before evaluation, such as one from a device clock more than
+    /// five minutes ahead, leaves the list as the last evaluated claim left it: the miss stays listed
+    /// with its start, and the next miss does not move it.
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL and LOG_ORIGIN"]
+    async fn a_claim_from_a_clock_ahead_keeps_the_listed_miss_and_its_start() {
+        let (app, db) = test_app_with(DEMO, 10, 100).await;
+        let (key, first) = enrolled_claim(&app, &db, DEMO).await;
+        let pseudonym = Pseudonym::of(&PublicKey::from(&key));
+        let startup = Manifest::parse(DEMO.as_bytes()).unwrap();
+        let mut missing = first.clone();
+        missing.results.remove("firewall");
+        let (_status, _body) = send_claim(&app, &key, &missing, None).await;
+        let stored_start = || async {
+            let at: OffsetDateTime = sqlx::query_scalar(
+                "SELECT missing_since FROM control_omissions WHERE pseudonym = $1 AND control = 'firewall'",
+            )
+            .bind(pseudonym.as_str())
+            .fetch_one(&db)
+            .await
+            .unwrap();
+            at
+        };
+        let start = stored_start().await;
+        let listed = || async {
+            let rows: Vec<Value> =
+                serde_json::from_str(&devices::list_json(&db, Some(&startup), None).await.unwrap())
+                    .unwrap();
+            rows[0]["failing"].clone()
+        };
+        assert_eq!(
+            listed().await[0]["first_failed_at"],
+            json!(open_pact_core::timestamp::rfc3339_secs(start))
+        );
+
+        // A claim whose time is more than five minutes ahead of the gateway is denied.
+        let (_, nonce) = post_json(&app, "/v1/nonce", &Value::Null).await;
+        let mut ahead = missing.clone();
+        ahead.nonce = nonce["nonce"].as_str().unwrap().into();
+        ahead.time = OffsetDateTime::now_utc() + time::Duration::minutes(10);
+        let (status, _) = send_claim(&app, &key, &ahead, None).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+
+        assert_eq!(stored_start().await, start, "the miss keeps its start");
+        let failing = listed().await;
+        assert_eq!(failing[0]["control"], "firewall", "{failing}");
+        assert_eq!(
+            failing[0]["first_failed_at"],
+            json!(open_pact_core::timestamp::rfc3339_secs(start)),
+            "{failing}"
+        );
+        assert_eq!(failing[0]["deadline"], Value::Null, "{failing}");
+    }
+
+    /// A claim denied for a missing control lists that control in the text list, and every control
+    /// of the device has no deadline, also one that is still inside its grace.
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL and LOG_ORIGIN"]
+    async fn a_denied_claim_lists_every_control_without_a_deadline() {
+        let (app, db) = test_app_with(DEMO, 10, 100).await;
+        let (key, first) = enrolled_claim(&app, &db, DEMO).await;
+        let pseudonym = Pseudonym::of(&PublicKey::from(&key));
+        let startup = Manifest::parse(DEMO.as_bytes()).unwrap();
+
+        let mut both = first.clone();
+        both.results.remove("firewall");
+        both.results.insert("os_patch_age_days".into(), 40.into());
+        let (_status, _body) = send_claim(&app, &key, &both, None).await;
+        let listed: Vec<Value> =
+            serde_json::from_str(&devices::list_json(&db, Some(&startup), None).await.unwrap())
+                .unwrap();
+        let row = listed
+            .iter()
+            .find(|row| row["pseudonym"] == pseudonym.as_str())
+            .unwrap();
+        assert_eq!(row["last_result"], "denied", "{row}");
+        let failing = row["failing"].as_array().unwrap();
+        let named: Vec<_> = failing
+            .iter()
+            .map(|f| f["control"].as_str().unwrap())
+            .collect();
+        assert_eq!(named.len(), 2, "{row}");
+        assert!(
+            named.contains(&"firewall") && named.contains(&"os_patch_age_days"),
+            "{row}"
+        );
+        assert!(
+            failing.iter().all(|f| f["deadline"].is_null()),
+            "access is denied, so no control has a deadline left: {row}"
+        );
+        let text = devices::list(&db, Some(&startup), None).await.unwrap();
+        assert!(
+            text.lines()
+                .any(|line| line.starts_with("    firewall since ") && line.ends_with(" UTC")),
+            "{text}"
+        );
+    }
+
+    /// `devices list --json` names each failing control with its start and deadline, and the text
+    /// list names the same controls with the time they began.
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL"]
+    async fn devices_list_names_each_failing_control_with_its_start() {
+        let (app, db) = test_app_with(DEMO, 10, 100).await;
+        let (key, first) = enrolled_claim(&app, &db, DEMO).await;
+        let mut stale = first.clone();
+        stale.results.insert("os_patch_age_days".into(), 40.into());
+        let (status, body) = send_claim(&app, &key, &stale, None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let pseudonym = Pseudonym::of(&PublicKey::from(&key));
+        let startup = Manifest::parse(DEMO.as_bytes()).unwrap();
+        let listed: Vec<Value> =
+            serde_json::from_str(&devices::list_json(&db, Some(&startup), None).await.unwrap())
+                .unwrap();
+        let row = listed
+            .iter()
+            .find(|row| row["pseudonym"] == pseudonym.as_str())
+            .unwrap();
+        let failing = row["failing"].as_array().unwrap();
+        assert_eq!(failing.len(), 1, "{row}");
+        assert_eq!(failing[0]["control"], "os_patch_age_days");
+        let since = failing[0]["first_failed_at"].as_str().unwrap();
+        assert!(since.ends_with('Z') && since.len() == 20, "{since}");
+        let (stored_since, stored_deadline): (OffsetDateTime, Option<OffsetDateTime>) =
+            sqlx::query_as(
+                "SELECT first_failed_at, grace_ends_at FROM control_failures \
+                 WHERE pseudonym = $1 AND control = 'os_patch_age_days'",
+            )
+            .bind(pseudonym.as_str())
+            .fetch_one(&db)
+            .await
+            .unwrap();
+        assert_eq!(
+            since,
+            open_pact_core::timestamp::rfc3339_secs(stored_since),
+            "the start is the one the gateway stores"
+        );
+        assert_eq!(
+            failing[0]["deadline"],
+            json!(stored_deadline.map(open_pact_core::timestamp::rfc3339_secs)),
+            "the deadline is the end the claim stored"
+        );
+        let text = devices::list(&db, Some(&startup), None).await.unwrap();
+        assert!(
+            text.lines().any(|line| {
+                line.starts_with("    os_patch_age_days since ") && line.ends_with(" UTC")
+            }),
+            "{text}"
+        );
+    }
+
     /// `devices list --json` shows how the gateway decided the last claim of each enrolment.
     #[tokio::test]
     #[ignore = "needs TEST_DATABASE_URL"]

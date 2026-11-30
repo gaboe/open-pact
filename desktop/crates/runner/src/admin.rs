@@ -135,6 +135,22 @@ pub struct Device {
     /// that predates it.
     #[serde(default)]
     pub access_until: Option<String>,
+    /// The controls that fail on the device's manifest, oldest start first. Empty when none fails,
+    /// and absent from a gateway that predates it.
+    #[serde(default)]
+    pub failing: Vec<FailingControl>,
+}
+
+/// A control that fails on the manifest of a device, with the time it began to fail.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct FailingControl {
+    pub control: String,
+    /// RFC 3339: when the control began to fail, or for a control the last claim did not report,
+    /// when a claim first missed it.
+    pub first_failed_at: String,
+    /// The end of the control's grace in RFC 3339, when the gateway knows it.
+    #[serde(default)]
+    pub deadline: Option<String>,
 }
 
 /// The devices the Overview lists: revoked ones left out, the newest result first, and devices

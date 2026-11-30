@@ -1,6 +1,6 @@
 //! Czech wording. The formal "vy" form, with imperatives where a text asks the user to act.
 
-use super::{ChromeWords, LinkWords, MenuWords, TimeWords, UpdateWords, Words};
+use super::{ChromeWords, FailingWords, LinkWords, MenuWords, TimeWords, UpdateWords, Words};
 use time::macros::format_description;
 
 pub const WORDS: Words = Words {
@@ -64,6 +64,21 @@ pub const WORDS: Words = Words {
         reopens_with_invitation: "Aplikace se znovu otevře s vaší pozvánkou.",
         invitation_instruction: "Vložte řádek s pozvánkou, který vám poslalo IT. Začíná na opi1: a platí jednou.",
     },
+    failing: FailingWords {
+        label: "Selhávající kontroly",
+        line: |control: &str, since: &str, elapsed: Option<&str>, deadline: &str| {
+            let elapsed = elapsed.map_or_else(String::new, |text| format!(" ({text})"));
+            format!("{control}: Selhává od {since}{elapsed} · Termín {deadline}")
+        },
+        // The non-breaking spaces keep "(3 dny 4 h)" on one line in the detail.
+        elapsed: |days: i64, hours: i64| {
+            format!(
+                "{days}\u{a0}{}\u{a0}{hours}\u{a0}h",
+                plural(days, "den", "dny", "dní")
+            )
+        },
+        no_deadline: "–",
+    },
     time: TimeWords {
         date_time: |time| {
             time.format(format_description!(
@@ -81,6 +96,7 @@ pub const WORDS: Words = Words {
                 _ => None,
             }
         },
+        offset: super::utc_offset,
     },
 };
 

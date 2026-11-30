@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use time::{Date, Duration, OffsetDateTime};
@@ -19,6 +19,12 @@ pub enum Decision {
 /// `unknown`, as the gateway observed it. Keyed by control id.
 pub type FirstFailures = BTreeMap<String, OffsetDateTime>;
 
+/// When the grace of each failing control ends, keyed like `FirstFailures`, as the decision left it:
+/// now plus the grace that remained, where the grace is `unknown_grace` for an `unknown` value. None
+/// when the grace never ends, and for every control when the decision denies access, because no
+/// grace is left to count then.
+pub type GraceEnds = BTreeMap<String, Option<OffsetDateTime>>;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Evaluation {
     pub decision: Decision,
@@ -27,6 +33,12 @@ pub struct Evaluation {
     pub controls: BTreeMap<String, ControlStanding>,
     /// What the gateway stores for the next claim of this device.
     pub first_failures: FirstFailures,
+    /// When the grace of each control in `first_failures` ends, as this decision left it. A decision
+    /// that denies access leaves every end None.
+    pub grace_ends: GraceEnds,
+    /// The required controls the claim did not report, when its envelope is clean. None when the
+    /// envelope is denied, so the stored omissions stay as they are.
+    pub omitted: Option<BTreeSet<String>>,
 }
 
 /// How one required control stands in the evaluation that produced the decision.
@@ -73,12 +85,19 @@ impl Grace {
         !matches!(self, Grace::Left(_))
     }
 
+    /// When the grace that is left ends: now plus what remains. None when it never ends, and when
+    /// none is left.
+    fn end(&self, now: OffsetDateTime) -> Option<OffsetDateTime> {
+        match self {
+            Grace::Left(left) if *left != timestamp::MAX => now.checked_add(*left),
+            _ => None,
+        }
+    }
+
     fn standing(&self, now: OffsetDateTime) -> ControlStanding {
         match self {
-            Grace::Left(left) => ControlStanding::Warn {
-                deadline: (*left != timestamp::MAX)
-                    .then(|| now.checked_add(*left))
-                    .flatten(),
+            Grace::Left(_) => ControlStanding::Warn {
+                deadline: self.end(now),
             },
             Grace::None | Grace::Ended(_) => ControlStanding::Fail,
         }
@@ -307,7 +326,9 @@ pub fn evaluate_under(
     let envelope_clean = deny.is_empty();
 
     let mut next = FirstFailures::new();
+    let mut ends = GraceEnds::new();
     let mut standing = BTreeMap::new();
+    let mut omitted = BTreeSet::new();
     for control in &body.controls {
         let Some(required) = control.required.get(&claim.os) else {
             continue;
@@ -321,6 +342,7 @@ pub fn evaluate_under(
                 let since = since.unwrap_or(now);
                 next.insert(id.clone(), since);
                 let grace = Grace::of(&control.grace, since, now);
+                ends.insert(id.clone(), grace.end(now));
                 standing.insert(id.clone(), grace.standing(now));
                 if grace.denies() {
                     deny.push(Reason::NotAccepted { id, grace });
@@ -329,6 +351,9 @@ pub fn evaluate_under(
                 }
                 continue;
             }
+            // A missing result denies the claim at once. Its clock keeps the start of an earlier
+            // failure, but no grace runs on.
+            omitted.insert(id.clone());
             if let Some(since) = since {
                 next.insert(id.clone(), since);
             }
@@ -354,6 +379,7 @@ pub fn evaluate_under(
             &control.grace
         };
         let grace = Grace::of(span, since, now);
+        ends.insert(id.clone(), grace.end(now));
         standing.insert(id.clone(), grace.standing(now));
         let denies = grace.denies();
         let reason = if unknown {
@@ -392,14 +418,22 @@ pub fn evaluate_under(
     } else {
         Decision::Deny { reasons: deny }
     };
+    let first_failures = if envelope_clean {
+        next
+    } else {
+        first_failures.clone()
+    };
+    // A decision that denies access leaves no grace to count: every stored end is null.
+    let grace_ends = match &decision {
+        Decision::Deny { .. } => first_failures.keys().map(|id| (id.clone(), None)).collect(),
+        Decision::Allow { .. } => ends,
+    };
     Evaluation {
         decision,
         controls: standing,
-        first_failures: if envelope_clean {
-            next
-        } else {
-            first_failures.clone()
-        },
+        first_failures,
+        grace_ends,
+        omitted: envelope_clean.then_some(omitted),
     }
 }
 
@@ -800,6 +834,121 @@ mod tests {
                 .controls
                 .values()
                 .all(|s| *s == ControlStanding::Pass)
+        );
+    }
+
+    #[test]
+    fn the_grace_end_is_the_time_the_decision_left() {
+        let m = manifest();
+        let off = with(&[("firewall", "off")]);
+        let e = evaluate(&m, &off, now(), &FirstFailures::new());
+        assert_eq!(
+            e.grace_ends,
+            GraceEnds::from([("firewall".to_string(), Some(now() + Duration::hours(24)))])
+        );
+
+        let unknown = with(&[("disk_encryption", "unknown")]);
+        let e = evaluate(&m, &unknown, now(), &FirstFailures::new());
+        assert_eq!(
+            e.grace_ends["disk_encryption"],
+            Some(now() + Duration::days(7)),
+            "unknown_grace, not the 0d grace of the control"
+        );
+
+        let none = with(&[("disk_encryption", "none")]);
+        let e = evaluate(&m, &none, now(), &FirstFailures::new());
+        assert!(matches!(e.decision, Decision::Deny { .. }));
+        assert_eq!(
+            e.grace_ends["disk_encryption"], None,
+            "a 0d grace denies at once, so no deadline is left"
+        );
+
+        let e = evaluate(&m, &off, now(), &since(1));
+        assert_eq!(
+            e.grace_ends["firewall"],
+            Some(now() + Duration::hours(23)),
+            "the end follows the stored start"
+        );
+    }
+
+    #[test]
+    fn a_denied_decision_leaves_every_grace_end_null() {
+        let m = manifest();
+        let mut c = with(&[]);
+        c.results.insert("os_patch_age_days".into(), 40.into());
+        c.results.remove("firewall");
+        let mut stored = since(5);
+        stored.insert("os_patch_age_days".into(), now() - Duration::hours(2));
+        let e = evaluate(&m, &c, now(), &stored);
+        assert!(matches!(e.decision, Decision::Deny { .. }));
+        assert_eq!(
+            e.grace_ends,
+            GraceEnds::from([
+                ("firewall".to_string(), None),
+                ("os_patch_age_days".to_string(), None),
+            ]),
+            "a control still inside its grace has no deadline once the decision denies"
+        );
+        assert_eq!(
+            e.controls["os_patch_age_days"],
+            ControlStanding::Warn {
+                deadline: Some(now() + Duration::days(1) - Duration::hours(2))
+            },
+            "the standing of the control itself keeps its grace"
+        );
+
+        let mut broken = c.clone();
+        broken.manifest = ManifestHash::of(b"other");
+        let e = evaluate(&m, &broken, now(), &stored);
+        assert_eq!(
+            e.grace_ends.values().collect::<Vec<_>>(),
+            [&None, &None],
+            "a denied envelope nulls the ends it keeps"
+        );
+    }
+
+    #[test]
+    fn a_missing_result_is_reported_as_omitted() {
+        let m = manifest();
+        let mut c = with(&[]);
+        c.results.remove("firewall");
+        let e = evaluate(&m, &c, now(), &since(5));
+        assert_eq!(e.omitted, Some(BTreeSet::from(["firewall".to_string()])));
+
+        let first_miss = evaluate(&m, &c, now(), &FirstFailures::new());
+        assert!(first_miss.first_failures.is_empty());
+        assert!(first_miss.grace_ends.is_empty());
+        assert_eq!(
+            first_miss.omitted,
+            Some(BTreeSet::from(["firewall".to_string()])),
+            "the first miss is reported too, with no stored start"
+        );
+
+        let mut broken = with(&[]);
+        broken.results.remove("firewall");
+        broken.manifest = ManifestHash::of(b"other");
+        let e = evaluate(&m, &broken, now(), &since(5));
+        assert_eq!(
+            e.omitted, None,
+            "a denied envelope keeps the stored omissions"
+        );
+    }
+
+    #[test]
+    fn a_start_ahead_of_the_clock_ends_where_the_decision_ends() {
+        let m = manifest();
+        let start = FirstFailures::from([("firewall".to_string(), now() + Duration::minutes(2))]);
+        let e = evaluate(&m, &with(&[("firewall", "off")]), now(), &start);
+        assert_eq!(
+            e.controls["firewall"],
+            ControlStanding::Warn {
+                deadline: Some(now() + Duration::hours(24))
+            }
+        );
+        assert_eq!(
+            e.grace_ends["firewall"],
+            Some(now() + Duration::hours(24)),
+            "the stored end is the one the decision enforced, not the start plus the grace"
         );
     }
 

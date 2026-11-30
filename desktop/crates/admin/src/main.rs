@@ -1166,69 +1166,28 @@ impl AppView {
                     view = view.child(note("This device is no longer listed."));
                     break 'device;
                 };
-                let state = device_state_label(&device);
-                let reasons: Vec<String> = device
-                    .last_reasons
-                    .as_ref()
-                    .and_then(|value| value.as_array())
-                    .map(|items| {
-                        items
-                            .iter()
-                            .map(|item| {
-                                item.as_str()
-                                    .map_or_else(|| item.to_string(), str::to_owned)
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                let last_report = device
-                    .last_claim_at
-                    .as_deref()
-                    .map(|text| readable_local(&runner::words::EN, text))
-                    .unwrap_or_else(|| "Never".into());
-                let access_until = device
-                    .access_until
-                    .as_deref()
-                    .map(|text| readable_local(&runner::words::EN, text))
-                    .unwrap_or_else(|| "–".into());
                 let show_code = device.code.clone();
                 let revoke_target = device.clone();
-                view = view
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(code(device.code.clone()))
-                            .child(
-                                div()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child(device.note.clone()),
-                            ),
-                    )
-                    .child(detail_row("State", state))
-                    .child(detail_row(
-                        "Enrolled",
-                        readable_local(&runner::words::EN, &device.enrolled_at),
-                    ))
-                    .child(detail_row("Last report", last_report))
-                    .child(detail_row(
-                        "Result",
-                        result_text(device.last_result.as_ref()),
-                    ))
-                    .child(detail_row(
-                        "Standing",
-                        standing_label(device.standing.as_deref()).to_owned(),
-                    ));
-                if !reasons.is_empty() {
+                view = view.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(code(device.code.clone()))
+                        .child(
+                            div()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(device.note.clone()),
+                        ),
+                );
+                for (label, lines) in device_detail_rows(&device) {
                     view = view.child(detail_row(
-                        "Reasons",
+                        label,
                         column()
                             .gap_1()
-                            .children(reasons.into_iter().map(|reason| div().child(reason))),
+                            .children(lines.into_iter().map(|line| div().child(line))),
                     ));
                 }
-                view = view.child(detail_row("Access until", access_until));
                 let mut buttons = actions().child(
                     Button::new("device-results")
                         .label("Show results")
@@ -1428,12 +1387,70 @@ fn in_tab(device: &Device, tab: &str) -> bool {
     }
 }
 
+/// The rows of the device detail in the order the dialog shows them: a label and the lines of its
+/// value. The dialog draws exactly these rows. "Reasons" and "Failing controls" are rows only when
+/// the device has something to show.
+fn device_detail_rows(device: &runner::admin::Device) -> Vec<(&'static str, Vec<String>)> {
+    let reasons: Vec<String> = device
+        .last_reasons
+        .as_ref()
+        .and_then(|value| value.as_array())
+        .map(|items| {
+            items
+                .iter()
+                .map(|item| {
+                    item.as_str()
+                        .map_or_else(|| item.to_string(), str::to_owned)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let time = |stamp: Option<&str>, missing: &str| {
+        stamp.map_or_else(
+            || missing.to_owned(),
+            |text| readable_local(&runner::words::EN, text),
+        )
+    };
+    let mut rows = vec![
+        ("State", vec![device_state_label(device)]),
+        (
+            "Enrolled",
+            vec![readable_local(&runner::words::EN, &device.enrolled_at)],
+        ),
+        (
+            "Last report",
+            vec![time(device.last_claim_at.as_deref(), "Never")],
+        ),
+        (
+            "Result",
+            vec![result_text(device.last_result.as_ref()).to_string()],
+        ),
+        (
+            "Standing",
+            vec![standing_label(device.standing.as_deref()).to_owned()],
+        ),
+    ];
+    if !reasons.is_empty() {
+        rows.push(("Reasons", reasons));
+    }
+    rows.push((
+        "Access until",
+        vec![time(device.access_until.as_deref(), "–")],
+    ));
+    let failing = runner::text::failing_lines(&runner::words::EN, &device.failing);
+    if !failing.is_empty() {
+        rows.push((runner::words::EN.failing.label, failing));
+    }
+    rows
+}
+
 /// One label and its value in the device dialog.
 fn detail_row(label: &'static str, value: impl IntoElement) -> Div {
     div()
         .flex()
         .gap_3()
         .items_start()
+        .debug_selector(|| format!("detail-row {label}"))
         .child(
             div()
                 .w(px(120.))
@@ -1766,6 +1783,17 @@ fn snapshots(output: PathBuf) {
                 .unwrap()[3],
             ))),
         ),
+        (
+            "admin-z2-device-failing",
+            Screen::Devices,
+            true,
+            Some(Dialog::Device(DeviceKey::of(
+                &serde_json::from_str::<Vec<Device>>(include_str!(
+                    "../../../tests/fixtures/devices.json"
+                ))
+                .unwrap()[3],
+            ))),
+        ),
         ("admin-t-results", Screen::Results, true, None),
         ("admin-u-result-detail", Screen::Results, true, None),
         ("admin-v-results-empty", Screen::Results, true, None),
@@ -1872,7 +1900,17 @@ interval = \"24h\"
             if name == "admin-q-add-check-scrolled" { app.fv.add_scroll.set_offset(point(px(0.), px(-5000.))); }
             app.overview = Some(Overview {
                 gateway: serde_json::from_str(include_str!("../../../tests/fixtures/gateway.json")).unwrap(),
-                devices: serde_json::from_str(include_str!("../../../tests/fixtures/devices.json")).unwrap(),
+                devices: {
+                    let mut devices: Vec<Device> = serde_json::from_str(include_str!("../../../tests/fixtures/devices.json")).unwrap();
+                    if name == "admin-z2-device-failing" {
+                        devices[3].failing = vec![
+                            runner::admin::FailingControl { control: "os_patch_age_days".into(), first_failed_at: "2026-11-27T08:00:00Z".into(), deadline: Some("2026-12-04T08:00:00Z".into()) },
+                            runner::admin::FailingControl { control: "screen_lock".into(), first_failed_at: "2026-11-29T16:30:00Z".into(), deadline: None },
+                            runner::admin::FailingControl { control: "firewall".into(), first_failed_at: "2026-11-30T09:15:00Z".into(), deadline: None },
+                        ];
+                    }
+                    devices
+                },
                 deployment: serde_json::json!({"status":{"conditions":[{"type":"Available","status":"True"}]}}),
             });
             if name == "admin-y-devices-inactive" { app.device_filter = "inactive".into(); }
@@ -1953,10 +1991,16 @@ fn snapshot_check(name: &str, draft: &str) -> Vec<runner::admin::CheckError> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(debug_assertions)]
+    use super::{AppView, Dialog, Overview, Screen};
     use super::{
         Device, DeviceKey, Listing, RefreshStep, can_save, device_state_label, in_tab,
         listed_device, refresh_step, standing_label,
     };
+    #[cfg(debug_assertions)]
+    use gpui::{AppContext as _, TestAppContext};
+    #[cfg(debug_assertions)]
+    use runner::admin::Settings;
 
     #[test]
     fn a_refresh_keeps_unread_input_and_says_when_the_gateway_changed() {
@@ -2032,6 +2076,102 @@ mod tests {
         device.standing = Some("inactive".into());
         assert_eq!(device_state_label(&device), "Revoked");
         assert!(!in_tab(&device, "inactive"));
+    }
+
+    #[test]
+    fn the_detail_has_a_failing_controls_row_only_when_one_fails() {
+        let mut device = device_fixture().remove(0);
+        let failing_row = |device: &runner::admin::Device| {
+            super::device_detail_rows(device)
+                .into_iter()
+                .find(|(label, _)| *label == "Failing controls")
+        };
+        assert_eq!(failing_row(&device), None, "no row when no control fails");
+        device.failing = vec![
+            runner::admin::FailingControl {
+                control: "os_patch_age_days".into(),
+                first_failed_at: "2026-11-02T10:00:00Z".into(),
+                deadline: None,
+            },
+            runner::admin::FailingControl {
+                control: "firewall".into(),
+                first_failed_at: "2026-11-30T09:15:00Z".into(),
+                deadline: None,
+            },
+        ];
+        let (_, lines) = failing_row(&device).expect("the row when a control fails");
+        assert_eq!(lines.len(), 2);
+        assert!(
+            lines[0].starts_with("os_patch_age_days: Failing since "),
+            "{}",
+            lines[0]
+        );
+        assert!(
+            lines[1].starts_with("firewall: Failing since ") && lines[1].ends_with(" · Deadline –"),
+            "a miss shows its start and no deadline: {}",
+            lines[1]
+        );
+        assert!(!lines[1].contains("unknown"), "{}", lines[1]);
+        device.failing.clear();
+        assert_eq!(
+            failing_row(&device),
+            None,
+            "the row leaves with the failures"
+        );
+    }
+
+    /// Opens the detail dialog of `device` in a headless window and says whether it draws a row.
+    /// GPUI records the `debug_selector` bounds only when `debug_assertions` are on, so the test
+    /// that reads them does not exist in a release build.
+    #[cfg(debug_assertions)]
+    fn dialog_draws(cx: &mut TestAppContext, device: Device, row: &'static str) -> bool {
+        let key = DeviceKey::of(&device);
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| {
+                let mut app = AppView::new(Settings::default(), window, cx);
+                app.screen = Screen::Devices;
+                app.overview = Some(Overview {
+                    gateway: serde_json::from_str(include_str!(
+                        "../../../tests/fixtures/gateway.json"
+                    ))
+                    .unwrap(),
+                    devices: vec![device],
+                    deployment: serde_json::json!({}),
+                });
+                app.dialog = Some(Dialog::Device(key));
+                app
+            });
+            gpui_component::Root::new(view, window, cx)
+        });
+        cx.run_until_parked();
+        cx.debug_bounds(row).is_some()
+    }
+
+    #[cfg(debug_assertions)]
+    #[gpui::test]
+    fn the_device_dialog_draws_the_failing_controls_row_only_when_a_control_fails(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(runner::desktop::init);
+        let mut device = device_fixture().remove(3);
+        device.failing.clear();
+        assert!(
+            dialog_draws(cx, device.clone(), "detail-row Last report"),
+            "the dialog itself is drawn"
+        );
+        assert!(
+            !dialog_draws(cx, device.clone(), "detail-row Failing controls"),
+            "no row when no control fails"
+        );
+        device.failing = vec![runner::admin::FailingControl {
+            control: "firewall".into(),
+            first_failed_at: "2026-11-30T09:15:00Z".into(),
+            deadline: None,
+        }];
+        assert!(
+            dialog_draws(cx, device, "detail-row Failing controls"),
+            "the row is drawn when a control fails"
+        );
     }
 
     #[test]

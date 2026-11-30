@@ -1,4 +1,6 @@
-use open_pact_core::{FirstFailures, Pseudonym};
+use std::collections::BTreeSet;
+
+use open_pact_core::{FirstFailures, GraceEnds, Pseudonym};
 use sqlx::PgConnection;
 use time::OffsetDateTime;
 
@@ -17,15 +19,17 @@ pub async fn load(
     Ok(rows.into_iter().collect())
 }
 
-/// Two claims of one device racing converge: an insert keeps the earlier start.
+/// Stores the failing controls of a claim with the end of each grace that the claim decided.
+/// Two claims of one device racing converge: an insert keeps the earlier start. The end of a grace
+/// follows the newest decision only while the start of the failure stays the same.
 pub async fn save(
     conn: &mut PgConnection,
     device: &Pseudonym,
     manifest: &str,
     failures: &FirstFailures,
+    ends: &GraceEnds,
 ) -> sqlx::Result<()> {
-    let (controls, starts): (Vec<String>, Vec<OffsetDateTime>) =
-        failures.iter().map(|(c, t)| (c.clone(), *t)).unzip();
+    let controls: Vec<String> = failures.keys().cloned().collect();
     sqlx::query(
         "DELETE FROM control_failures WHERE pseudonym = $1 AND manifest_hash = $2 AND NOT (control = ANY($3))",
     )
@@ -34,14 +38,66 @@ pub async fn save(
     .bind(&controls)
     .execute(&mut *conn)
     .await?;
+    let (mut decided, mut starts, mut deadlines) = (Vec::new(), Vec::new(), Vec::new());
+    for (control, end) in ends {
+        if let Some(start) = failures.get(control) {
+            decided.push(control.clone());
+            starts.push(*start);
+            deadlines.push(*end);
+        }
+    }
     sqlx::query(
-        "INSERT INTO control_failures (pseudonym, manifest_hash, control, first_failed_at) \
-         SELECT $1, $2, * FROM unnest($3::text[], $4::timestamptz[]) ON CONFLICT DO NOTHING",
+        "INSERT INTO control_failures (pseudonym, manifest_hash, control, first_failed_at, grace_ends_at) \
+         SELECT $1, $2, * FROM unnest($3::text[], $4::timestamptz[], $5::timestamptz[]) \
+         ON CONFLICT (pseudonym, manifest_hash, control) DO UPDATE SET grace_ends_at = EXCLUDED.grace_ends_at \
+         WHERE control_failures.first_failed_at = EXCLUDED.first_failed_at",
+    )
+    .bind(device.as_str())
+    .bind(manifest)
+    .bind(&decided)
+    .bind(&starts)
+    .bind(&deadlines)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// Stores the required controls a claim did not report, at the decision time `now` of that claim.
+/// Each keeps the time of its first miss while the next claims miss it too, and a control that
+/// reports again leaves the table. A miss has no grace, so its start is kept apart from the grace
+/// start in `control_failures`. Call it before `devices::record_claim` of the same claim: a row
+/// keeps its start only when its `seen_at` equals the `last_claim_at` the enrolment still holds, so
+/// no claim that this table did not see lies in between (a pod of an earlier version, which knows no
+/// omissions, handled it). Otherwise the miss starts again at `now`.
+pub async fn save_omissions(
+    conn: &mut PgConnection,
+    device: &Pseudonym,
+    manifest: &str,
+    omitted: &BTreeSet<String>,
+    now: OffsetDateTime,
+) -> sqlx::Result<()> {
+    let controls: Vec<String> = omitted.iter().cloned().collect();
+    sqlx::query(
+        "DELETE FROM control_omissions WHERE pseudonym = $1 AND manifest_hash = $2 AND NOT (control = ANY($3))",
     )
     .bind(device.as_str())
     .bind(manifest)
     .bind(&controls)
-    .bind(&starts)
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query(
+        "INSERT INTO control_omissions (pseudonym, manifest_hash, control, missing_since, seen_at) \
+         SELECT $1::text, $2::text, unnest($3::text[]), $4::timestamptz, $4::timestamptz \
+         ON CONFLICT (pseudonym, manifest_hash, control) DO UPDATE SET \
+             missing_since = CASE WHEN control_omissions.seen_at = \
+                 (SELECT last_claim_at FROM devices WHERE pseudonym = $1 AND manifest_hash = $2) \
+                 THEN control_omissions.missing_since ELSE EXCLUDED.missing_since END, \
+             seen_at = EXCLUDED.seen_at",
+    )
+    .bind(device.as_str())
+    .bind(manifest)
+    .bind(&controls)
+    .bind(now)
     .execute(conn)
     .await?;
     Ok(())
@@ -66,22 +122,242 @@ mod tests {
             open_pact_core::timestamp::parse_rfc3339("2026-10-12T09:00:00Z").unwrap();
 
         let both = FirstFailures::from([("firewall".into(), t0), ("screen_lock".into(), t0)]);
-        save(&mut conn, &device, "m", &both).await.unwrap();
+        save(&mut conn, &device, "m", &both, &ends_for(&both))
+            .await
+            .unwrap();
         assert_eq!(load(&mut conn, &device, "m").await.unwrap(), both);
         assert!(load(&mut conn, &device, "other").await.unwrap().is_empty());
 
         let later = FirstFailures::from([("firewall".into(), t0 + Duration::hours(1))]);
-        save(&mut conn, &device, "m", &later).await.unwrap();
+        save(&mut conn, &device, "m", &later, &ends_for(&later))
+            .await
+            .unwrap();
         assert_eq!(
             load(&mut conn, &device, "m").await.unwrap(),
             FirstFailures::from([("firewall".into(), t0)]),
             "a racing claim cannot move the start later, and the passing control is cleared"
         );
 
-        save(&mut conn, &device, "m", &FirstFailures::new())
+        save(
+            &mut conn,
+            &device,
+            "m",
+            &FirstFailures::new(),
+            &GraceEnds::new(),
+        )
+        .await
+        .unwrap();
+        assert!(load(&mut conn, &device, "m").await.unwrap().is_empty());
+    }
+
+    fn ends_for(failures: &FirstFailures) -> GraceEnds {
+        failures
+            .iter()
+            .map(|(c, t)| (c.clone(), Some(*t)))
+            .collect()
+    }
+
+    /// The end of a grace follows the newest decision while the start of the same failure stays.
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL"]
+    async fn the_grace_end_follows_the_newest_decision_while_the_start_stays() {
+        let db = testdb::fresh().await;
+        let device = Pseudonym::of(&PublicKey::from(&dev_key::generate()));
+        testdb::enrolled_device(&db, device.as_str(), "m").await;
+        let mut conn = db.acquire().await.unwrap();
+        let t0: OffsetDateTime =
+            open_pact_core::timestamp::parse_rfc3339("2026-10-12T09:00:00Z").unwrap();
+        let end_1 = t0 + Duration::days(1);
+        let end_7 = t0 + Duration::days(7);
+        let start = FirstFailures::from([("firewall".into(), t0)]);
+
+        save(
+            &mut conn,
+            &device,
+            "m",
+            &start,
+            &GraceEnds::from([("firewall".into(), Some(end_1))]),
+        )
+        .await
+        .unwrap();
+        save(
+            &mut conn,
+            &device,
+            "m",
+            &start,
+            &GraceEnds::from([("firewall".into(), Some(end_7))]),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            stored_ends(&mut conn, &device, "m").await,
+            vec![("firewall".to_string(), Some(end_7))]
+        );
+
+        let later = FirstFailures::from([("firewall".into(), t0 + Duration::hours(1))]);
+        let moved = GraceEnds::from([("firewall".into(), Some(end_1 + Duration::hours(1)))]);
+        save(&mut conn, &device, "m", &later, &moved).await.unwrap();
+        assert_eq!(load(&mut conn, &device, "m").await.unwrap(), start);
+        assert_eq!(
+            stored_ends(&mut conn, &device, "m").await,
+            vec![("firewall".to_string(), Some(end_7))],
+            "a later start keeps the stored start and the end that goes with it"
+        );
+    }
+
+    async fn stored_ends(
+        conn: &mut PgConnection,
+        device: &Pseudonym,
+        manifest: &str,
+    ) -> Vec<(String, Option<OffsetDateTime>)> {
+        sqlx::query_as(
+            "SELECT control, grace_ends_at FROM control_failures WHERE pseudonym = $1 AND manifest_hash = $2 ORDER BY control",
+        )
+        .bind(device.as_str())
+        .bind(manifest)
+        .fetch_all(conn)
+        .await
+        .unwrap()
+    }
+
+    /// A miss keeps the time of its first miss until the control reports again.
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL"]
+    async fn a_missing_control_keeps_the_time_of_its_first_miss() {
+        let db = testdb::fresh().await;
+        let device = Pseudonym::of(&PublicKey::from(&dev_key::generate()));
+        testdb::enrolled_device(&db, device.as_str(), "m").await;
+        let mut conn = db.acquire().await.unwrap();
+        let t0: OffsetDateTime =
+            open_pact_core::timestamp::parse_rfc3339("2026-10-12T09:00:00Z").unwrap();
+        let missed = BTreeSet::from(["firewall".to_string()]);
+
+        save_omissions(&mut conn, &device, "m", &missed, t0)
             .await
             .unwrap();
-        assert!(load(&mut conn, &device, "m").await.unwrap().is_empty());
+        record_denied(&mut conn, &device, t0).await;
+        save_omissions(&mut conn, &device, "m", &missed, t0 + Duration::hours(1))
+            .await
+            .unwrap();
+        record_denied(&mut conn, &device, t0 + Duration::hours(1)).await;
+        assert_eq!(
+            stored_omissions(&mut conn, &device, "m").await,
+            vec![("firewall".to_string(), Some(t0))],
+            "the second miss keeps the first time"
+        );
+
+        save_omissions(
+            &mut conn,
+            &device,
+            "m",
+            &BTreeSet::new(),
+            t0 + Duration::hours(2),
+        )
+        .await
+        .unwrap();
+        assert!(
+            stored_omissions(&mut conn, &device, "m").await.is_empty(),
+            "a control that reports again leaves the table"
+        );
+    }
+
+    /// What the gateway does for a claim after `save_omissions`: it records the decision.
+    async fn record_denied(conn: &mut PgConnection, device: &Pseudonym, at: OffsetDateTime) {
+        crate::devices::record_claim(
+            conn,
+            device,
+            "m",
+            at,
+            crate::devices::ClaimResult::Denied,
+            None,
+            &[],
+        )
+        .await
+        .unwrap();
+    }
+
+    /// An old pod handles a claim between two new-pod claims: it moves `last_claim_at` and knows no
+    /// omission, so the next miss starts again at its own time.
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL"]
+    async fn a_miss_that_spans_an_old_pod_claim_starts_again() {
+        let db = testdb::fresh().await;
+        let device = Pseudonym::of(&PublicKey::from(&dev_key::generate()));
+        testdb::enrolled_device(&db, device.as_str(), "m").await;
+        let mut conn = db.acquire().await.unwrap();
+        let t0: OffsetDateTime =
+            open_pact_core::timestamp::parse_rfc3339("2026-10-12T09:00:00Z").unwrap();
+        let missed = BTreeSet::from(["firewall".to_string()]);
+
+        save_omissions(&mut conn, &device, "m", &missed, t0)
+            .await
+            .unwrap();
+        record_denied(&mut conn, &device, t0).await;
+        // The old pod: a failure insert that does nothing for omissions, and the claim time.
+        sqlx::query("UPDATE devices SET last_claim_at = $2 WHERE pseudonym = $1")
+            .bind(device.as_str())
+            .bind(t0 + Duration::hours(1))
+            .execute(&mut *conn)
+            .await
+            .unwrap();
+        save_omissions(&mut conn, &device, "m", &missed, t0 + Duration::hours(2))
+            .await
+            .unwrap();
+        record_denied(&mut conn, &device, t0 + Duration::hours(2)).await;
+        assert_eq!(
+            stored_omissions(&mut conn, &device, "m").await,
+            vec![("firewall".to_string(), Some(t0 + Duration::hours(2)))],
+            "the third claim's time"
+        );
+        save_omissions(&mut conn, &device, "m", &missed, t0 + Duration::hours(3))
+            .await
+            .unwrap();
+        assert_eq!(
+            stored_omissions(&mut conn, &device, "m").await,
+            vec![("firewall".to_string(), Some(t0 + Duration::hours(2)))],
+            "the next new-pod claim keeps it"
+        );
+    }
+
+    /// A claim that leaves the omissions alone (a denied envelope) still counts as seen.
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL"]
+    async fn a_claim_that_leaves_omissions_alone_keeps_the_start() {
+        let db = testdb::fresh().await;
+        let device = Pseudonym::of(&PublicKey::from(&dev_key::generate()));
+        testdb::enrolled_device(&db, device.as_str(), "m").await;
+        let mut conn = db.acquire().await.unwrap();
+        let t0: OffsetDateTime =
+            open_pact_core::timestamp::parse_rfc3339("2026-10-12T09:00:00Z").unwrap();
+        let missed = BTreeSet::from(["firewall".to_string()]);
+
+        save_omissions(&mut conn, &device, "m", &missed, t0)
+            .await
+            .unwrap();
+        record_denied(&mut conn, &device, t0).await;
+        record_denied(&mut conn, &device, t0 + Duration::hours(1)).await;
+        save_omissions(&mut conn, &device, "m", &missed, t0 + Duration::hours(2))
+            .await
+            .unwrap();
+        assert_eq!(
+            stored_omissions(&mut conn, &device, "m").await,
+            vec![("firewall".to_string(), Some(t0))]
+        );
+    }
+
+    async fn stored_omissions(
+        conn: &mut PgConnection,
+        device: &Pseudonym,
+        manifest: &str,
+    ) -> Vec<(String, Option<OffsetDateTime>)> {
+        sqlx::query_as(
+            "SELECT control, missing_since FROM control_omissions WHERE pseudonym = $1 AND manifest_hash = $2 ORDER BY control",
+        )
+        .bind(device.as_str())
+        .bind(manifest)
+        .fetch_all(conn)
+        .await
+        .unwrap()
     }
 
     /// R2-M4: claim A reads the empty state and saves it unchanged (an invalid envelope). Claim
@@ -111,7 +387,9 @@ mod tests {
             crate::devices::lock(&mut b, &b_device, "m").await.unwrap();
             let mut failures = load(&mut b, &b_device, "m").await.unwrap();
             failures.entry("firewall".into()).or_insert(t0);
-            save(&mut b, &b_device, "m", &failures).await.unwrap();
+            save(&mut b, &b_device, "m", &failures, &ends_for(&failures))
+                .await
+                .unwrap();
             b.commit().await.unwrap();
         });
         let waits_or_done = async {
@@ -133,7 +411,9 @@ mod tests {
             .await
             .expect("claim B neither waits nor finishes");
 
-        save(&mut a, &device, "m", &stale).await.unwrap();
+        save(&mut a, &device, "m", &stale, &GraceEnds::new())
+            .await
+            .unwrap();
         a.commit().await.unwrap();
         b.await.unwrap();
         let mut conn = db.acquire().await.unwrap();

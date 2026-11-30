@@ -1,6 +1,6 @@
 //! English wording: the texts the apps showed before the language choice existed.
 
-use super::{ChromeWords, LinkWords, MenuWords, TimeWords, UpdateWords, Words};
+use super::{ChromeWords, FailingWords, LinkWords, MenuWords, TimeWords, UpdateWords, Words};
 use time::macros::format_description;
 
 pub const WORDS: Words = Words {
@@ -62,6 +62,16 @@ pub const WORDS: Words = Words {
         reopens_with_invitation: "The app reopens with your invitation.",
         invitation_instruction: "Paste the invitation line that IT sent you. It starts with opi1: and works once.",
     },
+    failing: FailingWords {
+        label: "Failing controls",
+        line: |control: &str, since: &str, elapsed: Option<&str>, deadline: &str| {
+            let elapsed = elapsed.map_or_else(String::new, |text| format!(" ({text})"));
+            format!("{control}: Failing since {since}{elapsed} · Deadline {deadline}")
+        },
+        // The non-breaking spaces keep "(3 d 4 h)" on one line in the detail.
+        elapsed: |days: i64, hours: i64| format!("{days}\u{a0}d\u{a0}{hours}\u{a0}h"),
+        no_deadline: "–",
+    },
     time: TimeWords {
         date_time: |time| {
             time.format(format_description!(
@@ -76,5 +86,6 @@ pub const WORDS: Words = Words {
             "d" => Some(format!("{number} days")),
             _ => None,
         },
+        offset: super::utc_offset,
     },
 };

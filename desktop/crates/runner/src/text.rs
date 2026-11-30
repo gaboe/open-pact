@@ -1,5 +1,6 @@
 //! Plain-words wording for CLI and gateway JSON. No UI code lives here.
 
+use crate::admin::FailingControl;
 use crate::words::Words;
 use crate::zone;
 use open_pact_core::timestamp::parse_rfc3339;
@@ -44,6 +45,65 @@ pub fn readable_time(
 
 pub fn readable_local(w: &Words, text: &str) -> String {
     readable_time(w, text, zone::to_local)
+}
+
+/// "19 Nov 2026, 13:00 UTC+1": `text` in the zone, with the offset that applies at that instant.
+/// Two local times that read alike across a change of offset differ by it.
+fn readable_with_offset(
+    w: &Words,
+    text: &str,
+    zone: impl Fn(OffsetDateTime) -> OffsetDateTime + Copy,
+) -> String {
+    match parse_rfc3339(text) {
+        Some(time) => format!(
+            "{} {}",
+            readable_time(w, text, zone),
+            (w.time.offset)(zone(time).offset())
+        ),
+        None => text.to_owned(),
+    }
+}
+
+/// One line per failing control, as the device detail names it: the control, its start in local
+/// time with its UTC offset, how long it has failed and its deadline.
+pub fn failing_lines(w: &Words, failing: &[FailingControl]) -> Vec<String> {
+    failing_lines_at(w, failing, OffsetDateTime::now_utc())
+}
+
+pub fn failing_lines_at(w: &Words, failing: &[FailingControl], now: OffsetDateTime) -> Vec<String> {
+    failing_lines_in(w, failing, now, zone::to_local)
+}
+
+fn failing_lines_in(
+    w: &Words,
+    failing: &[FailingControl],
+    now: OffsetDateTime,
+    zone: impl Fn(OffsetDateTime) -> OffsetDateTime + Copy,
+) -> Vec<String> {
+    failing
+        .iter()
+        .map(|control| {
+            let first = control.first_failed_at.as_str();
+            let since = readable_with_offset(w, first, zone);
+            let elapsed = failing_for(w, first, now);
+            let deadline = control.deadline.as_deref().map_or_else(
+                || w.failing.no_deadline.to_owned(),
+                |text| readable_with_offset(w, text, zone),
+            );
+            (w.failing.line)(&control.control, &since, elapsed.as_deref(), &deadline)
+        })
+        .collect()
+}
+
+/// How long a control has failed, as the failing words write it (`2 d 3 h` in English). A start
+/// in the future reads as no time at all.
+fn failing_for(w: &Words, first_failed_at: &str, now: OffsetDateTime) -> Option<String> {
+    let first = parse_rfc3339(first_failed_at)?;
+    let elapsed = (now - first).max(time::Duration::ZERO);
+    Some((w.failing.elapsed)(
+        elapsed.whole_days(),
+        elapsed.whole_hours() % 24,
+    ))
 }
 
 pub fn humanize(id: &str) -> String {
@@ -194,6 +254,84 @@ mod tests {
     use crate::words::{CS, EN};
     use serde_json::json;
     use time::UtcOffset;
+
+    /// One fixed offset, so the tests do not depend on the zone of the computer.
+    fn plus_one(time: OffsetDateTime) -> OffsetDateTime {
+        time.to_offset(UtcOffset::from_hms(1, 0, 0).unwrap())
+    }
+
+    #[test]
+    fn a_failing_control_names_its_start_elapsed_time_and_deadline() {
+        let failing = vec![
+            FailingControl {
+                control: "os_patch_age_days".into(),
+                first_failed_at: "2026-11-02T10:00:00Z".into(),
+                deadline: Some("2026-11-09T10:00:00Z".into()),
+            },
+            FailingControl {
+                control: "firewall".into(),
+                first_failed_at: "2026-11-02T10:00:00Z".into(),
+                deadline: None,
+            },
+            FailingControl {
+                control: "screen_lock".into(),
+                first_failed_at: "2026-11-04T12:00:00Z".into(),
+                deadline: None,
+            },
+        ];
+        let now = parse_rfc3339("2026-11-04T13:30:00Z").unwrap();
+        let lines = failing_lines_in(&EN, &failing, now, plus_one);
+        assert_eq!(
+            lines[0],
+            "os_patch_age_days: Failing since 2 Nov 2026, 11:00 UTC+1 (2\u{a0}d\u{a0}3\u{a0}h) · Deadline 9 Nov 2026, 11:00 UTC+1"
+        );
+        assert!(
+            lines[1].ends_with("(2\u{a0}d\u{a0}3\u{a0}h) · Deadline –"),
+            "{}",
+            lines[1]
+        );
+        assert_eq!(
+            lines[2],
+            "screen_lock: Failing since 4 Nov 2026, 13:00 UTC+1 (0\u{a0}d\u{a0}1\u{a0}h) · Deadline –",
+            "a miss shows the time of the claim that first missed it and no deadline"
+        );
+        assert!(failing_lines_in(&EN, &[], now, plus_one).is_empty());
+    }
+
+    #[test]
+    fn a_failing_control_reads_in_czech() {
+        let failing = vec![FailingControl {
+            control: "os_patch_age_days".into(),
+            first_failed_at: "2026-11-02T10:00:00Z".into(),
+            deadline: Some("2026-11-09T10:00:00Z".into()),
+        }];
+        let now = parse_rfc3339("2026-11-04T13:30:00Z").unwrap();
+        assert_eq!(
+            failing_lines_in(&CS, &failing, now, plus_one)[0],
+            "os_patch_age_days: Selhává od 2. 11. 2026 11:00 UTC+1 (2\u{a0}dny\u{a0}3\u{a0}h) · Termín 9. 11. 2026 11:00 UTC+1"
+        );
+    }
+
+    /// Prague moves from UTC+2 to UTC+1 at 01:00 UTC on 25 October 2026, so 00:30 UTC and 01:30 UTC
+    /// both read 02:30 on the clock. The offset tells them apart.
+    #[test]
+    fn the_offset_tells_apart_two_local_times_that_read_alike() {
+        let prague = |time: OffsetDateTime| {
+            let change = parse_rfc3339("2026-10-25T01:00:00Z").unwrap();
+            let hours = if time < change { 2 } else { 1 };
+            time.to_offset(UtcOffset::from_hms(hours, 0, 0).unwrap())
+        };
+        let failing = vec![FailingControl {
+            control: "firewall".into(),
+            first_failed_at: "2026-10-25T00:30:00Z".into(),
+            deadline: Some("2026-10-25T01:30:00Z".into()),
+        }];
+        let now = parse_rfc3339("2026-10-25T12:00:00Z").unwrap();
+        assert_eq!(
+            failing_lines_in(&EN, &failing, now, prague)[0],
+            "firewall: Failing since 25 Oct 2026, 02:30 UTC+2 (0\u{a0}d\u{a0}11\u{a0}h) · Deadline 25 Oct 2026, 02:30 UTC+1"
+        );
+    }
 
     #[test]
     fn hashes_show_twelve_hex_digits_and_keep_short_ones() {

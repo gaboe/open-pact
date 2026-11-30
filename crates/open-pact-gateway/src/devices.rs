@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 use anyhow::{Context, bail};
-use open_pact_core::{EntryKind, Manifest, Pseudonym};
+use open_pact_core::{EntryKind, Manifest, Pseudonym, timestamp::rfc3339_secs};
 use serde::Serialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -313,7 +313,11 @@ pub fn claim_outcome(
 /// transaction that decides the claim. `access_until` is the end of the certificate the claim got.
 /// An accepted claim that got none ended its access at `at`, so it stores `at`. The column stays
 /// null after a denial and for a row the gateway wrote before it kept the end. The standing does
-/// not read this column: it follows the result.
+/// not read this column: it follows the result. A denied decision leaves no grace to count, so it
+/// also clears the stored grace end of every failing control of this enrolment, whichever step of
+/// the claim denied it. It leaves the other enrolments of the device alone: their ends stay stored,
+/// because the denial can go away with its enrolment. The list hides them while the newest
+/// decision of the device is denied.
 pub async fn record_claim(
     conn: &mut PgConnection,
     device: &Pseudonym,
@@ -323,6 +327,28 @@ pub async fn record_claim(
     access_until: Option<OffsetDateTime>,
     reasons: &[String],
 ) -> anyhow::Result<()> {
+    // A claim that leaves the omissions as they are still counts as seen, so the next miss keeps its start.
+    sqlx::query(
+        "UPDATE control_omissions o SET seen_at = $3 FROM devices d \
+         WHERE d.pseudonym = $1 AND d.manifest_hash = $2 \
+           AND o.pseudonym = d.pseudonym AND o.manifest_hash = d.manifest_hash \
+           AND o.seen_at = d.last_claim_at",
+    )
+    .bind(device.as_str())
+    .bind(manifest)
+    .bind(at)
+    .execute(&mut *conn)
+    .await?;
+    if result == ClaimResult::Denied {
+        sqlx::query(
+            "UPDATE control_failures SET grace_ends_at = NULL \
+             WHERE pseudonym = $1 AND manifest_hash = $2 AND grace_ends_at IS NOT NULL",
+        )
+        .bind(device.as_str())
+        .bind(manifest)
+        .execute(&mut *conn)
+        .await?;
+    }
     sqlx::query(
         "UPDATE devices SET last_claim_at = $3, last_result = $4, last_reasons = $5, \
          last_access_until = $6 WHERE pseudonym = $1 AND manifest_hash = $2",
@@ -382,6 +408,24 @@ pub struct DeviceRow {
     pub access_until: Option<String>,
     /// The standing of the device, with the same values as `claims list`. `json_rows` sets it.
     pub standing: Standing,
+    /// The controls that fail on the manifest of this enrolment, oldest start first. Empty when none
+    /// fails. A control that the enforced manifest no longer has is left out.
+    pub failing: Vec<FailingControl>,
+}
+
+/// A control that fails on the manifest of an enrolment, as `devices list --json` prints it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct FailingControl {
+    pub control: String,
+    /// When the control began to fail, as `enrolled_at` is written. For a control whose result the
+    /// last claim did not report, when that claim first missed it.
+    pub first_failed_at: String,
+    /// When the grace of the control ends, as `enrolled_at` is written: the end the last decision
+    /// that updated this grace left, which is now plus the grace that remained. Null when the grace
+    /// never ends, for a row that a gateway pod of an earlier version wrote during a rolling update
+    /// (the next claim stores the end), and for every control of a device whose last claim was
+    /// denied: access is already denied, so no grace is left.
+    pub deadline: Option<String>,
 }
 
 /// The columns of an enrolment as `rows` selects them.
@@ -397,7 +441,52 @@ type RawRow = (
     Option<String>,
     Option<OffsetDateTime>,
     OffsetDateTime,
+    Option<String>,
+    Option<OffsetDateTime>,
+    Option<OffsetDateTime>,
+    Option<bool>,
 );
+
+/// A control that fails, as the database holds it: the start of the failure, or of the miss when the
+/// claim did not report the control, and the end of its grace.
+struct StoredFailure {
+    control: String,
+    since: OffsetDateTime,
+    ends: Option<OffsetDateTime>,
+    omitted: bool,
+}
+
+/// The failing controls of one enrolment, oldest start first, then by control. A control the claim
+/// did not report shows its own start, not the grace start it also stored. A control that the
+/// enforced manifest no longer has is left out. The order is set before the times are cut to whole
+/// seconds.
+fn failing_controls(
+    mut stored: Vec<StoredFailure>,
+    enforced: Option<&Manifest>,
+) -> Vec<FailingControl> {
+    stored.retain(|failure| {
+        enforced.is_none_or(|m| m.body().controls.iter().any(|c| c.id == failure.control))
+    });
+    let missed: Vec<String> = stored
+        .iter()
+        .filter(|failure| failure.omitted)
+        .map(|failure| failure.control.clone())
+        .collect();
+    stored.retain(|failure| failure.omitted || !missed.contains(&failure.control));
+    stored.sort_by(|a, b| {
+        a.since
+            .cmp(&b.since)
+            .then_with(|| a.control.cmp(&b.control))
+    });
+    stored
+        .into_iter()
+        .map(|failure| FailingControl {
+            control: failure.control,
+            first_failed_at: rfc3339_secs(failure.since),
+            deadline: failure.ends.map(rfc3339_secs),
+        })
+        .collect()
+}
 
 impl DeviceRow {
     fn new(
@@ -424,6 +513,7 @@ impl DeviceRow {
             last_reasons: vec![],
             access_until: None,
             standing: Standing::Inactive,
+            failing: vec![],
         }
     }
 
@@ -450,62 +540,92 @@ impl DeviceRow {
 struct DecidedRow {
     row: DeviceRow,
     decision: Option<LastDecision>,
+    failures: Vec<FailingControl>,
 }
 
-/// Every enrolment, oldest first, with its last claim decision. One statement reads them all, so
-/// the rows and the standings made from them come from one snapshot.
-async fn enrolments(db: &PgPool) -> anyhow::Result<Vec<DecidedRow>> {
+/// Every enrolment, oldest first, with its last claim decision and its failing controls. One
+/// statement reads the enrolments, the stored grace of each failing control and the controls the
+/// last claim did not report (an omission whose `seen_at` is not the `last_claim_at` of its enrolment
+/// is left out: a claim that this table did not see came after it), so the rows, the standings made from them and the failing controls
+/// come from one snapshot. When a manifest is enforced, a control it no longer has is left out.
+async fn enrolments(db: &PgPool, enforced: Option<&Manifest>) -> anyhow::Result<Vec<DecidedRow>> {
     let rows: Vec<RawRow> = sqlx::query_as(
         "SELECT d.state, d.pseudonym, d.manifest_hash, \
                 to_char(d.enrolled_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'), i.note, \
                 to_char(d.last_claim_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'), \
                 d.last_result, d.last_reasons, \
                 to_char(d.last_access_until AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'), \
-                d.last_claim_at, d.enrolled_at \
-         FROM devices d LEFT JOIN invitations i ON i.hash = d.invitation \
-         ORDER BY d.enrolled_at",
+                d.last_claim_at, d.enrolled_at, \
+                f.control, f.since, f.ends, f.omitted \
+         FROM devices d \
+         LEFT JOIN invitations i ON i.hash = d.invitation \
+         LEFT JOIN ( \
+             SELECT pseudonym, manifest_hash, control, first_failed_at AS since, grace_ends_at AS ends, false AS omitted \
+             FROM control_failures \
+             UNION ALL \
+             SELECT o.pseudonym, o.manifest_hash, o.control, o.missing_since, NULL::timestamptz, true \
+             FROM control_omissions o \
+             JOIN devices od ON od.pseudonym = o.pseudonym AND od.manifest_hash = o.manifest_hash \
+             WHERE o.seen_at = od.last_claim_at \
+         ) f ON f.pseudonym = d.pseudonym AND f.manifest_hash = d.manifest_hash \
+         ORDER BY d.enrolled_at, d.pseudonym, d.manifest_hash, f.control, f.omitted",
     )
     .fetch_all(db)
     .await?;
-    Ok(rows
-        .into_iter()
-        .map(
-            |(
-                state,
-                pseudonym,
-                manifest,
-                enrolled,
-                note,
-                last_at,
-                last_result,
-                last_reasons,
-                until,
-                claimed_at,
+    let mut decided: Vec<DecidedRow> = Vec::new();
+    let mut stored: Vec<Vec<StoredFailure>> = Vec::new();
+    for (
+        state,
+        pseudonym,
+        manifest,
+        enrolled,
+        note,
+        last_at,
+        last_result,
+        last_reasons,
+        until,
+        claimed_at,
+        enrolled_at,
+        control,
+        since,
+        ends,
+        omitted,
+    ) in rows
+    {
+        let same = decided
+            .last()
+            .is_some_and(|d| d.row.pseudonym == pseudonym && d.row.manifest_hash == manifest);
+        if !same {
+            let decision = claimed_at.map(|at| LastDecision {
+                at,
+                denied: last_result.as_deref() == Some("denied"),
+                warned: last_result.as_deref() == Some("accepted_with_warnings"),
+                manifest: manifest.clone(),
                 enrolled_at,
-            )| {
-                let decision = claimed_at.map(|at| LastDecision {
-                    at,
-                    denied: last_result.as_deref() == Some("denied"),
-                    warned: last_result.as_deref() == Some("accepted_with_warnings"),
-                    manifest: manifest.clone(),
-                    enrolled_at,
-                });
-                let row = DeviceRow::new(state, pseudonym, manifest, enrolled, note)
-                    .with_last_claim(last_at, last_result, last_reasons)
-                    .with_access_until(until);
-                DecidedRow { row, decision }
-            },
-        )
-        .collect())
-}
-
-/// Every enrolment, oldest first.
-pub async fn rows(db: &PgPool) -> anyhow::Result<Vec<DeviceRow>> {
-    Ok(enrolments(db)
-        .await?
-        .into_iter()
-        .map(|enrolment| enrolment.row)
-        .collect())
+            });
+            let row = DeviceRow::new(state, pseudonym, manifest, enrolled, note)
+                .with_last_claim(last_at, last_result, last_reasons)
+                .with_access_until(until);
+            decided.push(DecidedRow {
+                row,
+                decision,
+                failures: Vec::new(),
+            });
+            stored.push(Vec::new());
+        }
+        if let (Some(control), Some(since), Some(group)) = (control, since, stored.last_mut()) {
+            group.push(StoredFailure {
+                control,
+                since,
+                ends,
+                omitted: omitted.unwrap_or(false),
+            });
+        }
+    }
+    for (row, group) in decided.iter_mut().zip(stored) {
+        row.failures = failing_controls(group, enforced);
+    }
+    Ok(decided)
 }
 
 /// The newest claim decision of each device over its enrolments, keyed by pseudonym. A device
@@ -527,7 +647,8 @@ fn newest_decisions(enrolments: &[DecidedRow]) -> HashMap<String, LastDecision> 
     newest
 }
 
-/// The lines of `devices list`.
+/// The lines of `devices list`. A device in grace or non-compliant gets one line per failing
+/// control, with the time the control began to fail and the end of its grace when the row holds one.
 pub fn render(rows: &[DeviceRow]) -> String {
     let mut out = String::new();
     for row in rows {
@@ -536,30 +657,61 @@ pub fn render(rows: &[DeviceRow]) -> String {
             "{:<9} {}  {manifest}  {}  {}\n",
             row.state, row.pseudonym, row.enrolled_at, row.note
         ));
+        if matches!(row.standing, Standing::InGrace | Standing::NonCompliant) {
+            for failing in &row.failing {
+                let since = minute_utc(&failing.first_failed_at);
+                let ends = failing.deadline.as_deref().map_or_else(String::new, |end| {
+                    format!(", grace ends {}", minute_utc(end))
+                });
+                out.push_str(&format!("    {} since {since}{ends}\n", failing.control));
+            }
+        }
     }
     out
 }
 
-pub async fn list(db: &PgPool) -> anyhow::Result<String> {
-    Ok(render(&rows(db).await?))
+/// `2026-10-12T09:00:00Z` as `2026-10-12 09:00 UTC`, the time `devices list` prints.
+fn minute_utc(stamp: &str) -> String {
+    match (stamp.get(..10), stamp.get(11..16)) {
+        (Some(day), Some(time)) => format!("{day} {time} UTC"),
+        _ => stamp.to_owned(),
+    }
+}
+
+/// `devices list`: the rows of `devices list --json`, printed as lines.
+pub async fn list(
+    db: &PgPool,
+    startup: Option<&Manifest>,
+    inactive_after: Option<Duration>,
+) -> anyhow::Result<String> {
+    Ok(render(&json_rows(db, startup, inactive_after).await?))
 }
 
 /// The rows of `devices list --json`, each with the standing of its device. The standing comes from
 /// the newest decision over the enrolments that the same statement read. A device with several
-/// enrolments is judged once.
+/// enrolments is judged once. When that decision is denied, no row of the device shows a grace end.
 pub async fn json_rows(
     db: &PgPool,
     startup: Option<&Manifest>,
     inactive_after: Option<Duration>,
 ) -> anyhow::Result<Vec<DeviceRow>> {
-    let enrolments = enrolments(db).await?;
+    let enrolments = enrolments(db, startup).await?;
     let newest = newest_decisions(&enrolments);
     let mut manifests = Manifests::new(db, startup);
     let mut standings: HashMap<String, Standing> = HashMap::new();
     let now = OffsetDateTime::now_utc();
     let mut rows = Vec::with_capacity(enrolments.len());
     for enrolment in enrolments {
-        let mut row = enrolment.row;
+        let DecidedRow {
+            mut row, failures, ..
+        } = enrolment;
+        row.failing = failures;
+        // A denied newest decision leaves no grace to count on any enrolment of the device.
+        if newest.get(&row.pseudonym).is_some_and(|last| last.denied) {
+            for failing in &mut row.failing {
+                failing.deadline = None;
+            }
+        }
         if !standings.contains_key(&row.pseudonym) {
             let standing = match newest.get(&row.pseudonym) {
                 Some(last) => {
@@ -616,6 +768,109 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_list_names_each_failing_control_of_a_device_in_grace_and_no_other() {
+        let device = |standing| {
+            let mut row = DeviceRow::new(
+                "approved".into(),
+                "pseudonym:0123456789abcdef".into(),
+                "m".into(),
+                "2026-10-01T08:00:00Z".into(),
+                None,
+            );
+            row.standing = standing;
+            row.failing = vec![
+                FailingControl {
+                    control: "firewall".into(),
+                    first_failed_at: "2026-10-12T08:00:00Z".into(),
+                    deadline: None,
+                },
+                FailingControl {
+                    control: "os_patch_age_days".into(),
+                    first_failed_at: "2026-10-12T09:00:00Z".into(),
+                    deadline: Some("2026-10-19T09:00:00Z".into()),
+                },
+            ];
+            row
+        };
+        let text = render(&[device(Standing::InGrace), device(Standing::Compliant)]);
+        assert!(
+            text.contains(
+                "\n    os_patch_age_days since 2026-10-12 09:00 UTC, grace ends 2026-10-19 09:00 UTC\n"
+            ),
+            "a control with a stored deadline prints it next to the start: {text}"
+        );
+        assert!(
+            text.contains("\n    firewall since 2026-10-12 08:00 UTC\n"),
+            "a miss has its start and no end: {text}"
+        );
+        assert_eq!(text.matches(" since ").count(), 2, "{text}");
+    }
+
+    #[test]
+    fn failing_controls_sort_by_the_stored_time_before_it_is_cut_to_seconds() {
+        let at = |text: &str| open_pact_core::timestamp::parse_rfc3339(text).unwrap();
+        let failure = |control: &str, since: &str, omitted: bool| StoredFailure {
+            control: control.into(),
+            since: at(since),
+            ends: None,
+            omitted,
+        };
+        let listed = failing_controls(
+            vec![
+                failure("a_control", "2026-10-12T09:00:00.900Z", false),
+                failure("z_control", "2026-10-12T09:00:00.100Z", false),
+                failure("m_control", "2026-10-02T00:00:00Z", true),
+                failure("k_control", "2026-10-20T00:00:00Z", false),
+                failure("k_control", "2026-10-01T00:00:00Z", true),
+            ],
+            None,
+        );
+        let names: Vec<_> = listed.iter().map(|f| f.control.as_str()).collect();
+        assert_eq!(
+            names,
+            ["k_control", "m_control", "z_control", "a_control"],
+            "the older stored time first. z_control began 0.8 s before a_control in the same second, \
+             so it comes first although its name sorts later. k_control is the miss that replaces its \
+             grace start"
+        );
+        assert_eq!(listed[0].first_failed_at, "2026-10-01T00:00:00Z");
+        assert_eq!(listed[2].first_failed_at, listed[3].first_failed_at);
+    }
+
+    /// Migrations 0016 and 0017 change the schema only, one statement each, so each commits and
+    /// releases its locks before the next. The gateway writes each omission at the next claim, as
+    /// `grace::save` writes `first_failed_at`, so the upgrade needs no stop-first procedure.
+    #[test]
+    fn migrations_0016_and_0017_are_one_schema_statement_each_and_write_no_row() {
+        let statements = |sql: &str| -> Vec<String> {
+            let code: String = sql
+                .lines()
+                .filter(|line| !line.trim_start().starts_with("--"))
+                .collect::<Vec<_>>()
+                .join("\n")
+                .to_uppercase();
+            code.split(';')
+                .map(str::trim)
+                .filter(|statement| !statement.is_empty())
+                .map(str::to_owned)
+                .collect()
+        };
+        let alter = statements(include_str!("../migrations/0016_failing_since.sql"));
+        assert_eq!(alter.len(), 1, "{alter:?}");
+        assert!(
+            alter[0].starts_with("ALTER TABLE CONTROL_FAILURES ADD COLUMN GRACE_ENDS_AT"),
+            "{alter:?}"
+        );
+        let create = statements(include_str!("../migrations/0017_control_omissions.sql"));
+        assert_eq!(create.len(), 1, "{create:?}");
+        assert!(
+            create[0].starts_with("CREATE TABLE CONTROL_OMISSIONS"),
+            "{create:?}"
+        );
+        assert!(create[0].contains("MISSING_SINCE TIMESTAMPTZ NOT NULL"));
+    }
+
+    #[test]
     fn a_row_carries_the_code_the_owner_reads_out() {
         let hex = "0123456789abcdef".repeat(4);
         let row = DeviceRow::new(
@@ -636,6 +891,7 @@ mod tests {
                 "state": "pending",
                 "note": "",
                 "enrolled_at": "2026-11-02T10:00:00Z",
+                "failing": [],
                 "manifest_hash": format!("sha256:{}", "ab".repeat(32)),
                 "last_claim_at": null,
                 "last_result": null,
@@ -756,7 +1012,7 @@ mod tests {
         assert_eq!(listed[0]["manifest_hash"], manifest);
         assert!(listed[0]["enrolled_at"].as_str().unwrap().ends_with('Z'));
         assert_eq!(listed[0]["note"], "");
-        assert_eq!(list(&db).await.unwrap().lines().count(), 4);
+        assert_eq!(list(&db, None, None).await.unwrap().lines().count(), 4);
         assert_eq!(
             counts(&db).await.unwrap(),
             StateCounts {
@@ -911,6 +1167,330 @@ mod tests {
         assert_eq!(in_grace["last_result"], "accepted_with_warnings");
     }
 
+    /// Run with TEST_DATABASE_URL set, as the other database tests.
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL"]
+    async fn the_list_shows_the_grace_end_each_claim_stored_and_orders_by_start() {
+        let db = crate::testdb::fresh().await;
+        let demo = Manifest::parse(include_bytes!("../../../examples/manifest.toml")).unwrap();
+        let manifest = demo.hash().to_string();
+        let device = format!("pseudonym:{}", hex::encode([9u8; 32]));
+        crate::testdb::enrolled_device(&db, &device, &manifest).await;
+        sqlx::query(
+            "INSERT INTO control_failures (pseudonym, manifest_hash, control, first_failed_at, grace_ends_at) \
+             VALUES ($1, $2, 'firewall', '2026-10-12T09:00:00Z', '2026-10-13T07:13:00Z'), \
+                    ($1, $2, 'screen_lock', '2026-10-11T09:00:00Z', NULL)",
+        )
+        .bind(&device)
+        .bind(&manifest)
+        .execute(&db)
+        .await
+        .unwrap();
+        let listed: Value =
+            serde_json::from_str(&list_json(&db, Some(&demo), None).await.unwrap()).unwrap();
+        assert_eq!(
+            listed[0]["failing"],
+            json!([
+                {"control": "screen_lock", "first_failed_at": "2026-10-11T09:00:00Z", "deadline": null},
+                {"control": "firewall", "first_failed_at": "2026-10-12T09:00:00Z", "deadline": "2026-10-13T07:13:00Z"},
+            ]),
+            "each deadline is the end the claim stored, null when none is stored, and the oldest start comes first"
+        );
+    }
+
+    /// Run with TEST_DATABASE_URL set, as the other database tests.
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL"]
+    async fn the_list_leaves_out_a_control_the_enforced_manifest_no_longer_has() {
+        let db = crate::testdb::fresh().await;
+        let demo = Manifest::parse(include_bytes!("../../../examples/manifest.toml")).unwrap();
+        let manifest = demo.hash().to_string();
+        let device = format!("pseudonym:{}", hex::encode([10u8; 32]));
+        crate::testdb::enrolled_device(&db, &device, &manifest).await;
+        sqlx::query(
+            "INSERT INTO control_failures (pseudonym, manifest_hash, control, first_failed_at) \
+             VALUES ($1, $2, 'retired_control', '2026-10-12T09:00:00Z')",
+        )
+        .bind(&device)
+        .bind(&manifest)
+        .execute(&db)
+        .await
+        .unwrap();
+        let listed: Value =
+            serde_json::from_str(&list_json(&db, Some(&demo), None).await.unwrap()).unwrap();
+        assert_eq!(listed[0]["failing"], json!([]), "{listed}");
+        let text = list(&db, Some(&demo), None).await.unwrap();
+        assert!(!text.contains("retired_control"), "{text}");
+    }
+
+    /// Run with TEST_DATABASE_URL set, as the other database tests.
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL"]
+    async fn the_list_shows_a_missing_control_at_its_own_start_without_a_deadline() {
+        let db = crate::testdb::fresh().await;
+        let demo = Manifest::parse(include_bytes!("../../../examples/manifest.toml")).unwrap();
+        let manifest = demo.hash().to_string();
+        let grace_device = format!("pseudonym:{}", hex::encode([11u8; 32]));
+        let first_miss = format!("pseudonym:{}", hex::encode([12u8; 32]));
+        crate::testdb::enrolled_device(&db, &grace_device, &manifest).await;
+        crate::testdb::enrolled_device(&db, &first_miss, &manifest).await;
+        sqlx::query(
+            "INSERT INTO control_failures (pseudonym, manifest_hash, control, first_failed_at, grace_ends_at) \
+             VALUES ($1, $2, 'firewall', '2026-10-01T09:00:00Z', '2026-10-02T09:00:00Z'), \
+                    ($1, $2, 'screen_lock', '2026-10-11T09:00:00Z', '2026-10-13T07:13:00Z')",
+        )
+        .bind(&grace_device)
+        .bind(&manifest)
+        .execute(&db)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO control_omissions (pseudonym, manifest_hash, control, missing_since, seen_at) \
+             VALUES ($1, $2, 'firewall', '2026-10-12T09:00:00Z', '2026-10-12T09:00:00Z'), \
+                    ($1, $2, 'retired_control', '2026-10-12T08:00:00Z', '2026-10-12T09:00:00Z')",
+        )
+        .bind(&grace_device)
+        .bind(&manifest)
+        .execute(&db)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO control_omissions (pseudonym, manifest_hash, control, missing_since, seen_at) \
+             VALUES ($1, $2, 'firewall', '2026-10-12T09:00:00Z', '2026-10-12T09:00:00Z')",
+        )
+        .bind(&first_miss)
+        .bind(&manifest)
+        .execute(&db)
+        .await
+        .unwrap();
+        // The newest claim of each device is the one that stored its omissions.
+        sqlx::query(
+            "UPDATE devices SET last_claim_at = '2026-10-12T09:00:00Z', last_result = 'accepted_with_warnings' \
+             WHERE pseudonym = ANY($1)",
+        )
+        .bind(vec![grace_device.clone(), first_miss.clone()])
+        .execute(&db)
+        .await
+        .unwrap();
+        let listed: Value =
+            serde_json::from_str(&list_json(&db, Some(&demo), None).await.unwrap()).unwrap();
+        let row = |code: &str| {
+            listed
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["code"] == code)
+                .unwrap()
+                .clone()
+        };
+        assert_eq!(
+            row("0b0b0b0b0b0b")["failing"],
+            json!([
+                {"control": "screen_lock", "first_failed_at": "2026-10-11T09:00:00Z", "deadline": "2026-10-13T07:13:00Z"},
+                {"control": "firewall", "first_failed_at": "2026-10-12T09:00:00Z", "deadline": null},
+            ]),
+            "a missing control shows its own start and no deadline, in place of its grace start"
+        );
+        assert_eq!(
+            row("0c0c0c0c0c0c")["failing"],
+            json!([
+                {"control": "firewall", "first_failed_at": "2026-10-12T09:00:00Z", "deadline": null},
+            ]),
+            "a control missed on its first claim is listed at the time of that claim"
+        );
+    }
+
+    /// Run with TEST_DATABASE_URL set, as the other database tests.
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL"]
+    async fn a_denied_decision_clears_the_stored_grace_ends_of_the_enrolment() {
+        let db = crate::testdb::fresh().await;
+        let demo = Manifest::parse(include_bytes!("../../../examples/manifest.toml")).unwrap();
+        let manifest = demo.hash().to_string();
+        let device = Pseudonym::of(&open_pact_core::PublicKey::from(
+            &open_pact_core::dev_key::generate(),
+        ));
+        crate::testdb::enrolled_device(&db, device.as_str(), &manifest).await;
+        sqlx::query(
+            "INSERT INTO control_failures (pseudonym, manifest_hash, control, first_failed_at, grace_ends_at) \
+             VALUES ($1, $2, 'firewall', now() - interval '1 day', now() + interval '3 days')",
+        )
+        .bind(device.as_str())
+        .bind(&manifest)
+        .execute(&db)
+        .await
+        .unwrap();
+        let mut conn = db.acquire().await.unwrap();
+        let ends = |db: &PgPool| {
+            let db = db.clone();
+            async move {
+                sqlx::query_scalar::<_, Option<OffsetDateTime>>(
+                    "SELECT grace_ends_at FROM control_failures",
+                )
+                .fetch_one(&db)
+                .await
+                .unwrap()
+            }
+        };
+        record_claim(
+            &mut conn,
+            &device,
+            &manifest,
+            OffsetDateTime::now_utc(),
+            ClaimResult::AcceptedWithWarnings,
+            None,
+            &[],
+        )
+        .await
+        .unwrap();
+        assert!(
+            ends(&db).await.is_some(),
+            "an accepted decision keeps the end"
+        );
+        record_claim(
+            &mut conn,
+            &device,
+            &manifest,
+            OffsetDateTime::now_utc(),
+            ClaimResult::Denied,
+            None,
+            &["manifest_toml is not a valid manifest".to_owned()],
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            ends(&db).await,
+            None,
+            "a denied decision leaves no grace end"
+        );
+        let listed: Value =
+            serde_json::from_str(&list_json(&db, Some(&demo), None).await.unwrap()).unwrap();
+        assert_eq!(listed[0]["failing"][0]["deadline"], Value::Null, "{listed}");
+    }
+
+    /// Run with TEST_DATABASE_URL set, as the other database tests.
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL"]
+    async fn a_newer_denied_decision_leaves_no_grace_end_on_an_older_registration() {
+        let db = crate::testdb::fresh().await;
+        let demo = Manifest::parse(include_bytes!("../../../examples/manifest.toml")).unwrap();
+        let newer = demo.hash().to_string();
+        let older = "sha256:0000000000000000000000000000000000000000000000000000000000000000";
+        let device = Pseudonym::of(&open_pact_core::PublicKey::from(
+            &open_pact_core::dev_key::generate(),
+        ));
+        crate::testdb::enrolled_device(&db, device.as_str(), older).await;
+        crate::testdb::enrolled_device(&db, device.as_str(), &newer).await;
+        sqlx::query(
+            "INSERT INTO control_failures (pseudonym, manifest_hash, control, first_failed_at, grace_ends_at) \
+             VALUES ($1, $2, 'firewall', now() - interval '1 day', now() + interval '3 days')",
+        )
+        .bind(device.as_str())
+        .bind(older)
+        .execute(&db)
+        .await
+        .unwrap();
+        let mut conn = db.acquire().await.unwrap();
+        record_claim(
+            &mut conn,
+            &device,
+            &newer,
+            OffsetDateTime::now_utc(),
+            ClaimResult::Denied,
+            None,
+            &["manifest_toml is not a valid manifest".to_owned()],
+        )
+        .await
+        .unwrap();
+        let listed: Value =
+            serde_json::from_str(&list_json(&db, Some(&demo), None).await.unwrap()).unwrap();
+        let rows = listed.as_array().unwrap();
+        assert_eq!(rows.len(), 2, "{listed}");
+        for row in rows {
+            assert_eq!(row["standing"], "non_compliant", "{listed}");
+            for failing in row["failing"].as_array().unwrap() {
+                assert_eq!(failing["deadline"], Value::Null, "{listed}");
+            }
+        }
+        assert!(
+            rows.iter()
+                .any(|row| row["failing"][0]["control"] == "firewall"),
+            "the older registration still lists its control: {listed}"
+        );
+    }
+
+    /// Run with TEST_DATABASE_URL set, as the other database tests.
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL"]
+    async fn a_removed_denied_registration_gives_the_grace_end_of_another_back() {
+        let db = crate::testdb::fresh().await;
+        let demo = Manifest::parse(include_bytes!("../../../examples/manifest.toml")).unwrap();
+        let allowed = demo.hash().to_string();
+        let denied = "sha256:0000000000000000000000000000000000000000000000000000000000000000";
+        let device = Pseudonym::of(&open_pact_core::PublicKey::from(
+            &open_pact_core::dev_key::generate(),
+        ));
+        crate::testdb::enrolled_device(&db, device.as_str(), denied).await;
+        crate::testdb::enrolled_device(&db, device.as_str(), &allowed).await;
+        sqlx::query(
+            "INSERT INTO control_failures (pseudonym, manifest_hash, control, first_failed_at, grace_ends_at) \
+             VALUES ($1, $2, 'firewall', now() - interval '1 day', now() + interval '3 days')",
+        )
+        .bind(device.as_str())
+        .bind(&allowed)
+        .execute(&db)
+        .await
+        .unwrap();
+        let now = OffsetDateTime::now_utc();
+        let mut conn = db.acquire().await.unwrap();
+        record_claim(
+            &mut conn,
+            &device,
+            &allowed,
+            now - time::Duration::minutes(2),
+            ClaimResult::AcceptedWithWarnings,
+            None,
+            &[],
+        )
+        .await
+        .unwrap();
+        record_claim(
+            &mut conn,
+            &device,
+            denied,
+            now - time::Duration::minutes(1),
+            ClaimResult::Denied,
+            None,
+            &["manifest_toml is not a valid manifest".to_owned()],
+        )
+        .await
+        .unwrap();
+        let deadline = |listed: &Value| -> Value {
+            let rows = listed.as_array().unwrap();
+            let row = rows
+                .iter()
+                .find(|row| row["manifest_hash"] == allowed.as_str())
+                .unwrap_or_else(|| panic!("the allowed registration is listed: {listed}"));
+            row["failing"][0]["deadline"].clone()
+        };
+        let listed: Value =
+            serde_json::from_str(&list_json(&db, Some(&demo), None).await.unwrap()).unwrap();
+        assert_eq!(deadline(&listed), Value::Null, "{listed}");
+        sqlx::query("DELETE FROM devices WHERE pseudonym = $1 AND manifest_hash = $2")
+            .bind(device.as_str())
+            .bind(denied)
+            .execute(&db)
+            .await
+            .unwrap();
+        let listed: Value =
+            serde_json::from_str(&list_json(&db, Some(&demo), None).await.unwrap()).unwrap();
+        assert_ne!(
+            deadline(&listed),
+            Value::Null,
+            "the end of the allowed registration is back: {listed}"
+        );
+    }
+
     #[test]
     fn a_device_takes_its_standing_from_its_newest_decision_over_its_enrolments() {
         let at = |text: &str| open_pact_core::timestamp::parse_rfc3339(text).unwrap();
@@ -934,14 +1514,17 @@ mod tests {
             DecidedRow {
                 row: row("pseudonym:a"),
                 decision: Some(decision(true, "2026-11-17T09:00:00Z")),
+                failures: Vec::new(),
             },
             DecidedRow {
                 row: row("pseudonym:a"),
                 decision: Some(decision(false, "2026-11-17T10:00:00Z")),
+                failures: Vec::new(),
             },
             DecidedRow {
                 row: row("pseudonym:b"),
                 decision: None,
+                failures: Vec::new(),
             },
         ];
         let newest = newest_decisions(&enrolments);
@@ -966,6 +1549,7 @@ mod tests {
                 enrolled.into(),
                 None,
             ),
+            failures: Vec::new(),
             decision: Some(LastDecision {
                 at: at("2026-11-17T09:00:00Z"),
                 denied,

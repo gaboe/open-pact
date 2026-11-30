@@ -24,3 +24,6 @@ gpui-kit-assets.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 gpui-apple.workspace = true
+
+[dev-dependencies]
+gpui = { workspace = true, features = ["test-support"] }

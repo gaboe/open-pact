@@ -121,6 +121,8 @@ History sync runs on app open and with **Sync now**. It downloads every missing 
 
 A lost write response leaves the outcome unknown. Refresh gateway status before retrying. The app needs the gateway manifest version commands and the client JSON commands.
 
+In the admin app, the Devices screen lists the devices. Select a device to open its detail. The detail shows its standing, last result and Access until. A **Failing controls** row appears only when a control fails, with one line for each failing control, oldest start first: the start in local time with its UTC offset, how long the control has failed, and its deadline, which is the end of its grace as the gateway stored it. The deadline is empty (–) when the grace never ends and when the device is already denied.
+
 ## Verify changes
 
 ```sh
