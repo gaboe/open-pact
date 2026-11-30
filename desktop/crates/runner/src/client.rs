@@ -612,6 +612,7 @@ mod tests {
 
     /// A fake file system for `old_zip_copy`: `folders` lists the readable folders, and `same`
     /// the pairs of them that are one folder.
+    #[cfg(target_os = "macos")]
     fn folders<'a>(
         readable: &'a [&'a str],
         same: &'a [(&'a str, &'a str)],
@@ -625,6 +626,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn an_old_zip_copy_is_named_only_beside_the_client_package() {
         let home = Path::new("/Users/ana");
@@ -663,6 +665,7 @@ mod tests {
     }
 
     /// `~/Applications` that links to `/Applications` holds the package app, not an old copy.
+    #[cfg(target_os = "macos")]
     #[test]
     fn a_second_name_of_the_package_app_is_no_old_copy() {
         let kind = InstallKind::MacPackage(Package::Client);
@@ -683,6 +686,7 @@ mod tests {
     }
 
     /// Any read error hides the note: it must never send a person to trash the running app.
+    #[cfg(target_os = "macos")]
     #[test]
     fn a_folder_that_cannot_be_read_hides_the_note() {
         let kind = InstallKind::MacPackage(Package::Client);
@@ -757,6 +761,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn the_bundled_tool_of_a_package_app_is_the_path_the_package_names() {
         for package in [Package::Client, Package::Admin] {
