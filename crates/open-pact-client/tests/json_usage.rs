@@ -140,6 +140,12 @@ async fn a_json_join_survives_a_closed_stderr_pipe() {
     let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_open-pact-client"));
     command
         .kill_on_drop(true)
+        // The join reads the repositories under HOME. Keep that on the test's own home, so the
+        // run does not scan the profile of the machine that runs it.
+        .env("HOME", home.path())
+        .env("USERPROFILE", home.path())
+        .env("NO_PROXY", "127.0.0.1,localhost")
+        .env("no_proxy", "127.0.0.1,localhost")
         .arg("--home")
         .arg(home.path())
         .args(["join", "--yes", "--json", "--software-key", "--no-wait"])

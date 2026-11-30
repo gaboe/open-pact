@@ -135,6 +135,8 @@ async fn ctrl_c_during_a_blocked_repository_scan_exits_130_at_once() {
         .args(["join", "--yes", "--json", "--software-key"])
         .arg(invitation)
         .env("HOME", user_home.path())
+        .env("NO_PROXY", "127.0.0.1,localhost")
+        .env("no_proxy", "127.0.0.1,localhost")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
