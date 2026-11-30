@@ -69,13 +69,24 @@ pub fn preboot_auth() -> ControlValue {
         return Unlock::Unknown.value();
     };
     inspect_tree(&output.text, |device, mapping| {
-        let boot = config.key(mapping);
         let metadata = run_status("cryptsetup", &["luksDump", "--dump-json-metadata", device])
-            .filter(|r| r.success)
-            .and_then(|r| metadata_unlock(&r.text));
-        boot.unlock(metadata)
+            .filter(|r| r.success);
+        unlock_from(
+            config.key(mapping),
+            metadata.as_ref().map(|r| r.text.as_str()),
+        )
     })
     .value()
+}
+
+/// `cryptsetup_json` is None when the cryptsetup call failed. Then the tokens are unknown, so the
+/// crypttab key cannot decide, and only a keyfile still can.
+fn unlock_from(boot: BootKey, cryptsetup_json: Option<&str>) -> Unlock {
+    match cryptsetup_json {
+        Some(json) => boot.unlock(metadata_unlock(json)),
+        None if matches!(boot, BootKey::File(_)) => boot.unlock(None),
+        None => Unlock::Unknown,
+    }
 }
 
 fn inspect_tree(text: &str, mut inspect: impl FnMut(&str, &str) -> Unlock) -> Unlock {
@@ -667,6 +678,30 @@ mod crypttab_tests {
                 Unlock::Secret
             );
         }
+    }
+
+    #[test]
+    fn a_failed_cryptsetup_call_is_unknown_not_the_crypttab_key() {
+        let pin_in_crypttab = "root UUID=fictional none tpm2-device=auto,tpm2-pin=yes";
+        let token_without_pin = r#"{"keyslots":{"0":{}},"tokens":{"0":{"type":"systemd-tpm2","keyslots":["0"],"tpm2-pin":false}}}"#;
+        assert_eq!(
+            unlock_from(parse_crypttab(pin_in_crypttab, "root"), None),
+            Unlock::Unknown
+        );
+        assert_eq!(
+            unlock_from(
+                parse_crypttab(pin_in_crypttab, "root"),
+                Some(r#"{"keyslots":{"0":{}},"tokens":{}}"#)
+            ),
+            Unlock::Secret
+        );
+        assert_eq!(
+            unlock_from(
+                parse_crypttab(pin_in_crypttab, "root"),
+                Some(token_without_pin)
+            ),
+            Unlock::Hardware
+        );
     }
 
     #[test]

@@ -746,7 +746,7 @@ const INTEGER_MAX: &str = "{ integer = { min = 0, max = 2147483647 } }";
 /// minutes that fits an i32.
 const LOCK_MINUTES: &str = r#"{ integer = { min = 0, max = 2147483647 }, values = ["none"] }"#;
 
-pub const BUILTINS: [Builtin; 31] = [
+pub const BUILTINS: [Builtin; 32] = [
     Builtin {
         id: "disk_encryption",
         version: 1,
@@ -1018,6 +1018,17 @@ pub const BUILTINS: [Builtin; 31] = [
         line: "How far back the system log reaches",
         scope: "Windows and Linux",
         output: r#"{ integer = { min = 0, max = 2147483647 }, values = ["n/a"] }"#,
+        max: false,
+        noun: "oldest log record",
+        group: Group::LogsAndAudit,
+    },
+    Builtin {
+        id: "log_oldest_record_days",
+        version: 2,
+        name: "Oldest log record",
+        line: "How far back the system log reaches",
+        scope: "",
+        output: INTEGER_MAX,
         max: false,
         noun: "oldest log record",
         group: Group::LogsAndAudit,

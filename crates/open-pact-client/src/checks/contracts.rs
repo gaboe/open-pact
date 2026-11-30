@@ -33,6 +33,10 @@ pub(super) struct Case {
     pub input: Vec<Option<String>>,
     #[serde(default)]
     pub code: Option<i32>,
+    /// The version of the check that the case runs, where a control has versions that differ on
+    /// this OS. The default is 1.
+    #[serde(default)]
+    pub version: Option<u32>,
     pub now: String,
     pub expected: ControlValue,
     #[serde(default)]
@@ -72,6 +76,16 @@ pub(super) fn load() -> Vec<Contract> {
             let contract: Contract = serde_json::from_slice(&std::fs::read(&path).unwrap())
                 .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
             assert_eq!(path.file_stem().unwrap().to_str().unwrap(), contract.id);
+            for case in &contract.cases {
+                if let Some(version) = case.version {
+                    assert!(
+                        supported_versions(&contract.id, case.os).contains(&version),
+                        "{}: case {:?} asks for version {version}, which the platform adapter does not run",
+                        path.display(),
+                        case.name,
+                    );
+                }
+            }
             contract
         })
         .collect()
@@ -187,7 +201,6 @@ fn adapter_for(id: &str, os: Os) -> Adapter {
         (
             Os::Linux,
             "os_auto_updates"
-            | "antimalware_realtime"
             | "work_account"
             | "uptime_days"
             | "password_min_length"
@@ -200,7 +213,27 @@ fn adapter_for(id: &str, os: Os) -> Adapter {
     }
 }
 
+/// The macOS values that read the unified log or the XProtect Remediator only from version 2 on.
+/// Version 1 is `n/a`, which the registry gives.
+fn macos_second_version(id: &str, case: &Case) -> bool {
+    case.os == Os::Macos && case.version == Some(2) && MACOS_SECOND_VERSION.contains(&id)
+}
+
+const MACOS_SECOND_VERSION: &[&str] = &["log_oldest_record_days", "antimalware_active_threats"];
+
+/// The check versions that the platform adapter runs for a control on an OS. Version 2 has an
+/// adapter only for the macOS values in `MACOS_SECOND_VERSION`. Every other value runs version 1.
+fn supported_versions(id: &str, os: Os) -> &'static [u32] {
+    match os {
+        Os::Macos if MACOS_SECOND_VERSION.contains(&id) => &[1, 2],
+        _ => &[1],
+    }
+}
+
 fn run_case(id: &str, case: &Case) -> ControlValue {
+    if macos_second_version(id, case) {
+        return macos_v3::contract_adapter::run(id, case);
+    }
     match adapter_for(id, case.os) {
         Adapter::Registry => {
             let check = legacy_registry(case.os)

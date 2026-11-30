@@ -10,6 +10,7 @@ Each case has these fields.
 | `os` | `linux`, `macos`, or `windows`. All platform cases run on every host. The runner derives the adapter from this value and the registered control ID. |
 | `input` | Ordered parser inputs. Strings hold fictional command output or file contents. JSON null means an unavailable source. An empty string means a readable empty source. |
 | `code` | Command exit code where the selected adapter consumes it. JSON null means no exit status. Parser-only adapters do not consume an exit code. |
+| `version` | The check version that the case runs. Only the macOS `log_oldest_record_days` and `antimalware_active_threats` cases use it. The default is 1. |
 | `now` | Fixed UTC observation time. The runner never supplies the host clock to a parser. |
 | `expected` | Exact typed result. An integer, a string, and JSON null remain distinct. |
 | `observed` | Current parser result when it differs from `expected`. The test asserts this result and reports the difference. |
@@ -37,6 +38,7 @@ The ordered inputs follow these conventions.
 | macOS automatic updates | Normally ConfigDataInstall, then CriticalUpdateInstall, then AutomaticCheckEnabled. Effective OS-install cases provide the raw AutomaticallyInstallMacOSUpdates setting as the first input; the current parser cannot interpret it, so the case records that difference. |
 | macOS antimalware | Disabled service output, then XProtect service output. |
 | macOS signature age | Installation history, then installed definition version. |
+| macOS log age (`"version": 2`) | The stdout of the first and of the second `log show` read, then flags: `first-complete` gives the first read as complete, `second-cut` gives the second read as stopped after the limit. A null read fails. A case without `version` runs version 1, which is `n/a`. |
 | macOS browser policy | One JSON browser record per discovered member. Null represents an unreadable member. No members represents a complete empty inventory. |
 | Other parser cases | Source text from the table in [control contracts](../../../../docs/controls.md). |
 

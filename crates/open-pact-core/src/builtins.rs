@@ -56,8 +56,9 @@ const BUILTIN_ABOUT: &[(&str, u32, &str)] = &[
         "Without real-time scanning, malware is found only when someone starts a \
             scan. On macOS the client gives the same result as Antimalware active \
             (the XProtect check). On Windows it reads RealTimeProtectionEnabled from \
-            Microsoft Defender, and on Linux it checks whether the ClamAV on-access \
-            scanner clamonacc is running.",
+            Microsoft Defender. On Linux it reports unknown, because the client \
+            cannot prove that an on-access scanner protects the files that the user \
+            works on.",
     ),
     (
         "antimalware_active_threats",
@@ -72,11 +73,10 @@ const BUILTIN_ABOUT: &[(&str, u32, &str)] = &[
         2,
         "A threat that the antimalware program found and did not remove is still \
             a risk. On Windows the client counts the Microsoft Defender threats \
-            marked active. On macOS it reads the XProtect Remediator events of the \
-            last 7 days in the unified log. It reports 0 when there is at least one \
-            event and every event is a clean result, and unknown when an event is \
-            not clean, the log has no event, or any part of the read cannot be \
-            classified. On Linux the result is the same as version 1.",
+            marked active. On macOS it reports unknown, because XProtect keeps no \
+            inventory of the threats that are active now, and its event log cannot \
+            show that a threat was removed. On Linux the result is the same as \
+            version 1.",
     ),
     (
         "work_account",
@@ -269,6 +269,21 @@ const BUILTIN_ABOUT: &[(&str, u32, &str)] = &[
             journalctl --system. macOS reports n/a.",
     ),
     (
+        "log_oldest_record_days",
+        2,
+        "A short log history hides what happened before an incident. On Windows \
+            the client reads the age of the oldest event in the Security and the \
+            System log and keeps the smaller one (this needs administrator rights), \
+            and on Linux it reads the oldest entry of the system journal with \
+            journalctl --system. On macOS it reads the oldest record of the unified \
+            log with log show, in whole days, and confirms it with a complete second \
+            read that ends after the whole second of that record; the time sync \
+            record at the start of the log does not count. It reports unknown when \
+            the log cannot be read, the second read is cut, does not show the \
+            record, or shows an older record. \
+            On Windows and Linux the result is the same as version 1.",
+    ),
+    (
         "process_audit",
         1,
         "Windows writes a log entry each time a program starts, so after an \
@@ -351,6 +366,7 @@ pub const LATER_VERSIONS: &[(&str, u32)] = &[
     ("screen_lock", 2),
     ("antimalware_active_threats", 2),
     ("antimalware_full_scan_age_days", 2),
+    ("log_oldest_record_days", 2),
 ];
 
 fn implements(control: &Control) -> bool {

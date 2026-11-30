@@ -6,7 +6,7 @@ The build runs `cargo fmt --all -- --check`, `cargo clippy --workspace --all-tar
 
 The scenarios read real APT and DNF configuration, numeric user groups, and real LUKS2 file metadata. A sparse file is enough for `luksFormat` and `luksDump`. No loop device or privileged container is required. Block topology is injected through an `lsblk` fixture because a container cannot replace its host root filesystem. Hardware token paths use fixtures because the container has no enrolled TPM2 or FIDO2 device.
 
-A `systemctl` fixture supplies timer state after the initial no-manager case. The tests do not claim a working systemd timer from this fixture. The named `clamonacc` process is a copied `sleep` executable. It proves process lookup, not fanotify protection. Journal fixtures prove marker parsing, warning handling, and dispatch. They do not prove a real on-access detection. Browser fixtures supply standard package and profile paths. They do not launch a browser.
+A `systemctl` fixture supplies timer state after the initial no-manager case. The tests do not claim a working systemd timer from this fixture. The named `clamonacc` process is a copied `sleep` executable. The scenario checks that `antimalware_realtime` reads `unknown` with that process and without it, because Linux cannot prove on-access scanning. Journal fixtures prove marker parsing, warning handling, and dispatch. They do not prove a real on-access detection. Browser fixtures supply standard package and profile paths. They do not launch a browser.
 
 All runtime containers use `--rm`. Build cache and test images remain available for another run. No existing Docker container is changed.
 

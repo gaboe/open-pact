@@ -358,79 +358,159 @@ const REMEDIATOR_PREFIX: &str =
     "/Library/Apple/System/Library/CoreServices/XProtect.app/Contents/MacOS/XProtectRemediator";
 const LOG: &str = "/usr/bin/log";
 const LOG_TIMEOUT: Duration = Duration::from_secs(10);
+/// `log show` reads a `--end` time without an offset in the time zone of its own process, so the
+/// command runs in UTC and the time does not depend on the Mac.
+const LOG_ENV: [(&str, &str); 1] = [("TZ", "UTC")];
 
 struct RemediatorEvent {
     time: OffsetDateTime,
     status: String,
 }
 
-/// The most stdout that one `log show` read may produce. A seven day read is about 40 KB, so a
-/// larger stream is not the Remediator log that this check expects.
+/// The most stdout that one `log show` read of the Remediator events may produce. A seven day read
+/// is about 40 KB, so a larger stream is not the Remediator log that this check expects.
 const LOG_MAX_STDOUT: usize = 16 << 20;
+
+/// What one `log show` run gave: its stdout, and whether the run was stopped after the limit.
+struct LogRead {
+    text: String,
+    cut: bool,
+}
+
+/// The reads of a fixture as `(stdout, cut)`, and how many were taken.
+#[cfg(test)]
+type FixtureReads = (Vec<(String, bool)>, usize);
 
 #[cfg(test)]
 thread_local! {
-    /// The stdout that stands in for `log show` in a test that runs the registered check.
-    static LOG_FIXTURE: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+    /// The reads that stand in for `log show` in a test that runs the registered check, and how many
+    /// were taken. The last read repeats.
+    static LOG_FIXTURE: std::cell::RefCell<Option<FixtureReads>> =
+        const { std::cell::RefCell::new(None) };
 }
 
-/// Runs `check` with `text` as the stdout of `log show`, in place of the real command.
+/// Runs `check` with `text` as the complete stdout of every `log show`, in place of the real command.
 #[cfg(test)]
 pub(super) fn with_log_fixture<T>(text: &str, check: impl FnOnce() -> T) -> T {
-    LOG_FIXTURE.with(|fixture| *fixture.borrow_mut() = Some(text.to_owned()));
+    with_log_fixtures(&[(text, false)], check)
+}
+
+/// Runs `check` with one read per `log show` call, in order, as `(stdout, cut)`.
+#[cfg(test)]
+pub(super) fn with_log_fixtures<T>(reads: &[(&str, bool)], check: impl FnOnce() -> T) -> T {
+    let reads = reads
+        .iter()
+        .map(|(text, cut)| ((*text).to_owned(), *cut))
+        .collect();
+    LOG_FIXTURE.with(|fixture| *fixture.borrow_mut() = Some((reads, 0)));
     let value = check();
     LOG_FIXTURE.with(|fixture| *fixture.borrow_mut() = None);
     value
 }
 
-/// The Remediator events of the last 7 days. None when `log show` fails, times out, prints too
-/// much, or does not end with a complete stream.
-fn remediator_events() -> Option<Vec<RemediatorEvent>> {
+/// Runs `log` with `args`. None when the command fails, times out, prints text that is not UTF-8, or
+/// prints anything on stderr (see `accepted`). A run that this check stopped on purpose after
+/// `max_stdout` bytes (`may_cut`) is a read with `cut` set.
+fn read_log(args: &[&str], max_stdout: usize, may_cut: bool) -> Option<LogRead> {
     #[cfg(test)]
-    if let Some(text) = LOG_FIXTURE.with(|fixture| fixture.borrow().clone()) {
-        return parse_remediator_events(&text);
+    if let Some(read) = LOG_FIXTURE.with(|fixture| {
+        fixture.borrow_mut().as_mut().map(|(reads, taken)| {
+            let read = reads[(*taken).min(reads.len() - 1)].clone();
+            *taken += 1;
+            read
+        })
+    }) {
+        return Some(LogRead {
+            text: read.0,
+            cut: read.1,
+        });
     }
-    let ran = super::exec::run_stdout_with_limit(
+    accepted(super::exec::run_limited(
         LOG,
+        args,
+        &LOG_ENV,
+        LOG_TIMEOUT,
+        max_stdout,
+        may_cut,
+    )?)
+}
+
+/// The read of a run that succeeded or was stopped on purpose and printed nothing at all on stderr,
+/// because a warning there can mean that the output is incomplete.
+fn accepted(ran: super::exec::Limited) -> Option<LogRead> {
+    if !(ran.success || ran.cut) || !ran.stderr.is_empty() {
+        return None;
+    }
+    Some(LogRead {
+        text: ran.stdout,
+        cut: ran.cut,
+    })
+}
+
+/// The Remediator events of the last 7 days. None when `log show` fails, times out, prints too
+/// much or anything on stderr, or does not end with a complete stream. `--loss` makes `log show`
+/// print a record for events that it lost, and `--info --debug` show the levels that it hides.
+fn remediator_events() -> Option<Vec<RemediatorEvent>> {
+    let read = read_log(
         &[
             "show",
             "--style",
             "ndjson",
+            "--info",
+            "--debug",
+            "--loss",
             "--last",
             "7d",
             "--predicate",
             XPROTECT_LOG_PREDICATE,
         ],
-        LOG_TIMEOUT,
         LOG_MAX_STDOUT,
+        false,
     )?;
-    if !ran.success {
+    if read.cut {
         return None;
     }
-    parse_remediator_events(&ran.text)
+    parse_remediator_events(&read.text)
 }
 
-/// Parses the stdout of `log show --style ndjson`: one record per line, then the trailer
-/// `{"count":N,"finished":1}`, where N is the number of records. None unless the last line is that
-/// trailer with the right count, because only a complete stream shows that no record is missing.
-/// None when any record cannot be read: a line that is not JSON, a record without a string
-/// `processImagePath`, or a Remediator event whose status or time does not parse. A record of
-/// another process with a string path is skipped.
-fn parse_remediator_events(text: &str) -> Option<Vec<RemediatorEvent>> {
+/// The records of `log show --style ndjson`: one JSON object with an `eventType` per line. A read
+/// that was not `cut` ends with the trailer `{"count":N,"finished":1}`, where N is the number of
+/// records. None for a line that is not such an object, and for a trailer that is missing, comes
+/// before the end or counts wrong, because only a complete stream shows that no record is missing.
+fn log_records(text: &str, cut: bool) -> Option<Vec<Value>> {
     let mut lines = text
         .lines()
         .map(str::trim)
         .filter(|line| !line.is_empty())
         .collect::<Vec<_>>();
-    let trailer = serde_json::from_str::<Value>(lines.pop()?).ok()?;
-    if trailer.get("finished").and_then(Value::as_i64) != Some(1)
-        || trailer.get("count").and_then(Value::as_u64) != Some(lines.len() as u64)
-    {
-        return None;
+    if !cut {
+        let trailer = serde_json::from_str::<Value>(lines.pop()?).ok()?;
+        if trailer.get("finished").and_then(Value::as_i64) != Some(1)
+            || trailer.get("count").and_then(Value::as_u64) != Some(lines.len() as u64)
+        {
+            return None;
+        }
     }
+    lines
+        .into_iter()
+        .map(|line| {
+            let record = serde_json::from_str::<Value>(line).ok()?;
+            record.get("eventType")?.as_str()?;
+            Some(record)
+        })
+        .collect()
+}
+
+/// Parses the stdout of the complete Remediator read (see `log_records`). None when any record
+/// cannot be read: a record that is not a `logEvent` (a record of lost events is one), one without a
+/// string `processImagePath`, or a Remediator event whose status or time does not parse. A record of
+/// another process with a string path is skipped.
+fn parse_remediator_events(text: &str) -> Option<Vec<RemediatorEvent>> {
     let mut events = Vec::new();
-    for line in lines {
-        let value = serde_json::from_str::<Value>(line).ok()?;
+    for value in log_records(text, false)? {
+        if value.get("eventType").and_then(Value::as_str) != Some("logEvent") {
+            return None;
+        }
         let path = value.get("processImagePath")?.as_str()?;
         if !path.starts_with(REMEDIATOR_PREFIX) {
             continue;
@@ -461,17 +541,6 @@ fn parse_log_time(text: &str) -> Option<OffsetDateTime> {
     open_pact_core::timestamp::parse_rfc3339(&iso)
 }
 
-/// 0 when there is at least one event and every event is clean. A canceled run is clean, because it
-/// found nothing. Any other status, and an empty log, read unknown.
-fn threats_value(events: &[RemediatorEvent]) -> ControlValue {
-    let clean = |status: &str| matches!(status, "Success" | "NoThreatDetected" | "PluginCanceled");
-    if !events.is_empty() && events.iter().all(|event| clean(&event.status)) {
-        0.into()
-    } else {
-        "unknown".into()
-    }
-}
-
 /// Whole days since the newest Remediator run that was not canceled. A status that is not known
 /// to be a finished run, a future time, or no such run reads unknown.
 fn scan_age_value(events: &[RemediatorEvent], now: OffsetDateTime) -> ControlValue {
@@ -491,8 +560,99 @@ fn scan_age_value(events: &[RemediatorEvent], now: OffsetDateTime) -> ControlVal
     }
 }
 
-pub fn antimalware_active_threats() -> ControlValue {
-    remediator_events().map_or_else(|| "unknown".into(), |events| threats_value(&events))
+/// The most stdout that a read of the oldest log records keeps. `log show` prints the oldest
+/// records first, about 1 KB each, so this holds some hundred of them.
+const OLDEST_READ_MAX: usize = 256 << 10;
+
+/// A read of the unified log from before its first record. A full read takes minutes, but the first
+/// records come in about a second, so the read without `end` stops after `OLDEST_READ_MAX` bytes and
+/// gives only a candidate. The read with an `end` must be complete: a stop would hide the records
+/// that it did not show. `--info --debug` show the levels that `log show` hides, and a record at one
+/// of them can be the oldest. `log stats --overview` also reports the start of the log, but it took
+/// 170 s on a Mac with 22 days of log, and its start is the time sync record, 3 days before the
+/// first log record.
+fn read_oldest_log(end: Option<&str>) -> Option<LogRead> {
+    let mut args = vec![
+        "show",
+        "--style",
+        "ndjson",
+        "--info",
+        "--debug",
+        "--loss",
+        "--start",
+        "2016-01-01",
+    ];
+    if let Some(end) = end {
+        args.extend(["--end", end]);
+    }
+    read_log(&args, OLDEST_READ_MAX, end.is_none())
+}
+
+/// The oldest `logEvent` of a read: `Some(None)` for a read with none, and None for a read that
+/// cannot be trusted: a line that is not a record, a `logEvent` with no readable time or a time in
+/// the future, a record that is neither a `logEvent` nor a time sync record, or a read that is not
+/// complete (see `log_records`). Time sync records are not log records and are skipped.
+fn oldest_log_event(read: &LogRead, now: OffsetDateTime) -> Option<Option<OffsetDateTime>> {
+    let mut oldest = None;
+    for record in log_records(&read.text, read.cut)? {
+        match record.get("eventType").and_then(Value::as_str)? {
+            "logEvent" => {
+                let time = parse_log_time(record.get("timestamp")?.as_str()?)?;
+                if time > now {
+                    return None;
+                }
+                oldest = Some(oldest.map_or(time, |oldest: OffsetDateTime| oldest.min(time)));
+            }
+            "timesyncEvent" => {}
+            _ => return None,
+        }
+    }
+    Some(oldest)
+}
+
+/// `--end` for a read that covers the whole second of `time`: the start of the next second, in UTC
+/// with an explicit `+0000` offset.
+fn log_end_after(time: OffsetDateTime) -> String {
+    let whole = time - time::Duration::nanoseconds(i64::from(time.nanosecond()));
+    let end = (whole + time::Duration::seconds(1)).to_offset(time::UtcOffset::UTC);
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}+0000",
+        end.year(),
+        u8::from(end.month()),
+        end.day(),
+        end.hour(),
+        end.minute(),
+        end.second()
+    )
+}
+
+/// Whole days since the oldest log record. The first read gives only a candidate: the first
+/// `log show` records, which the manual does not promise to be the oldest. A second read, which
+/// ends after the whole second of the candidate, must be complete (not cut), still show the
+/// candidate, and show no log record earlier than it. `log show` ends a read at the chunk of the
+/// log that holds the time, so the second read can still hold records after the candidate. A failed
+/// or warning read, a cut confirming read, or any record that cannot be trusted in either read,
+/// reads unknown.
+fn oldest_record_age(
+    mut read: impl FnMut(Option<&str>) -> Option<LogRead>,
+    now: OffsetDateTime,
+) -> ControlValue {
+    let Some(Some(candidate)) = read(None).and_then(|first| oldest_log_event(&first, now)) else {
+        return "unknown".into();
+    };
+    let confirmed = read(Some(&log_end_after(candidate)))
+        .filter(|second| !second.cut)
+        .and_then(|second| oldest_log_event(&second, now))
+        == Some(Some(candidate));
+    if confirmed {
+        bounded_age((now - candidate).whole_days(), i32::MAX)
+    } else {
+        "unknown".into()
+    }
+}
+
+pub fn log_oldest_record_days() -> ControlValue {
+    oldest_record_age(read_oldest_log, OffsetDateTime::now_utc())
 }
 
 pub fn antimalware_full_scan_age_days() -> ControlValue {
@@ -789,7 +949,7 @@ mod xprotect_log {
 
     fn message_event(time: &str, message: &str, process: &str) -> String {
         format!(
-            r#"{{"processImagePath":"{process}","timestamp":"{time}","eventMessage":"{message}"}}"#
+            r#"{{"eventType":"logEvent","processImagePath":"{process}","timestamp":"{time}","eventMessage":"{message}"}}"#
         )
     }
 
@@ -804,45 +964,29 @@ mod xprotect_log {
         open_pact_core::timestamp::parse_rfc3339("2026-11-23T14:00:00+01:00").unwrap()
     }
 
-    fn both(text: &str) -> (ControlValue, ControlValue) {
-        match parse_remediator_events(text) {
-            Some(events) => (threats_value(&events), scan_age_value(&events, now())),
-            None => ("unknown".into(), "unknown".into()),
-        }
+    fn scan(text: &str) -> ControlValue {
+        parse_remediator_events(text)
+            .map_or_else(|| "unknown".into(), |events| scan_age_value(&events, now()))
     }
 
-    fn assert_both_unknown(text: &str) {
-        assert_eq!(both(text), ("unknown".into(), "unknown".into()), "{text}");
+    fn assert_unknown(text: &str) {
+        assert_eq!(scan(text), "unknown", "{text}");
     }
 
     #[test]
-    fn clean_runs_read_zero_threats_and_a_fresh_scan() {
+    fn clean_runs_read_a_fresh_scan() {
         let text = lines(&[
             event("2026-11-22 19:43:04.306145+0100", "NoThreatDetected", SNOW),
             event("2026-11-23 02:21:43.239896+0100", "Success", SNOW),
             event("2026-11-23 02:21:44.000001+0100", "PluginCanceled", SNOW),
         ]);
-        let events = parse_remediator_events(&text).unwrap();
-        assert_eq!(threats_value(&events), ControlValue::Integer(0));
-        assert_eq!(scan_age_value(&events, now()), ControlValue::Integer(0));
+        assert_eq!(scan(&text), ControlValue::Integer(0));
     }
 
     #[test]
-    fn only_canceled_runs_are_clean_but_have_no_scan() {
+    fn only_canceled_runs_prove_no_scan_so_it_reads_unknown() {
         let text = lines(&[event(TIME, "PluginCanceled", SNOW)]);
-        let events = parse_remediator_events(&text).unwrap();
-        assert_eq!(threats_value(&events), ControlValue::Integer(0));
-        assert_eq!(scan_age_value(&events, now()), "unknown");
-    }
-
-    #[test]
-    fn a_status_that_is_not_clean_reads_unknown() {
-        let text = lines(&[
-            event(TIME, "NoThreatDetected", SNOW),
-            event("2026-11-23 02:22:43.239896+0100", "ThreatDetected", SNOW),
-        ]);
-        let events = parse_remediator_events(&text).unwrap();
-        assert_eq!(threats_value(&events), "unknown");
+        assert_eq!(scan(&text), "unknown");
     }
 
     #[test]
@@ -857,7 +1001,7 @@ mod xprotect_log {
         ]);
         let events = parse_remediator_events(&text).unwrap();
         assert_eq!(events.len(), 1);
-        assert_eq!(threats_value(&events), ControlValue::Integer(0));
+        assert_eq!(scan_age_value(&events, now()), ControlValue::Integer(0));
     }
 
     #[test]
@@ -866,65 +1010,66 @@ mod xprotect_log {
             event(TIME, "NoThreatDetected", SNOW),
             message_event("not a time", "<private>", "/usr/libexec/other"),
         ]);
-        assert_eq!(both(&text).0, ControlValue::Integer(0));
+        assert_eq!(scan(&text), ControlValue::Integer(0));
     }
 
     #[test]
     fn an_empty_log_reads_unknown() {
         let events = parse_remediator_events(&lines(&[])).unwrap();
         assert!(events.is_empty());
-        assert_eq!(threats_value(&events), "unknown");
         assert_eq!(scan_age_value(&events, now()), "unknown");
     }
 
     #[test]
-    fn a_malformed_line_makes_both_unknown() {
+    fn a_malformed_line_reads_unknown() {
         let clean = event(TIME, "NoThreatDetected", SNOW);
         let truncated = &clean[..clean.len() / 2];
-        assert_both_unknown(&format!(
+        assert_unknown(&format!(
             "{clean}\n{truncated}\n{{\"count\":2,\"finished\":1}}"
         ));
-        assert_both_unknown(&format!(
+        assert_unknown(&format!(
             "{clean}\nnot json\n{{\"count\":2,\"finished\":1}}"
         ));
     }
 
     #[test]
-    fn a_record_without_a_string_path_makes_both_unknown() {
+    fn a_record_without_a_string_path_reads_unknown() {
         let clean = event(TIME, "NoThreatDetected", SNOW);
         for other in [
-            r#"{"processImagePath":null,"timestamp":"2026-11-23 02:21:43.239896+0100"}"#,
-            r#"{"processImagePath":7,"timestamp":"2026-11-23 02:21:43.239896+0100"}"#,
-            r#"{"timestamp":"2026-11-23 02:21:43.239896+0100"}"#,
+            r#"{"eventType":"logEvent","processImagePath":null,"timestamp":"2026-11-23 02:21:43.239896+0100"}"#,
+            r#"{"eventType":"logEvent","processImagePath":7,"timestamp":"2026-11-23 02:21:43.239896+0100"}"#,
+            r#"{"eventType":"logEvent","timestamp":"2026-11-23 02:21:43.239896+0100"}"#,
             "[]",
         ] {
-            assert_both_unknown(&format!("{clean}\n{other}\n{{\"count\":2,\"finished\":1}}"));
+            assert_unknown(&format!("{clean}\n{other}\n{{\"count\":2,\"finished\":1}}"));
         }
     }
 
     #[test]
-    fn a_remediator_event_with_an_unparsed_status_makes_both_unknown() {
+    fn a_remediator_event_with_an_unparsed_status_reads_unknown() {
         for message in [
             "<private>",
             r#"{\"status_message\":\"UnrecognizedStatus\"}"#,
             r#"{\"status_message\":7}"#,
             r#"{\"status_code\":20}"#,
         ] {
-            assert_both_unknown(&lines(&[message_event(TIME, message, SNOW)]));
+            assert_unknown(&lines(&[message_event(TIME, message, SNOW)]));
         }
-        let no_message = format!(r#"{{"processImagePath":"{SNOW}","timestamp":"{TIME}"}}"#);
-        assert_both_unknown(&lines(&[no_message]));
+        let no_message = format!(
+            r#"{{"eventType":"logEvent","processImagePath":"{SNOW}","timestamp":"{TIME}"}}"#
+        );
+        assert_unknown(&lines(&[no_message]));
     }
 
     #[test]
-    fn a_remediator_event_with_an_unparsed_time_makes_both_unknown() {
+    fn a_remediator_event_with_an_unparsed_time_reads_unknown() {
         for time in ["bad", "2026-11-23 02:21:43.239896"] {
-            assert_both_unknown(&lines(&[event(time, "NoThreatDetected", SNOW)]));
+            assert_unknown(&lines(&[event(time, "NoThreatDetected", SNOW)]));
         }
         let no_time = format!(
-            r#"{{"processImagePath":"{SNOW}","eventMessage":"{{\"status_message\":\"NoThreatDetected\"}}"}}"#
+            r#"{{"eventType":"logEvent","processImagePath":"{SNOW}","eventMessage":"{{\"status_message\":\"NoThreatDetected\"}}"}}"#
         );
-        assert_both_unknown(&lines(&[no_time]));
+        assert_unknown(&lines(&[no_time]));
     }
 
     #[test]
@@ -934,10 +1079,10 @@ mod xprotect_log {
         assert!(parse_remediator_events("").is_none());
         assert!(parse_remediator_events("\n\n").is_none());
         // A trailer that is not the last line does not complete the read.
-        assert_both_unknown(&format!("{{\"count\":1,\"finished\":1}}\n{clean}"));
-        assert_both_unknown(&format!("{clean}\n{{\"count\":1,\"finished\":1}}\n{clean}"));
+        assert_unknown(&format!("{{\"count\":1,\"finished\":1}}\n{clean}"));
+        assert_unknown(&format!("{clean}\n{{\"count\":1,\"finished\":1}}\n{clean}"));
         // A trailer that says the read is not finished does not complete it.
-        assert_both_unknown(&format!("{clean}\n{{\"count\":1,\"finished\":0}}"));
+        assert_unknown(&format!("{clean}\n{{\"count\":1,\"finished\":0}}"));
     }
 
     #[test]
@@ -949,15 +1094,24 @@ mod xprotect_log {
             r#"{"finished":1}"#,
             r#"{"count":"1","finished":1}"#,
         ] {
-            assert_both_unknown(&format!("{clean}\n{trailer}"));
+            assert_unknown(&format!("{clean}\n{trailer}"));
         }
-        let ok = parse_remediator_events(&format!("{clean}\n{{\"count\":1,\"finished\":1}}\n\n"));
-        assert_eq!(both_of(ok).0, ControlValue::Integer(0));
+        assert_eq!(
+            scan(&format!("{clean}\n{{\"count\":1,\"finished\":1}}\n\n")),
+            ControlValue::Integer(0)
+        );
     }
 
-    fn both_of(events: Option<Vec<RemediatorEvent>>) -> (ControlValue, ControlValue) {
-        let events = events.unwrap();
-        (threats_value(&events), scan_age_value(&events, now()))
+    #[test]
+    fn a_record_of_lost_events_or_of_any_other_type_reads_unknown() {
+        let clean = event(TIME, "NoThreatDetected", SNOW);
+        for other in [
+            r#"{"eventType":"lossEvent","timestamp":"2026-11-23 02:21:43.239896+0100","eventMessage":"lost"}"#,
+            r#"{"eventType":"timesyncEvent","timestamp":"2026-11-23 02:21:43.239896+0100"}"#,
+            r#"{"eventType":7,"timestamp":"2026-11-23 02:21:43.239896+0100"}"#,
+        ] {
+            assert_unknown(&format!("{clean}\n{other}\n{{\"count\":2,\"finished\":1}}"));
+        }
     }
 
     #[test]
@@ -981,6 +1135,224 @@ mod xprotect_log {
         )]);
         let events = parse_remediator_events(&text).unwrap();
         assert_eq!(scan_age_value(&events, now()), "unknown");
+    }
+
+    fn sync(time: &str) -> String {
+        format!(r#"{{"eventType":"timesyncEvent","timestamp":"{time}"}}"#)
+    }
+
+    fn record(time: &str) -> String {
+        format!(
+            r#"{{"eventType":"logEvent","timestamp":"{time}","processImagePath":"/fictional/daemon"}}"#
+        )
+    }
+
+    /// A complete read: the records, then the trailer that counts them.
+    fn complete(records: &[String]) -> Option<LogRead> {
+        Some(LogRead {
+            text: lines(records),
+            cut: false,
+        })
+    }
+
+    /// A read that was stopped after the limit: whole lines, and no trailer.
+    fn stopped(records: &[String]) -> Option<LogRead> {
+        Some(LogRead {
+            text: format!("{}\n", records.join("\n")),
+            cut: true,
+        })
+    }
+
+    /// The age from the two reads, in order, and the `--end` that the second one was asked for.
+    fn oldest(first: Option<LogRead>, second: Option<LogRead>) -> (ControlValue, Option<String>) {
+        let mut reads = [first, second].into_iter();
+        let mut asked = None;
+        let value = oldest_record_age(
+            |end| {
+                if end.is_some() {
+                    asked = end.map(str::to_owned);
+                }
+                reads.next().flatten()
+            },
+            now(),
+        );
+        (value, asked)
+    }
+
+    const FIRST: &str = "2026-11-13 06:39:05.457080+0000";
+
+    #[test]
+    fn the_oldest_log_record_gives_whole_days_after_a_second_read_finds_nothing_older() {
+        // The time sync record is 5 days older than the first log record and does not count.
+        let first = [
+            sync("2026-11-08 16:30:00.661346+0000"),
+            record(FIRST),
+            record("2026-11-13 06:39:06.000000+0000"),
+            record("2026-11-14 09:00:00.000000+0000"),
+        ];
+        // The second read ends before the candidate. `log show` keeps the whole chunk of the log
+        // that holds that time, so it can hold the candidate itself and later records.
+        let second = [sync("2026-11-08 16:30:00.661346+0000"), record(FIRST)];
+        let (value, asked) = oldest(stopped(&first), complete(&second));
+        assert_eq!(value, ControlValue::Integer(10));
+        // The read ends after the whole second of the candidate, with an explicit offset.
+        assert_eq!(asked.as_deref(), Some("2026-11-13 06:39:06+0000"));
+        // A complete read of a short log.
+        assert_eq!(
+            oldest(complete(&first), complete(&second)).0,
+            ControlValue::Integer(10)
+        );
+    }
+
+    #[test]
+    fn a_confirming_read_that_was_cut_makes_the_age_unknown() {
+        let first = [record(FIRST)];
+        let second = [record(FIRST)];
+        assert_eq!(oldest(stopped(&first), stopped(&second)).0, "unknown");
+    }
+
+    #[test]
+    fn a_confirming_read_must_still_contain_the_candidate() {
+        let first = [record(FIRST)];
+        let only_sync = [sync("2026-11-08 16:30:00.661346+0000")];
+        let later = [record("2026-11-13 06:39:06.000000+0000")];
+        for second in [&only_sync[..], &later[..], &[][..]] {
+            assert_eq!(
+                oldest(stopped(&first), complete(second)).0,
+                "unknown",
+                "{second:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_record_earlier_in_the_same_second_as_the_candidate_makes_the_age_unknown() {
+        let first = [record(FIRST)];
+        let same_second = [record("2026-11-13 06:39:05.000001+0000"), record(FIRST)];
+        assert_eq!(oldest(stopped(&first), complete(&same_second)).0, "unknown");
+    }
+
+    #[test]
+    fn an_older_record_in_the_second_read_makes_the_age_unknown() {
+        let first = [record(FIRST)];
+        let older = [record("2026-11-12 06:39:05.000000+0000"), record(FIRST)];
+        assert_eq!(oldest(stopped(&first), complete(&older)).0, "unknown");
+    }
+
+    #[test]
+    fn the_second_read_must_succeed() {
+        let first = [record(FIRST)];
+        assert_eq!(oldest(stopped(&first), None).0, "unknown");
+        assert_eq!(oldest(None, complete(&first)).0, "unknown");
+        let bad = [record(FIRST), record("bad")];
+        assert_eq!(oldest(stopped(&first), complete(&bad)).0, "unknown");
+    }
+
+    #[test]
+    fn a_record_that_cannot_be_trusted_makes_the_first_read_unknown() {
+        let good = record(FIRST);
+        let future = record("2026-11-24 13:00:00.000000+0100");
+        for records in [
+            vec![],
+            vec![sync("2026-11-08 16:30:00.661346+0000")],
+            vec![good.clone(), "not json".into()],
+            vec![good.clone(), "[]".into()],
+            vec![
+                good.clone(),
+                r#"{"timestamp":"2026-11-13 06:39:05.457080+0000"}"#.into(),
+            ],
+            vec![good.clone(), r#"{"eventType":"logEvent"}"#.into()],
+            vec![good.clone(), record("bad")],
+            vec![
+                good.clone(),
+                r#"{"eventType":"lossEvent","timestamp":"2026-11-13 06:39:06.000000+0000"}"#.into(),
+            ],
+            // A record in the future is no record, even when it is not the oldest.
+            vec![good.clone(), future.clone()],
+            vec![future],
+        ] {
+            assert_eq!(
+                oldest(stopped(&records), stopped(std::slice::from_ref(&good))).0,
+                "unknown",
+                "{records:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_read_that_was_not_stopped_must_be_complete() {
+        let good = record(FIRST);
+        for text in [
+            good.clone(),
+            format!("{good}\n{{\"count\":2,\"finished\":1}}"),
+            format!("{good}\n{{\"count\":1,\"finished\":0}}"),
+            format!("{{\"count\":1,\"finished\":1}}\n{good}"),
+        ] {
+            let first = Some(LogRead { text, cut: false });
+            assert_eq!(
+                oldest(first, stopped(std::slice::from_ref(&good))).0,
+                "unknown"
+            );
+        }
+    }
+
+    #[test]
+    fn the_end_of_the_second_read_is_the_next_whole_second_after_the_candidate_in_utc() {
+        let at = |text: &str| log_end_after(parse_log_time(text).unwrap());
+        assert_eq!(
+            at("2026-11-13 07:39:05.457080+0100"),
+            "2026-11-13 06:39:06+0000"
+        );
+        assert_eq!(
+            at("2026-11-13 23:59:59.999999+0000"),
+            "2026-11-14 00:00:00+0000"
+        );
+        assert_eq!(
+            at("2026-11-13 00:00:00.000000+0000"),
+            "2026-11-13 00:00:01+0000"
+        );
+    }
+
+    #[test]
+    fn a_read_with_text_on_stderr_is_refused_even_when_it_is_only_blank() {
+        let ran = |stderr: &str, success: bool, cut: bool| super::super::exec::Limited {
+            success,
+            cut,
+            stdout: "{}\n".into(),
+            stderr: stderr.into(),
+        };
+        assert!(accepted(ran("", true, false)).is_some());
+        assert!(accepted(ran("", false, true)).is_some_and(|read| read.cut));
+        assert!(accepted(ran("\n", true, false)).is_none());
+        assert!(accepted(ran(" ", false, true)).is_none());
+        assert!(accepted(ran("", false, false)).is_none());
+    }
+
+    #[test]
+    #[ignore]
+    fn print_the_log_reads_of_this_mac() {
+        let timed = |name: &str, run: &dyn Fn() -> Option<LogRead>| {
+            let started = std::time::Instant::now();
+            let read = run();
+            println!(
+                "{name}: elapsed {:?}, read {}",
+                started.elapsed(),
+                read.map_or("none".to_owned(), |read| format!(
+                    "{} bytes, cut {}",
+                    read.text.len(),
+                    read.cut
+                ))
+            );
+        };
+        timed("oldest log read", &|| read_oldest_log(None));
+        timed("confirming read", &|| {
+            let first = read_oldest_log(None)?;
+            let candidate = oldest_log_event(&first, OffsetDateTime::now_utc())??;
+            read_oldest_log(Some(&log_end_after(candidate)))
+        });
+        let started = std::time::Instant::now();
+        println!("log_oldest_record_days = {:?}", log_oldest_record_days());
+        println!("elapsed {:?}", started.elapsed());
     }
 
     #[test]

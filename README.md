@@ -431,8 +431,8 @@ All checks are read-only. macOS and Linux checks run as the device owner. Window
 | Control | macOS | Linux |
 | --- | --- | --- |
 | `os_auto_updates` | `AutomaticCheckEnabled`, `ConfigDataInstall` and `CriticalUpdateInstall` all enabled | Enabled and active apt or dnf timer with automatic installation configured |
-| `antimalware_realtime` | XProtect present, registered and enabled | Running `clamonacc` process |
-| `antimalware_active_threats` | `@1`: `n/a`. `@2`: `0` when there is at least one XProtect Remediator event in the last 7 days and every event is clean; an empty log or an unreadable part is `unknown` | `unknown` |
+| `antimalware_realtime` | XProtect present, registered and enabled | `unknown`; Linux cannot prove on-access scanning |
+| `antimalware_active_threats` | `@1`: `n/a`. `@2`: `unknown`, because XProtect keeps no inventory of the threats that are active now | `unknown` |
 | `work_account` | Current account membership in `admin` | Current account membership in `sudo` or `wheel` |
 | `uptime_days` | Whole days since `kern.boottime` | Whole days from `/proc/uptime` |
 | `password_min_length` | Largest length rule in `pwpolicy getaccountpolicies`; `none` without a rule | `minlen` from `pwquality.conf` and its drop-in files; `none` without one |
@@ -441,7 +441,7 @@ All checks are read-only. macOS and Linux checks run as the device owner. Window
 | `antimalware_signature_age_days` | Whole days since the receipt for the installed XProtect definitions version | Age of the daily ClamAV CVD or CLD embedded timestamp in standard database directories |
 | `antimalware_full_scan_age_days` | `@1`: `n/a`. `@2`: whole days since the last XProtect Remediator scan that was not canceled, not a full-device scan | `unknown`, no reliable clamscan full-scan record |
 | `web_protection` | Chrome, Edge, Brave and Firefox profiles and readable managed policies. Safari is not checked because its settings need Full Disk Access. | `unknown` |
-| `log_oldest_record_days` | `n/a`, unified log retention is size-based | Age of the oldest readable system journal entry; permission warnings mean `unknown` |
+| `log_oldest_record_days` | `@1`: `n/a`. `@2`: whole days since the oldest unified log record, read with `log show` and confirmed by a complete second read; `unknown` when it cannot be read | Age of the oldest readable system journal entry; permission warnings mean `unknown` |
 | `process_audit`, `powershell_logging` | `n/a` | `n/a` |
 | `remote_wipe` | Activation Lock state; remote erase requires the Mac to be online | `n/a` |
 | `log_cleared` | `n/a` | `n/a` |

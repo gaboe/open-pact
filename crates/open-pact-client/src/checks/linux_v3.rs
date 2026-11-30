@@ -176,28 +176,6 @@ fn parse_update_units(states: &[Option<String>]) -> ControlValue {
     }
     if unknown { "unknown" } else { "off" }.into()
 }
-pub fn antimalware_realtime() -> ControlValue {
-    super::exec::capture("pgrep", &["-x", "clamonacc"], super::exec::TIMEOUT)
-        .ok()
-        .filter(|r| !r.timed_out && r.stderr.is_empty())
-        .map_or_else(
-            || "unknown".into(),
-            |r| parse_on_access(r.status.and_then(|s| s.code()), &r.stdout),
-        )
-}
-fn parse_on_access(code: Option<i32>, text: &str) -> ControlValue {
-    match code {
-        Some(0)
-            if !text.trim().is_empty()
-                && text.split_whitespace().all(|p| p.parse::<u32>().is_ok()) =>
-        {
-            "on"
-        }
-        Some(1) if text.trim().is_empty() => "off",
-        _ => "unknown",
-    }
-    .into()
-}
 pub fn work_account() -> ControlValue {
     let Ok(output) = super::exec::capture(
         "getent",
@@ -577,14 +555,6 @@ mod v31_tests {
         );
         assert!(parse_admin_gids("project sudo:x:12345:").is_none());
         assert!(parse_admin_gids("sudo:x:bad:").is_none());
-    }
-    #[test]
-    fn on_access_process_fixtures() {
-        assert_eq!(parse_on_access(Some(0), "123\n"), "on");
-        assert_eq!(parse_on_access(Some(1), ""), "off");
-        for (code, text) in [(Some(2), ""), (None, ""), (Some(0), "bad")] {
-            assert_eq!(parse_on_access(code, text), "unknown");
-        }
     }
     #[test]
     fn account_and_uptime_fixtures() {

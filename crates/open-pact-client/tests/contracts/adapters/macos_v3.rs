@@ -27,6 +27,25 @@ pub(crate) fn run(id: &str, case: &Case) -> ControlValue {
                 "unknown".into()
             }
         }
+        // Version 2 only. The inputs are the stdout of the first and the second `log show` read, and
+        // flags in the third: "first-complete" gives the first read as a complete one, and
+        // "second-cut" gives the second read as one that was stopped after the limit. A null input
+        // is a read that fails.
+        "log_oldest_record_days" => {
+            let flags = case.text(2);
+            let read = |text: Option<&str>, cut: bool| {
+                text.map(|text| LogRead {
+                    text: text.to_owned(),
+                    cut,
+                })
+            };
+            let first = read(case.optional(0), !flags.contains("first-complete"));
+            let second = read(case.optional(1), flags.contains("second-cut"));
+            let mut reads = [first, second].into_iter();
+            oldest_record_age(|_| reads.next().flatten(), case.now())
+        }
+        // Version 2 only. XProtect keeps no inventory of current threats.
+        "antimalware_active_threats" => crate::checks::common::unknown(),
         _ => panic!("unsupported macOS V3 contract {id}"),
     }
 }

@@ -57,7 +57,7 @@ def shim(name, body):
 
 os.environ["PATH"] = "/tmp/linux-v31-tools:" + os.environ["PATH"]
 unknown = {key: "unknown" for key in ["password_set", "antimalware_active_threats", "antimalware_full_scan_age_days", "web_protection"]}
-check("container without systemd manager", {"os_auto_updates": "unknown", "antimalware_realtime": "off", **unknown})
+check("container without systemd manager", {"os_auto_updates": "unknown", "antimalware_realtime": "unknown", **unknown})
 command("useradd", "-m", "fictional-standard")
 command("useradd", "-m", "fictional-admin")
 command("runuser", "-u", "fictional-standard", "--", "open-pact-checks", "original_name_preserves_platform_lookup_for_all_script_formats", "--nocapture")
@@ -85,15 +85,16 @@ check("installation disabled in config", {"os_auto_updates": "off"})
 timer("inactive")
 check("inactive timer", {"os_auto_updates": "off"})
 
-# A named process verifies pgrep dispatch. This does not prove fanotify protection.
+# Linux cannot prove on-access scanning, so antimalware_realtime is unknown whether or not a process
+# named clamonacc runs. The named process is a copied sleep executable: it must not change the value.
 shutil.copy("/usr/bin/sleep", "/tmp/clamonacc")
 process = subprocess.Popen(["/tmp/clamonacc", "120"])
 try:
-    check("clamonacc process present", {"antimalware_realtime": "on"})
+    check("clamonacc process present", {"antimalware_realtime": "unknown"})
 finally:
     process.terminate()
     process.wait()
-check("clamonacc process absent", {"antimalware_realtime": "off"})
+check("clamonacc process absent", {"antimalware_realtime": "unknown"})
 
 entry = {"_COMM": "clamonacc", "MESSAGE": "/fictional/sample: Fictional.Test FOUND", "__REALTIME_TIMESTAMP": "1700000000123456"}
 shim("journalctl", "cat <<'ENTRY'\n" + json.dumps(entry) + "\nENTRY")

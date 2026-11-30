@@ -43,7 +43,7 @@ pub(super) fn run_status_with_timeout(
     timeout: Duration,
 ) -> Option<Ran> {
     let output = capture(program, args, timeout).ok()?;
-    if output.timed_out {
+    if output.timed_out || output.read_failed {
         return None;
     }
     Some(Ran {
@@ -52,22 +52,82 @@ pub(super) fn run_status_with_timeout(
     })
 }
 
-/// The stdout of a command that exited before the timeout, and printed at most `max_stdout` bytes.
-/// Stderr is not part of `text`. `None` when it cannot start, times out, or prints more.
+/// The most stderr that `run_limited` keeps. A command that prints more is stopped and read as a failure.
 #[cfg(any(target_os = "macos", test))]
-pub(super) fn run_stdout_with_limit(
+const STDERR_LIMIT: usize = 64 << 10;
+
+/// What `run_limited` read from a command whose stdout is capped.
+#[cfg(any(target_os = "macos", test))]
+pub(super) struct Limited {
+    /// The command exited with status 0. False for a command that this module stopped (`cut`).
+    pub success: bool,
+    /// This module stopped the command after the limit on purpose, or the command ended by itself
+    /// with status 0 after it printed more than the limit. `stdout` then holds the whole lines
+    /// before the limit. A command that ends by itself with an error is never a cut.
+    pub cut: bool,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+/// Runs `program` with `env` added, and keeps at most `max_stdout` bytes of its stdout. With
+/// `may_cut`, a command that prints more is stopped, and `cut` is set: the first lines of a long
+/// stream are enough for a caller that only needs the head. Without it, more output is `None`.
+/// `None` also when the command cannot start, times out (the deadline wins over the limit), prints
+/// bytes that are not UTF-8 in the part kept, prints more than `STDERR_LIMIT` on stderr, or leaves
+/// stderr open after it exits, because then the end of stderr was not seen. Stderr is returned apart
+/// from stdout, so that the caller can tell a warning from output.
+#[cfg(any(target_os = "macos", test))]
+pub(super) fn run_limited(
     program: &str,
     args: &[&str],
+    env: &[(&str, &str)],
     timeout: Duration,
     max_stdout: usize,
-) -> Option<Ran> {
-    let output = capture_limited(program, args, timeout, Some(max_stdout), POLL).ok()?;
-    if output.timed_out || output.stdout_overflowed || output.stdout_invalid_utf8 {
+    may_cut: bool,
+) -> Option<Limited> {
+    let limits = Limits {
+        stdout: Some(max_stdout),
+        stderr: Some(STDERR_LIMIT),
+    };
+    let output = capture_with(program, args, None, timeout, limits, POLL, env).ok()?;
+    if output.timed_out || output.stderr_overflowed || !output.stderr_complete || output.read_failed
+    {
         return None;
     }
-    Some(Ran {
+    if output.stdout_overflowed {
+        if !output.stopped_on_limit && !output.status?.success() {
+            // The command failed by itself. Its output over the limit does not make it a stop.
+            return Some(Limited {
+                success: false,
+                cut: false,
+                stdout: output.stdout,
+                stderr: output.stderr,
+            });
+        }
+        if !may_cut {
+            return None;
+        }
+        let end = output.stdout.rfind('\n')? + 1;
+        // The cut can fall inside a character of the last line, which is dropped. A byte that is not
+        // UTF-8 in a whole line is an error.
+        if output.stdout_valid_len < end {
+            return None;
+        }
+        return Some(Limited {
+            success: false,
+            cut: true,
+            stdout: output.stdout[..end].to_owned(),
+            stderr: output.stderr,
+        });
+    }
+    if output.stdout_invalid_utf8 {
+        return None;
+    }
+    Some(Limited {
         success: output.status?.success(),
-        text: output.stdout,
+        cut: false,
+        stdout: output.stdout,
+        stderr: output.stderr,
     })
 }
 
@@ -82,6 +142,27 @@ pub struct CapturedOutput {
     /// The child's stdout was not valid UTF-8. `stdout` then has U+FFFD in place of those bytes.
     #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
     pub stdout_invalid_utf8: bool,
+    /// The length of the part of the raw stdout that is valid UTF-8, from its start.
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    pub stdout_valid_len: usize,
+    /// The child printed more than the stderr limit. `stderr` then holds only the bytes before it.
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    pub stderr_overflowed: bool,
+    /// The stderr read ended: the pipe closed, or the limit stopped it. False when a process that
+    /// the child started keeps stderr open, so that the end of the stream was not seen.
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    pub stderr_complete: bool,
+    /// This module killed the child because a stream passed its limit. A child that ended by itself
+    /// before the kill is not a stop.
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    pub stopped_on_limit: bool,
+    /// A pipe read ended with an error, or a reader panicked. The output may then be cut anywhere,
+    /// so the run is a failure. A pipe that is still open after the grace period is not counted here.
+    #[cfg_attr(
+        not(any(target_os = "macos", target_os = "linux", test)),
+        allow(dead_code)
+    )]
+    pub read_failed: bool,
     #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
     pub elapsed: Duration,
     pub stdout: String,
@@ -120,11 +201,13 @@ fn default_search_path() -> std::ffi::OsString {
 fn spawn(
     program: impl AsRef<std::ffi::OsStr>,
     args: &[&str],
+    env: &[(&str, &str)],
     piped_stdin: bool,
 ) -> std::io::Result<std::process::Child> {
     Command::new(program)
         .args(args)
         .env("LC_ALL", "C")
+        .envs(env.iter().copied())
         .stdin(if piped_stdin {
             Stdio::piped()
         } else {
@@ -158,10 +241,29 @@ fn capture_input(
     input: Option<&[u8]>,
     timeout: Duration,
 ) -> std::io::Result<CapturedOutput> {
-    capture_with(program, args, input, timeout, None, POLL)
+    readable(capture_with(
+        program,
+        args,
+        input,
+        timeout,
+        Limits::default(),
+        POLL,
+        &[],
+    )?)
 }
 
-#[cfg(any(target_os = "macos", test))]
+/// A run whose pipe read failed may have lost output anywhere. A caller that takes the output as a
+/// whole gets an error here, not the partial text.
+fn readable(output: CapturedOutput) -> std::io::Result<CapturedOutput> {
+    if output.read_failed {
+        return Err(std::io::Error::other(
+            "a pipe read failed, so the output may be partial",
+        ));
+    }
+    Ok(output)
+}
+
+#[cfg(test)]
 fn capture_limited(
     program: &str,
     args: &[&str],
@@ -169,7 +271,32 @@ fn capture_limited(
     max_stdout: Option<usize>,
     poll: Duration,
 ) -> std::io::Result<CapturedOutput> {
-    capture_with(program, args, None, timeout, max_stdout, poll)
+    let limits = Limits {
+        stdout: max_stdout,
+        stderr: None,
+    };
+    capture_with(program, args, None, timeout, limits, poll, &[])
+}
+
+/// The most bytes that `capture_with` keeps from each stream. None is no limit.
+#[derive(Clone, Copy, Default)]
+struct Limits {
+    stdout: Option<usize>,
+    stderr: Option<usize>,
+}
+
+/// Whether this module killed the child: only a kill ends it with SIGKILL.
+fn killed(status: &ExitStatus) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        status.signal() == Some(libc::SIGKILL)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = status;
+        true
+    }
 }
 
 fn capture_with(
@@ -177,15 +304,16 @@ fn capture_with(
     args: &[&str],
     input: Option<&[u8]>,
     timeout: Duration,
-    max_stdout: Option<usize>,
+    limits: Limits,
     poll: Duration,
+    env: &[(&str, &str)],
 ) -> std::io::Result<CapturedOutput> {
     let start = Instant::now();
     #[cfg(unix)]
     if !program_exists(program, std::env::var_os("PATH").as_deref()) {
         return Err(std::io::ErrorKind::NotFound.into());
     }
-    let mut child = spawn(program, args, input.is_some())?;
+    let mut child = spawn(program, args, env, input.is_some())?;
     // A thread writes, so that a child that does not read cannot block the timeout below. The
     // write fails once the child exits or is killed, and the thread ends with it.
     if let (Some(input), Some(mut stdin)) = (input, child.stdin.take()) {
@@ -195,28 +323,39 @@ fn capture_with(
         });
     }
     let overflow = Arc::new(AtomicBool::new(false));
+    let stderr_overflow = Arc::new(AtomicBool::new(false));
     let readers = [
         child
             .stdout
             .take()
-            .map(|pipe| drain(pipe, max_stdout, Arc::clone(&overflow))),
+            .map(|pipe| drain(pipe, limits.stdout, Arc::clone(&overflow))),
         child
             .stderr
             .take()
-            .map(|pipe| drain(pipe, None, Arc::default())),
+            .map(|pipe| drain(pipe, limits.stderr, Arc::clone(&stderr_overflow))),
     ];
     let deadline = Instant::now() + timeout;
-    let mut timed_out = false;
+    let timed_out;
+    let mut stopped_on_limit = false;
     let status = loop {
-        if overflow.load(Ordering::Relaxed) {
+        if overflow.load(Ordering::Relaxed) || stderr_overflow.load(Ordering::Relaxed) {
+            // The child can have ended by itself just before this look, with an error. That exit
+            // is not a stop, and a deadline that has passed is a timeout, not a stop.
+            if let Ok(Some(status)) = child.try_wait() {
+                timed_out = Instant::now() >= deadline;
+                break Some(status);
+            }
             let _ = child.kill();
-            break child.wait().ok();
+            let status = child.wait().ok();
+            timed_out = Instant::now() >= deadline;
+            stopped_on_limit = status.as_ref().is_some_and(killed);
+            break status;
         }
         match child.try_wait() {
             // With a stdout limit, an exit that this loop sees after the deadline is a timeout, as if
             // it had been killed.
             Ok(Some(status)) => {
-                timed_out = max_stdout.is_some() && Instant::now() >= deadline;
+                timed_out = limits.stdout.is_some() && Instant::now() >= deadline;
                 break Some(status);
             }
             Ok(None) if Instant::now() < deadline => thread::sleep(poll),
@@ -234,6 +373,9 @@ fn capture_with(
     let grace = Instant::now() + Duration::from_millis(250);
     let mut streams = [String::new(), String::new()];
     let mut stdout_invalid_utf8 = false;
+    let mut stdout_valid_len = 0;
+    let mut stderr_complete = true;
+    let mut read_failed = false;
     for (index, (stream, reader)) in streams.iter_mut().zip(readers).enumerate() {
         let Some((buf, reader)) = reader else {
             continue;
@@ -241,11 +383,25 @@ fn capture_with(
         while !reader.is_finished() && Instant::now() < grace {
             thread::sleep(Duration::from_millis(5));
         }
+        let ended = reader.is_finished();
+        if ended {
+            // A finished thread joins at once. Only `Ok(Ok(()))` is a pipe read to its end.
+            read_failed |= !matches!(reader.join(), Ok(Ok(())));
+        }
+        if index == 1 {
+            stderr_complete = ended;
+        }
         let bytes = buf
             .lock()
             .map_err(|_| std::io::Error::other("output reader panicked"))?;
         if index == 0 {
-            stdout_invalid_utf8 = std::str::from_utf8(&bytes).is_err();
+            match std::str::from_utf8(&bytes) {
+                Ok(_) => stdout_valid_len = bytes.len(),
+                Err(error) => {
+                    stdout_invalid_utf8 = true;
+                    stdout_valid_len = error.valid_up_to();
+                }
+            }
         }
         *stream = String::from_utf8_lossy(&bytes).into_owned();
     }
@@ -255,6 +411,11 @@ fn capture_with(
         timed_out,
         stdout_overflowed: overflow.load(Ordering::Relaxed),
         stdout_invalid_utf8,
+        stdout_valid_len,
+        stderr_overflowed: stderr_overflow.load(Ordering::Relaxed),
+        stderr_complete,
+        stopped_on_limit,
+        read_failed,
         elapsed: start.elapsed(),
         stdout,
         stderr,
@@ -264,29 +425,36 @@ fn capture_with(
 /// A background grandchild can keep the pipe open after the child exits, so
 /// the reader fills a shared buffer and the caller stops waiting shortly after the child exits.
 ///
-/// With a `limit`, the reader stops at the first byte past it, keeps the bytes before it, and sets
+/// With a `limit`, the reader keeps the bytes before the first byte past it, drops the rest, and sets
 /// `overflow`, so a child that prints without end cannot fill memory.
+///
+/// The thread returns `Ok` only when the pipe reached its end (`Ok(0)`). A read error ends it with
+/// that error, so the caller can tell a complete stream from a cut one.
 fn drain<R: Read + Send + 'static>(
     mut pipe: R,
     limit: Option<usize>,
     overflow: Arc<AtomicBool>,
-) -> (Captured, thread::JoinHandle<()>) {
+) -> (Captured, thread::JoinHandle<std::io::Result<()>>) {
     let buf: Captured = Arc::default();
     let sink = Arc::clone(&buf);
-    let handle = thread::spawn(move || {
+    let handle = thread::spawn(move || -> std::io::Result<()> {
         let mut chunk = [0u8; 4096];
-        while let Ok(n) = pipe.read(&mut chunk) {
-            if n == 0 {
-                break;
-            }
-            let Ok(mut bytes) = sink.lock() else {
-                break;
+        loop {
+            let n = match pipe.read(&mut chunk) {
+                Ok(0) => return Ok(()),
+                Ok(n) => n,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error),
             };
+            let mut bytes = sink
+                .lock()
+                .map_err(|_| std::io::Error::other("output buffer poisoned"))?;
             let room = limit.map_or(n, |limit| limit.saturating_sub(bytes.len()).min(n));
             bytes.extend_from_slice(&chunk[..room]);
             if room < n {
+                // The reader goes on and drops what follows. A closed pipe would end the child with
+                // SIGPIPE, which this module could not tell from a failure of the child itself.
                 overflow.store(true, Ordering::Relaxed);
-                break;
             }
         }
     });
@@ -296,6 +464,209 @@ fn drain<R: Read + Send + 'static>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A pipe whose read always fails, as a broken descriptor does.
+    struct BrokenPipe;
+
+    impl Read for BrokenPipe {
+        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::other("pipe broke"))
+        }
+    }
+
+    #[test]
+    fn a_pipe_read_to_its_end_joins_with_ok() {
+        let (buf, handle) = drain(std::io::empty(), None, Arc::new(AtomicBool::new(false)));
+        assert!(handle.join().unwrap().is_ok());
+        assert!(buf.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_pipe_read_error_joins_with_that_error() {
+        let (_, handle) = drain(BrokenPipe, None, Arc::new(AtomicBool::new(false)));
+        assert!(handle.join().unwrap().is_err());
+    }
+
+    #[test]
+    fn a_run_with_a_failed_pipe_read_is_an_error_for_whole_output_callers() {
+        let output = |read_failed| CapturedOutput {
+            status: None,
+            timed_out: false,
+            stdout_overflowed: false,
+            stdout_invalid_utf8: false,
+            stdout_valid_len: 0,
+            stderr_overflowed: false,
+            stderr_complete: true,
+            stopped_on_limit: false,
+            read_failed,
+            elapsed: Duration::ZERO,
+            stdout: "partial".to_owned(),
+            stderr: String::new(),
+        };
+        assert!(readable(output(true)).is_err());
+        assert_eq!(readable(output(false)).unwrap().stdout, "partial");
+    }
+
+    fn limited(script: &str, max: usize, may_cut: bool) -> Option<Limited> {
+        run_limited(
+            "sh",
+            &["-c", script],
+            &[],
+            Duration::from_secs(5),
+            max,
+            may_cut,
+        )
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_long_stream_is_cut_at_a_whole_line_and_stopped_on_purpose() {
+        let started = Instant::now();
+        let head = limited("while true; do echo fictional-record; done", 100, true).unwrap();
+        assert!(started.elapsed() < Duration::from_secs(4));
+        assert!(head.cut && !head.success, "a stop is not a success");
+        assert!(
+            head.stdout.len() <= 100 && head.stdout.ends_with('\n'),
+            "{head:?}",
+            head = head.stdout
+        );
+        assert!(head.stdout.lines().all(|line| line == "fictional-record"));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_stream_over_the_limit_is_none_unless_the_caller_accepts_a_cut() {
+        let bytes = |count: usize| format!("head -c {count} /dev/zero | tr '\\0' 'x'");
+        assert_eq!(
+            limited(&bytes(1024), 1024, false).unwrap().stdout.len(),
+            1024
+        );
+        assert!(limited(&bytes(1025), 1024, false).is_none());
+        // A cut stream with no newline has no whole line to give.
+        assert!(limited(&bytes(1025), 1024, true).is_none());
+        // A producer that never stops is cut off long before its own timeout.
+        let start = Instant::now();
+        let endless = run_limited("yes", &[], &[], Duration::from_secs(5), 1 << 20, false);
+        assert!(endless.is_none());
+        assert!(start.elapsed() < Duration::from_secs(4));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_short_stream_is_whole_and_a_command_that_fails_is_not_a_cut() {
+        let ran = limited("echo one; echo two", 100, true).unwrap();
+        assert!(ran.success && !ran.cut);
+        assert_eq!(ran.stdout, "one\ntwo\n");
+        let failed = limited("echo one; echo warning >&2; exit 1", 100, true).unwrap();
+        assert!(!failed.success && !failed.cut, "a failure is not a stop");
+        assert_eq!(failed.stderr, "warning\n");
+        let slow = run_limited(
+            "sh",
+            &["-c", "exec sleep 30"],
+            &[],
+            Duration::from_millis(300),
+            100,
+            true,
+        );
+        assert!(slow.is_none());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn stderr_is_kept_apart_from_stdout() {
+        let ran = limited("printf out; printf warning >&2", 1024, false).unwrap();
+        assert!(ran.success);
+        assert_eq!(
+            (ran.stdout.as_str(), ran.stderr.as_str()),
+            ("out", "warning")
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_character_cut_in_half_at_the_limit_is_dropped_with_the_last_line() {
+        // Four records of 4 bytes, then a 3 byte character that the limit cuts after its first byte.
+        let script = "printf 'ab\\n'; printf 'cd\\n'; printf '\\342\\202\\254\\n'";
+        let ran = limited(script, 7, true).unwrap();
+        assert!(ran.cut);
+        assert_eq!(ran.stdout, "ab\ncd\n");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_byte_that_is_not_utf8_in_a_whole_line_is_none() {
+        assert!(limited("printf '\\377\\n'", 1024, true).is_none());
+        assert!(limited("printf 'ok\\n\\377\\n'", 6, true).is_none());
+        assert!(
+            limited(
+                "printf 'ok\\n'; printf '\\377'; printf 'x%.0s' 1 2 3 4 5 6 7 8",
+                4,
+                true
+            )
+            .is_some()
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn the_environment_of_the_command_is_set() {
+        let ran = run_limited(
+            "sh",
+            &["-c", "printf %s \"$TZ\""],
+            &[("TZ", "UTC")],
+            Duration::from_secs(5),
+            1024,
+            false,
+        )
+        .unwrap();
+        assert_eq!(ran.stdout, "UTC");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_command_that_fails_by_itself_after_the_limit_is_an_error_not_a_cut() {
+        let ran = limited("yes fictional-record | head -c 300; exit 3", 100, true).unwrap();
+        assert!(!ran.success && !ran.cut, "a natural error is not a stop");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_stream_over_the_limit_is_cut_at_a_whole_line_only_for_a_caller_that_accepts_it() {
+        let ran = limited("yes fictional-record | head -n 20", 100, true).unwrap();
+        assert!(ran.cut);
+        assert!(ran.stdout.len() <= 100 && ran.stdout.ends_with('\n'));
+        assert!(limited("yes fictional-record | head -n 20", 100, false).is_none());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn the_deadline_wins_over_the_limit() {
+        // The loop looks again only at 2 s. By then the output is over the limit and the 100 ms
+        // deadline is long past, so the run timed out and is not a stop on purpose.
+        let output = capture_limited(
+            "sh",
+            &["-c", "head -c 200 /dev/zero | tr '\\0' 'x'; exec sleep 30"],
+            Duration::from_millis(100),
+            Some(100),
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        assert!(output.timed_out, "{output:?}");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn stderr_over_its_cap_is_none() {
+        let flood = "head -c 200000 /dev/zero | tr '\\0' 'e' >&2";
+        assert!(limited(flood, 1024, true).is_none());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_stderr_read_that_does_not_end_is_none() {
+        // A background process keeps stderr open after the command exits, so its end is not seen.
+        assert!(limited("echo ok; sleep 3 >/dev/null &", 1024, false).is_none());
+    }
 
     #[test]
     fn captures_stdout_and_stderr() {
@@ -355,40 +726,6 @@ mod tests {
 
     #[test]
     #[cfg(unix)]
-    fn stdout_only_read_leaves_stderr_out_of_the_text() {
-        let ran = run_stdout_with_limit(
-            "sh",
-            &["-c", "printf out; printf '{\"finished\":1}' >&2"],
-            Duration::from_secs(5),
-            1024,
-        )
-        .unwrap();
-        assert!(ran.success);
-        assert_eq!(ran.text, "out");
-    }
-
-    #[test]
-    #[cfg(unix)]
-    fn stdout_over_the_limit_is_none() {
-        let read = |bytes: usize| {
-            run_stdout_with_limit(
-                "sh",
-                &["-c", &format!("head -c {bytes} /dev/zero")],
-                Duration::from_secs(5),
-                1024,
-            )
-        };
-        assert_eq!(read(1024).unwrap().text.len(), 1024);
-        assert!(read(1025).is_none());
-        // A producer that never stops is cut off long before its own timeout.
-        let start = Instant::now();
-        let endless = run_stdout_with_limit("yes", &[], Duration::from_secs(5), 1 << 20);
-        assert!(endless.is_none());
-        assert!(start.elapsed() < Duration::from_secs(4));
-    }
-
-    #[test]
-    #[cfg(unix)]
     fn an_exit_seen_after_the_deadline_is_a_timeout() {
         // The child exits at about 500 ms. The loop looks again only at 2 s, well past the 100 ms deadline
         // and the exit, so a slow runner still sees an exited child on that second look.
@@ -419,17 +756,6 @@ mod tests {
         assert!(!output.timed_out, "{output:?}");
         assert!(output.status.unwrap().success(), "{output:?}");
         assert_eq!(output.stdout, "late");
-    }
-
-    #[test]
-    #[cfg(unix)]
-    fn stdout_that_is_not_utf8_is_none_with_a_limit() {
-        let script = "printf '\\377'";
-        let limited = run_stdout_with_limit("sh", &["-c", script], Duration::from_secs(5), 1024);
-        assert!(limited.is_none(), "invalid UTF-8 was accepted");
-        // Without a limit, the same byte comes back as U+FFFD.
-        let output = capture("sh", &["-c", script], Duration::from_secs(5)).unwrap();
-        assert_eq!(output.stdout, "\u{FFFD}");
     }
 
     #[test]
@@ -557,7 +883,7 @@ mod unix_resolution_tests {
         let Ok(program) = std::env::var("FICTIONAL_LOOKUP_PROGRAM") else {
             return;
         };
-        let expected = spawn(&program, &["-c", "printf default-path"], false)
+        let expected = spawn(&program, &["-c", "printf default-path"], &[], false)
             .and_then(|child| child.wait_with_output());
         let actual = capture(&program, &["-c", "printf default-path"], TIMEOUT);
         match (expected, actual) {

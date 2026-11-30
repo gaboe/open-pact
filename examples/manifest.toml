@@ -168,7 +168,7 @@ id = "antimalware_realtime"
 source = "company_policy"
 check = "builtin:antimalware_realtime@1"
 output = ["on", "off", "unknown"]
-required = { macos = "on", windows = "on", linux = "on" }
+required = { macos = "on", windows = "on" }
 grace = "1d"
 
 [[control]]

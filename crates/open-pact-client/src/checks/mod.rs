@@ -126,7 +126,9 @@ const MACOS: Registry = &[
     ),
     ("antimalware_active_threats", |input| {
         match check_version(input, "antimalware_active_threats") {
-            2 => macos_v3::antimalware_active_threats(),
+            // XProtect keeps no inventory of current threats. Version 2 stays registered, so that
+            // a manifest that names it stays valid, and never proves a count.
+            2 => common::unknown(),
             _ => common::not_applicable(),
         }
     }),
@@ -170,10 +172,12 @@ const MACOS: Registry = &[
         },
     ),
     ("web_protection", ignore_input!(macos_v3::web_protection)),
-    (
-        "log_oldest_record_days",
-        ignore_input!(common::not_applicable),
-    ),
+    ("log_oldest_record_days", |input| {
+        match check_version(input, "log_oldest_record_days") {
+            2 => macos_v3::log_oldest_record_days(),
+            _ => common::not_applicable(),
+        }
+    }),
     ("process_audit", ignore_input!(common::not_applicable)),
     ("remote_wipe", ignore_input!(macos_v3::remote_wipe)),
     ("powershell_logging", ignore_input!(common::not_applicable)),
@@ -193,10 +197,8 @@ const MACOS: Registry = &[
 #[cfg(any(target_os = "linux", test))]
 const LINUX: Registry = &[
     ("os_auto_updates", ignore_input!(linux_v3::os_auto_updates)),
-    (
-        "antimalware_realtime",
-        ignore_input!(linux_v3::antimalware_realtime),
-    ),
+    // Linux cannot prove on-access scanning, so the control stays registered and reports unknown.
+    ("antimalware_realtime", ignore_input!(common::unknown)),
     ("antimalware_active_threats", ignore_input!(common::unknown)),
     ("work_account", ignore_input!(linux_v3::work_account)),
     ("uptime_days", ignore_input!(linux_v3::uptime_days)),
@@ -405,7 +407,7 @@ fn legacy_registry(os: Os) -> LegacyRegistry {
     ];
     const LINUX: LegacyRegistry = &[
         ("os_auto_updates", linux_v3::os_auto_updates),
-        ("antimalware_realtime", linux_v3::antimalware_realtime),
+        ("antimalware_realtime", common::unknown),
         ("antimalware_active_threats", common::unknown),
         ("work_account", linux_v3::work_account),
         ("uptime_days", linux_v3::uptime_days),
@@ -648,7 +650,7 @@ mod tests {
         let at =
             time::OffsetDateTime::now_utc() - time::Duration::days(days) - time::Duration::hours(1);
         format!(
-            r#"{{"processImagePath":"/Library/Apple/System/Library/CoreServices/XProtect.app/Contents/MacOS/XProtectRemediatorSnowBeagle","timestamp":"{:04}-{:02}-{:02} {:02}:{:02}:{:02}.000000+0000","eventMessage":"{{\"status_message\":\"NoThreatDetected\"}}"}}"#,
+            r#"{{"eventType":"logEvent","processImagePath":"/Library/Apple/System/Library/CoreServices/XProtect.app/Contents/MacOS/XProtectRemediatorSnowBeagle","timestamp":"{:04}-{:02}-{:02} {:02}:{:02}:{:02}.000000+0000","eventMessage":"{{\"status_message\":\"NoThreatDetected\"}}"}}"#,
             at.year(),
             u8::from(at.month()),
             at.day(),
@@ -668,7 +670,8 @@ mod tests {
             remediator_event(3)
         );
         for (id, expected) in [
-            ("antimalware_active_threats", ControlValue::Integer(0)),
+            // XProtect keeps no inventory of current threats, so version 2 never proves a count.
+            ("antimalware_active_threats", ControlValue::from("unknown")),
             ("antimalware_full_scan_age_days", ControlValue::Integer(3)),
         ] {
             let mut later = manifest.body().control(id).unwrap().clone();
@@ -697,6 +700,55 @@ mod tests {
                     "{id} {os}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn log_oldest_record_days_at_version_two_reads_the_unified_log_on_macos_only() {
+        let manifest =
+            Manifest::parse(include_bytes!("../../../../examples/manifest.toml")).unwrap();
+        let id = "log_oldest_record_days";
+        let first = manifest.body().control(id).unwrap().clone();
+        let mut later = first.clone();
+        later.check = format!("builtin:{id}@2");
+        let record = |days: i64| {
+            let at = time::OffsetDateTime::now_utc()
+                - time::Duration::days(days)
+                - time::Duration::hours(1);
+            format!(
+                r#"{{"eventType":"logEvent","timestamp":"{:04}-{:02}-{:02} {:02}:{:02}:{:02}.000000+0000"}}"#,
+                at.year(),
+                u8::from(at.month()),
+                at.day(),
+                at.hour(),
+                at.minute(),
+                at.second()
+            )
+        };
+        let text = format!(
+            r#"{{"eventType":"timesyncEvent","timestamp":"2000-01-01 00:00:00.000000+0000"}}
+{}
+{}
+{{"count":3,"finished":1}}"#,
+            record(12),
+            record(3)
+        );
+        let on_macos = |control: &Control, text: &str| {
+            macos_v3::with_log_fixture(text, || {
+                run(Os::Macos, std::slice::from_ref(control), None, None)
+            })
+        };
+        assert_eq!(on_macos(&later, &text)[id], ControlValue::Integer(12));
+        assert_eq!(on_macos(&later, "not json")[id], "unknown");
+        // Version 1 stays not applicable on macOS, whatever the log holds.
+        assert_eq!(on_macos(&first, &text)[id], "n/a");
+        // Off macOS both versions run the same check.
+        for os in [Os::Linux, Os::Windows] {
+            assert_eq!(
+                run(os, std::slice::from_ref(&first), None, None),
+                run(os, std::slice::from_ref(&later), None, None),
+                "{os}"
+            );
         }
     }
 

@@ -10,6 +10,71 @@
       "known_diff": null
     },
     {
+      "name": "second-version-confirmed",
+      "os": "macos",
+      "input": [
+        "{\"eventType\":\"timesyncEvent\",\"timestamp\":\"2026-10-11 16:30:00.661346+0000\"}\n{\"eventType\":\"logEvent\",\"timestamp\":\"2026-10-16 06:39:05.457080+0000\",\"processImagePath\":\"/fictional/daemon\"}\n{\"eventType\":\"logEvent\",\"timestamp\":\"2026-10-16 06:39:06.000000+0000\",\"processImagePath\":\"/fictional/daemon\"}\n",
+        "{\"eventType\":\"timesyncEvent\",\"timestamp\":\"2026-10-11 16:30:00.661346+0000\"}\n{\"eventType\":\"logEvent\",\"timestamp\":\"2026-10-16 06:39:05.457080+0000\",\"processImagePath\":\"/fictional/daemon\"}\n{\"count\":2,\"finished\":1}",
+        ""
+      ],
+      "version": 2,
+      "now": "2026-10-26T12:00:00Z",
+      "expected": 10,
+      "known_diff": null
+    },
+    {
+      "name": "second-version-confirming-read-cut",
+      "os": "macos",
+      "input": [
+        "{\"eventType\":\"timesyncEvent\",\"timestamp\":\"2026-10-11 16:30:00.661346+0000\"}\n{\"eventType\":\"logEvent\",\"timestamp\":\"2026-10-16 06:39:05.457080+0000\",\"processImagePath\":\"/fictional/daemon\"}\n{\"eventType\":\"logEvent\",\"timestamp\":\"2026-10-16 06:39:06.000000+0000\",\"processImagePath\":\"/fictional/daemon\"}\n",
+        "{\"eventType\":\"timesyncEvent\",\"timestamp\":\"2026-10-11 16:30:00.661346+0000\"}\n{\"eventType\":\"logEvent\",\"timestamp\":\"2026-10-16 06:39:05.457080+0000\",\"processImagePath\":\"/fictional/daemon\"}\n",
+        "second-cut"
+      ],
+      "version": 2,
+      "now": "2026-10-26T12:00:00Z",
+      "expected": "unknown",
+      "known_diff": null
+    },
+    {
+      "name": "second-version-confirming-read-without-the-candidate",
+      "os": "macos",
+      "input": [
+        "{\"eventType\":\"timesyncEvent\",\"timestamp\":\"2026-10-11 16:30:00.661346+0000\"}\n{\"eventType\":\"logEvent\",\"timestamp\":\"2026-10-16 06:39:05.457080+0000\",\"processImagePath\":\"/fictional/daemon\"}\n{\"eventType\":\"logEvent\",\"timestamp\":\"2026-10-16 06:39:06.000000+0000\",\"processImagePath\":\"/fictional/daemon\"}\n",
+        "{\"eventType\":\"timesyncEvent\",\"timestamp\":\"2026-10-11 16:30:00.661346+0000\"}\n{\"count\":1,\"finished\":1}",
+        ""
+      ],
+      "version": 2,
+      "now": "2026-10-26T12:00:00Z",
+      "expected": "unknown",
+      "known_diff": null
+    },
+    {
+      "name": "second-version-older-record-in-the-confirming-read",
+      "os": "macos",
+      "input": [
+        "{\"eventType\":\"timesyncEvent\",\"timestamp\":\"2026-10-11 16:30:00.661346+0000\"}\n{\"eventType\":\"logEvent\",\"timestamp\":\"2026-10-16 06:39:05.457080+0000\",\"processImagePath\":\"/fictional/daemon\"}\n{\"eventType\":\"logEvent\",\"timestamp\":\"2026-10-16 06:39:06.000000+0000\",\"processImagePath\":\"/fictional/daemon\"}\n",
+        "{\"eventType\":\"logEvent\",\"timestamp\":\"2026-10-16 06:39:05.000001+0000\",\"processImagePath\":\"/fictional/daemon\"}\n{\"eventType\":\"logEvent\",\"timestamp\":\"2026-10-16 06:39:05.457080+0000\",\"processImagePath\":\"/fictional/daemon\"}\n{\"count\":2,\"finished\":1}",
+        ""
+      ],
+      "version": 2,
+      "now": "2026-10-26T12:00:00Z",
+      "expected": "unknown",
+      "known_diff": null
+    },
+    {
+      "name": "second-version-confirming-read-fails",
+      "os": "macos",
+      "input": [
+        "{\"eventType\":\"timesyncEvent\",\"timestamp\":\"2026-10-11 16:30:00.661346+0000\"}\n{\"eventType\":\"logEvent\",\"timestamp\":\"2026-10-16 06:39:05.457080+0000\",\"processImagePath\":\"/fictional/daemon\"}\n{\"eventType\":\"logEvent\",\"timestamp\":\"2026-10-16 06:39:06.000000+0000\",\"processImagePath\":\"/fictional/daemon\"}\n",
+        null,
+        ""
+      ],
+      "version": 2,
+      "now": "2026-10-26T12:00:00Z",
+      "expected": "unknown",
+      "known_diff": null
+    },
+    {
       "name": "linux-2",
       "os": "linux",
       "input": [

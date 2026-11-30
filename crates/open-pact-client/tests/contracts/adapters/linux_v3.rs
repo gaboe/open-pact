@@ -20,7 +20,6 @@ pub(crate) fn run(id: &str, case: &Case) -> ControlValue {
             );
             parse_update_sources(&case.input[..3], case.optional(3), case.optional(4))
         }
-        "antimalware_realtime" => parse_on_access(case.code, text),
         "work_account" => {
             let Some(admins) = parse_admin_gids(case.text(1)) else {
                 return "unknown".into();
