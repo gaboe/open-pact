@@ -1451,6 +1451,13 @@ fn main() {
             })
             .map_err(|e| e.to_string()),
     );
+    // The machine package closes this app for an upgrade. Restart Manager opens it again after an
+    // upgrade that the signed-in user runs.
+    #[cfg(windows)]
+    engine.log.record(
+        "Register the restart after an upgrade",
+        runner::restart::at_start(runner::restart::register_application_restart),
+    );
     for argument in std::env::args().skip(1) {
         if argument.to_ascii_lowercase().starts_with("open-pact:") {
             queue.push(argument);

@@ -120,6 +120,7 @@ jobs:
         shell: pwsh
         run: ./scripts/packaging/install-wix.ps1
       - name: Build the fixtures and run the install sequence
+        timeout-minutes: 60
         shell: pwsh
         run: ./packaging/windows/tests/machine-package.ps1 -Work "$env:RUNNER_TEMP/machine-package"
       - name: Check the winget manifests against the built MSI

@@ -1476,6 +1476,11 @@ function IsOurs($task, $machine) {{
     # the letters do not tell two paths apart.
     return (NormalPath $path) -ieq (NormalPath $machine)
 }}
+# The SHA-256 of the whole task XML, so two reads tell any change of the definition apart.
+function TaskXmlHash($task) {{
+    $bytes = [Text.Encoding]::UTF8.GetBytes([string]$task.Xml)
+    return ([BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash($bytes))).Replace('-', '')
+}}
 $service = New-Object -ComObject 'Schedule.Service'
 $service.Connect()
 $folder = $service.GetFolder('\')
@@ -1512,15 +1517,23 @@ fn windows_require_elevation() -> Result<()> {
 /// replace a SYSTEM task in any case.
 fn windows_register_user_script(job: &Job, args: &[String]) -> String {
     let query = windows_task_query_script(job);
+    let schtasks = windows_schtasks_script(args);
+    format!(
+        r#"{query}
+if ($null -ne $task -and (IsSystemTask $task)) {{ throw 'a SYSTEM task for this home exists, so a user job does not replace it. Run `schedule off` from an elevated prompt first' }}
+{schtasks}"#
+    )
+}
+
+/// The PowerShell lines that run `schtasks.exe` with `args` and throw when it fails.
+fn windows_schtasks_script(args: &[String]) -> String {
     let line = args
         .iter()
         .map(|arg| windows_command_line_arg(arg))
         .collect::<Vec<_>>()
         .join(" ");
     format!(
-        r#"{query}
-if ($null -ne $task -and (IsSystemTask $task)) {{ throw 'a SYSTEM task for this home exists, so a user job does not replace it. Run `schedule off` from an elevated prompt first' }}
-$info = New-Object Diagnostics.ProcessStartInfo
+        r#"$info = New-Object Diagnostics.ProcessStartInfo
 $info.FileName = Join-Path ([Environment]::SystemDirectory) 'schtasks.exe'
 $info.Arguments = {line}
 $info.UseShellExecute = $false
@@ -1534,6 +1547,113 @@ if ($process.ExitCode -ne 0) {{ throw ('schtasks.exe failed with code ' + $proce
 "#,
         line = powershell_literal(&line)
     )
+}
+
+/// The script that rewrites the SYSTEM task of `job` in place, for `refresh_system_job`. It
+/// queries the task in this same call and rewrites it only when it is the machine client's own
+/// SYSTEM task and still has the definition that the decision read: enabled, the one trigger, the actions and
+/// the hash of the whole task XML that `seen` names. A task that changed since then is left as it is. The write
+/// is `RegisterTaskDefinition` with `TASK_UPDATE` on the definition that was just read: it fails
+/// when the task is gone, so the refresh never creates a task, and it fails whole, so a failed
+/// rewrite leaves the old definition. It never deletes: the planted-task reason for
+/// delete-then-create (`windows_clear_for_system_script`) concerns a task that runs as a user; this
+/// script touches only a task whose principal is SYSTEM, which a standard user cannot register.
+fn windows_refresh_system_script(job: &Job, machine: &Path, seen: &WindowsTaskState) -> String {
+    let query = windows_task_query_script(job);
+    let mut changed = vec![
+        format!("($seenNow.enabled -ne {})", ps_bool(seen.enabled)),
+        format!("($seenNow.triggers -ne {})", seen.triggers),
+        format!(
+            "($seenNow.trigger_enabled -ne {})",
+            ps_bool(seen.trigger_enabled)
+        ),
+        format!(
+            "($seenNow.trigger_type -ne {})",
+            seen.trigger_type
+                .map_or("$null".to_owned(), |kind| kind.to_string())
+        ),
+        format!(
+            "([string]$seenNow.repetition -cne {})",
+            powershell_literal(seen.repetition.as_deref().unwrap_or(""))
+        ),
+        format!("($actions.Count -ne {})", seen.actions.len()),
+        // Any other change of the definition, such as a task that an administrator replaced under
+        // the same name or the start time of the trigger, changes the hash.
+        format!(
+            "([string]$seenNow.xml_hash -cne {})",
+            powershell_literal(&seen.xml_hash)
+        ),
+    ];
+    for (index, action) in seen.actions.iter().enumerate() {
+        changed.push(format!(
+            "([string]$actions.Item({}).Path -cne {})",
+            index + 1,
+            powershell_literal(&action.path)
+        ));
+        changed.push(format!(
+            "([string]$actions.Item({}).Arguments -cne {})",
+            index + 1,
+            powershell_literal(&action.args)
+        ));
+    }
+    // The same command that `schtasks /Create /TR` stores: the program with its quotes, then the
+    // arguments.
+    let program = windows_arg(job.argv.first().map_or("", String::as_str));
+    let arguments = job
+        .argv
+        .iter()
+        .skip(1)
+        .map(|arg| windows_arg(arg))
+        .collect::<Vec<_>>()
+        .join(" ");
+    format!(
+        r#"{query}
+$machine = {machine}
+if ($null -eq $task) {{ throw 'the SYSTEM task of this home is gone, so the refresh does not create it' }}
+if (-not (IsSystemTask $task) -or -not (IsOurs $task $machine)) {{ throw 'the task of this home is not the SYSTEM task of the machine client, so the refresh does not change it' }}
+# The decision read these fields. A task that changed since then, or that an administrator disabled, is left as it is.
+$definition = $task.Definition
+$triggers = $definition.Triggers
+$trigger = if ($triggers.Count -eq 1) {{ $triggers.Item(1) }} else {{ $null }}
+$actions = $definition.Actions
+$seenNow = [ordered]@{{
+    enabled = [bool]$task.Enabled
+    triggers = $triggers.Count
+    trigger_enabled = $(if ($trigger) {{ [bool]$trigger.Enabled }} else {{ $false }})
+    trigger_type = $(if ($trigger) {{ [int]$trigger.Type }} else {{ $null }})
+    repetition = $(if ($trigger) {{ [string]$trigger.Repetition.Interval }} else {{ $null }})
+    xml_hash = TaskXmlHash $task
+}}
+if (@({changed}) -contains $true) {{ throw 'the SYSTEM task of this home changed after the check, so the refresh wrote nothing' }}
+# The write updates the task that was just read. TASK_UPDATE (4) fails when the task is gone, so it never creates one.
+# The verified principal goes in explicitly with the service-account logon type (5): a call that runs as SYSTEM with
+# no user fails with 0x80070534.
+$systemUser = [string]$definition.Principal.UserId
+$action = $actions.Item(1)
+$action.Path = {program}
+$action.Arguments = {arguments}
+# One new time trigger that starts now and repeats every minute.
+$triggers.Clear()
+$trigger = $triggers.Create(1)
+$trigger.StartBoundary = [DateTime]::Now.ToString('yyyy-MM-ddTHH:mm:ss')
+$trigger.Repetition.Interval = '{wake}'
+$trigger.Enabled = $true
+$definition.Principal.RunLevel = 1
+$folder.RegisterTaskDefinition({id}, $definition, 4, $systemUser, $null, 5) | Out-Null"#,
+        machine = powershell_literal(&machine.to_string_lossy()),
+        program = powershell_literal(&program),
+        arguments = powershell_literal(&arguments),
+        wake = WAKE_ISO,
+        id = powershell_literal(&job.id),
+        changed = changed.join(
+            ",
+    "
+        ),
+    )
+}
+
+fn ps_bool(value: bool) -> &'static str {
+    if value { "$true" } else { "$false" }
 }
 
 /// The script that removes the task of `job`. It deletes a task only after it checked, in this same
@@ -2172,6 +2292,9 @@ struct WindowsTaskState {
     trigger_type: Option<i32>,
     /// The repeat interval of the trigger, as Task Scheduler writes it (such as `PT1M`).
     repetition: Option<String>,
+    /// The SHA-256 of the whole task XML (`TaskXmlHash`): the refresh writes only when it reads
+    /// the same hash again just before the write.
+    xml_hash: String,
     actions: Vec<ObservedAction>,
 }
 
@@ -2384,6 +2507,7 @@ struct TaskJson {
     trigger_enabled: Option<bool>,
     trigger_type: Option<i32>,
     repetition: Option<String>,
+    xml_hash: Option<String>,
     #[serde(default, deserialize_with = "one_or_many")]
     actions: Vec<ActionJson>,
 }
@@ -2444,6 +2568,7 @@ fn parse_windows_task(output: &str) -> Result<ParsedTask> {
             trigger_enabled,
             trigger_type: json.trigger_type,
             repetition: json.repetition,
+            xml_hash: json.xml_hash.unwrap_or_default(),
             actions: json
                 .actions
                 .into_iter()
@@ -2507,6 +2632,7 @@ $observation = [ordered]@{{
     trigger_enabled = $(if ($trigger) {{ [bool]$trigger.Enabled }} else {{ $false }})
     trigger_type = $(if ($trigger) {{ [int]$trigger.Type }} else {{ $null }})
     repetition = $(if ($trigger) {{ [string]$trigger.Repetition.Interval }} else {{ $null }})
+    xml_hash = TaskXmlHash $task
     actions = $actions
 }}
 Write-Output ($observation | ConvertTo-Json -Compress -Depth 4)
@@ -3783,7 +3909,7 @@ fn note_client_version(home: &Home, state_home: &Home) -> Result<()> {
 /// compares the job with the definition this client would install, as `schedule on` does, and
 /// rewrites it when they differ. It only follows the owner's choice: nothing happens while
 /// automatic sending is off, for a SYSTEM job, without a signed schedule, or when the job is gone. A
-/// task that runs as SYSTEM is left as it is.
+/// SYSTEM task is refreshed by its own wake, in `refresh_system_job`.
 /// The check runs once for each client version and path, so a wake costs no extra process start.
 /// `true` when it rewrote the job.
 fn refresh_job(home: &Home, executable: &Path) -> Result<bool> {
@@ -3836,8 +3962,14 @@ fn refresh_job_with(
         }
     };
     // A SYSTEM task is the machine client's to keep: a user job never rewrites it.
+    // A task an administrator turned off stays off: a rewrite would enable it again.
+    let disabled = observed
+        .windows_task
+        .as_ref()
+        .is_some_and(|task| !task.enabled);
     let stale = observed.exists
         && !observed.system
+        && !disabled
         && reconcile(Some(&desired), applied.as_ref(), &observed) == Change::Update;
     // A failed rewrite is not retried every minute: `status` and `check` keep reporting the job.
     save(home, JOB_REFRESH, &known)?;
@@ -3846,6 +3978,74 @@ fn refresh_job_with(
     }
     rewrite(&Job::new(executable, &home.0)?)?;
     save(home, APPLIED, &desired)?;
+    Ok(true)
+}
+
+/// A package upgrade replaces the machine client in place, so the SYSTEM task runs the new file
+/// at its next wake but keeps the definition the old client wrote. The SYSTEM wake compares its
+/// own task with the definition this client installs and rewrites it in place when they differ.
+/// Only a task that is already ours, once per client version. `true` when it rewrote the task.
+fn refresh_system_job(
+    home: &Home,
+    state_home: &Home,
+    machine: &Path,
+    profile: &Path,
+) -> Result<bool> {
+    refresh_system_job_with(
+        home,
+        state_home,
+        machine,
+        profile,
+        |desired| observe(home, Some(desired), false, machine),
+        |job, seen| {
+            windows_powershell(&windows_refresh_system_script(job, machine, seen)).map(drop)
+        },
+    )
+}
+
+fn refresh_system_job_with(
+    home: &Home,
+    state_home: &Home,
+    machine: &Path,
+    profile: &Path,
+    observe_job: impl FnOnce(&Applied) -> Result<Observed>,
+    rewrite: impl FnOnce(&Job, &WindowsTaskState) -> Result<()>,
+) -> Result<bool> {
+    let known = format!("{} {}", env!("CARGO_PKG_VERSION"), machine.display());
+    if state_home
+        .read_json::<String>(JOB_REFRESH)
+        .ok()
+        .flatten()
+        .as_deref()
+        == Some(known.as_str())
+    {
+        return Ok(false);
+    }
+    // Before any other work, so a failure is logged once for each client version, not every minute.
+    save(state_home, JOB_REFRESH, &known)?;
+    if DeviceConfig::load(home)?.run_as != RunAs::System {
+        return Ok(false);
+    }
+    let profile = crate::machine::validate_user_home(profile)?;
+    let desired = Applied {
+        run_as: RunAs::System,
+        executable: machine.to_path_buf(),
+        user_home: Some(profile.clone()),
+    };
+    let observed = observe_job(&desired)?;
+    if !matches!(
+        observed.system_task(machine, &home.0, Some(&profile)),
+        SystemTask::Ours { current: false, .. }
+    ) {
+        return Ok(false);
+    }
+    // A task that an administrator turned off stays off: the rewrite would enable it again.
+    let Some(seen) = observed.windows_task.as_ref().filter(|task| task.enabled) else {
+        return Ok(false);
+    };
+    let mut job = Job::new(machine, &home.0)?.for_system(&profile)?;
+    job.log = text(&state_home.file(JOB_LOG))?.into();
+    rewrite(&job, seen)?;
     Ok(true)
 }
 
@@ -4028,6 +4228,16 @@ async fn operate(
                     ),
                     Ok(false) => {}
                     Err(error) => job_log(&home, &format!("error: job refresh: {error:#}")),
+                }
+            }
+            if system_run && let Some(profile) = user_home.as_deref() {
+                match refresh_system_job(&home, &state_home, machine, profile) {
+                    Ok(true) => job_log(
+                        &home,
+                        "The SYSTEM job ran an older definition. This client rewrote it.",
+                    ),
+                    Ok(false) => {}
+                    Err(error) => job_log(&home, &format!("error: SYSTEM job refresh: {error:#}")),
                 }
             }
             result?;
@@ -5615,6 +5825,7 @@ esac
             trigger_enabled: true,
             trigger_type: Some(1),
             repetition: Some(WAKE_ISO.into()),
+            xml_hash: "0A1B2C3D".into(),
             actions: actions
                 .iter()
                 .map(|(path, args)| ObservedAction {
@@ -5693,6 +5904,7 @@ esac
             "trigger_enabled": task.trigger_enabled,
             "trigger_type": task.trigger_type,
             "repetition": task.repetition,
+            "xml_hash": task.xml_hash,
             "actions": task
                 .actions
                 .iter()
@@ -8777,6 +8989,351 @@ Write-Output 'refused'
         assert!(script.contains(&format!("$info.Arguments = {}", powershell_literal(&line))));
         assert!(args.contains(&"/F".to_owned()) && args.contains(&"LIMITED".to_owned()));
         assert!(!script.contains("/RU"), "no principal is set: {script}");
+    }
+
+    /// A SYSTEM job's home, the state folder of its wake and the profile it reads. The profile is
+    /// listed as a user account, as `validate_user_home` needs.
+    fn system_wake_home() -> (
+        tempfile::TempDir,
+        Home,
+        Home,
+        PathBuf,
+        crate::machine::ProfileGuard,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = dir.path().join("profile");
+        std::fs::create_dir(&profile).unwrap();
+        let listed = crate::machine::list_profiles(&[&profile]);
+        let pact = dir.path().join("pact");
+        std::fs::create_dir(&pact).unwrap();
+        let home = enrolled_home(&pact);
+        let mut config = DeviceConfig::load(&home).unwrap();
+        config.run_as = RunAs::System;
+        config.save(&home).unwrap();
+        let state = dir.path().join("state");
+        std::fs::create_dir(&state).unwrap();
+        (dir, home, Home(state), profile, listed)
+    }
+
+    fn system_wake_marker() -> String {
+        format!("{} {MACHINE}", env!("CARGO_PKG_VERSION"))
+    }
+
+    #[test]
+    fn a_system_wake_rewrites_its_outdated_task_once_per_version() {
+        let (_dir, home, state, profile, _listed) = system_wake_home();
+        let args = machine_args(&home.0, &profile);
+        let mut old = task_state(&[(MACHINE, &args)]);
+        old.repetition = Some("PT5M".into());
+        let observed_for = std::cell::RefCell::new(None);
+        let rewritten = std::cell::RefCell::new(Vec::new());
+        let first = refresh_system_job_with(
+            &home,
+            &state,
+            Path::new(MACHINE),
+            &profile,
+            |desired| {
+                *observed_for.borrow_mut() = Some(desired.clone());
+                Ok(observed_task("system", &old))
+            },
+            |job, _| {
+                rewritten
+                    .borrow_mut()
+                    .push((job.argv.clone(), job.log.clone()));
+                Ok(())
+            },
+        );
+        assert!(first.unwrap());
+        assert_eq!(
+            observed_for.borrow().clone(),
+            Some(Applied {
+                run_as: RunAs::System,
+                executable: PathBuf::from(MACHINE),
+                user_home: Some(profile.clone()),
+            })
+        );
+        let rewritten = rewritten.borrow();
+        assert_eq!(rewritten.len(), 1);
+        let expected: Vec<String> = [
+            MACHINE,
+            "--home",
+            home.0.to_str().unwrap(),
+            "schedule",
+            "run",
+            "--system",
+            "--user-home",
+            profile.to_str().unwrap(),
+        ]
+        .map(str::to_owned)
+        .to_vec();
+        assert_eq!(rewritten[0].0, expected);
+        assert_eq!(rewritten[0].1, state.file(JOB_LOG).to_str().unwrap());
+        assert_eq!(
+            state.read_json::<String>(JOB_REFRESH).unwrap(),
+            Some(system_wake_marker())
+        );
+        // The same version and path does not look again.
+        let second = refresh_system_job_with(
+            &home,
+            &state,
+            Path::new(MACHINE),
+            &profile,
+            |_| unreachable!("one look for each client version"),
+            |_, _| unreachable!("one rewrite for each client version"),
+        );
+        assert!(!second.unwrap());
+    }
+
+    #[test]
+    fn a_system_wake_leaves_a_current_task_and_a_task_it_does_not_own() {
+        for name in [
+            "current",
+            "another program",
+            "a user task",
+            "a missing task",
+        ] {
+            let (_dir, home, state, profile, _listed) = system_wake_home();
+            let args = machine_args(&home.0, &profile);
+            let observed = match name {
+                "current" => observed_task("system", &task_state(&[(MACHINE, &args)])),
+                "another program" => observed_task(
+                    "system",
+                    &task_state(&[(r"C:\other\open-pact-client.exe", &args)]),
+                ),
+                "a user task" => observed_task("user", &task_state(&[(MACHINE, &args)])),
+                _ => Observed::default(),
+            };
+            let result = refresh_system_job_with(
+                &home,
+                &state,
+                Path::new(MACHINE),
+                &profile,
+                |_| Ok(observed),
+                |_, _| unreachable!("{name}: nothing to rewrite"),
+            );
+            assert!(!result.unwrap(), "{name}");
+            assert_eq!(
+                state.read_json::<String>(JOB_REFRESH).unwrap(),
+                Some(system_wake_marker()),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_system_wake_leaves_a_home_whose_owner_chose_a_user_job() {
+        let (_dir, home, state, profile, _listed) = system_wake_home();
+        let mut config = DeviceConfig::load(&home).unwrap();
+        config.run_as = RunAs::User;
+        config.save(&home).unwrap();
+        let result = refresh_system_job_with(
+            &home,
+            &state,
+            Path::new(MACHINE),
+            &profile,
+            |_| unreachable!("a user job is not looked at"),
+            |_, _| unreachable!("a user job is not rewritten"),
+        );
+        assert!(!result.unwrap());
+    }
+
+    #[test]
+    fn a_failed_system_rewrite_waits_for_the_next_client_version() {
+        let (_dir, home, state, profile, _listed) = system_wake_home();
+        let args = machine_args(&home.0, &profile);
+        let mut old = task_state(&[(MACHINE, &args)]);
+        old.repetition = Some("PT5M".into());
+        let failed = refresh_system_job_with(
+            &home,
+            &state,
+            Path::new(MACHINE),
+            &profile,
+            |_| Ok(observed_task("system", &old)),
+            |_, _| bail!("the scheduler refused"),
+        );
+        assert!(
+            failed.is_err(),
+            "the first failure reaches the caller to log"
+        );
+        assert_eq!(
+            state.read_json::<String>(JOB_REFRESH).unwrap(),
+            Some(system_wake_marker())
+        );
+        let next = refresh_system_job_with(
+            &home,
+            &state,
+            Path::new(MACHINE),
+            &profile,
+            |_| unreachable!("one attempt for each client version"),
+            |_, _| unreachable!(),
+        );
+        assert!(!next.unwrap());
+        // A marker of another client version looks again.
+        save(&state, JOB_REFRESH, &"0.0.0 other").unwrap();
+        let looked = std::cell::Cell::new(false);
+        let again = refresh_system_job_with(
+            &home,
+            &state,
+            Path::new(MACHINE),
+            &profile,
+            |_| {
+                looked.set(true);
+                Ok(Observed::default())
+            },
+            |_, _| unreachable!(),
+        );
+        assert!(!again.unwrap());
+        assert!(looked.get());
+    }
+
+    #[test]
+    fn the_system_refresh_rewrites_only_our_own_task_in_place() {
+        let job = Job::new(Path::new(MACHINE), Path::new("fixture-home"))
+            .unwrap()
+            .for_system(Path::new("/profile"))
+            .unwrap();
+        let script =
+            windows_refresh_system_script(&job, Path::new(MACHINE), &task_state(&[(MACHINE, "")]));
+        // The query, the ownership checks and the create are one script, in this order.
+        let query = script.find("$folder.GetTask(").unwrap();
+        let gone = script.find("if ($null -eq $task)").unwrap();
+        let ours = script
+            .find("if (-not (IsSystemTask $task) -or -not (IsOurs $task $machine))")
+            .unwrap();
+        let changed = script.find("changed after the check").unwrap();
+        let write = script.find("$folder.RegisterTaskDefinition(").unwrap();
+        assert!(query < gone && gone < ours && ours < changed && changed < write);
+        assert!(script.contains("does not create it"));
+        // The write updates the task that was read: TASK_UPDATE (4), never create-or-update (6),
+        // and no schtasks /Create /F, which creates a task that is gone.
+        assert!(
+            script.contains(&format!(
+                "$folder.RegisterTaskDefinition({}, $definition, 4, $systemUser, $null, 5)",
+                powershell_literal(&job.id)
+            )),
+            "{script}"
+        );
+        for word in ["schtasks", "/Create", "/F", "Process]::Start", ", 6,"] {
+            assert!(!script.contains(word), "{word}: {script}");
+        }
+        assert!(!script.contains("DeleteTask"), "never a delete: {script}");
+        // The new command is what schtasks /TR would store: the quoted program, then the arguments.
+        let arguments = job
+            .argv
+            .iter()
+            .skip(1)
+            .map(|arg| windows_arg(arg))
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(script.contains(&format!(
+            "$action.Path = {}",
+            powershell_literal(&windows_arg(MACHINE))
+        )));
+        assert!(script.contains(&format!(
+            "$action.Arguments = {}",
+            powershell_literal(&arguments)
+        )));
+        assert!(script.contains("$triggers.Clear()"));
+        // The verified principal of the task goes in explicitly, with the service-account logon type,
+        // so the call does not fail with 0x80070534 when it runs as SYSTEM.
+        let user = script
+            .find("$systemUser = [string]$definition.Principal.UserId")
+            .unwrap();
+        assert!(ours < user && user < write, "{script}");
+        assert!(!script.contains("4, $null, $null"), "{script}");
+        assert!(script.contains("$trigger.Repetition.Interval = 'PT1M'"));
+        assert!(script.contains("$trigger.StartBoundary = [DateTime]::Now"));
+        assert!(script.contains("$definition.Principal.RunLevel = 1"));
+        // The user job script keeps its own check and the same schtasks block.
+        let user =
+            windows_register_user_script(&job, &job.schtasks_install(TaskRunAs::CurrentUser));
+        assert!(user.contains("schtasks.exe"));
+        assert!(user.contains("a SYSTEM task for this home exists"));
+    }
+
+    #[test]
+    fn the_system_refresh_writes_only_the_definition_it_decided_on() {
+        let job = Job::new(Path::new(MACHINE), Path::new("fixture-home"))
+            .unwrap()
+            .for_system(Path::new("/profile"))
+            .unwrap();
+        let args = "--home fixture-home schedule run --system";
+        let mut seen = task_state(&[(MACHINE, args)]);
+        seen.repetition = Some("PT5M".into());
+        let script = windows_refresh_system_script(&job, Path::new(MACHINE), &seen);
+        assert!(script.contains("$seenNow.enabled -ne $true"), "{script}");
+        assert!(script.contains(&powershell_literal("PT5M")), "{script}");
+        assert!(script.contains(&powershell_literal(args)), "{script}");
+        // The whole task XML is compared, not only the fields above: the hash that the decision
+        // read is the one that the script reads again just before the write.
+        assert!(script.contains("function TaskXmlHash"), "{script}");
+        assert!(script.contains("xml_hash = TaskXmlHash $task"), "{script}");
+        assert!(
+            script.contains("([string]$seenNow.xml_hash -cne '0A1B2C3D')"),
+            "{script}"
+        );
+        let mut replaced = seen.clone();
+        replaced.xml_hash = "FFFF".into();
+        let other = windows_refresh_system_script(&job, Path::new(MACHINE), &replaced);
+        assert!(
+            other.contains("([string]$seenNow.xml_hash -cne 'FFFF')"),
+            "{other}"
+        );
+        assert_ne!(script, other);
+        let changed = script.find("changed after the check").unwrap();
+        let write = script.find("$folder.RegisterTaskDefinition(").unwrap();
+        assert!(changed < write, "the check comes before the write");
+    }
+
+    #[test]
+    fn a_system_wake_leaves_a_task_an_administrator_turned_off() {
+        let (_dir, home, state, profile, _listed) = system_wake_home();
+        let args = machine_args(&home.0, &profile);
+        let mut off = task_state(&[(MACHINE, &args)]);
+        off.enabled = false;
+        off.repetition = Some("PT5M".into());
+        let result = refresh_system_job_with(
+            &home,
+            &state,
+            Path::new(MACHINE),
+            &profile,
+            |_| Ok(observed_task("system", &off)),
+            |_, _| unreachable!("a disabled task is not rewritten, because the rewrite enables it"),
+        );
+        assert!(!result.unwrap());
+        assert_eq!(
+            state.read_json::<String>(JOB_REFRESH).unwrap(),
+            Some(system_wake_marker())
+        );
+    }
+
+    #[test]
+    fn a_user_wake_leaves_a_task_an_administrator_turned_off() {
+        for enabled in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let (home, _plist, _job) = stale_launch_agent(dir.path());
+            let mut seen = task_state(&[("C:\\open-pact\\open-pact-client.exe", "schedule run")]);
+            seen.enabled = enabled;
+            let rewritten = std::cell::Cell::new(false);
+            let result = refresh_job_with(
+                &home,
+                Path::new("/opt/open-pact/open-pact-client"),
+                |_| {
+                    Ok(Observed {
+                        exists: true,
+                        matches: false,
+                        windows_task: Some(seen.clone()),
+                        ..Observed::default()
+                    })
+                },
+                |_| {
+                    rewritten.set(true);
+                    Ok(())
+                },
+            );
+            assert_eq!(result.unwrap(), enabled, "enabled {enabled}");
+            assert_eq!(rewritten.get(), enabled, "enabled {enabled}");
+        }
     }
 
     #[test]
