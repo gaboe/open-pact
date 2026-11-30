@@ -1,4 +1,4 @@
-//! The standing of a device, as `claims list` and `claims show` print it. The command derives it
+//! The standing of a device, as `claims list`, `claims show` and `devices list --json` print it. The command derives it
 //! when it runs, from the device's last claim decision and the clock. No job writes it, and the
 //! gateway revokes no certificate.
 
@@ -7,20 +7,20 @@ use serde::Serialize;
 use sqlx::PgPool;
 use time::{Duration, OffsetDateTime};
 
+/// The standing of a device. Its requirement words, in the order of the variants: compliant
+/// (vyhovujúce), in grace (beží lehota), non-compliant (nevyhovujúce), inactive (neaktívne).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Standing {
-    /// The last claim was accepted, and its certificate has not ended.
-    Current,
-    /// The certificate ended, and no newer claim renewed it.
-    Lapsed,
-    /// The last claim was accepted before the gateway kept the end of its certificate, so the
-    /// gateway cannot tell whether it still runs. The next claim ends the doubt.
-    Unknown,
+    /// The last claim was accepted with no failing control.
+    Compliant,
+    /// The last claim was accepted, and at least one control fails inside its grace.
+    InGrace,
     /// The last claim was denied.
-    Denied,
-    /// No claim within the silent threshold, or no claim at all.
-    Silent,
+    NonCompliant,
+    /// No claim within the inactive threshold, or no claim at all. The last verdict is stale, so
+    /// it does not count: the detail still shows the last result.
+    Inactive,
 }
 
 /// The last claim decision of a device: the newest one over its enrolments.
@@ -28,8 +28,8 @@ pub enum Standing {
 pub struct LastDecision {
     pub at: OffsetDateTime,
     pub denied: bool,
-    /// The end of the certificate that claim got. None for a denial and for a claim without one.
-    pub access_until: Option<OffsetDateTime>,
+    /// The claim was accepted with warnings: a failing control inside its grace.
+    pub warned: bool,
     /// The manifest the claim was made under.
     pub manifest: String,
     /// When the enrolment that holds this decision was made.
@@ -50,10 +50,13 @@ impl LastDecision {
     }
 }
 
-/// The silent threshold of a device: no claim for longer than this is silent. `configured`, the
+/// The inactive threshold of a device: no claim for longer than this is inactive. `configured`, the
 /// `INACTIVE_AFTER` value, wins when set. Otherwise it is twice the any-network interval of the
-/// manifest, or else twice the VPN interval. None without a schedule, so no silence is judged.
-pub fn silent_after(manifest: Option<&Manifest>, configured: Option<Duration>) -> Option<Duration> {
+/// manifest, or else twice the VPN interval. None without a schedule, so no inactivity is judged.
+pub fn inactive_after(
+    manifest: Option<&Manifest>,
+    configured: Option<Duration>,
+) -> Option<Duration> {
     if configured.is_some() {
         return configured;
     }
@@ -78,59 +81,48 @@ pub fn parse_inactive_after(text: Option<&str>) -> anyhow::Result<Option<Duratio
     }
 }
 
-/// The standing at `now`. A denial stands until a newer claim. A certificate that has not ended
-/// keeps the device current, and an accepted claim with no recorded end leaves it unknown.
-/// Otherwise the device is silent when its last claim is older than `silent_after`, and lapsed
-/// when it is not. Without a threshold, no silence is judged.
+/// The standing at `now`. No claim is inactive. A last claim older than `inactive_after` is
+/// inactive, whatever its verdict. Otherwise a denial is non-compliant, an accepted claim with
+/// warnings is in grace, and an accepted clean claim is compliant. Without a threshold, no
+/// inactivity is judged. The certificate end does not take part.
 pub fn standing(
     last: Option<&LastDecision>,
-    silent_after: Option<Duration>,
+    inactive_after: Option<Duration>,
     now: OffsetDateTime,
 ) -> Standing {
     let Some(last) = last else {
-        return Standing::Silent;
+        return Standing::Inactive;
     };
+    if inactive_after.is_some_and(|after| now - last.at > after) {
+        return Standing::Inactive;
+    }
     if last.denied {
-        return Standing::Denied;
+        return Standing::NonCompliant;
     }
-    let Some(until) = last.access_until else {
-        return Standing::Unknown;
-    };
-    if now < until {
-        return Standing::Current;
+    if last.warned {
+        return Standing::InGrace;
     }
-    match silent_after {
-        Some(after) if now - last.at > after => Standing::Silent,
-        _ => Standing::Lapsed,
-    }
+    Standing::Compliant
 }
 
 /// The newest decision of the device over its enrolments, or None when it never claimed.
 pub async fn last_decision(db: &PgPool, device: &str) -> anyhow::Result<Option<LastDecision>> {
-    type Row = (
-        OffsetDateTime,
-        String,
-        Option<OffsetDateTime>,
-        String,
-        OffsetDateTime,
-    );
+    type Row = (OffsetDateTime, String, String, OffsetDateTime);
     let row: Option<Row> = sqlx::query_as(
-        "SELECT last_claim_at, last_result, last_access_until, manifest_hash, enrolled_at FROM devices \
+        "SELECT last_claim_at, last_result, manifest_hash, enrolled_at FROM devices \
          WHERE pseudonym = $1 AND last_claim_at IS NOT NULL \
          ORDER BY last_claim_at DESC, enrolled_at DESC, manifest_hash LIMIT 1",
     )
     .bind(device)
     .fetch_optional(db)
     .await?;
-    Ok(row.map(
-        |(at, result, access_until, manifest, enrolled_at)| LastDecision {
-            at,
-            denied: result == "denied",
-            access_until,
-            manifest,
-            enrolled_at,
-        },
-    ))
+    Ok(row.map(|(at, result, manifest, enrolled_at)| LastDecision {
+        at,
+        denied: result == "denied",
+        warned: result == "accepted_with_warnings",
+        manifest,
+        enrolled_at,
+    }))
 }
 
 #[cfg(test)]
@@ -141,11 +133,12 @@ mod tests {
         open_pact_core::timestamp::parse_rfc3339(text).unwrap()
     }
 
-    fn decision(denied: bool, access_until: Option<&str>) -> LastDecision {
+    /// The last decision of a device, with the stored result that it has.
+    fn decision(result: &str) -> LastDecision {
         LastDecision {
             at: at("2026-11-17T09:00:00Z"),
-            denied,
-            access_until: access_until.map(at),
+            denied: result == "denied",
+            warned: result == "accepted_with_warnings",
             manifest: "m".into(),
             enrolled_at: at("2026-11-01T00:00:00Z"),
         }
@@ -184,10 +177,10 @@ mod tests {
 
     #[test]
     fn equal_claim_times_pick_the_later_enrolment_then_the_smaller_hash() {
-        let mut older = decision(true, None);
+        let mut older = decision("denied");
         older.enrolled_at = at("2026-11-01T00:00:00Z");
         older.manifest = "sha256:bb".into();
-        let mut newer = decision(false, None);
+        let mut newer = decision("accepted");
         newer.enrolled_at = at("2026-11-02T00:00:00Z");
         newer.manifest = "sha256:cc".into();
         assert!(newer.is_newer_than(&older));
@@ -201,79 +194,71 @@ mod tests {
     }
 
     #[test]
-    fn a_device_without_a_decision_is_silent() {
+    fn a_device_without_a_decision_is_inactive() {
         let now = at("2026-11-17T09:05:00Z");
-        assert_eq!(standing(None, None, now), Standing::Silent);
-    }
-
-    #[test]
-    fn a_denial_stands_even_while_an_older_certificate_would_run() {
-        let now = at("2026-11-17T09:05:00Z");
-        let last = decision(true, Some("2026-11-17T11:00:00Z"));
-        assert_eq!(standing(Some(&last), None, now), Standing::Denied);
-    }
-
-    #[test]
-    fn a_certificate_that_has_not_ended_is_current() {
-        let last = decision(false, Some("2026-11-17T10:00:00Z"));
-        let before = at("2026-11-17T09:59:59Z");
+        assert_eq!(standing(None, None, now), Standing::Inactive);
         assert_eq!(
-            standing(Some(&last), Some(Duration::minutes(110)), before),
-            Standing::Current
+            standing(None, Some(Duration::hours(25)), now),
+            Standing::Inactive
         );
     }
 
     #[test]
-    fn an_ended_certificate_with_a_recent_claim_is_lapsed() {
-        let last = decision(false, Some("2026-11-17T09:30:00Z"));
-        let now = at("2026-11-17T10:00:00Z");
+    fn a_denial_is_non_compliant() {
+        let now = at("2026-11-17T09:05:00Z");
         assert_eq!(
-            standing(Some(&last), Some(Duration::minutes(110)), now),
-            Standing::Lapsed
+            standing(Some(&decision("denied")), None, now),
+            Standing::NonCompliant
         );
     }
 
     #[test]
-    fn no_claim_past_the_silent_threshold_is_silent() {
-        let last = decision(false, Some("2026-11-17T09:30:00Z"));
+    fn an_accepted_claim_with_warnings_is_in_grace() {
+        let now = at("2026-11-17T09:05:00Z");
+        assert_eq!(
+            standing(Some(&decision("accepted_with_warnings")), None, now),
+            Standing::InGrace
+        );
+    }
+
+    #[test]
+    fn an_accepted_clean_claim_is_compliant_whatever_its_age_without_a_threshold() {
+        let last = decision("accepted");
+        assert_eq!(
+            standing(Some(&last), None, at("2026-11-17T09:05:00Z")),
+            Standing::Compliant
+        );
+        assert_eq!(
+            standing(Some(&last), None, at("2027-01-01T00:00:00Z")),
+            Standing::Compliant,
+            "no threshold, so no inactivity"
+        );
+    }
+
+    #[test]
+    fn inactive_wins_over_every_verdict() {
+        let threshold = Some(Duration::minutes(110));
+        let stale = at("2026-11-17T10:50:01Z");
+        for result in ["denied", "accepted_with_warnings", "accepted"] {
+            assert_eq!(
+                standing(Some(&decision(result)), threshold, stale),
+                Standing::Inactive,
+                "{result}"
+            );
+        }
+    }
+
+    #[test]
+    fn exactly_the_threshold_is_still_in_time() {
+        let threshold = Some(Duration::minutes(110));
         let at_the_limit = at("2026-11-17T10:50:00Z");
         assert_eq!(
-            standing(Some(&last), Some(Duration::minutes(110)), at_the_limit),
-            Standing::Lapsed,
-            "exactly twice the interval is still in time"
+            standing(Some(&decision("accepted")), threshold, at_the_limit),
+            Standing::Compliant
         );
-        let past = at("2026-11-17T10:50:01Z");
         assert_eq!(
-            standing(Some(&last), Some(Duration::minutes(110)), past),
-            Standing::Silent
-        );
-    }
-
-    #[test]
-    fn without_a_schedule_no_silence_is_judged() {
-        let last = decision(false, Some("2026-11-17T09:00:00Z"));
-        let long_after = at("2027-01-01T00:00:00Z");
-        assert_eq!(standing(Some(&last), None, long_after), Standing::Lapsed);
-    }
-
-    /// A row from before the gateway kept the certificate end holds no end. Its certificate may
-    /// still run, so the standing is unknown at any time, never lapsed or silent.
-    #[test]
-    fn an_accepted_claim_with_no_recorded_end_is_unknown() {
-        let last = decision(false, None);
-        for now in ["2026-11-17T09:05:00Z", "2026-11-18T09:05:00Z"] {
-            for interval in [None, Some(Duration::minutes(110))] {
-                assert_eq!(
-                    standing(Some(&last), interval, at(now)),
-                    Standing::Unknown,
-                    "{now} {interval:?}"
-                );
-            }
-        }
-        let denied = decision(true, None);
-        assert_eq!(
-            standing(Some(&denied), None, at("2026-11-17T09:05:00Z")),
-            Standing::Denied
+            standing(Some(&decision("denied")), threshold, at_the_limit),
+            Standing::NonCompliant
         );
     }
 
@@ -301,54 +286,59 @@ mod tests {
 
     #[test]
     fn the_threshold_doubles_the_any_network_interval_when_there_is_one() {
-        let both = both_intervals();
-        assert_eq!(silent_after(Some(&both), None), Some(Duration::hours(48)));
-        let last = decision(false, Some("2026-11-17T08:00:00Z"));
-        let threshold = silent_after(Some(&both), None);
-        let lapsed = at("2026-11-19T08:01:00Z");
-        assert_eq!(standing(Some(&last), threshold, lapsed), Standing::Lapsed);
+        let threshold = inactive_after(Some(&both_intervals()), None);
+        assert_eq!(threshold, Some(Duration::hours(48)));
+        let last = decision("accepted");
+        let inside = at("2026-11-19T08:01:00Z");
+        assert_eq!(
+            standing(Some(&last), threshold, inside),
+            Standing::Compliant
+        );
         let exactly_48h = at("2026-11-19T09:00:00Z");
         assert_eq!(
             standing(Some(&last), threshold, exactly_48h),
-            Standing::Lapsed
+            Standing::Compliant
         );
-        let silent = at("2026-11-19T09:00:01Z");
-        assert_eq!(standing(Some(&last), threshold, silent), Standing::Silent);
+        let inactive = at("2026-11-19T09:00:01Z");
+        assert_eq!(
+            standing(Some(&last), threshold, inactive),
+            Standing::Inactive
+        );
     }
 
     #[test]
     fn a_vpn_only_schedule_keeps_twice_the_vpn_interval() {
         assert_eq!(
-            silent_after(Some(&demo()), None),
+            inactive_after(Some(&demo()), None),
             Some(Duration::minutes(110))
         );
-        assert_eq!(silent_after(None, None), None);
+        assert_eq!(inactive_after(None, None), None);
     }
 
     #[test]
     fn inactive_after_overrides_both_intervals() {
         let override_ = Some(Duration::hours(25));
         assert_eq!(
-            silent_after(Some(&both_intervals()), override_),
+            inactive_after(Some(&both_intervals()), override_),
             Some(Duration::hours(25))
         );
         assert_eq!(
-            silent_after(Some(&demo()), override_),
+            inactive_after(Some(&demo()), override_),
             Some(Duration::hours(25))
         );
     }
 
     #[test]
-    fn inactive_after_judges_silence_without_a_schedule() {
-        let last = decision(false, Some("2026-11-17T09:30:00Z"));
-        let threshold = silent_after(None, Some(Duration::hours(25)));
+    fn inactive_after_judges_inactivity_without_a_schedule() {
+        let last = decision("accepted");
+        let threshold = inactive_after(None, Some(Duration::hours(25)));
         let exactly_25h = at("2026-11-18T10:00:00Z");
         assert_eq!(
             standing(Some(&last), threshold, exactly_25h),
-            Standing::Lapsed
+            Standing::Compliant
         );
         let past = at("2026-11-18T10:00:01Z");
-        assert_eq!(standing(Some(&last), threshold, past), Standing::Silent);
+        assert_eq!(standing(Some(&last), threshold, past), Standing::Inactive);
     }
 
     #[test]
@@ -366,5 +356,27 @@ mod tests {
         );
         let error = parse_inactive_after(Some("7d")).unwrap_err().to_string();
         assert!(error.contains("INACTIVE_AFTER"), "{error}");
+    }
+
+    #[test]
+    fn the_four_values_are_the_only_standing_strings() {
+        let values: Vec<String> = [
+            Standing::Compliant,
+            Standing::InGrace,
+            Standing::NonCompliant,
+            Standing::Inactive,
+        ]
+        .into_iter()
+        .map(|standing| serde_json::to_value(standing).unwrap().to_string())
+        .collect();
+        assert_eq!(
+            values,
+            [
+                "\"compliant\"",
+                "\"in_grace\"",
+                "\"non_compliant\"",
+                "\"inactive\""
+            ]
+        );
     }
 }

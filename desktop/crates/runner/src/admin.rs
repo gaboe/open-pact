@@ -127,7 +127,7 @@ pub struct Device {
     pub last_claim_at: Option<String>,
     pub last_result: Option<Value>,
     pub last_reasons: Option<Value>,
-    /// `current`, `lapsed`, `unknown`, `denied` or `silent`, as `claims list` prints it. Absent
+    /// `compliant`, `in_grace`, `non_compliant` or `inactive`, as `claims list` prints it. Absent
     /// from a gateway that predates it.
     #[serde(default)]
     pub standing: Option<String>,

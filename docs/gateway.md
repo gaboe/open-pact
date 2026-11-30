@@ -101,10 +101,10 @@ kubectl exec deploy/pact-gateway -- open-pact-gateway status --json
   "enrolled_at": "2026-11-02T10:00:00Z", "manifest_hash": "sha256:…",
   "last_claim_at": "2026-11-03T08:15:00Z", "last_result": "accepted_with_warnings",
   "last_reasons": ["os_patch_age_days = 40, <= 30 required, access ends in 24h"],
-  "access_until": "2026-11-03T10:05:00Z", "standing": "current"}]
+  "access_until": "2026-11-03T10:05:00Z", "standing": "in_grace"}]
 ```
 
-`code` is the first 12 hex digits of the pseudonym, which `devices approve` takes. `note` is the invitation note, empty when there is none. `last_claim_at`, `last_result` and `last_reasons` are the gateway's decision on the last claim of this enrolment. `last_result` is `accepted`, `accepted_with_warnings` or `denied`. `last_reasons` holds the warnings of an accepted claim or the reasons of a denied one, and is empty for a clean accepted claim. A device that never sent a claim has `null` in `last_claim_at` and `last_result` and `[]` in `last_reasons`. The gateway writes them in the transaction that decides the claim, as plain columns of the `devices` table. `access_until` is the `last_access_until` column of this enrolment, in RFC 3339, and `null` when that column is null. `standing` is the standing of the device, with the values listed under `claims list`, derived when the command runs. A device with several enrolments has one `standing`, from its newest decision. A claim that carries data the manifest does not allow is not stored, and its reasons can quote that data, so its `last_reasons` is the one line "the claim disclosed more than the manifest allows". The gateway also writes `last_access_until`, the end of the certificate that the last claim got, in the same transaction. An accepted claim that got no certificate stores its own decision time, because its access ended at once. The column is null after a denial, and for an enrolment whose last claim the gateway decided before it kept this column; the next claim replaces that null. `claims list` and `claims show` read it to derive a standing.
+`code` is the first 12 hex digits of the pseudonym, which `devices approve` takes. `note` is the invitation note, empty when there is none. `last_claim_at`, `last_result` and `last_reasons` are the gateway's decision on the last claim of this enrolment. `last_result` is `accepted`, `accepted_with_warnings` or `denied`. `last_reasons` holds the warnings of an accepted claim or the reasons of a denied one, and is empty for a clean accepted claim. A device that never sent a claim has `null` in `last_claim_at` and `last_result` and `[]` in `last_reasons`. The gateway writes them in the transaction that decides the claim, as plain columns of the `devices` table. `access_until` is the `last_access_until` column of this enrolment, in RFC 3339, and `null` when that column is null. `standing` is the standing of the device, with the values listed under `claims list`, derived when the command runs. A device with several enrolments has one `standing`, from its newest decision. A claim that carries data the manifest does not allow is not stored, and its reasons can quote that data, so its `last_reasons` is the one line "the claim disclosed more than the manifest allows". The gateway also writes `last_access_until`, the end of the certificate that the last claim got, in the same transaction. An accepted claim that got no certificate stores its own decision time, because its access ended at once. The column is null after a denial, and for an enrolment whose last claim the gateway decided before it kept this column; the next claim replaces that null. The standing does not read it. `claims list` and `claims show` do not read this column. They print the `certificate_not_after` of the stored claim as `access_until`.
 
 `invite --json` prints `{"invitation": "opi1:…", "expires_at": "2026-11-05T10:00:00Z", "company_key_fingerprint": "sha256:…", "note": "Example laptop"}` and nothing on stderr.
 
@@ -149,23 +149,24 @@ kubectl exec deploy/pact-gateway -- open-pact-gateway claims show 4812 --json
 ```json
 {"claims": [{"id": 4812, "received_at": "2026-11-03T08:15:00Z", "device": "pseudonym:0123…",
              "device_note": "Example laptop", "manifest_hash": "sha256:…", "result": "warnings",
-             "failed_controls": ["os_patch_age_days"], "access_until": "2026-11-03T10:05:00Z", "standing": "lapsed"}],
+             "failed_controls": ["os_patch_age_days"], "access_until": "2026-11-03T10:05:00Z", "standing": "in_grace"}],
  "unreadable": 0}
 ```
 
 `device_note` is the invitation note of the device, empty when it has none.
 
-`access_until` is the end of the VPN certificate that this claim got, in RFC 3339. It is `null` for a denied claim, for a claim without a certificate, and for a claim stored before this version. It stays the claim's own end even after the device has a newer claim.
+`access_until` is the end of the VPN certificate that this claim got, in RFC 3339. It is `null` for a denied claim, for a claim without a certificate, and for a claim stored before this version. It stays the claim's own end even after the device has a newer claim, and the standing does not depend on it.
 
 `standing` describes the device when the command runs, so every claim of one device shows the same value. It is one of these values:
 
-- `current`: the last claim was accepted, and its certificate has not ended.
-- `lapsed`: the last claim was accepted, its certificate has ended, and no newer claim renewed it.
-- `unknown`: the last claim was accepted before the gateway kept the end of its certificate, so the gateway cannot tell whether that certificate still runs. The device's next claim replaces it with another value.
-- `denied`: the last claim was denied.
-- `silent`: the last claim is older than the silent threshold, or the device never claimed. Without a schedule in the manifest, and without `INACTIVE_AFTER`, a device with a claim is never silent. The silent threshold is `INACTIVE_AFTER` when it is set. Otherwise it is twice the `[schedule.always]` interval, which covers every network. Without one, it is twice the VPN interval: a manifest with only a 55-minute VPN interval makes a device silent after 110 minutes.
+- `compliant`: the last claim was accepted with no failing control.
+- `in_grace`: the last claim was accepted, and at least one control failed inside its grace at that decision.
+- `non_compliant`: the last claim was denied.
+- `inactive`: the last claim is older than the inactive threshold, or the device never claimed. An old verdict does not count, whatever it was. Without a schedule in the manifest, and without `INACTIVE_AFTER`, a device with a claim is never inactive. The inactive threshold is `INACTIVE_AFTER` when it is set. Otherwise it is twice the `[schedule.always]` interval, which covers every network. Without one, it is twice the VPN interval: a manifest with only a 55-minute VPN interval makes a device inactive after 110 minutes.
 
-`INACTIVE_AFTER` is an environment variable of the gateway. It sets the silent threshold for `claims list`, `claims show` and `devices list --json`. It takes whole minutes or hours, such as `25h` or `90m`. `7d` is not accepted, so write `168h`. Unset keeps the rule above. An empty value, a value that does not parse, or a value that is not UTF-8 makes the command fail with an error that names `INACTIVE_AFTER`.
+In requirement words, the values are compliant (vyhovujúce), in_grace (nesplnené, beží lehota), non_compliant (nevyhovujúce) and inactive (neaktívne). The certificate end does not change the standing. The values `current`, `lapsed`, `unknown`, `denied` and `silent` of earlier versions were replaced, and no alias keeps them.
+
+`INACTIVE_AFTER` is an environment variable of the gateway. It sets the inactive threshold for `claims list`, `claims show` and `devices list --json`. It takes whole minutes or hours, such as `25h` or `90m`. `7d` is not accepted, so write `168h`. Unset keeps the rule above. An empty value, a value that does not parse, or a value that is not UTF-8 makes the command fail with an error that names `INACTIVE_AFTER`.
 
 The command derives the standing from the device's last decision and the clock. No job stores it, and no certificate is revoked for it. `failed_controls` lists the required controls that do not pass, inside their grace or not. `unreadable` counts the claims the command met that it cannot open, because retention deleted the key of their month. No filter applies to them.
 
@@ -174,9 +175,9 @@ The command derives the standing from the device's last decision and the clock. 
 ```json
 {"id": 4812, "received_at": "2026-11-03T08:15:00Z", "device": "pseudonym:0123…", "device_note": "Example laptop",
  "manifest_hash": "sha256:…", "os": "linux", "client_version": "0.6.0", "trust_level": "L0", "result": "warnings",
- "access_until": "2026-11-03T10:05:00Z", "standing": "lapsed",
+ "access_until": "2026-11-03T10:05:00Z", "standing": "in_grace",
  "controls": [{"id": "os_patch_age_days", "value": 40, "required": "<= 30", "status": "fail", "grace": "1d",
-               "first_failed_at": "2026-11-02T08:15:00Z", "deadline": "2026-11-03T08:15:00Z"}]}
+               "first_failed_at": "2026-11-03T08:15:00Z", "deadline": "2026-11-04T08:15:00Z"}]}
 ```
 
 `status` is `pass`, `fail`, `unknown` (the device reported `unknown`) or `not_required` (the manifest requires nothing for this OS). `grace` is the grace of a control that fails: its own, or `unknown_grace` for an `unknown` value. `first_failed_at` is the start the gateway holds now for that control, and `deadline` is that start plus `grace`. Both are `null` when the control passes or the gateway holds no start. `value` is `null` when the claim has no value for the control.

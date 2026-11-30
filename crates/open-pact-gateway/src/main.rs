@@ -2509,7 +2509,7 @@ mod tests {
         }
     }
 
-    /// The commands judge silence by the manifest the gateway serves: the active database version
+    /// The commands judge inactivity by the manifest the gateway serves: the active database version
     /// comes before the file, so a missing `MANIFEST_PATH` does not hide it.
     #[tokio::test]
     #[ignore = "needs TEST_DATABASE_URL and LOG_ORIGIN"]
@@ -2542,10 +2542,10 @@ mod tests {
                 .unwrap(),
         )
         .unwrap();
-        assert_eq!(listed[0]["standing"], "silent");
+        assert_eq!(listed[0]["standing"], "inactive");
         let without: Value =
             serde_json::from_str(&devices::list_json(&db, None, None).await.unwrap()).unwrap();
-        assert_eq!(without[0]["standing"], "lapsed");
+        assert_eq!(without[0]["standing"], "compliant");
     }
 
     #[tokio::test]

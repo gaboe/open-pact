@@ -1212,6 +1212,10 @@ impl AppView {
                     .child(detail_row(
                         "Result",
                         result_text(device.last_result.as_ref()),
+                    ))
+                    .child(detail_row(
+                        "Standing",
+                        standing_label(device.standing.as_deref()).to_owned(),
                     ));
                 if !reasons.is_empty() {
                     view = view.child(detail_row(
@@ -1377,9 +1381,20 @@ fn result_row(time: String, device: Div, result: &str, reasons: String) -> Div {
         )
 }
 
-/// Whether a device is inactive: approved, and silent under its manifest's threshold.
+/// Whether a device is inactive: approved, and inactive under its manifest's threshold.
 fn is_inactive(device: &Device) -> bool {
-    device.state == "approved" && device.standing.as_deref() == Some("silent")
+    device.state == "approved" && device.standing.as_deref() == Some("inactive")
+}
+
+/// The standing of a device as the detail names it. The four values are those of `claims list`.
+fn standing_label(standing: Option<&str>) -> &'static str {
+    match standing {
+        Some("compliant") => "Compliant",
+        Some("in_grace") => "In grace",
+        Some("non_compliant") => "Non-compliant",
+        Some("inactive") => "Inactive",
+        _ => "–",
+    }
 }
 
 /// Whether a device belongs to the tab `tab`: a state, or `inactive`.
@@ -1395,7 +1410,7 @@ fn device_state_label(device: &Device) -> String {
         "approved" => "Approved",
         _ => "Revoked",
     };
-    if device.state == "approved" && device.standing.as_deref() == Some("silent") {
+    if device.state == "approved" && device.standing.as_deref() == Some("inactive") {
         format!("{state} · Inactive")
     } else {
         state.to_owned()
@@ -1927,8 +1942,8 @@ fn snapshot_check(name: &str, draft: &str) -> Vec<runner::admin::CheckError> {
 #[cfg(test)]
 mod tests {
     use super::{
-        Device, DeviceKey, Listing, RefreshStep, can_save, device_state_label, listed_device,
-        refresh_step,
+        Device, DeviceKey, Listing, RefreshStep, can_save, device_state_label, in_tab,
+        listed_device, refresh_step, standing_label,
     };
 
     #[test]
@@ -1992,15 +2007,28 @@ mod tests {
     fn only_an_approved_device_can_be_inactive() {
         let mut device = device_fixture().remove(0);
         device.state = "pending".into();
-        device.standing = Some("silent".into());
+        device.standing = Some("inactive".into());
         assert_eq!(device_state_label(&device), "Waiting");
+        assert!(!in_tab(&device, "inactive"));
         device.state = "approved".into();
         assert_eq!(device_state_label(&device), "Approved · Inactive");
-        device.standing = Some("current".into());
+        assert!(in_tab(&device, "inactive"));
+        device.standing = Some("compliant".into());
         assert_eq!(device_state_label(&device), "Approved");
+        assert!(!in_tab(&device, "inactive"));
         device.state = "revoked".into();
-        device.standing = Some("silent".into());
+        device.standing = Some("inactive".into());
         assert_eq!(device_state_label(&device), "Revoked");
+        assert!(!in_tab(&device, "inactive"));
+    }
+
+    #[test]
+    fn the_detail_names_the_four_standings() {
+        assert_eq!(standing_label(Some("compliant")), "Compliant");
+        assert_eq!(standing_label(Some("in_grace")), "In grace");
+        assert_eq!(standing_label(Some("non_compliant")), "Non-compliant");
+        assert_eq!(standing_label(Some("inactive")), "Inactive");
+        assert_eq!(standing_label(None), "–");
     }
 
     #[test]
@@ -2020,7 +2048,7 @@ mod tests {
         assert_eq!(device_state_label(&newer), "Approved · Inactive");
         let mut older = newer.clone();
         older.state = "pending".into();
-        older.standing = Some("silent".into());
+        older.standing = Some("inactive".into());
         older.manifest_hash = "sha256:00000000".into();
         let devices = vec![older.clone(), newer.clone()];
         let shown = listed_device(&devices, &DeviceKey::of(&newer)).unwrap();

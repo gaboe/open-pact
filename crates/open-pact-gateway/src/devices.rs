@@ -8,7 +8,7 @@ use sha2::{Digest, Sha256};
 use sqlx::{PgConnection, PgPool};
 use time::{Duration, OffsetDateTime};
 
-use crate::results::{Manifests, silent_threshold};
+use crate::results::{Manifests, inactive_threshold};
 use crate::standing::{self, LastDecision, Standing};
 use crate::translog;
 
@@ -312,8 +312,8 @@ pub fn claim_outcome(
 /// Records the last claim decision of the enrolment `device` holds under `manifest`, in the
 /// transaction that decides the claim. `access_until` is the end of the certificate the claim got.
 /// An accepted claim that got none ended its access at `at`, so it stores `at`. The column stays
-/// null after a denial and for a row the gateway wrote before it kept the end, which reads as an
-/// unknown standing until the next claim.
+/// null after a denial and for a row the gateway wrote before it kept the end. The standing does
+/// not read this column: it follows the result.
 pub async fn record_claim(
     conn: &mut PgConnection,
     device: &Pseudonym,
@@ -396,7 +396,6 @@ type RawRow = (
     Option<Vec<String>>,
     Option<String>,
     Option<OffsetDateTime>,
-    Option<OffsetDateTime>,
     OffsetDateTime,
 );
 
@@ -424,7 +423,7 @@ impl DeviceRow {
             last_result: None,
             last_reasons: vec![],
             access_until: None,
-            standing: Standing::Silent,
+            standing: Standing::Inactive,
         }
     }
 
@@ -462,7 +461,7 @@ async fn enrolments(db: &PgPool) -> anyhow::Result<Vec<DecidedRow>> {
                 to_char(d.last_claim_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'), \
                 d.last_result, d.last_reasons, \
                 to_char(d.last_access_until AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'), \
-                d.last_claim_at, d.last_access_until, d.enrolled_at \
+                d.last_claim_at, d.enrolled_at \
          FROM devices d LEFT JOIN invitations i ON i.hash = d.invitation \
          ORDER BY d.enrolled_at",
     )
@@ -482,13 +481,12 @@ async fn enrolments(db: &PgPool) -> anyhow::Result<Vec<DecidedRow>> {
                 last_reasons,
                 until,
                 claimed_at,
-                access_until,
                 enrolled_at,
             )| {
                 let decision = claimed_at.map(|at| LastDecision {
                     at,
                     denied: last_result.as_deref() == Some("denied"),
-                    access_until,
+                    warned: last_result.as_deref() == Some("accepted_with_warnings"),
                     manifest: manifest.clone(),
                     enrolled_at,
                 });
@@ -565,9 +563,9 @@ pub async fn json_rows(
         if !standings.contains_key(&row.pseudonym) {
             let standing = match newest.get(&row.pseudonym) {
                 Some(last) => {
-                    let silent_after =
-                        silent_threshold(&mut manifests, last, inactive_after).await?;
-                    standing::standing(Some(last), silent_after, now)
+                    let threshold =
+                        inactive_threshold(&mut manifests, last, inactive_after).await?;
+                    standing::standing(Some(last), threshold, now)
                 }
                 None => standing::standing(None, None, now),
             };
@@ -643,7 +641,7 @@ mod tests {
                 "last_result": null,
                 "last_reasons": [],
                 "access_until": null,
-                "standing": "silent",
+                "standing": "inactive",
             })
         );
     }
@@ -868,24 +866,30 @@ mod tests {
         let manifest = demo.hash().to_string();
         let old = format!("pseudonym:{}", hex::encode([5u8; 32]));
         let fresh = format!("pseudonym:{}", hex::encode([6u8; 32]));
+        let warned = format!("pseudonym:{}", hex::encode([8u8; 32]));
         crate::testdb::enrolled_device(&db, &old, &manifest).await;
         crate::testdb::enrolled_device(&db, &fresh, &manifest).await;
-        sqlx::query(
-            "UPDATE devices SET last_claim_at = now() - interval '10 hours', last_result = 'accepted', \
+        crate::testdb::enrolled_device(&db, &warned, &manifest).await;
+        for (device, sql) in [
+            (
+                &old,
+                "UPDATE devices SET last_claim_at = now() - interval '10 hours', last_result = 'accepted', \
              last_access_until = now() - interval '9 hours' WHERE pseudonym = $1",
-        )
-        .bind(&old)
-        .execute(&db)
-        .await
-        .unwrap();
-        sqlx::query(
-            "UPDATE devices SET last_claim_at = now() - interval '1 minute', last_result = 'accepted', \
+            ),
+            (
+                &fresh,
+                "UPDATE devices SET last_claim_at = now() - interval '1 minute', last_result = 'accepted', \
              last_access_until = now() + interval '1 hour' WHERE pseudonym = $1",
-        )
-        .bind(&fresh)
-        .execute(&db)
-        .await
-        .unwrap();
+            ),
+            (
+                &warned,
+                "UPDATE devices SET last_claim_at = now() - interval '1 minute', \
+             last_result = 'accepted_with_warnings', last_access_until = now() + interval '1 hour' \
+             WHERE pseudonym = $1",
+            ),
+        ] {
+            sqlx::query(sql).bind(device).execute(&db).await.unwrap();
+        }
         let listed: Value =
             serde_json::from_str(&list_json(&db, Some(&demo), None).await.unwrap()).unwrap();
         let listed = listed.as_array().unwrap();
@@ -897,11 +901,14 @@ mod tests {
                 .clone()
         };
         let stale = row("050505050505");
-        assert_eq!(stale["standing"], "silent");
+        assert_eq!(stale["standing"], "inactive");
         assert!(stale["access_until"].as_str().unwrap().ends_with('Z'));
         let current = row("060606060606");
-        assert_eq!(current["standing"], "current");
+        assert_eq!(current["standing"], "compliant");
         assert_eq!(current["last_result"], "accepted");
+        let in_grace = row("080808080808");
+        assert_eq!(in_grace["standing"], "in_grace");
+        assert_eq!(in_grace["last_result"], "accepted_with_warnings");
     }
 
     #[test]
@@ -910,7 +917,7 @@ mod tests {
         let decision = |denied: bool, when: &str| LastDecision {
             at: at(when),
             denied,
-            access_until: Some(at("2099-01-01T00:00:00Z")),
+            warned: false,
             manifest: "sha256:aa".into(),
             enrolled_at: at("2026-11-01T00:00:00Z"),
         };
@@ -944,7 +951,7 @@ mod tests {
         let now = at("2026-11-17T11:00:00Z");
         assert_eq!(
             standing::standing(newest.get("pseudonym:a"), None, now),
-            Standing::Current
+            Standing::Compliant
         );
     }
 
@@ -962,7 +969,7 @@ mod tests {
             decision: Some(LastDecision {
                 at: at("2026-11-17T09:00:00Z"),
                 denied,
-                access_until: Some(at("2099-01-01T00:00:00Z")),
+                warned: false,
                 manifest: manifest.into(),
                 enrolled_at: at(enrolled),
             }),

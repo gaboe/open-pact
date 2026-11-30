@@ -246,20 +246,20 @@ fn access_until(stored: &Value) -> Option<String> {
     stored["certificate_not_after"].as_str().map(str::to_owned)
 }
 
-/// The silent threshold of a device whose last claim decision is `last`. It reads the manifest
+/// The inactive threshold of a device whose last claim decision is `last`. It reads the manifest
 /// that decision was made under. When that version is no longer stored, the manifest the process
 /// started with stands in for it. `inactive_after` wins when it is set.
-pub(crate) async fn silent_threshold(
+pub(crate) async fn inactive_threshold(
     manifests: &mut Manifests<'_>,
     last: &LastDecision,
     inactive_after: Option<Duration>,
 ) -> anyhow::Result<Option<Duration>> {
     let startup = manifests.startup;
     let stored = manifests.get(&last.manifest).await?;
-    Ok(standing::silent_after(stored.or(startup), inactive_after))
+    Ok(standing::inactive_after(stored.or(startup), inactive_after))
 }
 
-/// The standing of a device now, from its last claim decision and its silent threshold.
+/// The standing of a device now, from its last claim decision and its inactive threshold.
 pub(crate) async fn device_standing(
     db: &PgPool,
     manifests: &mut Manifests<'_>,
@@ -268,11 +268,11 @@ pub(crate) async fn device_standing(
     inactive_after: Option<Duration>,
 ) -> anyhow::Result<Standing> {
     let last = standing::last_decision(db, device).await?;
-    let silent_after = match &last {
-        Some(last) => silent_threshold(manifests, last, inactive_after).await?,
+    let threshold = match &last {
+        Some(last) => inactive_threshold(manifests, last, inactive_after).await?,
         None => None,
     };
-    Ok(standing::standing(last.as_ref(), silent_after, now))
+    Ok(standing::standing(last.as_ref(), threshold, now))
 }
 
 fn outcome(allowed: Option<bool>, failed: Option<&[String]>) -> Option<Outcome> {
@@ -830,8 +830,8 @@ grace = "1d"
     }
 
     /// The certificate end is the claim's own. The standing follows the device's last decision:
-    /// current while the certificate runs, denied after a denial, lapsed once it ends, and silent for
-    /// a device that never decided.
+    /// compliant after a clean claim, in grace after one with warnings, non-compliant after a denial,
+    /// and inactive for a device that never decided.
     #[tokio::test]
     #[ignore = "needs TEST_DATABASE_URL"]
     async fn access_until_and_standing_follow_the_last_decision() {
@@ -869,10 +869,14 @@ grace = "1d"
 
         let detail = show(&w.db, &w.kek, None, None, id).await.unwrap();
         assert_eq!(detail.access_until, Some(stamp(until)));
-        assert_eq!(detail.standing, Standing::Current);
+        assert_eq!(detail.standing, Standing::Compliant);
         let listing = list(&w.db, &w.kek, None, None, &filter()).await.unwrap();
         assert_eq!(listing.claims[0].id, id);
         assert_eq!(listing.claims[0].access_until, Some(stamp(until)));
+        assert_eq!(
+            serde_json::to_value(&listing.claims[0]).unwrap()["standing"],
+            json!("compliant")
+        );
         assert!(
             listing.claims[1..].iter().all(|c| c.access_until.is_none()),
             "older claims kept no certificate"
@@ -884,7 +888,7 @@ grace = "1d"
             .unwrap();
         assert_eq!(
             other.standing,
-            Standing::Silent,
+            Standing::Inactive,
             "a device that never decided"
         );
 
@@ -900,12 +904,17 @@ grace = "1d"
         .await
         .unwrap();
         let detail = show(&w.db, &w.kek, None, None, id).await.unwrap();
-        assert_eq!(detail.standing, Standing::Denied);
+        assert_eq!(detail.standing, Standing::NonCompliant);
         assert_eq!(
             detail.access_until,
             Some(stamp(until)),
             "the claim keeps its own certificate end"
         );
+        let listing = list(&w.db, &w.kek, None, None, &filter()).await.unwrap();
+        let historical = listing.claims.iter().find(|c| c.id == id).unwrap();
+        let value = serde_json::to_value(historical).unwrap();
+        assert_eq!(value["standing"], json!("non_compliant"));
+        assert_eq!(value["access_until"], json!(stamp(until)));
 
         devices::record_claim(
             &mut conn,
@@ -919,14 +928,31 @@ grace = "1d"
         .await
         .unwrap();
         let detail = show(&w.db, &w.kek, None, None, id).await.unwrap();
-        assert_eq!(detail.standing, Standing::Lapsed);
+        assert_eq!(
+            detail.standing,
+            Standing::Compliant,
+            "an ended certificate does not count"
+        );
+        devices::record_claim(
+            &mut conn,
+            &w.a,
+            &hash,
+            now,
+            devices::ClaimResult::AcceptedWithWarnings,
+            Some(until),
+            &["firewall = unknown, access ends in 23h".into()],
+        )
+        .await
+        .unwrap();
+        let detail = show(&w.db, &w.kek, None, None, id).await.unwrap();
+        assert_eq!(detail.standing, Standing::InGrace);
     }
 
-    /// A device row from before the gateway kept the certificate end has a null end. Its standing is
-    /// unknown until the device claims again, and the new claim ends the doubt.
+    /// A device row from before the gateway kept the certificate end has a null end. Its standing
+    /// follows its accepted result, as any clean claim does.
     #[tokio::test]
     #[ignore = "needs TEST_DATABASE_URL"]
-    async fn a_device_with_no_recorded_certificate_end_is_unknown_until_its_next_claim() {
+    async fn a_device_with_no_recorded_certificate_end_is_compliant_by_its_result() {
         let w = world().await;
         let now = OffsetDateTime::now_utc();
         let ok = [("disk_encryption", "full"), ("firewall", "on")];
@@ -956,7 +982,7 @@ grace = "1d"
         .await
         .unwrap();
         let detail = show(&w.db, &w.kek, None, None, id).await.unwrap();
-        assert_eq!(detail.standing, Standing::Unknown);
+        assert_eq!(detail.standing, Standing::Compliant);
         assert_eq!(detail.access_until, None);
 
         let mut conn = w.db.acquire().await.unwrap();
@@ -974,8 +1000,8 @@ grace = "1d"
         let detail = show(&w.db, &w.kek, None, None, id).await.unwrap();
         assert_eq!(
             detail.standing,
-            Standing::Lapsed,
-            "a new claim without a certificate ended its access when it was decided"
+            Standing::Compliant,
+            "a new clean claim is compliant whether or not it got a certificate end"
         );
     }
 
@@ -1446,7 +1472,7 @@ grace = "1d"
                 result: Some(Outcome::Denied),
                 failed_controls: vec!["firewall".into(), "screen_lock".into()],
                 access_until: None,
-                standing: Standing::Denied,
+                standing: Standing::NonCompliant,
             }],
             unreadable: 2,
         };
@@ -1531,7 +1557,8 @@ mod timestamp_pins {
             device_standing(&db, &mut manifests, &device, now, None)
                 .await
                 .unwrap(),
-            Standing::Silent
+            Standing::Inactive,
+            "the startup manifest gives a 110-minute threshold, and the claim is 10 hours old"
         );
         let mut manifests = Manifests::new(&db, Some(&startup));
         let configured = Some(Duration::hours(20));
@@ -1539,7 +1566,7 @@ mod timestamp_pins {
             device_standing(&db, &mut manifests, &device, now, configured)
                 .await
                 .unwrap(),
-            Standing::Lapsed
+            Standing::Compliant
         );
     }
 }
