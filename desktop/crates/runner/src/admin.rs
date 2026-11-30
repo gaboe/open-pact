@@ -127,6 +127,14 @@ pub struct Device {
     pub last_claim_at: Option<String>,
     pub last_result: Option<Value>,
     pub last_reasons: Option<Value>,
+    /// `current`, `lapsed`, `unknown`, `denied` or `silent`, as `claims list` prints it. Absent
+    /// from a gateway that predates it.
+    #[serde(default)]
+    pub standing: Option<String>,
+    /// The end of the certificate of the last accepted claim, in RFC 3339. Absent from a gateway
+    /// that predates it.
+    #[serde(default)]
+    pub access_until: Option<String>,
 }
 
 /// The devices the Overview lists: revoked ones left out, the newest result first, and devices

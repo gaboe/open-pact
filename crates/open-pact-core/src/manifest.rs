@@ -1103,7 +1103,7 @@ impl fmt::Display for Schedule {
 }
 
 /// Reads whole minutes or hours: "90m", "2h". Not "+5m", "05m", "5", or "5.5h".
-fn whole_minutes(text: &str) -> Option<u32> {
+pub fn whole_minutes(text: &str) -> Option<u32> {
     let (digits, hours) = match (text.strip_suffix('m'), text.strip_suffix('h')) {
         (Some(digits), _) => (digits, false),
         (_, Some(digits)) => (digits, true),

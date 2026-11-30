@@ -1,11 +1,15 @@
+use std::collections::HashMap;
+
 use anyhow::{Context, bail};
-use open_pact_core::{EntryKind, Pseudonym};
+use open_pact_core::{EntryKind, Manifest, Pseudonym};
 use serde::Serialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use sqlx::{PgConnection, PgPool};
-use time::OffsetDateTime;
+use time::{Duration, OffsetDateTime};
 
+use crate::results::{Manifests, silent_threshold};
+use crate::standing::{self, LastDecision, Standing};
 use crate::translog;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -355,7 +359,7 @@ pub async fn note(
     Ok(note.flatten().unwrap_or_default())
 }
 
-/// One enrolment as `devices list --json` prints it. The last three fields are the gateway's last
+/// One enrolment as `devices list --json` prints it. The last claim fields are the gateway's last
 /// claim decision for this enrolment: null and empty until the device sends a claim.
 #[derive(Debug, PartialEq, Eq, Serialize)]
 pub struct DeviceRow {
@@ -373,6 +377,11 @@ pub struct DeviceRow {
     pub last_result: Option<String>,
     /// The warnings of an accepted claim, or the reasons of a denied one.
     pub last_reasons: Vec<String>,
+    /// When the certificate of this enrolment's last accepted claim ends, as `enrolled_at` is
+    /// written. Null after a denial and before the first claim.
+    pub access_until: Option<String>,
+    /// The standing of the device, with the same values as `claims list`. `json_rows` sets it.
+    pub standing: Standing,
 }
 
 /// The columns of an enrolment as `rows` selects them.
@@ -385,6 +394,10 @@ type RawRow = (
     Option<String>,
     Option<String>,
     Option<Vec<String>>,
+    Option<String>,
+    Option<OffsetDateTime>,
+    Option<OffsetDateTime>,
+    OffsetDateTime,
 );
 
 impl DeviceRow {
@@ -410,7 +423,14 @@ impl DeviceRow {
             last_claim_at: None,
             last_result: None,
             last_reasons: vec![],
+            access_until: None,
+            standing: Standing::Silent,
         }
+    }
+
+    fn with_access_until(mut self, until: Option<String>) -> Self {
+        self.access_until = until;
+        self
     }
 
     fn with_last_claim(
@@ -426,13 +446,23 @@ impl DeviceRow {
     }
 }
 
-/// Every enrolment, oldest first.
-pub async fn rows(db: &PgPool) -> anyhow::Result<Vec<DeviceRow>> {
+/// One enrolment row with its last claim decision. The decision is None until the device
+/// sends a claim.
+struct DecidedRow {
+    row: DeviceRow,
+    decision: Option<LastDecision>,
+}
+
+/// Every enrolment, oldest first, with its last claim decision. One statement reads them all, so
+/// the rows and the standings made from them come from one snapshot.
+async fn enrolments(db: &PgPool) -> anyhow::Result<Vec<DecidedRow>> {
     let rows: Vec<RawRow> = sqlx::query_as(
         "SELECT d.state, d.pseudonym, d.manifest_hash, \
                 to_char(d.enrolled_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'), i.note, \
                 to_char(d.last_claim_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'), \
-                d.last_result, d.last_reasons \
+                d.last_result, d.last_reasons, \
+                to_char(d.last_access_until AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'), \
+                d.last_claim_at, d.last_access_until, d.enrolled_at \
          FROM devices d LEFT JOIN invitations i ON i.hash = d.invitation \
          ORDER BY d.enrolled_at",
     )
@@ -441,15 +471,62 @@ pub async fn rows(db: &PgPool) -> anyhow::Result<Vec<DeviceRow>> {
     Ok(rows
         .into_iter()
         .map(
-            |(state, pseudonym, manifest, enrolled, note, last_at, last_result, last_reasons)| {
-                DeviceRow::new(state, pseudonym, manifest, enrolled, note).with_last_claim(
-                    last_at,
-                    last_result,
-                    last_reasons,
-                )
+            |(
+                state,
+                pseudonym,
+                manifest,
+                enrolled,
+                note,
+                last_at,
+                last_result,
+                last_reasons,
+                until,
+                claimed_at,
+                access_until,
+                enrolled_at,
+            )| {
+                let decision = claimed_at.map(|at| LastDecision {
+                    at,
+                    denied: last_result.as_deref() == Some("denied"),
+                    access_until,
+                    manifest: manifest.clone(),
+                    enrolled_at,
+                });
+                let row = DeviceRow::new(state, pseudonym, manifest, enrolled, note)
+                    .with_last_claim(last_at, last_result, last_reasons)
+                    .with_access_until(until);
+                DecidedRow { row, decision }
             },
         )
         .collect())
+}
+
+/// Every enrolment, oldest first.
+pub async fn rows(db: &PgPool) -> anyhow::Result<Vec<DeviceRow>> {
+    Ok(enrolments(db)
+        .await?
+        .into_iter()
+        .map(|enrolment| enrolment.row)
+        .collect())
+}
+
+/// The newest claim decision of each device over its enrolments, keyed by pseudonym. A device
+/// without a decision has no entry.
+fn newest_decisions(enrolments: &[DecidedRow]) -> HashMap<String, LastDecision> {
+    let mut newest: HashMap<String, LastDecision> = HashMap::new();
+    for enrolment in enrolments {
+        let Some(decision) = &enrolment.decision else {
+            continue;
+        };
+        let pseudonym = &enrolment.row.pseudonym;
+        match newest.get(pseudonym) {
+            Some(current) if !decision.is_newer_than(current) => {}
+            _ => {
+                newest.insert(pseudonym.clone(), decision.clone());
+            }
+        }
+    }
+    newest
 }
 
 /// The lines of `devices list`.
@@ -469,9 +546,46 @@ pub async fn list(db: &PgPool) -> anyhow::Result<String> {
     Ok(render(&rows(db).await?))
 }
 
+/// The rows of `devices list --json`, each with the standing of its device. The standing comes from
+/// the newest decision over the enrolments that the same statement read. A device with several
+/// enrolments is judged once.
+pub async fn json_rows(
+    db: &PgPool,
+    startup: Option<&Manifest>,
+    inactive_after: Option<Duration>,
+) -> anyhow::Result<Vec<DeviceRow>> {
+    let enrolments = enrolments(db).await?;
+    let newest = newest_decisions(&enrolments);
+    let mut manifests = Manifests::new(db, startup);
+    let mut standings: HashMap<String, Standing> = HashMap::new();
+    let now = OffsetDateTime::now_utc();
+    let mut rows = Vec::with_capacity(enrolments.len());
+    for enrolment in enrolments {
+        let mut row = enrolment.row;
+        if !standings.contains_key(&row.pseudonym) {
+            let standing = match newest.get(&row.pseudonym) {
+                Some(last) => {
+                    let silent_after =
+                        silent_threshold(&mut manifests, last, inactive_after).await?;
+                    standing::standing(Some(last), silent_after, now)
+                }
+                None => standing::standing(None, None, now),
+            };
+            standings.insert(row.pseudonym.clone(), standing);
+        }
+        row.standing = standings[&row.pseudonym];
+        rows.push(row);
+    }
+    Ok(rows)
+}
+
 /// `devices list --json`: an array with one object per enrolment.
-pub async fn list_json(db: &PgPool) -> anyhow::Result<String> {
-    Ok(serde_json::to_string_pretty(&rows(db).await?)? + "\n")
+pub async fn list_json(
+    db: &PgPool,
+    startup: Option<&Manifest>,
+    inactive_after: Option<Duration>,
+) -> anyhow::Result<String> {
+    Ok(serde_json::to_string_pretty(&json_rows(db, startup, inactive_after).await?)? + "\n")
 }
 
 /// How many devices are in each state. A device with several enrolments counts once per state.
@@ -528,6 +642,8 @@ mod tests {
                 "last_claim_at": null,
                 "last_result": null,
                 "last_reasons": [],
+                "access_until": null,
+                "standing": "silent",
             })
         );
     }
@@ -633,7 +749,8 @@ mod tests {
                 .await
                 .unwrap();
         }
-        let listed: Value = serde_json::from_str(&list_json(&db).await.unwrap()).unwrap();
+        let listed: Value =
+            serde_json::from_str(&list_json(&db, None, None).await.unwrap()).unwrap();
         let listed = listed.as_array().unwrap();
         assert_eq!(listed.len(), 4);
         assert_eq!(listed[0]["code"], "010101010101");
@@ -740,5 +857,122 @@ mod tests {
         assert_eq!(note(&mut conn, &plain, &manifest).await.unwrap(), "");
         let other = format!("sha256:{}", "ef".repeat(32));
         assert_eq!(note(&mut conn, &named, &other).await.unwrap(), "");
+    }
+
+    /// Run with TEST_DATABASE_URL set, as the other database tests.
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL"]
+    async fn the_json_list_gives_each_device_its_standing() {
+        let db = crate::testdb::fresh().await;
+        let demo = Manifest::parse(include_bytes!("../../../examples/manifest.toml")).unwrap();
+        let manifest = demo.hash().to_string();
+        let old = format!("pseudonym:{}", hex::encode([5u8; 32]));
+        let fresh = format!("pseudonym:{}", hex::encode([6u8; 32]));
+        crate::testdb::enrolled_device(&db, &old, &manifest).await;
+        crate::testdb::enrolled_device(&db, &fresh, &manifest).await;
+        sqlx::query(
+            "UPDATE devices SET last_claim_at = now() - interval '10 hours', last_result = 'accepted', \
+             last_access_until = now() - interval '9 hours' WHERE pseudonym = $1",
+        )
+        .bind(&old)
+        .execute(&db)
+        .await
+        .unwrap();
+        sqlx::query(
+            "UPDATE devices SET last_claim_at = now() - interval '1 minute', last_result = 'accepted', \
+             last_access_until = now() + interval '1 hour' WHERE pseudonym = $1",
+        )
+        .bind(&fresh)
+        .execute(&db)
+        .await
+        .unwrap();
+        let listed: Value =
+            serde_json::from_str(&list_json(&db, Some(&demo), None).await.unwrap()).unwrap();
+        let listed = listed.as_array().unwrap();
+        let row = |code: &str| {
+            listed
+                .iter()
+                .find(|row| row["code"] == code)
+                .unwrap()
+                .clone()
+        };
+        let stale = row("050505050505");
+        assert_eq!(stale["standing"], "silent");
+        assert!(stale["access_until"].as_str().unwrap().ends_with('Z'));
+        let current = row("060606060606");
+        assert_eq!(current["standing"], "current");
+        assert_eq!(current["last_result"], "accepted");
+    }
+
+    #[test]
+    fn a_device_takes_its_standing_from_its_newest_decision_over_its_enrolments() {
+        let at = |text: &str| open_pact_core::timestamp::parse_rfc3339(text).unwrap();
+        let decision = |denied: bool, when: &str| LastDecision {
+            at: at(when),
+            denied,
+            access_until: Some(at("2099-01-01T00:00:00Z")),
+            manifest: "sha256:aa".into(),
+            enrolled_at: at("2026-11-01T00:00:00Z"),
+        };
+        let row = |pseudonym: &str| {
+            DeviceRow::new(
+                "approved".into(),
+                pseudonym.into(),
+                "sha256:aa".into(),
+                "2026-11-01T00:00:00Z".into(),
+                None,
+            )
+        };
+        let enrolments = vec![
+            DecidedRow {
+                row: row("pseudonym:a"),
+                decision: Some(decision(true, "2026-11-17T09:00:00Z")),
+            },
+            DecidedRow {
+                row: row("pseudonym:a"),
+                decision: Some(decision(false, "2026-11-17T10:00:00Z")),
+            },
+            DecidedRow {
+                row: row("pseudonym:b"),
+                decision: None,
+            },
+        ];
+        let newest = newest_decisions(&enrolments);
+        assert_eq!(newest.len(), 1);
+        assert!(!newest["pseudonym:a"].denied);
+        assert_eq!(newest["pseudonym:a"].at, at("2026-11-17T10:00:00Z"));
+        let now = at("2026-11-17T11:00:00Z");
+        assert_eq!(
+            standing::standing(newest.get("pseudonym:a"), None, now),
+            Standing::Current
+        );
+    }
+
+    #[test]
+    fn equal_claim_times_pick_the_later_enrolment_in_any_row_order() {
+        let at = |text: &str| open_pact_core::timestamp::parse_rfc3339(text).unwrap();
+        let enrolment = |denied: bool, enrolled: &str, manifest: &str| DecidedRow {
+            row: DeviceRow::new(
+                "approved".into(),
+                "pseudonym:a".into(),
+                manifest.into(),
+                enrolled.into(),
+                None,
+            ),
+            decision: Some(LastDecision {
+                at: at("2026-11-17T09:00:00Z"),
+                denied,
+                access_until: Some(at("2099-01-01T00:00:00Z")),
+                manifest: manifest.into(),
+                enrolled_at: at(enrolled),
+            }),
+        };
+        let older = || enrolment(true, "2026-11-01T00:00:00Z", "sha256:aa");
+        let newer = || enrolment(false, "2026-11-02T00:00:00Z", "sha256:bb");
+        for rows in [vec![older(), newer()], vec![newer(), older()]] {
+            let newest = newest_decisions(&rows);
+            assert!(!newest["pseudonym:a"].denied);
+            assert_eq!(newest["pseudonym:a"].manifest, "sha256:bb");
+        }
     }
 }

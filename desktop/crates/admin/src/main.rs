@@ -37,9 +37,28 @@ enum Screen {
     Results,
 }
 
+/// One enrolment of a device. A device that moved to a new manifest has several rows with one
+/// code, so the pair names the row, not the device.
+#[derive(Clone, PartialEq, Eq)]
+struct DeviceKey {
+    pseudonym: String,
+    manifest_hash: String,
+}
+
+impl DeviceKey {
+    fn of(device: &Device) -> Self {
+        DeviceKey {
+            pseudonym: device.pseudonym.clone(),
+            manifest_hash: device.manifest_hash.clone(),
+        }
+    }
+}
+
 #[derive(Clone)]
 enum Dialog {
     Apply,
+    /// The enrolment that was clicked. The overview is read for it each time the dialog is drawn.
+    Device(DeviceKey),
     Restore(Restore, String),
     Revoke(Device),
     Approve(Device),
@@ -485,6 +504,7 @@ impl AppView {
                     Ok(Outcome::Setup(settings, active, overview, history)) => {
                         this.admin.use_settings(settings); this.active = active.clone(); this.replace_draft(active);
                         this.overview = Some(overview);
+                        this.close_gone_device_dialog();
                         this.forget_results_gateway(window, cx);
                         let skipped = history.warnings.len();
                         this.history = Some(history);
@@ -506,7 +526,7 @@ impl AppView {
                                 this.error = Some(format!("The manifest on the gateway changed. Fix {field} or discard your edits, then refresh again."));
                             }
                         }
-                        this.active = active; this.overview = Some(overview); this.status = Some("Gateway and active manifest refreshed.".into());
+                        this.active = active; this.overview = Some(overview); this.close_gone_device_dialog(); this.status = Some("Gateway and active manifest refreshed.".into());
                     }
                     Ok(Outcome::WriteFailed(error, stored, gateway)) => {
                         this.dialog = None;
@@ -884,7 +904,7 @@ impl AppView {
             .as_ref()
             .map(|overview| overview.devices.as_slice())
             .unwrap_or_default();
-        let count = |state: &str| devices.iter().filter(|d| d.state == state).count();
+        let count = |tab: &str| devices.iter().filter(|d| in_tab(d, tab)).count();
         let mut view = column()
             .gap(px(18.))
             .child(
@@ -908,6 +928,7 @@ impl AppView {
                 [
                     ("pending", "Waiting"),
                     ("approved", "Approved"),
+                    ("inactive", "Inactive"),
                     ("revoked", "Revoked"),
                 ]
                 .into_iter()
@@ -930,10 +951,11 @@ impl AppView {
             for (i, device) in overview
                 .devices
                 .iter()
-                .filter(|d| d.state == self.device_filter)
+                .filter(|d| in_tab(d, &self.device_filter))
                 .enumerate()
             {
                 let selected = device.clone();
+                let opened = DeviceKey::of(device);
                 let result = result_text(device.last_result.as_ref());
                 let reasons = reasons_text(device.last_reasons.as_ref());
                 let action = if device.state == "pending" && !overview.gateway.auto_approve {
@@ -944,6 +966,9 @@ impl AppView {
                             .small()
                             .disabled(self.busy)
                             .on_click(cx.listener(move |this, _, _, cx| {
+                                if this.busy || this.dialog.is_some() {
+                                    return;
+                                }
                                 this.dialog = Some(Dialog::Approve(selected.clone()));
                                 cx.notify();
                             })),
@@ -957,6 +982,9 @@ impl AppView {
                             .small()
                             .disabled(self.busy)
                             .on_click(cx.listener(move |this, _, _, cx| {
+                                if this.busy || this.dialog.is_some() {
+                                    return;
+                                }
                                 this.dialog = Some(Dialog::Revoke(selected.clone()));
                                 cx.notify();
                             })),
@@ -964,6 +992,52 @@ impl AppView {
                 } else {
                     None
                 };
+                let info = div()
+                    .id(("device-open", i))
+                    .flex_1()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .cursor_pointer()
+                    .hover(|row| row.bg(rgb(0xfaf8f4)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if this.busy || this.dialog.is_some() {
+                            return;
+                        }
+                        this.dialog = Some(Dialog::Device(opened.clone()));
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .w(px(140.))
+                            .flex_none()
+                            .whitespace_nowrap()
+                            .font_family(mono())
+                            .child(device.code.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .flex()
+                            .flex_col()
+                            .child(device.note.clone())
+                            .when(!reasons.is_empty(), |cell| cell.child(note(reasons))),
+                    )
+                    .child(
+                        div().w(px(160.)).child(
+                            device
+                                .last_claim_at
+                                .as_deref()
+                                .map(readable_local)
+                                .unwrap_or_else(|| "–".into()),
+                        ),
+                    )
+                    .child(
+                        div()
+                            .w(px(120.))
+                            .text_color(rgb(tone_text(result_tone(&result))))
+                            .child(result),
+                    );
                 list = list.child(
                     div()
                         .flex()
@@ -972,37 +1046,7 @@ impl AppView {
                         .py(px(10.))
                         .border_b_1()
                         .border_color(rgb(RULE_2))
-                        .child(
-                            div()
-                                .w(px(140.))
-                                .flex_none()
-                                .whitespace_nowrap()
-                                .font_family(mono())
-                                .child(device.code.clone()),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .flex()
-                                .flex_col()
-                                .child(device.note.clone())
-                                .when(!reasons.is_empty(), |cell| cell.child(note(reasons))),
-                        )
-                        .child(
-                            div().w(px(160.)).child(
-                                device
-                                    .last_claim_at
-                                    .as_deref()
-                                    .map(readable_local)
-                                    .unwrap_or_else(|| "–".into()),
-                            ),
-                        )
-                        .child(
-                            div()
-                                .w(px(120.))
-                                .text_color(rgb(tone_text(result_tone(&result))))
-                                .child(result),
-                        )
+                        .child(info)
                         .child(div().w(px(90.)).flex().justify_end().children(action)),
                 );
             }
@@ -1016,6 +1060,20 @@ impl AppView {
             .child(note("after a confirmation that says it is final.")),
         )
         .child(note("Every gateway command runs through kubectl exec."))
+    }
+
+    /// Closes the device dialog when its device is no longer in the overview.
+    fn close_gone_device_dialog(&mut self) {
+        let gone = match (&self.dialog, &self.overview) {
+            (Some(Dialog::Device(key)), Some(overview)) => {
+                listed_device(&overview.devices, key).is_none()
+            }
+            (Some(Dialog::Device(_)), None) => true,
+            _ => false,
+        };
+        if gone {
+            self.dialog = None;
+        }
     }
 
     fn dialog(&self, dialog: Dialog, cx: &Context<Self>) -> Div {
@@ -1097,6 +1155,94 @@ impl AppView {
                     } else {
                         confirm.primary()
                     }));
+            }
+            Dialog::Device(key) => 'device: {
+                let Some(device) = self
+                    .overview
+                    .as_ref()
+                    .and_then(|overview| listed_device(&overview.devices, &key))
+                    .cloned()
+                else {
+                    view = view.child(note("This device is no longer listed."));
+                    break 'device;
+                };
+                let state = device_state_label(&device);
+                let reasons: Vec<String> = device
+                    .last_reasons
+                    .as_ref()
+                    .and_then(|value| value.as_array())
+                    .map(|items| {
+                        items
+                            .iter()
+                            .map(|item| {
+                                item.as_str()
+                                    .map_or_else(|| item.to_string(), str::to_owned)
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let last_report = device
+                    .last_claim_at
+                    .as_deref()
+                    .map(readable_local)
+                    .unwrap_or_else(|| "Never".into());
+                let access_until = device
+                    .access_until
+                    .as_deref()
+                    .map(readable_local)
+                    .unwrap_or_else(|| "–".into());
+                let show_code = device.code.clone();
+                let revoke_target = device.clone();
+                view = view
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(code(device.code.clone()))
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(device.note.clone()),
+                            ),
+                    )
+                    .child(detail_row("State", state))
+                    .child(detail_row("Enrolled", readable_local(&device.enrolled_at)))
+                    .child(detail_row("Last report", last_report))
+                    .child(detail_row(
+                        "Result",
+                        result_text(device.last_result.as_ref()),
+                    ));
+                if !reasons.is_empty() {
+                    view = view.child(detail_row(
+                        "Reasons",
+                        column()
+                            .gap_1()
+                            .children(reasons.into_iter().map(|reason| div().child(reason))),
+                    ));
+                }
+                view = view.child(detail_row("Access until", access_until));
+                let mut buttons = actions().child(
+                    Button::new("device-results")
+                        .label("Show results")
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.dialog = None;
+                            this.show_device_results(show_code.clone(), window, cx);
+                        })),
+                );
+                if device.state == "approved" {
+                    buttons = buttons.child(
+                        Button::new("device-revoke")
+                            .label("Revoke")
+                            .danger()
+                            .disabled(self.busy)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.dialog = Some(Dialog::Revoke(revoke_target.clone()));
+                                cx.notify();
+                            })),
+                    );
+                }
+                view = view.child(buttons.child(close));
             }
             Dialog::Invitation(invitation) => {
                 view = view
@@ -1229,6 +1375,55 @@ fn result_row(time: String, device: Div, result: &str, reasons: String) -> Div {
                 .text_color(rgb(MUTED))
                 .child(reasons),
         )
+}
+
+/// Whether a device is inactive: approved, and silent under its manifest's threshold.
+fn is_inactive(device: &Device) -> bool {
+    device.state == "approved" && device.standing.as_deref() == Some("silent")
+}
+
+/// Whether a device belongs to the tab `tab`: a state, or `inactive`.
+/// The enrolment with this key in the overview, if it is still listed.
+fn listed_device<'a>(devices: &'a [Device], key: &DeviceKey) -> Option<&'a Device> {
+    devices.iter().find(|device| DeviceKey::of(device) == *key)
+}
+
+/// The state of a device as the detail dialog names it. Only an approved device can be inactive.
+fn device_state_label(device: &Device) -> String {
+    let state = match device.state.as_str() {
+        "pending" => "Waiting",
+        "approved" => "Approved",
+        _ => "Revoked",
+    };
+    if device.state == "approved" && device.standing.as_deref() == Some("silent") {
+        format!("{state} · Inactive")
+    } else {
+        state.to_owned()
+    }
+}
+
+fn in_tab(device: &Device, tab: &str) -> bool {
+    if tab == "inactive" {
+        is_inactive(device)
+    } else {
+        device.state == tab
+    }
+}
+
+/// One label and its value in the device dialog.
+fn detail_row(label: &'static str, value: impl IntoElement) -> Div {
+    div()
+        .flex()
+        .gap_3()
+        .items_start()
+        .child(
+            div()
+                .w(px(120.))
+                .flex_none()
+                .text_color(rgb(MUTED))
+                .child(label),
+        )
+        .child(div().flex_1().min_w_0().child(value))
 }
 
 fn device_header() -> Div {
@@ -1482,6 +1677,8 @@ impl Render for AppView {
                 div()
                     .absolute()
                     .inset_0()
+                    // Nothing under the overlay may get a mouse event while a dialog is open.
+                    .occlude()
                     .bg(rgba(0x16202b48))
                     .flex()
                     .justify_center()
@@ -1530,6 +1727,18 @@ fn snapshots(output: PathBuf) {
         ("admin-j-setup-no-contexts", Screen::Setup, true, None),
         ("admin-k-update", Screen::Overview, true, None),
         ("admin-l-devices", Screen::Devices, true, None),
+        ("admin-y-devices-inactive", Screen::Devices, true, None),
+        (
+            "admin-z-device-detail",
+            Screen::Devices,
+            true,
+            Some(Dialog::Device(DeviceKey::of(
+                &serde_json::from_str::<Vec<Device>>(include_str!(
+                    "../../../tests/fixtures/devices.json"
+                ))
+                .unwrap()[3],
+            ))),
+        ),
         ("admin-t-results", Screen::Results, true, None),
         ("admin-u-result-detail", Screen::Results, true, None),
         ("admin-v-results-empty", Screen::Results, true, None),
@@ -1639,6 +1848,7 @@ interval = \"24h\"
                 devices: serde_json::from_str(include_str!("../../../tests/fixtures/devices.json")).unwrap(),
                 deployment: serde_json::json!({"status":{"conditions":[{"type":"Available","status":"True"}]}}),
             });
+            if name == "admin-y-devices-inactive" { app.device_filter = "inactive".into(); }
             app.history = Some(History { versions: serde_json::from_str(include_str!("../../../tests/fixtures/history.json")).unwrap(), backups: vec![admin::Backup { path: "/fictional/backups/20261116T100000Z-v1-example.toml".into(), manifest_hash: admin::hash(&app.active) }], synced_at: "2026-11-16T12:30:00Z".into(), warnings: if name == "admin-f-history" { vec!["Skipped backup 20261116T101500.000Z-0123456789ab.toml: its content does not match the hash in its name. Move it out of the folder and sync again.".into()] } else { Vec::new() } });
             if screen == Screen::Results {
                 use runner::results::{ClaimDetail, ClaimList, Filters, Period, ResultFilter};
@@ -1716,7 +1926,10 @@ fn snapshot_check(name: &str, draft: &str) -> Vec<runner::admin::CheckError> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Listing, RefreshStep, can_save, refresh_step};
+    use super::{
+        Device, DeviceKey, Listing, RefreshStep, can_save, device_state_label, listed_device,
+        refresh_step,
+    };
 
     #[test]
     fn a_refresh_keeps_unread_input_and_says_when_the_gateway_changed() {
@@ -1769,5 +1982,53 @@ mod tests {
             &Listing::Idle,
             false
         ));
+    }
+
+    fn device_fixture() -> Vec<Device> {
+        serde_json::from_str(include_str!("../../../tests/fixtures/devices.json")).unwrap()
+    }
+
+    #[test]
+    fn only_an_approved_device_can_be_inactive() {
+        let mut device = device_fixture().remove(0);
+        device.state = "pending".into();
+        device.standing = Some("silent".into());
+        assert_eq!(device_state_label(&device), "Waiting");
+        device.state = "approved".into();
+        assert_eq!(device_state_label(&device), "Approved · Inactive");
+        device.standing = Some("current".into());
+        assert_eq!(device_state_label(&device), "Approved");
+        device.state = "revoked".into();
+        device.standing = Some("silent".into());
+        assert_eq!(device_state_label(&device), "Revoked");
+    }
+
+    #[test]
+    fn a_device_is_found_by_its_key_only_while_it_is_listed() {
+        let devices = device_fixture();
+        let key = DeviceKey::of(&devices[3]);
+        assert_eq!(
+            listed_device(&devices, &key).map(|device| device.code.as_str()),
+            Some(devices[3].code.as_str())
+        );
+        assert!(listed_device(&devices[..3], &key).is_none());
+    }
+
+    #[test]
+    fn two_enrolments_of_one_pseudonym_show_the_clicked_one() {
+        let newer = device_fixture().remove(3);
+        assert_eq!(device_state_label(&newer), "Approved · Inactive");
+        let mut older = newer.clone();
+        older.state = "pending".into();
+        older.standing = Some("silent".into());
+        older.manifest_hash = "sha256:00000000".into();
+        let devices = vec![older.clone(), newer.clone()];
+        let shown = listed_device(&devices, &DeviceKey::of(&newer)).unwrap();
+        assert_eq!(shown.manifest_hash, newer.manifest_hash);
+        assert_eq!(device_state_label(shown), "Approved · Inactive");
+        assert_eq!(shown.state, "approved", "the detail offers Revoke");
+        let shown = listed_device(&devices, &DeviceKey::of(&older)).unwrap();
+        assert_eq!(device_state_label(shown), "Waiting");
+        assert!(listed_device(&devices[1..], &DeviceKey::of(&older)).is_none());
     }
 }

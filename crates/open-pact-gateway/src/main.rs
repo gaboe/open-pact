@@ -1780,6 +1780,49 @@ fn parse_log_origin(origin: Option<String>) -> anyhow::Result<String> {
     Ok(origin)
 }
 
+/// `INACTIVE_AFTER`, read where the claims and the device list run. Unset means no override.
+fn inactive_after() -> anyhow::Result<Option<time::Duration>> {
+    inactive_after_from(std::env::var("INACTIVE_AFTER"))
+}
+
+/// The value of `INACTIVE_AFTER`. Empty or non-UTF-8 text is an error, never the default.
+fn inactive_after_from(
+    value: Result<String, std::env::VarError>,
+) -> anyhow::Result<Option<time::Duration>> {
+    match value {
+        Ok(text) => standing::parse_inactive_after(Some(&text)),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(std::env::VarError::NotUnicode(_)) => {
+            anyhow::bail!("INACTIVE_AFTER must be valid UTF-8")
+        }
+    }
+}
+
+#[cfg(test)]
+mod inactive_after_tests {
+    use super::*;
+
+    #[test]
+    fn only_an_unset_variable_means_the_default() {
+        use std::os::unix::ffi::OsStringExt;
+        assert_eq!(
+            inactive_after_from(Err(std::env::VarError::NotPresent)).unwrap(),
+            None
+        );
+        for text in ["", "  ", "7d"] {
+            let error = inactive_after_from(Ok(text.to_owned()))
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("INACTIVE_AFTER"), "{error}");
+        }
+        let raw = std::ffi::OsString::from_vec(vec![0xff, 0xfe]);
+        let error = inactive_after_from(Err(std::env::VarError::NotUnicode(raw)))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("INACTIVE_AFTER"), "{error}");
+    }
+}
+
 fn env_flag(name: &str) -> anyhow::Result<bool> {
     match std::env::var(name).as_deref() {
         Err(_) | Ok("" | "false" | "0") => Ok(false),
@@ -1898,12 +1941,35 @@ fn manifest_path() -> String {
     std::env::var("MANIFEST_PATH").unwrap_or_else(|_| "examples/manifest.toml".into())
 }
 
-/// The manifest this process enforces: the file at `MANIFEST_PATH`, or the example manifest.
-fn read_manifest() -> anyhow::Result<(String, String, Manifest)> {
-    let path = manifest_path();
-    let toml = std::fs::read_to_string(&path)?;
-    let manifest = Manifest::parse(toml.as_bytes())?;
-    Ok((path, toml, manifest))
+/// The manifest this process enforces, chosen the one way everywhere: the active database
+/// version, else the file at `path` (`MANIFEST_PATH`, or the example manifest). Returns where it
+/// came from, its text and the parsed manifest. The server start and the `claims` and
+/// `devices` commands all use it.
+fn select_manifest(
+    active: Option<&manifests::Version>,
+    path: &str,
+) -> anyhow::Result<(String, String, Manifest)> {
+    match active {
+        Some(row) => Ok((
+            "database".into(),
+            row.toml.clone(),
+            Manifest::parse(row.toml.as_bytes())?,
+        )),
+        None => {
+            let toml = std::fs::read_to_string(path)?;
+            let manifest = Manifest::parse(toml.as_bytes())?;
+            Ok((path.to_owned(), toml, manifest))
+        }
+    }
+}
+
+/// The manifest the gateway serves, for a command that can do without it: None when no
+/// database version is active and the file is missing or invalid.
+async fn serving_manifest(db: &PgPool, path: &str) -> anyhow::Result<Option<Manifest>> {
+    let active = manifests::active(db).await?;
+    Ok(select_manifest(active.as_ref(), path)
+        .ok()
+        .map(|(_, _, manifest)| manifest))
 }
 
 /// The hash of the startup file, or None when that file does not exist. Only a missing file is
@@ -1923,7 +1989,11 @@ async fn admin_devices(db: &PgPool, command: DevicesCommand) -> anyhow::Result<(
             return Ok(());
         }
         DevicesCommand::List { json: true } => {
-            print!("{}", devices::list_json(db).await?);
+            let startup = serving_manifest(db, &manifest_path()).await?;
+            print!(
+                "{}",
+                devices::list_json(db, startup.as_ref(), inactive_after()?).await?
+            );
             return Ok(());
         }
         DevicesCommand::Approve { prefix } => (
@@ -2076,14 +2146,7 @@ async fn serve(db: PgPool, read_connections: u32) -> anyhow::Result<()> {
         eprintln!("logging requests slower than {ms} ms");
     }
     let active = manifests::active(&db).await?;
-    let (manifest_path, toml, manifest) = match &active {
-        Some(row) => (
-            "database".into(),
-            row.toml.clone(),
-            Manifest::parse(row.toml.as_bytes())?,
-        ),
-        None => read_manifest()?,
-    };
+    let (manifest_path, toml, manifest) = select_manifest(active.as_ref(), &manifest_path())?;
     eprintln!("enforcing {manifest_path} {}", manifest.hash());
     if manifest.body().min_trust_level > open_pact_core::TrustLevel::L0 {
         eprintln!(
@@ -2326,14 +2389,20 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
         Command::Manifest { command } => manifests::run(&db, command).await,
         Command::Devices { command } => admin_devices(&db, command).await,
         Command::Claims { command } => {
-            let startup = read_manifest().ok().map(|(_, _, manifest)| manifest);
-            results::run(&db, &SealingKey::kek_from_env()?, startup.as_ref(), command).await
+            let startup = serving_manifest(&db, &manifest_path()).await?;
+            let inactive_after = inactive_after()?;
+            results::run(
+                &db,
+                &SealingKey::kek_from_env()?,
+                startup.as_ref(),
+                inactive_after,
+                command,
+            )
+            .await
         }
         Command::Status { json } => {
-            let manifest = match manifests::active(&db).await? {
-                Some(row) => Manifest::parse(row.toml.as_bytes())?,
-                None => read_manifest()?.2,
-            };
+            let active = manifests::active(&db).await?;
+            let manifest = select_manifest(active.as_ref(), &manifest_path())?.2;
             let document = status(
                 &db,
                 &SealingKey::kek_from_env()?,
@@ -2440,6 +2509,45 @@ mod tests {
         }
     }
 
+    /// The commands judge silence by the manifest the gateway serves: the active database version
+    /// comes before the file, so a missing `MANIFEST_PATH` does not hide it.
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL and LOG_ORIGIN"]
+    async fn the_commands_use_the_active_database_manifest_when_the_file_is_missing() {
+        let db = testdb::fresh().await;
+        let keys = Keys::load_or_create(&db, &SealingKey::new(&TEST_KEK))
+            .await
+            .unwrap();
+        manifests::set_for_test(&db, &keys, DEMO).await;
+        let device = format!("pseudonym:{}", hex::encode([7u8; 32]));
+        let replaced = format!("sha256:{}", "ab".repeat(32));
+        testdb::enrolled_device(&db, &device, &replaced).await;
+        sqlx::query(
+            "UPDATE devices SET last_claim_at = now() - interval '10 hours', last_result = 'accepted', \
+             last_access_until = now() - interval '9 hours' WHERE pseudonym = $1",
+        )
+        .bind(&device)
+        .execute(&db)
+        .await
+        .unwrap();
+        let missing = "/nonexistent/manifest.toml";
+        let startup = serving_manifest(&db, missing).await.unwrap();
+        assert_eq!(
+            startup.as_ref().map(|manifest| manifest.hash().to_string()),
+            Some(Manifest::parse(DEMO.as_bytes()).unwrap().hash().to_string())
+        );
+        let listed: Value = serde_json::from_str(
+            &devices::list_json(&db, startup.as_ref(), None)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(listed[0]["standing"], "silent");
+        let without: Value =
+            serde_json::from_str(&devices::list_json(&db, None, None).await.unwrap()).unwrap();
+        assert_eq!(without[0]["standing"], "lapsed");
+    }
+
     #[tokio::test]
     #[ignore = "needs TEST_DATABASE_URL and LOG_ORIGIN"]
     async fn manifest_reloads_keep_one_siem_sink() {
@@ -2501,7 +2609,7 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(reasons, ["manifest_toml is not a valid manifest"]);
-        let listed = devices::list_json(&db).await.unwrap();
+        let listed = devices::list_json(&db, None, None).await.unwrap();
         assert!(!listed.contains("fictional_private_marker"), "{listed}");
         assert!(!listed.contains("fictional-private-value"), "{listed}");
     }
@@ -5098,7 +5206,7 @@ grace = "1d"
                 .unwrap()
         };
         let listed = || async {
-            let text = devices::list_json(&db).await.unwrap();
+            let text = devices::list_json(&db, None, None).await.unwrap();
             serde_json::from_str::<Vec<Value>>(&text).unwrap()
         };
 

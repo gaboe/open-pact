@@ -34,6 +34,7 @@ pub use log::{
     Entry, EntryKind, Frontier, LogHash, MerkleCache, consistency_proof, inclusion_proof,
     leaf_hash, root, verify_consistency, verify_inclusion,
 };
+pub use manifest::whole_minutes;
 pub use manifest::{
     Accepted, AcceptedValues, CheckPeriod, Control, ControlValue, IntegerOutput, IntegerRange,
     Interval, LogPolicy, Manifest, ManifestBody, Maximum, Metadata, Minimum, OnConnect, Os, Output,

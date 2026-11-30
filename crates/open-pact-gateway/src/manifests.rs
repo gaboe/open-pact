@@ -139,10 +139,7 @@ pub async fn run(db: &PgPool, command: Command) -> anyhow::Result<()> {
                         .await?
                         .ok_or_else(|| anyhow::anyhow!("manifest version does not exist"))?
                 }
-                None => match active(db).await? {
-                    Some(row) => row.toml,
-                    None => read_manifest()?.1,
-                },
+                None => select_manifest(active(db).await?.as_ref(), &manifest_path())?.1,
             };
             std::io::stdout().write_all(toml.as_bytes())?;
         }

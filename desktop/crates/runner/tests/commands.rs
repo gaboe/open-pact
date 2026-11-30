@@ -28,7 +28,7 @@ fn admin_screens_use_context_namespace_and_gateway_json() {
     admin.kubectl = fixture("bin/kubectl");
     assert!(!admin.gateway().unwrap().auto_approve);
     let devices = admin.devices().unwrap();
-    assert_eq!(devices.len(), 3);
+    assert_eq!(devices.len(), 4);
     assert!(devices.iter().any(|d| d.state == "pending"));
     assert!(runner::admin::ready(&admin.deployment().unwrap()));
     assert!(
@@ -392,6 +392,7 @@ fn the_overview_lists_live_devices_by_newest_result() {
             "approved-newest",
             "fictional-a",
             "fictional-b",
+            "fictional-d",
             "approved-none",
             "fictional-c"
         ]

@@ -18,11 +18,11 @@ use open_pact_core::{
 use serde::Serialize;
 use serde_json::Value;
 use sqlx::PgPool;
-use time::OffsetDateTime;
+use time::{Duration, OffsetDateTime};
 
 use crate::claims::{Opener, SELECT_STORED, Stored, StoredRow};
 use crate::seal::SealingKey;
-use crate::standing::{self, Standing};
+use crate::standing::{self, LastDecision, Standing};
 use crate::{devices, grace};
 
 /// How many rows one query reads while `list` looks for matches.
@@ -184,14 +184,14 @@ fn parse_claim(stored: &Value) -> anyhow::Result<Claim> {
 }
 
 /// The manifests of claims, read once each: a stored version, or the one the process started with.
-struct Manifests<'a> {
+pub(crate) struct Manifests<'a> {
     db: &'a PgPool,
     startup: Option<&'a Manifest>,
     found: HashMap<String, Option<Manifest>>,
 }
 
 impl<'a> Manifests<'a> {
-    fn new(db: &'a PgPool, startup: Option<&'a Manifest>) -> Self {
+    pub(crate) fn new(db: &'a PgPool, startup: Option<&'a Manifest>) -> Self {
         Manifests {
             db,
             startup,
@@ -199,7 +199,7 @@ impl<'a> Manifests<'a> {
         }
     }
 
-    async fn get(&mut self, hash: &str) -> anyhow::Result<Option<&Manifest>> {
+    pub(crate) async fn get(&mut self, hash: &str) -> anyhow::Result<Option<&Manifest>> {
         if !self.found.contains_key(hash) {
             let toml: Option<String> = sqlx::query_scalar(
                 "SELECT toml FROM manifest_versions WHERE hash = $1 ORDER BY version DESC LIMIT 1",
@@ -246,20 +246,33 @@ fn access_until(stored: &Value) -> Option<String> {
     stored["certificate_not_after"].as_str().map(str::to_owned)
 }
 
-/// The standing of a device now, from its last claim decision and the send interval of the
-/// manifest that decision was made under.
-async fn device_standing(
+/// The silent threshold of a device whose last claim decision is `last`. It reads the manifest
+/// that decision was made under. When that version is no longer stored, the manifest the process
+/// started with stands in for it. `inactive_after` wins when it is set.
+pub(crate) async fn silent_threshold(
+    manifests: &mut Manifests<'_>,
+    last: &LastDecision,
+    inactive_after: Option<Duration>,
+) -> anyhow::Result<Option<Duration>> {
+    let startup = manifests.startup;
+    let stored = manifests.get(&last.manifest).await?;
+    Ok(standing::silent_after(stored.or(startup), inactive_after))
+}
+
+/// The standing of a device now, from its last claim decision and its silent threshold.
+pub(crate) async fn device_standing(
     db: &PgPool,
     manifests: &mut Manifests<'_>,
     device: &str,
     now: OffsetDateTime,
+    inactive_after: Option<Duration>,
 ) -> anyhow::Result<Standing> {
     let last = standing::last_decision(db, device).await?;
-    let interval = match &last {
-        Some(last) => standing::send_interval(manifests.get(&last.manifest).await?),
+    let silent_after = match &last {
+        Some(last) => silent_threshold(manifests, last, inactive_after).await?,
         None => None,
     };
-    Ok(standing::standing(last.as_ref(), interval, now))
+    Ok(standing::standing(last.as_ref(), silent_after, now))
 }
 
 fn outcome(allowed: Option<bool>, failed: Option<&[String]>) -> Option<Outcome> {
@@ -275,6 +288,7 @@ pub async fn list(
     db: &PgPool,
     kek: &SealingKey,
     startup: Option<&Manifest>,
+    inactive_after: Option<Duration>,
     filter: &Filter,
 ) -> anyhow::Result<Listing> {
     let device = filter
@@ -343,7 +357,9 @@ pub async fn list(
                 notes.insert(stored.device.clone(), note);
             }
             if !standings.contains_key(&stored.device) {
-                let standing = device_standing(db, &mut manifests, &stored.device, now).await?;
+                let standing =
+                    device_standing(db, &mut manifests, &stored.device, now, inactive_after)
+                        .await?;
                 standings.insert(stored.device.clone(), standing);
             }
             listing.claims.push(Summary {
@@ -373,6 +389,7 @@ pub async fn show(
     db: &PgPool,
     kek: &SealingKey,
     startup: Option<&Manifest>,
+    inactive_after: Option<Duration>,
     id: i64,
 ) -> anyhow::Result<Detail> {
     let row: Option<StoredRow> = sqlx::query_as(&format!("{SELECT_STORED} WHERE id = $1"))
@@ -458,7 +475,14 @@ pub async fn show(
             None,
         ),
     };
-    let standing = device_standing(db, &mut manifests, &device, OffsetDateTime::now_utc()).await?;
+    let standing = device_standing(
+        db,
+        &mut manifests,
+        &device,
+        OffsetDateTime::now_utc(),
+        inactive_after,
+    )
+    .await?;
     Ok(Detail {
         id,
         received_at: stamp(received_at),
@@ -548,6 +572,7 @@ pub async fn run(
     db: &PgPool,
     kek: &SealingKey,
     startup: Option<&Manifest>,
+    inactive_after: Option<Duration>,
     command: Command,
 ) -> anyhow::Result<()> {
     match command {
@@ -564,7 +589,7 @@ pub async fn run(
                 since,
                 limit: limit as usize,
             };
-            let listing = list(db, kek, startup, &filter).await?;
+            let listing = list(db, kek, startup, inactive_after, &filter).await?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&listing)?);
             } else {
@@ -572,7 +597,7 @@ pub async fn run(
             }
         }
         Command::Show { id, json } => {
-            let detail = show(db, kek, startup, id).await?;
+            let detail = show(db, kek, startup, inactive_after, id).await?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&detail)?);
             } else {
@@ -842,10 +867,10 @@ grace = "1d"
         .await
         .unwrap();
 
-        let detail = show(&w.db, &w.kek, None, id).await.unwrap();
+        let detail = show(&w.db, &w.kek, None, None, id).await.unwrap();
         assert_eq!(detail.access_until, Some(stamp(until)));
         assert_eq!(detail.standing, Standing::Current);
-        let listing = list(&w.db, &w.kek, None, &filter()).await.unwrap();
+        let listing = list(&w.db, &w.kek, None, None, &filter()).await.unwrap();
         assert_eq!(listing.claims[0].id, id);
         assert_eq!(listing.claims[0].access_until, Some(stamp(until)));
         assert!(
@@ -874,7 +899,7 @@ grace = "1d"
         )
         .await
         .unwrap();
-        let detail = show(&w.db, &w.kek, None, id).await.unwrap();
+        let detail = show(&w.db, &w.kek, None, None, id).await.unwrap();
         assert_eq!(detail.standing, Standing::Denied);
         assert_eq!(
             detail.access_until,
@@ -893,7 +918,7 @@ grace = "1d"
         )
         .await
         .unwrap();
-        let detail = show(&w.db, &w.kek, None, id).await.unwrap();
+        let detail = show(&w.db, &w.kek, None, None, id).await.unwrap();
         assert_eq!(detail.standing, Standing::Lapsed);
     }
 
@@ -930,7 +955,7 @@ grace = "1d"
         .execute(&w.db)
         .await
         .unwrap();
-        let detail = show(&w.db, &w.kek, None, id).await.unwrap();
+        let detail = show(&w.db, &w.kek, None, None, id).await.unwrap();
         assert_eq!(detail.standing, Standing::Unknown);
         assert_eq!(detail.access_until, None);
 
@@ -946,7 +971,7 @@ grace = "1d"
         )
         .await
         .unwrap();
-        let detail = show(&w.db, &w.kek, None, id).await.unwrap();
+        let detail = show(&w.db, &w.kek, None, None, id).await.unwrap();
         assert_eq!(
             detail.standing,
             Standing::Lapsed,
@@ -962,7 +987,7 @@ grace = "1d"
     #[ignore = "needs TEST_DATABASE_URL"]
     async fn lists_the_newest_claim_first_with_its_device_note_result_and_failed_controls() {
         let w = world().await;
-        let listing = list(&w.db, &w.kek, None, &filter()).await.unwrap();
+        let listing = list(&w.db, &w.kek, None, None, &filter()).await.unwrap();
         let [c1, c2, c3, c4, c5] = w.ids;
         assert_eq!(ids(&listing), [c5, c4, c3, c2, c1]);
         assert_eq!(listing.unreadable, 0);
@@ -1007,14 +1032,14 @@ grace = "1d"
                 device: Some(prefix.to_string()),
                 ..filter()
             };
-            let listing = list(&w.db, &w.kek, None, &only_a).await.unwrap();
+            let listing = list(&w.db, &w.kek, None, None, &only_a).await.unwrap();
             assert_eq!(ids(&listing), [c5, c3, c1], "{prefix}");
         }
         let short = Filter {
             device: Some(hex[..7].to_string()),
             ..filter()
         };
-        assert!(list(&w.db, &w.kek, None, &short).await.is_err());
+        assert!(list(&w.db, &w.kek, None, None, &short).await.is_err());
 
         for (result, expected) in [
             (Outcome::Accepted, vec![c4, c1]),
@@ -1025,7 +1050,7 @@ grace = "1d"
                 result: Some(result),
                 ..filter()
             };
-            let listing = list(&w.db, &w.kek, None, &only).await.unwrap();
+            let listing = list(&w.db, &w.kek, None, None, &only).await.unwrap();
             assert_eq!(ids(&listing), expected, "{result:?}");
         }
 
@@ -1033,7 +1058,7 @@ grace = "1d"
             since: Some(at("2026-10-03T08:00:00Z")),
             ..filter()
         };
-        let listing = list(&w.db, &w.kek, None, &since).await.unwrap();
+        let listing = list(&w.db, &w.kek, None, None, &since).await.unwrap();
         assert_eq!(ids(&listing), [c5, c4, c3], "since is inclusive");
 
         let both = Filter {
@@ -1042,7 +1067,10 @@ grace = "1d"
             since: Some(at("2026-10-01T08:00:00Z")),
             ..filter()
         };
-        assert_eq!(ids(&list(&w.db, &w.kek, None, &both).await.unwrap()), [c5]);
+        assert_eq!(
+            ids(&list(&w.db, &w.kek, None, None, &both).await.unwrap()),
+            [c5]
+        );
     }
 
     #[tokio::test]
@@ -1053,7 +1081,7 @@ grace = "1d"
             limit: 2,
             ..filter()
         };
-        let listing = list(&w.db, &w.kek, None, &two).await.unwrap();
+        let listing = list(&w.db, &w.kek, None, None, &two).await.unwrap();
         assert_eq!(ids(&listing), [w.ids[4], w.ids[3]]);
 
         let hash = w.manifest.hash();
@@ -1072,20 +1100,24 @@ grace = "1d"
             device: Some(w.a.as_str().into()),
             ..filter()
         };
-        let listing = list(&w.db, &w.kek, None, &only_a).await.unwrap();
+        let listing = list(&w.db, &w.kek, None, None, &only_a).await.unwrap();
         assert_eq!(
             ids(&listing),
             [w.ids[4], w.ids[2], w.ids[0]],
             "claims of A sit behind more than one batch"
         );
-        let all = list(&w.db, &w.kek, None, &filter()).await.unwrap();
+        let all = list(&w.db, &w.kek, None, None, &filter()).await.unwrap();
         assert_eq!(all.claims.len(), 100);
         let all = Filter {
             limit: 1000,
             ..filter()
         };
         assert_eq!(
-            list(&w.db, &w.kek, None, &all).await.unwrap().claims.len(),
+            list(&w.db, &w.kek, None, None, &all)
+                .await
+                .unwrap()
+                .claims
+                .len(),
             5 + BATCH as usize + 5
         );
     }
@@ -1119,7 +1151,7 @@ grace = "1d"
             .rows_affected();
         assert_eq!(shredded, 1);
 
-        let listing = list(&w.db, &w.kek, None, &filter()).await.unwrap();
+        let listing = list(&w.db, &w.kek, None, None, &filter()).await.unwrap();
         assert_eq!(listing.unreadable, 1);
         assert_eq!(
             listing.claims.len(),
@@ -1131,18 +1163,21 @@ grace = "1d"
             result: Some(Outcome::Denied),
             ..filter()
         };
-        let listing = list(&w.db, &w.kek, None, &only_denied).await.unwrap();
+        let listing = list(&w.db, &w.kek, None, None, &only_denied).await.unwrap();
         assert_eq!((ids(&listing), listing.unreadable), (vec![w.ids[2]], 1));
         let since = Filter {
             since: Some(at("2026-09-01T00:00:00Z")),
             ..filter()
         };
         assert_eq!(
-            list(&w.db, &w.kek, None, &since).await.unwrap().unreadable,
+            list(&w.db, &w.kek, None, None, &since)
+                .await
+                .unwrap()
+                .unreadable,
             0
         );
 
-        let error = show(&w.db, &w.kek, None, short).await.unwrap_err();
+        let error = show(&w.db, &w.kek, None, None, short).await.unwrap_err();
         assert!(error.to_string().contains("month was deleted"), "{error:#}");
     }
 
@@ -1161,7 +1196,7 @@ grace = "1d"
         .await
         .unwrap();
 
-        let warned = show(&w.db, &w.kek, None, w.ids[1]).await.unwrap();
+        let warned = show(&w.db, &w.kek, None, None, w.ids[1]).await.unwrap();
         assert_eq!(warned.result, Some(Outcome::Warnings));
         assert_eq!(warned.os, Os::Linux);
         assert_eq!(warned.client_version, "0.6.0");
@@ -1192,7 +1227,7 @@ grace = "1d"
         assert_eq!(document["controls"][1]["status"], "fail");
         assert_eq!(document["controls"][1]["value"], "off");
 
-        let denied = show(&w.db, &w.kek, None, w.ids[2]).await.unwrap();
+        let denied = show(&w.db, &w.kek, None, None, w.ids[2]).await.unwrap();
         assert_eq!(denied.result, Some(Outcome::Denied));
         let disk = &denied.controls[0];
         assert_eq!(
@@ -1266,7 +1301,7 @@ grace = "1d"
 
         let kek = SealingKey::new(&KEK);
         for id in [off, unknown] {
-            let detail = show(&db, &kek, None, id).await.unwrap();
+            let detail = show(&db, &kek, None, None, id).await.unwrap();
             let firewall = detail.controls.iter().find(|c| c.id == "firewall").unwrap();
             assert_eq!(
                 firewall.deadline.as_deref(),
@@ -1290,7 +1325,7 @@ grace = "1d"
         .await
         .unwrap();
 
-        let unknown = show(&w.db, &w.kek, None, w.ids[4]).await.unwrap();
+        let unknown = show(&w.db, &w.kek, None, None, w.ids[4]).await.unwrap();
         assert_eq!(unknown.os, Os::Macos);
         let disk = &unknown.controls[0];
         assert_eq!(disk.status, Status::Unknown);
@@ -1338,14 +1373,16 @@ grace = "1d"
         )
         .await;
 
-        let from_startup = show(&db, &kek, Some(&manifest), id).await.unwrap();
+        let from_startup = show(&db, &kek, Some(&manifest), None, id).await.unwrap();
         assert_eq!(from_startup.result, Some(Outcome::Warnings));
         assert_eq!(from_startup.controls[0].status, Status::Fail);
         assert_eq!(from_startup.controls[0].required.as_deref(), Some("full"));
-        let listing = list(&db, &kek, Some(&manifest), &filter()).await.unwrap();
+        let listing = list(&db, &kek, Some(&manifest), None, &filter())
+            .await
+            .unwrap();
         assert_eq!(listing.claims[0].failed_controls, ["disk_encryption"]);
 
-        let blind = show(&db, &kek, None, id).await.unwrap();
+        let blind = show(&db, &kek, None, None, id).await.unwrap();
         assert_eq!(
             blind.result,
             Some(Outcome::Accepted),
@@ -1358,7 +1395,7 @@ grace = "1d"
                 .all(|c| c.required.is_none() && c.status == Status::Unknown)
         );
         assert_eq!(blind.controls.len(), 2);
-        let listing = list(&db, &kek, None, &filter()).await.unwrap();
+        let listing = list(&db, &kek, None, None, &filter()).await.unwrap();
         assert_eq!(listing.claims[0].result, Some(Outcome::Accepted));
         assert!(listing.claims[0].failed_controls.is_empty());
     }
@@ -1367,7 +1404,7 @@ grace = "1d"
     #[ignore = "needs TEST_DATABASE_URL"]
     async fn show_fails_for_an_unknown_id_and_reads_a_claim_nothing_decided() {
         let w = world().await;
-        let error = show(&w.db, &w.kek, None, 987_654).await.unwrap_err();
+        let error = show(&w.db, &w.kek, None, None, 987_654).await.unwrap_err();
         assert_eq!(error.to_string(), "no claim with id 987654");
 
         sqlx::query("UPDATE claims SET allowed = NULL WHERE id = $1")
@@ -1375,14 +1412,14 @@ grace = "1d"
             .execute(&w.db)
             .await
             .unwrap();
-        let listing = list(&w.db, &w.kek, None, &filter()).await.unwrap();
+        let listing = list(&w.db, &w.kek, None, None, &filter()).await.unwrap();
         assert_eq!(listing.claims[4].result, None);
         let none = Filter {
             result: Some(Outcome::Accepted),
             ..filter()
         };
         assert_eq!(
-            ids(&list(&w.db, &w.kek, None, &none).await.unwrap()),
+            ids(&list(&w.db, &w.kek, None, None, &none).await.unwrap()),
             [w.ids[3]]
         );
     }
@@ -1467,5 +1504,42 @@ mod timestamp_pins {
                 Err(format!("not an RFC 3339 time: {text}"))
             );
         }
+    }
+
+    /// Run with TEST_DATABASE_URL set, as the other database tests.
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL"]
+    async fn a_threshold_falls_back_to_the_startup_manifest_when_the_decision_manifest_is_gone() {
+        let db = crate::testdb::fresh().await;
+        let startup =
+            open_pact_core::Manifest::parse(include_bytes!("../../../examples/manifest.toml"))
+                .unwrap();
+        let replaced = format!("sha256:{}", "ab".repeat(32));
+        let device = format!("pseudonym:{}", hex::encode([7u8; 32]));
+        crate::testdb::enrolled_device(&db, &device, &replaced).await;
+        sqlx::query(
+            "UPDATE devices SET last_claim_at = now() - interval '10 hours', last_result = 'accepted', \
+             last_access_until = now() - interval '9 hours' WHERE pseudonym = $1",
+        )
+        .bind(&device)
+        .execute(&db)
+        .await
+        .unwrap();
+        let now = OffsetDateTime::now_utc();
+        let mut manifests = Manifests::new(&db, Some(&startup));
+        assert_eq!(
+            device_standing(&db, &mut manifests, &device, now, None)
+                .await
+                .unwrap(),
+            Standing::Silent
+        );
+        let mut manifests = Manifests::new(&db, Some(&startup));
+        let configured = Some(Duration::hours(20));
+        assert_eq!(
+            device_standing(&db, &mut manifests, &device, now, configured)
+                .await
+                .unwrap(),
+            Standing::Lapsed
+        );
     }
 }
