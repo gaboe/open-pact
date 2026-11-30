@@ -4,6 +4,7 @@ pub mod client;
 pub mod desktop;
 #[cfg(feature = "client")]
 pub mod engine;
+pub mod lang;
 pub mod link;
 pub mod manifest;
 pub mod ownership;
@@ -16,6 +17,7 @@ pub mod samples;
 pub mod status_text;
 pub mod text;
 pub mod update;
+pub mod words;
 pub mod zone;
 
 use serde::de::DeserializeOwned;

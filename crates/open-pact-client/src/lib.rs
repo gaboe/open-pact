@@ -102,7 +102,7 @@ pub use json_out::{ClaimReport, ControlReport, JoinStep, StepState, WAITING_FOR_
 pub use schedule::Command as ScheduleCommand;
 pub use schedule::JobStatus;
 pub use session::{Cancelled, JoinChoices, Session};
-pub use status::Options as StatusOptions;
+pub use status::{EnrolmentChanged, Options as StatusOptions};
 pub use update::Notice;
 
 /// What a command line asks for, after a parser read it. The CLI maps its arguments to this and

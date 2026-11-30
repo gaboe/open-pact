@@ -1,10 +1,13 @@
+use crate::lang::Lang;
 use crate::text::{Tone, short_hash};
 use crate::update::{self, Platform, UpdateState};
+use crate::words::{MenuWords, Words};
 use gpui::{prelude::*, *};
 use gpui_component::{
     Disableable, Icon, Root, Sizable, Theme, ThemeMode,
     button::{Button, ButtonVariants},
 };
+use std::rc::Rc;
 use std::time::Duration;
 
 pub const PAPER: u32 = 0xf5f3ee;
@@ -188,10 +191,11 @@ pub fn banner(text: impl Into<SharedString>, color: u32, wash: u32) -> Div {
 
 /// A slim strip at the top of the window while an update is on offer, running, or failed.
 pub fn update_banner(
+    w: &Words,
     state: &UpdateState,
     update: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Option<Div> {
-    let text = state.text()?;
+    let text = state.text(w)?;
     let (ink, _, wash) = tone_colors(if matches!(state, UpdateState::Failed(..)) {
         Tone::Bad
     } else {
@@ -211,7 +215,7 @@ pub fn update_banner(
             .text_size(px(13.))
             .font_weight(FontWeight::SEMIBOLD)
             .child(div().flex_1().min_w_0().child(text))
-            .when_some(state.button(), |strip, label| {
+            .when_some(state.button(w), |strip, label| {
                 strip.child(
                     Button::new("update")
                         .label(label)
@@ -455,7 +459,7 @@ pub fn terminal(runner: &crate::Runner) -> Div {
 /// The commands that the app still runs as processes (the update check, the removal of another
 /// copy) follow, because they leave evidence too.
 #[cfg(feature = "client")]
-pub fn operations(log: &crate::engine::OperationLog, runner: &crate::Runner) -> Div {
+pub fn operations(w: &Words, log: &crate::engine::OperationLog, runner: &crate::Runner) -> Div {
     let entries = log.entries();
     let mut panel = div()
         .flex()
@@ -465,13 +469,17 @@ pub fn operations(log: &crate::engine::OperationLog, runner: &crate::Runner) -> 
         .font_family(mono())
         .text_color(rgb(TERM_INK));
     if entries.is_empty() {
-        panel = panel.child(div().text_color(rgb(TERM_DIM)).child("No operations yet."));
+        panel = panel.child(
+            div()
+                .text_color(rgb(TERM_DIM))
+                .child(w.chrome.no_operations),
+        );
     }
     for entry in entries {
         let (color, text) = match entry.result {
-            None => (TERM_DIM, "running…".to_owned()),
+            None => (TERM_DIM, w.chrome.running.to_owned()),
             Some(Ok(text)) => (TERM_DIM, text),
-            Some(Err(text)) => (0xe3b776, format!("failed: {text}")),
+            Some(Err(text)) => (0xe3b776, format!("{} {text}", w.chrome.failed)),
         };
         panel = panel.child(
             div()
@@ -501,15 +509,17 @@ pub fn operations(log: &crate::engine::OperationLog, runner: &crate::Runner) -> 
 
 /// A quiet dark strip at the bottom of the window. Its header opens and closes the command log.
 pub fn terminal_drawer(
+    w: &Words,
     open: bool,
     runner: &crate::Runner,
     toggle: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Div {
-    terminal_drawer_with(open, || terminal(runner), toggle)
+    terminal_drawer_with(w, open, || terminal(runner), toggle)
 }
 
 /// The same strip around any panel.
 pub fn terminal_drawer_with(
+    w: &Words,
     open: bool,
     panel: impl FnOnce() -> Div,
     toggle: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
@@ -533,8 +543,8 @@ pub fn terminal_drawer_with(
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(rgb(TERM_DIM))
                 .on_click(toggle)
-                .child("TERMINAL")
-                .child(if open { "hide" } else { "show" }),
+                .child(w.chrome.terminal)
+                .child(if open { w.chrome.hide } else { w.chrome.show }),
         )
         .when(open, |drawer| {
             drawer.child(
@@ -612,8 +622,31 @@ pub const QUIT_MODE: QuitMode = QuitMode::LastWindowClosed;
 
 actions!(open_pact, [Quit, CloseWindow, Minimize]);
 
-/// Cmd+W, Cmd+M and Cmd+Q, with the app menu that shows them.
-fn window_keys(cx: &mut App, name: &'static str) {
+/// The language switch at the top right of a screen: "CS" and "EN", with the current one filled.
+/// `pick` runs with the language that the user picks.
+pub fn language_switch(current: Lang, pick: impl Fn(Lang, &mut Window, &mut App) + 'static) -> Div {
+    let pick = Rc::new(pick);
+    let choice = |lang: Lang, label: &'static str| {
+        let pick = pick.clone();
+        let button = Button::new(label).label(label).small();
+        let button = if lang == current {
+            button.primary()
+        } else {
+            button.ghost()
+        };
+        button.on_click(move |_, window, cx| pick(lang, window, cx))
+    };
+    div()
+        .flex()
+        .justify_end()
+        .items_center()
+        .gap_1()
+        .child(choice(Lang::Cs, "CS"))
+        .child(choice(Lang::En, "EN"))
+}
+
+/// Cmd+W, Cmd+M and Cmd+Q, with the actions that they run.
+fn window_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("cmd-w", CloseWindow, None),
         KeyBinding::new("cmd-m", Minimize, None),
@@ -639,11 +672,16 @@ fn window_keys(cx: &mut App, name: &'static str) {
             });
         }
     });
+}
+
+/// The app menu and the Window menu, in the language of `words`. The client app calls it again
+/// when the language changes.
+pub fn set_menus(cx: &mut App, name: &str, words: &MenuWords) {
     cx.set_menus(vec![
-        Menu::new(name).items([MenuItem::action(format!("Quit {name}"), Quit)]),
-        Menu::new("Window").items([
-            MenuItem::action("Minimize", Minimize),
-            MenuItem::action("Close Window", CloseWindow),
+        Menu::new(name.to_owned()).items([MenuItem::action((words.quit)(name), Quit)]),
+        Menu::new(words.window).items([
+            MenuItem::action(words.minimize, Minimize),
+            MenuItem::action(words.close_window, CloseWindow),
         ]),
     ]);
 }
@@ -655,6 +693,7 @@ pub fn launch<V: Render + 'static>(
     name: &'static str,
     width: f32,
     height: f32,
+    lang: Lang,
     open_urls: impl FnMut(Vec<String>) + 'static,
     create: impl FnOnce(&mut Window, &mut App) -> Entity<V> + 'static,
 ) {
@@ -664,7 +703,8 @@ pub fn launch<V: Render + 'static>(
     app.on_open_urls(open_urls);
     app.run(move |cx| {
         init(cx);
-        window_keys(cx, name);
+        window_keys(cx);
+        set_menus(cx, name, &lang.words().menu);
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(Bounds::centered(

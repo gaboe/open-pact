@@ -1,6 +1,7 @@
 //! The check for a newer desktop release and the command that installs it. Everything here is
 //! pure or runs through the `Runner`, so the Terminal strip shows each command.
 
+use crate::words::Words;
 use crate::{Runner, args, client::version_key};
 use serde_json::Value;
 use std::time::Duration;
@@ -214,22 +215,21 @@ impl UpdateState {
         }
     }
 
-    pub fn text(&self) -> Option<String> {
+    pub fn text(&self, w: &Words) -> Option<String> {
+        let update = &w.update;
         match self {
             Self::None => None,
-            Self::Available(version) => Some(format!("open-pact desktop {version} is available")),
-            Self::Running(version) => Some(format!("Updating open-pact desktop to {version}")),
-            Self::Failed(version, error) => Some(format!("Update to {version} failed: {error}")),
-            Self::Done(version) => Some(format!(
-                "open-pact desktop {version} is installed. Reopen the app to use it."
-            )),
+            Self::Available(version) => Some((update.available)(version)),
+            Self::Running(version) => Some((update.running)(version)),
+            Self::Failed(version, error) => Some((update.failed)(version, error)),
+            Self::Done(version) => Some((update.done)(version)),
         }
     }
 
-    pub fn button(&self) -> Option<&'static str> {
+    pub fn button(&self, w: &Words) -> Option<&'static str> {
         match self {
-            Self::Available(_) => Some("Update"),
-            Self::Failed(..) => Some("Try again"),
+            Self::Available(_) => Some(w.update.update_button),
+            Self::Failed(..) => Some(w.update.retry_button),
             _ => None,
         }
     }
@@ -265,11 +265,15 @@ pub fn run(runner: &Runner, call: &Invocation) -> Result<(), String> {
 
 /// The row for a newer command line tool. The second part is the command that updates it, or
 /// `None` when the app update brings the tool.
-pub fn cli_notice<'a>(latest: &str, command: Option<&'a str>) -> (String, Option<&'a str>) {
+pub fn cli_notice<'a>(
+    w: &Words,
+    latest: &str,
+    command: Option<&'a str>,
+) -> (String, Option<&'a str>) {
     let command = command.filter(|c| !c.trim().is_empty());
-    let mut text = format!("Command line tool {latest} is available");
+    let mut text = (w.update.cli_available)(latest);
     if command.is_none() {
-        text.push_str(". The app update brings it.");
+        text.push_str(w.update.app_update_brings_cli);
     }
     (text, command)
 }
@@ -277,6 +281,7 @@ pub fn cli_notice<'a>(latest: &str, command: Option<&'a str>) -> (String, Option
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::words::{CS, EN};
 
     const SCOOP: &str = r"C:\Users\fictional\scoop\apps\open-pact-desktop\current\open-pact.exe";
 
@@ -426,26 +431,26 @@ mod tests {
     fn the_banner_follows_the_update_through_its_states() {
         let available = UpdateState::None.after_check(Some("0.1.1".into()));
         assert_eq!(
-            available.text().as_deref(),
+            available.text(&EN).as_deref(),
             Some("open-pact desktop 0.1.1 is available")
         );
-        assert_eq!(available.button(), Some("Update"));
+        assert_eq!(available.button(&EN), Some("Update"));
         assert_eq!(available.startable(), Some("0.1.1"));
         assert_eq!(
             UpdateState::Available("0.1.1".into()).after_check(None),
             UpdateState::None
         );
-        assert_eq!(UpdateState::None.text(), None);
+        assert_eq!(UpdateState::None.text(&EN), None);
         let running = UpdateState::Running("0.1.1".into());
         assert!(running.running());
-        assert_eq!(running.button(), None);
+        assert_eq!(running.button(&EN), None);
         assert_eq!(running.clone().after_check(Some("0.1.2".into())), running);
         let failed = UpdateState::Failed("0.1.1".into(), "no network".into());
         assert_eq!(
-            failed.text().as_deref(),
+            failed.text(&EN).as_deref(),
             Some("Update to 0.1.1 failed: no network")
         );
-        assert_eq!(failed.button(), Some("Try again"));
+        assert_eq!(failed.button(&EN), Some("Try again"));
         let done = UpdateState::Done("0.1.1".into());
         assert_eq!(done.clone().after_check(Some("0.1.1".into())), done);
         assert_eq!(
@@ -455,22 +460,36 @@ mod tests {
     }
 
     #[test]
+    fn the_banner_and_the_tool_row_read_in_czech() {
+        let available = UpdateState::Available("0.1.1".into());
+        assert_eq!(
+            available.text(&CS).as_deref(),
+            Some("open-pact desktop 0.1.1 je k dispozici")
+        );
+        assert_eq!(available.button(&CS), Some("Aktualizovat"));
+        assert_eq!(
+            cli_notice(&CS, "0.6.1", None).0,
+            "Příkazový nástroj 0.6.1 je k dispozici. Novou verzi nástroje nainstaluje aktualizace aplikace."
+        );
+    }
+
+    #[test]
     fn the_command_line_tool_row_names_its_command_or_the_app_update() {
         assert_eq!(
-            cli_notice("0.6.1", Some("brew upgrade open-pact-client")),
+            cli_notice(&EN, "0.6.1", Some("brew upgrade open-pact-client")),
             (
                 "Command line tool 0.6.1 is available".to_owned(),
                 Some("brew upgrade open-pact-client")
             )
         );
         assert_eq!(
-            cli_notice("0.6.1", None),
+            cli_notice(&EN, "0.6.1", None),
             (
                 "Command line tool 0.6.1 is available. The app update brings it.".to_owned(),
                 None
             )
         );
-        assert_eq!(cli_notice("0.6.1", Some("  ")).1, None);
+        assert_eq!(cli_notice(&EN, "0.6.1", Some("  ")).1, None);
     }
 
     #[test]

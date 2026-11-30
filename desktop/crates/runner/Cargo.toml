@@ -23,6 +23,7 @@ dirs.workspace = true
 percent-encoding = "2"
 async-channel = "2"
 url = "2"
+sys-locale.workspace = true
 sha2 = "0.10"
 time = { version = "0.3", features = ["formatting", "local-offset", "macros", "parsing"] }
 similar = "2"

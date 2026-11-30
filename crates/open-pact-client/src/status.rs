@@ -640,6 +640,19 @@ async fn collect_with_pending(
     Ok(report)
 }
 
+/// The saved enrolment changed in every try of its read, so its state is unknown. Its Display is
+/// the text of the command line tool. A desktop window words the reason itself.
+#[derive(Debug)]
+pub struct EnrolmentChanged;
+
+impl std::fmt::Display for EnrolmentChanged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("enrolment.json changed while it was read; try again")
+    }
+}
+
+impl std::error::Error for EnrolmentChanged {}
+
 struct Live {
     approval: Option<DeviceStatus>,
     enforced: Option<ManifestHash>,
@@ -679,7 +692,7 @@ pub(crate) fn saved_enrolment(home: &Home) -> Result<bool> {
     match read_generation(|file| read_home_file(home, file))? {
         Generation::NotEnrolled => Ok(false),
         Generation::Enrolled(_) => Ok(true),
-        Generation::Busy => bail!("enrolment.json changed while it was read; try again"),
+        Generation::Busy => Err(EnrolmentChanged.into()),
     }
 }
 

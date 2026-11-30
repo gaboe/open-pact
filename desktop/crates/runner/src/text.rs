@@ -1,10 +1,10 @@
 //! Plain-words wording for CLI and gateway JSON. No UI code lives here.
 
+use crate::words::Words;
 use crate::zone;
 use open_pact_core::timestamp::parse_rfc3339;
 use serde_json::Value;
 use time::OffsetDateTime;
-use time::macros::format_description;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tone {
@@ -32,20 +32,18 @@ pub fn short_hash(hash: &str) -> String {
 
 /// "19 Nov 2026, 13:00": `text` as an RFC 3339 time, moved into the zone `zone` gives. Other text
 /// stays as it is.
-pub fn readable_time(text: &str, zone: impl Fn(OffsetDateTime) -> OffsetDateTime) -> String {
+pub fn readable_time(
+    w: &Words,
+    text: &str,
+    zone: impl Fn(OffsetDateTime) -> OffsetDateTime,
+) -> String {
     parse_rfc3339(text)
-        .and_then(|time| {
-            zone(time)
-                .format(format_description!(
-                    "[day padding:none] [month repr:short] [year], [hour]:[minute]"
-                ))
-                .ok()
-        })
+        .and_then(|time| (w.time.date_time)(zone(time)))
         .unwrap_or_else(|| text.to_owned())
 }
 
-pub fn readable_local(text: &str) -> String {
-    readable_time(text, zone::to_local)
+pub fn readable_local(w: &Words, text: &str) -> String {
+    readable_time(w, text, zone::to_local)
 }
 
 pub fn humanize(id: &str) -> String {
@@ -60,19 +58,13 @@ pub fn humanize(id: &str) -> String {
 }
 
 /// "55m" reads as "55 min", "2h" as "2 h", "7d" as "7 days". Other text stays as it is.
-pub fn duration_text(text: &str) -> String {
+pub fn duration_text(w: &Words, text: &str) -> String {
     let split = text.len().saturating_sub(1);
     let (number, unit) = text.split_at_checked(split).unwrap_or((text, ""));
     if number.is_empty() || !number.bytes().all(|byte| byte.is_ascii_digit()) {
         return text.to_owned();
     }
-    match unit {
-        "s" => format!("{number} s"),
-        "m" => format!("{number} min"),
-        "h" => format!("{number} h"),
-        "d" => format!("{number} days"),
-        _ => text.to_owned(),
-    }
+    (w.time.duration)(number, unit).unwrap_or_else(|| text.to_owned())
 }
 
 pub fn plain_value(value: &Value) -> String {
@@ -199,6 +191,7 @@ pub fn step_detail(detail: Option<&Value>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::words::{CS, EN};
     use serde_json::json;
     use time::UtcOffset;
 
@@ -215,22 +208,37 @@ mod tests {
     fn times_are_readable_in_the_given_zone_and_other_text_is_kept() {
         let prague = |time: OffsetDateTime| time.to_offset(UtcOffset::from_hms(1, 0, 0).unwrap());
         assert_eq!(
-            readable_time("2026-11-19T12:00:00Z", prague),
+            readable_time(&EN, "2026-11-19T12:00:00Z", prague),
             "19 Nov 2026, 13:00"
         );
-        assert_eq!(readable_time("10:53", prague), "10:53");
+        assert_eq!(
+            readable_time(&CS, "2026-11-19T12:00:00Z", prague),
+            "19. 11. 2026 13:00"
+        );
+        assert_eq!(readable_time(&EN, "10:53", prague), "10:53");
     }
 
     #[test]
     fn durations_read_in_plain_units() {
-        assert_eq!(duration_text("55m"), "55 min");
-        assert_eq!(duration_text("2h"), "2 h");
+        assert_eq!(duration_text(&EN, "55m"), "55 min");
+        assert_eq!(duration_text(&EN, "2h"), "2 h");
+        assert_eq!(duration_text(&EN, "7d"), "7 days");
         assert_eq!(
-            duration_text("10 characters or more"),
+            duration_text(&EN, "10 characters or more"),
             "10 characters or more"
         );
-        assert_eq!(duration_text("m"), "m");
-        assert_eq!(duration_text(""), "");
+        assert_eq!(duration_text(&EN, "m"), "m");
+        assert_eq!(duration_text(&EN, ""), "");
+    }
+
+    #[test]
+    fn czech_durations_take_the_plural_of_their_count() {
+        assert_eq!(duration_text(&CS, "55m"), "55 min");
+        assert_eq!(duration_text(&CS, "1d"), "1 den");
+        assert_eq!(duration_text(&CS, "3d"), "3 dny");
+        assert_eq!(duration_text(&CS, "5d"), "5 dní");
+        assert_eq!(duration_text(&CS, "21d"), "21 dní");
+        assert_eq!(duration_text(&CS, "m"), "m");
     }
 
     #[test]

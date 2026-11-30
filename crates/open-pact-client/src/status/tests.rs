@@ -678,6 +678,14 @@ async fn damaged_optional_files_preserve_text_and_json_reports() {
     }
 }
 
+#[test]
+fn the_changed_enrolment_keeps_the_command_line_text() {
+    assert_eq!(
+        crate::status::EnrolmentChanged.to_string(),
+        "enrolment.json changed while it was read; try again"
+    );
+}
+
 #[tokio::test]
 async fn the_saved_enrolment_is_known_only_when_it_can_be_read() {
     let enrolled = Fixture::new("approved_ok").await;

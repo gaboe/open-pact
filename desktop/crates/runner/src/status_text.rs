@@ -14,7 +14,7 @@ use time::{Duration, OffsetDateTime};
 
 pub fn headline(status: &Report) -> Headline {
     let last = status.last_claim.as_ref().map(|claim| {
-        let at = readable_local(&claim.response_at);
+        let at = readable_local(&crate::words::EN, &claim.response_at);
         match claim.response.as_str() {
             "denied" => format!("The company denied access on {at}."),
             "accepted" => format!("The company accepted the last check on {at}."),

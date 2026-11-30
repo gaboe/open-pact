@@ -62,6 +62,18 @@ Run the same install line again, or `scoop update open-pact-desktop`. Both apps 
 
 When the command line tool reports a newer `open-pact-client` (`update` in the online status report), the `open-pact` status screen shows "Command line tool 0.6.1 is available". The tool's `command` runs from the **Update** button. With no command, the app update brings the new tool.
 
+## Language
+
+The client app shows English or Czech. At every start, the client picks the language in this order:
+
+1. The language saved in the app. It wins at every start.
+2. The system language. The client skips languages it does not support and takes the first Czech, Slovak or English tag of the system list. Slovak shows as Czech.
+3. English, the default. It is used when neither step above gives a language.
+
+Press **CS** or **EN** at the top right of a screen to switch. The choice is saved at once and stays for the next start. The file is `open-pact-app/settings.json` in the OS config folder: `~/Library/Application Support` on macOS and `%APPDATA%` on Windows.
+
+Only the client app (`open-pact`) is translated. The admin app and the command line tool stay English. Texts that are not translated yet stay English, and so do the operation log in the Terminal strip and the right-click menu of text fields.
+
 ## Release
 
 Maintainers: the apps release with the command line tool and the gateway image from one tag. Set the same version in the root `Cargo.toml` and in `desktop/Cargo.toml`, refresh `desktop/Cargo.lock`, and merge. Push an annotated tag `vX.Y.Z` on that commit. `.github/workflows/client-release.yml` stops when the tag and either version differ. It builds universal macOS apps and Windows x64 apps with the command line tool of the same run, signs every asset with Cosign, and adds these files to the GitHub release next to the command line tool assets. `SHA256SUMS` covers them.

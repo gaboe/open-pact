@@ -766,7 +766,7 @@ impl AppView {
                     device
                         .last_claim_at
                         .as_deref()
-                        .map(readable_local)
+                        .map(|text| readable_local(&runner::words::EN, text))
                         .unwrap_or_else(|| "–".into()),
                     div().child(device.note.clone()),
                     &result,
@@ -838,7 +838,7 @@ impl AppView {
         };
         view = view.child(note(format!(
             "Last sync {}",
-            readable_local(&history.synced_at)
+            readable_local(&runner::words::EN, &history.synced_at)
         )));
         for warning in &history.warnings {
             view = view.child(banner(warning.clone(), BAD, BAD_WASH));
@@ -858,7 +858,7 @@ impl AppView {
                     )
                     .child(note(format!(
                         "{} · {}",
-                        readable_local(&version.created_at),
+                        readable_local(&runner::words::EN, &version.created_at),
                         version.note
                     )))
                     .when(version.active, |line| {
@@ -1028,7 +1028,7 @@ impl AppView {
                             device
                                 .last_claim_at
                                 .as_deref()
-                                .map(readable_local)
+                                .map(|text| readable_local(&runner::words::EN, text))
                                 .unwrap_or_else(|| "–".into()),
                         ),
                     )
@@ -1184,12 +1184,12 @@ impl AppView {
                 let last_report = device
                     .last_claim_at
                     .as_deref()
-                    .map(readable_local)
+                    .map(|text| readable_local(&runner::words::EN, text))
                     .unwrap_or_else(|| "Never".into());
                 let access_until = device
                     .access_until
                     .as_deref()
-                    .map(readable_local)
+                    .map(|text| readable_local(&runner::words::EN, text))
                     .unwrap_or_else(|| "–".into());
                 let show_code = device.code.clone();
                 let revoke_target = device.clone();
@@ -1207,7 +1207,10 @@ impl AppView {
                             ),
                     )
                     .child(detail_row("State", state))
-                    .child(detail_row("Enrolled", readable_local(&device.enrolled_at)))
+                    .child(detail_row(
+                        "Enrolled",
+                        readable_local(&runner::words::EN, &device.enrolled_at),
+                    ))
                     .child(detail_row("Last report", last_report))
                     .child(detail_row(
                         "Result",
@@ -1280,7 +1283,7 @@ impl AppView {
                     view = view.child(column().gap_1p5().child(label("Send this line to the person"))
                             .child(div().px(px(12.)).py(px(10.)).rounded(px(8.)).border_1().border_color(rgb(FIELD_BORDER)).font_family(mono()).text_size(px(12.5)).child(invitation.invitation)))
                         .child(div().flex().flex_wrap().items_center().gap_1p5().text_size(px(13.)).text_color(rgb(MUTED))
-                            .child(div().min_w_0().child(format!("Expires {}. Tell them the company key fingerprint by another channel if they ask:", readable_local(&invitation.expires_at))))
+                            .child(div().min_w_0().child(format!("Expires {}. Tell them the company key fingerprint by another channel if they ask:", readable_local(&runner::words::EN, &invitation.expires_at))))
                             .child(code(invitation.company_key_fingerprint)))
                         .child(actions().child(close).child(Button::new("copy").label("Copy invitation").primary().on_click(cx.listener(move |_, _, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(text.clone()))))));
                 } else {
@@ -1659,6 +1662,7 @@ impl Render for AppView {
             .text_color(rgb(INK))
             .text_size(px(15.))
             .children(update_banner(
+                &runner::words::EN,
                 &self.update,
                 cx.listener(|this, _, _, cx| {
                     let runner = this.admin.runner.clone();
@@ -1680,6 +1684,7 @@ impl Render for AppView {
                 ),
             )
             .child(terminal_drawer(
+                &runner::words::EN,
                 self.terminal,
                 &self.admin.runner,
                 cx.listener(|this, _, _, cx| {
@@ -1719,6 +1724,7 @@ fn main() {
         "open-pact admin",
         1360.,
         860.,
+        runner::lang::Lang::En,
         |_| {},
         move |window, cx| {
             cx.new(|cx| {

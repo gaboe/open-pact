@@ -465,7 +465,7 @@ impl AppView {
                 div()
                     .w(px(140.))
                     .flex_none()
-                    .child(readable_local(&claim.received_at)),
+                    .child(readable_local(&runner::words::EN, &claim.received_at)),
             )
             .child(
                 div()
@@ -585,7 +585,10 @@ fn detail_body(detail: &ClaimDetail) -> Div {
             column()
                 .gap_0()
                 .child(fact("Claim id", detail.id.to_string()))
-                .child(fact("Time", readable_local(&detail.received_at)))
+                .child(fact(
+                    "Time",
+                    readable_local(&runner::words::EN, &detail.received_at),
+                ))
                 .child(fact("Device", device))
                 .child(fact("Manifest", hash_chip(&detail.manifest_hash)))
                 .child(fact("Result", div().flex().child(pill(words, tone)))),

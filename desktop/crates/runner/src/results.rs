@@ -290,7 +290,10 @@ pub fn status_tag(status: ControlStatus) -> (&'static str, Tone) {
 }
 
 fn time_or_dash(time: Option<&str>) -> String {
-    time.map_or_else(|| "–".into(), readable_local)
+    time.map_or_else(
+        || "–".into(),
+        |text| readable_local(&crate::words::EN, text),
+    )
 }
 
 impl ClaimControl {

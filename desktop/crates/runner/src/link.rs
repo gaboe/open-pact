@@ -5,6 +5,8 @@ use std::fmt;
 
 use percent_encoding::percent_decode_str;
 
+use crate::words::{EN, LinkWords};
+
 /// The URL scheme that the desktop app registers.
 pub const SCHEME: &str = "open-pact";
 
@@ -61,7 +63,7 @@ impl LinkQueue {
 /// invitation, which must not stay in a list that the user can copy into a report.
 pub const HIDDEN_LINK: &str = "open-pact://join?invitation=<hidden>";
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum LinkError {
     NotJoin,
     NoInvitation,
@@ -69,14 +71,21 @@ pub enum LinkError {
     Invalid(String),
 }
 
+impl LinkError {
+    /// The text for the error line, in the language of `words`.
+    pub fn text(&self, words: &LinkWords) -> String {
+        match self {
+            LinkError::NotJoin => words.not_join.to_owned(),
+            LinkError::NoInvitation => words.no_invitation.to_owned(),
+            LinkError::TooLong => words.too_long.to_owned(),
+            LinkError::Invalid(why) => (words.invalid)(why),
+        }
+    }
+}
+
 impl fmt::Display for LinkError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            LinkError::NotJoin => f.write_str("The link is not an open-pact join link."),
-            LinkError::NoInvitation => f.write_str("The link has no invitation."),
-            LinkError::TooLong => f.write_str("The link is too long."),
-            LinkError::Invalid(why) => write!(f, "The link holds no valid invitation: {why}"),
-        }
+        f.write_str(&self.text(&EN.link))
     }
 }
 
@@ -121,18 +130,14 @@ pub fn link(opi1: &str) -> String {
 
 /// The host of a gateway URL, with its port when it has one, read from the parsed URL: never the
 /// user name or password that the address may hold. It is what the review screen shows, so that
-/// the owner sees which company server the link names.
-pub fn gateway_host(gateway: &str) -> String {
-    let Some((url, host)) = url::Url::parse(gateway)
-        .ok()
-        .and_then(|url| url.host_str().map(str::to_owned).map(|host| (url, host)))
-    else {
-        return "an address that the app cannot read".to_owned();
-    };
-    match url.port() {
+/// the owner sees which company server the link names. `None`: the address cannot be read.
+pub fn gateway_host(gateway: &str) -> Option<String> {
+    let url = url::Url::parse(gateway).ok()?;
+    let host = url.host_str()?.to_owned();
+    Some(match url.port() {
         Some(port) => format!("{host}:{port}"),
         None => host,
-    }
+    })
 }
 
 /// Registers the scheme for the current user. The command is `"<exe>" "%1"`, so a click on a join
@@ -312,31 +317,34 @@ mod tests {
 
     #[test]
     fn the_review_shows_the_host_of_the_gateway() {
-        assert_eq!(gateway_host("https://pact.example.com"), "pact.example.com");
+        for (gateway, shown) in [
+            ("https://pact.example.com", Some("pact.example.com")),
+            ("https://pact.example.com/", Some("pact.example.com")),
+            (
+                "http://pact.example.com:8080/x?y",
+                Some("pact.example.com:8080"),
+            ),
+            (
+                "https://alice:secret@pact.example.com:8443/x",
+                Some("pact.example.com:8443"),
+            ),
+            ("https://alice@pact.example.com", Some("pact.example.com")),
+            ("https://pact.example.com:443", Some("pact.example.com")),
+            ("https://[::1]:8443", Some("[::1]:8443")),
+            ("pact.example.com", None),
+        ] {
+            assert_eq!(gateway_host(gateway).as_deref(), shown, "{gateway}");
+        }
+    }
+
+    #[test]
+    fn a_refused_link_is_worded_in_both_languages() {
+        let czech = &crate::words::CS.link;
+        assert_eq!(LinkError::TooLong.to_string(), "The link is too long.");
+        assert_eq!(LinkError::TooLong.text(czech), "Odkaz je příliš dlouhý.");
         assert_eq!(
-            gateway_host("https://pact.example.com/"),
-            "pact.example.com"
-        );
-        assert_eq!(
-            gateway_host("http://pact.example.com:8080/x?y"),
-            "pact.example.com:8080"
-        );
-        assert_eq!(
-            gateway_host("https://alice:secret@pact.example.com:8443/x"),
-            "pact.example.com:8443"
-        );
-        assert_eq!(
-            gateway_host("https://alice@pact.example.com"),
-            "pact.example.com"
-        );
-        assert_eq!(
-            gateway_host("https://pact.example.com:443"),
-            "pact.example.com"
-        );
-        assert_eq!(gateway_host("https://[::1]:8443"), "[::1]:8443");
-        assert_eq!(
-            gateway_host("pact.example.com"),
-            "an address that the app cannot read"
+            LinkError::Invalid("x".into()).text(czech),
+            "Odkaz neobsahuje platnou pozvánku: x"
         );
     }
 }
