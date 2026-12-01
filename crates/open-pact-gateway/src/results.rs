@@ -461,7 +461,9 @@ pub async fn show(
                             Status::Fail,
                             Some(if waits { &own.grace } else { &control.grace }),
                         ),
-                        None => (Status::Fail, None),
+                        // A missing value of a control that waits for acceptance keeps the grace of
+                        // that wait, as a passing value does.
+                        None => (Status::Fail, waits.then_some(&own.grace)),
                     },
                     // The gateway judged this control not collected by the signed manifest, whatever
                     // the old value says: it waits for the acceptance on the grace of the enforced control.
@@ -1352,6 +1354,41 @@ grace = "1d"
         );
         assert_eq!(disk.deadline.as_deref(), Some("2026-10-04T08:00:00Z"));
         assert_eq!(passing.controls[1].status, Status::Pass);
+    }
+
+    /// A control that waits for acceptance keeps its own grace and deadline when the claim has no
+    /// value for it, as it does for a passing value.
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL"]
+    async fn show_keeps_the_grace_of_a_wait_for_acceptance_without_a_value() {
+        let w = world().await;
+        sqlx::query(
+            "INSERT INTO control_failures (pseudonym, manifest_hash, control, first_failed_at, cause) \
+             VALUES ($1, $2, 'disk_encryption', $3, 'not_collected')",
+        )
+        .bind(w.a.as_str())
+        .bind(w.manifest.hash().as_str())
+        .bind(at("2026-10-04T08:00:00Z"))
+        .execute(&w.db)
+        .await
+        .unwrap();
+        let no_disk = claim(
+            &w.a,
+            w.manifest.hash(),
+            Os::Linux,
+            at("2026-10-06T08:00:00Z"),
+            &[("firewall", "on")],
+        );
+        let id = put(&w.db, "12mo", &no_disk, true).await;
+
+        let shown = show(&w.db, &w.kek, None, None, id).await.unwrap();
+        let disk = &shown.controls[0];
+        assert_eq!(disk.value, None);
+        assert_eq!(
+            (disk.status, disk.grace.as_deref()),
+            (Status::Fail, Some("0d"))
+        );
+        assert_eq!(disk.deadline.as_deref(), Some("2026-10-04T08:00:00Z"));
     }
 
     /// A month of grace ends when the evaluator stops accepting the failure: 28 days, not a

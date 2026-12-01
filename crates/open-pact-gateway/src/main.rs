@@ -1528,17 +1528,9 @@ async fn claim(
             Err(reason) => {
                 reasons.push(reason);
                 let at = OffsetDateTime::now_utc();
-                devices::record_claim(
-                    &mut tx,
-                    &claim.device,
-                    manifest_hash,
-                    at,
-                    devices::ClaimResult::Denied,
-                    None,
-                    &reasons,
-                )
-                .await
-                .map_err(internal)?;
+                devices::record_refusal(&mut tx, &claim.device, manifest_hash, at, &reasons)
+                    .await
+                    .map_err(internal)?;
                 let came_back = record_heard(
                     &mut tx,
                     &claim.device,
@@ -2880,7 +2872,7 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "needs TEST_DATABASE_URL"]
-    async fn an_early_denial_clears_the_grace_ends_a_claim_stored() {
+    async fn an_early_denial_keeps_the_grace_ends_a_claim_stored() {
         let (app, db) = test_app_with(DEMO, 10, 100).await;
         let a = manifest_a();
         let owned = device_on(&db, &a).await;
@@ -2894,6 +2886,13 @@ mod tests {
         .execute(&db)
         .await
         .unwrap();
+        let stored: Option<OffsetDateTime> =
+            sqlx::query_scalar("SELECT grace_ends_at FROM control_failures WHERE pseudonym = $1")
+                .bind(owned.pseudonym.as_str())
+                .fetch_one(&db)
+                .await
+                .unwrap();
+        assert!(stored.is_some(), "the seeded grace end");
         let claim = claim_under(&app, &owned.device, &a).await;
         // The enforced manifest changed and the client sent no manifest_toml: denied before evaluation.
         let (status, _) = send_claim(&app, &owned.device, &claim, None).await;
@@ -2904,7 +2903,8 @@ mod tests {
                 .fetch_all(&db)
                 .await
                 .unwrap();
-        assert_eq!(ends, [None]);
+        // A refusal before the control verdict says nothing about the controls: the stored end stays.
+        assert_eq!(ends, [stored]);
         let listed: Value =
             serde_json::from_str(&devices::list_json(&db, None, None).await.unwrap()).unwrap();
         assert_eq!(listed[0]["failing"][0]["deadline"], Value::Null, "{listed}");
@@ -5555,6 +5555,63 @@ mod tests {
         .execute(db)
         .await
         .unwrap();
+    }
+
+    /// Migration 0018 starts every grace again at the upgrade: it deletes the stored starts, because a
+    /// row from before the cause column does not say whether it waits for an acceptance. The test
+    /// migrates to 0017, stores a start, then runs 0018 and expects no row.
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL"]
+    async fn migration_0018_starts_every_grace_again() {
+        let scratch = std::env::temp_dir().join(format!(
+            "open-pact-migration-0018-{:032x}",
+            rand::random::<u128>()
+        ));
+        let (before, all) = (scratch.join("before"), scratch.join("all"));
+        std::fs::create_dir_all(&before).unwrap();
+        std::fs::create_dir_all(&all).unwrap();
+        let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations");
+        for entry in std::fs::read_dir(&source).unwrap() {
+            let entry = entry.unwrap();
+            let name = entry.file_name().into_string().unwrap();
+            std::fs::copy(entry.path(), all.join(&name)).unwrap();
+            if !name.starts_with("0018_") {
+                std::fs::copy(entry.path(), before.join(&name)).unwrap();
+            }
+        }
+        let db = testdb::empty().await;
+        sqlx::migrate::Migrator::new(before.as_path())
+            .await
+            .unwrap()
+            .run(&db)
+            .await
+            .expect("migrate up to 0017");
+        let manifest = format!("sha256:{}", "a1".repeat(32));
+        testdb::enrolled_device(&db, &id(1), &manifest).await;
+        sqlx::query(
+            "INSERT INTO control_failures (pseudonym, manifest_hash, control, first_failed_at) \
+             VALUES ($1, $2, 'disk_encryption', now())",
+        )
+        .bind(id(1))
+        .bind(&manifest)
+        .execute(&db)
+        .await
+        .unwrap();
+        sqlx::migrate::Migrator::new(all.as_path())
+            .await
+            .unwrap()
+            .run(&db)
+            .await
+            .expect("migrate 0018");
+        let _ = std::fs::remove_dir_all(&scratch);
+        let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM control_failures")
+            .fetch_one(&db)
+            .await
+            .unwrap();
+        assert_eq!(
+            rows, 0,
+            "a start from before the cause column must not survive 0018"
+        );
     }
 
     /// Migration 0015 applies after a 0014 file that another branch adds, also to a database where

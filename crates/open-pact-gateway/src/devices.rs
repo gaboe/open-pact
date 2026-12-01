@@ -322,6 +322,50 @@ pub async fn record_claim(
     access_until: Option<OffsetDateTime>,
     reasons: &[String],
 ) -> anyhow::Result<()> {
+    if result == ClaimResult::Denied {
+        sqlx::query(
+            "UPDATE control_failures SET grace_ends_at = NULL \
+             WHERE pseudonym = $1 AND manifest_hash = $2 AND grace_ends_at IS NOT NULL",
+        )
+        .bind(device.as_str())
+        .bind(manifest)
+        .execute(&mut *conn)
+        .await?;
+    }
+    write_decision(conn, device, manifest, at, result, access_until, reasons).await
+}
+
+/// Records a claim the gateway refuses before it judges the controls, such as a claim whose
+/// manifest text is missing. The refusal says nothing about the controls, so the stored grace
+/// ends stay as they are.
+pub async fn record_refusal(
+    conn: &mut PgConnection,
+    device: &Pseudonym,
+    manifest: &str,
+    at: OffsetDateTime,
+    reasons: &[String],
+) -> anyhow::Result<()> {
+    write_decision(
+        conn,
+        device,
+        manifest,
+        at,
+        ClaimResult::Denied,
+        None,
+        reasons,
+    )
+    .await
+}
+
+async fn write_decision(
+    conn: &mut PgConnection,
+    device: &Pseudonym,
+    manifest: &str,
+    at: OffsetDateTime,
+    result: ClaimResult,
+    access_until: Option<OffsetDateTime>,
+    reasons: &[String],
+) -> anyhow::Result<()> {
     // A claim that leaves the omissions as they are still counts as seen, so the next miss keeps its start.
     sqlx::query(
         "UPDATE control_omissions o SET seen_at = $3 FROM devices d \
@@ -334,16 +378,6 @@ pub async fn record_claim(
     .bind(at)
     .execute(&mut *conn)
     .await?;
-    if result == ClaimResult::Denied {
-        sqlx::query(
-            "UPDATE control_failures SET grace_ends_at = NULL \
-             WHERE pseudonym = $1 AND manifest_hash = $2 AND grace_ends_at IS NOT NULL",
-        )
-        .bind(device.as_str())
-        .bind(manifest)
-        .execute(&mut *conn)
-        .await?;
-    }
     sqlx::query(
         "UPDATE devices SET last_claim_at = $3, last_result = $4, last_reasons = $5, \
          last_access_until = $6 WHERE pseudonym = $1 AND manifest_hash = $2",
