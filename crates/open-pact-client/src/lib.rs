@@ -12412,12 +12412,14 @@ grace = "1d"
         }
     }
 
+    #[cfg(unix)]
     fn action_names(plan: &[JoinAction]) -> Vec<String> {
         plan.iter()
             .map(|action| serde_json::to_value(action).unwrap()["action"].to_string())
             .collect()
     }
 
+    #[cfg(unix)]
     #[test]
     fn the_join_plan_lists_every_action_in_the_order_join_does_it() {
         let dir = tempfile::tempdir().unwrap();
@@ -12470,8 +12472,11 @@ grace = "1d"
             })
         };
         let demo = Manifest::parse(demo_manifest().as_bytes()).unwrap();
-        let mac = join_plan(&plan_inputs(&home, &demo, &current, Os::Macos)).unwrap();
-        assert_eq!(store(&mac), Some(KeyStore::SecureEnclave));
+        #[cfg(unix)]
+        {
+            let mac = join_plan(&plan_inputs(&home, &demo, &current, Os::Macos)).unwrap();
+            assert_eq!(store(&mac), Some(KeyStore::SecureEnclave));
+        }
         let mut windows = plan_inputs(&home, &demo, &current, Os::Windows);
         windows.elevated = true;
         let plan = join_plan(&windows).unwrap();
@@ -12486,21 +12491,24 @@ grace = "1d"
         windows.software_key = true;
         assert_eq!(store(&join_plan(&windows).unwrap()), Some(KeyStore::File));
 
-        let none = Manifest::parse(without_schedule().as_bytes()).unwrap();
-        let plan = join_plan(&plan_inputs(&home, &none, &current, Os::Linux)).unwrap();
-        assert!(!action_names(&plan).contains(&"\"turn_on_job\"".to_owned()));
-        let mut off = plan_inputs(&home, &demo, &current, Os::Linux);
-        off.auto_send = false;
-        let plan = join_plan(&off).unwrap();
-        assert!(!action_names(&plan).contains(&"\"turn_on_job\"".to_owned()));
-        let plain = Manifest::parse(without_repository_controls().as_bytes()).unwrap();
-        let plan = join_plan(&plan_inputs(&home, &plain, &current, Os::Linux)).unwrap();
-        assert!(!action_names(&plan).contains(&"\"scan_folders\"".to_owned()));
+        #[cfg(unix)]
+        {
+            let none = Manifest::parse(without_schedule().as_bytes()).unwrap();
+            let plan = join_plan(&plan_inputs(&home, &none, &current, Os::Linux)).unwrap();
+            assert!(!action_names(&plan).contains(&"\"turn_on_job\"".to_owned()));
+            let mut off = plan_inputs(&home, &demo, &current, Os::Linux);
+            off.auto_send = false;
+            let plan = join_plan(&off).unwrap();
+            assert!(!action_names(&plan).contains(&"\"turn_on_job\"".to_owned()));
+            let plain = Manifest::parse(without_repository_controls().as_bytes()).unwrap();
+            let plan = join_plan(&plan_inputs(&home, &plain, &current, Os::Linux)).unwrap();
+            assert!(!action_names(&plan).contains(&"\"scan_folders\"".to_owned()));
 
-        std::fs::create_dir_all(&home.0).unwrap();
-        std::fs::write(home.file("device-dev.pem"), "key").unwrap();
-        let plan = join_plan(&plan_inputs(&home, &demo, &current, Os::Linux)).unwrap();
-        assert_eq!(store(&plan), None, "a home with a key creates no new one");
+            std::fs::create_dir_all(&home.0).unwrap();
+            std::fs::write(home.file("device-dev.pem"), "key").unwrap();
+            let plan = join_plan(&plan_inputs(&home, &demo, &current, Os::Linux)).unwrap();
+            assert_eq!(store(&plan), None, "a home with a key creates no new one");
+        }
     }
 
     fn counting_host(
@@ -15298,6 +15306,7 @@ grace = "1d"
         assert!(!home.file("owner-dev.pem").exists(), "nothing was signed");
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_join_that_stops_before_the_approval_lists_the_rest_as_a_later_run() {
         let dir = tempfile::tempdir().unwrap();
