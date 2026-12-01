@@ -81,8 +81,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 #[cfg(target_os = "macos")]
 pub use checks::{
-    DisplaySources, IdleTrigger, Lock, ScreenLockParts, password_policy_with_min_length,
-    screen_lock_parts,
+    DisplaySources, IdleTrigger, Lock, ScreenLockParts, raise_min_length, screen_lock_parts,
 };
 pub use device_config::RunAs;
 use device_key::DeviceKey;
@@ -188,6 +187,11 @@ pub enum Command {
         json: bool,
     },
     DeleteDeviceKey,
+    /// Raises the minimum password length of this Mac. It runs as root, and it never reads or
+    /// writes the client home.
+    PasswordPolicyRaise {
+        min: i32,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -6001,6 +6005,7 @@ pub(crate) fn home_access(command: &Command) -> HomeAccess {
         Command::Uninstall { dry_run: true, .. } => HomeAccess::Reads,
         Command::Uninstall { dry_run: false, .. } => HomeAccess::Own,
         Command::DeleteDeviceKey => HomeAccess::Writes,
+        Command::PasswordPolicyRaise { .. } => HomeAccess::Own,
     }
 }
 
@@ -6026,6 +6031,9 @@ pub async fn run(cli: Invocation, executable: &Path) -> Result<ExitCode> {
     {
         std::io::stdout().write_all(manifest_builtins(*json)?.as_bytes())?;
         return Ok(ExitCode::SUCCESS);
+    }
+    if let Command::PasswordPolicyRaise { min } = &cli.command {
+        return password_policy_raise(*min);
     }
     let home = Home::new(cli.home)?;
     let (insecure_dev, command) = (cli.insecure_dev, cli.command);
@@ -6238,7 +6246,25 @@ async fn dispatch(
         Command::Uninstall { dry_run, yes, json } => {
             uninstall_command(home, dry_run, yes, json, executable).await
         }
+        Command::PasswordPolicyRaise { .. } => unreachable!("handled before the home is read"),
     }
+}
+
+/// password-policy raise: the root step of the password length button of the desktop app.
+#[cfg(target_os = "macos")]
+fn password_policy_raise(min: i32) -> Result<ExitCode> {
+    match raise_min_length(min) {
+        Ok(message) => {
+            println!("{message}");
+            Ok(ExitCode::SUCCESS)
+        }
+        Err(message) => bail!("{message}"),
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn password_policy_raise(_min: i32) -> Result<ExitCode> {
+    bail!("The minimum password length is raised only on a Mac.")
 }
 
 /// Whether the command repairs an interrupted VPN installation before it runs. The repair writes the

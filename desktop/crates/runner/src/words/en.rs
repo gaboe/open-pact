@@ -1225,6 +1225,10 @@ const LIBRARY: &[(&str, &str)] = &[
         "This rule is only for Macs. You do not need to do anything.",
     ),
     (
+        "This is a rule of this computer, not your password. Raise it with: sudo open-pact-client password-policy raise --min <N from the requirement>, or ask whoever manages this computer.",
+        "This is a rule of this computer, not your password: it still accepts a short password. Press Set minimum length, or ask whoever manages this computer. Your current password stays valid until you change it.",
+    ),
+    (
         "Enable Secure Boot in the UEFI firmware settings.",
         "Ask IT to turn on Secure Boot.",
     ),

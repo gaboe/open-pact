@@ -849,9 +849,9 @@ impl AppView {
                 Outcome::summary,
                 async move {
                     let session = engine::session(&installed)?;
-                    let home = session.home().to_path_buf();
+                    let client = installed.clone();
                     let set = engine::blocking(move || {
-                        runner::password_policy::set_min_length(&runner, &home, min)
+                        runner::password_policy::raise_min_length(&runner, &client, min)
                     })
                     .await?;
                     if set == runner::password_policy::Set::Cancelled {

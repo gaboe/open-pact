@@ -1,0 +1,15 @@
+{
+  "policyCategoryPasswordContent": [
+    {
+      "policyContent": "policyAttributePassword matches '.{4,}+'",
+      "policyContentDescription": {
+        "ar": "أدخل كلمة سر لا تقل عن أربعة أحرف أو رموز.",
+        "cs": "Zadejte heslo o minimální délce čtyři znaky.",
+        "de": "Gib ein Passwort ein, das aus mindestens vier Zeichen besteht.",
+        "en": "Enter a password that is four characters or more.",
+        "ja": "4文字以上のパスワードを入力してください。"
+      },
+      "policyIdentifier": "com.apple.defaultpasswordpolicy.fde"
+    }
+  ]
+}

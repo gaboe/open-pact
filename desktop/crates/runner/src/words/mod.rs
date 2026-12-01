@@ -2188,9 +2188,9 @@ mod tests {
                 with_english += 1;
             }
         }
-        // The English words rewrite 16 fix hints in plain words, and taking one out of the table fails here.
+        // The English words rewrite 17 fix hints in plain words, and taking one out of the table fails here.
         assert!(
-            with_english >= 16,
+            with_english >= 17,
             "only {with_english} fix hints keep an English text"
         );
     }

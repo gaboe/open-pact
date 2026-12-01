@@ -107,7 +107,7 @@ fn base() -> Report {
             issue(
                 Urgency::Action,
                 "Gateway at 2026-11-16T10:53:00Z: password_min_length = 4, >= 10 required, access ends in 19h",
-                "This is a rule of this computer, not your password: it still accepts a short password. Press Set minimum length, or ask whoever manages this computer. Your current password stays valid until you change it.",
+                "This is a rule of this computer, not your password. Raise it with: sudo open-pact-client password-policy raise --min <N from the requirement>, or ask whoever manages this computer.",
                 None,
                 "about 2026-11-17T05:53:00Z (gateway said 'access ends in 19h' at 2026-11-16T10:53:00Z)",
             ),
@@ -145,7 +145,7 @@ pub fn report_cli_issues() -> Report {
         issue(
             Urgency::Action,
             "Gateway at 2026-11-16T14:10:35Z: password_min_length = 4, >= 10 required, access ends in 19h",
-            "This is a rule of this computer, not your password: it still accepts a short password. Press Set minimum length, or ask whoever manages this computer. Your current password stays valid until you change it.",
+            "This is a rule of this computer, not your password. Raise it with: sudo open-pact-client password-policy raise --min <N from the requirement>, or ask whoever manages this computer.",
             Some("open-pact-client check"),
             "The gateway denied that claim at the recorded time.",
         ),
@@ -188,8 +188,8 @@ fn online() -> Report {
     report.approval.live = true;
     report.approval.source = "gateway refreshed now".into();
     report.manifest = Some(ManifestEvidence {
-        signed: hash("97e1594a7b1c"),
-        enforced: Some(hash("97e1594a7b1c")),
+        signed: manifest().hash().clone(),
+        enforced: Some(manifest().hash().clone()),
         agreement: "yes; gateway checked now".into(),
     });
     report.last_claim = Some(ClaimEvidence {
@@ -276,7 +276,7 @@ pub fn report_needs_action() -> Report {
         ),
         finding(
             "Gateway at 2026-11-16T14:10:35Z: password_min_length = 4, >= 10 required, access ends in 19h",
-            "This is a rule of this computer, not your password: it still accepts a short password. Press Set minimum length, or ask whoever manages this computer. Your current password stays valid until you change it.",
+            "This is a rule of this computer, not your password. Raise it with: sudo open-pact-client password-policy raise --min <N from the requirement>, or ask whoever manages this computer.",
         ),
     ];
     report
@@ -322,7 +322,7 @@ pub fn report_current_state() -> Report {
         ),
         finding(
             "Gateway at 2026-11-16T10:00:00Z: password_min_length = 4, >= 10 required",
-            "This is a rule of this computer, not your password: it still accepts a short password. Press Set minimum length, or ask whoever manages this computer. Your current password stays valid until you change it.",
+            "This is a rule of this computer, not your password. Raise it with: sudo open-pact-client password-policy raise --min <N from the requirement>, or ask whoever manages this computer.",
         ),
     ];
     report

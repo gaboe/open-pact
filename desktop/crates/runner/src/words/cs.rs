@@ -1231,12 +1231,12 @@ const LIBRARY: &[(&str, &str)] = &[
         "Nainstalujte aktualizace: spusťte 'sudo apt update && sudo apt upgrade' nebo 'sudo dnf upgrade'.",
     ),
     (
-        "This is a rule of this computer, not your password: it still accepts a short password. Press Set minimum length, or ask whoever manages this computer. Your current password stays valid until you change it.",
+        "This is a rule of this computer, not your password. Raise it with: sudo open-pact-client password-policy raise --min <N from the requirement>, or ask whoever manages this computer.",
         "Toto je pravidlo tohoto počítače, ne vaše heslo: počítač zatím přijme i krátké heslo. Stiskněte Nastavit minimální délku, nebo požádejte toho, kdo počítač spravuje. Současné heslo platí, dokud ho nezměníte.",
     ),
     (
-        "This is a rule of this computer, not your password. In an administrator terminal run net accounts /minpwlen:<N from the Required row>, or ask whoever manages this computer, then press Check now.",
-        "Toto je pravidlo tohoto počítače, ne vaše heslo. V terminálu správce spusťte net accounts /minpwlen:<N z řádku Firma vyžaduje>, nebo požádejte toho, kdo počítač spravuje, a potom stiskněte Zkontrolovat teď.",
+        "This is a rule of this computer, not your password. For a minimum up to 14, run net accounts /minpwlen:<N> in an administrator terminal. For a minimum above 14, open Local Security Policy > Account Policies > Password Policy > Minimum password length, with 'Relax minimum password length limits' enabled. Or ask whoever manages this computer.",
+        "Toto je pravidlo tohoto počítače, ne vaše heslo. Pro minimum do 14 spusťte v terminálu správce net accounts /minpwlen:<N>. Pro minimum nad 14 otevřete Místní zásady zabezpečení > Zásady účtu > Zásady hesla > Minimální délka hesla se zapnutou možností „Relax minimum password length limits“. Nebo požádejte toho, kdo počítač spravuje.",
     ),
     (
         "Set 'minlen' in /etc/security/pwquality.conf and make sure PAM uses pam_pwquality.",

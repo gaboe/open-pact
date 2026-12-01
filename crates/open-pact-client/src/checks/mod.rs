@@ -13,6 +13,8 @@ mod linux_v3;
 mod macos;
 #[cfg(any(target_os = "macos", test))]
 mod macos_v3;
+#[cfg(any(target_os = "macos", test))]
+mod password_policy;
 #[cfg(any(target_os = "windows", test))]
 mod windows;
 
@@ -30,7 +32,7 @@ pub use {
     macos::{DisplaySources, IdleTrigger, ScreenLockParts, screen_lock_parts},
 };
 #[cfg(target_os = "macos")]
-pub use macos_v3::password_policy_with_min_length;
+pub use password_policy::raise_min_length;
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub(crate) struct EventMarkers {

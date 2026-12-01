@@ -134,10 +134,10 @@ fn fix_hint_version(check: &str, value: &str, os: Os, version: u32) -> Option<&'
             "Install updates: run 'sudo apt update && sudo apt upgrade' or 'sudo dnf upgrade'.",
         ),
         ("password_min_length", Os::Macos) => Some(
-            "This is a rule of this computer, not your password: it still accepts a short password. Press Set minimum length, or ask whoever manages this computer. Your current password stays valid until you change it.",
+            "This is a rule of this computer, not your password. Raise it with: sudo open-pact-client password-policy raise --min <N from the requirement>, or ask whoever manages this computer.",
         ),
         ("password_min_length", Os::Windows) => Some(
-            "This is a rule of this computer, not your password. In an administrator terminal run net accounts /minpwlen:<N from the Required row>, or ask whoever manages this computer, then press Check now.",
+            "This is a rule of this computer, not your password. For a minimum up to 14, run net accounts /minpwlen:<N> in an administrator terminal. For a minimum above 14, open Local Security Policy > Account Policies > Password Policy > Minimum password length, with 'Relax minimum password length limits' enabled. Or ask whoever manages this computer.",
         ),
         ("password_min_length", Os::Linux) => Some(
             "Set 'minlen' in /etc/security/pwquality.conf and make sure PAM uses pam_pwquality.",
@@ -300,5 +300,28 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn the_password_length_hints_name_no_control_of_an_app() {
+        for os in [Os::Macos, Os::Windows] {
+            let hint = fix_hint("password_min_length", "4", os).unwrap();
+            for word in [
+                "Press",
+                "Check now",
+                "Required",
+                "Set minimum length",
+                "button",
+                "row",
+            ] {
+                assert!(!hint.contains(word), "{hint}");
+            }
+        }
+        let mac = fix_hint("password_min_length", "4", Os::Macos).unwrap();
+        assert!(mac.contains("sudo open-pact-client password-policy raise --min"));
+        let windows = fix_hint("password_min_length", "4", Os::Windows).unwrap();
+        assert!(windows.contains("net accounts /minpwlen:"));
+        assert!(windows.contains("above 14"));
+        assert!(windows.contains("Relax minimum password length limits"));
     }
 }

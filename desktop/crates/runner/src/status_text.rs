@@ -498,7 +498,7 @@ impl<'a> Device<'a> {
         Self {
             last_claim: status.last_claim.as_ref(),
             last_check,
-            manifest: held.filter(|_| manifests_agree(status)),
+            manifest: held.filter(|held| holds_signed(status, held)),
             lock: None,
             held,
         }
@@ -543,6 +543,36 @@ impl<'a> Device<'a> {
         judge(self.manifest?, this_os()?, id, value)
     }
 
+    /// The minimum to set on a personal Mac for a password length that fails: the signed manifest
+    /// that the app holds requires an integer minimum that the root step writes, and the last
+    /// measured value is a number below it (or "none", or the result is missing: `measured` is
+    /// `None`). A value that is unknown gets no button, because the step refuses such a policy.
+    fn length_to_raise(&self, id: &str, measured: Option<&ControlValue>) -> Option<i32> {
+        if id != "password_min_length" || this_os() != Some(Os::Macos) {
+            return None;
+        }
+        let Accepted::Min(limit) = self
+            .manifest?
+            .body()
+            .control(id)?
+            .required
+            .get(&Os::Macos)?
+        else {
+            return None;
+        };
+        let min = limit.min;
+        // The longest minimum that the client writes; a larger number is a typing error.
+        if !(1..=1000).contains(&min) {
+            return None;
+        }
+        match measured {
+            None => Some(min),
+            Some(ControlValue::Integer(now)) if *now < min => Some(min),
+            Some(ControlValue::Text(text)) if text == "none" => Some(min),
+            _ => None,
+        }
+    }
+
     /// The newest local value of `id` across the two sources. The claim log wins a tie. A source
     /// without the control leaves the other one.
     pub fn value(&self, id: &str) -> Option<DeviceValue> {
@@ -568,11 +598,12 @@ impl<'a> Device<'a> {
 }
 
 /// Whether the status reports that the manifest the owner signed is the one the gateway enforces.
-fn manifests_agree(status: &Report) -> bool {
-    status
-        .manifest
-        .as_ref()
-        .is_some_and(|evidence| evidence.enforced.as_ref() == Some(&evidence.signed))
+/// The held manifest is the one the status reports as signed by this device, and the gateway
+/// enforces the same one. A manifest file that changed after the status was made is no judge.
+fn holds_signed(status: &Report, held: &Manifest) -> bool {
+    status.manifest.as_ref().is_some_and(|evidence| {
+        evidence.enforced.as_ref() == Some(&evidence.signed) && evidence.signed == *held.hash()
+    })
 }
 
 /// The item of a status whose claim log belongs to another device. The client reports it with
@@ -793,11 +824,19 @@ pub fn issue_view_on_device(
     let Some((subject, local)) = subject.and_then(|s| Some((s, device.value(s.id)?))) else {
         // No local value, but a fresh measurement: say what the settings are now.
         let lock_now = subject.and_then(|s| device.lock_line(w, s.id, None));
+        // The app holds no result of the control. The gateway answer decides: it fails, or the result
+        // is missing. A value that the gateway printed as unknown gets no button.
+        let unknown = finding
+            .as_ref()
+            .is_some_and(|finding| finding.value == "unknown");
+        let raise = subject
+            .filter(|_| !unknown)
+            .and_then(|subject| device.length_to_raise(subject.id, None));
         return IssueView {
             title,
             fix: fix(),
             note,
-            action,
+            action: raise.map(IssueAction::SetMinLength).or(action),
             rows: None,
             lock_now,
         };
@@ -821,7 +860,10 @@ pub fn issue_view_on_device(
         action: if fixed {
             Some(IssueAction::CheckNow)
         } else {
-            set_length_action(subject.id, this_os(), judged.as_ref()).or(action)
+            device
+                .length_to_raise(subject.id, Some(&local.value))
+                .map(IssueAction::SetMinLength)
+                .or(action)
         },
         rows: Some(DeviceRows {
             now: (words.now_on_device)(
@@ -842,21 +884,6 @@ pub fn issue_view_on_device(
             fixed,
         }),
         lock_now: None,
-    }
-}
-
-/// The button that fixes a failing minimum password length on a Mac: the manifest requires an
-/// integer minimum, and nobody else manages this computer's password policy.
-fn set_length_action(
-    id: &str,
-    os: Option<Os>,
-    judged: Option<&(Accepted, bool)>,
-) -> Option<IssueAction> {
-    match (id, os, judged) {
-        ("password_min_length", Some(Os::Macos), Some((Accepted::Min(limit), false))) => {
-            Some(IssueAction::SetMinLength(limit.min))
-        }
-        _ => None,
     }
 }
 
@@ -2839,7 +2866,8 @@ mod tests {
         let check = check_of("2026-11-16T14:30:00Z", 12, true);
         let status = samples::report_current_state();
         let strict = held(&password_manifest("{ min = 14 }"));
-        let device = Device::of(&status, Some(&check), Some(&strict));
+        let strict_status = status_signing(&strict, true);
+        let device = Device::of(&strict_status, Some(&check), Some(&strict));
         let issue = refused("password_min_length = 4, >= 10 required");
         let view = view_on(&EN, &issue, &device);
         let rows = view.rows.expect("rows");
@@ -3519,36 +3547,108 @@ mod tests {
         cfg!(target_os = "macos").then_some(IssueAction::SetMinLength(min))
     }
 
+    fn manifest_requiring(min: i32) -> Manifest {
+        let controls = samples::manifest_control(
+            "password_min_length",
+            "{ integer = { min = 0, max = 2147483647 } }",
+            &format!("{{ min = {min} }}"),
+        );
+        Manifest::parse(samples::manifest_text(&controls).as_bytes()).expect("a manifest")
+    }
+
+    fn status_signing(manifest: &Manifest, enforced: bool) -> Report {
+        let mut status = samples::report_current_state();
+        status.manifest = Some(open_pact_client::status::ManifestEvidence {
+            signed: manifest.hash().clone(),
+            enforced: enforced.then(|| manifest.hash().clone()),
+            agreement: "same".into(),
+        });
+        status
+    }
+
     #[test]
     fn a_failing_length_on_a_mac_gets_the_button_with_the_required_minimum() {
-        let min = (Accepted::Min(open_pact_core::Minimum { min: 12 }), false);
-        let action = |id, os, judged| set_length_action(id, os, judged);
+        let manifest = manifest_requiring(12);
+        let device = Device {
+            manifest: Some(&manifest),
+            ..Device::default()
+        };
+        let number = |value: i32| ControlValue::Integer(value);
+        let id = "password_min_length";
+        // Only a Mac gets the button; the other systems keep the hint of the library.
         assert_eq!(
-            action("password_min_length", Some(Os::Macos), Some(&min)),
-            Some(IssueAction::SetMinLength(12))
+            device.length_to_raise(id, Some(&number(4))),
+            mac_button_length(12)
         );
-        // Not a Mac, not this control, a requirement that is met, or none: no button.
         assert_eq!(
-            action("password_min_length", Some(Os::Windows), Some(&min)),
+            device.length_to_raise(id, Some(&ControlValue::from("none"))),
+            mac_button_length(12)
+        );
+        // A missing result of a requirement that the manifest holds gets it too.
+        assert_eq!(device.length_to_raise(id, None), mac_button_length(12));
+        // A met requirement, an unknown or null value, and another control: no button.
+        assert_eq!(device.length_to_raise(id, Some(&number(12))), None);
+        assert_eq!(device.length_to_raise(id, Some(&number(30))), None);
+        assert_eq!(
+            device.length_to_raise(id, Some(&ControlValue::from("unknown"))),
             None
         );
+        assert_eq!(device.length_to_raise(id, Some(&ControlValue::Null)), None);
+        assert_eq!(device.length_to_raise("screen_lock", None), None);
+        // Without a held manifest nothing is judged.
+        assert_eq!(Device::default().length_to_raise(id, None), None);
+    }
+
+    fn mac_button_length(min: i32) -> Option<i32> {
+        cfg!(target_os = "macos").then_some(min)
+    }
+
+    #[test]
+    fn a_requirement_that_the_step_refuses_gets_no_button() {
+        let device_for = |min: i32| {
+            let manifest = manifest_requiring(min);
+            let device = Device {
+                manifest: Some(&manifest),
+                ..Device::default()
+            };
+            device.length_to_raise("password_min_length", Some(&ControlValue::Integer(4)))
+        };
+        assert_eq!(device_for(1000), mac_button_length(1000));
+        assert_eq!(device_for(1001), None);
+        assert_eq!(device_for(0), None);
+    }
+
+    #[test]
+    fn a_manifest_with_another_hash_than_the_signed_one_is_no_judge() {
+        let held = manifest_requiring(12);
+        let signed = manifest_requiring(14);
+        let status = status_signing(&signed, true);
+        assert!(Device::of(&status, None, Some(&held)).manifest.is_none());
+        assert!(Device::of(&status, None, Some(&signed)).manifest.is_some());
+        // The gateway enforces another manifest than the signed one: the same.
+        let status = status_signing(&held, false);
+        assert!(Device::of(&status, None, Some(&held)).manifest.is_none());
+        let status = status_signing(&held, true);
+        let device = Device::of(&status, None, Some(&held));
         assert_eq!(
-            action("password_min_length", Some(Os::Linux), Some(&min)),
-            None
+            device.length_to_raise("password_min_length", None),
+            mac_button_length(12)
         );
-        assert_eq!(action("screen_lock", Some(Os::Macos), Some(&min)), None);
-        let met = (Accepted::Min(open_pact_core::Minimum { min: 12 }), true);
-        assert_eq!(
-            action("password_min_length", Some(Os::Macos), Some(&met)),
-            None
+    }
+
+    #[test]
+    fn a_missing_result_of_the_length_gets_the_button_on_a_mac() {
+        let manifest = manifest_requiring(10);
+        let issue = issue(
+            "Gateway at 2026-11-16T11:00:00Z: password_min_length missing, required on macos",
+            None,
         );
-        let values = (Accepted::Max(open_pact_core::Maximum { max: 12 }), false);
-        assert_eq!(
-            action("password_min_length", Some(Os::Macos), Some(&values)),
-            None
-        );
-        assert_eq!(action("password_min_length", Some(Os::Macos), None), None);
-        assert_eq!(action("password_min_length", None, Some(&min)), None);
+        let device = Device {
+            manifest: Some(&manifest),
+            ..Device::default()
+        };
+        let view = view_on(&EN, &issue, &device);
+        assert_eq!(view.action, mac_button(10));
     }
 
     #[test]
