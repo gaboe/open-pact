@@ -103,8 +103,8 @@ use sha2::{Digest, Sha256};
 
 pub use host::{Host, InputSource, InterruptFuture, Interrupted, with_host};
 pub use json_out::{ClaimReport, ControlReport, JoinStep, StepState, WAITING_FOR_JOB};
-pub use schedule::Command as ScheduleCommand;
 pub use schedule::CONNECT_REUSE_SECS;
+pub use schedule::Command as ScheduleCommand;
 pub use schedule::JobStatus;
 pub use session::{Cancelled, JoinChoices, Session};
 pub use status::{EnrolmentChanged, Options as StatusOptions};
@@ -14568,7 +14568,12 @@ grace = "1d"
             .keys()
             .cloned()
             .collect();
-        let expected = ["signed_hash", "published_hash", "changes", "schedule_widened"];
+        let expected = [
+            "signed_hash",
+            "published_hash",
+            "changes",
+            "schedule_widened",
+        ];
         assert_eq!(keys, expected.iter().map(|k| k.to_string()).collect());
     }
 
