@@ -780,7 +780,6 @@ mod tests {
     #[test]
     fn a_czech_status_with_a_password_and_a_screen_lock_issue_reads_in_czech() {
         let report = samples::report_cli_issues();
-        let now = Some("2026-11-16T15:00:00Z");
         let sent = report
             .last_claim
             .as_ref()
@@ -788,7 +787,15 @@ mod tests {
         let views: Vec<_> = report
             .issues
             .iter()
-            .map(|issue| issue_view_local(&CS, issue, sent, now))
+            .map(|issue| {
+                issue_view(
+                    &CS,
+                    issue,
+                    sent.and_then(parse_rfc3339),
+                    at("2026-11-16T15:00:00Z"),
+                    prague(),
+                )
+            })
             .collect();
         // The finding of the gateway: the name, the measured value and the limit, and the time left.
         assert_eq!(
@@ -842,7 +849,13 @@ mod tests {
             "Odpověď na poslední kontrolu není potvrzena."
         );
         // The English words keep the text of the library as it was.
-        let english = issue_view_local(&EN, &report.issues[2], sent, now);
+        let english = issue_view(
+            &EN,
+            &report.issues[2],
+            sent.and_then(parse_rfc3339),
+            at("2026-11-16T15:00:00Z"),
+            prague(),
+        );
         assert_eq!(english.title, report.issues[2].message);
         assert_eq!(english.fix, report.issues[2].fix);
         assert_eq!(
