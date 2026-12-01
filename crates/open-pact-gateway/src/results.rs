@@ -463,6 +463,9 @@ pub async fn show(
                         ),
                         None => (Status::Fail, None),
                     },
+                    // The gateway judged this control not collected by the signed manifest, whatever
+                    // the old value says: it waits for the acceptance on the grace of the enforced control.
+                    (Some(_), Some(true)) if waits => (Status::Fail, Some(&own.grace)),
                     (Some(_), Some(true)) => (Status::Pass, None),
                     _ => (Status::NotRequired, None),
                 };
@@ -1317,6 +1320,38 @@ grace = "1d"
             "the gateway decided a wait with the grace of the control, not unknown_grace"
         );
         assert_eq!(disk.deadline.as_deref(), Some("2026-10-04T08:00:00Z"));
+    }
+
+    /// A wait for acceptance shows as the gateway counted it even when the stored old value passes
+    /// the manifest of the claim: the gateway judged that control not collected.
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL"]
+    async fn show_counts_a_wait_for_acceptance_for_a_value_that_passes_the_old_manifest() {
+        let w = world().await;
+        sqlx::query(
+            "INSERT INTO control_failures (pseudonym, manifest_hash, control, first_failed_at, cause) \
+             VALUES ($1, $2, 'disk_encryption', $3, 'not_collected')",
+        )
+        .bind(w.a.as_str())
+        .bind(w.manifest.hash().as_str())
+        .bind(at("2026-10-04T08:00:00Z"))
+        .execute(&w.db)
+        .await
+        .unwrap();
+
+        let passing = show(&w.db, &w.kek, None, None, w.ids[0]).await.unwrap();
+        let disk = &passing.controls[0];
+        assert_eq!(disk.value, Some(ControlValue::Text("full".into())));
+        assert_eq!(
+            (disk.status, disk.grace.as_deref()),
+            (Status::Fail, Some("0d"))
+        );
+        assert_eq!(
+            disk.first_failed_at.as_deref(),
+            Some("2026-10-04T08:00:00Z")
+        );
+        assert_eq!(disk.deadline.as_deref(), Some("2026-10-04T08:00:00Z"));
+        assert_eq!(passing.controls[1].status, Status::Pass);
     }
 
     /// A month of grace ends when the evaluator stops accepting the failure: 28 days, not a

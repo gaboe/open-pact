@@ -1300,19 +1300,6 @@ async fn accept_manifest(
         .execute(&mut *tx)
         .await
         .map_err(internal)?;
-        // The acceptance ends the wait for it: the gateway holds no copy of the earlier manifest,
-        // so it drops every start that is not known to come from a failing value. That covers the
-        // controls the signed manifest did not collect, and the rows of an older pod, which have no
-        // cause. A failing value after it starts its own grace.
-        sqlx::query(
-            "DELETE FROM control_failures WHERE pseudonym = $1 AND manifest_hash = $2 \
-             AND cause IS DISTINCT FROM 'value'",
-        )
-        .bind(req.pseudonym.as_str())
-        .bind(current.as_str())
-        .execute(&mut *tx)
-        .await
-        .map_err(internal)?;
         translog::append(
             &mut tx,
             EntryKind::ManifestAccepted,
@@ -1324,6 +1311,21 @@ async fn accept_manifest(
         .await
         .map_err(internal)?;
     }
+    // The registration is under the new manifest now, so its starts are too. Every acceptance ends
+    // the wait for it, a repeat too: a pod of an older version can save a start again after the
+    // first one. The gateway holds no copy of the earlier manifest, so it drops every start that is
+    // not known to come from a failing value. That covers the controls the signed manifest did not
+    // collect, and the rows of an older pod, which have no cause. A failing value after it starts
+    // its own grace.
+    sqlx::query(
+        "DELETE FROM control_failures WHERE pseudonym = $1 AND manifest_hash = $2 \
+         AND cause IS DISTINCT FROM 'value'",
+    )
+    .bind(req.pseudonym.as_str())
+    .bind(current.as_str())
+    .execute(&mut *tx)
+    .await
+    .map_err(internal)?;
     tx.commit().await.map_err(internal)?;
     Ok(Json(
         json!({"status": "accepted", "state": bound.state.as_str(), "manifest": current}),
@@ -1632,17 +1634,20 @@ async fn claim(
         } else {
             grace_ends
         };
-        grace::save(
-            &mut tx,
-            &claim.device,
-            manifest_hash,
-            &first_failures,
-            &not_collected,
-            &grace_ends,
-        )
-        .await
-        .map_err(internal)?;
+        // Only a claim with a clean envelope reaches the control verdict. A claim the gateway
+        // refuses before it (time window, disclosure, client, manifest) writes no start, so it
+        // cannot give an old wait the cause of a failing value.
         if let Some(omitted) = &omitted {
+            grace::save(
+                &mut tx,
+                &claim.device,
+                manifest_hash,
+                &first_failures,
+                &not_collected,
+                &grace_ends,
+            )
+            .await
+            .map_err(internal)?;
             grace::save_omissions(&mut tx, &claim.device, manifest_hash, omitted, now)
                 .await
                 .map_err(internal)?;
@@ -7129,6 +7134,107 @@ grace = "1d"
             );
             assert_eq!(stored.as_deref(), Some("value"), "{cause:?}");
         }
+    }
+
+    /// A claim the gateway refuses outright writes nothing to `control_failures`: only a claim that
+    /// reaches the control verdict saves or clears a start. A wait of an older pod (no cause) stays
+    /// as it was, so the acceptance that follows still ends it.
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL"]
+    async fn a_refused_claim_leaves_the_stored_starts_as_they_are() {
+        let a = manifest_a();
+        let (app, db) = test_app_with(DEMO, 10, 100).await;
+        let owned = device_on(&db, &a).await;
+        sqlx::query(
+            "INSERT INTO control_failures (pseudonym, manifest_hash, control, first_failed_at) \
+             VALUES ($1, $2, 'password_min_length', now() - interval '2 days')",
+        )
+        .bind(owned.pseudonym.as_str())
+        .bind(hash_of(&a))
+        .execute(&db)
+        .await
+        .unwrap();
+        let stored = |db: PgPool| async move {
+            sqlx::query_as::<
+                _,
+                (
+                    String,
+                    OffsetDateTime,
+                    Option<OffsetDateTime>,
+                    Option<String>,
+                ),
+            >(
+                "SELECT control, first_failed_at, grace_ends_at, cause FROM control_failures"
+            )
+            .fetch_all(&db)
+            .await
+            .unwrap()
+        };
+        let before = stored(db.clone()).await;
+        assert_eq!(before.len(), 1);
+
+        let mut claim = claim_under(&app, &owned.device, &a).await;
+        claim.time = OffsetDateTime::from_unix_timestamp(
+            (OffsetDateTime::now_utc() + time::Duration::minutes(6)).unix_timestamp(),
+        )
+        .unwrap();
+        let (status, body) = send_claim(&app, &owned.device, &claim, Some(&a)).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert!(
+            body["reasons"]
+                .to_string()
+                .contains("more than 5 minutes in the future"),
+            "{body}"
+        );
+        assert_eq!(
+            stored(db.clone()).await,
+            before,
+            "the refused claim changed the stored wait"
+        );
+    }
+
+    /// Every acceptance ends the waits, also a repeat of one the device already made, which a pod
+    /// of an older version can undo by saving a start again. A start that comes from a failing
+    /// value keeps its time.
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL"]
+    async fn a_repeated_acceptance_ends_the_waits_and_keeps_the_start_of_a_failing_value() {
+        let a = manifest_a();
+        let (app, db) = test_app_with(DEMO, 10, 100).await;
+        let owned = device_on(&db, &a).await;
+        let (status, body) = post_accept(&app, &accept_request(&app, &owned, &a).await).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        for (control, cause) in [
+            ("password_min_length", None),
+            ("os_patch_age_days", Some("value")),
+        ] {
+            sqlx::query(
+                "INSERT INTO control_failures (pseudonym, manifest_hash, control, first_failed_at, cause) \
+                 VALUES ($1, $2, $3, now() - interval '2 days', $4)",
+            )
+            .bind(owned.pseudonym.as_str())
+            .bind(hash_of(DEMO))
+            .bind(control)
+            .bind(cause)
+            .execute(&db)
+            .await
+            .unwrap();
+        }
+        let before: OffsetDateTime = sqlx::query_scalar(
+            "SELECT first_failed_at FROM control_failures WHERE control = 'os_patch_age_days'",
+        )
+        .fetch_one(&db)
+        .await
+        .unwrap();
+
+        let (status, body) = post_accept(&app, &accept_request(&app, &owned, &a).await).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let left: Vec<(String, OffsetDateTime)> =
+            sqlx::query_as("SELECT control, first_failed_at FROM control_failures")
+                .fetch_all(&db)
+                .await
+                .unwrap();
+        assert_eq!(left, [("os_patch_age_days".to_string(), before)]);
     }
 
     /// Item 8: the gateway holds no copy of A. The device's copy works only if its hash is A's.
