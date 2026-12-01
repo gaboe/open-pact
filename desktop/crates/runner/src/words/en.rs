@@ -257,6 +257,12 @@ pub const WORDS: Words = Words {
         access_ends: |left: &str, when: &str| format!("Access ends {left} ({when}) unless fixed"),
         access_ended: |when: &str| format!("Access ended {when}"),
         refused_by_gateway: |when: &str| format!("Refused by the gateway on {when}"),
+        now_on_device: |value: &str, checked: &str| {
+            format!("Now on this device: {value} (checked {checked})")
+        },
+        required_row: |required: &str| format!("Required: {required}"),
+        company_rejected: |when: &str| format!("Company check: rejected {when}"),
+        fixed_waiting: "Fixed, waiting for the company check",
         could_not_be_read: |name: &str| format!("{name} could not be read"),
         finding: |name: &str, value: &str, required: &str| {
             format!("{name} is {value}, it must be {required}")

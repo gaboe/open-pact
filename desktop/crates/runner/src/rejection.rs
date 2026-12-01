@@ -5,6 +5,7 @@ use crate::manifest::{builtin, value_label};
 use crate::status_text::access_deadline;
 use crate::text::{Tone, humanize};
 use crate::words::{Words, translate};
+use open_pact_core::ControlValue;
 use time::{Duration, OffsetDateTime};
 
 /// Where a failing control stands against its grace period.
@@ -231,6 +232,42 @@ pub fn result_value(w: &Words, id: &str, value: &str) -> String {
         value.to_owned()
     } else {
         word
+    }
+}
+
+/// A value a device measured, as a short phrase such as "4 characters" or "on". A number gets its
+/// unit when the control has one.
+pub fn measured_value(w: &Words, id: &str, value: &ControlValue) -> String {
+    match value {
+        ControlValue::Integer(number) => amount(w, id, i64::from(*number)),
+        other => result_value(w, id, &other.to_string()),
+    }
+}
+
+/// What a manifest requires of a control as one short phrase for a row of its own, such as
+/// "at least 10 characters" or "5 minutes or less". The same phrase in both languages.
+pub fn requirement_text(w: &Words, id: &str, required: &str) -> String {
+    if required == "le_5min" {
+        return w.issue.five_minutes_or_less.into();
+    }
+    for (prefix, at_limit) in [("<= ", w.check.at_most), (">= ", w.check.at_least)] {
+        if let Some(number) = required
+            .strip_prefix(prefix)
+            .and_then(|limit| limit.parse::<i64>().ok())
+        {
+            // A limit on an age reads "3 days", not "3 days old".
+            let limit = if id.ends_with("_age_days") {
+                (w.check.days)(number)
+            } else {
+                amount(w, id, number)
+            };
+            return at_limit(&limit);
+        }
+    }
+    if w.check.translated {
+        requirement_label(w, id, required).to_lowercase()
+    } else {
+        required.replace('_', " ")
     }
 }
 

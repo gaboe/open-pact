@@ -311,6 +311,11 @@ pub struct IssueWords {
     pub access_ends: fn(&str, &str) -> String,
     pub access_ended: fn(&str) -> String,
     pub refused_by_gateway: fn(&str) -> String,
+    /// The rows of an item that shows the device apart from the company verdict.
+    pub now_on_device: fn(&str, &str) -> String,
+    pub required_row: fn(&str) -> String,
+    pub company_rejected: fn(&str) -> String,
+    pub fixed_waiting: &'static str,
     pub could_not_be_read: fn(&str) -> String,
     pub finding: fn(&str, &str, &str) -> String,
     pub at_least: fn(&str, &str) -> String,
@@ -761,6 +766,7 @@ pub(crate) mod wording_checks {
             EN.issue.keep_checkpoint,
             EN.issue.not_checked_yet,
             EN.issue.press_check_now,
+            EN.issue.fixed_waiting,
             EN.issue.five_minutes_or_less,
             EN.issue.install_job,
             EN.issue.turn_off_job,
@@ -895,6 +901,7 @@ pub(crate) mod wording_checks {
             (EN.issue.keep_checkpoint, CS.issue.keep_checkpoint),
             (EN.issue.not_checked_yet, CS.issue.not_checked_yet),
             (EN.issue.press_check_now, CS.issue.press_check_now),
+            (EN.issue.fixed_waiting, CS.issue.fixed_waiting),
             (EN.issue.five_minutes_or_less, CS.issue.five_minutes_or_less),
             (EN.issue.install_job, CS.issue.install_job),
             (EN.issue.turn_off_job, CS.issue.turn_off_job),
@@ -1059,6 +1066,21 @@ pub(crate) mod wording_checks {
             (EN.issue.refused_by_gateway)("x"),
             (CS.issue.refused_by_gateway)("x"),
             "IssueWords::refused_by_gateway"
+        );
+        assert_ne!(
+            (EN.issue.now_on_device)("x", "y"),
+            (CS.issue.now_on_device)("x", "y"),
+            "IssueWords::now_on_device"
+        );
+        assert_ne!(
+            (EN.issue.required_row)("x"),
+            (CS.issue.required_row)("x"),
+            "IssueWords::required_row"
+        );
+        assert_ne!(
+            (EN.issue.company_rejected)("x"),
+            (CS.issue.company_rejected)("x"),
+            "IssueWords::company_rejected"
         );
         assert_ne!(
             (EN.issue.could_not_be_read)("x"),

@@ -1455,6 +1455,10 @@ impl AppView {
                     );
                 }
                 if !status.issues.is_empty() {
+                    let device = Device {
+                        last_claim: status.last_claim.as_ref(),
+                        last_check: self.last_check.as_ref(),
+                    };
                     view = view.child(div().flex().flex_col().children(
                         status.issues.iter().enumerate().map(|(i, issue)| {
                             let shown = issue_view_local(
@@ -1465,6 +1469,7 @@ impl AppView {
                                     .as_ref()
                                     .and_then(|claim| claim.sent_at.as_deref()),
                                 self.clock.as_deref(),
+                                &device,
                             );
                             let button =
                                 issue_action_shown(&status.schedule, shown.action).map(|action| {
@@ -1480,6 +1485,7 @@ impl AppView {
                                                     Operation::Schedule(false)
                                                 }
                                                 IssueAction::Retry => Operation::Status,
+                                                IssueAction::CheckNow => Operation::Check,
                                                 IssueAction::Review => Operation::Changes,
                                             };
                                             this.run(operation, cx);
@@ -1504,6 +1510,29 @@ impl AppView {
                                                 .font_weight(FontWeight::SEMIBOLD)
                                                 .child(shown.title),
                                         )
+                                        .when_some(shown.rows, |item, rows| {
+                                            let fixed = rows.fixed;
+                                            item.when(fixed, |item| {
+                                                item.child(
+                                                    div()
+                                                        .text_size(px(14.))
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(rgb(0x2e7d4f))
+                                                        .child(w.issue.fixed_waiting),
+                                                )
+                                            })
+                                            .children(
+                                                [Some(rows.now), Some(rows.required), rows.company]
+                                                    .into_iter()
+                                                    .flatten()
+                                                    .map(|text| {
+                                                        div()
+                                                            .text_size(px(14.))
+                                                            .text_color(rgb(INK_2))
+                                                            .child(text)
+                                                    }),
+                                            )
+                                        })
                                         .when_some(shown.fix, |item, fix| {
                                             item.child(
                                                 div()
@@ -2564,6 +2593,10 @@ fn snapshots(output: PathBuf) {
         ("client-4-action-420", Screen::Status(Arc::new(status()))),
         ("client-4-action-420-cs", Screen::Status(Arc::new(status()))),
         ("client-4-action-460", Screen::Status(Arc::new(status()))),
+        ("client-m-current-state", Screen::Status(Arc::new(samples::report_current_state()))),
+        ("client-m-current-state-cs", Screen::Status(Arc::new(samples::report_current_state()))),
+        ("client-m-current-state-420", Screen::Status(Arc::new(samples::report_current_state()))),
+        ("client-m-current-state-420-cs", Screen::Status(Arc::new(samples::report_current_state()))),
         ("client-8-denied-420", Screen::Status(Arc::new(status()))),
         ("client-8-denied-420-cs", Screen::Status(Arc::new(status()))),
         (
@@ -2782,6 +2815,7 @@ fn snapshots(output: PathBuf) {
             _ if name.ends_with("-1512") => (1512., 982.),
             _ if name.ends_with("-2560") => (2560., 1440.),
             "client-k-cli-issues" | "client-k-cli-issues-cs" => (1100., 1100.),
+            "client-m-current-state" | "client-m-current-state-cs" => (1100., 900.),
             _ => (520., 740.),
         };
         snapshot(&output, name, width, height, |window, cx| {
@@ -2839,6 +2873,9 @@ fn snapshots(output: PathBuf) {
                     }
                     if name.starts_with("client-b") || name.starts_with("client-c") {
                         app.update = UpdateState::Available("0.1.1".into());
+                    }
+                    if name.starts_with("client-m-current-state") {
+                        app.last_check = Some(samples::current_state_check());
                     }
                     if name.starts_with("client-8-denied") {
                         app.last_check = Some(samples::denied_check());

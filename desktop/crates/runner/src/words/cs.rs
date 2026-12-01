@@ -317,6 +317,12 @@ pub const WORDS: Words = Words {
         },
         access_ended: |when: &str| format!("Přístup skončil {when}"),
         refused_by_gateway: |when: &str| format!("Brána odmítla požadavek {when}"),
+        now_on_device: |value: &str, checked: &str| {
+            format!("Teď na zařízení: {value} (zkontrolováno {checked})")
+        },
+        required_row: |required: &str| format!("Firma vyžaduje: {required}"),
+        company_rejected: |when: &str| format!("Kontrola firmy: odmítnuto {when}"),
+        fixed_waiting: "Opraveno, čeká na kontrolu firmy",
         could_not_be_read: |name: &str| format!("{name} se nepodařilo přečíst"),
         finding: |name: &str, value: &str, required: &str| {
             format!("{name}: {value}, musí být {required}")

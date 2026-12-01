@@ -282,6 +282,68 @@ pub fn report_needs_action() -> Report {
     report
 }
 
+/// Two items that the company refused at 10:00. The password item has a newer check that passes
+/// (see `current_state_check`). The malware item has only the value of the refused claim.
+pub fn report_current_state() -> Report {
+    let mut report = online();
+    report.limitations = Vec::new();
+    report.last_claim = Some(ClaimEvidence {
+        sent_at: Some("2026-11-16T10:00:00Z".into()),
+        response_at: "2026-11-16T10:00:00Z".into(),
+        response: "denied".into(),
+        warnings: Vec::new(),
+        reasons: vec![
+            "antimalware_signature_age_days = 6, <= 3 required".into(),
+            "password_min_length = 4, >= 10 required".into(),
+        ],
+        manifest: None,
+        os: None,
+        results: BTreeMap::from([
+            ("password_min_length".into(), ControlValue::Integer(4)),
+            (
+                "antimalware_signature_age_days".into(),
+                ControlValue::Integer(6),
+            ),
+        ]),
+    });
+    let finding = |text: &str, fix: &str| {
+        issue(
+            Urgency::Action,
+            text,
+            fix,
+            Some("open-pact-client check"),
+            "The gateway denied that claim at the recorded time.",
+        )
+    };
+    report.issues = vec![
+        finding(
+            "Gateway at 2026-11-16T10:00:00Z: antimalware_signature_age_days = 6, <= 3 required",
+            "Install security data updates in System Settings > General > Software Update > Automatic Updates.",
+        ),
+        finding(
+            "Gateway at 2026-11-16T10:00:00Z: password_min_length = 4, >= 10 required",
+            "Ask IT to push a password policy with a minimum length, then run the check again.",
+        ),
+    ];
+    report
+}
+
+/// A later check of `report_current_state` that measured the password length only: it now meets
+/// the requirement, and the company has not seen it.
+pub fn current_state_check() -> ClaimReport {
+    ClaimReport {
+        sent_at: "2026-11-16T14:30:00Z".into(),
+        accepted: true,
+        warnings: Vec::new(),
+        reasons: Vec::new(),
+        controls: vec![ControlReport {
+            id: "password_min_length".into(),
+            value: ControlValue::Integer(12),
+            ok: Some(true),
+        }],
+    }
+}
+
 /// Only the failed VPN probe.
 pub fn report_vpn_only() -> Report {
     let mut report = online();

@@ -4,10 +4,10 @@ use crate::rejection::time_left;
 use crate::text::{Headline, Tone, humanize, readable_local};
 use crate::words::{Words, library_text, translate};
 use crate::zone;
-use open_pact_client::ControlReport;
 use open_pact_client::JobStatus;
 use open_pact_client::machine::MachineState;
 use open_pact_client::status::{ClaimEvidence, Issue, Report, ScheduleEvidence, Verdict};
+use open_pact_client::{ClaimReport, ControlReport};
 use open_pact_core::timestamp::{parse_rfc3339, seconds};
 use open_pact_core::{ControlValue, DeviceStatus};
 use time::{Duration, OffsetDateTime};
@@ -88,6 +88,8 @@ pub enum IssueAction {
     TurnOffJob,
     /// `status --online`
     Retry,
+    /// `check`: an item that the device fixed waits for the company check.
+    CheckNow,
     /// `accept`: the manifest review.
     Review,
 }
@@ -98,6 +100,7 @@ impl IssueAction {
             Self::InstallJob => w.issue.install_job,
             Self::TurnOffJob => w.issue.turn_off_job,
             Self::Retry => w.issue.retry,
+            Self::CheckNow => w.status.check_now,
             Self::Review => w.issue.review_changes,
         }
     }
@@ -135,6 +138,71 @@ pub struct IssueView {
     pub fix: Option<String>,
     pub note: Option<String>,
     pub action: Option<IssueAction>,
+    /// The device and the company side by side. `None` when the client has no local value for the
+    /// item, and the title and the note carry the gateway answer as before.
+    pub rows: Option<DeviceRows>,
+}
+
+/// Three short rows of one item, so that an old company verdict does not read as the state of the
+/// device now.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeviceRows {
+    /// "Now on this device: <value> (checked <time>)"
+    pub now: String,
+    /// "Required: <requirement>"
+    pub required: String,
+    /// What the company said: "Company check: rejected <time>", or the grace that runs.
+    pub company: Option<String>,
+    /// The device passes and its check is newer than the company verdict.
+    pub fixed: bool,
+}
+
+/// The newest result of one control that the client holds on this device.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DeviceValue {
+    pub value: ControlValue,
+    pub at: OffsetDateTime,
+    /// Whether the value meets the requirement. Only a check that the app ran says so; the claim
+    /// log keeps the value alone.
+    pub passes: Option<bool>,
+}
+
+/// The local results the app holds: the last claim of the status report, and the last check the
+/// app ran. A check that the status has overtaken is not used.
+#[derive(Clone, Copy, Default)]
+pub struct Device<'a> {
+    pub last_claim: Option<&'a ClaimEvidence>,
+    pub last_check: Option<&'a ClaimReport>,
+}
+
+impl Device<'_> {
+    /// The newest local value of `id`. A check that the app ran wins a tie, because it also knows
+    /// whether the value passes.
+    pub fn value(&self, id: &str) -> Option<DeviceValue> {
+        let from_claim = self.last_claim.and_then(|claim| {
+            let value = claim.results.get(id)?;
+            Some(DeviceValue {
+                value: value.clone(),
+                at: parse_rfc3339(claim.sent_at.as_deref()?)?,
+                passes: None,
+            })
+        });
+        let from_check = self
+            .last_check
+            .filter(|check| !check_is_superseded(&check.sent_at, self.last_claim))
+            .and_then(|check| {
+                let control = check.controls.iter().find(|control| control.id == id)?;
+                Some(DeviceValue {
+                    value: control.value.clone(),
+                    at: parse_rfc3339(&check.sent_at)?,
+                    passes: control.ok,
+                })
+            });
+        match (from_claim, from_check) {
+            (Some(claim), Some(check)) => Some(if claim.at > check.at { claim } else { check }),
+            (claim, check) => check.or(claim),
+        }
+    }
 }
 
 /// A gateway answer such as `Gateway at <time>: <id> = <value>, <required> required, access ends in 19h`,
@@ -208,13 +276,18 @@ pub(crate) fn access_deadline(at: OffsetDateTime, span: &str) -> Option<OffsetDa
     at.checked_add(span_delta(span)?)
 }
 
-fn finding_title(w: &Words, finding: &Finding) -> String {
-    let words = &w.issue;
-    let name = words
+/// The name of the control of a finding: the catalog name of the language, or the id made readable.
+fn finding_name(w: &Words, id: &str) -> String {
+    w.issue
         .control_names
         .iter()
-        .find(|(id, _)| *id == finding.id)
-        .map_or_else(|| humanize(finding.id), |(_, name)| (*name).to_owned());
+        .find(|(known, _)| *known == id)
+        .map_or_else(|| humanize(id), |(_, name)| (*name).to_owned())
+}
+
+fn finding_title(w: &Words, finding: &Finding) -> String {
+    let words = &w.issue;
+    let name = finding_name(w, finding.id);
     if finding.value == "unknown" {
         return (words.could_not_be_read)(&name);
     }
@@ -252,6 +325,20 @@ pub fn issue_view(
     now: OffsetDateTime,
     zone: impl Fn(OffsetDateTime) -> OffsetDateTime,
 ) -> IssueView {
+    issue_view_on_device(w, issue, sent_at, now, zone, &Device::default())
+}
+
+/// `issue_view`, and for a gateway finding with a local value of its control: the device and the
+/// company on rows of their own. A local value that passes and is newer than the company answer
+/// makes the item "fixed, waiting for the company check".
+pub fn issue_view_on_device(
+    w: &Words,
+    issue: &Issue,
+    sent_at: Option<OffsetDateTime>,
+    now: OffsetDateTime,
+    zone: impl Fn(OffsetDateTime) -> OffsetDateTime,
+    device: &Device<'_>,
+) -> IssueView {
     let words = &w.issue;
     let action = issue_action(issue);
     let fix = || issue.fix.as_deref().map(|fix| library_text(w, fix));
@@ -267,6 +354,7 @@ pub fn issue_view(
             fix: fix(),
             note: deadline_text(issue).map(|note| library_text(w, &note)),
             action,
+            rows: None,
         }
     };
     let Some(answer) = split_answer(&issue.message) else {
@@ -298,31 +386,69 @@ pub fn issue_view(
         ),
         (None, None) => return raw(),
     };
+    let local = finding
+        .as_ref()
+        .filter(|finding| finding.value != "unknown")
+        .and_then(|finding| Some((finding, device.value(finding.id)?)));
+    let Some((finding, local)) = local else {
+        return IssueView {
+            title,
+            fix: fix(),
+            note,
+            action,
+            rows: None,
+        };
+    };
+    let fixed = local.passes == Some(true) && at.is_some_and(|answered| local.at > answered);
+    let company = match (deadline, answer.span, at) {
+        (Some(_), ..) => note,
+        (None, None, Some(at)) => Some((words.company_rejected)(&when(at))),
+        _ => None,
+    };
     IssueView {
-        title,
-        fix: fix(),
-        note,
-        action,
+        title: finding_name(w, finding.id),
+        fix: if fixed { None } else { fix() },
+        note: None,
+        action: if fixed {
+            Some(IssueAction::CheckNow)
+        } else {
+            action
+        },
+        rows: Some(DeviceRows {
+            now: (words.now_on_device)(
+                &crate::rejection::measured_value(w, finding.id, &local.value),
+                &when(local.at),
+            ),
+            required: (words.required_row)(&crate::rejection::requirement_text(
+                w,
+                finding.id,
+                finding.required,
+            )),
+            company,
+            fixed,
+        }),
     }
 }
 
-/// `issue_view` in the time zone of this computer. `now` is an RFC 3339 time that a fixture sets
-/// so that a picture does not change with the day; the app passes `None`.
+/// `issue_view_on_device` in the time zone of this computer. `now` is an RFC 3339 time that a
+/// fixture sets so that a picture does not change with the day; the app passes `None`.
 pub fn issue_view_local(
     w: &Words,
     issue: &Issue,
     sent_at: Option<&str>,
     now: Option<&str>,
+    device: &Device<'_>,
 ) -> IssueView {
     let now = now
         .and_then(parse_rfc3339)
         .unwrap_or_else(OffsetDateTime::now_utc);
-    issue_view(
+    issue_view_on_device(
         w,
         issue,
         sent_at.and_then(parse_rfc3339),
         now,
         zone::to_local,
+        device,
     )
 }
 
@@ -507,8 +633,10 @@ mod tests {
             crate::samples::report(Verdict::ActionNeeded, 2),
             crate::samples::report_needs_action(),
             crate::samples::report_good(),
+            crate::samples::report_current_state(),
         ];
-        let mut shown = Vec::new();
+        let check = crate::samples::current_state_check();
+        let mut shown = vec![CS.issue.fixed_waiting.to_owned()];
         for report in &reports {
             let head = headline(report, &CS);
             shown.push(head.heading);
@@ -518,7 +646,16 @@ mod tests {
                 .as_ref()
                 .and_then(|claim| claim.sent_at.as_deref());
             for issue in &report.issues {
-                let view = issue_view_local(&CS, issue, sent, now);
+                let device = Device {
+                    last_claim: report.last_claim.as_ref(),
+                    last_check: Some(&check),
+                };
+                let view = issue_view_local(&CS, issue, sent, now, &device);
+                if let Some(rows) = &view.rows {
+                    shown.push(rows.now.clone());
+                    shown.push(rows.required.clone());
+                    shown.extend(rows.company.clone());
+                }
                 shown.push(view.title);
                 shown.extend(view.fix);
                 shown.extend(view.note);
@@ -1174,5 +1311,200 @@ mod tests {
             headline_en(&sample).heading,
             format!("Fix {} things", sample.issues.len())
         );
+    }
+
+    fn refused(id_value: &str) -> Issue {
+        issue(
+            &format!("Gateway at 2026-11-16T10:00:00Z: {id_value}"),
+            Some("open-pact-client check"),
+        )
+    }
+
+    fn check_of(sent_at: &str, value: i32, ok: bool) -> ClaimReport {
+        ClaimReport {
+            sent_at: sent_at.into(),
+            accepted: true,
+            warnings: Vec::new(),
+            reasons: Vec::new(),
+            controls: vec![ControlReport {
+                id: "password_min_length".into(),
+                value: ControlValue::Integer(value),
+                ok: Some(ok),
+            }],
+        }
+    }
+
+    fn view_on(words: &Words, issue: &Issue, device: &Device<'_>) -> IssueView {
+        issue_view_on_device(
+            words,
+            issue,
+            None,
+            at("2026-11-16T15:00:00Z"),
+            prague(),
+            device,
+        )
+    }
+
+    #[test]
+    fn a_failing_item_shows_the_device_and_the_company_apart() {
+        let status = samples::report_current_state();
+        let device = Device {
+            last_claim: status.last_claim.as_ref(),
+            last_check: None,
+        };
+        let issue = refused("password_min_length = 4, >= 10 required");
+        let view = view_on(&EN, &issue, &device);
+        let rows = view.rows.expect("the claim holds a value");
+        assert_eq!(view.title, "Password length");
+        assert_eq!(
+            rows.now,
+            "Now on this device: 4 characters (checked 16 Nov, 11:00)"
+        );
+        assert_eq!(rows.required, "Required: at least 10 characters needed");
+        assert_eq!(
+            rows.company.as_deref(),
+            Some("Company check: rejected 16 Nov, 11:00")
+        );
+        assert!(!rows.fixed);
+        assert_eq!(view.action, None);
+        assert!(view.fix.is_some(), "an unfixed item keeps its fix");
+        assert_eq!(view.note, None);
+        let czech = view_on(&CS, &issue, &device).rows.expect("rows");
+        assert_eq!(czech.required, "Firma vyžaduje: alespoň 10 znaků");
+        assert_eq!(
+            czech.company.as_deref(),
+            Some("Kontrola firmy: odmítnuto 16. 11. 11:00")
+        );
+        assert!(
+            czech
+                .now
+                .starts_with("Teď na zařízení: 4 znaky (zkontrolováno ")
+        );
+    }
+
+    #[test]
+    fn the_requirement_of_an_age_reads_as_days() {
+        let status = samples::report_current_state();
+        let device = Device {
+            last_claim: status.last_claim.as_ref(),
+            last_check: None,
+        };
+        let issue = refused("antimalware_signature_age_days = 6, <= 3 required");
+        let rows = view_on(&EN, &issue, &device).rows.expect("rows");
+        assert_eq!(rows.required, "Required: at most 3 days allowed");
+        assert!(rows.now.starts_with("Now on this device: 6 days old"));
+        let rows = view_on(&CS, &issue, &device).rows.expect("rows");
+        assert_eq!(rows.required, "Firma vyžaduje: nejvýše 3 dny");
+    }
+
+    #[test]
+    fn a_passing_check_newer_than_the_verdict_marks_the_item_fixed() {
+        let status = samples::report_current_state();
+        let check = check_of("2026-11-16T14:30:00Z", 12, true);
+        let device = Device {
+            last_claim: status.last_claim.as_ref(),
+            last_check: Some(&check),
+        };
+        let issue = refused("password_min_length = 4, >= 10 required");
+        let view = view_on(&EN, &issue, &device);
+        let rows = view.rows.expect("rows");
+        assert!(rows.fixed);
+        assert_eq!(
+            rows.now,
+            "Now on this device: 12 characters (checked 16 Nov, 15:30)"
+        );
+        assert_eq!(
+            rows.company.as_deref(),
+            Some("Company check: rejected 16 Nov, 11:00")
+        );
+        assert_eq!(view.action, Some(IssueAction::CheckNow));
+        assert_eq!(view.fix, None, "a fixed item shows no fix");
+        assert_eq!(
+            IssueAction::CheckNow.label(&EN),
+            EN.status.check_now,
+            "the next action is Check now"
+        );
+        assert!(view_on(&CS, &issue, &device).rows.expect("rows").fixed);
+    }
+
+    #[test]
+    fn a_passing_check_older_than_the_verdict_does_not_mark_the_item_fixed() {
+        let mut status = samples::report_current_state();
+        status.last_claim = None;
+        let check = check_of("2026-11-16T09:00:00Z", 12, true);
+        let device = Device {
+            last_claim: None,
+            last_check: Some(&check),
+        };
+        let rows = view_on(
+            &EN,
+            &refused("password_min_length = 4, >= 10 required"),
+            &device,
+        )
+        .rows
+        .expect("rows");
+        assert!(!rows.fixed);
+    }
+
+    #[test]
+    fn a_failing_check_newer_than_the_verdict_is_not_fixed_and_shows_its_value() {
+        let check = check_of("2026-11-16T14:30:00Z", 6, false);
+        let device = Device {
+            last_claim: None,
+            last_check: Some(&check),
+        };
+        let view = view_on(
+            &EN,
+            &refused("password_min_length = 4, >= 10 required"),
+            &device,
+        );
+        let rows = view.rows.expect("rows");
+        assert!(!rows.fixed);
+        assert!(rows.now.starts_with("Now on this device: 6 characters"));
+        assert_eq!(view.action, None);
+    }
+
+    #[test]
+    fn an_item_with_no_local_value_shows_the_gateway_rows_as_before() {
+        let issue = refused("password_min_length = 4, >= 10 required");
+        let view = view_on(&EN, &issue, &Device::default());
+        assert_eq!(view.rows, None);
+        assert_eq!(
+            view.title,
+            "Password policy allows 4 characters, at least 10 needed"
+        );
+        assert_eq!(
+            view.note.as_deref(),
+            Some("Refused by the gateway on 16 Nov, 11:00")
+        );
+        // A check that measured another control gives this item nothing.
+        let other = ClaimReport {
+            controls: vec![ControlReport {
+                id: "firewall".into(),
+                value: ControlValue::Text("on".into()),
+                ok: Some(true),
+            }],
+            ..check_of("2026-11-16T14:30:00Z", 12, true)
+        };
+        let device = Device {
+            last_claim: None,
+            last_check: Some(&other),
+        };
+        assert_eq!(view_on(&EN, &issue, &device), view);
+    }
+
+    #[test]
+    fn a_check_that_the_status_overtook_gives_no_local_value() {
+        let status = samples::report_current_state();
+        let check = check_of("2026-11-16T09:00:00Z", 12, true);
+        let device = Device {
+            last_claim: status.last_claim.as_ref(),
+            last_check: Some(&check),
+        };
+        let value = device
+            .value("password_min_length")
+            .expect("the claim value");
+        assert_eq!(value.value, ControlValue::Integer(4));
+        assert_eq!(value.passes, None);
     }
 }
