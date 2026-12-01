@@ -25,6 +25,13 @@ pub enum LockFirst {
     ScreenSaver,
 }
 
+/// The power source whose display sleep time sets the screen lock time on a Mac.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LockSource {
+    Battery,
+    Adapter,
+}
+
 pub struct Words {
     /// The language that these words speak.
     pub lang: Lang,
@@ -360,7 +367,9 @@ pub struct IssueWords {
     pub required_row: fn(&str) -> String,
     /// How the screen lock time adds up on a Mac: the setting that starts first, its time, the
     /// password delay (`None` when the password is required at once), and the total.
-    pub lock_sum: fn(LockFirst, &str, Option<&str>, &str) -> String,
+    pub lock_sum: fn(Option<LockSource>, LockFirst, &str, Option<&str>, &str) -> String,
+    /// "Your settings now: <the sentences of `lock_sum`> Press Check now to send it."
+    pub lock_now: fn(&str) -> String,
     pub company_rejected: fn(&str) -> String,
     /// The company row of an answer that lets access run on for a while.
     pub company_answered: fn(&str) -> String,
@@ -1194,9 +1203,14 @@ pub(crate) mod wording_checks {
             "IssueWords::now_on_device"
         );
         assert_ne!(
-            (EN.issue.lock_sum)(LockFirst::Display, "x", None, "y"),
-            (CS.issue.lock_sum)(LockFirst::Display, "x", None, "y"),
+            (EN.issue.lock_sum)(None, LockFirst::Display, "x", None, "y"),
+            (CS.issue.lock_sum)(None, LockFirst::Display, "x", None, "y"),
             "IssueWords::lock_sum"
+        );
+        assert_ne!(
+            (EN.issue.lock_now)("x"),
+            (CS.issue.lock_now)("x"),
+            "IssueWords::lock_now"
         );
         assert_ne!(
             (EN.issue.required_row)("x"),

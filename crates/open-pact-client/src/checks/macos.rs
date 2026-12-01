@@ -81,6 +81,16 @@ pub struct ScreenLockParts {
     /// required.
     pub password: Lock,
     pub total: Lock,
+    /// The display sleep time of each power source, when `pmset` lists both and the longer one is
+    /// `display`. `None` otherwise.
+    pub sources: Option<DisplaySources>,
+}
+
+/// The display sleep time on the power adapter and on the battery.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DisplaySources {
+    pub adapter: Lock,
+    pub battery: Lock,
 }
 
 impl ScreenLockParts {
@@ -101,7 +111,15 @@ impl ScreenLockParts {
             first,
             password,
             total: total_lock(password, first_idle_trigger(saver, display)),
+            sources: None,
         }
+    }
+
+    /// The same parts with the display sleep time of each power source. They count only when the
+    /// longer of them is the display sleep time the total uses.
+    pub fn with_sources(mut self, sources: Option<DisplaySources>) -> Self {
+        self.sources = sources.filter(|s| s.adapter.weaker(s.battery) == self.display);
+        self
     }
 }
 
@@ -126,9 +144,10 @@ pub fn screen_lock_parts() -> ScreenLockParts {
         .filter(|ran| ran.success)
         .map_or(Lock::Unknown, |ran| parse_saver_idle(&ran.text))
     });
-    let display =
-        run("pmset", &["-g", "custom"]).map_or(Lock::Unknown, |text| parse_display_sleep(&text));
-    ScreenLockParts::new(saver, display, password_delay())
+    let pmset = run("pmset", &["-g", "custom"]);
+    let display = pmset.as_deref().map_or(Lock::Unknown, parse_display_sleep);
+    let sources = pmset.as_deref().and_then(parse_display_sources);
+    ScreenLockParts::new(saver, display, password_delay()).with_sources(sources)
 }
 
 fn password_delay() -> Lock {
@@ -307,6 +326,38 @@ pub fn parse_display_sleep(out: &str) -> Lock {
         found = Some(found.map_or(lock, |earlier| earlier.weaker(lock)));
     }
     found.unwrap_or(Lock::Unknown)
+}
+
+/// The display sleep time of the power adapter and of the battery, from the sections of
+/// `pmset -g custom`. `None` when either section or its `displaysleep` line is missing.
+pub fn parse_display_sources(out: &str) -> Option<DisplaySources> {
+    let (mut adapter, mut battery) = (None, None);
+    let mut section = None;
+    for line in out.lines() {
+        let trimmed = line.trim();
+        if let Some(name) = trimmed.strip_suffix(':').filter(|_| !line.starts_with(' ')) {
+            section = Some(name);
+            continue;
+        }
+        let mut words = trimmed.split_whitespace();
+        if words.next() != Some("displaysleep") {
+            continue;
+        }
+        let lock = match words.next().and_then(|n| n.parse::<u64>().ok()) {
+            Some(0) => Lock::None,
+            Some(minutes) => Lock::Seconds(minutes.saturating_mul(60)),
+            None => Lock::Unknown,
+        };
+        match section {
+            Some("AC Power") => adapter = Some(lock),
+            Some("Battery Power") => battery = Some(lock),
+            _ => {}
+        }
+    }
+    Some(DisplaySources {
+        adapter: adapter?,
+        battery: battery?,
+    })
 }
 
 /// Whichever of the two idle triggers fires first. One that is off leaves the other.
@@ -594,6 +645,38 @@ mod tests {
         assert_eq!(parse_display_sleep(&pmset("x", "10")), Lock::Unknown);
         assert_eq!(parse_display_sleep("sleep 1\n"), Lock::Unknown);
         assert_eq!(parse_display_sleep(""), Lock::Unknown);
+    }
+
+    #[test]
+    fn the_display_sleep_of_each_power_source_is_read_from_its_section() {
+        let pmset = |battery: &str, ac: &str| {
+            format!(
+                "Battery Power:\n sleep                1\n displaysleep         {battery}\nAC Power:\n sleep                0\n displaysleep         {ac} (display sleep prevented by powerd)\n"
+            )
+        };
+        assert_eq!(
+            parse_display_sources(&pmset("15", "5")),
+            Some(DisplaySources {
+                adapter: Lock::Seconds(300),
+                battery: Lock::Seconds(900),
+            })
+        );
+        assert_eq!(
+            parse_display_sources(&pmset("0", "5")).map(|s| s.battery),
+            Some(Lock::None)
+        );
+        assert_eq!(parse_display_sources(" displaysleep 10\n"), None);
+        assert_eq!(parse_display_sources("AC Power:\n displaysleep 10\n"), None);
+        // The sources count only when the longer one is the display time the total uses.
+        let sources = parse_display_sources(&pmset("15", "5"));
+        let parts =
+            ScreenLockParts::new(Lock::Seconds(600), Lock::Seconds(900), Lock::Seconds(300))
+                .with_sources(sources);
+        assert_eq!(parts.sources, sources);
+        let other =
+            ScreenLockParts::new(Lock::Seconds(600), Lock::Seconds(1200), Lock::Seconds(300))
+                .with_sources(sources);
+        assert_eq!(other.sources, None);
     }
 
     #[test]

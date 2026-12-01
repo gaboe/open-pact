@@ -338,14 +338,14 @@ pub fn report_screen_lock() -> Report {
         response_at: "2026-11-16T10:00:00Z".into(),
         response: "denied".into(),
         warnings: Vec::new(),
-        reasons: vec!["screen_lock = le_15min, le_5min required".into()],
+        reasons: vec!["screen_lock = 10, max 5 required".into()],
         manifest: None,
         os: None,
-        results: BTreeMap::from([("screen_lock".into(), ControlValue::Text("le_15min".into()))]),
+        results: BTreeMap::from([("screen_lock".into(), ControlValue::Integer(10))]),
     });
     report.issues = vec![issue(
         Urgency::Action,
-        "Gateway at 2026-11-16T10:00:00Z: screen_lock = le_15min, le_5min required",
+        "Gateway at 2026-11-16T10:00:00Z: screen_lock = 10, max 5 required",
         "The two times add up: the screen locks after the display turns off (or the screen saver starts, whichever is first) plus the delay before a password is needed. Change both in System Settings > Lock Screen: 'Turn display off … when inactive' and 'Require password after screen saver begins or display is turned off'. Setting the password to Immediately is the usual fix. Ask IT for the longest time it allows.",
         Some("open-pact-client check"),
         "The gateway denied that claim at the recorded time.",

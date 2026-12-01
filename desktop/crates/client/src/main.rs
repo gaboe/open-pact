@@ -597,7 +597,7 @@ struct AppView {
     /// The window is too narrow for a label and its value side by side. The last draw sets it.
     narrow: bool,
     /// How the screen lock time adds up on this Mac, measured when the status screen was built.
-    lock: Option<LockBreakdown>,
+    lock: LockSlot,
 }
 
 impl AppView {
@@ -650,20 +650,20 @@ impl AppView {
             package: false,
             open_step: Arc::new(Mutex::new(None)),
             narrow: false,
-            lock: None,
+            lock: LockSlot::default(),
         }
     }
 
     /// Measures the parts of the screen lock time of this Mac, off the window thread, when the
     /// status screen shows a screen lock item. The window shows the line when the measurement ends.
     /// Other systems show no line.
+    fn shows_lock_item(&self) -> bool {
+        matches!(&self.screen, Screen::Status(status)
+            if status.issues.iter().any(|issue| issue.message.contains("screen_lock")))
+    }
+
     fn measure_lock(&mut self, cx: &mut Context<Self>) {
-        let shows_lock = matches!(&self.screen, Screen::Status(status)
-            if status.issues.iter().any(|issue| issue.message.contains("screen_lock")));
-        if !shows_lock {
-            self.lock = None;
-            return;
-        }
+        let generation = self.lock.start();
         #[cfg(target_os = "macos")]
         cx.spawn(async move |this, cx| {
             let measured = cx
@@ -671,15 +671,14 @@ impl AppView {
                 .spawn(async { LockBreakdown::of(&open_pact_client::screen_lock_parts()) })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                if this.lock != measured {
-                    this.lock = measured;
+                if this.lock.apply(generation, measured) {
                     cx.notify();
                 }
             });
         })
         .detach();
         #[cfg(not(target_os = "macos"))]
-        let _ = cx;
+        let _ = (cx, generation);
     }
 
     /// Shows the window in `lang` and saves the choice. Choosing the shown language again saves it
@@ -1005,8 +1004,13 @@ impl AppView {
         cx.spawn(async move |this, cx| {
             let result = reply.await;
             let _ = this.update(cx, |this, cx| {
+                let succeeded = result.is_ok();
                 this.on_reply(result, cx);
-                this.measure_lock(cx);
+                if measures_lock(succeeded, this.shows_lock_item()) {
+                    this.measure_lock(cx);
+                } else if succeeded {
+                    this.lock.clear();
+                }
             });
         })
         .detach();
@@ -1700,7 +1704,7 @@ impl AppView {
                 }
                 if !status.issues.is_empty() {
                     let device = Device {
-                        lock: self.lock.as_ref(),
+                        lock: self.lock.value.as_ref(),
                         ..Device::of(&status, self.last_check.as_ref(), self.manifest.as_ref())
                     };
                     view = view.child(div().flex().flex_col().children(
@@ -3005,6 +3009,10 @@ fn snapshots(output: PathBuf) {
         ("client-n-lock-sum-cs", Screen::Status(Arc::new(samples::report_screen_lock()))),
         ("client-n-lock-sum-420", Screen::Status(Arc::new(samples::report_screen_lock()))),
         ("client-n-lock-sum-420-cs", Screen::Status(Arc::new(samples::report_screen_lock()))),
+        ("client-n-lock-sources", Screen::Status(Arc::new(samples::report_screen_lock()))),
+        ("client-n-lock-sources-cs", Screen::Status(Arc::new(samples::report_screen_lock()))),
+        ("client-n-lock-now", Screen::Status(Arc::new(samples::report_screen_lock()))),
+        ("client-n-lock-now-cs", Screen::Status(Arc::new(samples::report_screen_lock()))),
         ("client-1-invitation", Screen::Invitation),
         ("client-1-invitation-link", Screen::Invitation),
         ("client-1-invitation-cs", Screen::Invitation),
@@ -3278,12 +3286,23 @@ fn snapshots(output: PathBuf) {
                     if name.starts_with("client-n-check-locked") {
                         app.check_line = Some(CheckLine::Failed(CheckFailure::HomeBusy));
                     }
-                    if name.starts_with("client-n-lock-sum") {
-                        app.lock = Some(LockBreakdown {
-                            first: LockFirst::Display,
-                            after_secs: 300,
-                            password_secs: 300,
-                        });
+                    if name.starts_with("client-n-lock") {
+                        let way = |first, after_secs, password_secs| LockWay {
+                            first,
+                            after_secs,
+                            password_secs,
+                        };
+                        let display = |after_secs, password_secs| {
+                            way(LockFirst::Display, after_secs, password_secs)
+                        };
+                        let breakdown = if name.starts_with("client-n-lock-sources") {
+                            LockBreakdown::from_sources(display(300, 300), display(900, 300))
+                        } else if name.starts_with("client-n-lock-now") {
+                            LockBreakdown::single(display(300, 0))
+                        } else {
+                            LockBreakdown::single(display(300, 300))
+                        };
+                        app.lock.apply(1, Some(breakdown));
                     }
                     if name.starts_with("client-8-denied") {
                         app.last_check = Some(samples::denied_check());

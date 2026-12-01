@@ -367,18 +367,31 @@ pub const WORDS: Words = Words {
             format!("Teď na počítači: {value} (zkontrolováno {checked})")
         },
         required_row: |required: &str| format!("Firma vyžaduje: {required}"),
-        lock_sum: |first, after: &str, password: Option<&str>, total: &str| {
-            use crate::words::LockFirst;
-            let start = match first {
-                LockFirst::Display => "Displej zhasne",
-                LockFirst::ScreenSaver => "Spořič obrazovky se spustí",
+        lock_sum: |source, first, after: &str, password: Option<&str>, total: &str| {
+            use crate::words::{LockFirst, LockSource};
+            let start = match (source, first) {
+                (Some(LockSource::Battery), LockFirst::Display) => "Na baterii: displej zhasne",
+                (Some(LockSource::Adapter), LockFirst::Display) => {
+                    "Na napájecím adaptéru: displej zhasne"
+                }
+                (None, LockFirst::Display) => "Displej zhasne",
+                (Some(LockSource::Battery), LockFirst::ScreenSaver) => {
+                    "Na baterii: spořič obrazovky se spustí"
+                }
+                (Some(LockSource::Adapter), LockFirst::ScreenSaver) => {
+                    "Na napájecím adaptéru: spořič obrazovky se spustí"
+                }
+                (None, LockFirst::ScreenSaver) => "Spořič obrazovky se spustí",
             };
             match password {
-                Some(more) => format!(
-                    "{start} po {after}, heslo pak chce po dalších {more}: zamčeno po {total}."
-                ),
-                None => format!("{start} po {after}, heslo pak chce hned: zamčeno po {total}."),
+                Some(more) => {
+                    format!("{start} po {after}, pak se heslo vyžádá po {more} = {total}.")
+                }
+                None => format!("{start} po {after}, pak se heslo vyžádá hned = {total}."),
             }
+        },
+        lock_now: |text: &str| {
+            format!("Vaše nastavení teď: {text} Odešlete je tlačítkem Zkontrolovat teď.")
         },
         company_rejected: |when: &str| format!("Kontrola firmy: odmítnuto {when}"),
         company_answered: |when: &str| format!("Kontrola firmy: odpověď {when}"),
@@ -1151,7 +1164,7 @@ const LIBRARY: &[(&str, &str)] = &[
     ),
     (
         "The two times add up: the screen locks after the display turns off (or the screen saver starts, whichever is first) plus the delay before a password is needed. Change both in System Settings > Lock Screen: 'Turn display off … when inactive' and 'Require password after screen saver begins or display is turned off'. Setting the password to Immediately is the usual fix. Ask IT for the longest time it allows.",
-        "Obě doby se sčítají: obrazovka se zamkne po vypnutí displeje (nebo po spuštění spořiče, podle toho, co nastane dřív) plus po prodlevě, než Mac chce heslo. Změňte obě v Nastavení systému > Zamčená obrazovka: 'Vypnout displej … při nečinnosti' a 'Vyžadovat heslo po spuštění spořiče nebo vypnutí displeje'. Obvyklá oprava je nastavit heslo na Ihned. Zeptejte se IT, jakou nejdelší dobu povoluje.",
+        "Obě doby se sčítají: obrazovka se zamkne po vypnutí displeje (nebo po spuštění spořiče, podle toho, co nastane dřív) plus po prodlevě, než Mac chce heslo. Změňte obě v Nastavení systému > Zamknutá obrazovka: 'Při napájení z baterie vypnout monitor, je-li počítač nečinný' a 'Při napájení z adaptéru vypnout monitor, je-li počítač nečinný' a 'Po spuštění spořiče obrazovky nebo vypnutí monitoru požadovat heslo'. Obvyklá oprava je nastavit heslo na Ihned. Zeptejte se IT, jakou nejdelší dobu povoluje.",
     ),
     (
         "Set a lock timeout: Settings > Accounts > Sign-in options > If you've been away, when should Windows require you to sign in again, and a screen saver that asks for a password on resume. Ask IT for the longest time it allows.",

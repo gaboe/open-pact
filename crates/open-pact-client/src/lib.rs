@@ -80,7 +80,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 #[cfg(target_os = "macos")]
-pub use checks::{IdleTrigger, Lock, ScreenLockParts, screen_lock_parts};
+pub use checks::{DisplaySources, IdleTrigger, Lock, ScreenLockParts, screen_lock_parts};
 pub use device_config::RunAs;
 use device_key::DeviceKey;
 pub use device_key::{KeyStore, NEEDS_ELEVATION_CODE, NeedsElevation};

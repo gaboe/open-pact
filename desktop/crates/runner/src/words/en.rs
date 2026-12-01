@@ -340,21 +340,36 @@ pub const WORDS: Words = Words {
             format!("Now on this computer: {value} (checked {checked})")
         },
         required_row: |required: &str| format!("Required: {required}"),
-        lock_sum: |first, after: &str, password: Option<&str>, total: &str| {
-            use crate::words::LockFirst;
-            let start = match first {
-                LockFirst::Display => "Display turns off",
-                LockFirst::ScreenSaver => "Screen saver starts",
+        lock_sum: |source, first, after: &str, password: Option<&str>, total: &str| {
+            use crate::words::{LockFirst, LockSource};
+            let start = match (source, first) {
+                (Some(LockSource::Battery), LockFirst::Display) => {
+                    "On battery: the display turns off"
+                }
+                (Some(LockSource::Adapter), LockFirst::Display) => {
+                    "On power adapter: the display turns off"
+                }
+                (None, LockFirst::Display) => "The display turns off",
+                (Some(LockSource::Battery), LockFirst::ScreenSaver) => {
+                    "On battery: the screen saver starts"
+                }
+                (Some(LockSource::Adapter), LockFirst::ScreenSaver) => {
+                    "On power adapter: the screen saver starts"
+                }
+                (None, LockFirst::ScreenSaver) => "The screen saver starts",
             };
             match password {
-                Some(more) => format!(
-                    "{start} after {after}, then the password is required after {more} more: locked after {total}."
-                ),
-                None => format!(
-                    "{start} after {after}, then the password is required at once: locked after {total}."
-                ),
+                Some(more) => {
+                    format!(
+                        "{start} after {after}, then the password is asked after {more} = {total}."
+                    )
+                }
+                None => {
+                    format!("{start} after {after}, then the password is asked at once = {total}.")
+                }
             }
         },
+        lock_now: |text: &str| format!("Your settings now: {text} Press Check now to send it."),
         company_rejected: |when: &str| format!("Company check: rejected {when}"),
         company_answered: |when: &str| format!("Company check: answered {when}"),
         fixed_waiting: "Fixed, waiting for the company check",
