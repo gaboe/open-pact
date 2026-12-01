@@ -2394,7 +2394,18 @@ async fn setup_device(home: &Home, insecure_dev: bool, executable: &Path) -> Res
     if !approved {
         // The owner confirmed this list now. Keep it before the first write of step 5, so that a
         // step that fails is done again from this list, not from a question.
-        save_join_approval(home, approval_of(&context.manifest, &choices)).await?;
+        let owner_chose_off = context
+            .manifest
+            .body()
+            .schedule
+            .is_some()
+            .then_some(!choices.auto_send);
+        save_join_approval(
+            home,
+            approval_of(&context.manifest, &choices),
+            owner_chose_off,
+        )
+        .await?;
     }
     let detail = serde_json::json!({ "auto_send": choices.auto_send });
     if let Err(error) = Box::pin(apply_setup(home, choices.clone(), executable)).await {
@@ -4001,10 +4012,19 @@ fn answered_join_approval(
 
 /// Keeps what the owner approved when they signed, so that a join that waits for IT and resumes
 /// later does exactly that.
-async fn save_join_approval(home: &Home, approval: device_config::JoinApproval) -> Result<()> {
+async fn save_join_approval(
+    home: &Home,
+    approval: device_config::JoinApproval,
+    owner_chose_off: Option<bool>,
+) -> Result<()> {
     let _claim_lock = claim::lock(home).await?;
     let mut config = device_config::DeviceConfig::load_or_migrate(home, true)?;
     config.join_approval = Some(approval);
+    // The owner's no is kept with the first stored choice, so an `accept` that runs before the
+    // join finishes cannot turn sending on against it.
+    if let Some(off) = owner_chose_off {
+        config.owner_chose_off = off;
+    }
     config.save(home)
 }
 
@@ -4014,9 +4034,10 @@ async fn save_join_approval(home: &Home, approval: device_config::JoinApproval) 
 async fn keep_enrolment(
     home: &Home,
     approval: device_config::JoinApproval,
+    owner_chose_off: bool,
     enrolment: &Enrolment,
 ) -> Result<()> {
-    save_join_approval(home, approval).await?;
+    save_join_approval(home, approval, Some(owner_chose_off)).await?;
     home.write("enrolment.json", &serde_json::to_vec_pretty(enrolment)?)?;
     Ok(())
 }
@@ -4330,7 +4351,13 @@ async fn join(
             _ => None,
         },
     };
-    keep_enrolment(home, approval, &enrolment).await?;
+    // The flag as given, whatever the manifest defines: a manifest without a schedule can get one.
+    let owner_chose_off = !if json_out::active() {
+        json_out::answers().unwrap_or_default().auto_send
+    } else {
+        interactive_answers().auto_send
+    };
+    keep_enrolment(home, approval, owner_chose_off, &enrolment).await?;
     let client_home = std::path::absolute(&home.0).unwrap_or_else(|_| home.0.clone());
     println!("  Signed       {}  (the manifest above)", manifest.hash());
     println!("  Enrolled as  {}", enrolment.device);
@@ -5113,7 +5140,18 @@ pub const MANIFEST_CHANGED: &str =
 /// already-signed case, so a retry after a crash or a failed install finishes the job.
 fn sending_turns_on(home: &Home, new: &Manifest) -> bool {
     let config = device_config::DeviceConfig::load(home).unwrap_or_default();
-    new.body().schedule.is_some() && !config.auto_send && !config.owner_chose_off
+    accept_turns_sending_on(&config, new.body().schedule.is_some())
+}
+
+/// The one rule: a schedule is defined, sending is off, the owner did not choose off, and no join
+/// is unfinished. A join that waits for IT or has a SYSTEM job pending finishes those by itself.
+fn accept_turns_sending_on(config: &device_config::DeviceConfig, schedule_defined: bool) -> bool {
+    let join_unfinished = config.join_approval.is_some() && !config.setup_answered;
+    schedule_defined
+        && !config.auto_send
+        && !config.owner_chose_off
+        && !config.system_job_pending
+        && !join_unfinished
 }
 
 /// Turns sending on when `sending_turns_on` says so. A failure is printed with the command to
@@ -5180,6 +5218,9 @@ async fn accept_expecting(
         {
             home.write("manifest.toml", published.toml.as_bytes())?;
             println!("Restored manifest.toml from the gateway ({}).", new.hash());
+            // A restore after a failed install ends the retry here without the same rule.
+            drop(claim_lock);
+            turn_sending_on_after_accept(home, &new, &command, executable).await;
             return Ok(ExitCode::SUCCESS);
         }
         println!(
@@ -5324,7 +5365,7 @@ pub struct AcceptPreview {
 /// manifest has a schedule, sending is off, and the owner did not choose off.
 pub(crate) fn agreeing_turns_sending_on(home: &Home, preview: &AcceptPreview) -> bool {
     let config = device_config::DeviceConfig::load(home).unwrap_or_default();
-    preview.schedule_defined && !config.auto_send && !config.owner_chose_off
+    accept_turns_sending_on(&config, preview.schedule_defined)
 }
 
 /// `accept --preview`: the changes of the manifest the gateway enforces against the one this
@@ -9292,6 +9333,18 @@ grace = "1d"
         signed: impl FnOnce(&str) -> String,
         new_toml: impl FnOnce(&str) -> String,
     ) -> (tempfile::TempDir, Result<ExitCode>) {
+        accept_configured(auto_send, owner_off, |_| {}, status, signed, new_toml).await
+    }
+
+    /// `accept_owned`, with `configure` to set more of the saved device state before the accept.
+    async fn accept_configured(
+        auto_send: bool,
+        owner_off: Option<bool>,
+        configure: impl FnOnce(&mut device_config::DeviceConfig),
+        status: u16,
+        signed: impl FnOnce(&str) -> String,
+        new_toml: impl FnOnce(&str) -> String,
+    ) -> (tempfile::TempDir, Result<ExitCode>) {
         PRETEND_JOB_ON.set(true);
         let company = Company::new();
         let witness = Witness::new();
@@ -9319,6 +9372,7 @@ grace = "1d"
         let mut config = device_config::DeviceConfig::load(&home).unwrap();
         config.auto_send = auto_send;
         config.owner_chose_off = owner_off.unwrap_or(!auto_send && old.contains("\n[schedule]"));
+        configure(&mut config);
         config.save(&home).unwrap();
 
         let result = accept(&home, true, false, &std::env::current_exe().unwrap()).await;
@@ -9448,7 +9502,10 @@ grace = "1d"
         .unwrap();
         PRETEND_JOB_ON.set(false);
         assert_eq!(code, ExitCode::FAILURE);
-        assert!(gateway.posts().is_empty(), "no nonce, no acceptance");
+        assert!(
+            gateway.posts().is_empty(),
+            "no POST: no nonce, no acceptance"
+        );
         assert_eq!(snapshot(dir.path()), before, "no file is written");
     }
 
@@ -9472,6 +9529,150 @@ grace = "1d"
             gateway.posts(),
             ["POST /v1/nonce", "POST /v1/device/accept"]
         );
+    }
+
+    fn unfinished_join(config: &mut device_config::DeviceConfig) {
+        config.join_approval = Some(device_config::JoinApproval {
+            manifest: None,
+            auto_send: false,
+            run_as: device_config::RunAs::User,
+            stops_job: None,
+            _legacy_folders: Default::default(),
+        });
+        config.setup_answered = false;
+    }
+
+    #[tokio::test]
+    async fn accept_before_an_unfinished_join_keeps_the_off_that_the_join_stored() {
+        // `join --no-wait --auto-send off`, IT approved, `accept` runs before the join is run again.
+        let company = Company::new();
+        let dir = tempfile::tempdir().unwrap();
+        let home = enrolled_home_with(dir.path(), "", &company, &always_schedule());
+        let approval = device_config::JoinApproval {
+            manifest: None,
+            auto_send: false,
+            run_as: device_config::RunAs::User,
+            stops_job: None,
+            _legacy_folders: Default::default(),
+        };
+        save_join_approval(&home, approval, Some(true))
+            .await
+            .unwrap();
+        assert_eq!(
+            sending_saved(&home),
+            (false, true),
+            "stored with the approval"
+        );
+
+        let (dir, result) = accept_configured(
+            false,
+            Some(true),
+            unfinished_join,
+            200,
+            |old| old.to_owned(),
+            |old| old.replacen("interval = \"55m\"", "interval = \"5m\"", 1),
+        )
+        .await;
+        assert_eq!(result.unwrap(), ExitCode::SUCCESS);
+        assert_eq!(
+            sending_saved(&Home(dir.path().to_path_buf())),
+            (false, true)
+        );
+    }
+
+    #[tokio::test]
+    async fn accept_does_not_turn_sending_on_while_a_join_is_unfinished() {
+        let (dir, result) = accept_configured(
+            false,
+            Some(false),
+            unfinished_join,
+            200,
+            cut_schedule,
+            |old| old.to_owned(),
+        )
+        .await;
+        assert_eq!(result.unwrap(), ExitCode::SUCCESS);
+        assert_eq!(
+            sending_saved(&Home(dir.path().to_path_buf())),
+            (false, false)
+        );
+    }
+
+    #[tokio::test]
+    async fn accept_installs_nothing_while_a_system_job_is_pending() {
+        let (dir, result) = accept_configured(
+            false,
+            Some(false),
+            |config| config.system_job_pending = true,
+            200,
+            cut_schedule,
+            |old| old.to_owned(),
+        )
+        .await;
+        assert_eq!(result.unwrap(), ExitCode::SUCCESS);
+        let home = Home(dir.path().to_path_buf());
+        assert_eq!(sending_saved(&home), (false, false));
+        assert!(
+            device_config::DeviceConfig::load(&home)
+                .unwrap()
+                .system_job_pending
+        );
+    }
+
+    #[tokio::test]
+    async fn a_join_off_to_a_manifest_without_a_schedule_stays_off_when_a_schedule_comes() {
+        // The flag is stored whatever the manifest defines.
+        let company = Company::new();
+        let dir = tempfile::tempdir().unwrap();
+        let home = enrolled_home_with(dir.path(), "", &company, &cut_schedule(&always_schedule()));
+        let approval = device_config::JoinApproval {
+            manifest: None,
+            auto_send: false,
+            run_as: device_config::RunAs::User,
+            stops_job: None,
+            _legacy_folders: Default::default(),
+        };
+        save_join_approval(&home, approval, Some(true))
+            .await
+            .unwrap();
+        assert_eq!(sending_saved(&home), (false, true));
+        let (dir, result) = accept_configured(
+            false,
+            Some(true),
+            |_| {},
+            200,
+            cut_schedule,
+            |old| old.to_owned(),
+        )
+        .await;
+        assert_eq!(result.unwrap(), ExitCode::SUCCESS);
+        assert_eq!(
+            sending_saved(&Home(dir.path().to_path_buf())),
+            (false, true)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_restored_manifest_finishes_turning_sending_on() {
+        // A failed install, then the local manifest.toml is gone: the retry restores it and turns on.
+        let old = witnessed_manifest(&Witness::new());
+        let (_dir, _gateway, home, new) = accept_fixture(&old, &old).await;
+        std::fs::remove_file(home.file("manifest.toml")).unwrap();
+        assert_eq!(sending_saved(&home), (false, false));
+        PRETEND_JOB_ON.set(true);
+        let code = accept_expecting(
+            &home,
+            true,
+            false,
+            &std::env::current_exe().unwrap(),
+            Some(new.hash()),
+        )
+        .await
+        .unwrap();
+        PRETEND_JOB_ON.set(false);
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(home.file("manifest.toml").exists());
+        assert_eq!(sending_saved(&home), (true, false));
     }
 
     #[tokio::test]
@@ -9557,6 +9758,7 @@ grace = "1d"
         let company = Company::new();
         let dir = tempfile::tempdir().unwrap();
         let home = enrolled_home_with(dir.path(), "", &company, &always_schedule());
+        let _jobs = schedule::FakeJobs::always(schedule::fake_no_job());
         let choices = SetupChoices {
             auto_send: false,
             run_as: device_config::RunAs::User,
@@ -14461,7 +14663,7 @@ grace = "1d"
             _legacy_folders: Default::default(),
         };
 
-        let outcome = keep_enrolment(&home, approval, &enrolment).await;
+        let outcome = keep_enrolment(&home, approval, false, &enrolment).await;
 
         assert!(outcome.is_err(), "the write of the enrolment failed");
     }

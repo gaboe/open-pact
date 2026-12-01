@@ -3515,17 +3515,28 @@ pub(crate) enum SystemRegistration {
 /// What an uninstall does with the jobs of `home`: a user job is removed, a SYSTEM job is only
 /// named, because an administrator owns it and only the package uninstall or IT removes it.
 pub(crate) fn installed_jobs(home: &Home, executable: &Path) -> Result<InstalledJobs> {
+    // A test never reads the real scheduler (`launchctl print`, the PowerShell Task Scheduler
+    // listing): it gets its fake list, or no job.
     #[cfg(test)]
-    if let Some(fake) = FAKE_JOBS.with(|fake| {
-        let mut reads = fake.borrow_mut();
-        if reads.len() > 1 {
-            reads.pop_front()
-        } else {
-            reads.front().cloned()
-        }
-    }) {
-        return Ok(fake);
+    {
+        let _ = (home, executable);
+        Ok(FAKE_JOBS
+            .with(|fake| {
+                let mut reads = fake.borrow_mut();
+                if reads.len() > 1 {
+                    reads.pop_front()
+                } else {
+                    reads.front().cloned()
+                }
+            })
+            .unwrap_or_else(fake_no_job))
     }
+    #[cfg(not(test))]
+    installed_jobs_from_os(home, executable)
+}
+
+#[cfg(not(test))]
+fn installed_jobs_from_os(home: &Home, executable: &Path) -> Result<InstalledJobs> {
     let home = Home(schedule_home(&home.0, true)?);
     let os = crate::current_os()?;
     let elevated = os == open_pact_core::Os::Windows && crate::DeviceKey::process_is_elevated();
