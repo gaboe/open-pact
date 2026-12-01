@@ -340,6 +340,21 @@ pub const WORDS: Words = Words {
             format!("Now on this computer: {value} (checked {checked})")
         },
         required_row: |required: &str| format!("Required: {required}"),
+        lock_sum: |first, after: &str, password: Option<&str>, total: &str| {
+            use crate::words::LockFirst;
+            let start = match first {
+                LockFirst::Display => "Display turns off",
+                LockFirst::ScreenSaver => "Screen saver starts",
+            };
+            match password {
+                Some(more) => format!(
+                    "{start} after {after}, then the password is required after {more} more: locked after {total}."
+                ),
+                None => format!(
+                    "{start} after {after}, then the password is required at once: locked after {total}."
+                ),
+            }
+        },
         company_rejected: |when: &str| format!("Company check: rejected {when}"),
         company_answered: |when: &str| format!("Company check: answered {when}"),
         fixed_waiting: "Fixed, waiting for the company check",

@@ -24,6 +24,11 @@ use serde::{Deserialize, Serialize};
 use crate::device_config::DeviceConfig;
 
 pub use hints::fix_hint;
+#[cfg(target_os = "macos")]
+pub use {
+    buckets::Lock,
+    macos::{IdleTrigger, ScreenLockParts, screen_lock_parts},
+};
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub(crate) struct EventMarkers {

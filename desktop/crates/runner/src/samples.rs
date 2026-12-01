@@ -152,7 +152,7 @@ pub fn report_cli_issues() -> Report {
         issue(
             Urgency::Action,
             "Gateway at 2026-11-16T14:10:35Z: screen_lock = none, le_5min required, grace 1d ended",
-            "Shorten the time before the screen locks: System Settings > Lock Screen > Start Screen Saver when inactive, Turn display off when inactive, and Require password after screen saver begins or display is turned off. Ask IT for the longest time it allows.",
+            "The two times add up: the screen locks after the display turns off (or the screen saver starts, whichever is first) plus the delay before a password is needed. Change both in System Settings > Lock Screen: 'Turn display off … when inactive' and 'Require password after screen saver begins or display is turned off'. Setting the password to Immediately is the usual fix. Ask IT for the longest time it allows.",
             Some("open-pact-client check"),
             "The gateway denied that claim at the recorded time.",
         ),
@@ -325,6 +325,31 @@ pub fn report_current_state() -> Report {
             "Ask IT to push a password policy with a minimum length, then run the check again.",
         ),
     ];
+    report
+}
+
+/// A screen lock item that the gateway denied: the company asks for 5 minutes and the Mac locks
+/// after more. The app adds the line of how the time adds up.
+pub fn report_screen_lock() -> Report {
+    let mut report = online();
+    report.limitations = Vec::new();
+    report.last_claim = Some(ClaimEvidence {
+        sent_at: Some("2026-11-16T10:00:00Z".into()),
+        response_at: "2026-11-16T10:00:00Z".into(),
+        response: "denied".into(),
+        warnings: Vec::new(),
+        reasons: vec!["screen_lock = le_15min, le_5min required".into()],
+        manifest: None,
+        os: None,
+        results: BTreeMap::from([("screen_lock".into(), ControlValue::Text("le_15min".into()))]),
+    });
+    report.issues = vec![issue(
+        Urgency::Action,
+        "Gateway at 2026-11-16T10:00:00Z: screen_lock = le_15min, le_5min required",
+        "The two times add up: the screen locks after the display turns off (or the screen saver starts, whichever is first) plus the delay before a password is needed. Change both in System Settings > Lock Screen: 'Turn display off … when inactive' and 'Require password after screen saver begins or display is turned off'. Setting the password to Immediately is the usual fix. Ask IT for the longest time it allows.",
+        Some("open-pact-client check"),
+        "The gateway denied that claim at the recorded time.",
+    )];
     report
 }
 

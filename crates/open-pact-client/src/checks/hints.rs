@@ -95,7 +95,7 @@ pub fn fix_hint(check: &str, value: &str, os: Os) -> Option<&'static str> {
             "Enable a firewall: run 'sudo ufw enable' or 'sudo systemctl enable --now firewalld'.",
         ),
         ("screen_lock", Os::Macos) => Some(
-            "Shorten the time before the screen locks: System Settings > Lock Screen > Start Screen Saver when inactive, Turn display off when inactive, and Require password after screen saver begins or display is turned off. Ask IT for the longest time it allows.",
+            "The two times add up: the screen locks after the display turns off (or the screen saver starts, whichever is first) plus the delay before a password is needed. Change both in System Settings > Lock Screen: 'Turn display off … when inactive' and 'Require password after screen saver begins or display is turned off'. Setting the password to Immediately is the usual fix. Ask IT for the longest time it allows.",
         ),
         ("screen_lock", Os::Windows) => Some(
             "Set a lock timeout: Settings > Accounts > Sign-in options > If you've been away, when should Windows require you to sign in again, and a screen saver that asks for a password on resume. Ask IT for the longest time it allows.",

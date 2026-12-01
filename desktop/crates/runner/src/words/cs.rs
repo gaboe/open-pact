@@ -367,6 +367,19 @@ pub const WORDS: Words = Words {
             format!("Teď na počítači: {value} (zkontrolováno {checked})")
         },
         required_row: |required: &str| format!("Firma vyžaduje: {required}"),
+        lock_sum: |first, after: &str, password: Option<&str>, total: &str| {
+            use crate::words::LockFirst;
+            let start = match first {
+                LockFirst::Display => "Displej zhasne",
+                LockFirst::ScreenSaver => "Spořič obrazovky se spustí",
+            };
+            match password {
+                Some(more) => format!(
+                    "{start} po {after}, heslo pak chce po dalších {more}: zamčeno po {total}."
+                ),
+                None => format!("{start} po {after}, heslo pak chce hned: zamčeno po {total}."),
+            }
+        },
         company_rejected: |when: &str| format!("Kontrola firmy: odmítnuto {when}"),
         company_answered: |when: &str| format!("Kontrola firmy: odpověď {when}"),
         fixed_waiting: "Opraveno, čeká na kontrolu firmy",
@@ -1137,8 +1150,8 @@ const LIBRARY: &[(&str, &str)] = &[
         "Zapněte firewall: spusťte 'sudo ufw enable' nebo 'sudo systemctl enable --now firewalld'.",
     ),
     (
-        "Shorten the time before the screen locks: System Settings > Lock Screen > Start Screen Saver when inactive, Turn display off when inactive, and Require password after screen saver begins or display is turned off. Ask IT for the longest time it allows.",
-        "Zkraťte dobu do zamknutí obrazovky: Nastavení systému > Zamčená obrazovka > Spustit spořič obrazovky při nečinnosti, Vypnout displej při nečinnosti a Vyžadovat heslo po spuštění spořiče nebo vypnutí displeje. Zeptejte se IT, jakou nejdelší dobu povoluje.",
+        "The two times add up: the screen locks after the display turns off (or the screen saver starts, whichever is first) plus the delay before a password is needed. Change both in System Settings > Lock Screen: 'Turn display off … when inactive' and 'Require password after screen saver begins or display is turned off'. Setting the password to Immediately is the usual fix. Ask IT for the longest time it allows.",
+        "Obě doby se sčítají: obrazovka se zamkne po vypnutí displeje (nebo po spuštění spořiče, podle toho, co nastane dřív) plus po prodlevě, než Mac chce heslo. Změňte obě v Nastavení systému > Zamčená obrazovka: 'Vypnout displej … při nečinnosti' a 'Vyžadovat heslo po spuštění spořiče nebo vypnutí displeje'. Obvyklá oprava je nastavit heslo na Ihned. Zeptejte se IT, jakou nejdelší dobu povoluje.",
     ),
     (
         "Set a lock timeout: Settings > Accounts > Sign-in options > If you've been away, when should Windows require you to sign in again, and a screen saver that asks for a password on resume. Ask IT for the longest time it allows.",

@@ -197,6 +197,8 @@ pub struct DeviceRows {
     pub required: String,
     /// What the company said: "Company check: rejected <time>", or the grace that runs.
     pub company: Option<String>,
+    /// How the time of the screen lock adds up, when the app measured its parts on a Mac.
+    pub lock_sum: Option<String>,
     /// The device passes and its check is newer than the company verdict.
     pub fixed: bool,
 }
@@ -219,6 +221,68 @@ pub struct Device<'a> {
     /// The manifest the app holds, read by the core. It is set only when the status reports that
     /// the signed and the enforced manifest agree. Without it the app judges no item.
     pub manifest: Option<&'a Manifest>,
+    /// The parts of the screen lock time, measured on a Mac when the screen was built.
+    pub lock: Option<&'a LockBreakdown>,
+}
+
+pub use crate::words::LockFirst;
+
+/// The two times that add up to a locked screen on a Mac, in seconds. The password delay is zero
+/// when the password is required at once.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LockBreakdown {
+    pub first: LockFirst,
+    pub after_secs: u64,
+    pub password_secs: u64,
+}
+
+impl LockBreakdown {
+    /// The parts of a measurement. `None` when a part is unknown or never happens: the screen
+    /// never locks, or the total cannot be told.
+    #[cfg(target_os = "macos")]
+    pub fn of(parts: &open_pact_client::ScreenLockParts) -> Option<Self> {
+        use open_pact_client::{IdleTrigger, Lock};
+        let (Some(first), Lock::Seconds(password_secs)) = (parts.first, parts.password) else {
+            return None;
+        };
+        let after = match first {
+            IdleTrigger::Display => parts.display,
+            IdleTrigger::ScreenSaver => parts.saver,
+        };
+        let (Lock::Seconds(after_secs), Lock::Seconds(_)) = (after, parts.total) else {
+            return None;
+        };
+        let first = match first {
+            IdleTrigger::Display => LockFirst::Display,
+            IdleTrigger::ScreenSaver => LockFirst::ScreenSaver,
+        };
+        Some(Self {
+            first,
+            after_secs,
+            password_secs,
+        })
+    }
+
+    /// The line under the current value.
+    pub fn line(&self, w: &Words) -> String {
+        let password = (self.password_secs > 0).then(|| lock_span(self.password_secs));
+        (w.issue.lock_sum)(
+            self.first,
+            &lock_span(self.after_secs),
+            password.as_deref(),
+            &lock_span(self.after_secs.saturating_add(self.password_secs)),
+        )
+    }
+}
+
+/// A time of the lock in the words of the label: whole minutes as "5 min", under a minute as
+/// "30 s", else the minutes rounded up.
+fn lock_span(secs: u64) -> String {
+    if secs < 60 {
+        format!("{secs} s")
+    } else {
+        format!("{} min", secs.div_ceil(60))
+    }
 }
 
 impl<'a> Device<'a> {
@@ -237,6 +301,7 @@ impl<'a> Device<'a> {
             last_claim: status.last_claim.as_ref(),
             last_check,
             manifest: held.filter(|_| manifests_agree(status)),
+            lock: None,
         }
     }
 
@@ -530,6 +595,10 @@ pub fn issue_view_on_device(
             ),
             // A judged item shows the requirement of the manifest. Otherwise the requirement shows as
             // the gateway printed it.
+            lock_sum: device
+                .lock
+                .filter(|_| subject.id == "screen_lock")
+                .map(|lock| lock.line(w)),
             required: (words.required_row)(&match (&judged, subject.required) {
                 (Some((required, _)), _) => {
                     crate::rejection::requirement_text(w, subject.id, required)
@@ -1013,6 +1082,7 @@ mod tests {
                     last_claim: report.last_claim.as_ref(),
                     last_check: Some(&check),
                     manifest: Some(&manifest),
+                    lock: None,
                 };
                 let view = issue_view_local(&CS, issue, sent, now, &device);
                 if let Some(rows) = &view.rows {
@@ -1328,7 +1398,7 @@ mod tests {
             views[1]
                 .fix
                 .as_deref()
-                .is_some_and(|fix| fix.starts_with("Zkraťte dobu do zamknutí obrazovky")),
+                .is_some_and(|fix| fix.starts_with("Obě doby se sčítají")),
             "{:?}",
             views[1].fix
         );
@@ -1728,6 +1798,126 @@ mod tests {
     }
 
     #[test]
+    fn the_screen_lock_line_says_how_the_two_times_add_up_in_both_languages() {
+        let line = |first, after, password, w: &Words| {
+            LockBreakdown {
+                first,
+                after_secs: after,
+                password_secs: password,
+            }
+            .line(w)
+        };
+        use LockFirst::{Display, ScreenSaver};
+        assert_eq!(
+            line(Display, 300, 300, &EN),
+            "Display turns off after 5 min, then the password is required after 5 min more: locked after 10 min."
+        );
+        assert_eq!(
+            line(Display, 300, 300, &CS),
+            "Displej zhasne po 5 min, heslo pak chce po dalších 5 min: zamčeno po 10 min."
+        );
+        assert_eq!(
+            line(ScreenSaver, 120, 60, &EN),
+            "Screen saver starts after 2 min, then the password is required after 1 min more: locked after 3 min."
+        );
+        assert_eq!(
+            line(ScreenSaver, 120, 60, &CS),
+            "Spořič obrazovky se spustí po 2 min, heslo pak chce po dalších 1 min: zamčeno po 3 min."
+        );
+        assert_eq!(
+            line(Display, 300, 0, &EN),
+            "Display turns off after 5 min, then the password is required at once: locked after 5 min."
+        );
+        assert_eq!(
+            line(ScreenSaver, 300, 0, &CS),
+            "Spořič obrazovky se spustí po 5 min, heslo pak chce hned: zamčeno po 5 min."
+        );
+        assert_eq!(
+            line(Display, 300, 5, &EN),
+            "Display turns off after 5 min, then the password is required after 5 s more: locked after 6 min."
+        );
+    }
+
+    #[test]
+    fn only_the_screen_lock_item_shows_the_line_and_only_with_measured_parts() {
+        let manifest = samples::manifest();
+        let status = samples::report_screen_lock();
+        let lock = LockBreakdown {
+            first: LockFirst::Display,
+            after_secs: 300,
+            password_secs: 300,
+        };
+        let device = |lock| Device {
+            last_claim: status.last_claim.as_ref(),
+            last_check: None,
+            manifest: Some(&manifest),
+            lock,
+        };
+        let sum = "Display turns off after 5 min, then the password is required after 5 min more: locked after 10 min.";
+        let issue = &status.issues[0];
+        let rows = view_on(&EN, issue, &device(Some(&lock)))
+            .rows
+            .expect("rows");
+        assert_eq!(rows.lock_sum.as_deref(), Some(sum));
+        assert!(
+            rows.now.starts_with("Now on this computer:"),
+            "{}",
+            rows.now
+        );
+        let czech = view_on(&CS, issue, &device(Some(&lock)))
+            .rows
+            .expect("rows");
+        assert_eq!(
+            czech.lock_sum.as_deref(),
+            Some("Displej zhasne po 5 min, heslo pak chce po dalších 5 min: zamčeno po 10 min.")
+        );
+        // A part that is unknown or never leaves the line out, and so does another system.
+        let rows = view_on(&EN, issue, &device(None)).rows.expect("rows");
+        assert_eq!(rows.lock_sum, None);
+        // Another item shows no line, whatever the parts are.
+        let other = refused("password_min_length = 4, >= 10 required");
+        let current = samples::report_current_state();
+        let other_device = Device {
+            last_claim: current.last_claim.as_ref(),
+            last_check: None,
+            manifest: Some(&manifest),
+            lock: Some(&lock),
+        };
+        let rows = view_on(&EN, &other, &other_device).rows.expect("rows");
+        assert_eq!(rows.lock_sum, None);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_parts_of_a_measurement_make_the_line_or_leave_it_out() {
+        use Lock::{None as Off, Seconds, Unknown};
+        use open_pact_client::{Lock, ScreenLockParts};
+        let of = |saver, display, password| {
+            LockBreakdown::of(&ScreenLockParts::new(saver, display, password))
+        };
+        assert_eq!(
+            of(Off, Seconds(300), Seconds(300)),
+            Some(LockBreakdown {
+                first: LockFirst::Display,
+                after_secs: 300,
+                password_secs: 300
+            })
+        );
+        assert_eq!(
+            of(Seconds(120), Seconds(300), Seconds(0)),
+            Some(LockBreakdown {
+                first: LockFirst::ScreenSaver,
+                after_secs: 120,
+                password_secs: 0
+            })
+        );
+        assert_eq!(of(Off, Off, Seconds(0)), None, "nothing starts the lock");
+        assert_eq!(of(Off, Seconds(300), Off), None, "no password is needed");
+        assert_eq!(of(Unknown, Seconds(300), Seconds(0)), None);
+        assert_eq!(of(Off, Seconds(300), Unknown), None);
+    }
+
+    #[test]
     fn a_failing_item_shows_the_device_and_the_company_apart() {
         let manifest = samples::manifest();
         let status = samples::report_current_state();
@@ -1735,6 +1925,7 @@ mod tests {
             last_claim: status.last_claim.as_ref(),
             last_check: None,
             manifest: Some(&manifest),
+            lock: None,
         };
         let issue = refused("password_min_length = 4, >= 10 required");
         let view = view_on(&EN, &issue, &device);
@@ -1774,6 +1965,7 @@ mod tests {
             last_claim: status.last_claim.as_ref(),
             last_check: None,
             manifest: Some(&manifest),
+            lock: None,
         };
         let issue = refused("antimalware_signature_age_days = 6, <= 3 required");
         let rows = view_on(&EN, &issue, &device).rows.expect("rows");
@@ -1792,6 +1984,7 @@ mod tests {
             last_claim: status.last_claim.as_ref(),
             last_check: Some(&check),
             manifest: Some(&manifest),
+            lock: None,
         };
         let issue = refused("password_min_length = 4, >= 10 required");
         let view = view_on(&EN, &issue, &device);
@@ -1914,6 +2107,7 @@ mod tests {
             last_claim: None,
             last_check: Some(&check),
             manifest: Some(&manifest),
+            lock: None,
         };
         let view = view_on(
             &EN,
@@ -2059,6 +2253,7 @@ mod tests {
             last_claim: Some(&claim),
             last_check: None,
             manifest: Some(&manifest),
+            lock: None,
         };
         let issue = refused("screen_lock = le_15min, one of le_15min, le_5min required");
         let rows = view_on(&EN, &issue, &device).rows.expect("rows");
@@ -2090,6 +2285,7 @@ mod tests {
                 last_claim: Some(&claim),
                 last_check: None,
                 manifest: Some(&manifest),
+                lock: None,
             };
             // What the gateway printed does not matter: the manifest says what is required.
             let issue = refused("screen_lock = none, one of unrelated required");
@@ -2136,6 +2332,7 @@ mod tests {
             last_claim: Some(&claim),
             last_check: None,
             manifest: Some(&manifest),
+            lock: None,
         };
         let issue = refused("log_cleared = 2026-11-01T00:00:00Z, null required");
         for words in [&EN, &CS] {
@@ -2207,6 +2404,7 @@ mod tests {
                 last_claim: Some(&claim),
                 last_check: None,
                 manifest: Some(&manifest),
+                lock: None,
             };
             view_on(&EN, &issue, &device).rows.expect("rows").fixed
         };
@@ -2225,6 +2423,7 @@ mod tests {
             last_claim: Some(&claim),
             last_check: None,
             manifest: Some(&manifest),
+            lock: None,
         };
         let rows = view_on(&EN, &refused("firewall = off, on required"), &device)
             .rows
@@ -2247,6 +2446,7 @@ mod tests {
                 last_claim: Some(&claim),
                 last_check: None,
                 manifest: Some(&manifest),
+                lock: None,
             };
             view_on(&EN, &issue, &device).rows.expect("rows")
         };
@@ -2307,6 +2507,7 @@ mod tests {
             last_claim: None,
             last_check: Some(&check),
             manifest: Some(&manifest),
+            lock: None,
         };
         let rows = view_on(&EN, &missing("password_min_length"), &device)
             .rows

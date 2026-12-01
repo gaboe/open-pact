@@ -57,6 +57,56 @@ pub fn screen_lock() -> &'static str {
 /// `screen_lock@2`: the time from the last input to a locked screen, in whole minutes. That is
 /// the shorter of the screen saver idle time and the display sleep time, plus the password delay.
 pub fn screen_lock_minutes() -> open_pact_core::ControlValue {
+    screen_lock_parts().total.minutes()
+}
+
+/// The idle trigger that fires first on a Mac.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IdleTrigger {
+    ScreenSaver,
+    Display,
+}
+
+/// The parts of the time to a locked screen, as the measurement read them. `screen_lock@2` is
+/// `total`; the parts say which setting to change.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ScreenLockParts {
+    /// The screen saver idle time. `None` means the screen saver never starts.
+    pub saver: Lock,
+    /// The display sleep time. `None` means the display never turns off.
+    pub display: Lock,
+    /// Which of the two starts first. `None` when neither runs, or one cannot be read.
+    pub first: Option<IdleTrigger>,
+    /// The time after that trigger until a password is needed. `None` means no password is
+    /// required.
+    pub password: Lock,
+    pub total: Lock,
+}
+
+impl ScreenLockParts {
+    pub fn new(saver: Lock, display: Lock, password: Lock) -> Self {
+        let first = match (saver, display) {
+            (Lock::Seconds(s), Lock::Seconds(d)) => Some(if s < d {
+                IdleTrigger::ScreenSaver
+            } else {
+                IdleTrigger::Display
+            }),
+            (Lock::Seconds(_), Lock::None) => Some(IdleTrigger::ScreenSaver),
+            (Lock::None, Lock::Seconds(_)) => Some(IdleTrigger::Display),
+            _ => None,
+        };
+        Self {
+            saver,
+            display,
+            first,
+            password,
+            total: total_lock(password, first_idle_trigger(saver, display)),
+        }
+    }
+}
+
+/// Measures every part of `screen_lock@2` once.
+pub fn screen_lock_parts() -> ScreenLockParts {
     let configured = saver_setting(run_status(
         "defaults",
         &["-currentHost", "read", "com.apple.screensaver", "idleTime"],
@@ -78,7 +128,7 @@ pub fn screen_lock_minutes() -> open_pact_core::ControlValue {
     });
     let display =
         run("pmset", &["-g", "custom"]).map_or(Lock::Unknown, |text| parse_display_sleep(&text));
-    total_lock(password_delay(), first_idle_trigger(saver, display)).minutes()
+    ScreenLockParts::new(saver, display, password_delay())
 }
 
 fn password_delay() -> Lock {
@@ -577,6 +627,47 @@ mod tests {
             open_pact_core::ControlValue::Integer(6),
             "301 seconds round up to 6 minutes"
         );
+    }
+
+    #[test]
+    fn the_parts_add_up_to_the_total_that_screen_lock_reports() {
+        use Lock::{None as Off, Seconds, Unknown};
+        // The case of a user: display off after 5 min, password 5 min after that.
+        let real = ScreenLockParts::new(Off, Seconds(300), Seconds(300));
+        assert_eq!(real.first, Some(IdleTrigger::Display));
+        assert_eq!(real.total, Seconds(600));
+        assert_eq!(real.total.minutes(), open_pact_core::ControlValue::from(10));
+        for (saver, display, password, first) in [
+            (
+                Seconds(600),
+                Seconds(300),
+                Seconds(0),
+                Some(IdleTrigger::Display),
+            ),
+            (
+                Seconds(120),
+                Seconds(300),
+                Seconds(60),
+                Some(IdleTrigger::ScreenSaver),
+            ),
+            (
+                Seconds(300),
+                Off,
+                Seconds(5),
+                Some(IdleTrigger::ScreenSaver),
+            ),
+            (Off, Off, Seconds(0), None),
+            (Unknown, Seconds(300), Seconds(0), None),
+            (Seconds(300), Seconds(300), Off, Some(IdleTrigger::Display)),
+        ] {
+            let parts = ScreenLockParts::new(saver, display, password);
+            assert_eq!(parts.first, first, "{saver:?} {display:?}");
+            assert_eq!(
+                parts.total,
+                total_lock(password, first_idle_trigger(saver, display)),
+                "{saver:?} {display:?} {password:?}"
+            );
+        }
     }
 
     #[test]

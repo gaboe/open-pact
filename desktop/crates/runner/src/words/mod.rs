@@ -18,6 +18,13 @@ pub use cs::WORDS as CS;
 pub use en::WORDS as EN;
 pub use schedule::{Clause, Policy, Probe};
 
+/// Which setting starts the clock of the screen lock first on a Mac.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LockFirst {
+    Display,
+    ScreenSaver,
+}
+
 pub struct Words {
     /// The language that these words speak.
     pub lang: Lang,
@@ -351,6 +358,9 @@ pub struct IssueWords {
     /// The rows of an item that shows the device apart from the company verdict.
     pub now_on_device: fn(&str, &str) -> String,
     pub required_row: fn(&str) -> String,
+    /// How the screen lock time adds up on a Mac: the setting that starts first, its time, the
+    /// password delay (`None` when the password is required at once), and the total.
+    pub lock_sum: fn(LockFirst, &str, Option<&str>, &str) -> String,
     pub company_rejected: fn(&str) -> String,
     /// The company row of an answer that lets access run on for a while.
     pub company_answered: fn(&str) -> String,
@@ -1182,6 +1192,11 @@ pub(crate) mod wording_checks {
             (EN.issue.now_on_device)("x", "y"),
             (CS.issue.now_on_device)("x", "y"),
             "IssueWords::now_on_device"
+        );
+        assert_ne!(
+            (EN.issue.lock_sum)(LockFirst::Display, "x", None, "y"),
+            (CS.issue.lock_sum)(LockFirst::Display, "x", None, "y"),
+            "IssueWords::lock_sum"
         );
         assert_ne!(
             (EN.issue.required_row)("x"),

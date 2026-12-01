@@ -596,6 +596,8 @@ struct AppView {
     open_step: Arc<Mutex<Option<OpenStep>>>,
     /// The window is too narrow for a label and its value side by side. The last draw sets it.
     narrow: bool,
+    /// How the screen lock time adds up on this Mac, measured when the status screen was built.
+    lock: Option<LockBreakdown>,
 }
 
 impl AppView {
@@ -648,7 +650,36 @@ impl AppView {
             package: false,
             open_step: Arc::new(Mutex::new(None)),
             narrow: false,
+            lock: None,
         }
+    }
+
+    /// Measures the parts of the screen lock time of this Mac, off the window thread, when the
+    /// status screen shows a screen lock item. The window shows the line when the measurement ends.
+    /// Other systems show no line.
+    fn measure_lock(&mut self, cx: &mut Context<Self>) {
+        let shows_lock = matches!(&self.screen, Screen::Status(status)
+            if status.issues.iter().any(|issue| issue.message.contains("screen_lock")));
+        if !shows_lock {
+            self.lock = None;
+            return;
+        }
+        #[cfg(target_os = "macos")]
+        cx.spawn(async move |this, cx| {
+            let measured = cx
+                .background_executor()
+                .spawn(async { LockBreakdown::of(&open_pact_client::screen_lock_parts()) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.lock != measured {
+                    this.lock = measured;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        #[cfg(not(target_os = "macos"))]
+        let _ = cx;
     }
 
     /// Shows the window in `lang` and saves the choice. Choosing the shown language again saves it
@@ -973,7 +1004,10 @@ impl AppView {
         let reply = self.start_call(operation, progress, open_step);
         cx.spawn(async move |this, cx| {
             let result = reply.await;
-            let _ = this.update(cx, |this, cx| this.on_reply(result, cx));
+            let _ = this.update(cx, |this, cx| {
+                this.on_reply(result, cx);
+                this.measure_lock(cx);
+            });
         })
         .detach();
         cx.notify();
@@ -1665,8 +1699,10 @@ impl AppView {
                     );
                 }
                 if !status.issues.is_empty() {
-                    let device =
-                        Device::of(&status, self.last_check.as_ref(), self.manifest.as_ref());
+                    let device = Device {
+                        lock: self.lock.as_ref(),
+                        ..Device::of(&status, self.last_check.as_ref(), self.manifest.as_ref())
+                    };
                     view = view.child(div().flex().flex_col().children(
                         status.issues.iter().enumerate().map(|(i, issue)| {
                             let shown = issue_view_local(
@@ -1750,15 +1786,20 @@ impl AppView {
                                                 )
                                             })
                                             .children(
-                                                [Some(rows.now), Some(rows.required), rows.company]
-                                                    .into_iter()
-                                                    .flatten()
-                                                    .map(|text| {
-                                                        div()
-                                                            .text_size(px(14.))
-                                                            .text_color(rgb(INK_2))
-                                                            .child(text)
-                                                    }),
+                                                [
+                                                    Some(rows.now),
+                                                    rows.lock_sum,
+                                                    Some(rows.required),
+                                                    rows.company,
+                                                ]
+                                                .into_iter()
+                                                .flatten()
+                                                .map(|text| {
+                                                    div()
+                                                        .text_size(px(14.))
+                                                        .text_color(rgb(INK_2))
+                                                        .child(text)
+                                                }),
                                             )
                                         })
                                         .when_some(shown.fix, |item, fix| {
@@ -2960,6 +3001,10 @@ fn snapshots(output: PathBuf) {
         ("client-k-cli-issues", Screen::Status(Arc::new(samples::report_cli_issues()))),
         ("client-k-cli-issues-cs", Screen::Status(Arc::new(samples::report_cli_issues()))),
         ("client-k-cli-issues-420-cs", Screen::Status(Arc::new(samples::report_cli_issues()))),
+        ("client-n-lock-sum", Screen::Status(Arc::new(samples::report_screen_lock()))),
+        ("client-n-lock-sum-cs", Screen::Status(Arc::new(samples::report_screen_lock()))),
+        ("client-n-lock-sum-420", Screen::Status(Arc::new(samples::report_screen_lock()))),
+        ("client-n-lock-sum-420-cs", Screen::Status(Arc::new(samples::report_screen_lock()))),
         ("client-1-invitation", Screen::Invitation),
         ("client-1-invitation-link", Screen::Invitation),
         ("client-1-invitation-cs", Screen::Invitation),
@@ -3232,6 +3277,13 @@ fn snapshots(output: PathBuf) {
                     }
                     if name.starts_with("client-n-check-locked") {
                         app.check_line = Some(CheckLine::Failed(CheckFailure::HomeBusy));
+                    }
+                    if name.starts_with("client-n-lock-sum") {
+                        app.lock = Some(LockBreakdown {
+                            first: LockFirst::Display,
+                            after_secs: 300,
+                            password_secs: 300,
+                        });
                     }
                     if name.starts_with("client-8-denied") {
                         app.last_check = Some(samples::denied_check());
