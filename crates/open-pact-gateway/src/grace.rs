@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 
-use open_pact_core::{FirstFailures, GraceEnds, Pseudonym};
+use open_pact_core::{FirstFailures, GraceEnds, NotCollected, Pseudonym};
 use sqlx::PgConnection;
 use time::OffsetDateTime;
 
@@ -9,24 +9,50 @@ pub async fn load(
     device: &Pseudonym,
     manifest: &str,
 ) -> sqlx::Result<FirstFailures> {
-    let rows: Vec<(String, OffsetDateTime)> = sqlx::query_as(
-        "SELECT control, first_failed_at FROM control_failures WHERE pseudonym = $1 AND manifest_hash = $2",
+    Ok(load_with_causes(conn, device, manifest).await?.0)
+}
+
+/// The stored starts, and which of them began because the signed manifest does not collect the
+/// control.
+pub async fn load_with_causes(
+    conn: &mut PgConnection,
+    device: &Pseudonym,
+    manifest: &str,
+) -> sqlx::Result<(FirstFailures, NotCollected)> {
+    let rows: Vec<(String, OffsetDateTime, String)> = sqlx::query_as(
+        "SELECT control, first_failed_at, cause FROM control_failures WHERE pseudonym = $1 AND manifest_hash = $2",
     )
     .bind(device.as_str())
     .bind(manifest)
     .fetch_all(conn)
     .await?;
-    Ok(rows.into_iter().collect())
+    let waiting = rows
+        .iter()
+        .filter(|(_, _, cause)| cause == NOT_COLLECTED)
+        .map(|(control, ..)| control.clone())
+        .collect();
+    Ok((
+        rows.into_iter()
+            .map(|(control, start, _)| (control, start))
+            .collect(),
+        waiting,
+    ))
 }
+
+const VALUE: &str = "value";
+const NOT_COLLECTED: &str = "not_collected";
 
 /// Stores the failing controls of a claim with the end of each grace that the claim decided.
 /// Two claims of one device racing converge: an insert keeps the earlier start. The end of a grace
-/// follows the newest decision only while the start of the failure stays the same.
+/// follows the newest decision only while the start of the failure stays the same. A failure with a
+/// different cause than the stored one takes the start and the end of this claim: the stored start
+/// belongs to the old cause.
 pub async fn save(
     conn: &mut PgConnection,
     device: &Pseudonym,
     manifest: &str,
     failures: &FirstFailures,
+    not_collected: &NotCollected,
     ends: &GraceEnds,
 ) -> sqlx::Result<()> {
     let controls: Vec<String> = failures.keys().cloned().collect();
@@ -38,25 +64,33 @@ pub async fn save(
     .bind(&controls)
     .execute(&mut *conn)
     .await?;
-    let (mut decided, mut starts, mut deadlines) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut decided, mut starts, mut deadlines, mut causes) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     for (control, end) in ends {
         if let Some(start) = failures.get(control) {
             decided.push(control.clone());
             starts.push(*start);
             deadlines.push(*end);
+            causes.push(if not_collected.contains(control) {
+                NOT_COLLECTED
+            } else {
+                VALUE
+            });
         }
     }
     sqlx::query(
-        "INSERT INTO control_failures (pseudonym, manifest_hash, control, first_failed_at, grace_ends_at) \
-         SELECT $1, $2, * FROM unnest($3::text[], $4::timestamptz[], $5::timestamptz[]) \
-         ON CONFLICT (pseudonym, manifest_hash, control) DO UPDATE SET grace_ends_at = EXCLUDED.grace_ends_at \
-         WHERE control_failures.first_failed_at = EXCLUDED.first_failed_at",
+        "INSERT INTO control_failures (pseudonym, manifest_hash, control, first_failed_at, grace_ends_at, cause) \
+         SELECT $1, $2, * FROM unnest($3::text[], $4::timestamptz[], $5::timestamptz[], $6::text[]) \
+         ON CONFLICT (pseudonym, manifest_hash, control) DO UPDATE SET \
+             first_failed_at = EXCLUDED.first_failed_at, grace_ends_at = EXCLUDED.grace_ends_at, cause = EXCLUDED.cause \
+         WHERE control_failures.cause <> EXCLUDED.cause OR control_failures.first_failed_at = EXCLUDED.first_failed_at",
     )
     .bind(device.as_str())
     .bind(manifest)
     .bind(&decided)
     .bind(&starts)
     .bind(&deadlines)
+    .bind(&causes)
     .execute(conn)
     .await?;
     Ok(())
@@ -122,16 +156,30 @@ mod tests {
             open_pact_core::timestamp::parse_rfc3339("2026-10-12T09:00:00Z").unwrap();
 
         let both = FirstFailures::from([("firewall".into(), t0), ("screen_lock".into(), t0)]);
-        save(&mut conn, &device, "m", &both, &ends_for(&both))
-            .await
-            .unwrap();
+        save(
+            &mut conn,
+            &device,
+            "m",
+            &both,
+            &NotCollected::new(),
+            &ends_for(&both),
+        )
+        .await
+        .unwrap();
         assert_eq!(load(&mut conn, &device, "m").await.unwrap(), both);
         assert!(load(&mut conn, &device, "other").await.unwrap().is_empty());
 
         let later = FirstFailures::from([("firewall".into(), t0 + Duration::hours(1))]);
-        save(&mut conn, &device, "m", &later, &ends_for(&later))
-            .await
-            .unwrap();
+        save(
+            &mut conn,
+            &device,
+            "m",
+            &later,
+            &NotCollected::new(),
+            &ends_for(&later),
+        )
+        .await
+        .unwrap();
         assert_eq!(
             load(&mut conn, &device, "m").await.unwrap(),
             FirstFailures::from([("firewall".into(), t0)]),
@@ -143,6 +191,7 @@ mod tests {
             &device,
             "m",
             &FirstFailures::new(),
+            &NotCollected::new(),
             &GraceEnds::new(),
         )
         .await
@@ -176,6 +225,7 @@ mod tests {
             &device,
             "m",
             &start,
+            &NotCollected::new(),
             &GraceEnds::from([("firewall".into(), Some(end_1))]),
         )
         .await
@@ -185,6 +235,7 @@ mod tests {
             &device,
             "m",
             &start,
+            &NotCollected::new(),
             &GraceEnds::from([("firewall".into(), Some(end_7))]),
         )
         .await
@@ -196,12 +247,85 @@ mod tests {
 
         let later = FirstFailures::from([("firewall".into(), t0 + Duration::hours(1))]);
         let moved = GraceEnds::from([("firewall".into(), Some(end_1 + Duration::hours(1)))]);
-        save(&mut conn, &device, "m", &later, &moved).await.unwrap();
+        save(
+            &mut conn,
+            &device,
+            "m",
+            &later,
+            &NotCollected::new(),
+            &moved,
+        )
+        .await
+        .unwrap();
         assert_eq!(load(&mut conn, &device, "m").await.unwrap(), start);
         assert_eq!(
             stored_ends(&mut conn, &device, "m").await,
             vec![("firewall".to_string(), Some(end_7))],
             "a later start keeps the stored start and the end that goes with it"
+        );
+    }
+
+    /// A control that fails for the other cause starts again at the claim that finds it; the same
+    /// cause keeps the earlier start.
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL"]
+    async fn a_failure_with_another_cause_restarts_its_start() {
+        let db = testdb::fresh().await;
+        let device = Pseudonym::of(&PublicKey::from(&dev_key::generate()));
+        testdb::enrolled_device(&db, device.as_str(), "m").await;
+        let mut conn = db.acquire().await.unwrap();
+        let t0: OffsetDateTime =
+            open_pact_core::timestamp::parse_rfc3339("2026-10-12T09:00:00Z").unwrap();
+        let waiting = NotCollected::from(["firewall".to_string()]);
+
+        let by_value = FirstFailures::from([("firewall".into(), t0)]);
+        save(
+            &mut conn,
+            &device,
+            "m",
+            &by_value,
+            &NotCollected::new(),
+            &ends_for(&by_value),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            load_with_causes(&mut conn, &device, "m").await.unwrap(),
+            (by_value, NotCollected::new())
+        );
+
+        let t2 = t0 + Duration::days(2);
+        let by_acceptance = FirstFailures::from([("firewall".into(), t2)]);
+        let end = t2 + Duration::days(1);
+        let ends = GraceEnds::from([("firewall".into(), Some(end))]);
+        save(&mut conn, &device, "m", &by_acceptance, &waiting, &ends)
+            .await
+            .unwrap();
+        assert_eq!(
+            load_with_causes(&mut conn, &device, "m").await.unwrap(),
+            (by_acceptance.clone(), waiting.clone()),
+            "the new cause takes the start of the claim that found it"
+        );
+        assert_eq!(
+            stored_ends(&mut conn, &device, "m").await,
+            vec![("firewall".to_string(), Some(end))]
+        );
+
+        let racing = FirstFailures::from([("firewall".into(), t2 + Duration::hours(1))]);
+        save(
+            &mut conn,
+            &device,
+            "m",
+            &racing,
+            &waiting,
+            &ends_for(&racing),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            load_with_causes(&mut conn, &device, "m").await.unwrap(),
+            (by_acceptance, waiting),
+            "the same cause keeps the earlier start"
         );
     }
 
@@ -391,9 +515,16 @@ mod tests {
                 .unwrap();
             let mut failures = load(&mut b, &b_device, "m").await.unwrap();
             failures.entry("firewall".into()).or_insert(t0);
-            save(&mut b, &b_device, "m", &failures, &ends_for(&failures))
-                .await
-                .unwrap();
+            save(
+                &mut b,
+                &b_device,
+                "m",
+                &failures,
+                &NotCollected::new(),
+                &ends_for(&failures),
+            )
+            .await
+            .unwrap();
             b.commit().await.unwrap();
         });
         let waits_or_done = async {
@@ -415,9 +546,16 @@ mod tests {
             .await
             .expect("claim B neither waits nor finishes");
 
-        save(&mut a, &device, "m", &stale, &GraceEnds::new())
-            .await
-            .unwrap();
+        save(
+            &mut a,
+            &device,
+            "m",
+            &stale,
+            &NotCollected::new(),
+            &GraceEnds::new(),
+        )
+        .await
+        .unwrap();
         a.commit().await.unwrap();
         b.await.unwrap();
         let mut conn = db.acquire().await.unwrap();

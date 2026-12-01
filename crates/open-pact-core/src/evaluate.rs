@@ -19,6 +19,12 @@ pub enum Decision {
 /// `unknown`, as the gateway observed it. Keyed by control id.
 pub type FirstFailures = BTreeMap<String, OffsetDateTime>;
 
+/// The controls in `FirstFailures` whose start comes from a claim that the signed manifest did not
+/// collect: the owner has not accepted the manifest that requires them. Any other failing control
+/// started by its value. A start counts only for the cause that began it, so a control that moves
+/// from one cause to the other starts its grace again.
+pub type NotCollected = BTreeSet<String>;
+
 /// When the grace of each failing control ends, keyed like `FirstFailures`, as the decision left it:
 /// now plus the grace that remained, where the grace is `unknown_grace` for an `unknown` value. None
 /// when the grace never ends, and for every control when the decision denies access, because no
@@ -33,6 +39,8 @@ pub struct Evaluation {
     pub controls: BTreeMap<String, ControlStanding>,
     /// What the gateway stores for the next claim of this device.
     pub first_failures: FirstFailures,
+    /// The controls of `first_failures` that wait for the owner's acceptance, not for a better value.
+    pub not_collected: NotCollected,
     /// When the grace of each control in `first_failures` ends, as this decision left it. A decision
     /// that denies access leaves every end None.
     pub grace_ends: GraceEnds,
@@ -253,19 +261,30 @@ pub fn evaluate(
     now: OffsetDateTime,
     first_failures: &FirstFailures,
 ) -> Evaluation {
-    evaluate_under(manifest, manifest, claim, now, first_failures)
+    // One manifest on both sides never leaves a control uncollected.
+    evaluate_under(
+        manifest,
+        manifest,
+        claim,
+        now,
+        first_failures,
+        &NotCollected::new(),
+    )
 }
 
 /// Evaluates a claim made under `consented`, the manifest the owner signed, while the gateway
 /// enforces `enforced`. `consented` decides what the claim may disclose; `enforced` decides the
 /// verdict. A required control of `enforced` that `consented` does not collect fails with its own
-/// grace until the owner accepts `enforced`.
+/// grace until the owner accepts `enforced`. That grace starts at the first claim that needs the
+/// acceptance: `stored_not_collected` names the controls whose stored start already began that way,
+/// and any other stored start of the control, such as an old `unknown`, is not used for it.
 pub fn evaluate_under(
     consented: &Manifest,
     enforced: &Manifest,
     claim: &Claim,
     now: OffsetDateTime,
     first_failures: &FirstFailures,
+    stored_not_collected: &NotCollected,
 ) -> Evaluation {
     let signed = consented.body();
     let body = enforced.body();
@@ -326,6 +345,7 @@ pub fn evaluate_under(
     let envelope_clean = deny.is_empty();
 
     let mut next = FirstFailures::new();
+    let mut next_not_collected = NotCollected::new();
     let mut ends = GraceEnds::new();
     let mut standing = BTreeMap::new();
     let mut omitted = BTreeSet::new();
@@ -335,7 +355,8 @@ pub fn evaluate_under(
         };
         let id = control.id.clone();
         let required = required.clone();
-        let since = first_failures.get(&id).copied();
+        let stored = first_failures.get(&id).copied();
+        let stored_waits = stored_not_collected.contains(&id);
         // The signed control counts as collected only when the enforced control runs the same check
         // and reports no output the owner did not sign.
         let collected = signed.control(&id).filter(|c| {
@@ -348,8 +369,10 @@ pub fn evaluate_under(
             .filter(|_| collected.is_some())
         else {
             if collected.is_none() {
-                let since = since.unwrap_or(now);
+                // The start of another cause is not this one's: the grace starts at this claim.
+                let since = stored.filter(|_| stored_waits).unwrap_or(now);
                 next.insert(id.clone(), since);
+                next_not_collected.insert(id.clone());
                 let grace = Grace::of(&control.grace, since, now);
                 ends.insert(id.clone(), grace.end(now));
                 standing.insert(id.clone(), grace.standing(now));
@@ -363,8 +386,11 @@ pub fn evaluate_under(
             // A missing result denies the claim at once. Its clock keeps the start of an earlier
             // failure, but no grace runs on.
             omitted.insert(id.clone());
-            if let Some(since) = since {
+            if let Some(since) = stored {
                 next.insert(id.clone(), since);
+                if stored_waits {
+                    next_not_collected.insert(id.clone());
+                }
             }
             standing.insert(id.clone(), ControlStanding::Fail);
             deny.push(Reason::Missing { id, os: claim.os });
@@ -379,7 +405,7 @@ pub fn evaluate_under(
             standing.insert(id, ControlStanding::Fail);
             continue;
         }
-        let since = since.unwrap_or(now);
+        let since = stored.filter(|_| !stored_waits).unwrap_or(now);
         next.insert(id.clone(), since);
         let unknown = value == "unknown";
         let span = if unknown {
@@ -416,7 +442,9 @@ pub fn evaluate_under(
         // A denied envelope keeps the stored first failures, so a failure first seen now has no
         // saved start and its deadline is not binding.
         for (id, control) in standing.iter_mut() {
-            if matches!(control, ControlStanding::Warn { .. }) && !first_failures.contains_key(id) {
+            let saved = first_failures.contains_key(id)
+                && stored_not_collected.contains(id) == next_not_collected.contains(id);
+            if matches!(control, ControlStanding::Warn { .. }) && !saved {
                 *control = ControlStanding::Warn { deadline: None };
             }
         }
@@ -427,10 +455,10 @@ pub fn evaluate_under(
     } else {
         Decision::Deny { reasons: deny }
     };
-    let first_failures = if envelope_clean {
-        next
+    let (first_failures, not_collected) = if envelope_clean {
+        (next, next_not_collected)
     } else {
-        first_failures.clone()
+        (first_failures.clone(), stored_not_collected.clone())
     };
     // A decision that denies access leaves no grace to count: every stored end is null.
     let grace_ends = match &decision {
@@ -441,6 +469,7 @@ pub fn evaluate_under(
         decision,
         controls: standing,
         first_failures,
+        not_collected,
         grace_ends,
         omitted: envelope_clean.then_some(omitted),
     }
@@ -1164,7 +1193,14 @@ grace = "1d"
     fn a_control_the_signed_manifest_does_not_collect_runs_on_its_own_grace() {
         let (old, new) = (before_password_rule(), manifest());
         let c = claim_under(&old);
-        let first = evaluate_under(&old, &new, &c, now(), &FirstFailures::new());
+        let first = evaluate_under(
+            &old,
+            &new,
+            &c,
+            now(),
+            &FirstFailures::new(),
+            &NotCollected::new(),
+        );
         let Decision::Allow { warnings } = &first.decision else {
             panic!("{:?}", first.decision);
         };
@@ -1183,7 +1219,14 @@ grace = "1d"
         let later = now() + Duration::hours(25);
         let mut late = c.clone();
         late.time = later;
-        let ended = evaluate_under(&old, &new, &late, later, &first.first_failures);
+        let ended = evaluate_under(
+            &old,
+            &new,
+            &late,
+            later,
+            &first.first_failures,
+            &first.not_collected,
+        );
         assert_eq!(
             reasons(ended.decision),
             [
@@ -1207,7 +1250,14 @@ grace = "1d"
     fn a_control_whose_check_version_changed_is_not_collected_by_the_signed_manifest() {
         let (old, new) = (manifest(), screen_lock_at_version_two());
         let c = claim(&PASSING);
-        let first = evaluate_under(&old, &new, &c, now(), &FirstFailures::new());
+        let first = evaluate_under(
+            &old,
+            &new,
+            &c,
+            now(),
+            &FirstFailures::new(),
+            &NotCollected::new(),
+        );
         let Decision::Allow { warnings } = &first.decision else {
             panic!("{:?}", first.decision);
         };
@@ -1226,13 +1276,156 @@ grace = "1d"
         let later = now() + Duration::hours(25);
         let mut late = c.clone();
         late.time = later;
-        let ended = evaluate_under(&old, &new, &late, later, &first.first_failures);
+        let ended = evaluate_under(
+            &old,
+            &new,
+            &late,
+            later,
+            &first.first_failures,
+            &first.not_collected,
+        );
         assert_eq!(
             reasons(ended.decision),
             [
                 "screen_lock is required by a new manifest that waits for your acceptance; \
                  run `open-pact-client accept`, grace 1d ended"
             ]
+        );
+    }
+
+    /// The wait for the owner's acceptance after `first` was stored, a claim `hours` later.
+    fn waiting_after(
+        old: &Manifest,
+        new: &Manifest,
+        c: &Claim,
+        first: &Evaluation,
+        hours: i64,
+    ) -> Evaluation {
+        let later = now() + Duration::hours(hours);
+        let mut late = c.clone();
+        late.time = later;
+        evaluate_under(
+            old,
+            new,
+            &late,
+            later,
+            &first.first_failures,
+            &first.not_collected,
+        )
+    }
+
+    /// A check or output change alone, with the grace over a day later: the control waits for the owner.
+    fn assert_waits_for_acceptance(old: &Manifest, new: &Manifest, control: &str) {
+        let c = claim(&PASSING);
+        let first = evaluate_under(
+            old,
+            new,
+            &c,
+            now(),
+            &FirstFailures::new(),
+            &NotCollected::new(),
+        );
+        let Decision::Allow { warnings } = &first.decision else {
+            panic!("{:?}", first.decision);
+        };
+        assert_eq!(
+            texts(warnings),
+            [format!(
+                "{control} is required by a new manifest that waits for your acceptance; \
+                 run `open-pact-client accept`, access ends in 24h"
+            )]
+        );
+        let ended = waiting_after(old, new, &c, &first, 25);
+        assert_eq!(
+            reasons(ended.decision),
+            [format!(
+                "{control} is required by a new manifest that waits for your acceptance; \
+                 run `open-pact-client accept`, grace 1d ended"
+            )]
+        );
+    }
+
+    #[test]
+    fn a_changed_check_alone_is_not_collected_by_the_signed_manifest() {
+        let toml = DEMO.replace(
+            "builtin:antimalware_active_threats@1",
+            "builtin:antimalware_active_threats@2",
+        );
+        assert_ne!(toml, DEMO);
+        let new = Manifest::parse(toml.as_bytes()).unwrap();
+        assert_waits_for_acceptance(&manifest(), &new, "antimalware_active_threats");
+    }
+
+    #[test]
+    fn a_widened_output_alone_is_not_collected_by_the_signed_manifest() {
+        let toml = DEMO.replace(
+            "check = \"builtin:firewall@1\"\noutput = [\"on\", \"off\", \"unknown\"]",
+            "check = \"builtin:firewall@1\"\noutput = [\"on\", \"off\", \"partial\", \"unknown\"]",
+        );
+        assert_ne!(toml, DEMO);
+        let new = Manifest::parse(toml.as_bytes()).unwrap();
+        assert_waits_for_acceptance(&manifest(), &new, "firewall");
+    }
+
+    #[test]
+    fn the_acceptance_grace_starts_at_the_first_claim_that_needs_the_acceptance() {
+        let (old, new) = (manifest(), screen_lock_at_version_two());
+        // Two days of `unknown` under the manifest the owner signed: a start of another cause.
+        let value_start = now() - Duration::days(2);
+        let stored = FirstFailures::from([("screen_lock".to_string(), value_start)]);
+        let c = claim(&PASSING);
+        let first = evaluate_under(&old, &new, &c, now(), &stored, &NotCollected::new());
+        let Decision::Allow { warnings } = &first.decision else {
+            panic!("{:?}", first.decision);
+        };
+        assert_eq!(
+            texts(warnings),
+            [
+                "screen_lock is required by a new manifest that waits for your acceptance; \
+                 run `open-pact-client accept`, access ends in 24h"
+            ]
+        );
+        assert_eq!(
+            first.first_failures,
+            FirstFailures::from([("screen_lock".into(), now())]),
+            "the old start is not the start of the wait"
+        );
+        assert_eq!(
+            first.not_collected,
+            NotCollected::from(["screen_lock".to_string()])
+        );
+
+        let next = waiting_after(&old, &new, &c, &first, 1);
+        assert_eq!(
+            next.first_failures, first.first_failures,
+            "the wait keeps its own start"
+        );
+        assert_eq!(
+            reasons(waiting_after(&old, &new, &c, &first, 25).decision),
+            [
+                "screen_lock is required by a new manifest that waits for your acceptance; \
+                 run `open-pact-client accept`, grace 1d ended"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_control_that_fails_by_its_value_after_the_acceptance_starts_its_grace_again() {
+        let m = manifest();
+        let waited_since = now() - Duration::days(2);
+        let stored = FirstFailures::from([("screen_lock".to_string(), waited_since)]);
+        let waiting = NotCollected::from(["screen_lock".to_string()]);
+        let c = with(&[("screen_lock", "gt_15min")]);
+        let e = evaluate_under(&m, &m, &c, now(), &stored, &waiting);
+        assert_eq!(
+            e.first_failures,
+            FirstFailures::from([("screen_lock".into(), now())])
+        );
+        assert!(e.not_collected.is_empty());
+        assert!(
+            matches!(e.decision, Decision::Allow { .. }),
+            "{:?}",
+            e.decision
         );
     }
 
@@ -1246,7 +1439,14 @@ grace = "1d"
         assert_ne!(stricter, DEMO);
         let new = Manifest::parse(stricter.as_bytes()).unwrap();
         let c = claim(&PASSING);
-        let first = evaluate_under(&old, &new, &c, now(), &FirstFailures::new());
+        let first = evaluate_under(
+            &old,
+            &new,
+            &c,
+            now(),
+            &FirstFailures::new(),
+            &NotCollected::new(),
+        );
         let Decision::Allow { warnings } = &first.decision else {
             panic!("{:?}", first.decision);
         };
@@ -1267,7 +1467,14 @@ grace = "1d"
         let later = now() + Duration::hours(25);
         let mut late = c.clone();
         late.time = later;
-        let ended = evaluate_under(&old, &new, &late, later, &first.first_failures);
+        let ended = evaluate_under(
+            &old,
+            &new,
+            &late,
+            later,
+            &first.first_failures,
+            &first.not_collected,
+        );
         let reasons = reasons(ended.decision);
         assert!(
             reasons
@@ -1293,8 +1500,15 @@ grace = "1d"
             Decision::Allow { warnings: vec![] },
             "20 days meets the signed max 30"
         );
-        let Decision::Allow { warnings } =
-            evaluate_under(&old, &new, &c, now(), &FirstFailures::new()).decision
+        let Decision::Allow { warnings } = evaluate_under(
+            &old,
+            &new,
+            &c,
+            now(),
+            &FirstFailures::new(),
+            &NotCollected::new(),
+        )
+        .decision
         else {
             panic!("inside grace");
         };
@@ -1321,15 +1535,33 @@ grace = "1d"
         let mut c = claim(&PASSING);
         c.manifest = old.hash().clone();
         assert_eq!(
-            evaluate_under(&old, &new, &c, now(), &FirstFailures::new()).decision,
+            evaluate_under(
+                &old,
+                &new,
+                &c,
+                now(),
+                &FirstFailures::new(),
+                &NotCollected::new()
+            )
+            .decision,
             Decision::Allow { warnings: vec![] },
             "a result and metadata the owner agreed to share are not oversharing"
         );
         c.manifest = new.hash().clone();
         assert!(
-            reasons(evaluate_under(&old, &new, &c, now(), &FirstFailures::new()).decision)
-                .iter()
-                .any(|r| r.starts_with("claim is for manifest")),
+            reasons(
+                evaluate_under(
+                    &old,
+                    &new,
+                    &c,
+                    now(),
+                    &FirstFailures::new(),
+                    &NotCollected::new()
+                )
+                .decision
+            )
+            .iter()
+            .any(|r| r.starts_with("claim is for manifest")),
             "the claim must name the manifest the owner signed"
         );
     }
