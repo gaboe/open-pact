@@ -1402,8 +1402,10 @@ mod results {
 
 /// A tool that starts a writer outside its process group, waits until that writer has left the
 /// group, and then exits. A deadline that fires before the writer left would end it with the
-/// group, so the tool waits for the pid file instead of trusting a delay. The writer prints a
-/// line on its stream first when `mark` is set, then writes the pid file and floods the stream.
+/// group, so the tool waits for the pid file instead of trusting a delay. The wait has its own
+/// bound: when the writer never starts, the tool prints "writer did not start" on stderr and
+/// exits 3, so a broken start cannot pass as a deadline. The writer prints a line on its stream
+/// first when `mark` is set, then writes the pid file and floods the stream.
 /// Returns the tool and the pid file.
 #[cfg(unix)]
 fn a_tool_with_a_writer_outside_its_group(
@@ -1421,11 +1423,29 @@ fn a_tool_with_a_writer_outside_its_group(
     executable(
         &tool,
         &format!(
-            "#!/bin/sh\nperl -MPOSIX -e 'POSIX::setsid(); exec @ARGV' sh -c '{marker}echo $$ > \"$0\"; exec yes {stream}' '{pid}' &\nuntil [ -s '{pid}' ]; do sleep 0.05; done\necho ready\n",
+            "#!/bin/sh\nperl -MPOSIX -e 'POSIX::setsid(); exec @ARGV' sh -c '{marker}echo $$ > \"$0\"; exec yes {stream}' '{pid}' &\nn=0\nuntil [ -s '{pid}' ]; do\n  n=$((n + 1))\n  if [ $n -gt 50 ]; then echo 'writer did not start' >&2; exit 3; fi\n  sleep 0.1\ndone\necho ready\n",
             pid = pid_file.display()
         ),
     );
     (tool, pid_file)
+}
+
+#[cfg(unix)]
+fn the_pid_in(pid_file: &std::path::Path) -> String {
+    let text = std::fs::read_to_string(pid_file).expect("the tool wrote its pid file");
+    let pid = text.trim().to_string();
+    assert!(!pid.is_empty(), "the pid file is empty");
+    pid
+}
+
+#[cfg(unix)]
+fn the_process_is_alive(pid: &str) -> bool {
+    std::process::Command::new("kill")
+        .args(["-0", pid])
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|status| status.success())
+        .unwrap_or(false)
 }
 
 #[cfg(unix)]
@@ -1445,25 +1465,47 @@ fn the_stray_processes_of(pid_file: &std::path::Path) {
 }
 
 /// The timeout is one deadline for the whole call. A background process that keeps stderr open
-/// after the tool printed its version and exited must not hold the call past it.
+/// after the tool printed its version and exited must not hold the call past it, and the group
+/// kill must end that process.
 #[test]
 #[cfg(unix)]
 fn the_deadline_holds_when_a_background_process_keeps_stderr_open_after_the_tool_exited() {
     let temp = tempfile::tempdir().unwrap();
     let tool = temp.path().join("tool");
+    let pid_file = temp.path().join("pid");
     executable(
         &tool,
-        "#!/bin/sh\n(sleep 600) >/dev/null &\necho 'open-pact-client 1.0.0'\n",
+        &format!(
+            "#!/bin/sh\nsleep 600 >/dev/null &\necho $! > '{pid}'\necho 'open-pact-client 1.0.0'\n",
+            pid = pid_file.display()
+        ),
     );
-    let runner = Runner::default().with_timeout(std::time::Duration::from_secs(2));
+    let timeout = std::time::Duration::from_secs(2);
+    let runner = Runner::default().with_timeout(timeout);
     let before = std::time::Instant::now();
     let error = runner.run(&tool, &[]).unwrap_err();
     let waited = before.elapsed();
+    let pid = the_pid_in(&pid_file);
+    // The group kill ends the background process: poll, since the signal needs a moment.
+    let mut gone = false;
+    for _ in 0..20 {
+        if !the_process_is_alive(&pid) {
+            gone = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    if !gone {
+        let _ = std::process::Command::new("kill")
+            .args(["-9", &pid])
+            .status();
+    }
     assert!(
-        waited < std::time::Duration::from_secs(2) + std::time::Duration::from_secs(5),
+        waited >= timeout && waited < timeout + std::time::Duration::from_secs(3),
         "the call waited {waited:?}"
     );
-    assert!(error.contains("did not finish within"), "{error}");
+    assert!(error.contains("did not finish within 2 seconds"), "{error}");
+    assert!(gone, "the background process survived the group kill");
     assert_eq!(runner.logs()[0].stdout, "open-pact-client 1.0.0\n");
     assert_eq!(runner.logs()[0].end, runner::End::Killed);
 }
@@ -1475,16 +1517,26 @@ fn the_deadline_holds_when_a_background_process_keeps_stderr_open_after_the_tool
 fn the_deadline_holds_when_a_process_that_left_the_group_floods_stdout() {
     let temp = tempfile::tempdir().unwrap();
     let (tool, pid_file) = a_tool_with_a_writer_outside_its_group(temp.path(), "", false);
-    let runner = Runner::default().with_timeout(std::time::Duration::from_secs(2));
+    let timeout = std::time::Duration::from_secs(2);
+    let runner = Runner::default().with_timeout(timeout);
     let before = std::time::Instant::now();
     let result = runner.run(&tool, &[]);
     let waited = before.elapsed();
+    let log = runner.logs()[0].clone();
+    let writer_started = pid_file.exists();
     the_stray_processes_of(&pid_file);
+    assert!(writer_started, "the writer never wrote its pid file");
     assert!(
-        waited < std::time::Duration::from_millis(500) + std::time::Duration::from_secs(5),
+        !log.stderr.contains("writer did not start"),
+        "the tool gave up: {}",
+        log.stderr
+    );
+    assert!(
+        waited >= timeout && waited < timeout + std::time::Duration::from_secs(3),
         "the call waited {waited:?}"
     );
-    assert!(result.unwrap_err().contains("did not finish within"));
+    let error = result.unwrap_err();
+    assert!(error.contains("did not finish within 2 seconds"), "{error}");
 }
 
 /// A process that left the group of the command keeps writing to the inherited stderr. The call
@@ -1494,30 +1546,48 @@ fn the_deadline_holds_when_a_process_that_left_the_group_floods_stdout() {
 fn the_output_stops_growing_when_a_process_that_left_the_group_keeps_writing_stderr() {
     let temp = tempfile::tempdir().unwrap();
     let (tool, pid_file) = a_tool_with_a_writer_outside_its_group(temp.path(), ">&2", true);
-    let runner = Runner::default().with_timeout(std::time::Duration::from_secs(2));
+    let timeout = std::time::Duration::from_secs(2);
+    let runner = Runner::default().with_timeout(timeout);
     let before = std::time::Instant::now();
     let result = runner.run(&tool, &[]);
     let waited = before.elapsed();
     let log = runner.logs()[0].clone();
+    // The writer must still run at return time, or growth was never possible.
+    let writer_started = pid_file.exists();
+    let writer_alive = writer_started && the_process_is_alive(&the_pid_in(&pid_file));
     // The writer keeps going while the test waits: a capture that grew after the call would show it.
-    std::thread::sleep(std::time::Duration::from_millis(300));
-    let after = runner.logs()[0].stderr.len();
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    let after = runner.logs()[0].stderr.clone();
     the_stray_processes_of(&pid_file);
+    assert!(writer_started, "the writer never wrote its pid file");
     assert!(
-        waited < std::time::Duration::from_secs(2) + std::time::Duration::from_secs(5),
+        !log.stderr.contains("writer did not start"),
+        "the tool gave up: {}",
+        log.stderr
+    );
+    assert!(
+        writer_alive,
+        "the writer was not running when the call returned"
+    );
+    // Wider upper bound: the call returns up to 3.3 s late when 36 busy processes starve it.
+    assert!(
+        waited >= timeout && waited < timeout + std::time::Duration::from_secs(5),
         "the call waited {waited:?}"
     );
-    assert!(result.unwrap_err().contains("did not finish within"));
+    let error = result.unwrap_err();
+    assert!(error.contains("did not finish within 2 seconds"), "{error}");
     assert_eq!(log.end, runner::End::Killed);
     assert!(
-        !log.stderr.is_empty(),
-        "the call keeps what it read before the deadline"
+        log.stderr.starts_with("marker\n"),
+        "the call keeps what it read before the deadline: {:?}",
+        &log.stderr[..log.stderr.len().min(80)]
     );
     assert_eq!(
-        after,
+        after.len(),
         log.stderr.len(),
         "the output grew after the call returned"
     );
+    assert_eq!(after, log.stderr);
 }
 
 /// A normal command that prints 3 MiB on each stream comes back whole.
