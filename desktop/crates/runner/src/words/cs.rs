@@ -308,6 +308,7 @@ pub const WORDS: Words = Words {
         fix_many: |count: i64| format!("Opravte {count} {}", plural(count, "věc", "věci", "věcí")),
         fix_below: "Opravte položky níže a potom stiskněte Zkontrolovat nyní.",
         fix_below_one: "Opravte položku níže a potom stiskněte Zkontrolovat nyní.",
+        fix_below_unfixed: "Opravte položky bez označení Opraveno a pak stiskněte Zkontrolovat nyní.",
         connect_vpn: "Připojte firemní VPN, aby se další kontrola dostala k firmě.",
         tell_it_now: "Ihned informujte IT",
         keep_checkpoint: "Ponechte poslední kontrolní bod a informujte IT.",
@@ -461,13 +462,16 @@ pub const WORDS: Words = Words {
         values: &[
             ("Locks within 5 min", "Zamkne se do 5 min"),
             ("Locks within 15 min", "Zamkne se do 15 min"),
-            ("Locks after 6 to 15 min", "Zamyká se po 6 až 15 min"),
+            (
+                "Locks after more than 5, up to 15 min",
+                "Zamyká se po více než 5, nejvýše 15 min",
+            ),
             (
                 "Locks after more than 15 min",
                 "Zamkne se až po více než 15 min",
             ),
             ("≤ 5 min", "do 5 min"),
-            ("≤ 15 min", "do 15 min"),
+            ("> 5, ≤ 15 min", "nad 5, do 15 min"),
             ("> 15 min", "nad 15 min"),
             ("Never locks", "Nikdy se nezamyká"),
             ("User secret", "Tajemství uživatele"),
@@ -553,7 +557,7 @@ pub const WORDS: Words = Words {
             ),
             (
                 "Only trusted software starts the device",
-                "Zařízení spouští jen důvěryhodný software",
+                "Počítač při startu spouští jen důvěryhodný software",
             ),
             (
                 "Whether the work account is an administrator",

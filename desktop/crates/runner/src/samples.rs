@@ -344,41 +344,72 @@ pub fn current_state_check() -> ClaimReport {
     }
 }
 
-/// The values that the manifest of the current-state sample declares for its controls.
-pub fn declared() -> crate::rejection::Declared {
-    crate::rejection::Declared::read(
-        r#"
-[[control]]
-id = "password_min_length"
-check = "builtin:password_min_length@1"
-output = { integer = { min = 0, max = 2147483647 } }
+/// The text of a fictional manifest that holds `controls` (the `[[control]]` tables, or a
+/// `control = [...]` key).
+pub fn manifest_text(controls: &str) -> String {
+    format!(
+        r#"manifest_version = 1
+issuer = "company.example"
+valid_from = "2026-10-01"
+claim_max_age = "24h"
+claim_retention = "12mo"
+claim_recipients = ["Company IT security"]
+disclosed_metadata = ["manifest_hash", "device_pseudonym", "device_key", "nonce", "time", "client_version", "os", "trust_level", "vpn_certificate_request"]
+data_controller = "Company Ltd., dpo@company.example"
+min_trust_level = "L0"
+unknown_grace = "7d"
 
-[[control]]
-id = "antimalware_signature_age_days"
-check = "builtin:antimalware_signature_age_days@1"
-output = { integer = { min = 0, max = 3650 } }
-
-[[control]]
-id = "disk_encryption"
-check = "builtin:disk_encryption@1"
-output = ["full", "partial", "none", "unknown"]
-
-[[control]]
-id = "firewall"
-check = "builtin:firewall@1"
-output = ["on", "off", "unknown"]
-
-[[control]]
-id = "screen_lock"
-check = "builtin:screen_lock@1"
-output = ["le_5min", "le_15min", "gt_15min", "none", "unknown"]
-
-[[control]]
-id = "log_cleared"
-check = "builtin:log_cleared@1"
-output = { timestamp = true, nullable = true }
-"#,
+{controls}
+[log]
+allow_split_views = true
+witnesses = []
+witness_quorum = 0
+checkpoint_max_age = "1h"
+"#
     )
+}
+
+/// One `[[control]]` table that asks the same of every operating system. `output` and `required`
+/// are TOML values, such as `["on", "off", "unknown"]` and `"on"`.
+pub fn manifest_control(id: &str, output: &str, required: &str) -> String {
+    format!(
+        "[[control]]\nid = \"{id}\"\ncheck = \"builtin:{id}@1\"\noutput = {output}\nrequired = {{ macos = {required}, windows = {required}, linux = {required} }}\ngrace = \"1d\"\n\n"
+    )
+}
+
+/// The manifest that the current-state sample holds, read by the core.
+pub fn manifest() -> open_pact_core::Manifest {
+    let controls = [
+        manifest_control(
+            "password_min_length",
+            "{ integer = { min = 0, max = 2147483647 } }",
+            "{ min = 10 }",
+        ),
+        manifest_control(
+            "antimalware_signature_age_days",
+            "{ integer = { min = 0, max = 3650 } }",
+            "{ max = 3 }",
+        ),
+        manifest_control(
+            "disk_encryption",
+            r#"["full", "partial", "none", "unknown"]"#,
+            r#"["full", "none"]"#,
+        ),
+        manifest_control("firewall", r#"["on", "off", "unknown"]"#, r#""on""#),
+        manifest_control(
+            "screen_lock",
+            r#"["le_5min", "le_15min", "gt_15min", "none", "unknown"]"#,
+            r#"["le_5min", "le_15min"]"#,
+        ),
+        manifest_control(
+            "log_cleared",
+            "{ timestamp = true, nullable = true }",
+            r#""null""#,
+        ),
+    ]
+    .concat();
+    open_pact_core::Manifest::parse(manifest_text(&controls).as_bytes())
+        .expect("a fictional manifest")
 }
 
 /// Only the failed VPN probe.

@@ -1,6 +1,6 @@
 //! Plain-words wording for the typed reports of the client library. No UI code lives here.
 
-use crate::rejection::{Declared, time_left};
+use crate::rejection::{judge, this_os, time_left};
 use crate::text::{Headline, Tone, humanize, readable_local};
 use crate::words::{Words, library_text, translate};
 use crate::zone;
@@ -9,7 +9,7 @@ use open_pact_client::machine::MachineState;
 use open_pact_client::status::{ClaimEvidence, Issue, Report, ScheduleEvidence, Verdict};
 use open_pact_client::{ClaimReport, ControlReport};
 use open_pact_core::timestamp::{parse_rfc3339, seconds};
-use open_pact_core::{ControlValue, DeviceStatus};
+use open_pact_core::{Accepted, ControlValue, DeviceStatus, Manifest};
 use time::{Duration, OffsetDateTime};
 
 pub fn headline(status: &Report, w: &Words) -> Headline {
@@ -22,10 +22,10 @@ pub fn fixed_count(
     w: &Words,
     status: &Report,
     last_check: Option<&ClaimReport>,
-    declared: &Declared,
+    manifest: Option<&Manifest>,
     now: Option<&str>,
 ) -> usize {
-    let device = Device::of(status, last_check, declared);
+    let device = Device::of(status, last_check, manifest);
     let sent_at = status
         .last_claim
         .as_ref()
@@ -83,7 +83,9 @@ pub fn headline_fixed(status: &Report, w: &Words, fixed: usize) -> Headline {
                 last,
                 // The line speaks of the items that still need a fix, not of the fixed ones.
                 (fixes > 0 || (!off_vpn && !waiting)).then(|| {
-                    if fixes == 1 {
+                    if fixed > 0 && fixes > 0 {
+                        words.fix_below_unfixed.into()
+                    } else if fixes == 1 {
                         words.fix_below_one.into()
                     } else {
                         words.fix_below.into()
@@ -199,9 +201,6 @@ pub struct DeviceRows {
     pub fixed: bool,
 }
 
-/// A device with no manifest: no enumerated requirement is read.
-static NO_DECLARED: Declared = Declared::none();
-
 /// The newest result of one control that the client holds on this device.
 #[derive(Clone, Debug, PartialEq)]
 pub struct DeviceValue {
@@ -212,23 +211,24 @@ pub struct DeviceValue {
 }
 
 /// The local results the app holds: the last claim of the status report, and the last check the
-/// app ran, and the values that the manifest the app holds declares for each control.
+/// app ran, and the manifest the app holds.
 #[derive(Clone, Copy, Default)]
 pub struct Device<'a> {
     pub last_claim: Option<&'a ClaimEvidence>,
     pub last_check: Option<&'a ClaimReport>,
-    /// The requirement text of an enumerated control is read only against these values. Without
-    /// them the app does not judge such an item.
-    pub declared: Option<&'a Declared>,
+    /// The manifest the app holds, read by the core. It is set only when the status reports that
+    /// the signed and the enforced manifest agree. Without it the app judges no item.
+    pub manifest: Option<&'a Manifest>,
 }
 
 impl<'a> Device<'a> {
     /// The local results of the device that `status` describes. A status that reports a claim log
-    /// of another device holds no local result of this one.
+    /// of another device holds no local result of this one. `held` counts only when the status
+    /// reports manifest agreement: the signed hash equals the enforced hash.
     pub fn of(
         status: &'a Report,
         last_check: Option<&'a ClaimReport>,
-        declared: &'a Declared,
+        held: Option<&'a Manifest>,
     ) -> Self {
         if status.issues.iter().any(is_foreign_claim) {
             return Self::default();
@@ -236,8 +236,15 @@ impl<'a> Device<'a> {
         Self {
             last_claim: status.last_claim.as_ref(),
             last_check,
-            declared: Some(declared),
+            manifest: held.filter(|_| manifests_agree(status)),
         }
+    }
+
+    /// What the held manifest requires of `id` on this computer, and whether the newest local value
+    /// meets it, both by the core. `None` when the app holds no agreed manifest, or the manifest has
+    /// no requirement for the control here.
+    fn judged(&self, id: &str, value: &ControlValue) -> Option<(Accepted, bool)> {
+        judge(self.manifest?, this_os()?, id, value)
     }
 
     /// The newest local value of `id` across the two sources. The claim log wins a tie. A source
@@ -262,6 +269,14 @@ impl<'a> Device<'a> {
             (claim, check) => claim.or(check),
         }
     }
+}
+
+/// Whether the status reports that the manifest the owner signed is the one the gateway enforces.
+fn manifests_agree(status: &Report) -> bool {
+    status
+        .manifest
+        .as_ref()
+        .is_some_and(|evidence| evidence.enforced.as_ref() == Some(&evidence.signed))
 }
 
 /// The item of a status whose claim log belongs to another device. The client reports it with
@@ -485,13 +500,12 @@ pub fn issue_view_on_device(
             rows: None,
         };
     };
-    // Fixed: the device value is newer than the answer and meets the requirement that the item
-    // shows, judged by the core. An answer without a requirement cannot be judged.
-    let declared = device.declared.unwrap_or(&NO_DECLARED);
+    // Fixed: the device value is newer than the answer and meets the requirement of the manifest the
+    // app holds, judged by the core. The text of the gateway is never read for the requirement:
+    // without an agreed manifest the item is not judged.
+    let judged = device.judged(subject.id, &local.value);
     let fixed = at.is_some_and(|answered| local.at > answered)
-        && subject.required.and_then(|required| {
-            crate::rejection::meets_requirement(declared, subject.id, required, &local.value)
-        }) == Some(true);
+        && judged.as_ref().is_some_and(|(_, met)| *met);
     let company = at.map(|at| match answer.span {
         Some(_) => (words.company_answered)(&when(at)),
         None => (words.company_rejected)(&when(at)),
@@ -512,11 +526,14 @@ pub fn issue_view_on_device(
                 &crate::rejection::measured_value(w, subject.id, &local.value),
                 &when(local.at),
             ),
-            required: (words.required_row)(&match subject.required {
-                Some(required) => {
-                    crate::rejection::requirement_text(w, subject.id, required, declared)
+            // A judged item shows the requirement of the manifest. Otherwise the requirement shows as
+            // the gateway printed it.
+            required: (words.required_row)(&match (&judged, subject.required) {
+                (Some((required, _)), _) => {
+                    crate::rejection::requirement_text(w, subject.id, required)
                 }
-                None => crate::rejection::requirement_sentence(w, subject.id),
+                (None, Some(printed)) => printed.to_owned(),
+                (None, None) => crate::rejection::requirement_sentence(w, subject.id),
             }),
             company,
             fixed,
@@ -730,7 +747,7 @@ mod tests {
             crate::samples::report_current_state(),
         ];
         let check = crate::samples::current_state_check();
-        let declared = crate::samples::declared();
+        let manifest = crate::samples::manifest();
         let mut shown = vec![CS.issue.fixed_waiting.to_owned()];
         for report in &reports {
             let head = headline(report, &CS);
@@ -744,7 +761,7 @@ mod tests {
                 let device = Device {
                     last_claim: report.last_claim.as_ref(),
                     last_check: Some(&check),
-                    declared: Some(&declared),
+                    manifest: Some(&manifest),
                 };
                 let view = issue_view_local(&CS, issue, sent, now, &device);
                 if let Some(rows) = &view.rows {
@@ -1443,11 +1460,12 @@ mod tests {
 
     #[test]
     fn a_failing_item_shows_the_device_and_the_company_apart() {
+        let manifest = samples::manifest();
         let status = samples::report_current_state();
         let device = Device {
             last_claim: status.last_claim.as_ref(),
             last_check: None,
-            ..Device::default()
+            manifest: Some(&manifest),
         };
         let issue = refused("password_min_length = 4, >= 10 required");
         let view = view_on(&EN, &issue, &device);
@@ -1481,11 +1499,12 @@ mod tests {
 
     #[test]
     fn the_requirement_of_an_age_reads_as_days() {
+        let manifest = samples::manifest();
         let status = samples::report_current_state();
         let device = Device {
             last_claim: status.last_claim.as_ref(),
             last_check: None,
-            ..Device::default()
+            manifest: Some(&manifest),
         };
         let issue = refused("antimalware_signature_age_days = 6, <= 3 required");
         let rows = view_on(&EN, &issue, &device).rows.expect("rows");
@@ -1497,12 +1516,13 @@ mod tests {
 
     #[test]
     fn a_passing_check_newer_than_the_verdict_marks_the_item_fixed() {
+        let manifest = samples::manifest();
         let status = samples::report_current_state();
         let check = check_of("2026-11-16T14:30:00Z", 12, true);
         let device = Device {
             last_claim: status.last_claim.as_ref(),
             last_check: Some(&check),
-            ..Device::default()
+            manifest: Some(&manifest),
         };
         let issue = refused("password_min_length = 4, >= 10 required");
         let view = view_on(&EN, &issue, &device);
@@ -1619,11 +1639,12 @@ mod tests {
 
     #[test]
     fn an_unknown_gateway_value_still_shows_the_local_value_and_the_fixed_state() {
+        let manifest = samples::manifest();
         let check = check_of("2026-11-16T14:30:00Z", 12, true);
         let device = Device {
             last_claim: None,
             last_check: Some(&check),
-            ..Device::default()
+            manifest: Some(&manifest),
         };
         let view = view_on(
             &EN,
@@ -1690,59 +1711,36 @@ mod tests {
     }
 
     #[test]
-    fn a_value_is_fixed_only_when_it_passes_the_requirement_the_item_shows() {
-        // The check says ok for the signed manifest; the item shows a stricter requirement.
+    fn a_value_is_fixed_only_when_it_passes_the_requirement_of_the_manifest() {
+        // The check says ok; the manifest asks for more than the value gives.
         let check = check_of("2026-11-16T14:30:00Z", 12, true);
-        let device = Device {
-            last_claim: None,
-            last_check: Some(&check),
-            ..Device::default()
-        };
-        let view = view_on(
-            &EN,
-            &refused("password_min_length = 4, >= 14 required"),
-            &device,
-        );
+        let status = samples::report_current_state();
+        let strict = held(&password_manifest("{ min = 14 }"));
+        let device = Device::of(&status, Some(&check), Some(&strict));
+        let issue = refused("password_min_length = 4, >= 10 required");
+        let view = view_on(&EN, &issue, &device);
         let rows = view.rows.expect("rows");
         assert!(!rows.fixed);
+        assert_eq!(rows.required, "Required: at least 14 characters needed");
         assert_eq!(view.action, None);
-        // The same value passes a requirement of 10, even when the app's ok flag says no.
+        // The same value passes the manifest of 10, even when the app's ok flag says no.
         let failing = check_of("2026-11-16T14:30:00Z", 12, false);
-        let device = Device {
-            last_claim: None,
-            last_check: Some(&failing),
-            ..Device::default()
-        };
-        let view = view_on(
-            &EN,
-            &refused("password_min_length = 4, >= 10 required"),
-            &device,
-        );
-        assert!(view.rows.expect("rows").fixed);
-    }
-
-    fn claim_with(results: &[(&str, ControlValue)]) -> ClaimEvidence {
-        let mut claim = samples::report_current_state().last_claim.expect("a claim");
-        claim.results = results
-            .iter()
-            .map(|(id, value)| ((*id).to_owned(), value.clone()))
-            .collect();
-        claim.sent_at = Some("2026-11-16T14:30:00Z".into());
-        claim
+        let manifest = samples::manifest();
+        let device = Device::of(&status, Some(&failing), Some(&manifest));
+        assert!(view_on(&EN, &issue, &device).rows.expect("rows").fixed);
     }
 
     #[test]
     fn a_claim_log_of_another_device_gives_no_local_rows() {
         let mut status = samples::report_current_state();
         let check = check_of("2026-11-16T14:30:00Z", 12, true);
-        let declared = Declared::none();
-        let own = Device::of(&status, Some(&check), &declared);
+        let own = Device::of(&status, Some(&check), None);
         assert!(own.value("password_min_length").is_some());
         status.issues.push(issue(
             "The saved claim belongs to another device.",
             Some("open-pact-client log show"),
         ));
-        let foreign = Device::of(&status, Some(&check), &declared);
+        let foreign = Device::of(&status, Some(&check), None);
         assert_eq!(foreign.value("password_min_length"), None);
         let shown = view_on(
             &EN,
@@ -1755,8 +1753,7 @@ mod tests {
     #[test]
     fn the_company_row_of_a_warning_shows_the_answer_time() {
         let status = samples::report_current_state();
-        let declared = Declared::none();
-        let device = Device::of(&status, None, &declared);
+        let device = Device::of(&status, None, None);
         let view = view_on(
             &EN,
             &refused("password_min_length = 4, >= 10 required, access ends in 19h"),
@@ -1788,11 +1785,11 @@ mod tests {
     #[test]
     fn enumerated_values_read_as_the_names_of_the_catalog() {
         let claim = claim_with(&[("screen_lock", ControlValue::Text("gt_15min".into()))]);
-        let declared = samples::declared();
+        let manifest = samples::manifest();
         let device = Device {
             last_claim: Some(&claim),
             last_check: None,
-            declared: Some(&declared),
+            manifest: Some(&manifest),
         };
         let issue = refused("screen_lock = le_15min, one of le_15min, le_5min required");
         let rows = view_on(&EN, &issue, &device).rows.expect("rows");
@@ -1814,53 +1811,62 @@ mod tests {
     #[test]
     fn a_lock_bucket_is_named_by_its_range() {
         let claim = claim_with(&[("screen_lock", ControlValue::Text("gt_15min".into()))]);
-        let declared = samples::declared();
-        let device = Device {
-            last_claim: Some(&claim),
-            last_check: None,
-            declared: Some(&declared),
+        let named = |required: &str, words: &Words| {
+            let manifest = held(&samples::manifest_text(&samples::manifest_control(
+                "screen_lock",
+                r#"["le_5min", "le_15min", "gt_15min", "none", "unknown"]"#,
+                required,
+            )));
+            let device = Device {
+                last_claim: Some(&claim),
+                last_check: None,
+                manifest: Some(&manifest),
+            };
+            // What the gateway printed does not matter: the manifest says what is required.
+            let issue = refused("screen_lock = none, one of unrelated required");
+            view_on(words, &issue, &device).rows.expect("rows").required
         };
         let cases = [
             (
-                "le_5min",
+                r#"["le_5min"]"#,
                 "Required: 5 minutes or less",
                 "Firma vyžaduje: 5 minut nebo méně",
             ),
             (
-                "le_15min",
-                "Required: Locks after 6 to 15 min",
-                "Firma vyžaduje: Zamyká se po 6 až 15 min",
+                r#"["le_15min"]"#,
+                "Required: Locks after more than 5, up to 15 min",
+                "Firma vyžaduje: Zamyká se po více než 5, nejvýše 15 min",
             ),
             (
-                "gt_15min",
+                r#"["gt_15min"]"#,
                 "Required: Locks after more than 15 min",
                 "Firma vyžaduje: Zamkne se až po více než 15 min",
             ),
         ];
-        for (bucket, english, czech) in cases {
-            let issue = refused(&format!("screen_lock = none, {bucket} required"));
-            let rows = view_on(&EN, &issue, &device).rows.expect("rows");
-            assert_eq!(rows.required, english);
-            let rows = view_on(&CS, &issue, &device).rows.expect("rows");
-            assert_eq!(rows.required, czech);
+        for (required, english, czech) in cases {
+            assert_eq!(named(required, &EN), english);
+            assert_eq!(named(required, &CS), czech);
         }
         // A list that is not the two buckets up to 15 minutes keeps the list of the ranges.
-        let issue = refused("screen_lock = none, one of gt_15min, le_15min required");
-        let rows = view_on(&EN, &issue, &device).rows.expect("rows");
         assert_eq!(
-            rows.required,
-            "Required: one of locks after more than 15 min, locks after 6 to 15 min"
+            named(r#"["gt_15min", "le_15min"]"#, &EN),
+            "Required: one of locks after more than 15 min, locks after more than 5, up to 15 min"
+        );
+        // The short label of the bucket names its lower bound too.
+        assert_eq!(
+            crate::manifest::value_label("screen_lock", "le_15min", false),
+            "> 5, ≤ 15 min"
         );
     }
 
     #[test]
     fn a_cleared_log_never_reads_as_null() {
         let claim = claim_with(&[("log_cleared", ControlValue::Null)]);
-        let declared = samples::declared();
+        let manifest = samples::manifest();
         let device = Device {
             last_claim: Some(&claim),
             last_check: None,
-            declared: Some(&declared),
+            manifest: Some(&manifest),
         };
         let issue = refused("log_cleared = 2026-11-01T00:00:00Z, null required");
         for words in [&EN, &CS] {
@@ -1875,7 +1881,7 @@ mod tests {
     }
 
     #[test]
-    fn a_requirement_without_a_readable_form_shows_the_sentence_of_the_control() {
+    fn an_item_that_is_not_judged_shows_the_requirement_as_the_gateway_printed_it() {
         let claim = claim_with(&[("firewall", ControlValue::Text("on".into()))]);
         let device = Device {
             last_claim: Some(&claim),
@@ -1884,95 +1890,167 @@ mod tests {
         };
         let issue = refused("firewall = off, one of le_5min, le_15min required");
         let rows = view_on(&EN, &issue, &device).rows.expect("rows");
-        assert!(!rows.required.contains("le_"), "{}", rows.required);
-        assert_eq!(
-            rows.required,
-            format!(
-                "Required: {}",
-                crate::rejection::requirement_sentence(&EN, "firewall")
-            )
-        );
-        assert!(!rows.fixed, "a value of another kind does not pass");
+        assert_eq!(rows.required, "Required: one of le_5min, le_15min");
+        assert!(!rows.fixed, "an item with no manifest is not judged");
+    }
+
+    fn claim_with(results: &[(&str, ControlValue)]) -> ClaimEvidence {
+        let mut claim = samples::report_current_state().last_claim.expect("a claim");
+        claim.results = results
+            .iter()
+            .map(|(id, value)| ((*id).to_owned(), value.clone()))
+            .collect();
+        claim.sent_at = Some("2026-11-16T14:30:00Z".into());
+        claim
+    }
+
+    fn held(text: &str) -> Manifest {
+        Manifest::parse(text.as_bytes()).expect("a fictional manifest")
+    }
+
+    fn password_manifest(required: &str) -> String {
+        samples::manifest_text(&samples::manifest_control(
+            "password_min_length",
+            "{ integer = { min = 0, max = 2147483647 } }",
+            required,
+        ))
+    }
+
+    fn firewall_manifest(output: &str, required: &str) -> Manifest {
+        held(&samples::manifest_text(&samples::manifest_control(
+            "firewall", output, required,
+        )))
     }
 
     #[test]
-    fn the_core_reads_back_only_the_requirements_it_prints() {
-        use crate::rejection::{meets_requirement, parse_requirement};
-        let declared = samples::declared();
-        for (id, text) in [
-            ("password_min_length", ">= 10"),
-            ("antimalware_signature_age_days", "<= 3"),
-            ("firewall", "on"),
-            ("log_cleared", "null"),
-            ("disk_encryption", "one of full, none"),
-        ] {
-            let accepted = parse_requirement(&declared, id, text).expect(text);
-            assert_eq!(accepted.to_string(), text);
-        }
-        for (id, text) in [
-            ("disk_encryption", ""),
-            ("disk_encryption", "one of none, full"),
-            ("password_min_length", ">= ten"),
-            ("disk_encryption", "a b"),
-            ("password_min_length", "<= 99999999999"),
-            // A part that the manifest does not declare, and a control it does not list.
-            ("disk_encryption", "one of full, mostly"),
-            ("no_such_check", "on"),
-        ] {
-            assert_eq!(parse_requirement(&declared, id, text), None, "{text}");
-        }
-        let password = |value| {
-            meets_requirement(
-                &declared,
-                "password_min_length",
-                ">= 10",
-                &ControlValue::Integer(value),
-            )
+    fn a_value_that_holds_a_comma_stays_one_value_of_the_manifest() {
+        // The manifest declares the value "off, on". The gateway prints the list of its two
+        // requirements as "one of off, on, unknown", which reads as three values: the app reads
+        // the manifest, not that text.
+        let manifest = firewall_manifest(
+            r#"["on", "off", "unknown", "off, on"]"#,
+            r#"["off, on", "unknown"]"#,
+        );
+        let issue = refused("firewall = off, one of off, on, unknown required");
+        let fixed = |value: &str| {
+            let claim = claim_with(&[("firewall", ControlValue::Text(value.into()))]);
+            let device = Device {
+                last_claim: Some(&claim),
+                last_check: None,
+                manifest: Some(&manifest),
+            };
+            view_on(&EN, &issue, &device).rows.expect("rows").fixed
         };
-        assert_eq!(password(12), Some(true));
-        assert_eq!(password(4), Some(false));
-        assert_eq!(
-            meets_requirement(&declared, "log_cleared", "null", &ControlValue::Null),
-            Some(true)
-        );
-        assert_eq!(
-            meets_requirement(&declared, "log_cleared", "one of a b", &ControlValue::Null),
-            None
-        );
+        assert!(!fixed("on"));
+        assert!(fixed("off, on"));
     }
 
     #[test]
-    fn one_declared_value_that_reads_as_a_list_stays_one_value() {
-        use crate::rejection::{Declared, meets_requirement, parse_requirement};
-        let manifest = |extra: &str| {
-            Declared::read(&format!(
-                "[[control]]\nid = \"firewall\"\ncheck = \"builtin:firewall@1\"\noutput = [\"on\", \"off\", \"unknown\"{extra}]\n"
-            ))
+    fn a_manifest_that_writes_its_controls_inline_is_read_like_any_other() {
+        let manifest = held(&samples::manifest_text(
+            r#"control = [{ id = "firewall", check = "builtin:firewall@1", output = ["on", "off", "unknown"], required = { macos = "on", windows = "on", linux = "on" }, grace = "1d" }]
+"#,
+        ));
+        let claim = claim_with(&[("firewall", ControlValue::Text("on".into()))]);
+        let device = Device {
+            last_claim: Some(&claim),
+            last_check: None,
+            manifest: Some(&manifest),
         };
-        let on = ControlValue::Text("on".into());
-        // The manifest declares the whole text as one value: a device value of `on` does not meet it.
-        let one = manifest(", \"one of on, unknown\"");
-        let accepted =
-            parse_requirement(&one, "firewall", "one of on, unknown").expect("one value");
-        assert_eq!(accepted.to_string(), "one of on, unknown");
+        let rows = view_on(&EN, &refused("firewall = off, on required"), &device)
+            .rows
+            .expect("rows");
+        assert!(rows.fixed);
+        assert_eq!(rows.required, "Required: On");
+    }
+
+    #[test]
+    fn an_exact_time_requirement_is_judged_by_the_core() {
+        let manifest = held(&samples::manifest_text(&samples::manifest_control(
+            "log_cleared",
+            "{ timestamp = true, nullable = true }",
+            r#""2026-11-16T14:30:00Z""#,
+        )));
+        let issue = refused("log_cleared = 2026-11-01T00:00:00Z, 2026-11-16T14:30:00Z required");
+        let judged = |value: &str| {
+            let claim = claim_with(&[("log_cleared", ControlValue::Text(value.into()))]);
+            let device = Device {
+                last_claim: Some(&claim),
+                last_check: None,
+                manifest: Some(&manifest),
+            };
+            view_on(&EN, &issue, &device).rows.expect("rows")
+        };
         assert_eq!(
-            meets_requirement(&one, "firewall", "one of on, unknown", &on),
-            Some(false)
+            judged("2026-11-16T14:30:00Z").required,
+            "Required: 2026-11-16T14:30:00Z"
         );
+        assert!(judged("2026-11-16T14:30:00Z").fixed);
+        assert!(!judged("2026-11-01T00:00:00Z").fixed);
+        assert!(!judged("2026-11-16T14:30:01Z").fixed);
+    }
+
+    #[test]
+    fn the_manifest_counts_only_when_the_status_reports_agreement() {
+        let manifest = samples::manifest();
+        let check = check_of("2026-11-16T14:30:00Z", 12, true);
+        let issue = refused("password_min_length = 4, >= 10 required");
+        let status = samples::report_current_state();
+        // Signed and enforced agree: the manifest judges the item.
+        let rows = view_on(
+            &EN,
+            &issue,
+            &Device::of(&status, Some(&check), Some(&manifest)),
+        )
+        .rows
+        .expect("rows");
+        assert!(rows.fixed);
+        assert_eq!(rows.required, "Required: at least 10 characters needed");
+        // The enforced manifest is unknown or another one: the item is not judged and the
+        // requirement shows as the gateway printed it.
+        let mut unknown = samples::report_current_state();
+        unknown.manifest.as_mut().expect("evidence").enforced = None;
+        let mut other = samples::report_current_state();
+        other.manifest.as_mut().expect("evidence").enforced =
+            Some(open_pact_core::ManifestHash::of(b"another"));
+        let mut none = samples::report_current_state();
+        none.manifest = None;
+        for status in [&unknown, &other, &none] {
+            let device = Device::of(status, Some(&check), Some(&manifest));
+            assert!(device.manifest.is_none());
+            let rows = view_on(&EN, &issue, &device).rows.expect("rows");
+            assert!(!rows.fixed);
+            assert_eq!(rows.required, "Required: >= 10");
+            assert_eq!(
+                fixed_count(&EN, status, Some(&check), Some(&manifest), None),
+                0
+            );
+        }
+        // A manifest the core cannot read is no manifest.
+        assert_eq!(crate::rejection::held_manifest("not a manifest"), None);
+    }
+
+    #[test]
+    fn a_missing_result_is_judged_by_the_manifest_too() {
+        let manifest = samples::manifest();
+        let check = check_of("2026-11-16T14:30:00Z", 12, true);
+        let device = Device {
+            last_claim: None,
+            last_check: Some(&check),
+            manifest: Some(&manifest),
+        };
+        let rows = view_on(&EN, &missing("password_min_length"), &device)
+            .rows
+            .expect("rows");
+        assert!(rows.fixed);
+        assert_eq!(rows.required, "Required: at least 10 characters needed");
+    }
+
+    #[test]
+    fn the_czech_secure_boot_sentence_says_what_the_check_is_about() {
         assert_eq!(
-            meets_requirement(
-                &one,
-                "firewall",
-                "one of on, unknown",
-                &ControlValue::Text("one of on, unknown".into())
-            ),
-            Some(true)
-        );
-        // Without that declared value the same text is the list of two values.
-        let list = manifest("");
-        assert_eq!(
-            meets_requirement(&list, "firewall", "one of on, unknown", &on),
-            Some(true)
+            crate::rejection::requirement_sentence(&CS, "secure_boot"),
+            "Počítač při startu spouští jen důvěryhodný software"
         );
     }
 
@@ -1981,8 +2059,8 @@ mod tests {
         let status = samples::report_current_state();
         let check = samples::current_state_check();
         assert_eq!(status.issues.len(), 2);
-        let declared = samples::declared();
-        let fixed = fixed_count(&EN, &status, Some(&check), &declared, None);
+        let manifest = samples::manifest();
+        let fixed = fixed_count(&EN, &status, Some(&check), Some(&manifest), None);
         assert_eq!(fixed, 1, "the password item is fixed");
         assert_eq!(headline_fixed(&status, &EN, fixed).heading, "Fix 1 thing");
         assert_eq!(headline_fixed(&status, &CS, fixed).heading, "Opravte 1 věc");
@@ -1991,7 +2069,7 @@ mod tests {
         waiting
             .issues
             .retain(|issue| issue.message.contains("password_min_length"));
-        let fixed = fixed_count(&EN, &waiting, Some(&check), &declared, None);
+        let fixed = fixed_count(&EN, &waiting, Some(&check), Some(&manifest), None);
         let head = headline_fixed(&waiting, &EN, fixed);
         assert_eq!(head.heading, "Fixes wait for the company check");
         assert!(
@@ -2009,17 +2087,29 @@ mod tests {
     fn the_detail_under_the_headline_speaks_of_the_unfixed_items_only() {
         let status = samples::report_current_state();
         let check = samples::current_state_check();
-        let declared = samples::declared();
-        let fixed = fixed_count(&EN, &status, Some(&check), &declared, None);
+        let manifest = samples::manifest();
+        let fixed = fixed_count(&EN, &status, Some(&check), Some(&manifest), None);
         assert_eq!(fixed, 1);
         let one = headline_fixed(&status, &EN, fixed).detail;
         assert!(
-            one.ends_with("Fix the item below, then press Check now."),
+            one.ends_with("Fix the items not marked Fixed, then press Check now."),
             "{one}"
         );
-        assert!(!one.contains("items"), "{one}");
         let czech = headline_fixed(&status, &CS, fixed).detail;
-        assert!(czech.contains("Opravte položku níže"), "{czech}");
+        assert!(
+            czech.ends_with(
+                "Opravte položky bez označení Opraveno a pak stiskněte Zkontrolovat nyní."
+            ),
+            "{czech}"
+        );
+        // Two open items and one fixed item: the fixed one is listed too, so the line says which to fix.
+        let mut three = samples::report_current_state();
+        three.issues.push(refused("firewall = off, on required"));
+        let detail = headline_fixed(&three, &EN, 1).detail;
+        assert!(
+            detail.ends_with("Fix the items not marked Fixed, then press Check now."),
+            "{detail}"
+        );
         let two = headline(&status, &EN).detail;
         assert!(
             two.ends_with("Fix the items below, then press Check now."),
@@ -2031,10 +2121,10 @@ mod tests {
     fn a_fixed_item_drops_the_grace_that_ends_unless_fixed() {
         let status = samples::report_current_state();
         let check = check_of("2026-11-16T14:30:00Z", 12, true);
-        let none = Declared::none();
-        let device = Device::of(&status, Some(&check), &none);
+        let manifest = samples::manifest();
+        let device = Device::of(&status, Some(&check), Some(&manifest));
         let warning = refused("password_min_length = 4, >= 10 required, access ends in 19h");
-        let open = view_on(&EN, &warning, &Device::of(&status, None, &none));
+        let open = view_on(&EN, &warning, &Device::of(&status, None, Some(&manifest)));
         assert!(
             open.note
                 .as_deref()

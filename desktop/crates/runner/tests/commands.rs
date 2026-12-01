@@ -137,7 +137,7 @@ fn requirements_read_as_words() {
     let multiple = Requirement::Values(vec!["le_5min".into(), "le_15min".into()]);
     assert_eq!(
         manifest::requirement_text(control("screen_lock"), &multiple),
-        "≤ 5 min or ≤ 15 min"
+        "≤ 5 min or > 5, ≤ 15 min"
     );
     assert_eq!(
         manifest::value_label("screen_lock", "le_5min", true),

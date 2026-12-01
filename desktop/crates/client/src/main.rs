@@ -12,7 +12,7 @@ use open_pact_client::{
     AcceptPreview, ApprovedSetup, ClaimReport, JoinChoices, JoinPreview, JoinStep, Session,
     StepState, UninstallPlan, WAITING_FOR_JOB, status::Report,
 };
-use open_pact_core::{DeviceStatus, Schedule};
+use open_pact_core::{DeviceStatus, Manifest, Schedule};
 use runner::{
     Runner,
     client::{self, RemovalNote},
@@ -20,7 +20,7 @@ use runner::{
     engine::{self, Engine, Opened, Progress, Reply, owns_progress},
     lang::{self, Lang},
     ownership::{self, OtherCopy},
-    rejection::{Declared, requirement_label, result_value},
+    rejection::{held_manifest, requirement_label, result_value},
     status_text::*,
     text::*,
     update::{self, Platform, UpdateState},
@@ -430,7 +430,8 @@ struct AppView {
     last_check: Option<ClaimReport>,
     /// The values that the manifest of this device declares for its controls. The status screen
     /// reads the requirement of an enumerated item only against them.
-    declared: Declared,
+    /// The manifest this device holds, read by the core. The status screen judges its items by it.
+    manifest: Option<Manifest>,
     /// The step events of the call in flight, such as the wait for the scheduled job.
     steps: Vec<JoinStep>,
     /// Command line tools on PATH that this app did not install, and the output of the removal.
@@ -497,7 +498,7 @@ impl AppView {
             terminal: false,
             all_controls: false,
             last_check: None,
-            declared: Declared::none(),
+            manifest: None,
             steps: Vec::new(),
             others: Vec::new(),
             active: None,
@@ -993,7 +994,7 @@ impl AppView {
     }
 
     fn show_status(&mut self, status: Report) {
-        self.declared = declared_values(&self.installed);
+        self.manifest = held_manifest_of(&self.installed);
         self.system_job = status.schedule.system_job;
         self.system_pending = status.schedule.system_job_pending;
         self.system_route = job_install(&status.schedule) == JobInstall::System;
@@ -1424,7 +1425,7 @@ impl AppView {
                     w,
                     &status,
                     self.last_check.as_ref(),
-                    &self.declared,
+                    self.manifest.as_ref(),
                     self.clock.as_deref(),
                 );
                 let head = headline_fixed(&status, w, fixed);
@@ -1467,7 +1468,8 @@ impl AppView {
                     );
                 }
                 if !status.issues.is_empty() {
-                    let device = Device::of(&status, self.last_check.as_ref(), &self.declared);
+                    let device =
+                        Device::of(&status, self.last_check.as_ref(), self.manifest.as_ref());
                     view = view.child(div().flex().flex_col().children(
                         status.issues.iter().enumerate().map(|(i, issue)| {
                             let shown = issue_view_local(
@@ -2346,13 +2348,13 @@ async fn preview_of(session: &Session, invitation: &str) -> Result<Outcome, Stri
         .map_err(|e| format!("{e:#}"))
 }
 
-/// What the manifest of this device declares for its controls. A manifest that cannot be read
-/// declares nothing, and the status screen then leaves enumerated items unjudged.
-fn declared_values(installed: &Path) -> Declared {
+/// The manifest of this device, read by the core. A manifest that cannot be read is none, and the
+/// status screen then judges no item.
+fn held_manifest_of(installed: &Path) -> Option<Manifest> {
     engine::session(installed)
         .ok()
         .and_then(|session| std::fs::read_to_string(session.home().join("manifest.toml")).ok())
-        .map_or_else(Declared::none, |text| Declared::read(&text))
+        .and_then(|text| held_manifest(&text))
 }
 
 async fn status_of(session: &Session) -> Result<Report, String> {
@@ -2894,7 +2896,7 @@ fn snapshots(output: PathBuf) {
                     }
                     if name.starts_with("client-m-current-state") {
                         app.last_check = Some(samples::current_state_check());
-                        app.declared = samples::declared();
+                        app.manifest = Some(samples::manifest());
                     }
                     if name.starts_with("client-8-denied") {
                         app.last_check = Some(samples::denied_check());

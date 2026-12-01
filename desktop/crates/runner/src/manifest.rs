@@ -610,10 +610,10 @@ impl Form {
 pub fn value_label(check: &str, value: &str, long: bool) -> String {
     let word = match (check, value) {
         ("screen_lock", "le_5min") if long => "Locks within 5 min",
-        ("screen_lock", "le_15min") if long => "Locks after 6 to 15 min",
+        ("screen_lock", "le_15min") if long => "Locks after more than 5, up to 15 min",
         ("screen_lock", "gt_15min") if long => "Locks after more than 15 min",
         ("screen_lock", "le_5min") => "≤ 5 min",
-        ("screen_lock", "le_15min") => "≤ 15 min",
+        ("screen_lock", "le_15min") => "> 5, ≤ 15 min",
         ("screen_lock", "gt_15min") => "> 15 min",
         ("screen_lock", "none") => "Never locks",
         ("preboot_auth", "user_secret") => "User secret",

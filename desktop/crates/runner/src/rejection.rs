@@ -1,11 +1,12 @@
 //! The reasons the company gave for not accepting a check, as rows of plain words. The reasons are
-//! the gateway's text, written by the `Reason` Display of the core. No UI code lives here.
+//! the gateway's text, written by the `Reason` Display of the core. What a manifest requires is
+//! never read out of that text: it comes from the manifest, through the core. No UI code lives here.
 
-use crate::manifest::{Form, Output, builtin, value_label};
+use crate::manifest::{builtin, value_label};
 use crate::status_text::access_deadline;
 use crate::text::{Tone, humanize};
 use crate::words::{Words, translate};
-use open_pact_core::{Accepted, AcceptedValues, ControlValue, Maximum, Minimum};
+use open_pact_core::{Accepted, AcceptedValues, ControlValue, Manifest, Os, control_compliance};
 use std::collections::BTreeMap;
 use time::{Duration, OffsetDateTime};
 
@@ -236,93 +237,39 @@ pub fn result_value(w: &Words, id: &str, value: &str) -> String {
     }
 }
 
-/// The values that a manifest declares as the output of each control, by control id: the values of
-/// an enumerated output, the extra values of a number or time output, and `null` when a time
-/// output may be null. A requirement text names such values, so the text is read only against them.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Declared(BTreeMap<String, Vec<String>>);
-
-impl Declared {
-    /// A manifest that declares nothing.
-    pub const fn none() -> Self {
-        Self(BTreeMap::new())
-    }
-
-    /// The declared values of the controls of a manifest text. A text that does not parse declares
-    /// nothing.
-    pub fn read(manifest: &str) -> Self {
-        let Ok(form) = Form::parse(manifest) else {
-            return Self::default();
-        };
-        Self(
-            form.controls
-                .into_iter()
-                .filter_map(|control| {
-                    let values = match control.output {
-                        Output::Choices(values) | Output::Integer { values, .. } => values,
-                        Output::Timestamp {
-                            nullable,
-                            mut values,
-                        } => {
-                            if nullable {
-                                values.push("null".into());
-                            }
-                            values
-                        }
-                        Output::Unreadable => return None,
-                    };
-                    Some((control.id, values))
-                })
-                .collect(),
-        )
-    }
-
-    fn values(&self, id: &str) -> Option<&[String]> {
-        self.0.get(id).map(Vec::as_slice)
-    }
+/// The manifest the app holds, read by the core. `None` for a text the core does not accept.
+pub fn held_manifest(text: &str) -> Option<Manifest> {
+    Manifest::parse(text.as_bytes()).ok()
 }
 
-/// The requirement text of a gateway answer for control `id`, such as ">= 10", "le_5min" or
-/// "one of full, none", read back as the core type that the evaluation uses. The core prints one
-/// value as itself and several as "one of a, b", so a value text is read only against the values
-/// that the manifest declares for the control: a text that is one declared value is that single
-/// value, even when it reads as a list; otherwise every part of the list must be a declared value.
-/// Text that the core does not print for a requirement, and any value text of a control with no
-/// declared values, reads as `None`.
-pub fn parse_requirement(declared: &Declared, id: &str, text: &str) -> Option<Accepted> {
-    let values = declared.values(id);
-    let listed = |value: &str| values.is_some_and(|all| all.iter().any(|one| one == value));
-    let accepted = if listed(text) {
-        Accepted::Values(AcceptedValues([text.to_owned()].into()))
-    } else if let Some(limit) = text.strip_prefix("<= ") {
-        Accepted::Max(Maximum {
-            max: limit.parse().ok()?,
-        })
-    } else if let Some(limit) = text.strip_prefix(">= ") {
-        Accepted::Min(Minimum {
-            min: limit.parse().ok()?,
-        })
+/// The operating system of this computer, as the manifest names it.
+pub const fn this_os() -> Option<Os> {
+    if cfg!(target_os = "macos") {
+        Some(Os::Macos)
+    } else if cfg!(target_os = "windows") {
+        Some(Os::Windows)
+    } else if cfg!(target_os = "linux") {
+        Some(Os::Linux)
     } else {
-        let parts: Vec<&str> = text.strip_prefix("one of ")?.split(", ").collect();
-        if !parts.iter().all(|part| listed(part)) {
-            return None;
-        }
-        Accepted::Values(AcceptedValues(
-            parts.into_iter().map(str::to_owned).collect(),
-        ))
-    };
-    (accepted.to_string() == text).then_some(accepted)
+        None
+    }
 }
 
-/// Whether a value meets a requirement text, by the evaluation of the core. `None` when the text
-/// is not a requirement that `parse_requirement` reads.
-pub fn meets_requirement(
-    declared: &Declared,
+/// What the manifest requires of control `id` on `os`, and whether `value` meets it. Both come
+/// from the core: the requirement is the one the manifest declares, and the verdict is the
+/// evaluation of the core. `None` when the manifest has no requirement for the control on that OS.
+pub fn judge(
+    manifest: &Manifest,
+    os: Os,
     id: &str,
-    required: &str,
     value: &ControlValue,
-) -> Option<bool> {
-    parse_requirement(declared, id, required).map(|accepted| accepted.contains(value))
+) -> Option<(Accepted, bool)> {
+    let required = manifest.body().control(id)?.required.get(&os)?.clone();
+    let results = BTreeMap::from([(id.to_owned(), value.clone())]);
+    let met = control_compliance(manifest, os, &results)
+        .get(id)
+        .copied()?;
+    Some((required, met))
 }
 
 /// The catalog's readable name of an enumerated value, such as "Locks within 15 min" for
@@ -360,14 +307,14 @@ pub fn requirement_sentence(w: &Words, id: &str) -> String {
 /// What a manifest requires of a control as one short phrase for a row of its own, such as
 /// "at least 10 characters" or "Locks within 15 min". The same phrase in both languages. A
 /// requirement with no readable form reads as the sentence of the control.
-pub fn requirement_text(w: &Words, id: &str, required: &str, declared: &Declared) -> String {
-    if required == "le_5min" {
-        return w.issue.five_minutes_or_less.into();
-    }
-    match parse_requirement(declared, id, required) {
-        Some(Accepted::Max(limit)) => limit_text(w, id, w.check.at_most, i64::from(limit.max)),
-        Some(Accepted::Min(limit)) => limit_text(w, id, w.check.at_least, i64::from(limit.min)),
-        Some(Accepted::Values(values)) => {
+pub fn requirement_text(w: &Words, id: &str, required: &Accepted) -> String {
+    match required {
+        Accepted::Max(limit) => limit_text(w, id, w.check.at_most, i64::from(limit.max)),
+        Accepted::Min(limit) => limit_text(w, id, w.check.at_least, i64::from(limit.min)),
+        Accepted::Values(values) => {
+            if values.0.len() == 1 && values.0.contains("le_5min") {
+                return w.issue.five_minutes_or_less.into();
+            }
             let names: Option<Vec<String>> = values
                 .0
                 .iter()
@@ -376,14 +323,13 @@ pub fn requirement_text(w: &Words, id: &str, required: &str, declared: &Declared
             match names.as_deref() {
                 Some([one]) => one.clone(),
                 // Both buckets up to 15 minutes read as one range.
-                Some(_) if id == "screen_lock" && is_lock_within_15(&values) => {
+                Some(_) if id == "screen_lock" && is_lock_within_15(values) => {
                     translate(w.check.values, "Locks within 15 min")
                 }
                 Some(many) => (w.check.one_of)(&many.join(", ").to_lowercase()),
                 None => requirement_sentence(w, id),
             }
         }
-        None => requirement_sentence(w, id),
     }
 }
 
