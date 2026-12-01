@@ -117,7 +117,7 @@ $global:LASTEXITCODE = $null
 if ($LASTEXITCODE -ne 0) { throw 'schedule on failed. Fix the error, then run this command again.' }
 ```
 
-The SYSTEM job reads the repositories below that profile. Without `--user-home`, the client uses the profile that the existing SYSTEM task of this home names. It uses that profile only when the machine client owns the task and the profile is valid. When the machine client owns the task but the profile is not valid, it uses the registered profile of the account that runs the elevated prompt. A task that another program owns blocks the install. The client fails when it finds no profile.
+The SYSTEM job uses that profile for its `~` paths. Without `--user-home`, the client uses the profile that the existing SYSTEM task of this home names. It uses that profile only when the machine client owns the task and the profile is valid. When the machine client owns the task but the profile is not valid, it uses the registered profile of the account that runs the elevated prompt. A task that another program owns blocks the install. The client fails when it finds no profile.
 
 An upgrade of the package needs no new command. At its next wake, the SYSTEM job runs the new client file. When the new client writes the task differently, that wake rewrites the task of its home once, in place, with the same program, home and profile. The job log of the home shows the line `The SYSTEM job ran an older definition. This client rewrote it.`
 

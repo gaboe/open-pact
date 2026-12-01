@@ -72,7 +72,7 @@ unverified until `windows_tpm_roundtrip` runs on a TPM machine.
 
 ## Schedule support
 
-The SYSTEM task is available only on Windows. It reads the selected user's absolute `--home` path and stores its job state under `%ProgramData%`. The job runs with `--system --user-home <profile>`, so the repository folders of `device.json` and `~` expand against the selected user's profile. It runs the machine client that the package installs in `%ProgramFiles%\open-pact-client`. Nothing is copied. The installer rejects a Windows home path that contains `%`.
+The SYSTEM task is available only on Windows. It reads the selected user's absolute `--home` path and stores its job state under `%ProgramData%`. The job runs with `--system --user-home <profile>`, so its `~` paths expand against the selected user's profile. It runs the machine client that the package installs in `%ProgramFiles%\open-pact-client`. Nothing is copied. The installer rejects a Windows home path that contains `%`.
 
 ## Log-clearing output
 

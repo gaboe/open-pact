@@ -1368,6 +1368,12 @@ impl ManifestBody {
     }
 
     fn validate(&self) -> Result<(), String> {
+        // Checks the client no longer runs. A manifest that still names one is refused, with or
+        // without a remotes key, so the gateway never publishes it.
+        const REMOVED_CHECKS: &[&str] = &[
+            "builtin:managed_repos_outside@1",
+            "builtin:managed_repos_total@1",
+        ];
         let missing: Vec<String> = Metadata::MANDATORY
             .iter()
             .filter(|m| !self.discloses(**m))
@@ -1393,6 +1399,9 @@ impl ManifestBody {
             }
             if !c.check.starts_with("builtin:") {
                 return Err(format!("{}: check must be builtin:<name>@<version>", c.id));
+            }
+            if REMOVED_CHECKS.contains(&c.check.as_str()) {
+                return Err(format!("{}: check {} was removed", c.id, c.check));
             }
             if !c.output.validate() {
                 return Err(format!(

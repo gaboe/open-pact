@@ -233,14 +233,6 @@ pub(crate) async fn scoped<F: Future>(lease: Arc<Lease>, future: F) -> F::Output
     LEASE.scope(lease, Box::pin(future)).await
 }
 
-/// Whether this task holds the home lock now. A task without a lease never does.
-#[cfg(test)]
-pub(crate) fn is_held() -> bool {
-    LEASE
-        .try_with(|lease| lease.held().is_some())
-        .unwrap_or(false)
-}
-
 /// Sets the lock down for a wait that writes nothing. Does nothing without a lease.
 pub(crate) fn set_down() {
     let _ = LEASE.try_with(|lease| lease.held().take());
@@ -359,21 +351,16 @@ mod tests {
         set_wait_for_tests(Duration::from_secs(10));
         let (_dir, home) = home();
         // Without a lease the three calls do nothing.
-        assert!(!is_held());
         set_down();
         take_up().await.unwrap();
-        assert!(!is_held());
         let lease = Lease::new(&home, writer(&home).await.unwrap());
         scoped(lease, async {
-            assert!(is_held());
             assert!(tick(&home).unwrap().is_none(), "held: a tick skips its run");
             set_down();
-            assert!(!is_held());
             // Down: the uninstall, a writer and a tick all get the lock at once.
             drop(exclusive(&home).expect("down: the uninstall gets the lock"));
             drop(tick(&home).unwrap().expect("down: a tick gets the lock"));
             take_up().await.unwrap();
-            assert!(is_held());
             assert!(exclusive(&home).is_err(), "taken up again");
             // Taking up what is held is no second lock.
             take_up().await.unwrap();

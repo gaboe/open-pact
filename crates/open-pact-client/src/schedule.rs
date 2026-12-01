@@ -2006,7 +2006,6 @@ pub(crate) async fn tick(
     };
     let config = DeviceConfig::load_or_migrate(home, false)?;
     let manifest = home.signed_manifest()?;
-    // `accept` can replace the signed policy during the unlocked scan.
     if !authorization.owner_consented
         || authorization.owner_consented != config.auto_send
         || &authorization.manifest_hash != manifest.hash()
@@ -2808,7 +2807,7 @@ fn choose_profile(
         return Ok(task.to_path_buf());
     }
     let profile = own.context(
-        "Windows lists no profile for this account; a SYSTEM job needs the profile whose repositories it scans. Pass --user-home",
+        "Windows lists no profile for this account; a SYSTEM job needs the profile for its `~` paths. Pass --user-home",
     )?;
     crate::machine::validate_user_home(&profile)
         .context("the profile of this account is not usable. Pass --user-home")
@@ -2928,7 +2927,7 @@ fn not_ours_text(
 /// real run, `choose_profile`, and then says that the task blocks the install. It changes nothing.
 fn preview_blocked_install(user_home: Option<&Path>) -> Result<()> {
     let profile = choose_profile(user_home, None, crate::machine::default_user_home())?;
-    println!("The job scans {}.", profile.display());
+    println!("The job uses the profile {}.", profile.display());
     println!(
         "schedule: blocked. A SYSTEM task that is not the machine client's exists. Remove it first."
     );
@@ -3192,7 +3191,7 @@ async fn change_job_approved(
         ..
     }) = &desired
     {
-        println!("The job scans {}.", profile.display());
+        println!("The job uses the profile {}.", profile.display());
     }
     let _lock = if dry_run || !home_exists {
         None
@@ -10503,20 +10502,13 @@ Write-Output 'refused'
     }
 
     #[tokio::test]
-    async fn the_scan_runs_before_the_claim_lock_and_the_gateway_part_needs_it() {
+    async fn the_gateway_part_waits_for_the_claim_lock() {
         let dir = tempfile::tempdir().unwrap();
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let probe = listener.local_addr().unwrap().to_string();
         let home = enrolled_home_with_schedule(dir.path(), Some(&vpn_table(&probe)));
         agree(&home);
         let _gateway = unreachable_gateway(&home);
-        let repo = dir.path().join("work/app");
-        std::fs::create_dir_all(repo.join(".git")).unwrap();
-        std::fs::write(
-            repo.join(".git/config"),
-            "[remote \"origin\"]\n url = git@github.com:example-org/app.git\n",
-        )
-        .unwrap();
         let schedule = home
             .signed_manifest()
             .unwrap()
