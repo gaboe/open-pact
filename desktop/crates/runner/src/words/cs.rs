@@ -754,7 +754,7 @@ fn clause(clause: &Clause) -> String {
             check_minutes,
             send_minutes,
         } => format!(
-            "ve firemní VPN ({}) kontroluje {}; po připojení vždy provede kontrolu a odešle výsledek hned, ledaže firma odpověděla před méně než {} min; odesílá také, když se výsledek zhorší nebo když pravidlo, které nevyhovovalo, znovu vyhovuje, a nejméně {}",
+            "ve firemní VPN ({}) kontroluje {}; když zjistí připojení, provede kontrolu a odešle výsledek hned, ledaže firma odpověděla před méně než {} min; odesílá také, když se výsledek zhorší nebo když pravidlo, které nevyhovovalo, znovu vyhovuje, a nejméně {}",
             probe(place),
             every(*check_minutes),
             CONNECT_WAIT_MINUTES,

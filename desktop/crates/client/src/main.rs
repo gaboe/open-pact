@@ -3086,7 +3086,7 @@ mod tests {
         assert!(!czech.contains("every"), "{czech}");
         let czech_after = change_text(&CS, &change.id, after);
         assert!(
-            czech_after.contains("po připojení vždy provede kontrolu a odešle výsledek hned"),
+            czech_after.contains("když zjistí připojení, provede kontrolu a odešle výsledek hned"),
             "{czech_after}"
         );
         assert!(
