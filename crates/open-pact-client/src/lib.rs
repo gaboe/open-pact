@@ -1779,6 +1779,7 @@ fn join_plan(inputs: &PlanInputs<'_>) -> Result<Vec<JoinAction>> {
     let choices = approval_choices(
         &join_approval(manifest, *os, *elevated, current, *auto_send, stop.as_ref()),
         manifest,
+        current.owner_chose_off,
     );
     let rest = after_approval_actions(home, manifest, *os, &choices)?;
     if *finishes {
@@ -1817,8 +1818,14 @@ fn join_approval(
 }
 
 /// The choices step 5 makes from what the owner approved.
-fn approval_choices(approval: &device_config::JoinApproval, manifest: &Manifest) -> SetupChoices {
-    let auto_send = approval.auto_send && manifest.body().schedule.is_some();
+/// Sending turns on only when the approval said on and the owner has not said off since: a
+/// `schedule off` that ran while the join waited wins.
+fn approval_choices(
+    approval: &device_config::JoinApproval,
+    manifest: &Manifest,
+    owner_chose_off: bool,
+) -> SetupChoices {
+    let auto_send = approval.auto_send && manifest.body().schedule.is_some() && !owner_chose_off;
     SetupChoices {
         auto_send,
         run_as: approval.run_as,
@@ -2018,14 +2025,8 @@ async fn apply_setup(home: &Home, choices: SetupChoices, executable: &Path) -> R
         }
         // A SYSTEM job needs the machine client, which can be missing. `run_as` changes only when
         // the job is installed, so an active user job keeps running while the owner fixes it.
-        // The owner's no is recorded only against a manifest that defines a schedule: without
-        // one, sending is off for no choice of the owner's.
-        if home
-            .signed_manifest()
-            .is_ok_and(|manifest| manifest.body().schedule.is_some())
-        {
-            config.owner_chose_off = !choices.auto_send;
-        }
+        // `owner_chose_off` is not written here: only an explicit action of the owner writes it
+        // (the join flag, `schedule off`, `schedule on`), never the effective choice of this step.
         let system = choices.auto_send && choices.run_as == device_config::RunAs::System;
         config.system_job_pending = system;
         if !system {
@@ -2055,6 +2056,7 @@ async fn apply_setup(home: &Home, choices: SetupChoices, executable: &Path) -> R
     let _claim_lock = claim::lock(home).await?;
     let mut config = device_config::DeviceConfig::load_or_migrate(home, true)?;
     config.setup_answered = true;
+    config.join_unfinished = false;
     if !choices.auto_send {
         // The job is gone or was never there: the flag says so too.
         config.auto_send = false;
@@ -2106,7 +2108,8 @@ fn interactive_answers() -> json_out::Answers {
 /// the job from the registration now, and the owner approves that list again.
 fn setup_choices(context: &SetupContext) -> (SetupChoices, bool) {
     if let Some(approval) = &context.current.join_approval {
-        let mut choices = approval_choices(approval, &context.manifest);
+        let mut choices =
+            approval_choices(approval, &context.manifest, context.current.owner_chose_off);
         let same_manifest = approval.manifest.as_ref() == Some(context.manifest.hash());
         // A job that is gone since the owner approved stopping it is a step done: a run that
         // stopped it and ended before it saved `setup_answered` resumes without asking again.
@@ -2394,12 +2397,12 @@ async fn setup_device(home: &Home, insecure_dev: bool, executable: &Path) -> Res
     if !approved {
         // The owner confirmed this list now. Keep it before the first write of step 5, so that a
         // step that fails is done again from this list, not from a question.
+        // A join that stored no approval has no flag on record yet: its flag is the owner's word.
         let owner_chose_off = context
-            .manifest
-            .body()
-            .schedule
-            .is_some()
-            .then_some(!choices.auto_send);
+            .current
+            .join_approval
+            .is_none()
+            .then(owner_flag_says_off);
         save_join_approval(
             home,
             approval_of(&context.manifest, &choices),
@@ -4010,6 +4013,15 @@ fn answered_join_approval(
     ))
 }
 
+/// The join flag as given (`--auto-send off`, an unchecked box), whatever the manifest defines.
+fn owner_flag_says_off() -> bool {
+    !if json_out::active() {
+        json_out::answers().unwrap_or_default().auto_send
+    } else {
+        interactive_answers().auto_send
+    }
+}
+
 /// Keeps what the owner approved when they signed, so that a join that waits for IT and resumes
 /// later does exactly that.
 async fn save_join_approval(
@@ -4020,6 +4032,7 @@ async fn save_join_approval(
     let _claim_lock = claim::lock(home).await?;
     let mut config = device_config::DeviceConfig::load_or_migrate(home, true)?;
     config.join_approval = Some(approval);
+    config.join_unfinished = true;
     // The owner's no is kept with the first stored choice, so an `accept` that runs before the
     // join finishes cannot turn sending on against it.
     if let Some(off) = owner_chose_off {
@@ -4352,11 +4365,7 @@ async fn join(
         },
     };
     // The flag as given, whatever the manifest defines: a manifest without a schedule can get one.
-    let owner_chose_off = !if json_out::active() {
-        json_out::answers().unwrap_or_default().auto_send
-    } else {
-        interactive_answers().auto_send
-    };
+    let owner_chose_off = owner_flag_says_off();
     keep_enrolment(home, approval, owner_chose_off, &enrolment).await?;
     let client_home = std::path::absolute(&home.0).unwrap_or_else(|_| home.0.clone());
     println!("  Signed       {}  (the manifest above)", manifest.hash());
@@ -5144,14 +5153,13 @@ fn sending_turns_on(home: &Home, new: &Manifest) -> bool {
 }
 
 /// The one rule: a schedule is defined, sending is off, the owner did not choose off, and no join
-/// is unfinished. A join that waits for IT or has a SYSTEM job pending finishes those by itself.
+/// is unfinished (`join_unfinished`, which only step 5 clears). A join that waits for IT or has a SYSTEM job pending finishes those by itself.
 fn accept_turns_sending_on(config: &device_config::DeviceConfig, schedule_defined: bool) -> bool {
-    let join_unfinished = config.join_approval.is_some() && !config.setup_answered;
     schedule_defined
         && !config.auto_send
         && !config.owner_chose_off
         && !config.system_job_pending
-        && !join_unfinished
+        && !config.join_unfinished
 }
 
 /// Turns sending on when `sending_turns_on` says so. A failure is printed with the command to
@@ -9540,6 +9548,7 @@ grace = "1d"
             _legacy_folders: Default::default(),
         });
         config.setup_answered = false;
+        config.join_unfinished = true;
     }
 
     #[tokio::test]
@@ -9754,7 +9763,51 @@ grace = "1d"
     }
 
     #[tokio::test]
-    async fn a_join_that_turns_sending_off_keeps_it_off_across_accept() {
+    async fn a_schedule_off_that_ran_while_the_join_waited_wins_at_step_5() {
+        let fixture = claim_fixture().await;
+        let _jobs = schedule::FakeJobs::always(schedule::fake_no_job());
+        // The join stored "sending on" when the owner signed. Then `schedule off` ran.
+        save_approval(&fixture.home, true);
+        let mut config = DeviceConfig::load(&fixture.home).unwrap();
+        config.join_unfinished = true;
+        config.owner_chose_off = true;
+        config.save(&fixture.home).unwrap();
+        let code = step_5_with(&fixture, json_out::Answers::default())
+            .await
+            .unwrap();
+        assert_eq!(code, ExitCode::SUCCESS);
+        let saved = DeviceConfig::load(&fixture.home).unwrap();
+        assert!(saved.setup_answered && !saved.join_unfinished);
+        assert!(
+            !saved.auto_send && saved.owner_chose_off,
+            "no job, and the owner's off stays"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_join_that_ends_early_keeps_the_job_to_itself_until_step_5_finishes() {
+        let company = Company::new();
+        let dir = tempfile::tempdir().unwrap();
+        let home = enrolled_home_with(dir.path(), "", &company, &always_schedule());
+        let approval = device_config::JoinApproval {
+            manifest: None,
+            auto_send: true,
+            run_as: device_config::RunAs::System,
+            stops_job: None,
+            _legacy_folders: Default::default(),
+        };
+        save_join_approval(&home, approval, Some(false))
+            .await
+            .unwrap();
+        // `PlanChanged` drops the approval and nothing else.
+        forget_join_approval(&home).await.unwrap();
+        let config = device_config::DeviceConfig::load(&home).unwrap();
+        assert!(config.join_approval.is_none() && config.join_unfinished);
+        assert!(!sending_turns_on(&home, &home.signed_manifest().unwrap()));
+    }
+
+    #[tokio::test]
+    async fn step_5_with_sending_off_records_no_choice_of_the_owner() {
         let company = Company::new();
         let dir = tempfile::tempdir().unwrap();
         let home = enrolled_home_with(dir.path(), "", &company, &always_schedule());
@@ -9765,7 +9818,15 @@ grace = "1d"
             stop: None,
         };
         let _ = apply_setup(&home, choices, &std::env::current_exe().unwrap()).await;
-        assert_eq!(sending_saved(&home), (false, true));
+        assert_eq!(
+            sending_saved(&home),
+            (false, false),
+            "the effective choice of step 5 is no word of the owner"
+        );
+        // `schedule off` is the owner's word.
+        let mut config = device_config::DeviceConfig::load(&home).unwrap();
+        config.owner_chose_off = true;
+        config.save(&home).unwrap();
         assert!(!sending_turns_on(&home, &home.signed_manifest().unwrap()));
         let choices = SetupChoices {
             auto_send: true,
@@ -12765,7 +12826,7 @@ grace = "1d"
             None,
         );
         assert!(!approval.auto_send);
-        assert!(!approval_choices(&approval, &manifest).auto_send);
+        assert!(!approval_choices(&approval, &manifest, false).auto_send);
     }
 
     #[tokio::test]

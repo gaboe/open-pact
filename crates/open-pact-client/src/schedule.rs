@@ -1231,6 +1231,22 @@ fn refuse_real_launch_agent(path: &Path) {
 #[cfg(not(test))]
 fn refuse_real_launch_agent(_: &Path) {}
 
+/// Whether launchd has the job loaded (`launchctl print`). A test never reads the real launchd:
+/// the callers skip this read in a test, and it panics if one reaches it.
+#[cfg_attr(test, allow(dead_code))]
+fn launchctl_loaded(target: &str) -> Result<bool> {
+    #[cfg(test)]
+    {
+        panic!("a test reached the real `launchctl print {target}`: use FakeJobs");
+    }
+    #[cfg(not(test))]
+    Ok(std::process::Command::new("launchctl")
+        .args(["print", target])
+        .output()?
+        .status
+        .success())
+}
+
 fn register(job: &Job, action: RegistrationAction) -> Result<()> {
     match crate::current_os()? {
         open_pact_core::Os::Macos => {
@@ -1240,11 +1256,10 @@ fn register(job: &Job, action: RegistrationAction) -> Result<()> {
             refuse_real_launch_agent(&path);
             let domain = launch_domain()?;
             let target = format!("{domain}/{}", job.id);
-            let loaded = std::process::Command::new("launchctl")
-                .args(["print", &target])
-                .output()?
-                .status
-                .success();
+            #[cfg(test)]
+            let loaded = false;
+            #[cfg(not(test))]
+            let loaded = launchctl_loaded(&target)?;
             if loaded {
                 execute("launchctl", &["bootout", &target])?;
             }
@@ -1339,6 +1354,16 @@ pub(crate) fn powershell_literal(value: &str) -> String {
 }
 
 pub(crate) fn windows_powershell(script: &str) -> Result<String> {
+    #[cfg(test)]
+    {
+        panic!("a test reached the real PowerShell: use FakeJobs ({script:.40})");
+    }
+    #[cfg(not(test))]
+    windows_powershell_real(script)
+}
+
+#[cfg_attr(test, allow(dead_code))]
+fn windows_powershell_real(script: &str) -> Result<String> {
     let script =
         format!("[Console]::OutputEncoding = New-Object Text.UTF8Encoding($false);\n{script}");
     let mut command = std::process::Command::new(crate::machine::system_powershell());
@@ -2693,11 +2718,15 @@ fn observe(
                 .join(format!("{}.plist", job.id));
             let stored = read_text_if_exists(&path)?;
             let target = format!("{}/{}", launch_domain()?, job.id);
-            let loaded = std::process::Command::new("launchctl")
-                .args(["print", &target])
-                .output()?
-                .status
-                .success();
+            // A test never reads the real launchd: no job is loaded, and the fake list of
+            // `installed_jobs` is what a test says the OS holds.
+            #[cfg(test)]
+            let loaded = {
+                let _ = &target;
+                false
+            };
+            #[cfg(not(test))]
+            let loaded = launchctl_loaded(&target)?;
             Observed {
                 exists: stored.is_some() || loaded,
                 matches: stored.as_deref() == Some(job.plist().as_str()) && loaded,

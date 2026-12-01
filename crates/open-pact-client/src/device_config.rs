@@ -77,6 +77,11 @@ pub(crate) struct DeviceConfig {
     /// signed manifest is not the one that the approval is for.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) join_approval: Option<JoinApproval>,
+    /// A join stored its approval and step 5 has not finished. Only step 5 clears it: a join that
+    /// ends early (`PlanChanged`, a failed install, a refusal) leaves it set, so `accept` leaves
+    /// the job to the join even when the approval itself was dropped.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) join_unfinished: bool,
     /// A claim of this device was accepted and its log checkpoint passed the verification. The
     /// first send (step 6) is done and asks nothing more. It is set under the claim lock, after the
     /// check, so a send that was cut off before the check never sets it. A file without it reads
