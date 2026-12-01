@@ -520,7 +520,7 @@ fn job_state_home(home: &Home, run_as: RunAs, _executable: &Path) -> Result<Home
     match run_as {
         RunAs::User => Ok(absolute),
         RunAs::System if crate::current_os()? == open_pact_core::Os::Windows => Ok(Home(
-            windows_protected_paths(&absolute, &crate::machine::machine_path())?,
+            windows_protected_state_path(&absolute, &crate::machine::machine_path())?,
         )),
         RunAs::System => bail!("a SYSTEM job exists only on Windows"),
     }
@@ -1497,6 +1497,36 @@ fn windows_protected_paths(home: &Home, machine: &Path) -> Result<PathBuf> {
         bail!("unexpected protected path output");
     }
     Ok(state)
+}
+
+/// The protected state folder of the SYSTEM job, read only: `schedule status` asks for the next
+/// due time and must not create a folder or change an ACL. Only the install prepares the folder.
+fn windows_protected_state_path(home: &Home, machine: &Path) -> Result<PathBuf> {
+    let absolute = &home.0;
+    validate_windows_home(absolute)?;
+    let hash = hex::encode(Sha256::digest(text(absolute)?.as_bytes()));
+    let script = windows_protected_state_path_script(&hash, &powershell_literal(text(machine)?));
+    let output = windows_powershell(&script)?;
+    let mut lines = output.lines();
+    let state = PathBuf::from(lines.next().context("protected state path missing")?);
+    if lines.next().is_some() {
+        bail!("unexpected protected path output");
+    }
+    Ok(state)
+}
+
+fn windows_protected_state_path_script(hash: &str, machine: &str) -> String {
+    format!(
+        r#"{ASSERT_PROTECTED}
+$machine = {machine}
+$folder = Split-Path -Parent $machine
+AssertProtected (Split-Path -Parent $folder)
+AssertProtected $folder
+AssertProtected $machine
+$data = Join-Path ([Environment]::GetFolderPath('CommonApplicationData')) 'open-pact'
+Write-Output (Join-Path (Join-Path $data 'system') '{hash}')
+"#
+    )
 }
 
 fn windows_protected_paths_script(hash: &str, machine: &str) -> String {
@@ -8031,7 +8061,8 @@ function New-Object {
     return $service
 }
 "#;
-        let checks = r#"& $action | Out-Null
+        // The fixture folder is admin-only, so the test removes it in the same elevated run.
+        let checks = r#"try { & $action | Out-Null } finally { Remove-Item -LiteralPath $script:program -Recurse -Force -ErrorAction SilentlyContinue }
 if (-not $script:deleted) { throw 'current-user task was not removed' }
 Write-Output 'limited_uninstall_removed_task_without_protected_access'
 "#;
@@ -8040,6 +8071,27 @@ Write-Output 'limited_uninstall_removed_task_without_protected_access'
             windows_powershell(&script).unwrap(),
             "limited_uninstall_removed_task_without_protected_access"
         );
+    }
+
+    #[test]
+    fn the_state_path_query_changes_nothing() {
+        // `schedule status` reads the state path of the SYSTEM job. Its script has no write.
+        let script = windows_protected_state_path_script("fixture-hash", "'machine.exe'");
+        for write in [
+            "CreateDirectory",
+            "ProtectedDirectory",
+            "ResetSystemStateDirectory",
+            "SetAccessControl",
+            "SetOwner",
+            "New-Item",
+            "Set-Acl",
+        ] {
+            assert!(
+                !script.contains(write),
+                "the read-only script contains {write}"
+            );
+        }
+        assert!(script.contains("Write-Output"));
     }
 
     #[test]

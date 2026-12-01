@@ -2287,6 +2287,8 @@ async fn forget_join_approval(home: &Home) -> Result<()> {
     let _claim_lock = claim::lock(home).await?;
     let mut config = device_config::DeviceConfig::load_or_migrate(home, true)?;
     if config.join_approval.take().is_some() {
+        // The forgotten approval leaves its join unfinished, also for a profile of an older client.
+        config.join_unfinished = true;
         config.save(home)?;
     }
     Ok(())
@@ -5313,6 +5315,10 @@ async fn accept_expecting(
             println!(
                 "Signing turns automatic sending on with the schedule above. You can turn it off later with `{command} schedule off`."
             );
+        } else if let Some(text) =
+            finish_join_first(&config_now, new.body().schedule.is_some(), &command)
+        {
+            println!("{text}");
         } else if widened && sending_was_on {
             println!("The new schedule takes effect when you sign. Automatic sending stays on.");
         } else if widened && owner_chose_off {
@@ -9856,6 +9862,24 @@ grace = "1d"
         let done = device_config::DeviceConfig::default();
         assert_eq!(finish_join_first(&done, true, "c"), None);
         assert_eq!(finish_join_first(&config, false, "c"), None);
+    }
+
+    #[tokio::test]
+    async fn forgetting_a_legacy_approval_keeps_its_join_unfinished() {
+        let company = Company::new();
+        let dir = tempfile::tempdir().unwrap();
+        let home = enrolled_home_with(dir.path(), "", &company, &always_schedule());
+        // The older client wrote the approval and no `join_unfinished` key.
+        std::fs::write(
+            home.file("device.json"),
+            r#"{"auto_send":false,"run_as":"user","join_approval":{"auto_send":false,"run_as":"user"}}"#,
+        )
+        .unwrap();
+        forget_join_approval(&home).await.unwrap();
+        let config = device_config::DeviceConfig::load(&home).unwrap();
+        assert!(config.join_approval.is_none() && config.join_unfinished);
+        assert!(config.join_is_unfinished());
+        assert!(!sending_turns_on(&home, &home.signed_manifest().unwrap()));
     }
 
     #[tokio::test]
