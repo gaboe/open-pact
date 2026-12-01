@@ -315,6 +315,14 @@ pub fn refresh_installed(
     result.map(|()| Installed::Replaced)
 }
 
+/// The version that the bundled tool printed in this run. A check that failed, or that printed
+/// nothing, leaves it unknown.
+pub fn bundled_version(logs: &[crate::CommandLog]) -> Option<String> {
+    let entry = logs.iter().find(|entry| entry.args == ["--version"])?;
+    let version = entry.stdout.trim();
+    (entry.exit == Some(0) && !version.is_empty()).then(|| version.to_owned())
+}
+
 /// Every other command line tool on PATH. Homebrew is asked where it keeps the package, because
 /// its links in `bin` point into its Cellar.
 pub fn find_other_copies(runner: &Runner, installed: &Path, bundled: &Path) -> Vec<OtherCopy> {
@@ -589,6 +597,24 @@ pub async fn install(
 mod tests {
     use super::*;
     use crate::status_text::verdict_word;
+
+    #[test]
+    fn the_bundled_version_is_known_only_from_a_check_that_succeeded_and_printed_one() {
+        let log = |exit: Option<i32>, stdout: &str| crate::CommandLog {
+            args: vec!["--version".into()],
+            stdout: stdout.into(),
+            exit,
+            ..crate::CommandLog::default()
+        };
+        assert_eq!(
+            bundled_version(&[log(Some(0), "open-pact-client 1.2.3\n")]).as_deref(),
+            Some("open-pact-client 1.2.3")
+        );
+        assert_eq!(bundled_version(&[log(Some(1), "wrong output\n")]), None);
+        assert_eq!(bundled_version(&[log(None, "partial")]), None);
+        assert_eq!(bundled_version(&[log(Some(0), "  \n")]), None);
+        assert_eq!(bundled_version(&[]), None);
+    }
 
     #[cfg(unix)]
     #[test]

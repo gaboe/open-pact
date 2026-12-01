@@ -748,8 +748,12 @@ impl AppView {
 
     fn run(&mut self, operation: Operation, cx: &mut Context<Self>) {
         if self.busy {
-            // A click that arrives during a step is not lost without a word.
-            self.error = Some(Notice::Busy);
+            // A click that arrives during a step is not lost without a word, but the note of
+            // another kind (a changed manifest, an error) stays: the end of the step would clear
+            // this one, and it would take that one with it.
+            if self.error.is_none() {
+                self.error = Some(Notice::Busy);
+            }
             cx.notify();
             return;
         }
@@ -1123,12 +1127,7 @@ impl AppView {
                     })
             }
             Screen::Install => {
-                let version = self
-                    .runner
-                    .logs()
-                    .into_iter()
-                    .find(|entry| entry.args == ["--version"])
-                    .map(|entry| entry.stdout.trim().to_owned())
+                let version = engine::bundled_version(&self.runner.logs())
                     .unwrap_or_else(|| w.screen.bundled_tool.into());
                 // The place that the install writes to, not a guess: the runner decided it.
                 let location = self.installed.display().to_string();
@@ -3260,6 +3259,43 @@ mod tests {
             assert!(matches!(view.screen, Screen::Status(_)));
         });
         assert!(view.read_with(cx, |view, _| view.engine.log.entries().is_empty()));
+    }
+
+    /// The busy note must not replace the note of another kind: the end of the step clears the busy
+    /// note, and a changed-manifest note would go with it.
+    #[cfg(feature = "snapshot")]
+    #[gpui::test]
+    fn a_click_during_a_step_leaves_a_note_of_another_kind_in_place(cx: &mut gpui::TestAppContext) {
+        cx.update(runner::desktop::init);
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            let mut app = AppView::new(
+                Screen::Status(std::sync::Arc::new(samples::report_good())),
+                Engine::start(&runner::words::EN).expect("the background runtime"),
+                Runner::default(),
+                "open-pact-client".into(),
+                "open-pact-client".into(),
+                window,
+                cx,
+            );
+            app.lang = Lang::En;
+            app.busy = true;
+            app.error = Some(Notice::Text("The manifest changed.".into()));
+            app
+        });
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+        });
+        let bounds = cx
+            .debug_bounds("check")
+            .expect("the Check now button is drawn while a step runs");
+        cx.simulate_click(bounds.center(), gpui::Modifiers::none());
+        view.read_with(cx, |view, _| {
+            assert_eq!(
+                view.error,
+                Some(Notice::Text("The manifest changed.".into())),
+                "the other note stays"
+            );
+        });
     }
 
     #[cfg(feature = "snapshot")]

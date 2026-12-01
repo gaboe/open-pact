@@ -458,7 +458,7 @@ pub fn terminal(w: &Words, runner: &crate::Runner) -> Div {
                     .child(div().text_color(rgb(0x8fb4f0)).child("$"))
                     .child(log.display()),
             )
-            .child(div().text_color(rgb(TERM_DIM)).child(log.stdout))
+            .child(div().text_color(rgb(TERM_DIM)).child(log.stdout.clone()))
             // The text that the runner itself made (a timeout, a missing command) is English, and
             // the words of the shown language say it.
             .child(
@@ -466,17 +466,22 @@ pub fn terminal(w: &Words, runner: &crate::Runner) -> Div {
                     .text_color(rgb(0xe3b776))
                     .child(crate::words::library_text(w, &log.stderr)),
             )
-            .child(div().text_color(rgb(TERM_DIM)).child(exit_line(log.exit)));
+            .child(div().text_color(rgb(TERM_DIM)).child(exit_line(w, &log)));
     }
     panel
 }
 
-/// The last line of a command in the Terminal: its exit code, or that the process was killed and
-/// has none.
-fn exit_line(exit: Option<i32>) -> String {
-    match exit {
-        Some(code) => format!("Exit {code}"),
-        None => "Exit: killed".to_owned(),
+/// The last line of a command in the Terminal: its exit code. A command with none says why: the
+/// runner stopped it, a signal ended it, or it never started. A command that still runs has no
+/// last line.
+fn exit_line(w: &Words, log: &crate::CommandLog) -> String {
+    use crate::End;
+    match (log.end, log.exit) {
+        (End::Running, _) => String::new(),
+        (End::NotStarted, _) => w.chrome.not_started.to_owned(),
+        (_, Some(code)) => (w.chrome.exit_code)(code),
+        (End::Killed, None) => w.chrome.exit_killed.to_owned(),
+        (End::Ended, None) => w.chrome.exit_signal.to_owned(),
     }
 }
 
@@ -800,13 +805,37 @@ pub fn snapshot<V: Render + 'static>(
 #[cfg(test)]
 mod tests {
     use super::{SIDEBAR_MIN, SIDEBAR_WIDTH, exit_line, sidebar_max_for};
+    use crate::words::{CS, EN};
+    use crate::{CommandLog, End};
     use gpui::px;
 
+    fn log(end: End, exit: Option<i32>) -> CommandLog {
+        CommandLog {
+            end,
+            exit,
+            ..CommandLog::default()
+        }
+    }
+
     #[test]
-    fn the_exit_line_shows_the_code_or_that_the_process_was_killed() {
-        assert_eq!(exit_line(Some(0)), "Exit 0");
-        assert_eq!(exit_line(Some(2)), "Exit 2");
-        assert_eq!(exit_line(None), "Exit: killed");
+    fn the_exit_line_says_how_the_command_ended_in_the_shown_language() {
+        assert_eq!(exit_line(&EN, &log(End::Ended, Some(0))), "Exit 0");
+        assert_eq!(exit_line(&EN, &log(End::Ended, Some(2))), "Exit 2");
+        assert_eq!(exit_line(&CS, &log(End::Ended, Some(0))), "Kód ukončení 0");
+        // Only a command that the runner stopped is killed.
+        assert_eq!(exit_line(&EN, &log(End::Killed, None)), "Exit: killed");
+        assert_eq!(
+            exit_line(&CS, &log(End::Killed, None)),
+            "Ukončení: zastaveno"
+        );
+        assert_eq!(
+            exit_line(&EN, &log(End::Ended, None)),
+            "Exit: ended by a signal"
+        );
+        assert_eq!(exit_line(&EN, &log(End::NotStarted, None)), "Not started");
+        assert_eq!(exit_line(&CS, &log(End::NotStarted, None)), "Nespuštěno");
+        // A command that still runs has no last line.
+        assert_eq!(exit_line(&EN, &log(End::Running, None)), "");
     }
 
     #[test]

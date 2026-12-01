@@ -1400,6 +1400,114 @@ mod results {
     }
 }
 
+#[cfg(unix)]
+fn the_stray_processes_of(pid_file: &std::path::Path) {
+    // Reads the process that a test tool left behind and ends it.
+    for _ in 0..50 {
+        if let Ok(text) = std::fs::read_to_string(pid_file)
+            && !text.trim().is_empty()
+        {
+            let _ = std::process::Command::new("kill")
+                .args(["-9", text.trim()])
+                .status();
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+}
+
+/// The timeout is one deadline for the whole call. A background process that keeps stderr open
+/// after the tool printed its version and exited must not hold the call past it.
+#[test]
+#[cfg(unix)]
+fn the_deadline_holds_when_a_background_process_keeps_stderr_open_after_the_tool_exited() {
+    let temp = tempfile::tempdir().unwrap();
+    let tool = temp.path().join("tool");
+    executable(
+        &tool,
+        "#!/bin/sh\n(sleep 600) >/dev/null &\necho 'open-pact-client 1.0.0'\n",
+    );
+    let runner = Runner::default().with_timeout(std::time::Duration::from_millis(500));
+    let before = std::time::Instant::now();
+    let error = runner.run(&tool, &[]).unwrap_err();
+    let waited = before.elapsed();
+    assert!(
+        waited < std::time::Duration::from_millis(500) + std::time::Duration::from_secs(5),
+        "the call waited {waited:?}"
+    );
+    assert!(error.contains("did not finish within"), "{error}");
+    assert_eq!(runner.logs()[0].stdout, "open-pact-client 1.0.0\n");
+    assert_eq!(runner.logs()[0].end, runner::End::Killed);
+}
+
+/// A process that left the group of the command and floods stdout cannot be ended by the
+/// timeout, and it must not hold the call either.
+#[test]
+#[cfg(unix)]
+fn the_deadline_holds_when_a_process_that_left_the_group_floods_stdout() {
+    let temp = tempfile::tempdir().unwrap();
+    let pid_file = temp.path().join("pid");
+    let tool = temp.path().join("tool");
+    executable(
+        &tool,
+        &format!(
+            "#!/bin/sh\nperl -MPOSIX -e 'POSIX::setsid(); exec @ARGV' sh -c 'echo $$ > \"$0\"; exec yes' '{}' &\necho ready\n",
+            pid_file.display()
+        ),
+    );
+    let runner = Runner::default().with_timeout(std::time::Duration::from_millis(500));
+    let before = std::time::Instant::now();
+    let result = runner.run(&tool, &[]);
+    let waited = before.elapsed();
+    the_stray_processes_of(&pid_file);
+    assert!(
+        waited < std::time::Duration::from_millis(500) + std::time::Duration::from_secs(5),
+        "the call waited {waited:?}"
+    );
+    assert!(result.unwrap_err().contains("did not finish within"));
+}
+
+/// A child that keeps stdin open and never reads it leaves the stdin write blocked. The write is
+/// on its own thread, and the deadline ends the call anyway.
+#[test]
+#[cfg(unix)]
+fn the_deadline_holds_when_the_input_cannot_be_written() {
+    let temp = tempfile::tempdir().unwrap();
+    let tool = temp.path().join("tool");
+    executable(
+        &tool,
+        "#!/bin/sh\nsleep 600 <&0 >/dev/null 2>&1 &\necho ready\n",
+    );
+    let runner = Runner::default().with_timeout(std::time::Duration::from_millis(500));
+    let big = "x".repeat(8 * 1024 * 1024);
+    let before = std::time::Instant::now();
+    let error = runner.input(&tool, &[], &big).unwrap_err();
+    let waited = before.elapsed();
+    assert!(
+        waited < std::time::Duration::from_millis(500) + std::time::Duration::from_secs(5),
+        "the call waited {waited:?}"
+    );
+    assert!(error.contains("did not finish within"), "{error}");
+}
+
+#[test]
+#[cfg(unix)]
+fn a_command_that_never_started_is_logged_as_not_started() {
+    let runner = Runner::default();
+    runner
+        .run(std::path::Path::new("/nonexistent/fictional-tool"), &[])
+        .unwrap_err();
+    assert_eq!(runner.logs()[0].end, runner::End::NotStarted);
+    runner
+        .run(
+            std::path::Path::new("/bin/sh"),
+            &runner::args(&["-c", "exit 3"]),
+        )
+        .unwrap_err();
+    assert_eq!(runner.logs()[1].end, runner::End::Ended);
+    assert_eq!(runner.logs()[1].exit, Some(3));
+}
+
 /// A tool that starts a background process holds the output pipes through it. The timeout must
 /// end that process too, and the call must return, not wait for the pipes.
 #[test]

@@ -70,6 +70,12 @@ pub struct ChromeWords {
     pub hide: &'static str,
     pub no_operations: &'static str,
     pub running: &'static str,
+    /// The last line of a command in the Terminal: its exit code.
+    pub exit_code: fn(i32) -> String,
+    /// ...when the runner stopped it, when a signal ended it, and when it never started.
+    pub exit_killed: &'static str,
+    pub exit_signal: &'static str,
+    pub not_started: &'static str,
     /// The label before the text of a failed operation.
     pub failed: &'static str,
     pub working: &'static str,
@@ -528,9 +534,8 @@ fn fill(
 enum Reach {
     /// Never into another sentence.
     OneSentence,
-    /// Over a full stop and a space, unless what follows is a sentence that the table knows
-    /// itself. A value such as the path `/Users/A. B` holds one.
-    ToKnownSentence,
+    /// Over a full stop and a space: a value such as the path `/Users/A. B` holds one.
+    Anywhere,
 }
 
 fn lookup(
@@ -541,17 +546,6 @@ fn lookup(
 ) -> Option<String> {
     table.iter().find_map(|(key, text)| {
         let (marks, parts) = captured(key, english, reach == Reach::OneSentence)?;
-        let swallows_a_sentence = |part: &&str| {
-            part.split_inclusive(". ").skip(1).any(|rest| {
-                let rest = rest.trim_end_matches(' ');
-                table
-                    .iter()
-                    .any(|(key, _)| captured(key, rest, true).is_some())
-            })
-        };
-        if reach == Reach::ToKnownSentence && parts.iter().any(swallows_a_sentence) {
-            return None;
-        }
         Some(fill(text, &marks, &parts, with))
     })
 }
@@ -597,8 +591,10 @@ pub fn policy_text(w: &Words, english: &str) -> String {
 /// A text that the client library wrote, in the words of the language. The whole text is tried
 /// against the library table first, then each line of it, then each sentence of a line. When a
 /// sentence does not fit, the whole text is tried once more, with parts that may hold a full stop
-/// and a space: a value such as the path `/Users/A. B` is no sentence end. What no entry fits stays
-/// as the library wrote it: a path, a command or a name stays too.
+/// and a space: a value such as the path `/Users/A. B` is no sentence end, and a row that fits the
+/// whole text keeps the text inside its values as it is. Only when no row fits the whole text, the
+/// sentences that fit are worded on their own. What no entry fits stays as the library wrote it: a
+/// path, a command or a name stays too.
 pub fn library_text(w: &Words, english: &str) -> String {
     let with = |mark, part: &str| match mark {
         Mark::Kept => part.to_owned(),
@@ -642,7 +638,7 @@ pub fn library_text(w: &Words, english: &str) -> String {
     if found && complete {
         return words.join(" ");
     }
-    if let Some(text) = lookup(table, english, &with, Reach::ToKnownSentence) {
+    if let Some(text) = lookup(table, english, &with, Reach::Anywhere) {
         return text;
     }
     if found {
@@ -1231,6 +1227,9 @@ mod tests {
             (EN.chrome.hide, CS.chrome.hide),
             (EN.chrome.no_operations, CS.chrome.no_operations),
             (EN.chrome.running, CS.chrome.running),
+            (EN.chrome.exit_killed, CS.chrome.exit_killed),
+            (EN.chrome.exit_signal, CS.chrome.exit_signal),
+            (EN.chrome.not_started, CS.chrome.not_started),
             (EN.chrome.failed, CS.chrome.failed),
             (EN.chrome.working, CS.chrome.working),
             (EN.chrome.waiting_for_job, CS.chrome.waiting_for_job),
@@ -1459,6 +1458,15 @@ mod tests {
             "Smazat soubory klienta v /Users/A. B: device.json. Potom smazat složky x, až budou prázdné."
         );
         assert_eq!(library_text(&EN, english), english);
+        // A value that holds a sentence of the table keeps it: the row fits the whole text, so the
+        // words stay in the path and only the row itself is Czech.
+        assert_eq!(
+            library_text(
+                &CS,
+                "Delete the client files in /Users/A. Done. B: device.json."
+            ),
+            "Smazat soubory klienta v /Users/A. Done. B: device.json."
+        );
         // Two sentences that the table knows stay two sentences.
         assert_eq!(
             library_text(&CS, "Delete the empty folder a. Delete the empty folder b."),

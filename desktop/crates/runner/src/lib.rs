@@ -26,7 +26,6 @@ use std::ffi::{OsStr, OsString};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{RecvTimeoutError, channel};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -192,7 +191,22 @@ pub struct CommandLog {
     pub stdout: String,
     pub stderr: String,
     pub exit: Option<i32>,
+    pub end: End,
     pub stdin: Option<String>,
+}
+
+/// How a command ended, for the Terminal.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum End {
+    /// It has not ended: it runs, or it was read before its end.
+    #[default]
+    Running,
+    /// The process never started: the program is missing.
+    NotStarted,
+    /// It ended by itself: with an exit code, or without one when a signal ended it.
+    Ended,
+    /// The runner stopped it: the time was up, or its output could not be read.
+    Killed,
 }
 
 impl CommandLog {
@@ -215,8 +229,12 @@ pub struct Runner {
     shown_args: Option<Vec<String>>,
 }
 
-/// How long the output of a stopped command may still arrive before the read gives up.
+/// How long a stopped command gets to be reaped, and how long its output may still arrive after a
+/// read failure, before the call stops waiting.
 const PIPE_GRACE: Duration = Duration::from_secs(1);
+
+/// How often the read loop looks at the clock when no output arrives.
+const TICK: Duration = Duration::from_millis(20);
 
 /// Ends the command and every process in its group.
 fn kill_tree(child: &mut Child) {
@@ -229,24 +247,6 @@ fn kill_tree(child: &mut Child) {
         }
     }
     let _ = child.kill();
-}
-
-fn stop_after(
-    child: Arc<Mutex<Child>>,
-    timeout: Duration,
-    stopped: Arc<AtomicBool>,
-) -> (std::sync::mpsc::Sender<()>, std::thread::JoinHandle<bool>) {
-    let (done, wait) = channel::<()>();
-    let handle = std::thread::spawn(move || {
-        if matches!(wait.recv_timeout(timeout), Err(RecvTimeoutError::Timeout)) {
-            kill_tree(&mut child.lock().unwrap_or_else(|e| e.into_inner()));
-            stopped.store(true, Ordering::SeqCst);
-            true
-        } else {
-            false
-        }
-    });
-    (done, handle)
 }
 
 impl Runner {
@@ -346,6 +346,8 @@ impl Runner {
             log.push(entry.clone());
             index
         };
+        // One deadline for the whole call: the start, the input, the output and the end.
+        let deadline = self.timeout.map(|timeout| Instant::now() + timeout);
         let result = (|| {
             let mut command = command(program);
             command
@@ -366,16 +368,12 @@ impl Runner {
                 command.process_group(0);
             }
             let mut child = command.spawn().map_err(|e| {
+                entry.end = End::NotStarted;
                 format!("{}: {e}. Install the command and retry.", program.display())
             })?;
             let stderr = child.stderr.take().ok_or("Missing command stderr")?;
             let stdout = child.stdout.take().ok_or("Missing command stdout")?;
             let stdin = child.stdin.take();
-            let child = Arc::new(Mutex::new(child));
-            let stopped = Arc::new(AtomicBool::new(false));
-            let watchdog = self
-                .timeout
-                .map(|timeout| stop_after(child.clone(), timeout, stopped.clone()));
             let writer = input.map(|input| {
                 std::thread::spawn(move || {
                     stdin
@@ -383,7 +381,7 @@ impl Runner {
                         .write_all(input.as_bytes())
                 })
             });
-            // The pipes are read on threads of their own: after a timeout this function stops
+            // The pipes are read on threads of their own: after the deadline this function stops
             // waiting for them, and returns what was read so far.
             let errors = Arc::new(Mutex::new(Vec::<u8>::new()));
             let reader = {
@@ -421,9 +419,22 @@ impl Runner {
                     }
                 }
             });
-            let mut stopped_at = None;
+            // The deadline is checked on every pass, so that output which never stops cannot hold
+            // the call past it.
+            let mut timed_out = false;
             let read_result = loop {
-                match incoming.recv_timeout(Duration::from_millis(20)) {
+                let wait = match deadline {
+                    Some(deadline) => {
+                        let left = deadline.saturating_duration_since(Instant::now());
+                        if left.is_zero() {
+                            timed_out = true;
+                            break Ok::<_, String>(());
+                        }
+                        left.min(TICK)
+                    }
+                    None => TICK,
+                };
+                match incoming.recv_timeout(wait) {
                     Ok(Ok(row)) => {
                         let text = String::from_utf8_lossy(&row);
                         entry.stdout.push_str(&text);
@@ -431,53 +442,71 @@ impl Runner {
                         self.log.lock().unwrap_or_else(|e| e.into_inner())[index] = entry.clone();
                     }
                     Ok(Err(error)) => break Err(error.to_string()),
-                    Err(RecvTimeoutError::Disconnected) => break Ok::<_, String>(()),
-                    Err(RecvTimeoutError::Timeout) => {
-                        // A process that left its group can still hold the pipe: give the last
-                        // output a moment, then stop waiting.
-                        if stopped.load(Ordering::SeqCst)
-                            && stopped_at.get_or_insert_with(Instant::now).elapsed() >= PIPE_GRACE
-                        {
-                            break Ok(());
-                        }
-                    }
+                    Err(RecvTimeoutError::Disconnected) => break Ok(()),
+                    Err(RecvTimeoutError::Timeout) => {}
                 }
             };
-            if read_result.is_err() {
-                kill_tree(&mut child.lock().unwrap_or_else(|e| e.into_inner()));
+            if timed_out || read_result.is_err() {
+                kill_tree(&mut child);
             }
-            let status = loop {
-                let polled = child.lock().unwrap_or_else(|e| e.into_inner()).try_wait();
-                match polled.map_err(|e| e.to_string())? {
-                    Some(status) => break status,
-                    None => std::thread::sleep(Duration::from_millis(5)),
-                }
+            // The output is complete, but the process, the stderr reader and the stdin writer can
+            // still be busy: a background process of the command holds the pipes. They get until
+            // the same deadline. A stopped command gets a moment to be reaped.
+            let mut wait_end = if timed_out {
+                Some(Instant::now() + PIPE_GRACE)
+            } else if read_result.is_err() {
+                let grace = Instant::now() + PIPE_GRACE;
+                Some(deadline.map_or(grace, |deadline| deadline.min(grace)))
+            } else {
+                deadline
             };
-            let timed_out = watchdog.is_some_and(|(done, handle)| {
-                drop(done);
-                handle.join().unwrap_or(false)
-            });
-            entry.exit = status.code();
+            let mut status = None;
+            loop {
+                if status.is_none() {
+                    status = child.try_wait().map_err(|e| e.to_string())?;
+                }
+                let drained = reader.is_finished()
+                    && writer.as_ref().is_none_or(|writer| writer.is_finished());
+                if status.is_some() && (drained || timed_out) {
+                    break;
+                }
+                if wait_end.is_some_and(|end| Instant::now() >= end) {
+                    if timed_out || read_result.is_err() {
+                        break;
+                    }
+                    timed_out = true;
+                    kill_tree(&mut child);
+                    wait_end = Some(Instant::now() + PIPE_GRACE);
+                    continue;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            entry.exit = status.and_then(|status| status.code());
+            entry.end = if timed_out || read_result.is_err() {
+                End::Killed
+            } else {
+                End::Ended
+            };
+            // The pipes may still be open in a process that left the group: take what the reader
+            // has so far and leave it behind.
+            entry.stderr =
+                String::from_utf8_lossy(&errors.lock().unwrap_or_else(|e| e.into_inner()))
+                    .into_owned();
             if timed_out {
-                // The pipes may still be open in a process that left the group: take what the
-                // reader has so far and leave it behind.
-                entry.stderr =
-                    String::from_utf8_lossy(&errors.lock().unwrap_or_else(|e| e.into_inner()))
-                        .into_owned();
                 return Err(format!(
                     "{} did not finish within {} seconds and was stopped.",
                     program.display(),
                     self.timeout.unwrap_or_default().as_secs()
                 ));
             }
-            reader
-                .join()
-                .map_err(|_| "stderr reader stopped")?
-                .map_err(|e| e.to_string())?;
-            entry.stderr =
-                String::from_utf8_lossy(&errors.lock().unwrap_or_else(|e| e.into_inner()))
-                    .into_owned();
+            if reader.is_finished() {
+                reader
+                    .join()
+                    .map_err(|_| "stderr reader stopped")?
+                    .map_err(|e| e.to_string())?;
+            }
             let write_result = writer
+                .filter(|writer| writer.is_finished())
                 .map(|writer| {
                     writer
                         .join()
@@ -486,7 +515,7 @@ impl Runner {
                 })
                 .transpose();
             read_result?;
-            if status.success() {
+            if status.is_some_and(|status| status.success()) {
                 write_result?;
             }
             Ok(())
