@@ -1088,7 +1088,7 @@ mod tests {
     }
 
     #[test]
-    fn the_msi_note_says_the_msi_holds_the_app_and_points_it_to_the_machine_install_guide() {
+    fn the_windows_installer_note_points_to_the_machine_install_guide() {
         for w in [&EN, &CS] {
             let note = app_text(
                 "C:/Program Files/open-pact-client/open-pact.exe",
@@ -1098,7 +1098,6 @@ mod tests {
             );
             assert!(note.contains("docs/windows-machine-install.md"), "{note}");
             assert!(note.contains("open-pact client"), "{note}");
-            assert!(note.contains("MSI"), "{note}");
         }
     }
 
@@ -1139,7 +1138,7 @@ mod tests {
         let kept = RemovalNote::Kept(PathBuf::from("/fictional/home"));
         assert_eq!(
             kept.text(&EN),
-            "Kept /fictional/home: it is not the folder of the list you approved anymore."
+            "Kept /fictional/home: it is not the folder from the list you approved."
         );
         assert!(kept.text(&CS).starts_with("Ponecháno /fictional/home"));
     }

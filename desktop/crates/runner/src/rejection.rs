@@ -196,13 +196,7 @@ fn measured(w: &Words, id: &str, value: &str, required: &str) -> Option<String> 
         }
     }
     let wanted = match required.strip_prefix("one of ") {
-        Some(list) => (w.check.one_of)(
-            &list
-                .split(", ")
-                .map(|one| value_text(w, id, one, true).to_lowercase())
-                .collect::<Vec<_>>()
-                .join(", "),
-        ),
+        Some(list) => one_of_text(w, id, list),
         None => value_text(w, id, required, true).to_lowercase(),
     };
     Some((w.check.must_be)(&value_text(w, id, value, true), &wanted))
@@ -364,13 +358,7 @@ pub fn requirement_label(w: &Words, id: &str, required: &str) -> String {
         }
     }
     match required.strip_prefix("one of ") {
-        Some(list) => (w.check.one_of)(
-            &list
-                .split(", ")
-                .map(|one| value_text(w, id, one, true).to_lowercase())
-                .collect::<Vec<_>>()
-                .join(", "),
-        ),
+        Some(list) => one_of_text(w, id, list),
         None => match crate::words::translate_text(w.issue.library, required) {
             Some(text) => text,
             None => value_text(w, id, required, true),
@@ -381,6 +369,18 @@ pub fn requirement_label(w: &Words, id: &str, required: &str) -> String {
 /// The value label of the manifest, in the words of the language.
 fn value_text(w: &Words, check: &str, value: &str, long: bool) -> String {
     translate(w.check.values, &value_label(check, value, long))
+}
+
+/// The values that a check accepts. A single value stands alone: "one of" is for a choice.
+fn one_of_text(w: &Words, id: &str, list: &str) -> String {
+    let values = list
+        .split(", ")
+        .map(|one| value_text(w, id, one, true).to_lowercase())
+        .collect::<Vec<_>>();
+    match values.as_slice() {
+        [one] => one.clone(),
+        _ => (w.check.one_of)(&values.join(", ")),
+    }
 }
 
 #[cfg(test)]
@@ -442,16 +442,16 @@ mod tests {
             [
                 read(
                     "App version",
-                    "The company cannot read the version this app sent",
+                    "Your company cannot read the app version. Update open-pact or tell IT.",
                     None
                 ),
                 read(
-                    "Antimalware signatures",
+                    "Antivirus updates",
                     "6 days old, at most 3 allowed",
                     Some(GraceState::Ended)
                 ),
                 read(
-                    "Password policy",
+                    "Minimum password length",
                     "4 characters, at least 10 needed",
                     Some(GraceState::Ended)
                 ),
@@ -475,7 +475,7 @@ mod tests {
         );
         assert_eq!(
             row("password_set = unknown, yes required, unknown_grace 7d ended"),
-            read("Password set", "Could not be read", Some(GraceState::Ended))
+            read("Password", "Could not check", Some(GraceState::Ended))
         );
     }
 
@@ -484,7 +484,7 @@ mod tests {
         assert_eq!(
             row("password_min_length = 4, >= 10 required, access ends in 19h"),
             read(
-                "Password policy",
+                "Minimum password length",
                 "4 characters, at least 10 needed",
                 Some(GraceState::EndsAt {
                     when: "17 Nov, 10:10".into(),
@@ -494,7 +494,7 @@ mod tests {
         );
         assert_eq!(
             grace_left(Duration::hours(19)),
-            "Grace ends in 19 h (17 Nov, 11:10)"
+            "Fix in 19 h (17 Nov, 11:10)"
         );
     }
 
@@ -502,58 +502,58 @@ mod tests {
     fn the_grace_text_counts_down_in_days_hours_and_minutes() {
         assert_eq!(
             grace_left(Duration::days(3)),
-            "Grace ends in 3 days (17 Nov, 11:10)"
+            "Fix in 3 days (17 Nov, 11:10)"
         );
         assert_eq!(
             grace_left(Duration::days(2)),
-            "Grace ends in 2 days (17 Nov, 11:10)"
+            "Fix in 2 days (17 Nov, 11:10)"
         );
         assert_eq!(
             grace_left(Duration::seconds(2 * 86_400 - 1)),
-            "Grace ends in 1 day 23 h (17 Nov, 11:10)"
+            "Fix in 1 day 23 h (17 Nov, 11:10)"
         );
         assert_eq!(
             grace_left(Duration::days(1)),
-            "Grace ends in 1 day (17 Nov, 11:10)"
+            "Fix in 1 day (17 Nov, 11:10)"
         );
         assert_eq!(
             grace_left(Duration::hours(25)),
-            "Grace ends in 1 day 1 h (17 Nov, 11:10)"
+            "Fix in 1 day 1 h (17 Nov, 11:10)"
         );
         assert_eq!(
             grace_left(Duration::hours(23)),
-            "Grace ends in 23 h (17 Nov, 11:10)"
+            "Fix in 23 h (17 Nov, 11:10)"
         );
-        assert_eq!(
-            grace_left(Duration::hours(1)),
-            "Grace ends in 1 h (17 Nov, 11:10)"
-        );
+        assert_eq!(grace_left(Duration::hours(1)), "Fix in 1 h (17 Nov, 11:10)");
         assert_eq!(
             grace_left(Duration::seconds(3599)),
-            "Grace ends in 59 min (17 Nov, 11:10)"
+            "Fix in 59 min (17 Nov, 11:10)"
         );
         assert_eq!(
             grace_left(Duration::seconds(59)),
-            "Grace ends in 1 min (17 Nov, 11:10)"
+            "Fix in 1 min (17 Nov, 11:10)"
         );
     }
 
     #[test]
     fn the_grace_text_says_ended_from_the_end_instant_on() {
-        assert_eq!(grace_left(Duration::ZERO), "Grace ended");
-        assert_eq!(grace_left(Duration::seconds(-60)), "Grace ended");
-        assert_eq!(GraceState::Ended.text(&EN, ends_at()), "Grace ended");
+        assert_eq!(grace_left(Duration::ZERO), "Time to fix is over");
+        assert_eq!(grace_left(Duration::seconds(-60)), "Time to fix is over");
+        assert_eq!(
+            GraceState::Ended.text(&EN, ends_at()),
+            "Time to fix is over"
+        );
     }
 
     #[test]
     fn the_band_text_rounds_down_and_never_up() {
         assert_eq!(
             grace_left(Duration::seconds(2 * 86_400 + 23 * 3600)),
-            "Grace ends in 2 days (17 Nov, 11:10)"
+            "Fix in 2 days (17 Nov, 11:10)"
         );
         assert_eq!(
             grace_left(Duration::seconds(3600 + 59 * 60)),
-            "Grace ends in 1 h (17 Nov, 11:10)"
+            "Fix in 1 h (17 Nov, 11:10)"
         );
     }
 
@@ -569,7 +569,7 @@ mod tests {
         .grace
         .unwrap();
         let five_seconds_later = parse_rfc3339("2026-11-17T10:00:05Z").unwrap();
-        assert_eq!(grace.text(&EN, five_seconds_later), "Grace ended");
+        assert_eq!(grace.text(&EN, five_seconds_later), "Time to fix is over");
         assert_eq!(grace.tone(five_seconds_later), Tone::Bad);
     }
 
@@ -580,12 +580,9 @@ mod tests {
             at: ends_at(),
         };
         let hour_before = ends_at() - Duration::hours(1);
-        assert_eq!(
-            grace.text(&EN, hour_before),
-            "Grace ends in 1 h (17 Nov, 11:10)"
-        );
+        assert_eq!(grace.text(&EN, hour_before), "Fix in 1 h (17 Nov, 11:10)");
         assert_eq!(grace.tone(hour_before), Tone::Warn);
-        assert_eq!(grace.text(&EN, ends_at()), "Grace ended");
+        assert_eq!(grace.text(&EN, ends_at()), "Time to fix is over");
         assert_eq!(grace.tone(ends_at()), Tone::Bad);
     }
 
@@ -597,10 +594,7 @@ mod tests {
         assert_eq!(row.detail, None);
         let grace = row.grace.unwrap();
         let hour_later = parse_rfc3339("2026-11-16T15:10:35Z").unwrap();
-        assert_eq!(
-            grace.text(&EN, hour_later),
-            "Grace ends in 23 h (17 Nov, 15:10)"
-        );
+        assert_eq!(grace.text(&EN, hour_later), "Fix in 23 h (17 Nov, 15:10)");
     }
 
     #[test]

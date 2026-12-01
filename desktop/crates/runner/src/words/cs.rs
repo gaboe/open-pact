@@ -18,65 +18,71 @@ pub const WORDS: Words = Words {
         close_window: "Zavřít okno",
     },
     chrome: ChromeWords {
-        terminal: "TERMINÁL",
+        terminal: "PODROBNOSTI PRO IT",
         show: "zobrazit",
         hide: "skrýt",
-        no_operations: "Zatím žádné operace.",
+        no_operations: "Zatím nic neproběhlo.",
         running: "probíhá…",
         exit_code: |code| format!("Kód ukončení {code}"),
-        exit_killed: "Ukončení: zastaveno",
+        exit_killed: "Ukončení: zastaveno aplikací",
         exit_signal: "Ukončení: signálem",
         not_started: "Nespuštěno",
         failed: "selhalo:",
         working: "Pracuje se…",
-        waiting_for_job: "Čeká se na naplánovanou úlohu…",
+        waiting_for_job: "Čeká se na automatickou kontrolu…",
         old_zip_copy: |path: &str| {
             format!(
-                "Starší kopie open-pact je v {path}. Ukončete ji a přesuňte do Koše: po dalším otevření vrátí naplánovanou úlohu k nástroji příkazové řádky v ~/.local/bin, který aktualizace balíčku neobnovují."
+                "Starší kopie open-pact je v {path}. Ukončete ji a přesuňte ji do Koše. Když ji znovu otevřete, automatické kontroly přestanou dostávat aktualizace."
             )
         },
-        save_failed: |error: &str| format!("Volbu jazyka se nepodařilo uložit: {error}"),
-        load_failed: |error: &str| format!("Uloženou volbu jazyka se nepodařilo načíst: {error}"),
+        save_failed: |error: &str| format!("Aplikace nemohla uložit volbu jazyka: {error}"),
+        load_failed: |error: &str| {
+            format!("Aplikace nemohla načíst uloženou volbu jazyka: {error}")
+        },
         settings_folder_unknown: "složka nastavení není známa",
         settings_damaged: "soubor nastavení je poškozen",
         busy: "Počkejte, až skončí aktuální krok.",
-        background_stopped: "Úloha na pozadí se zastavila.",
-        runtime_failed: |error: &str| format!("Nelze spustit běhové prostředí na pozadí: {error}"),
+        background_stopped: "Aplikace přestala pracovat na pozadí. Ukončete ji a znovu ji otevřete.",
+        runtime_failed: |error: &str| {
+            format!(
+                "Aplikaci nelze spustit: {error}. Ukončete ji a znovu ji otevřete. Pokud se to opakuje, informujte IT."
+            )
+        },
         operations: &[
             ("Open", "Otevření"),
             ("Install", "Instalace"),
-            ("Join preview", "Náhled připojení"),
-            ("Join", "Připojení"),
-            ("Resume join", "Pokračování v připojení"),
+            ("Join preview", "Načtení pozvánky"),
+            ("Join", "Registrace"),
+            ("Resume join", "Pokračování registrace"),
             ("Restart as administrator", "Restart jako správce"),
             ("Status", "Stav"),
             ("Check", "Kontrola"),
-            ("Accept preview", "Náhled změn"),
-            ("Accept", "Přijetí změn"),
-            ("Schedule on", "Zapnutí úlohy"),
-            ("Schedule off", "Vypnutí úlohy"),
+            ("Accept preview", "Načtení nových pravidel"),
+            ("Accept", "Souhlas s novými pravidly"),
+            ("Schedule on", "Zapnutí automatických kontrol"),
+            ("Schedule off", "Vypnutí automatických kontrol"),
             (
                 "Update the command line tool",
-                "Aktualizace nástroje příkazové řádky",
+                "Aktualizace pomocného programu",
             ),
-            ("Remove preview", "Náhled odebrání"),
+            ("Remove preview", "Seznam k odebrání"),
             ("Remove open-pact", "Odebrání open-pact"),
             ("Remove another copy", "Odebrání jiné kopie"),
             (
                 "Replace the installed command line tool",
-                "Výměna nainstalovaného nástroje příkazové řádky",
+                "Výměna pomocného programu",
             ),
             (
                 "Move the scheduled job to the installed command line tool",
-                "Přesun naplánované úlohy k nainstalovanému nástroji příkazové řádky",
+                "Přesun úlohy na pozadí",
             ),
             (
                 "Install the command line tool",
-                "Instalace nástroje příkazové řádky",
+                "Nastavení pomocného programu",
             ),
             (
                 "Schedule on --system (administrator)",
-                "Zapnutí úlohy --system (správce)",
+                "Nastavení úlohy pro celý počítač (správce)",
             ),
             (
                 "Register open-pact:// links",
@@ -84,42 +90,44 @@ pub const WORDS: Words = Words {
             ),
             (
                 "Register the restart after an upgrade",
-                "Registrace restartu po aktualizaci",
+                "Znovuotevření po aktualizaci",
             ),
         ],
     },
     update: UpdateWords {
-        available: |version: &str| format!("open-pact desktop {version} je k dispozici"),
-        running: |version: &str| format!("Aktualizuje se open-pact desktop na verzi {version}"),
+        available: |version: &str| format!("Je k dispozici nová verze open-pact ({version})"),
+        running: |version: &str| format!("Aktualizuje se open-pact na verzi {version}…"),
         failed: |version: &str, error: &str| {
             format!("Aktualizace na verzi {version} se nezdařila: {error}")
         },
         done: |version: &str| {
-            format!("open-pact desktop {version} je nainstalován. Aplikaci znovu otevřete.")
+            format!("open-pact {version} je nainstalován. Ukončete aplikaci a znovu ji otevřete.")
         },
         update_button: "Aktualizovat",
         retry_button: "Zkusit znovu",
-        cli_available: |latest: &str| format!("Příkazový nástroj {latest} je k dispozici"),
-        app_update_brings_cli: ". Novou verzi nástroje nainstaluje aktualizace aplikace.",
-        no_usable_version: "Vydání neobsahuje použitelnou verzi",
-        no_installer: "Pro tento systém neexistuje instalátor",
+        cli_available: |latest: &str| {
+            format!("Je k dispozici nová verze pomocného programu ({latest})")
+        },
+        app_update_brings_cli: ". Získáte ji aktualizací aplikace.",
+        no_usable_version: "Aktualizace nebyla nalezena. Zkuste to později.",
+        no_installer: "Tento počítač nelze aktualizovat z aplikace. Požádejte IT o novou verzi.",
     },
     link: LinkWords {
-        not_join: "Odkaz není odkaz open-pact pro připojení.",
-        no_invitation: "Odkaz neobsahuje pozvánku.",
-        too_long: "Odkaz je příliš dlouhý.",
-        invalid: |why: &str| format!("Odkaz neobsahuje platnou pozvánku: {why}"),
-        gateway: |host: &str| format!("Brána {host}"),
-        unreadable_address: "adresa, kterou aplikace nedokáže přečíst",
-        already_joined: "Toto zařízení se už připojilo k firmě. Odkaz pro připojení nebyl použit.",
-        unreadable_title: "Toto zařízení nelze přečíst",
-        unreadable_body: "Aplikace nepozná, zda se toto zařízení už připojilo k firmě, protože jeho uložený stav nelze přečíst. Důvod je uveden níže. Opravte ho, nebo se obraťte na IT, a potom zkontrolujte znovu.",
+        not_join: "Tento odkaz není pozvánka open-pact.",
+        no_invitation: "Odkaz neobsahuje pozvánku. Požádejte IT o nový odkaz.",
+        too_long: "Odkaz je příliš dlouhý. Požádejte IT o nový odkaz.",
+        invalid: |why: &str| format!("Pozvánka v odkazu nefunguje: {why}. Požádejte IT o novou."),
+        gateway: |host: &str| format!("Firemní server: {host}"),
+        unreadable_address: "neznámá adresa",
+        already_joined: "Tento počítač je už registrovaný u firmy, proto aplikace odkaz nepoužila.",
+        unreadable_title: "Aplikace nemůže načíst svá uložená data",
+        unreadable_body: "Aplikace nepozná, zda je tento počítač už registrovaný, protože nemůže načíst svá uložená data. Důvod je níže. Stiskněte Zkontrolovat znovu. Pokud problém trvá, informujte IT.",
         check_again: "Zkontrolovat znovu",
-        unreadable: |why: &str| format!("Uložený stav tohoto zařízení nelze přečíst: {why}"),
-        changed_while_read: "uložený stav se při čtení změnil; zkontrolujte znovu",
+        unreadable: |why: &str| format!("Aplikace nemohla načíst svá uložená data: {why}"),
+        changed_while_read: "uložená data se během čtení změnila; zkontrolujte znovu",
         link_unused_unreadable: |why: &str| {
             format!(
-                "Odkaz pro připojení nebyl použit, protože uložený stav tohoto zařízení nelze přečíst: {why}"
+                "Aplikace pozvánku z odkazu nepoužila, protože nemohla načíst svá uložená data: {why}"
             )
         },
         reopens_with_invitation: "Aplikace se znovu otevře s vaší pozvánkou.",
@@ -143,57 +151,55 @@ pub const WORDS: Words = Words {
     remove: RemoveWords {
         button: "Odebrat open-pact",
         title: "Odebrat open-pact z tohoto počítače",
-        intro: "Odebere se to, co na tento počítač dal váš vlastní klient. Nikdy nežádá o práva správce. Firma se o tom nedozví. Požádejte IT, aby toto zařízení zrušilo.",
-        nothing_left: "Pro tento účet už není co z open-pact odebrat.",
-        list_heading: "Odebrání provede všechno z tohoto seznamu",
+        intro: "Tímto odeberete open-pact z vašeho uživatelského účtu na tomto počítači. Práva správce nepotřebujete. Firma se o odebrání nedozví: požádejte IT, aby tento počítač odebralo i ze seznamu firmy.",
+        nothing_left: "Pro váš účet už není co odebrat.",
+        list_heading: "Odebrání provede tyto kroky",
         cancel: "Zrušit",
         run: "Odebrat vše",
-        lost_title: "Odebrání open-pact se zastavilo",
+        lost_title: "Odebírání open-pact se zastavilo",
         lost_body: |error: &str| {
             format!(
-                "{}. Aplikace nepozná, co zbylo. Než odeberete cokoli dalšího, vytvořte nový seznam.",
+                "{}. Aplikace nepozná, co tu ještě zůstalo. Než odeberete cokoli dalšího, stiskněte Vytvořit nový seznam.",
                 error.trim_end_matches('.')
             )
         },
         new_list: "Vytvořit nový seznam",
         done_heading: "Hotovo",
-        left_heading: "Po odebrání tu ještě zůstává",
+        left_heading: "Stále na tomto počítači",
         close: "Zavřít",
-        unconfirmed: "Odebrání proběhlo. Výsledek není potvrzen.",
+        unconfirmed: "Odebrání proběhlo, ale aplikace nemůže výsledek potvrdit.",
         removed: "open-pact je odebrán.",
         partly_removed: "Část open-pact tu ještě zůstává.",
         kept: |path: &str| {
-            format!("Ponecháno {path}: už to není složka ze seznamu, který jste schválili.")
+            format!("Ponecháno {path}: není to složka ze seznamu, který jste schválili.")
         },
         read_again_failed: |error: &str| {
-            format!("Počítač se nepodařilo znovu přečíst, proto výsledek není potvrzen: {error}")
+            format!(
+                "Aplikace nemohla počítač znovu zkontrolovat, proto výsledek není potvrzen: {error}"
+            )
         },
     },
     notes: NoteWords {
-        scoop: "Aplikaci odeberete příkazem scoop uninstall open-pact-desktop. Odebere obě aplikace, klientskou i správcovskou.",
-        windows_installer: "Aplikaci odeberete tak, že ve Windows v Nastavení, Aplikace, Nainstalované aplikace odinstalujete open-pact client. Systém se zeptá na správce. Instalační balíček MSI obsahuje strojového klienta i tuto aplikaci, takže odinstalace odebere obojí. Správcovská aplikace v balíčku MSI není a zůstane. Dřív než IT odinstaluje tento balíček MSI, odebere úlohu SYSTEM: viz docs/windows-machine-install.md, část Remove the package.",
+        scoop: "Aplikaci odeberete příkazem scoop uninstall open-pact-desktop. Odebere aplikaci open-pact i aplikaci pro správu (pro IT).",
+        windows_installer: "Aplikaci odeberete v Nastavení Windows > Aplikace > Nainstalované aplikace: odinstalujte open-pact client. Windows požádá o správce. Nejdřív to řekněte IT: IT musí před odinstalací odebrat úlohu pro celý počítač (docs/windows-machine-install.md, část Remove the package).",
         windows_folder: |folder: &str| {
             format!(
-                "Aplikaci odeberete tak, že ji ukončíte a ze složky {folder} smažete tyto soubory: open-pact.exe, open-pact-admin.exe a open-pact-client.exe. Všechny ostatní soubory v té složce ponechte. Správcovská aplikace se odebere s nimi."
+                "Aplikaci odeberete tak, že ji ukončíte a ze složky {folder} smažete soubory open-pact.exe, open-pact-admin.exe a open-pact-client.exe. Ostatní soubory ve složce nemažte."
             )
         },
         mac_bundle: |app: &str| {
-            format!(
-                "Aplikaci odeberete tak, že ji ukončíte a přesunete {app} do Koše. Správcovská aplikace je samostatná aplikace a zůstane."
-            )
+            format!("Aplikaci odeberete tak, že ji ukončíte a přesunete {app} do Koše.")
         },
         mac_package: |app: &str, paths: &str, receipt: &str| {
             format!(
-                "Tuto aplikaci nainstaloval balíček. Odeberete ji tak, že ji ukončíte a jako správce spustíte tyto dva příkazy: sudo rm -rf {app} {paths} a sudo pkgutil --forget {receipt}. Správcovská aplikace je samostatný balíček a zůstane."
+                "Tuto aplikaci nainstalovalo IT jako balíček. Odebrání svěřte IT, nebo jako správce spusťte tyto dva příkazy: sudo rm -rf {app} {paths} a sudo pkgutil --forget {receipt}."
             )
         },
         other: |path: &str| {
-            format!("Aplikace běží z {path}. Smažte ji sami, až ji nebudete potřebovat.")
+            format!("Aplikace běží z {path}. Smažte ji, až ji nebudete potřebovat.")
         },
         cli_copy: |path: &str| {
-            format!(
-                "Kopie nástroje příkazové řádky {path} zůstává. Smažte ji, až ji nebudete potřebovat."
-            )
+            format!("Pomocný program {path} zůstává. Smažte ho, až ho nebudete potřebovat.")
         },
         path_windows: |folder: &str| {
             format!(
@@ -207,16 +213,16 @@ pub const WORDS: Words = Words {
         },
     },
     setup: SetupWords {
-        plan_heading: "Podpis provede všechno z tohoto seznamu",
+        plan_heading: "Po stisknutí Souhlasit a zaregistrovat aplikace:",
         schedule_note: |policy: &str| {
-            format!("{policy} Automatické odesílání můžete později vypnout na obrazovce stavu.")
+            format!("{policy} Automatické kontroly můžete později vypnout na hlavní obrazovce.")
         },
-        no_schedule: "Firma nedefinovala automatické odesílání. Výsledky odesíláte ručně tlačítkem Check now.",
-        approve_title: "Dokončete nastavení tohoto zařízení",
-        approve_body: "IT toto zařízení schválilo. Kroky, které následují, se neschvalovaly spolu s podpisem, proto je schvalte teď. Zatím se nic neprovedlo.",
-        approve_heading: "Provede se všechno z tohoto seznamu",
+        no_schedule: "Firma nezapnula automatické kontroly. Výsledek odešlete tlačítkem Zkontrolovat teď.",
+        approve_title: "Dokončete nastavení tohoto počítače",
+        approve_body: "IT tento počítač schválilo. Několik kroků nastavení ještě potřebuje váš souhlas. Zatím se nic neprovedlo.",
+        approve_heading: "Aplikace:",
         approve_later: "Teď ne",
-        approve_run: "Provést vše",
+        approve_run: "Provést tyto kroky",
     },
     time: TimeWords {
         date_time: |time| {
@@ -244,81 +250,98 @@ pub const WORDS: Words = Words {
         },
     },
     status: StatusWords {
-        check_now: "Zkontrolovat nyní",
+        check_now: "Zkontrolovat teď",
         refresh_status: "Obnovit stav",
-        show_every_check: "Zobrazit všechny kontroly",
-        hide_every_check: "Skrýt všechny kontroly",
-        send_results_automatically: "Odesílat výsledky automaticky",
+        show_every_check: "Zobrazit všechny výsledky",
+        hide_every_check: "Skrýt všechny výsledky",
+        send_results_automatically: "Automatické kontroly",
         last_result: "Poslední výsledek",
-        last_scheduled_result: "Poslední naplánovaný výsledek",
-        none_saved_yet: "Zatím nic uloženo",
-        approval: "Schválení",
-        scheduled_job: "Naplánovaná úloha",
-        install_job_administrator: "Nainstalovat úlohu (jako správce)",
-        what_is_checked: "Co se kontroluje",
-        signed_by_you: "Podepsal jste",
-        every_check: "Všechny kontroly",
+        last_scheduled_result: "Poslední automatický výsledek",
+        none_saved_yet: "Zatím žádný",
+        approval: "Schválení od IT",
+        scheduled_job: "Úloha na pozadí",
+        install_job_administrator: "Nastavit (jako správce)",
+        what_is_checked: "Pravidla firmy",
+        signed_by_you: "Odsouhlasili jste verzi",
+        every_check: "Všechny výsledky",
         remove_copy: "Odebrat",
         runs: "spustí",
         job_runs_stays: |path: &str, stays: &str| {
-            format!("Naplánovaná úloha spouští {path}. Zůstává {stays}.")
+            format!("Úloha na pozadí spouští {path}. Zůstane {stays}.")
         },
-        stays_until_switch: "dokud se nepřepne na SYSTEM",
-        stays_while_job_runs: "dokud ji spouští naplánovaná úloha",
-        all_users_machine_client: "strojový klient pro všechny uživatele",
+        stays_until_switch: "dokud ji nepřevezme úloha pro celý počítač",
+        stays_while_job_runs: "dokud ji používá úloha na pozadí",
+        all_users_machine_client: "kopie pro celý počítač, kterou nainstalovalo IT",
         other_copy: |copy: &str, runs_only: &str| {
             format!(
-                "Na tomto počítači je další nástroj příkazové řádky open-pact: {copy}. Naplánovaná úloha spouští jen {runs_only}. Odeberte druhou kopii, aby nemohla běžet sama."
+                "Na tomto počítači je další kopie pomocného programu open-pact: {copy}. Úloha na pozadí používá jen {runs_only}. Odeberte druhou kopii."
             )
         },
-        machine_copy: |path: &str| {
-            format!("Strojový klient pro všechny uživatele, spravovaný správcem: {path}")
-        },
-        output_of_removal: "Výstup odebrání",
-        revoked_title: "IT toto zařízení odebralo",
-        revoked_body: "Pokud je to omyl, zeptejte se IT.",
-        rejected_title: "Firma poslední kontrolu nepřijala",
+        machine_copy: |path: &str| format!("Kopie pro celý počítač, spravuje ji IT: {path}"),
+        output_of_removal: "Co odebrání provedlo",
+        revoked_title: "IT tento počítač odebralo",
+        revoked_body: "Tento počítač už nemá přístup k VPN. Pokud jde o omyl, obraťte se na IT.",
+        rejected_title: "Firma odmítla poslední kontrolu",
         rejected_no_reason: |sent: &str| {
             format!("Odesláno {sent}. Firma neuvedla důvod. Informujte IT.")
         },
         rejected_fix: |sent: &str| {
-            format!("Odesláno {sent}. Opravte tyto položky a potom stiskněte Zkontrolovat nyní.")
+            format!("Odesláno {sent}. Opravte položky níže a potom stiskněte Zkontrolovat teď.")
         },
-        changed_title: "Firma změnila, co se kontroluje",
-        changed_body: "Pro další odesílání výsledků zkontrolujte a podepište nový seznam.",
+        changed_title: "Firma změnila svá pravidla",
+        changed_body: "Projděte si nová pravidla a odsouhlaste je, abyste si zachovali přístup k VPN.",
+        change_names: &[
+            ("disclosed_metadata", "Co kontrola odesílá"),
+            ("claim_retention", "Jak dlouho se výsledky uchovávají"),
+            ("claim_recipients", "Kdo výsledky dostává"),
+            ("data_controller", "Kdo odpovídá za data"),
+            ("issuer", "Kdo pravidla vydal"),
+            ("valid_from", "Pravidla platí od"),
+            ("claim_max_age", "Platnost výsledku"),
+            ("unknown_grace", "Lhůta na opravu neznámého výsledku"),
+            ("min_trust_level", "Minimální ochrana klíče počítače"),
+            ("schedule", "Automatické kontroly"),
+            ("log_witnesses", "Kdo potvrzuje záznamy firmy"),
+            ("log_witness_quorum", "Kolik jich musí záznamy potvrdit"),
+            (
+                "log_allows_split_views",
+                "Záznamy se smí mezi počítači lišit",
+            ),
+            ("log_checkpoint_max_age", "Jak staré smějí záznamy být"),
+        ],
         new_item: "nové",
         was_item: |old: &str| format!("bylo {old}"),
         removed_item: "odebráno",
-        widened_note: "Podpisem se automatické odesílání vypne, dokud ho znovu nezapnete, protože se plán rozšířil.",
+        widened_note: "Souhlasem se automatické kontroly vypnou, protože nová pravidla kontrolují častěji nebo na více místech. Znovu je zapněte na hlavní obrazovce.",
         later: "Později",
-        review_and_sign: "Zkontrolovat a podepsat",
+        review_and_sign: "Zkontrolovat a souhlasit",
         accepted_result: "přijato",
         denied_result: "odmítnuto",
-        warnings_result: "s upozorněním",
+        warnings_result: "přijato s upozorněním",
     },
     issue: IssueWords {
-        last_denied: |at: &str| format!("Firma přístup na {at} odmítla."),
-        last_accepted: |at: &str| format!("Firma poslední kontrolu na {at} přijala."),
-        last_other: |at: &str, other: &str| format!("Poslední výsledek {at}, {other}."),
-        no_result_yet: "Na tomto zařízení zatím není uložen žádný výsledek.",
+        last_denied: |at: &str| format!("Firma {at} odmítla přístup."),
+        last_accepted: |at: &str| format!("Firma {at} přijala poslední kontrolu."),
+        last_other: |at: &str, other: &str| format!("Poslední výsledek {at}: {other}."),
+        no_result_yet: "Tento počítač zatím neodeslal žádný výsledek.",
         all_good: "Vše v pořádku",
-        action_needed: "Je třeba zásah",
-        not_on_vpn: "Nejste ve firemní VPN",
+        action_needed: "Je potřeba něco udělat",
+        not_on_vpn: "Nejste připojeni k firemní VPN",
         fix_one: "Opravte 1 věc",
         fix_many: |count: i64| format!("Opravte {count} {}", plural(count, "věc", "věci", "věcí")),
         fix_below: "Opravte položky níže a potom stiskněte Zkontrolovat nyní.",
         fix_below_one: "Opravte položku níže a potom stiskněte Zkontrolovat nyní.",
         fix_below_unfixed: "Opravte položky bez označení Opraveno a pak stiskněte Zkontrolovat nyní.",
-        connect_vpn: "Připojte firemní VPN, aby se další kontrola dostala k firmě.",
+        connect_vpn: "Připojte se k firemní VPN, aby se další kontrola dostala k firmě.",
         tell_it_now: "Ihned informujte IT",
-        keep_checkpoint: "Ponechte poslední kontrolní bod a informujte IT.",
+        keep_checkpoint: "Něco na tomto počítači neodpovídá záznamům firmy. Nic nemažte ani nepřeinstalovávejte. Ihned informujte IT.",
         not_checked_yet: "Zatím nekontrolováno",
-        press_check_now: "Stiskněte Zkontrolovat nyní a zjistěte, v jakém stavu toto zařízení je.",
+        press_check_now: "Stiskněte Zkontrolovat teď a zjistěte, zda tento počítač splňuje pravidla firmy.",
         access_ends: |left: &str, when: &str| {
-            format!("Přístup skončí {left} ({when}), pokud se nenapraví")
+            format!("Opravte do {when} ({left}), jinak přestane fungovat VPN")
         },
-        access_ended: |when: &str| format!("Přístup skončil {when}"),
-        refused_by_gateway: |when: &str| format!("Brána odmítla požadavek {when}"),
+        access_ended: |when: &str| format!("Přístup k VPN skončil {when}"),
+        refused_by_gateway: |when: &str| format!("Firma to odmítla {when}"),
         now_on_device: |value: &str, checked: &str| {
             format!("Teď na zařízení: {value} (zkontrolováno {checked})")
         },
@@ -327,97 +350,100 @@ pub const WORDS: Words = Words {
         company_answered: |when: &str| format!("Kontrola firmy: odpověď {when}"),
         fixed_waiting: "Opraveno, čeká na kontrolu firmy",
         fixes_wait: "Opravy čekají na kontrolu firmy",
-        could_not_be_read: |name: &str| format!("{name} se nepodařilo přečíst"),
+        could_not_be_read: |name: &str| format!("Aplikace nemohla zkontrolovat: {name}"),
         finding: |name: &str, value: &str, required: &str| {
             format!("{name}: {value}, musí být {required}")
         },
         at_least: |sentence: &str, limit: &str| format!("{sentence}, potřeba alespoň {limit}"),
         at_most: |sentence: &str, limit: &str| format!("{sentence}, povoleno nejvýše {limit}"),
         five_minutes_or_less: "5 minut nebo méně",
-        install_job: "Nainstalovat úlohu",
-        turn_off_job: "Vypnout úlohu",
+        install_job: "Nastavit",
+        turn_off_job: "Odebrat úlohu",
         retry: "Zkusit znovu",
-        review_changes: "Zkontrolovat změny",
-        job_check: "Kontrola úlohy",
-        machine_client: "Strojový klient",
+        review_changes: "Nová pravidla",
+        job_check: "Úloha na pozadí",
+        machine_client: "Kopie pro celý počítač",
         control_names: &[
             ("os_auto_updates", "Automatické aktualizace"),
             (
                 "antimalware_realtime",
                 "Ochrana před malwarem v reálném čase",
             ),
-            ("antimalware_active_threats", "Aktivní hrozby"),
+            ("antimalware_active_threats", "Nalezené hrozby"),
             ("disk_encryption", "Šifrování disku"),
             ("firewall", "Brána firewall"),
-            ("sip_enabled", "Ochrana integrity systému"),
-            ("gatekeeper", "Ochrana Gatekeeper"),
+            ("sip_enabled", "Ochrana integrity systému (SIP)"),
+            ("gatekeeper", "Gatekeeper"),
             ("screen_lock", "Zámek obrazovky"),
-            ("os_supported", "Podpora operačního systému"),
-            ("os_patch_age_days", "Stáří systémových aktualizací"),
+            ("os_supported", "Podporovaná verze systému"),
+            ("os_patch_age_days", "Aktualizace systému"),
             ("password_set", "Heslo"),
             ("password_min_length", "Délka hesla"),
             ("auto_login", "Automatické přihlášení"),
             ("secure_boot", "Bezpečné spouštění (Secure Boot)"),
-            ("antimalware_active", "Ochrana proti malwaru"),
-            ("preboot_auth", "Přihlášení před spuštěním systému"),
-            ("antimalware_signature_age_days", "Stáří podpisů malwaru"),
-            ("antimalware_full_scan_age_days", "Stáří kontroly malwaru"),
-            ("web_protection", "Ochrana webu"),
-            ("log_oldest_record_days", "Historie záznamů v protokolu"),
+            ("antimalware_active", "Antivirus"),
+            ("preboot_auth", "Heslo při spuštění"),
+            ("antimalware_signature_age_days", "Aktualizace antiviru"),
+            (
+                "antimalware_full_scan_age_days",
+                "Poslední úplná kontrola na viry",
+            ),
+            ("web_protection", "Ochrana při prohlížení webu"),
+            ("log_oldest_record_days", "Historie protokolu událostí"),
             ("process_audit", "Auditování procesů"),
             ("remote_wipe", "Vzdálené vymazání"),
             ("powershell_logging", "Protokolování PowerShellu"),
-            ("log_cleared", "Vymazaný protokol událostí"),
+            ("log_cleared", "Vymazání protokolu událostí"),
         ],
         measures: &[
-            ("password_min_length", "Pravidla hesla povolují délku {}"),
+            ("password_min_length", "Minimální délka hesla je {}"),
             (
                 "os_patch_age_days",
-                "Stáří systémových aktualizací ve dnech: {}",
+                "Dní od poslední aktualizace systému: {}",
             ),
             (
                 "antimalware_signature_age_days",
-                "Stáří podpisů ochrany ve dnech: {}",
+                "Dní od poslední aktualizace antiviru: {}",
             ),
             (
                 "antimalware_full_scan_age_days",
-                "Poslední kontrola malwaru je stará ve dnech: {}",
+                "Dní od poslední úplné kontroly na viry: {}",
             ),
             (
                 "log_oldest_record_days",
-                "Protokol událostí sahá zpět ve dnech: {}",
+                "Dní historie v protokolu událostí: {}",
             ),
         ],
         approved: "Schváleno",
-        approved_last_known: "Schváleno · naposledy známo, teď nepotvrzeno",
-        waiting_for_it: "Čeká na schválení od IT",
+        approved_last_known: "Schváleno (naposledy známý stav, teď neověřeno)",
+        waiting_for_it: "Čeká na IT",
         removed_by_it: "Odebralo IT",
-        not_enrolled: "Nepřipojeno",
-        job_not_installed: "Nenainstalováno",
-        job_installed_not_checked: "Nainstalováno · zatím nekontrolováno",
+        not_enrolled: "Neregistrováno",
+        job_not_installed: "Nenastaveno",
+        job_installed_not_checked: "Nastaveno (zatím neověřeno)",
         job_unknown: "Neznámé",
-        job_needs_update: "Potřebuje aktualizaci",
-        job_needs_installation: "Potřebuje instalaci",
-        job_installed: "Nainstalováno",
-        job_leftover: "Zbytková úloha",
-        same_list: "Stejný seznam jako u firmy",
-        list_differs: "Seznam firmy se liší",
+        job_needs_update: "Potřebuje opravu",
+        job_needs_installation: "Nenastaveno",
+        job_installed: "Funguje",
+        job_leftover: "Zbylá úloha (odeberte ji)",
+        same_list: "Shodují se s aktuálními pravidly firmy",
+        list_differs: "Firma pravidla změnila",
         library: LIBRARY,
     },
     check: CheckWords {
         translated: true,
-        grace_ended: "Lhůta skončila",
-        grace_ends: |left: &str, when: &str| format!("Lhůta končí {left} ({when})"),
+        grace_ended: "Lhůta na opravu vypršela",
+        grace_ends: |left: &str, when: &str| format!("Opravte {left} ({when})"),
         in_days: |days: i64| format!("za {days} {}", plural(days, "den", "dny", "dní")),
         in_one_day: "za 1 den",
         in_day_and_hours: |hours: i64| format!("za 1 den {hours} h"),
         in_hours: |hours: i64| format!("za {hours} h"),
         in_minutes: |minutes: i64| format!("za {minutes} min"),
         app_version: "Verze aplikace",
-        app_version_detail: "Firma nedokáže přečíst verzi, kterou tato aplikace odeslala",
-        not_reported_on: |os: &str| format!("Nenahlášeno, vyžadováno na {os}"),
-        new_rule_waits: "Nové pravidlo čeká na vás. Zkontrolujte změny a podepište je",
-        unreadable_value: "Nepodařilo se přečíst",
+        app_version_detail: "Firma nemůže přečíst verzi aplikace. Aktualizujte open-pact nebo informujte IT.",
+        not_reported_on: |os: &str| format!("Nezkontrolováno, ale na {os} povinné"),
+        new_rule_waits: "Nové pravidlo firmy. Projděte si ho a odsouhlaste ho.",
+        unreadable_value: "Nepodařilo se zkontrolovat",
         age_days: |days: i64| format!("stáří {days} {}", plural(days, "den", "dny", "dní")),
         days: |days: i64| format!("{days} {}", plural(days, "den", "dny", "dní")),
         characters: |count: i64| format!("{count} {}", plural(count, "znak", "znaky", "znaků")),
@@ -428,33 +454,39 @@ pub const WORDS: Words = Words {
         at_least: |limit: &str| format!("alespoň {limit}"),
         must_be: |label: &str, wanted: &str| format!("{label}, musí být {wanted}"),
         one_of: |list: &str| format!("jedna z hodnot {list}"),
+        not_required: "nevyžaduje se",
+        on_systems: |systems: &str| format!("na {systems}"),
+        time_to_fix: |span: &str| format!("lhůta na opravu {span}"),
         names: &[
             ("Disk encryption", "Šifrování disku"),
             ("Firewall", "Brána firewall"),
-            ("System Integrity Protection", "Ochrana integrity systému"),
-            ("Gatekeeper", "Ochrana Gatekeeper"),
+            (
+                "System Integrity Protection",
+                "Ochrana integrity systému (SIP)",
+            ),
+            ("Gatekeeper", "Gatekeeper"),
             ("Screen lock", "Zámek obrazovky"),
-            ("OS updates", "Aktualizace OS"),
-            ("Supported OS", "Podporovaný OS"),
-            ("Automatic OS updates", "Automatické aktualizace OS"),
-            ("Antimalware active", "Ochrana proti malwaru zapnutá"),
+            ("OS updates", "Aktualizace systému"),
+            ("Supported OS", "Podporovaná verze systému"),
+            ("Automatic OS updates", "Automatické aktualizace"),
+            ("Antimalware active", "Antivirus zapnutý"),
             (
                 "Antimalware real-time",
                 "Ochrana proti malwaru v reálném čase",
             ),
-            ("Antimalware signatures", "Podpisy ochrany proti malwaru"),
-            ("Malware scan age", "Stáří kontroly malwaru"),
+            ("Antimalware signatures", "Aktualizace antiviru"),
+            ("Malware scan age", "Poslední úplná kontrola na viry"),
             ("Active threats", "Aktivní hrozby"),
-            ("Pre-boot login", "Přihlášení před spuštěním"),
-            ("Password policy", "Pravidla hesla"),
-            ("Password set", "Nastavené heslo"),
+            ("Pre-boot login", "Heslo při spuštění"),
+            ("Password policy", "Minimální délka hesla"),
+            ("Password set", "Heslo"),
             ("Automatic login", "Automatické přihlášení"),
             ("Secure boot", "Bezpečné spouštění"),
-            ("Work account", "Pracovní účet"),
-            ("Uptime", "Doba provozu"),
-            ("Web protection", "Ochrana webu"),
-            ("Oldest log record", "Nejstarší záznam protokolu"),
-            ("Log cleared", "Protokol vymazán"),
+            ("Work account", "Typ účtu"),
+            ("Uptime", "Doba od restartu"),
+            ("Web protection", "Ochrana při prohlížení webu"),
+            ("Oldest log record", "Historie protokolu událostí"),
+            ("Log cleared", "Vymazání protokolu událostí"),
             ("Process audit", "Auditování procesů"),
             ("Remote wipe", "Vzdálené vymazání"),
             ("PowerShell logging", "Protokolování PowerShellu"),
@@ -474,21 +506,21 @@ pub const WORDS: Words = Words {
             ("> 5, ≤ 15 min", "nad 5, do 15 min"),
             ("> 15 min", "nad 15 min"),
             ("Never locks", "Nikdy se nezamyká"),
-            ("User secret", "Tajemství uživatele"),
-            ("Hardware only", "Pouze hardware"),
+            ("User secret", "Heslo nebo PIN"),
+            ("Hardware only", "Jen čip, bez hesla"),
             ("Administrator", "Správce"),
             ("Standard user", "Standardní uživatel"),
-            ("Never cleared", "Nikdy nevymazán"),
+            ("Never cleared", "Nikdy nevymazáno"),
             ("On", "Zapnuto"),
             ("Off", "Vypnuto"),
             ("Yes", "Ano"),
             ("No", "Ne"),
-            ("Full", "Úplná"),
-            ("Partial", "Částečná"),
-            ("None", "Žádná"),
+            ("Full", "Úplné"),
+            ("Partial", "Částečné"),
+            ("None", "Žádné"),
             ("Unknown", "Neznámé"),
-            ("Not applicable", "Neuplatní se"),
-            ("n/a", "nelze"),
+            ("Not applicable", "Neuplatňuje se"),
+            ("n/a", "neuplatňuje se"),
         ],
         lines: &[
             ("The disk is encrypted", "Disk je šifrovaný"),
@@ -548,12 +580,12 @@ pub const WORDS: Words = Words {
             ),
             (
                 "The shortest password the device accepts",
-                "Nejkratší heslo, které zařízení přijme",
+                "Nejkratší heslo, které počítač přijme",
             ),
             ("The account has a password", "Účet má heslo"),
             (
                 "The device signs in without a password",
-                "Zařízení se přihlašuje bez hesla",
+                "Počítač se přihlašuje bez hesla",
             ),
             (
                 "Only trusted software starts the device",
@@ -565,7 +597,7 @@ pub const WORDS: Words = Words {
             ),
             (
                 "Days since the device last restarted",
-                "Dny od posledního restartu zařízení",
+                "Dny od posledního restartu počítače",
             ),
             (
                 "Browser blocks known bad sites",
@@ -585,77 +617,75 @@ pub const WORDS: Words = Words {
             ),
             (
                 "Can the device be erased from a distance",
-                "Lze zařízení vymazat na dálku",
+                "Lze počítač vymazat na dálku",
             ),
             ("Scripts are logged", "Skripty se protokolují"),
         ],
     },
     screen: ScreenWords {
-        install_title: "Nastavte open-pact na tomto počítači",
-        install_intro: "Aplikace umístí malý nástroj příkazové řádky, který k ní patří, na pevné místo. Kontrola tak funguje i po přesunutí nebo aktualizaci aplikace a zůstává aktuální. Naplánovaná kontrola, která běží jako vy, spouští tuto kopii a žádnou jinou.",
-        bundled_tool: "Přibalený nástroj příkazové řádky",
-        command_line_tool: "Nástroj příkazové řádky",
+        install_title: "Nastavení open-pact",
+        install_intro: "Aplikace zkopíruje svůj pomocný program na stálé místo v tomto počítači. Kontroly pak fungují, i když aplikaci přesunete nebo aktualizujete.",
+        bundled_tool: "Přiložený pomocný program",
+        command_line_tool: "Pomocný program",
         version: "Verze",
-        system_job_here: "Tento počítač spouští naplánovanou kontrolu jako SYSTEM se strojovým klientem pro všechny uživatele: %ProgramFiles%\\open-pact-client\\open-pact-client.exe. Tato kopie ji nespouští.",
-        system_job_elsewhere: "Naplánovaná kontrola běžící jako SYSTEM místo toho používá strojového klienta pro všechny uživatele: %ProgramFiles%\\open-pact-client\\open-pact-client.exe, nainstalovaného správcem, IT nebo balíčkem MSI.",
-        also_terminal: "Použít také v Terminálu",
-        path_note: "Přidá složku do PATH. Můžete to přeskočit. Po instalaci otevřete nový Terminál.",
-        install_continue: "Nainstalovat a pokračovat",
-        install_runs: "zkopíruje přibalený nástroj a potom spustí",
-        join_title: "Připojte se k firmě",
+        system_job_here: "IT nastavilo automatické kontroly pro celý počítač. Tato kopie je nespouští.",
+        system_job_elsewhere: "Pokud IT nastaví automatické kontroly pro celý počítač, použijí místo této kopie kopii od IT.",
+        also_terminal: "Přidat i do Terminálu (pro IT a vývojáře)",
+        path_note: "Můžete to přeskočit. Pokud to zapnete, otevřete po nastavení nové okno Terminálu.",
+        install_continue: "Nastavit a pokračovat",
+        install_runs: "zkopíruje pomocný program a potom spustí",
+        join_title: "Registrace u firmy",
         invitation_label: "Pozvánka",
         continue_button: "Pokračovat",
         and_more: |count: usize| format!("a dalších {count}"),
         show_all: "Zobrazit vše",
-        asks_to_check: |name: &str| format!("{name} žádá o kontrolu tohoto zařízení"),
-        company_key: "Klíč firmy",
+        asks_to_check: |name: &str| format!("{name} chce kontrolovat tento počítač"),
+        company_key: "Identita firmy",
         key_matches: "odpovídá vaší pozvánce",
-        key_differs: "neodpovídá vaší pozvánce",
-        sent_to_company: |list: &str| format!("Firmě se odesílá: {list}."),
+        key_differs: "neodpovídá vaší pozvánce. Nepokračujte a informujte IT.",
+        sent_to_company: |list: &str| format!("Každá kontrola odešle firmě: {list}."),
         cancel: "Zrušit",
-        sign_and_join: "Podepsat a připojit",
+        sign_and_join: "Souhlasit a zaregistrovat",
         needs_admin_title: "Jsou potřeba práva správce",
         needs_admin_body: |tail: &str| {
             format!(
-                "Připojení počítače s Windows potřebuje práva správce, aby se klíč zařízení uložil do TPM a naplánovaná úloha běžela jako SYSTEM. Nic se neodeslalo. Restartujte aplikaci jako správce s účtem, pod kterým se denně přihlašujete: připojení zapíše účet, který aplikaci spouští. Pokud Windows žádá heslo jiného člověka, obraťte se na IT. {tail}"
+                "Registrace ve Windows jednou potřebuje práva správce. Nic se neodeslalo. Stiskněte Restartovat jako správce a přihlaste se svým běžným účtem. Pokud Windows žádá heslo jiné osoby, obraťte se na IT. {tail}"
             )
         },
         paste_again: "Potom vložte pozvánku znovu.",
         restart_as_admin: "Restartovat jako správce",
-        joining_title: "Připojování k firmě",
-        closing_safe: "Zavření okna je bezpečné. Pro kontrolu uloženého stavu ho znovu otevřete.",
-        device_code: |code: &str| format!("Kód zařízení {code}. Pošlete ho IT."),
-        system_wait: "Automatické odesílání čeká na úlohu SYSTEM. Nainstalujte strojového klienta, nebo odeberte druhou úlohu, jak píše upozornění na této obrazovce. Potom stiskněte Nainstalovat úlohu.",
+        joining_title: "Registrace u firmy",
+        closing_safe: "Toto okno můžete zavřít. Později aplikaci znovu otevřete a uvidíte, zda IT počítač schválilo.",
+        device_code: |code: &str| format!("Kód počítače {code}. Pošlete ho IT."),
+        system_wait: "Automatické kontroly čekají na IT. IT musí nainstalovat kopii pro celý počítač nebo odebrat starou úlohu. Potom stiskněte Nastavit.",
         loading_title: "Otevírá se open-pact",
         open_step: |step: OpenStep| match step {
-            OpenStep::Tool => "Kontroluje se nástroj příkazové řádky",
-            OpenStep::Gateway => "Kontroluje se brána a stav tohoto zařízení",
-            OpenStep::Job => "Přesouvá se naplánovaná úloha",
-            OpenStep::Copies => "Hledají se další kopie nástroje příkazové řádky",
+            OpenStep::Tool => "Kontroluje se pomocný program",
+            OpenStep::Gateway => "Spojení s firmou a načtení stavu počítače",
+            OpenStep::Job => "Přesouvá se úloha na pozadí",
+            OpenStep::Copies => "Hledají se další kopie pomocného programu",
         },
         package_tool_missing: |path: &str| {
-            format!(
-                "Nástroj příkazové řádky uvnitř aplikace chybí: {path}. Nainstalujte balíček open-pact znovu."
-            )
+            format!("Pomocný program uvnitř aplikace chybí: {path}. Nainstalujte open-pact znovu.")
         },
     },
     engine: EngineWords {
         tool_replaced: |path: &str, version: &str| format!("{path} je nyní {version}"),
-        system_job_finished: "Proces správce skončil. Stav ukáže, zda je úloha SYSTEM potvrzena.",
+        system_job_finished: "Krok správce skončil. Hlavní obrazovka ukáže, zda úloha pro celý počítač funguje.",
         verdicts: &[
             ("no known problem", "žádný známý problém"),
             ("action needed", "je třeba zasáhnout"),
-            ("alarm", "poplach"),
+            ("alarm", "vážný problém"),
             ("unknown", "neznámé"),
         ],
-        not_installed: "nástroj příkazové řádky ještě není nainstalován",
+        not_installed: "pomocný program ještě není nastaven",
         accepted: "přijato",
         opened: |verdict: &str, others: usize| {
-            format!("{verdict}, další kopie nástroje příkazové řádky: {others}")
+            format!("{verdict}, další kopie pomocného programu: {others}")
         },
         preview: |company: &str, matches: bool| {
             format!(
-                "{company}, klíč firmy {}",
+                "{company}, identita firmy {}",
                 if matches {
                     "se shoduje"
                 } else {
@@ -663,7 +693,7 @@ pub const WORDS: Words = Words {
                 }
             )
         },
-        needs_admin: "vyžaduje správce; nic nebylo odesláno",
+        needs_admin: "potřebuje práva správce; nic nebylo odesláno",
         restarted: "spustila se kopie aplikace se správcovskými právy",
         denied: |reasons: &str| format!("zamítnuto: {reasons}"),
         changes: |count: usize| {
@@ -675,19 +705,19 @@ pub const WORDS: Words = Words {
             format!("hotových kroků: {done}, zbývá: {left}")
         },
         failed: |why: &str| format!("selhalo: {why}"),
-        manifest_changed: "firma změnila manifest; nic nebylo podepsáno",
+        manifest_changed: "firma změnila pravidla; nic jste neodsouhlasili",
         waits_for_approval: |steps: usize| format!("kroků čekajících na schválení: {steps}"),
         unknown: |why: &str| format!("neznámé: {why}"),
     },
     schedule: ScheduleWords {
-        prefix: "Automatické odesílání: ",
+        prefix: "Automatické kontroly: ",
         render: Some(policy),
     },
 };
 
 /// The words that end a schedule: a result that gets worse, or a failing control that passes again,
 /// sends at once.
-const AT_ONCE: &str = "a ihned, když se výsledek zhorší nebo selhávající kontrola znovu projde";
+const AT_ONCE: &str = "a ihned, když se něco změní";
 
 /// "každou hodinu", "každé 2 hodiny", "každých 55 minut": how often, from the minutes.
 fn every(minutes: u32) -> String {
@@ -717,7 +747,7 @@ fn clause(clause: &Clause) -> String {
             check_minutes,
             send_minutes,
         } => format!(
-            "ve firemní síti VPN ({}) kontroluje {}, odesílá ihned po připojení nebo když se výsledek zhorší nebo selhávající kontrola znovu projde, a nejméně {}",
+            "ve firemní VPN ({}) kontroluje {}, odesílá ihned po připojení nebo když se něco změní, a nejméně {}",
             probe(place),
             every(*check_minutes),
             every(*send_minutes)
@@ -730,26 +760,9 @@ fn clause(clause: &Clause) -> String {
 fn policy(policy: &Policy) -> String {
     match policy {
         Policy::Flat {
-            probe:
-                Some(Probe {
-                    name: Some(name),
-                    address,
-                }),
+            probe: Some(_),
             minutes,
-        } => format!(
-            "pouze dokud {name} odpovídá na {address}, {}, {AT_ONCE}",
-            every(*minutes)
-        ),
-        Policy::Flat {
-            probe: Some(Probe {
-                name: None,
-                address,
-            }),
-            minutes,
-        } => format!(
-            "pouze dokud {address} odpovídá, {}, {AT_ONCE}",
-            every(*minutes)
-        ),
+        } => format!("{}, dokud jste ve firemní VPN, {AT_ONCE}", every(*minutes)),
         Policy::Flat {
             probe: None,
             minutes,
@@ -763,273 +776,273 @@ const LIBRARY: &[(&str, &str)] = &[
     // The messages of the issues.
     (
         "Saved scheduled log alarm: {}",
-        "Uložený poplach z plánovaného protokolu: {}",
+        "Automatická kontrola našla problém se záznamy firmy: {}",
     ),
     (
         "This device is not enrolled.",
-        "Toto zařízení není připojeno.",
+        "Tento počítač není registrovaný u firmy.",
     ),
     (
         "The signed local manifest is unavailable: {}",
-        "Podepsaný místní manifest není k dispozici: {}",
+        "Aplikace nemůže načíst pravidla, se kterými jste souhlasili: {}",
     ),
     (
         "Automatic sending is on, but the signed manifest has no schedule.",
-        "Automatické odesílání je zapnuté, ale podepsaný manifest nemá žádný plán.",
+        "Automatické kontroly jsou zapnuté, ale pravidla firmy neurčují, kdy je spouštět.",
     ),
     (
         "The OS job could not be inspected.",
-        "Úlohu operačního systému nešlo zkontrolovat.",
+        "Aplikace nemohla zkontrolovat úlohu na pozadí.",
     ),
     (
         "The gateway enforces a manifest you have not signed.",
-        "Brána vynucuje manifest, který jste nepodepsali.",
+        "Firma změnila svá pravidla. S novými pravidly jste ještě nesouhlasili.",
     ),
     (
         "The signed VPN probe failed.",
-        "Podepsaná zkouška VPN selhala.",
+        "Aplikace se nedostane do firemní sítě.",
     ),
     (
         "Live approval and manifest agreement could not be confirmed.",
-        "Aktuální schválení a shodu manifestu se nepodařilo potvrdit.",
+        "Aplikace se nespojila s firmou, a proto nemohla ověřit váš stav.",
     ),
     (
         "An installation record remains while automatic sending is off.",
-        "Zůstal záznam o instalaci, i když je automatické odesílání vypnuté.",
+        "Automatické kontroly jsou vypnuté, ale jejich nastavení na počítači zůstalo.",
     ),
     (
         "The job last reported a changed manifest: {}",
-        "Úloha naposledy nahlásila změněný manifest: {}",
+        "Poslední automatická kontrola našla nová pravidla firmy: {}",
     ),
     (
         "This device waits for IT approval.",
-        "Toto zařízení čeká na schválení od IT.",
+        "Tento počítač čeká na schválení od IT.",
     ),
     (
         "IT revoked this device. It cannot send claims. Contact IT.",
-        "IT toto zařízení odebralo. Nemůže odesílat zprávy o stavu. Obraťte se na IT.",
+        "IT tento počítač odebralo. Nemůže odesílat výsledky. Obraťte se na IT.",
     ),
     ("damaged: {}", "poškozeno: {}"),
     (
         "The local claim log has {} damaged records; the latest outcome is unknown.",
-        "Místní protokol odeslaných kontrol má poškozených záznamů: {}; poslední výsledek není znám.",
+        "Záznam odeslaných výsledků je poškozený (počet záznamů: {}). Poslední výsledek není známý.",
     ),
     (
         "No claim response is recorded yet.",
-        "Zatím není zaznamenána žádná odpověď na kontrolu.",
+        "Firma zatím na žádnou kontrolu neodpověděla.",
     ),
     (
         "The last claim response is unconfirmed.",
-        "Odpověď na poslední kontrolu není potvrzena.",
+        "Odpověď firmy na poslední kontrolu nedorazila.",
     ),
     (
         "The gateway denied the last claim without a reason.",
-        "Brána zamítla poslední kontrolu bez udání důvodu.",
+        "Firma odmítla poslední kontrolu a neuvedla důvod.",
     ),
     (
         "The saved claim belongs to another device.",
-        "Uložená kontrola patří jinému zařízení.",
+        "Uložený výsledek patří jinému počítači.",
     ),
     (
         "The recorded claim is stale or has a future time.",
-        "Zaznamenaná kontrola je zastaralá nebo má čas v budoucnu.",
+        "Uložený výsledek je příliš starý nebo má chybný čas.",
     ),
     (
         "The saved claim signature could not be verified.",
-        "Podpis uložené kontroly se nepodařilo ověřit.",
+        "Aplikace nemohla ověřit uložený výsledek.",
     ),
     (
         "The machine client is not installed.",
-        "Strojový klient není nainstalován.",
+        "Kopie pro celý počítač není nainstalovaná.",
     ),
     (
         "The machine client is not protected.",
-        "Strojový klient není chráněn.",
+        "Kopie pro celý počítač není chráněná proti změnám.",
     ),
     (
         "The machine client cannot be read.",
-        "Strojového klienta nelze přečíst.",
+        "Aplikace nemůže načíst kopii pro celý počítač.",
     ),
     (
         "The machine client is older than this client.",
-        "Strojový klient je starší než tento klient.",
+        "Kopie pro celý počítač je starší než tato aplikace.",
     ),
     (
         "A SYSTEM task for this home is not the machine client's. open-pact does not change it.",
-        "Úloha SYSTEM pro tuto domovskou složku nepatří strojovému klientovi. open-pact ji nemění.",
+        "V cestě je jiná úloha pro celý počítač pro tento účet. open-pact ji nemění. Informujte IT.",
     ),
     (
         "Automatic sending is on, but its job needs installation or update.",
-        "Automatické odesílání je zapnuté, ale jeho úloha vyžaduje instalaci nebo aktualizaci.",
+        "Automatické kontroly jsou zapnuté, ale na tomto počítači nejsou nastavené.",
     ),
     (
         "A job or saved state remains while automatic sending is off.",
-        "Úloha nebo uložený stav zůstaly, i když je automatické odesílání vypnuté.",
+        "Automatické kontroly jsou vypnuté, ale jejich úloha na pozadí na počítači zůstala.",
     ),
     (
         "Automatic sending waits for the SYSTEM job.",
-        "Automatické odesílání čeká na úlohu SYSTEM.",
+        "Automatické kontroly čekají, až IT nastaví úlohu pro celý počítač.",
     ),
     // Their fixes.
     (
         "Keep the last checkpoint and tell IT.",
-        "Ponechte poslední kontrolní bod a řekněte to IT.",
+        "Nic nemažte ani nepřeinstalovávejte. Ihned informujte IT.",
     ),
-    ("Get an invitation from IT.", "Vyžádejte si pozvánku od IT."),
+    ("Get an invitation from IT.", "Požádejte IT o pozvánku."),
     (
         "Finish the manifest review.",
-        "Dokončete kontrolu manifestu.",
+        "Projděte si nová pravidla a odsouhlaste je.",
     ),
     (
         "Turn automatic sending off.",
-        "Vypněte automatické odesílání.",
+        "Vypněte automatické kontroly.",
     ),
     (
         "Inspect automatic sending before relying on it.",
-        "Zkontrolujte automatické odesílání, než se na něj spolehnete.",
+        "Požádejte IT, aby automatické kontroly prověřilo.",
     ),
     (
         "Review the changes and sign if you agree.",
-        "Prohlédněte si změny a pokud souhlasíte, podepište je.",
+        "Projděte si nová pravidla a pokud s nimi souhlasíte, odsouhlaste je.",
     ),
     (
         "Connect the company network and retry.",
-        "Připojte se k firemní síti a zkuste to znovu.",
+        "Připojte se k firemní síti a stiskněte Zkusit znovu.",
     ),
     (
         "Connect the company VPN, then retry.",
-        "Připojte firemní VPN a zkuste to znovu.",
+        "Připojte se k firemní VPN a stiskněte Zkusit znovu.",
     ),
     (
         "Remove the job and its saved state.",
-        "Odeberte úlohu a její uložený stav.",
+        "Stiskněte Odebrat úlohu.",
     ),
     (
         "Refresh status online, then review the manifest if it still differs.",
-        "Obnovte stav online a pokud se manifest stále liší, zkontrolujte ho.",
+        "Stiskněte Zkusit znovu. Pokud se pravidla stále liší, stiskněte Nová pravidla.",
     ),
     (
         "Continue enrolment and wait for IT.",
-        "Pokračujte v připojení a počkejte na IT.",
+        "Dokončete registraci a počkejte na IT.",
     ),
     (
         "Keep the file and tell IT.",
-        "Soubor ponechte a řekněte to IT.",
+        "Soubor nemažte. Informujte IT.",
     ),
     (
         "Keep the log and tell IT.",
-        "Protokol ponechte a řekněte to IT.",
+        "Záznam nemažte. Informujte IT.",
     ),
     (
         "Run the signed checks and send the first claim.",
-        "Spusťte podepsané kontroly a odešlete první kontrolu.",
+        "Stiskněte Zkontrolovat teď a odešlete první výsledek.",
     ),
     (
         "Refresh with a new check. Keep the log if the failure repeats.",
-        "Obnovte stav novou kontrolou. Pokud se selhání opakuje, ponechte protokol.",
+        "Stiskněte Zkontrolovat teď. Pokud se to opakuje, informujte IT.",
     ),
     (
         "Tell IT and retry the check.",
-        "Řekněte to IT a zkuste kontrolu znovu.",
+        "Informujte IT a potom stiskněte Zkontrolovat teď.",
     ),
     (
         "Check the device clock, then send a new claim.",
-        "Zkontrolujte hodiny zařízení a pak odešlete novou kontrolu.",
+        "Zkontrolujte, že má počítač správné datum a čas, a stiskněte Zkontrolovat teď.",
     ),
     (
         "From an elevated prompt, install the job for the signed schedule.",
-        "Z příkazového řádku s právy správce nainstalujte úlohu pro podepsaný plán.",
+        "Stiskněte Nastavit (jako správce).",
     ),
     (
         "Install the job for the signed schedule.",
-        "Nainstalujte úlohu pro podepsaný plán.",
+        "Stiskněte Nastavit.",
     ),
     (
         "Fix the reported item. Tell IT if the cause is unclear.",
-        "Opravte nahlášenou položku. Pokud je příčina nejasná, řekněte to IT.",
+        "Opravte tuto položku. Pokud nevíte jak, informujte IT.",
     ),
     // Their deadlines.
-    ("Review now.", "Prověřte hned."),
-    (
-        "Not applicable before enrolment.",
-        "Před připojením se neuplatňuje.",
-    ),
+    ("Review now.", "Udělejte to hned."),
+    ("Not applicable before enrolment.", ""),
     ("Before the next claim.", "Před další kontrolou."),
     (
         "No automatic claim can run under this manifest.",
-        "Podle tohoto manifestu nemůže proběhnout žádná automatická kontrola.",
+        "Dokud to neopravíte, automatické kontroly nemohou běžet.",
     ),
     (
         "Before relying on automatic sending.",
-        "Než se na automatické odesílání spolehnete.",
+        "Než se budete spoléhat na automatické kontroly.",
     ),
     (
         "Unknown; new controls can already be in grace.",
-        "Neznámé; nové kontroly už mohou běžet v době odkladu.",
+        "Neznámé. Nová pravidla už mohou mít termín.",
     ),
     (
         "Unknown while the consistency proof is unavailable.",
-        "Neznámé, dokud není k dispozici důkaz konzistence.",
+        "Neznámé, dokud firma nepotvrdí své záznamy.",
     ),
     (
         "No grace deadline follows from the VPN probe.",
-        "Ze zkoušky VPN žádná lhůta odkladu nevyplývá.",
+        "Lhůtu na opravu to nezkracuje.",
     ),
     (
         "Unknown while the gateway cannot be reached.",
-        "Neznámé, dokud brána neodpovídá.",
+        "Neznámé, dokud se aplikace nespojí s firmou.",
     ),
-    ("No grace deadline.", "Žádná lhůta odkladu."),
+    ("No grace deadline.", "Bez termínu."),
     (
         "Unknown; the saved job note has no grace deadline.",
-        "Neznámé; uložená poznámka úlohy neuvádí lhůtu odkladu.",
+        "Neznámé.",
     ),
     (
         "IT has not supplied an approval deadline.",
-        "IT neuvedlo lhůtu schválení.",
+        "IT neurčilo termín.",
     ),
-    ("Revoked now.", "Odebráno nyní."),
+    ("Revoked now.", "Přístup skončil."),
     (
         "Revoked now if the saved state is current.",
-        "Odebráno nyní, pokud je uložený stav aktuální.",
+        "Přístup pravděpodobně skončil.",
     ),
     (
         "Review before trusting this evidence.",
-        "Před důvěrou v tento důkaz ho prověřte.",
+        "Než se na tento výsledek spolehnete, zeptejte se IT.",
     ),
     (
         "Review before trusting claim history.",
-        "Před důvěrou v historii kontrol ji prověřte.",
+        "Než se spolehnete na dřívější výsledky, zeptejte se IT.",
     ),
     (
         "Unknown until the gateway answers a claim.",
-        "Neznámé, dokud brána neodpoví na kontrolu.",
+        "Neznámé, dokud firma neodpoví na kontrolu.",
     ),
     (
         "Unknown; a lost response does not prove rejection.",
-        "Neznámé; ztracená odpověď neznamená zamítnutí.",
+        "Neznámé. Chybějící odpověď neznamená, že firma kontrolu odmítla.",
     ),
     (
         "The gateway denied that claim at the recorded time.",
-        "Brána tuto kontrolu zamítla v zaznamenaném čase.",
+        "Firma tuto kontrolu odmítla.",
     ),
-    ("Claim validity ends at {}.", "Platnost kontroly končí {}."),
+    (
+        "Claim validity ends at {}.",
+        "Poslední výsledek platí do {}.",
+    ),
     (
         "Before the next automatic claim can run.",
-        "Dříve, než proběhne další automatická kontrola.",
+        "Před další automatickou kontrolou.",
     ),
     (
         "Exact deadline unknown; the gateway warning gives no time.",
-        "Přesná lhůta není známa; varování brány neuvádí čas.",
+        "Přesný termín není známý.",
     ),
     (
         "Exact deadline unknown; the claim time is unreadable.",
-        "Přesná lhůta není známa; čas kontroly nelze přečíst.",
+        "Přesný termín není známý.",
     ),
     // The fix that goes with a failing check.
     (
         "Run the client as a SYSTEM scheduled task or an administrator. Check that the Windows security provider and event logs are available.",
-        "Spusťte klienta jako naplánovanou úlohu SYSTEM nebo jako správce. Zkontrolujte, že jsou dostupné poskytovatel zabezpečení Windows a protokoly událostí.",
+        "Aplikace to bez práv správce nemohla zkontrolovat. Informujte IT.",
     ),
     (
         "This check could not read the setting. Run the check again; if it stays unknown, tell IT.",
@@ -1041,7 +1054,7 @@ const LIBRARY: &[(&str, &str)] = &[
     ),
     (
         "This platform does not provide a built-in remote erase check.",
-        "Tato platforma neposkytuje vestavěnou kontrolu vzdáleného vymazání.",
+        "Tento systém nemá vestavěné vzdálené vymazání, které by aplikace mohla zkontrolovat. Informujte IT.",
     ),
     (
         "Enable automatic security updates in the operating system update settings.",
@@ -1065,7 +1078,7 @@ const LIBRARY: &[(&str, &str)] = &[
     ),
     (
         "Encrypt the root volume with LUKS. This usually needs a reinstall or a supported conversion tool.",
-        "Zašifrujte kořenový svazek pomocí LUKS. Obvykle to vyžaduje novou instalaci nebo podporovaný nástroj pro převod.",
+        "Požádejte IT o zašifrování disku.",
     ),
     (
         "Turn on the firewall: System Settings > Network > Firewall.",
@@ -1073,7 +1086,7 @@ const LIBRARY: &[(&str, &str)] = &[
     ),
     (
         "Turn System Integrity Protection back on: start in Recovery, open Terminal and run 'csrutil enable', then restart.",
-        "Znovu zapněte System Integrity Protection: spusťte se do režimu Obnovení, otevřete Terminál, spusťte 'csrutil enable' a restartujte.",
+        "Znovu zapněte System Integrity Protection: spusťte Mac v režimu zotavení, otevřete Terminál, spusťte 'csrutil enable' a restartujte.",
     ),
     (
         "Turn Gatekeeper back on: run 'sudo spctl --global-enable' in Terminal.",
@@ -1081,7 +1094,7 @@ const LIBRARY: &[(&str, &str)] = &[
     ),
     (
         "This control applies only to macOS, so it needs no fix on this system.",
-        "Tato kontrola platí jen pro macOS, proto na tomto systému nevyžaduje opravu.",
+        "Toto pravidlo platí jen pro Mac. Nemusíte nic dělat.",
     ),
     (
         "Turn on Windows Defender Firewall: Settings > Privacy & security > Windows Security > Firewall & network protection.",
@@ -1129,7 +1142,7 @@ const LIBRARY: &[(&str, &str)] = &[
     ),
     (
         "Ask IT to push a password policy with a minimum length, then run the check again.",
-        "Požádejte IT, aby nasadilo pravidla hesla s minimální délkou, a pak spusťte kontrolu znovu.",
+        "Požádejte IT o nastavení minimální délky hesla a potom stiskněte Zkontrolovat teď.",
     ),
     (
         "Set a minimum password length: run 'secpol.msc' > Account Policies > Password Policy > Minimum password length.",
@@ -1165,15 +1178,15 @@ const LIBRARY: &[(&str, &str)] = &[
     ),
     (
         "Enable Secure Boot in the UEFI firmware settings.",
-        "Zapněte Secure Boot v nastavení firmwaru UEFI.",
+        "Požádejte IT o zapnutí Secure Boot.",
     ),
     (
         "Enable Secure Boot in the UEFI firmware settings and use a signed bootloader.",
-        "Zapněte Secure Boot v nastavení firmwaru UEFI a používejte podepsaný zavaděč.",
+        "Požádejte IT o zapnutí Secure Boot.",
     ),
     (
         "Install macOS security updates and restore the XProtect scan service if it was disabled.",
-        "Nainstalujte bezpečnostní aktualizace macOS a obnovte službu kontroly XProtect, pokud byla vypnuta.",
+        "Nainstalujte aktualizace macOS: Nastavení systému > Obecné > Aktualizace softwaru. Pokud to zůstane červené, informujte IT.",
     ),
     (
         "Turn on real-time protection: Windows Security > Virus & threat protection.",
@@ -1189,11 +1202,11 @@ const LIBRARY: &[(&str, &str)] = &[
     ),
     (
         "Use a passphrase to unlock the LUKS root volume before boot.",
-        "Před spuštěním odemykejte kořenový svazek LUKS přístupovou frází.",
+        "Nastavte heslo, které odemyká šifrovaný disk (LUKS) před spuštěním systému.",
     ),
     (
         "Require a BitLocker startup PIN.",
-        "Vyžadujte spouštěcí PIN BitLockeru.",
+        "Požádejte IT o zapnutí PINu BitLockeru při spuštění.",
     ),
     (
         "Install security data updates in System Settings > General > Software Update > Automatic Updates.",
@@ -1201,7 +1214,7 @@ const LIBRARY: &[(&str, &str)] = &[
     ),
     (
         "Update the ClamAV daily database with freshclam.",
-        "Aktualizujte denní databázi ClamAV pomocí freshclam.",
+        "Aktualizujte databázi ClamAV příkazem freshclam.",
     ),
     (
         "Enable Safe Browsing in every installed Chrome, Edge, Brave, or Firefox browser. Safari is not checked because its settings need Full Disk Access.",
@@ -1209,7 +1222,7 @@ const LIBRARY: &[(&str, &str)] = &[
     ),
     (
         "Update Microsoft Defender security intelligence in Windows Security > Virus & threat protection.",
-        "Aktualizujte zabezpečovací informace Microsoft Defenderu: Zabezpečení Windows > Ochrana před viry a hrozbami.",
+        "Aktualizujte Microsoft Defender: Zabezpečení Windows > Ochrana před viry a hrozbami > Aktualizace ochrany.",
     ),
     (
         "Run a Microsoft Defender full scan in Windows Security > Virus & threat protection > Scan options.",
@@ -1217,19 +1230,19 @@ const LIBRARY: &[(&str, &str)] = &[
     ),
     (
         "Increase the Security and System event log sizes in Event Viewer. Keep enough history for the required number of days.",
-        "Zvětšete velikost protokolů událostí Zabezpečení a Systém v Prohlížeči událostí. Uchovejte dost historie pro požadovaný počet dní.",
+        "Požádejte IT, aby počítač uchovával delší historii protokolu událostí.",
     ),
     (
         "Enable successful Audit Process Creation and Include command line in process creation events in Group Policy.",
-        "Zapněte úspěšné auditování vytvoření procesu a zahrnutí příkazového řádku do událostí vytvoření procesu v zásadách skupiny.",
+        "Požádejte IT o zapnutí auditování procesů.",
     ),
     (
         "Enable Turn on PowerShell Script Block Logging in Group Policy > Windows Components > Windows PowerShell.",
-        "Zapněte protokolování bloků skriptů PowerShellu v zásadách skupiny > Součásti systému Windows > Windows PowerShell.",
+        "Požádejte IT o zapnutí protokolování PowerShellu.",
     ),
     (
         "Review Security event 1102 and System event 104 in Event Viewer. Investigate why the logs were cleared.",
-        "Zkontrolujte událost zabezpečení 1102 a událost systému 104 v Prohlížeči událostí. Prošetřete, proč byly protokoly vymazány.",
+        "Někdo vymazal protokol událostí tohoto počítače. Informujte IT.",
     ),
     (
         "Turn on Check apps and files in Windows Security > App & browser control. Enable SmartScreen or Safe Browsing in Chrome, Edge, Brave, and Firefox. Check managed browser policies too.",
@@ -1241,36 +1254,36 @@ const LIBRARY: &[(&str, &str)] = &[
     ),
     (
         "Review journald storage limits and access to the system journal.",
-        "Zkontrolujte limity úložiště journald a přístup k systémovému žurnálu.",
+        "Požádejte IT o delší historii systémového protokolu.",
     ),
     (
         "Review the antivirus scan history. XProtect has no user-requested full scan.",
-        "Zkontrolujte historii kontrol antiviru. XProtect nemá úplnou kontrolu na žádost uživatele.",
+        "macOS kontroluje soubory sám. Pokud to zůstane červené, informujte IT.",
     ),
     (
         "Review Windows audit and PowerShell logging policy and event history.",
-        "Zkontrolujte zásady auditu Windows a protokolování PowerShellu a historii událostí.",
+        "Požádejte IT o kontrolu nastavení protokolování ve Windows.",
     ),
     (
         "Review the system log storage policy. macOS unified log retention is size-based.",
-        "Zkontrolujte zásady úložiště systémových protokolů. Uchovávání sjednoceného protokolu macOS se řídí velikostí.",
+        "Požádejte IT o delší historii systémového protokolu.",
     ),
     // The list of what removing open-pact does, and its notes.
     (
         "Turn off automatic sending: remove the {}.",
-        "Vypnout automatické odesílání: odebrat {}.",
+        "Vypnout automatické kontroly: odebrat {}.",
     ),
     (
         "Delete the device key ({}). This device can no longer sign claims.",
-        "Smazat klíč zařízení ({}). Toto zařízení pak nemůže podepisovat výsledky.",
+        "Smazat klíč počítače ({}). Počítač pak nemůže odesílat výsledky.",
     ),
     (
         "Delete the client files in {}: {}. Then delete the folders {} when they are empty.",
-        "Smazat soubory klienta v {}: {}. Potom smazat složky {}, až budou prázdné.",
+        "Smazat soubory open-pact v {}: {}. Potom smazat prázdné složky {}.",
     ),
     (
         "Delete the client files in {}: {}.",
-        "Smazat soubory klienta v {}: {}.",
+        "Smazat soubory open-pact v {}: {}.",
     ),
     ("Delete the empty folder {}.", "Smazat prázdnou složku {}."),
     (
@@ -1279,11 +1292,11 @@ const LIBRARY: &[(&str, &str)] = &[
     ),
     (
         "The lock file {} stays. It is empty. Every command of open-pact for this home uses it, so it is never deleted. Delete it by hand when you do not use open-pact on this computer anymore.",
-        "Soubor zámku {} zůstává. Je prázdný. Používá ho každý příkaz open-pact pro tuto domovskou složku, proto se nikdy nemaže. Smažte ho ručně, až open-pact na tomto počítači nebudete používat.",
+        "Prázdný soubor {} zůstává. Smažte ho, až open-pact na tomto počítači nebudete používat.",
     ),
     (
         "{} still lists this device ({}). It is not revoked. Ask IT to revoke it.",
-        "{} stále uvádí toto zařízení ({}). Není zrušeno. Požádejte IT, aby ho zrušilo.",
+        "{} stále uvádí tento počítač ({}). Požádejte IT, aby ho odebralo.",
     ),
     (
         "Settings, Apps, open-pact client, Uninstall",
@@ -1295,11 +1308,11 @@ const LIBRARY: &[(&str, &str)] = &[
     ),
     (
         "Then remove the program itself: {words}.",
-        "Potom odeberte samotný program: {}.",
+        "Potom odeberte program: {}.",
     ),
     (
         "The TPM key stays: this account cannot delete it. Only {words} may remove it, with `{} delete-device-key`.",
-        "Klíč TPM zůstává: tento účet ho nemůže smazat. Smazat ho může jen {}, příkazem `{} delete-device-key`.",
+        "Klíč počítače v bezpečnostním čipu (TPM) zůstává, protože ho váš účet nemůže smazat. Požádejte IT o smazání: {}, `{} delete-device-key`.",
     ),
     (
         "the account that made the key, or SYSTEM",
@@ -1311,16 +1324,16 @@ const LIBRARY: &[(&str, &str)] = &[
     ),
     (
         "A SYSTEM job ({}) runs for this device.",
-        "Pro toto zařízení běží úloha SYSTEM ({}).",
+        "Pro tento počítač běží úloha pro celý počítač ({}).",
     ),
     (
         "A SYSTEM job runs for this device.",
-        "Pro toto zařízení běží úloha SYSTEM.",
+        "Pro tento počítač běží úloha pro celý počítač.",
     ),
     ("It stays.", "Zůstane."),
     (
         "This client never removes it or its state.",
-        "Tento klient ji ani její stav nikdy neodebírá.",
+        "Tato aplikace ji neodebírá. Odebírá ji IT.",
     ),
     (
         "IT removes it before the MSI is uninstalled, because the MSI uninstall does not remove it: see docs/windows-machine-install.md, section Remove the package.",
@@ -1328,7 +1341,7 @@ const LIBRARY: &[(&str, &str)] = &[
     ),
     (
         "This account cannot read SYSTEM jobs.",
-        "Tento účet nemůže číst úlohy SYSTEM.",
+        "Váš účet nevidí úlohy pro celý počítač.",
     ),
     (
         "If the SYSTEM job {} runs for this device, {words}",
@@ -1342,11 +1355,11 @@ const LIBRARY: &[(&str, &str)] = &[
     ("{} is not a key name", "{} není název klíče"),
     (
         "the list names {}, which is not inside the client home",
-        "seznam uvádí {}, což není uvnitř domovské složky klienta",
+        "seznam uvádí {}, což je mimo složku open-pact",
     ),
     (
         "the list names {}, which is not this client home",
-        "seznam uvádí {}, což není domovská složka tohoto klienta",
+        "seznam uvádí {}, což není tato složka open-pact",
     ),
     (
         "The job {} is not in the list you approved.",
@@ -1354,7 +1367,7 @@ const LIBRARY: &[(&str, &str)] = &[
     ),
     (
         "A device key is here that the list you approved does not name.",
-        "Je tu klíč zařízení, který seznam schválený vámi neuvádí.",
+        "Počítač má klíč, který není na seznamu, který jste schválili.",
     ),
     (
         "The device key is not the one in the list you approved.",
@@ -1362,179 +1375,176 @@ const LIBRARY: &[(&str, &str)] = &[
     ),
     (
         "The home folder is not the one in the list you approved.",
-        "Domovská složka není ta ze seznamu, který jste schválili.",
+        "Složka open-pact není ta ze seznamu, který jste schválili.",
     ),
     ("Nothing was removed.", "Nic nebylo odebráno."),
     (
         "Run uninstall again for a new list.",
-        "Spusťte odebrání znovu, aby se vytvořil nový seznam.",
+        "Stiskněte Vytvořit nový seznam.",
     ),
     ("Done: {}", "Hotovo: {}"),
     ("Not done: {}", "Nehotovo: {}"),
     (
         "read who the home folder is",
-        "zjištění, komu patří domovská složka",
+        "zjištění, komu patří složka open-pact",
     ),
     (
         "Sign the manifest {} with your owner key {}.",
-        "Podepsat manifest {} vaším klíčem vlastníka {}.",
+        "Zaznamenat váš souhlas s pravidly firmy (verze {}, váš klíč {}).",
     ),
     (
         "Create the device key in the Secure Enclave ({} names it). A Mac without one gets a key file instead.",
-        "Vytvořit klíč zařízení v Secure Enclave (pojmenovává ho {}). Mac bez něj dostane místo toho soubor s klíčem.",
+        "Vytvořit klíč tohoto počítače v bezpečnostním čipu Macu ({}).",
     ),
     (
         "Create the device key in the TPM ({} names it).",
-        "Vytvořit klíč zařízení v TPM (pojmenovává ho {}).",
+        "Vytvořit klíč tohoto počítače v bezpečnostním čipu (TPM, {}).",
     ),
     (
         "Create the device key as a file: {}.",
-        "Vytvořit klíč zařízení jako soubor: {}.",
+        "Vytvořit klíč tohoto počítače v souboru: {}.",
     ),
     (
         "Enrol this device at {} and wait until IT approves it.",
-        "Připojit toto zařízení k {} a počkat, až ho IT schválí.",
+        "Zaregistrovat tento počítač u {} a počkat na schválení od IT.",
     ),
     (
         "Enrol this device at {}. This command does not wait for IT to approve it.",
-        "Připojit toto zařízení k {}. Tento příkaz nečeká na schválení od IT.",
+        "Zaregistrovat tento počítač u {}. IT ho schválí později.",
     ),
     (
         "After IT approves it, turn on automatic sending. {schedule}. The job is the {}.",
-        "Až IT zařízení schválí, zapnout automatické odesílání. {}. Úloha je {}.",
+        "Až IT počítač schválí, aplikace spustí kontroly. {}.",
     ),
     (
         "After IT approves it, stop the job that runs now: turn off automatic sending. The job is the {} (this account cannot read SYSTEM jobs, so it cannot check that job: IT verifies it from an elevated prompt before it is removed).",
-        "Až IT zařízení schválí, zastavit úlohu, která běží nyní: vypnout automatické odesílání. Úloha je {} (tento účet nemůže číst úlohy SYSTEM, a proto ji nemůže ověřit: IT ji ověří z příkazového řádku správce před odebráním).",
+        "Až IT počítač schválí, vypnout staré automatické kontroly ({}). IT úlohu pro celý počítač před odebráním zkontroluje.",
     ),
     (
         "After IT approves it, stop the job that runs now: turn off automatic sending. The job is the {}.",
-        "Až IT zařízení schválí, zastavit úlohu, která běží nyní: vypnout automatické odesílání. Úloha je {}.",
+        "Až IT počítač schválí, vypnout staré automatické kontroly ({}).",
     ),
     (
         "Run the checks and send the first claim.",
-        "Provést kontroly a odeslat první výsledek.",
+        "Provést první kontrolu a odeslat výsledek.",
     ),
     (
         "Send the first check under the manifest {}.",
-        "Odeslat první kontrolu podle manifestu {}.",
+        "Odeslat první výsledek podle odsouhlasených pravidel ({}).",
     ),
     (
         "The manifest hash that you gave differs from the signed manifest.",
-        "Otisk manifestu, který jste zadali, se liší od podepsaného manifestu.",
+        "Pravidla, která jste prohlíželi, nejsou ta, se kterými jste souhlasili. Projděte si je znovu.",
     ),
     (
         "You signed it after you approved the first send.",
-        "Podepsali jste ho po schválení prvního odeslání.",
+        "Souhlasili jste s nimi až po schválení prvního výsledku.",
     ),
     (
         "No approval of the first send is saved for this device.",
-        "Pro toto zařízení není uloženo žádné schválení prvního odeslání.",
+        "Odeslání prvního výsledku jste ještě neschválili.",
     ),
     ("Nothing was sent yet.", "Zatím nebylo nic odesláno."),
     (
         "What this device would do changed after you read the list. Read the new list and approve it again: {}. Nothing was done.",
-        "To, co by toto zařízení udělalo, se změnilo po přečtení seznamu. Přečtěte si nový seznam a schvalte ho znovu: {}. Nic se neprovedlo.",
+        "Kroky se po přečtení změnily. Přečtěte si nový seznam a znovu ho schvalte: {}. Nic se neprovedlo.",
     ),
-    ("Check the invitation", "Kontrola pozvánky"),
+    ("Check the invitation", "Ověření pozvánky"),
     (
         "Review and sign the manifest",
-        "Kontrola a podpis manifestu",
+        "Projití a odsouhlasení pravidel",
     ),
-    ("Enrol this device", "Připojení tohoto zařízení"),
+    ("Enrol this device", "Registrace počítače"),
     ("Wait for IT approval", "Čekání na schválení od IT"),
-    ("Set up this device", "Nastavení tohoto zařízení"),
-    (
-        "First check and claim",
-        "První kontrola a odeslání výsledku",
-    ),
+    ("Set up this device", "Nastavení počítače"),
+    ("First check and claim", "První kontrola"),
     (
         "Waiting for the scheduled job",
-        "Čekání na naplánovanou úlohu",
+        "Čekání na automatickou kontrolu",
     ),
-    ("manifest_hash", "otisk manifestu"),
-    ("device_pseudonym", "pseudonym zařízení"),
-    ("device_key", "klíč zařízení"),
+    ("manifest_hash", "verze pravidel"),
+    ("device_pseudonym", "anonymní ID počítače"),
+    ("device_key", "klíč počítače"),
     ("nonce", "jednorázový kód"),
     ("time", "čas"),
-    ("client_version", "verze klienta"),
+    ("client_version", "verze aplikace"),
     ("os", "operační systém"),
-    ("trust_level", "úroveň důvěry"),
+    ("trust_level", "úroveň ochrany klíče počítače"),
     ("vpn_certificate_request", "žádost o certifikát VPN"),
-    ("virtualized", "virtualizace"),
-    ("log_checkpoint", "kontrolní bod protokolu"),
-    ("report only", "pouze hlášení"),
+    ("virtualized", "zda jde o virtuální počítač"),
+    ("log_checkpoint", "pozice v záznamech firmy"),
+    ("report only", "jen se zjišťuje"),
     (
         "unknown without a signed manifest",
-        "bez podepsaného manifestu není známo",
+        "neznámé, dokud neodsouhlasíte pravidla",
     ),
     (
         "none; the signed manifest defines no automatic sending",
-        "žádné; podepsaný manifest neurčuje automatické odesílání",
+        "vypnuto: firma nenastavila automatické kontroly",
     ),
     (
         "An accepted saved response does not prove a verified certificate install.",
-        "Přijatá uložená odpověď neprokazuje ověřenou instalaci certifikátu.",
+        "Přijatý výsledek nedokazuje, že se certifikát VPN nainstaloval.",
     ),
     (
         "Exact grace deadlines are unavailable; the gateway returns text, not first-failure times.",
-        "Přesné lhůty odkladu nejsou k dispozici; brána vrací text, ne časy prvního selhání.",
+        "Přesné termíny na opravu nejsou známé.",
     ),
     (
         "Automatic sending consent is unknown because device.json is damaged.",
-        "Souhlas s automatickým odesíláním není znám, protože soubor device.json je poškozen.",
+        "Aplikace nepozná, zda jste automatické kontroly zapnuli, protože soubor nastavení je poškozený.",
     ),
     (
         "busy: another command changed this device during status",
-        "zaneprázdněno: jiný příkaz změnil toto zařízení při čtení stavu",
+        "obsazeno: jiná akce změnila open-pact během čtení; zkuste to znovu",
     ),
     (
         "Local mode makes no network or OS job queries.",
-        "Místní režim se neptá sítě ani operačního systému na úlohy.",
+        "Aplikace se kvůli tomuto zobrazení nespojila s firmou.",
     ),
     (
         "Approval, manifest agreement, and live VPN state can have changed.",
-        "Schválení, shoda manifestu a aktuální stav VPN se mohly změnit.",
+        "Schválení, pravidla a stav VPN se mezitím mohly změnit.",
     ),
     (
         "Gateway refresh failed: {}",
-        "Obnovení z brány se nezdařilo: {}",
+        "Aplikace se nespojila s firmou: {}",
     ),
     (
         "The gateway company key differs from the pinned key.",
-        "Klíč firmy z brány se liší od připnutého klíče.",
+        "Identita firmy se od registrace změnila. Nepokračujte a informujte IT.",
     ),
     (
         "The gateway manifest signature did not verify.",
-        "Podpis manifestu z brány se nepodařilo ověřit.",
+        "Aplikace nemohla ověřit pravidla firmy. Informujte IT.",
     ),
     (
         "No consistency proof from the gateway: {}",
-        "Brána neposkytla důkaz konzistence: {}",
+        "Firma nemohla potvrdit své záznamy: {}",
     ),
     (
         "no consistency proof from the gateway: {}",
-        "brána neposkytla důkaz konzistence: {}",
+        "firma nemohla potvrdit své záznamy: {}",
     ),
     (
         "the company key changed: pinned {}, gateway now shows {}",
-        "klíč firmy se změnil: připnutý {}, brána nyní ukazuje {}",
+        "identita firmy se změnila: dříve {}, nyní {}",
     ),
     (
         "the log key changed: pinned {}, gateway now shows {}",
-        "klíč protokolu se změnil: připnutý {}, brána nyní ukazuje {}",
+        "klíč záznamů firmy se změnil: dříve {}, nyní {}",
     ),
     (
         "SYSTEM job; installation and protected state not inspected",
-        "úloha SYSTEM; instalace a chráněný stav nebyly zkontrolovány",
+        "úloha pro celý počítač; nezkontrolováno",
     ),
     (
         "a SYSTEM task that is not the machine client's; OS checked now",
-        "úloha SYSTEM, která nepatří strojovému klientovi; operační systém právě zkontrolován",
+        "v cestě je jiná úloha pro celý počítač",
     ),
     (
         "The scheduled job is out of date. Run `{} schedule on`.",
-        "Naplánovaná úloha je zastaralá. Spusťte `{} schedule on`.",
+        "Úloha na pozadí je zastaralá. Stiskněte Nastavit.",
     ),
     (
         "Task Scheduler could not be read ({}). The job is unconfirmed. Ask IT to inspect the task from an elevated PowerShell prompt.",
@@ -1546,11 +1556,11 @@ const LIBRARY: &[(&str, &str)] = &[
     ),
     (
         "SYSTEM job installation is unconfirmed. Ask IT to inspect the task from an elevated PowerShell prompt.",
-        "Instalace úlohy SYSTEM není potvrzena. Požádejte IT, aby úlohu zkontrolovalo z příkazového řádku PowerShell spuštěného jako správce.",
+        "Instalace úlohy pro celý počítač (SYSTEM) není potvrzena. Požádejte IT, aby úlohu zkontrolovalo z příkazového řádku PowerShell spuštěného jako správce.",
     ),
     (
         "A SYSTEM task {} for this home runs {}, not the machine client at {}.",
-        "Úloha SYSTEM {} pro tuto domovskou složku spouští {}, ne strojového klienta v {}.",
+        "Úloha pro celý počítač (SYSTEM) {} pro tuto domovskou složku spouští {}, ne kopii pro celý počítač v {}.",
     ),
     ("open-pact does not change it.", "open-pact ji nemění."),
     (
@@ -1561,7 +1571,7 @@ const LIBRARY: &[(&str, &str)] = &[
     ("Then run:", "Potom spusťte:"),
     (
         "Install or repair the machine client first, as the machine client fix says.",
-        "Nejdřív nainstalujte nebo opravte strojového klienta, jak říká oprava strojového klienta.",
+        "Nejdřív nainstalujte nebo opravte kopii pro celý počítač, jak říká oprava kopie pro celý počítač.",
     ),
     (
         "Then run its `schedule on --system` from an elevated PowerShell prompt.",
@@ -1569,7 +1579,7 @@ const LIBRARY: &[(&str, &str)] = &[
     ),
     (
         "Run `{} status --online` to check the machine client.",
-        "Spusťte `{} status --online` a zkontrolujte strojového klienta.",
+        "Spusťte `{} status --online` a zkontrolujte kopii pro celý počítač.",
     ),
     (
         "Install or repair it first when it is missing.",
@@ -1577,7 +1587,7 @@ const LIBRARY: &[(&str, &str)] = &[
     ),
     (
         "The machine client is not installed at {}.",
-        "Strojový klient není nainstalován v {}.",
+        "Kopie pro celý počítač není nainstalovaná v {}.",
     ),
     (
         "Install it from an elevated Windows PowerShell 5.1 prompt (powershell.exe, not pwsh):",
@@ -1586,11 +1596,11 @@ const LIBRARY: &[(&str, &str)] = &[
     ("{} is not protected ({}).", "{} není chráněn ({})."),
     (
         "Ask IT, or uninstall the machine client and install it again with this block:",
-        "Požádejte IT, nebo strojového klienta odinstalujte a znovu nainstalujte tímto blokem:",
+        "Požádejte IT, nebo kopii pro celý počítač odinstalujte a znovu nainstalujte tímto blokem:",
     ),
     (
         "The machine client at {} is version {}, and this client is version {}.",
-        "Strojový klient v {} má verzi {} a tento klient má verzi {}.",
+        "Kopie pro celý počítač v {} má verzi {} a tato aplikace má verzi {}.",
     ),
     (
         "Upgrade it from an elevated Windows PowerShell 5.1 prompt (powershell.exe, not pwsh):",
@@ -1602,7 +1612,7 @@ const LIBRARY: &[(&str, &str)] = &[
     ),
     (
         "Cannot read the machine client: {}.",
-        "Strojového klienta nelze přečíst: {}.",
+        "Kopii pro celý počítač nelze přečíst: {}.",
     ),
     (
         "For IT deployment, deploy the verified MSI with your deployment tool. Microsoft does not support the winget command-line tool as SYSTEM, even when Intune or Group Policy starts it.",
@@ -1614,7 +1624,7 @@ const LIBRARY: &[(&str, &str)] = &[
     ),
     (
         "The old copy in {} stays. Remove that folder after you removed every open-pact SYSTEM task on this device.",
-        "Stará kopie v {} zůstává. Tu složku odeberte až poté, co odeberete každou úlohu SYSTEM open-pact na tomto zařízení.",
+        "Stará kopie v {} zůstává. Tu složku odeberte až poté, co odeberete každou úlohu pro celý počítač (SYSTEM) open-pact na tomto zařízení.",
     ),
     ("Missing command stderr", "Příkazu chybí chybový výstup"),
     ("Missing command stdout", "Příkazu chybí standardní výstup"),
@@ -1626,7 +1636,7 @@ const LIBRARY: &[(&str, &str)] = &[
     ("stdin writer stopped", "Zápis vstupu se zastavil"),
     (
         "{} did not finish within {} seconds and was stopped.",
-        "{} neskončil do {} s a byl zastaven.",
+        "{} trval déle než {} s, proto ho aplikace zastavila. Zkuste to znovu.",
     ),
     ("Invalid JSON from {}: {}", "Neplatný JSON od {}: {}"),
     (
@@ -1653,11 +1663,11 @@ const LIBRARY: &[(&str, &str)] = &[
     ("Invalid install destination", "Neplatné místo instalace"),
     (
         "Installed CLI version does not match the bundled CLI",
-        "Nainstalovaná verze nástroje příkazové řádky neodpovídá přibalené",
+        "Nainstalovaný pomocný program nemá verzi, kterou aplikace potřebuje. Ukončete aplikaci a znovu ji otevřete.",
     ),
     (
         "Invalid CLI location",
-        "Neplatné umístění nástroje příkazové řádky",
+        "Pomocný program je na neočekávaném místě",
     ),
     (
         "Cannot locate the home directory",
@@ -1665,30 +1675,43 @@ const LIBRARY: &[(&str, &str)] = &[
     ),
     (
         "The profile of the user who runs this app was not found, so the SYSTEM job cannot know whose profile to use.",
-        "Profil uživatele, který tuto aplikaci spouští, nebyl nalezen, a úloha SYSTEM proto neví, který profil použít.",
+        "Aplikace nenašla váš uživatelský profil, a proto nemůže nastavit úlohu pro celý počítač. Informujte IT.",
     ),
     // The texts that the engine of the app writes: its errors, its warnings and the output of a
     // removal. The engine stores them in English, and the words of the shown language say them.
     (
         "{} is the copy that the scheduled job runs, so it is not removed.",
-        "{} je kopie, kterou spouští naplánovaná úloha, proto se neodebírá.",
+        "{} je kopie, kterou používá úloha na pozadí, proto zůstane.",
     ),
     (
         "The machine client is managed by an administrator and is not removed here.",
-        "Strojového klienta spravuje správce, a proto se zde neodebírá.",
+        "Kopii pro celý počítač spravuje IT, proto ji aplikace neodebere.",
     ),
     ("Done.", "Hotovo."),
     (
         "The restart as administrator was cancelled or did not start: {words}",
-        "Restart jako správce byl zrušen nebo se nespustil: {}",
+        "Aplikace se nerestartovala jako správce: {}",
     ),
     (
         "The scheduled job still runs {}, not the installed command line tool: {words}",
-        "Naplánovaná úloha stále spouští {}, ne nainstalovaný nástroj příkazové řádky: {}",
+        "Úloha na pozadí stále používá {}, ne nainstalovaný pomocný program: {}",
     ),
     (
         "The tool is installed, but Terminal setup failed: {words}. Add {} to your PATH by hand.",
         "Nástroj je nainstalován, ale nastavení Terminálu selhalo: {}. Přidejte {} do PATH ručně.",
+    ),
+    // The notes of the Terminal strip that the app writes itself.
+    (
+        "The machine install registers open-pact:// links (HKLM)",
+        "Instalace pro celý počítač registruje odkazy open-pact:// (HKLM)",
+    ),
+    (
+        "open-pact:// links open this app",
+        "Odkazy open-pact:// otevírají tuto aplikaci",
+    ),
+    (
+        "Windows reopens this app after an upgrade",
+        "Windows po aktualizaci aplikaci znovu otevře",
     ),
 ];
 
@@ -1713,7 +1736,7 @@ mod tests {
     fn a_lost_removal_ends_its_error_with_one_period() {
         assert_eq!(
             (CS.remove.lost_body)("Nic nebylo odebráno."),
-            "Nic nebylo odebráno. Aplikace nepozná, co zbylo. Než odeberete cokoli dalšího, vytvořte nový seznam."
+            "Nic nebylo odebráno. Aplikace nepozná, co tu ještě zůstalo. Než odeberete cokoli dalšího, stiskněte Vytvořit nový seznam."
         );
     }
 

@@ -474,7 +474,7 @@ mod tests {
         let available = UpdateState::None.after_check(Some("0.1.1".into()));
         assert_eq!(
             available.text(&EN).as_deref(),
-            Some("open-pact desktop 0.1.1 is available")
+            Some("A new version of open-pact (0.1.1) is available")
         );
         assert_eq!(available.button(&EN), Some("Update"));
         assert_eq!(available.startable(), Some("0.1.1"));
@@ -490,7 +490,7 @@ mod tests {
         let failed = UpdateState::Failed("0.1.1".into(), "no network".into());
         assert_eq!(
             failed.text(&EN).as_deref(),
-            Some("Update to 0.1.1 failed: no network")
+            Some("The update to 0.1.1 did not work: no network")
         );
         assert_eq!(failed.button(&EN), Some("Try again"));
         let done = UpdateState::Done("0.1.1".into());
@@ -506,12 +506,12 @@ mod tests {
         let available = UpdateState::Available("0.1.1".into());
         assert_eq!(
             available.text(&CS).as_deref(),
-            Some("open-pact desktop 0.1.1 je k dispozici")
+            Some("Je k dispozici nová verze open-pact (0.1.1)")
         );
         assert_eq!(available.button(&CS), Some("Aktualizovat"));
         assert_eq!(
             cli_notice(&CS, "0.6.1", None).0,
-            "Příkazový nástroj 0.6.1 je k dispozici. Novou verzi nástroje nainstaluje aktualizace aplikace."
+            "Je k dispozici nová verze pomocného programu (0.6.1). Získáte ji aktualizací aplikace."
         );
     }
 
@@ -520,14 +520,14 @@ mod tests {
         assert_eq!(
             cli_notice(&EN, "0.6.1", Some("brew upgrade open-pact-client")),
             (
-                "Command line tool 0.6.1 is available".to_owned(),
+                "A new version of the helper program (0.6.1) is available".to_owned(),
                 Some("brew upgrade open-pact-client")
             )
         );
         assert_eq!(
             cli_notice(&EN, "0.6.1", None),
             (
-                "Command line tool 0.6.1 is available. The app update brings it.".to_owned(),
+                "A new version of the helper program (0.6.1) is available. Update the app to get it.".to_owned(),
                 None
             )
         );

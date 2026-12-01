@@ -413,21 +413,18 @@ mod tests {
     fn status_fields_map_to_human_wording() {
         assert_eq!(
             approval_text(&EN, Some("approved"), false),
-            "Approved · last known, not confirmed now"
+            "Approved (last known, not checked now)"
         );
-        assert_eq!(
-            approval_text(&EN, Some("pending"), true),
-            "Waiting for IT to approve"
-        );
+        assert_eq!(approval_text(&EN, Some("pending"), true), "Waiting for IT");
         assert_eq!(job_text(&EN, "OS job not checked"), "Not checked yet");
         assert_eq!(
             job_text(&EN, "installation recorded; OS job not checked"),
-            "Installed · not checked yet"
+            "Set up (not checked yet)"
         );
         assert_eq!(agreement_text(&EN, "unknown; gateway not checked"), None);
         assert_eq!(
             agreement_text(&EN, "yes; gateway checked now").unwrap(),
-            "Same list as the company"
+            "Same as your company's current rules"
         );
     }
 
@@ -435,20 +432,17 @@ mod tests {
     fn join_details_read_plainly() {
         assert_eq!(
             step_detail(&EN, Some(&json!({"device_code": "0a1b2c3d"}))),
-            "Device code 0a1b2c3d. Send it to IT."
+            "Computer code 0a1b2c3d. Send it to IT."
         );
     }
 
     #[test]
     fn job_states_read_as_needs_update_or_installation() {
-        assert_eq!(job_text(&EN, "out of date; OS checked now"), "Needs update");
-        assert_eq!(
-            job_text(&EN, "missing; OS checked now"),
-            "Needs installation"
-        );
+        assert_eq!(job_text(&EN, "out of date; OS checked now"), "Needs repair");
+        assert_eq!(job_text(&EN, "missing; OS checked now"), "Not set up");
         assert_eq!(
             job_text(&EN, "installed and current; OS checked now"),
-            "Installed"
+            "Working"
         );
         assert!(job_needs_install("out of date; OS checked now"));
         assert!(!job_needs_install("installed and current; OS checked now"));

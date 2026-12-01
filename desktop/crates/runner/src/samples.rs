@@ -608,11 +608,22 @@ pub fn changes() -> AcceptPreview {
         signed_hash: hash("a1"),
         published_hash: hash("b2"),
         changes: vec![
-            ManifestChange::new("Password length", Some("8".into()), Some("10".into())),
+            // The texts of a control and of a term as the client library writes them.
             ManifestChange::new(
-                "Send results automatically",
-                Some("2h".into()),
-                Some("55m".into()),
+                "password_min_length",
+                Some("must be >= 8 on macos, windows, linux (grace 7d, reports value); check password_min_length".into()),
+                Some("must be >= 10 on macos, windows, linux (grace 7d, reports value); check password_min_length".into()),
+            ),
+            ManifestChange::new(
+                "screen_lock",
+                Some("not required on macos, windows, linux (grace 3d, reports value); check screen_lock".into()),
+                Some("must be le_5min on macos, windows; not required on linux (grace 3d, reports value); check screen_lock".into()),
+            ),
+            ManifestChange::new("claim_max_age", Some("24h".into()), Some("12h".into())),
+            ManifestChange::new(
+                "disclosed_metadata",
+                Some("manifest_hash, nonce, time".into()),
+                Some("manifest_hash, nonce, time, os".into()),
             ),
         ],
         schedule_widened: true,
@@ -660,7 +671,7 @@ mod tests {
         report_vpn_only();
         report_with_update(None);
         denied_check();
-        assert_eq!(changes().changes.len(), 2);
+        assert_eq!(changes().changes.len(), 4);
         assert!(preview().schedule.is_some());
         assert_eq!(preview().plan.len(), 5);
         let (plan, notes) = uninstall_plan();

@@ -1926,7 +1926,7 @@ impl AppView {
             Screen::Changed(changes) => {
                 let mut list = table();
                 for change in &changes.changes {
-                    let say = |text: &str| change_text(w, &change.id, text);
+                    let say = |text: &str| change_value(w, &change.id, text);
                     let now = change
                         .after
                         .as_deref()
@@ -1948,8 +1948,13 @@ impl AppView {
                             .border_b_1()
                             .border_color(rgb(RULE_2))
                             .when(self.narrow, |row| row.flex_col().items_stretch().gap_1())
-                            // The id keeps room for its words, and a long one wraps inside that room.
-                            .child(div().flex_none().max_w(px(200.)).child(change.id.clone()))
+                            // The name keeps room for its words, and a long one wraps inside that room.
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .max_w(px(200.))
+                                    .child(change_name(w, &change.id)),
+                            )
                             .child(
                                 div()
                                     .min_w_0()
@@ -2163,14 +2168,6 @@ fn response_word(w: &Words, response: &str) -> String {
 
 /// A value of a manifest change in the words of the language. A schedule is said as the status
 /// screen says it. Other values are rules and their durations.
-fn change_text(w: &Words, id: &str, text: &str) -> String {
-    if id == "schedule" {
-        policy_text(w, text)
-    } else {
-        duration_text(w, text)
-    }
-}
-
 fn schedule_text(w: &Words, schedule: &Schedule) -> String {
     let line = schedule.to_string();
     let line = line.strip_prefix("Automatic claims: ").unwrap_or(&line);
@@ -2947,8 +2944,6 @@ mod tests {
     #[cfg(feature = "snapshot")]
     use super::AppView;
     #[cfg(feature = "snapshot")]
-    use super::change_text;
-    #[cfg(feature = "snapshot")]
     use super::status_after_read;
     use super::{
         Enrolment, IncomingStep, LinkDecision, LinkNotice, MissingTool, Notice, Outcome, Reason,
@@ -2959,6 +2954,8 @@ mod tests {
     #[cfg(feature = "snapshot")]
     use runner::lang::Lang;
     use runner::link::Incoming;
+    #[cfg(feature = "snapshot")]
+    use runner::status_text::change_value as change_text;
     use runner::words::{CS, EN};
     #[cfg(feature = "snapshot")]
     use runner::{Runner, engine::Engine};
@@ -3035,23 +3032,23 @@ mod tests {
         );
         assert_eq!(
             error.text(&EN),
-            "The restart as administrator was cancelled or did not start: access denied"
+            "The app did not restart as administrator: access denied"
         );
         assert_eq!(
             error.text(&CS),
-            "Restart jako správce byl zrušen nebo se nespustil: access denied"
+            "Aplikace se nerestartovala jako správce: access denied"
         );
         assert_eq!(Notice::SystemWait.text(&EN), EN.screen.system_wait);
         assert_eq!(Notice::SystemWait.text(&CS), CS.screen.system_wait);
         let changes = Outcome::Changes(samples::changes());
-        assert_eq!(changes.summary(&EN), "2 changes");
-        assert_eq!(changes.summary(&CS), "2 změny");
+        assert_eq!(changes.summary(&EN), "4 changes");
+        assert_eq!(changes.summary(&CS), "4 změny");
         let failed = Outcome::UninstallLost(
             "The restart as administrator was cancelled or did not start: x".into(),
         );
         assert_eq!(
             failed.summary(&CS),
-            "selhalo: Restart jako správce byl zrušen nebo se nespustil: x"
+            "selhalo: Aplikace se nerestartovala jako správce: x"
         );
     }
 
@@ -3065,16 +3062,13 @@ mod tests {
             change.before.as_deref().unwrap(),
             change.after.as_deref().unwrap(),
         );
-        assert!(change_text(&EN, &change.id, before).contains("every 55 minutes"));
+        assert!(change_text(&EN, &change.id, before).contains("every 55 min"));
         let czech = change_text(&CS, &change.id, before);
         assert!(czech.contains("každých 55 minut"), "{czech}");
         assert!(!czech.contains("every"), "{czech}");
         assert!(change_text(&CS, &change.id, after).contains("každé 2 hodiny"));
         // Another value stays a duration.
-        assert_eq!(
-            change_text(&CS, "Send results automatically", "55m"),
-            "55 min"
-        );
+        assert_eq!(change_text(&CS, "claim_max_age", "55m"), "55 min");
     }
 
     #[test]
@@ -3165,31 +3159,40 @@ mod tests {
             assert!(matches!(incoming_step(&item, true), IncomingStep::Wait));
         }
         match incoming_step(&Incoming::TooLong, false) {
-            IncomingStep::Note(error) => assert_eq!(error.text(&EN.link), "The link is too long."),
+            IncomingStep::Note(error) => assert_eq!(
+                error.text(&EN.link),
+                "The link is too long. Ask IT for a new link."
+            ),
             _ => panic!("a long link must give its note once the app can show it"),
         }
         let junk = Incoming::Link("open-pact://join?invitation=".into());
         assert!(matches!(
             incoming_step(&junk, false),
-            IncomingStep::Note(error) if error.text(&EN.link) == "The link has no invitation."
+            IncomingStep::Note(error) if error.text(&EN.link) == "The link has no invitation in it. Ask IT for a new link."
         ));
     }
 
     #[test]
     fn the_texts_that_a_link_leaves_follow_the_shown_language() {
         let long = Notice::Link(LinkNotice::Refused(runner::link::LinkError::TooLong));
-        assert_eq!(long.text(&CS), "Odkaz je příliš dlouhý.");
-        assert_eq!(long.text(&EN), "The link is too long.");
+        assert_eq!(
+            long.text(&CS),
+            "Odkaz je příliš dlouhý. Požádejte IT o nový odkaz."
+        );
+        assert_eq!(
+            long.text(&EN),
+            "The link is too long. Ask IT for a new link."
+        );
         let not_used = Notice::Link(LinkNotice::NotUsed(Reason::Failed(
             "enrolment.json is damaged".into(),
         )));
         assert_eq!(
             not_used.text(&CS),
-            "Odkaz pro připojení nebyl použit, protože uložený stav tohoto zařízení nelze přečíst: enrolment.json is damaged"
+            "Aplikace pozvánku z odkazu nepoužila, protože nemohla načíst svá uložená data: enrolment.json is damaged"
         );
         assert_eq!(
             not_used.text(&EN),
-            "The join link was not used, because the saved state of this device could not be read: enrolment.json is damaged"
+            "The app did not use the invitation link, because it could not read its saved data: enrolment.json is damaged"
         );
     }
 
@@ -3545,7 +3548,7 @@ mod tests {
         );
         assert_eq!(
             removed_title(&removed(false, &[], false), &EN),
-            "The removal ran. The result is not confirmed."
+            "Removing ran, but the app cannot confirm the result."
         );
         // Every title has its Czech wording, so a switch changes it.
         assert_eq!(
@@ -3606,11 +3609,11 @@ mod tests {
         .expect("a fictional schedule");
         assert_eq!(
             schedule_text(&CS, &schedule),
-            "Pouze dokud vpn.example.test odpovídá na 192.0.2.1:443, každých 55 minut, a ihned, když se výsledek zhorší nebo selhávající kontrola znovu projde."
+            "Každých 55 minut, dokud jste ve firemní VPN, a ihned, když se něco změní."
         );
         assert_eq!(
             schedule_text(&EN, &schedule),
-            "Only while vpn.example.test answers at 192.0.2.1:443, every 55 minutes, and at once when a result gets worse or a failing control passes again."
+            "Every 55 min while you are on the company VPN, and at once when something changes."
         );
     }
 
@@ -3621,11 +3624,11 @@ mod tests {
         let sample = samples::report(open_pact_client::status::Verdict::ActionNeeded, 2);
         assert_eq!(
             policy_text(&CS, &sample.schedule.policy),
-            "pouze dokud vpn.example.test odpovídá na 192.0.2.1:443, každých 55 minut, a ihned, když se výsledek zhorší nebo selhávající kontrola znovu projde"
+            "každých 55 minut, dokud jste ve firemní VPN, a ihned, když se něco změní"
         );
         assert_eq!(
             policy_text(&EN, &sample.schedule.policy),
-            sample.schedule.policy
+            "every 55 min while you are on the company VPN, and at once when something changes"
         );
     }
 }

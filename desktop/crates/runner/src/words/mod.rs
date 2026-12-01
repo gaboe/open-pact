@@ -37,8 +37,8 @@ pub struct Words {
 pub struct ScheduleWords {
     /// The words that come before the sentence where the library writes "Automatic claims: ".
     pub prefix: &'static str,
-    /// The sentence for a schedule that was read back into its parts. The English words have none:
-    /// they keep the sentence of the library.
+    /// The sentence for a schedule that was read back into its parts. A sentence that the words
+    /// cannot read stays as the library wrote it.
     pub render: Option<fn(&Policy) -> String>,
 }
 
@@ -279,6 +279,10 @@ pub struct StatusWords {
     pub rejected_fix: fn(&str) -> String,
     pub changed_title: &'static str,
     pub changed_body: &'static str,
+    /// The names of the terms of a changed manifest that are no check, as (id, text): what each
+    /// check sends, how long results are kept, and so on. A term that the table does not list is
+    /// shown by its id.
+    pub change_names: &'static [(&'static str, &'static str)],
     pub new_item: &'static str,
     pub was_item: fn(&str) -> String,
     pub removed_item: &'static str,
@@ -359,7 +363,7 @@ pub struct IssueWords {
 /// The reasons of a refused check, the grace times and the names and values of the checks. The names, values and lines tables map the English text to its Czech text.
 pub struct CheckWords {
     /// The words translate what the client library writes in English: the names and values of
-    /// the checks, and the requirements of a manifest. The English words keep those texts.
+    /// the checks, and the requirements of a manifest. The English words say them in plain words.
     pub translated: bool,
     pub grace_ended: &'static str,
     pub grace_ends: fn(&str, &str) -> String,
@@ -381,6 +385,12 @@ pub struct CheckWords {
     pub at_least: fn(&str) -> String,
     pub must_be: fn(&str, &str) -> String,
     pub one_of: fn(&str) -> String,
+    /// What a changed rule says for a system that does not need it.
+    pub not_required: &'static str,
+    /// "on macOS, Windows": the systems of a requirement. The argument is their list.
+    pub on_systems: fn(&str) -> String,
+    /// The time to fix of a changed rule. The argument is the time.
+    pub time_to_fix: fn(&str) -> String,
     pub names: &'static [(&'static str, &'static str)],
     pub values: &'static [(&'static str, &'static str)],
     /// The sentence of each built-in check, as (English, text): what the check asks for.
@@ -1472,7 +1482,7 @@ mod tests {
         include_str!("../../../../../crates/open-pact-client/src/status.rs");
     const HINTS_SOURCE: &str =
         include_str!("../../../../../crates/open-pact-client/src/checks/hints.rs");
-    const SOURCES: [&str; 13] = [
+    const SOURCES: [&str; 15] = [
         STATUS_SOURCE,
         HINTS_SOURCE,
         include_str!("../../../../../crates/open-pact-client/src/uninstall.rs"),
@@ -1486,6 +1496,8 @@ mod tests {
         include_str!("../client.rs"),
         include_str!("../engine.rs"),
         include_str!("../samples.rs"),
+        include_str!("../restart.rs"),
+        include_str!("../../../client/src/main.rs"),
     ];
     /// Pieces that the sources write by their format and not as one text: the debug form of an
     /// exit code, and a sentence that the library starts with a small letter by a replacement.
@@ -1508,22 +1520,43 @@ mod tests {
                 .any(|source| source.contains(part) || source.replace("\\\\", "\\").contains(part))
     }
 
+    /// Keys whose words leave out their last marks on purpose: the screen does not show the job
+    /// path of an installation record, and the fix of a job that is out of date names a button, not
+    /// a command.
+    const DROPS_MARKS: &[&str] = &[
+        "After IT approves it, turn on automatic sending. {schedule}. The job is the {}.",
+        "The scheduled job is out of date. Run `{} schedule on`.",
+    ];
+
     #[test]
-    fn every_czech_library_text_is_still_written_by_the_client_library() {
-        let mut gone = Vec::new();
-        for (english, czech) in CS.issue.library {
-            let (pieces, marks) = pieces(english);
-            if !pieces.iter().all(|part| written(part)) {
-                gone.push(*english);
+    fn every_library_text_is_still_written_by_the_client_library() {
+        for (language, table) in [("Czech", CS.issue.library), ("English", EN.issue.library)] {
+            let mut gone = Vec::new();
+            for (english, text) in table {
+                let (pieces, marks) = pieces(english);
+                if !pieces.iter().all(|part| written(part)) {
+                    gone.push(*english);
+                }
+                let kept = text.matches("{}").count();
+                assert!(
+                    kept == marks.len() || (DROPS_MARKS.contains(english) && kept < marks.len()),
+                    "the {language} text keeps the open part of: {english}"
+                );
+                assert_ne!(english, text, "{english}");
             }
-            assert_eq!(
-                marks.len(),
-                czech.matches("{}").count(),
-                "the Czech text keeps the open part of: {english}"
+            assert!(
+                gone.is_empty(),
+                "the library no longer writes ({language}): {gone:#?}"
             );
-            assert_ne!(english, czech, "{english}");
         }
-        assert!(gone.is_empty(), "the library no longer writes: {gone:#?}");
+    }
+
+    #[test]
+    fn no_english_library_key_is_listed_twice() {
+        let mut seen = std::collections::HashSet::new();
+        for (key, _) in EN.issue.library {
+            assert!(seen.insert(*key), "{key}");
+        }
     }
 
     #[test]
@@ -1539,16 +1572,19 @@ mod tests {
     #[test]
     fn a_value_with_a_full_stop_and_a_space_does_not_stop_a_known_text_from_being_read() {
         let english = "Delete the client files in /Users/A. B: device.json.";
-        let czech = "Smazat soubory klienta v /Users/A. B: device.json.";
+        let czech = "Smazat soubory open-pact v /Users/A. B: device.json.";
         assert_eq!(library_text(&CS, english), czech);
         assert_eq!(
             library_text(
                 &CS,
                 "Delete the client files in /Users/A. B: device.json. Then delete the folders x when they are empty."
             ),
-            "Smazat soubory klienta v /Users/A. B: device.json. Potom smazat složky x, až budou prázdné."
+            "Smazat soubory open-pact v /Users/A. B: device.json. Potom smazat prázdné složky x."
         );
-        assert_eq!(library_text(&EN, english), english);
+        assert_eq!(
+            library_text(&EN, english),
+            "Delete the open-pact files in /Users/A. B: device.json."
+        );
         // A value that holds a sentence of the table keeps it: the row fits the whole text, so the
         // words stay in the path and only the row itself is Czech.
         assert_eq!(
@@ -1556,7 +1592,7 @@ mod tests {
                 &CS,
                 "Delete the client files in /Users/A. Done. B: device.json."
             ),
-            "Smazat soubory klienta v /Users/A. Done. B: device.json."
+            "Smazat soubory open-pact v /Users/A. Done. B: device.json."
         );
         // A path that holds a sentence of the table keeps it whole in every row that has a path.
         assert_eq!(
@@ -1614,7 +1650,7 @@ mod tests {
         let czech = library_text(&CS, block);
         assert_eq!(
             czech,
-            "Strojový klient není nainstalován v C:\\Fictional\\open-pact-client.exe. Nainstalujte ho z příkazového řádku Windows PowerShell 5.1 spuštěného jako správce (powershell.exe, ne pwsh):\n& { Write-Output 'kept' }\nPokud jste právě nainstalovali aktualizaci, restartujte Windows."
+            "Kopie pro celý počítač není nainstalovaná v C:\\Fictional\\open-pact-client.exe. Nainstalujte ho z příkazového řádku Windows PowerShell 5.1 spuštěného jako správce (powershell.exe, ne pwsh):\n& { Write-Output 'kept' }\nPokud jste právě nainstalovali aktualizaci, restartujte Windows."
         );
         assert_eq!(library_text(&EN, block), block);
         // A text that no entry fits stays as the library wrote it, spaces and all.
@@ -1646,7 +1682,17 @@ mod tests {
             let line = schedule.to_string();
             let body = line.strip_prefix(SCHEDULE_PREFIX).expect("the first words");
             assert!(schedule::parse(body).is_some(), "not read: {body}");
-            assert_eq!(policy_text(&EN, body), body);
+            let plain = policy_text(&EN, body);
+            for core in [
+                "answers",
+                "gets worse",
+                "failing control",
+                "minutes",
+                "hour",
+            ] {
+                assert!(!plain.contains(core), "{core} in: {plain}");
+            }
+            assert_eq!(plain.ends_with('.'), body.ends_with('.'), "{plain}");
             let czech = policy_text(&CS, body);
             for english in [
                 "answers",
@@ -1677,15 +1723,15 @@ mod tests {
             .collect();
         assert_eq!(
             czech[0],
-            "pouze dokud vpn.example.org odpovídá na 10.0.0.1:443, každých 55 minut, a ihned, když se výsledek zhorší nebo selhávající kontrola znovu projde"
+            "každých 55 minut, dokud jste ve firemní VPN, a ihned, když se něco změní"
         );
         assert_eq!(
             czech[1],
-            "pouze dokud [::1]:443 odpovídá, každých 5 minut, a ihned, když se výsledek zhorší nebo selhávající kontrola znovu projde"
+            "každých 5 minut, dokud jste ve firemní VPN, a ihned, když se něco změní"
         );
         assert_eq!(
             czech[2],
-            "každou hodinu v jakékoli síti, a ihned, když se výsledek zhorší nebo selhávající kontrola znovu projde"
+            "každou hodinu v jakékoli síti, a ihned, když se něco změní"
         );
         assert!(
             czech[3].starts_with("každých 90 minut v jakékoli síti"),
@@ -1694,7 +1740,7 @@ mod tests {
         );
         assert_eq!(
             czech[4],
-            "ve firemní síti VPN (vpn.example.org na 10.0.0.1:443) kontroluje každých 5 minut, odesílá ihned po připojení nebo když se výsledek zhorší nebo selhávající kontrola znovu projde, a nejméně každou hodinu; v jakékoli síti každých 24 hodin, a ihned, když se výsledek zhorší nebo selhávající kontrola znovu projde."
+            "ve firemní VPN (vpn.example.org na 10.0.0.1:443) kontroluje každých 5 minut, odesílá ihned po připojení nebo když se něco změní, a nejméně každou hodinu; v jakékoli síti každých 24 hodin, a ihned, když se něco změní."
         );
         assert!(
             czech[5].contains("kontroluje každou minutu"),
@@ -1709,12 +1755,54 @@ mod tests {
     }
 
     #[test]
-    fn a_schedule_inside_a_join_step_is_said_in_czech_and_the_step_keeps_its_job() {
+    fn a_schedule_inside_a_join_step_is_said_plainly_and_the_step_drops_its_job_path() {
         let line = "After IT approves it, turn on automatic sending. Automatic claims: only while 10.0.0.1:443 answers, every 55 minutes, and at once when a result gets worse or a failing control passes again. The job is the LaunchAgent /Users/example/Library/LaunchAgents/org.open-pact.report.0123456789abcdef.plist.";
-        assert_eq!(library_text(&EN, line), line);
+        assert_eq!(
+            library_text(&EN, line),
+            "After IT approves it, the app starts the checks. Automatic checks: every 55 min while you are on the company VPN, and at once when something changes."
+        );
         assert_eq!(
             library_text(&CS, line),
-            "Až IT zařízení schválí, zapnout automatické odesílání. Automatické odesílání: pouze dokud 10.0.0.1:443 odpovídá, každých 55 minut, a ihned, když se výsledek zhorší nebo selhávající kontrola znovu projde. Úloha je LaunchAgent /Users/example/Library/LaunchAgents/org.open-pact.report.0123456789abcdef.plist."
+            "Až IT počítač schválí, aplikace spustí kontroly. Automatické kontroly: každých 55 minut, dokud jste ve firemní VPN, a ihned, když se něco změní."
+        );
+    }
+
+    #[test]
+    fn the_english_schedule_sentences_say_how_often_in_plain_words() {
+        let english: Vec<String> = schedules()
+            .iter()
+            .map(|schedule| {
+                let line = schedule.to_string();
+                policy_text(
+                    &EN,
+                    line.strip_prefix(SCHEDULE_PREFIX).expect("the first words"),
+                )
+            })
+            .collect();
+        assert_eq!(
+            english[0],
+            "every 55 min while you are on the company VPN, and at once when something changes"
+        );
+        assert_eq!(
+            english[1],
+            "every 5 min while you are on the company VPN, and at once when something changes"
+        );
+        assert_eq!(
+            english[2],
+            "every 1 h on any network, and at once when something changes"
+        );
+        assert_eq!(
+            english[3],
+            "every 90 min on any network, and at once when something changes"
+        );
+        assert_eq!(
+            english[4],
+            "on the company VPN (vpn.example.org at 10.0.0.1:443) it checks every 5 min, sends at once when you connect or when something changes, and at least every 1 h; on any network every 24 h, and at once when something changes."
+        );
+        assert!(
+            english[5].contains("it checks every 1 min"),
+            "{}",
+            english[5]
         );
     }
 
@@ -1729,21 +1817,21 @@ mod tests {
             .collect();
         assert_eq!(
             steps[0],
-            "Vypnout automatické odesílání: odebrat LaunchAgent /Users/example/Library/LaunchAgents/org.open-pact.report.0123456789abcdef.plist."
+            "Vypnout automatické kontroly: odebrat LaunchAgent /Users/example/Library/LaunchAgents/org.open-pact.report.0123456789abcdef.plist."
         );
         assert_eq!(
             steps[1],
-            "Smazat klíč zařízení (Secure Enclave, /Users/example/.config/open-pact/device-se.key). Toto zařízení pak nemůže podepisovat výsledky."
+            "Smazat klíč počítače (Secure Enclave, /Users/example/.config/open-pact/device-se.key). Počítač pak nemůže odesílat výsledky."
         );
         assert!(
             steps[2].starts_with(
-                "Smazat soubory klienta v /Users/example/.config/open-pact: claim.lock, "
+                "Smazat soubory open-pact v /Users/example/.config/open-pact: claim.lock, "
             ),
             "{}",
             steps[2]
         );
         assert!(
-            steps[2].ends_with(". Potom smazat složky vpn/1700000000-4242, vpn, až budou prázdné."),
+            steps[2].ends_with(". Potom smazat prázdné složky vpn/1700000000-4242, vpn."),
             "{}",
             steps[2]
         );
@@ -1757,13 +1845,13 @@ mod tests {
             .map(|note| library_text(&CS, note))
             .collect();
         assert!(
-            notes[0].starts_with("Soubor zámku /Users/example/.config/.open-pact-home-"),
+            notes[0].starts_with("Prázdný soubor /Users/example/.config/.open-pact-home-"),
             "{}",
             notes[0]
         );
         assert_eq!(
             notes[1],
-            "https://gateway.example.invalid stále uvádí toto zařízení (pseudonym:7bfd0e4453f4). Není zrušeno. Požádejte IT, aby ho zrušilo."
+            "https://gateway.example.invalid stále uvádí tento počítač (pseudonym:7bfd0e4453f4). Požádejte IT, aby ho odebralo."
         );
         for text in steps.iter().chain(&notes) {
             for english in [
@@ -1777,9 +1865,12 @@ mod tests {
                 assert!(!text.contains(english), "{english} in: {text}");
             }
         }
-        // The English words keep every text.
+        // The English words say every step in plain words.
         for step in &plan.steps {
-            assert_eq!(library_text(&EN, &step.to_string()), step.to_string());
+            let plain = library_text(&EN, &step.to_string());
+            for old in ["device key", "client files"] {
+                assert!(!plain.contains(old), "{old} in: {plain}");
+            }
         }
     }
 
@@ -1799,10 +1890,10 @@ mod tests {
         let czech: Vec<String> = notes.iter().map(|note| library_text(&CS, note)).collect();
         assert_eq!(
             czech[0],
-            "Pro toto zařízení běží úloha SYSTEM (\\Example\\Task). Zůstane. Tento klient ji ani její stav nikdy neodebírá. IT ji odebere před odinstalací balíčku MSI, protože odinstalace MSI ji neodebere: viz docs/windows-machine-install.md, část Remove the package."
+            "Pro tento počítač běží úloha pro celý počítač (\\Example\\Task). Zůstane. Tato aplikace ji neodebírá. Odebírá ji IT. IT ji odebere před odinstalací balíčku MSI, protože odinstalace MSI ji neodebere: viz docs/windows-machine-install.md, část Remove the package."
         );
         assert!(
-            czech[1].starts_with("Tento účet nemůže číst úlohy SYSTEM. Pokud pro toto zařízení běží úloha SYSTEM \\Example\\Task, zůstane. Tento klient ji ani"),
+            czech[1].starts_with("Váš účet nevidí úlohy pro celý počítač. Pokud pro toto zařízení běží úloha SYSTEM \\Example\\Task, zůstane. Tato aplikace ji neodebírá."),
             "{}",
             czech[1]
         );
@@ -1813,7 +1904,7 @@ mod tests {
         );
         assert_eq!(
             czech[3],
-            "Klíč TPM zůstává: tento účet ho nemůže smazat. Smazat ho může jen účet, který klíč vytvořil, nebo SYSTEM, příkazem `open-pact-client delete-device-key`."
+            "Klíč počítače v bezpečnostním čipu (TPM) zůstává, protože ho váš účet nemůže smazat. Požádejte IT o smazání: účet, který klíč vytvořil, nebo SYSTEM, `open-pact-client delete-device-key`."
         );
         assert!(
             czech[4].contains(
@@ -1831,52 +1922,67 @@ mod tests {
 
     #[test]
     fn the_runner_errors_and_the_machine_fix_lines_read_in_czech() {
-        let errors = [
+        // (English text of the library, the same text in plain English or None when it stays, Czech).
+        let errors: [(&str, Option<&str>, &str); 11] = [
             (
                 "/fictional/bin/tool: No such file. Install the command and retry.",
+                None,
                 "/fictional/bin/tool: No such file. Nainstalujte příkaz a zkuste to znovu.",
             ),
             (
                 "/fictional/bin/tool did not finish within 30 seconds and was stopped.",
-                "/fictional/bin/tool neskončil do 30 s a byl zastaven.",
+                Some(
+                    "/fictional/bin/tool took longer than 30 seconds, so the app stopped it. Try again.",
+                ),
+                "/fictional/bin/tool trval déle než 30 s, proto ho aplikace zastavila. Zkuste to znovu.",
             ),
             (
                 "Invalid JSON from /fictional/bin/tool: expected value",
+                None,
                 "Neplatný JSON od /fictional/bin/tool: expected value",
             ),
             (
                 "Cannot find the app folder",
+                None,
                 "Složka aplikace nebyla nalezena",
             ),
             (
                 "Installed CLI version does not match the bundled CLI",
-                "Nainstalovaná verze nástroje příkazové řádky neodpovídá přibalené",
+                Some(
+                    "The installed helper program is not the version this app needs. Quit the app and open it again.",
+                ),
+                "Nainstalovaný pomocný program nemá verzi, kterou aplikace potřebuje. Ukončete aplikaci a znovu ji otevřete.",
             ),
             (
                 "Task Scheduler could not be read (access denied). The job is unconfirmed. Ask IT to inspect the task from an elevated PowerShell prompt.",
+                None,
                 "Plánovač úloh se nepodařilo přečíst (access denied). Úloha není potvrzena. Požádejte IT, aby úlohu zkontrolovalo z příkazového řádku PowerShell spuštěného jako správce.",
             ),
             (
                 "Gateway refresh failed: connection refused",
-                "Obnovení z brány se nezdařilo: connection refused",
+                Some("The app could not reach your company: connection refused"),
+                "Aplikace se nespojila s firmou: connection refused",
             ),
             (
                 "The gateway company key differs from the pinned key.",
-                "Klíč firmy z brány se liší od připnutého klíče.",
+                Some("Your company's identity changed since you joined. Do not continue. Tell IT."),
+                "Identita firmy se od registrace změnila. Nepokračujte a informujte IT.",
             ),
-            ("Check the invitation", "Kontrola pozvánky"),
+            ("Check the invitation", None, "Ověření pozvánky"),
             (
                 "Then remove the program itself: brew uninstall open-pact.",
-                "Potom odeberte samotný program: brew uninstall open-pact.",
+                Some("Then remove the program: brew uninstall open-pact."),
+                "Potom odeberte program: brew uninstall open-pact.",
             ),
             (
                 "Then remove the program itself: Settings, Apps, open-pact client, Uninstall.",
-                "Potom odeberte samotný program: Nastavení, Aplikace, open-pact client, Odinstalovat.",
+                Some("Then remove the program: Settings, Apps, open-pact client, Uninstall."),
+                "Potom odeberte program: Nastavení, Aplikace, open-pact client, Odinstalovat.",
             ),
         ];
-        for (english, czech) in errors {
+        for (english, plain, czech) in errors {
             assert_eq!(library_text(&CS, english), czech);
-            assert_eq!(library_text(&EN, english), english);
+            assert_eq!(library_text(&EN, english), plain.unwrap_or(english));
         }
     }
 
@@ -1925,7 +2031,7 @@ mod tests {
     fn the_czech_gateway_line_names_the_gateway_in_czech() {
         assert_eq!(
             (CS.link.gateway)("pact.example.com"),
-            "Brána pact.example.com"
+            "Firemní server: pact.example.com"
         );
     }
 }

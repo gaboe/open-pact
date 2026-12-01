@@ -938,15 +938,15 @@ mod tests {
             remove_copy(&Runner::default(), &copy, || Some(active.to_path_buf())).unwrap_err();
         assert_eq!(
             library_text(&crate::words::EN, &error),
-            "/opt/fictional/bin/open-pact-client is the copy that the scheduled job runs, so it is not removed."
+            "/opt/fictional/bin/open-pact-client is the copy that the background task uses, so it stays."
         );
         assert_eq!(
             library_text(&crate::words::CS, &error),
-            "/opt/fictional/bin/open-pact-client je kopie, kterou spouští naplánovaná úloha, proto se neodebírá."
+            "/opt/fictional/bin/open-pact-client je kopie, kterou používá úloha na pozadí, proto zůstane."
         );
         let restart = "The restart as administrator was cancelled or did not start: The operation was canceled by the user. (os error 1223)";
         let czech = library_text(&crate::words::CS, restart);
-        assert!(czech.starts_with("Restart jako správce byl zrušen nebo se nespustil: "));
+        assert!(czech.starts_with("Aplikace se nerestartovala jako správce: "));
         assert_ne!(czech, restart);
         let terminal = "The tool is installed, but Terminal setup failed: cannot write. Try again. Add /home/fictional/.local/bin to your PATH by hand.";
         assert_eq!(

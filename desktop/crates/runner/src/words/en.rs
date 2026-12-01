@@ -5,6 +5,7 @@ use super::{
     NoteWords, OpenStep, RemoveWords, ScheduleWords, ScreenWords, SetupWords, StatusWords,
     TimeWords, UpdateWords, Words,
 };
+use super::{Clause, Policy, Probe};
 use crate::lang::Lang;
 use time::macros::format_description;
 
@@ -17,65 +18,104 @@ pub const WORDS: Words = Words {
         close_window: "Close Window",
     },
     chrome: ChromeWords {
-        terminal: "TERMINAL",
+        terminal: "DETAILS FOR IT",
         show: "show",
         hide: "hide",
-        no_operations: "No operations yet.",
+        no_operations: "Nothing has run yet.",
         running: "running…",
         exit_code: |code| format!("Exit {code}"),
-        exit_killed: "Exit: killed",
+        exit_killed: "Exit: stopped by the app",
         exit_signal: "Exit: ended by a signal",
         not_started: "Not started",
         failed: "failed:",
         working: "Working…",
-        waiting_for_job: "Waiting for the scheduled job…",
+        waiting_for_job: "Waiting for the automatic check…",
         old_zip_copy: |path: &str| {
             format!(
-                "An older copy of open-pact is at {path}. Quit it, then move it to the Trash: opened again, it moves the scheduled job back to the command line tool in ~/.local/bin, which package updates do not renew."
+                "An older copy of open-pact is at {path}. Quit it and move it to the Trash. If you open it again, the automatic checks stop getting updates."
             )
         },
-        save_failed: |error: &str| format!("The language choice could not be saved: {error}"),
-        load_failed: |error: &str| format!("The saved language choice could not be read: {error}"),
+        save_failed: |error: &str| format!("The app could not save your language choice: {error}"),
+        load_failed: |error: &str| {
+            format!("The app could not read your saved language choice: {error}")
+        },
         settings_folder_unknown: "the settings folder is unknown",
         settings_damaged: "the settings file is damaged",
         busy: "Wait until the current step ends.",
-        background_stopped: "The background task stopped.",
-        runtime_failed: |error: &str| format!("Cannot start the background runtime: {error}"),
-        operations: &[],
+        background_stopped: "The app stopped working in the background. Quit and open it again.",
+        runtime_failed: |error: &str| {
+            format!(
+                "The app cannot start: {error}. Quit and open it again. If this repeats, tell IT."
+            )
+        },
+        operations: &[
+            ("Join preview", "Read the invitation"),
+            ("Join", "Register"),
+            ("Resume join", "Continue registration"),
+            ("Accept preview", "Read the new rules"),
+            ("Accept", "Agree to the new rules"),
+            ("Schedule on", "Turn on automatic checks"),
+            ("Schedule off", "Turn off automatic checks"),
+            ("Update the command line tool", "Update the helper program"),
+            ("Remove preview", "List what to remove"),
+            (
+                "Replace the installed command line tool",
+                "Replace the helper program",
+            ),
+            (
+                "Move the scheduled job to the installed command line tool",
+                "Move the background task",
+            ),
+            ("Install the command line tool", "Set up the helper program"),
+            (
+                "Schedule on --system (administrator)",
+                "Set up the computer-wide task (administrator)",
+            ),
+            (
+                "Register the restart after an upgrade",
+                "Reopen after updates",
+            ),
+        ],
     },
     update: UpdateWords {
-        available: |version: &str| format!("open-pact desktop {version} is available"),
-        running: |version: &str| format!("Updating open-pact desktop to {version}"),
-        failed: |version: &str, error: &str| format!("Update to {version} failed: {error}"),
+        available: |version: &str| format!("A new version of open-pact ({version}) is available"),
+        running: |version: &str| format!("Updating open-pact to {version}…"),
+        failed: |version: &str, error: &str| {
+            format!("The update to {version} did not work: {error}")
+        },
         done: |version: &str| {
-            format!("open-pact desktop {version} is installed. Reopen the app to use it.")
+            format!("open-pact {version} is installed. Quit the app and open it again to use it.")
         },
         update_button: "Update",
         retry_button: "Try again",
-        cli_available: |latest: &str| format!("Command line tool {latest} is available"),
-        app_update_brings_cli: ". The app update brings it.",
-        no_usable_version: "The release has no usable version",
-        no_installer: "There is no installer for this system",
+        cli_available: |latest: &str| {
+            format!("A new version of the helper program ({latest}) is available")
+        },
+        app_update_brings_cli: ". Update the app to get it.",
+        no_usable_version: "No update was found. Try again later.",
+        no_installer: "This computer cannot be updated from the app. Ask IT for the new version.",
     },
     link: LinkWords {
-        not_join: "The link is not an open-pact join link.",
-        no_invitation: "The link has no invitation.",
-        too_long: "The link is too long.",
-        invalid: |why: &str| format!("The link holds no valid invitation: {why}"),
-        gateway: |host: &str| format!("Gateway {host}"),
-        unreadable_address: "an address that the app cannot read",
-        already_joined: "This device already joined a company. The join link was not used.",
-        unreadable_title: "This device cannot be read",
-        unreadable_body: "The app cannot tell whether this device already joined a company, because its saved state cannot be read. The reason is below. Fix it, or ask IT, then check again.",
+        not_join: "This link is not an open-pact invitation.",
+        no_invitation: "The link has no invitation in it. Ask IT for a new link.",
+        too_long: "The link is too long. Ask IT for a new link.",
+        invalid: |why: &str| {
+            format!("The invitation in this link does not work: {why}. Ask IT for a new one.")
+        },
+        gateway: |host: &str| format!("Company server: {host}"),
+        unreadable_address: "unknown address",
+        already_joined: "This computer is already registered with a company, so the app did not use the link.",
+        unreadable_title: "The app cannot read its saved data",
+        unreadable_body: "The app cannot tell if this computer is already registered, because it cannot read its saved data. The reason is below. Press Check again. If the problem stays, tell IT.",
         check_again: "Check again",
-        unreadable: |why: &str| format!("The saved state of this device could not be read: {why}"),
-        changed_while_read: "the saved state changed while it was read; check again",
+        unreadable: |why: &str| format!("The app could not read its saved data: {why}"),
+        changed_while_read: "the saved data changed while the app read it; check again",
         link_unused_unreadable: |why: &str| {
             format!(
-                "The join link was not used, because the saved state of this device could not be read: {why}"
+                "The app did not use the invitation link, because it could not read its saved data: {why}"
             )
         },
-        reopens_with_invitation: "The app reopens with your invitation.",
+        reopens_with_invitation: "The app opens again with your invitation.",
         invitation_instruction: "Paste the invitation line that IT sent you. It starts with opi1: and works once.",
     },
     failing: FailingWords {
@@ -91,56 +131,51 @@ pub const WORDS: Words = Words {
     remove: RemoveWords {
         button: "Remove open-pact",
         title: "Remove open-pact from this computer",
-        intro: "This removes what your own client put on this computer. It never asks for administrator rights. The company is not told. Ask IT to revoke this device.",
-        nothing_left: "Nothing of open-pact is left to remove for this account.",
-        list_heading: "Removing does all of this",
+        intro: "This removes open-pact from your user account on this computer. You do not need administrator rights. Removing does not tell your company: ask IT to remove this computer from the company list too.",
+        nothing_left: "There is nothing of open-pact left to remove for your account.",
+        list_heading: "Removing does these steps",
         cancel: "Cancel",
         run: "Remove everything",
         lost_title: "Removing open-pact stopped",
         lost_body: |error: &str| {
             format!(
-                "{error}. The app cannot tell what is left. Make a new list before you remove anything else."
+                "{}. The app cannot tell what is still here. Press Make a new list before you remove anything else.",
+                error.trim_end_matches('.')
             )
         },
         new_list: "Make a new list",
         done_heading: "Done",
-        left_heading: "Still here after the removal",
+        left_heading: "Still on this computer",
         close: "Close",
-        unconfirmed: "The removal ran. The result is not confirmed.",
+        unconfirmed: "Removing ran, but the app cannot confirm the result.",
         removed: "open-pact is removed.",
         partly_removed: "Some of open-pact is still here.",
-        kept: |path: &str| {
-            format!("Kept {path}: it is not the folder of the list you approved anymore.")
-        },
+        kept: |path: &str| format!("Kept {path}: it is not the folder from the list you approved."),
         read_again_failed: |error: &str| {
-            format!("Could not read the computer again, so the result is not confirmed: {error}")
+            format!(
+                "The app could not check this computer again, so the result is not confirmed: {error}"
+            )
         },
     },
     notes: NoteWords {
-        scoop: "To remove the app, run scoop uninstall open-pact-desktop. It removes both apps, the client app and the admin app.",
-        windows_installer: "To remove the app, uninstall open-pact client in Windows Settings, Apps, Installed apps. It asks for an administrator. The release MSI holds the machine client and this app, so the uninstall removes both. The admin app is not in the MSI and stays. Before IT uninstalls that MSI, IT removes the SYSTEM job: see docs/windows-machine-install.md, section Remove the package.",
+        scoop: "To remove the app, run scoop uninstall open-pact-desktop. This removes the open-pact app and the IT admin app.",
+        windows_installer: "To remove the app, open Windows Settings > Apps > Installed apps and uninstall open-pact client. Windows asks for an administrator. Tell IT first: IT must remove the computer-wide background task before the uninstall (docs/windows-machine-install.md, section Remove the package).",
         windows_folder: |folder: &str| {
             format!(
-                "To remove the app, quit it and delete these files from {folder}: open-pact.exe, open-pact-admin.exe and open-pact-client.exe. Leave every other file in that folder. The admin app goes with them."
+                "To remove the app, quit it and delete these files from {folder}: open-pact.exe, open-pact-admin.exe and open-pact-client.exe. Do not delete other files in that folder."
             )
         },
-        mac_bundle: |app: &str| {
-            format!(
-                "To remove the app, quit it and move {app} to the Trash. The admin app is a separate app and stays."
-            )
-        },
+        mac_bundle: |app: &str| format!("To remove the app, quit it and move {app} to the Trash."),
         mac_package: |app: &str, paths: &str, receipt: &str| {
             format!(
-                "A package installed this app. To remove it, quit it and run these two commands as an administrator: sudo rm -rf {app} {paths} and sudo pkgutil --forget {receipt}. The admin app is a separate package and stays."
+                "IT installed this app as a package. To remove it, ask IT, or run these two commands as an administrator: sudo rm -rf {app} {paths} and sudo pkgutil --forget {receipt}."
             )
         },
         other: |path: &str| {
-            format!("The app runs from {path}. Delete it yourself when you no longer need it.")
+            format!("The app runs from {path}. Delete it when you no longer need it.")
         },
         cli_copy: |path: &str| {
-            format!(
-                "The command line tool copy {path} stays. Delete it when you no longer need it."
-            )
+            format!("The helper program {path} stays. Delete it when you no longer need it.")
         },
         path_windows: |folder: &str| {
             format!(
@@ -154,16 +189,16 @@ pub const WORDS: Words = Words {
         },
     },
     setup: SetupWords {
-        plan_heading: "Signing does all of this",
+        plan_heading: "When you press Agree and join, the app will:",
         schedule_note: |policy: &str| {
-            format!("{policy} You can turn automatic sending off later on the status screen.")
+            format!("{policy} You can turn automatic checks off later on the main screen.")
         },
-        no_schedule: "The company did not define automatic sending. You send results by hand with Check now.",
-        approve_title: "Finish setting up this device",
-        approve_body: "IT approved this device. The steps that come next were not approved together with the signature, so approve them now. Nothing was done yet.",
-        approve_heading: "Doing all of this",
+        no_schedule: "Your company did not turn on automatic checks. Press Check now to send a result.",
+        approve_title: "Finish setting up this computer",
+        approve_body: "IT approved this computer. A few setup steps still need your OK. Nothing has been done yet.",
+        approve_heading: "The app will:",
         approve_later: "Not now",
-        approve_run: "Do all of this",
+        approve_run: "Do these steps",
     },
     time: TimeWords {
         date_time: |time| {
@@ -190,75 +225,96 @@ pub const WORDS: Words = Words {
     status: StatusWords {
         check_now: "Check now",
         refresh_status: "Refresh status",
-        show_every_check: "Show every check",
-        hide_every_check: "Hide every check",
-        send_results_automatically: "Send results automatically",
+        show_every_check: "Show all results",
+        hide_every_check: "Hide all results",
+        send_results_automatically: "Automatic checks",
         last_result: "Last result",
-        last_scheduled_result: "Last scheduled result",
-        none_saved_yet: "None saved yet",
-        approval: "Approval",
-        scheduled_job: "Scheduled job",
-        install_job_administrator: "Install job (administrator)",
-        what_is_checked: "What is checked",
-        signed_by_you: "Signed by you",
-        every_check: "Every check",
+        last_scheduled_result: "Last automatic result",
+        none_saved_yet: "None yet",
+        approval: "IT approval",
+        scheduled_job: "Background task",
+        install_job_administrator: "Set up (needs administrator)",
+        what_is_checked: "Company rules",
+        signed_by_you: "You agreed to version",
+        every_check: "All results",
         remove_copy: "Remove",
         runs: "runs",
         job_runs_stays: |path: &str, stays: &str| {
-            format!("The scheduled job runs {path}. It stays {stays}.")
+            format!("The background task runs {path}. It stays {stays}.")
         },
-        stays_until_switch: "until the SYSTEM switch succeeds",
-        stays_while_job_runs: "while the scheduled job runs it",
-        all_users_machine_client: "the machine client for all users",
+        stays_until_switch: "until the computer-wide task takes over",
+        stays_while_job_runs: "while the background task uses it",
+        all_users_machine_client: "the computer-wide copy that IT installed",
         other_copy: |copy: &str, runs_only: &str| {
             format!(
-                "Another open-pact command line tool is on this computer: {copy}. The scheduled job runs only {runs_only}. Remove the other copy so that it cannot run by itself."
+                "Another copy of the open-pact helper program is on this computer: {copy}. The background task uses only {runs_only}. Remove the other copy."
             )
         },
-        machine_copy: |path: &str| {
-            format!("Machine client for all users, managed by an administrator: {path}")
-        },
-        output_of_removal: "Output of the removal",
-        revoked_title: "IT removed this device",
-        revoked_body: "Ask IT if this is a mistake.",
-        rejected_title: "The company did not accept the last check",
+        machine_copy: |path: &str| format!("Computer-wide copy, managed by IT: {path}"),
+        output_of_removal: "What removing did",
+        revoked_title: "IT removed this computer",
+        revoked_body: "This computer no longer gets VPN access. If this is a mistake, ask IT.",
+        rejected_title: "Your company refused the last check",
         rejected_no_reason: |sent: &str| {
-            format!("Sent {sent}. The company gave no reason. Tell IT.")
+            format!("Sent {sent}. Your company gave no reason. Tell IT.")
         },
-        rejected_fix: |sent: &str| format!("Sent {sent}. Fix these, then press Check now."),
-        changed_title: "Your company changed what is checked",
-        changed_body: "Review and sign the new list to keep sending results.",
+        rejected_fix: |sent: &str| {
+            format!("Sent {sent}. Fix the items below, then press Check now.")
+        },
+        changed_title: "Your company changed its rules",
+        changed_body: "Review the new rules and agree to them to keep your VPN access.",
+        change_names: &[
+            ("disclosed_metadata", "What each check sends"),
+            ("claim_retention", "How long results are kept"),
+            ("claim_recipients", "Who receives the results"),
+            ("data_controller", "Who is responsible for the data"),
+            ("issuer", "Who issued the rules"),
+            ("valid_from", "Rules valid from"),
+            ("claim_max_age", "Results valid for"),
+            ("unknown_grace", "Time to fix an unknown result"),
+            ("min_trust_level", "Minimum protection of the computer key"),
+            ("schedule", "Automatic checks"),
+            ("log_witnesses", "Who confirms your company's records"),
+            ("log_witness_quorum", "How many must confirm the records"),
+            (
+                "log_allows_split_views",
+                "Records may differ between computers",
+            ),
+            ("log_checkpoint_max_age", "How old the records may be"),
+        ],
         new_item: "new",
         was_item: |old: &str| format!("was {old}"),
         removed_item: "removed",
-        widened_note: "Signing turns automatic sending off until you turn it on again, because the schedule widened.",
+        widened_note: "Agreeing turns automatic checks off, because the new rules check more often or in more places. Turn them on again on the main screen.",
         later: "Later",
-        review_and_sign: "Review and sign",
+        review_and_sign: "Review and agree",
         accepted_result: "accepted",
         denied_result: "denied",
-        warnings_result: "warnings",
+        warnings_result: "accepted with warnings",
     },
     issue: IssueWords {
-        last_denied: |at: &str| format!("The company denied access on {at}."),
-        last_accepted: |at: &str| format!("The company accepted the last check on {at}."),
-        last_other: |at: &str, other: &str| format!("Last result {at}, {other}."),
-        no_result_yet: "No result saved on this device yet.",
+        last_denied: |at: &str| format!("Your company refused access on {at}."),
+        last_accepted: |at: &str| format!("Your company accepted the last check on {at}."),
+        last_other: |at: &str, other: &str| format!("Last result {at}: {other}."),
+        no_result_yet: "This computer has not sent a result yet.",
         all_good: "All good",
         action_needed: "Action needed",
-        not_on_vpn: "Not on the company VPN",
+        not_on_vpn: "Not connected to the company VPN",
         fix_one: "Fix 1 thing",
         fix_many: |count: i64| format!("Fix {count} things"),
         fix_below: "Fix the items below, then press Check now.",
         fix_below_one: "Fix the item below, then press Check now.",
         fix_below_unfixed: "Fix the items not marked Fixed, then press Check now.",
-        connect_vpn: "Connect the company VPN, so that the next check reaches the company.",
+        connect_vpn: "Connect to the company VPN, so that the next check reaches your company.",
         tell_it_now: "Tell IT now",
-        keep_checkpoint: "Keep the last checkpoint and tell IT.",
+        keep_checkpoint: "Something on this computer does not match your company's records. Do not delete or reinstall anything. Tell IT now.",
         not_checked_yet: "Not checked yet",
-        press_check_now: "Press Check now to see where this device stands.",
-        access_ends: |left: &str, when: &str| format!("Access ends {left} ({when}) unless fixed"),
-        access_ended: |when: &str| format!("Access ended {when}"),
-        refused_by_gateway: |when: &str| format!("Refused by the gateway on {when}"),
+        press_check_now: "Press Check now to see if this computer meets your company's rules.",
+        access_ends: |left: &str, when: &str| {
+            format!("Fix by {when} ({left}), or VPN access stops")
+        },
+        access_ended: |when: &str| format!("VPN access stopped {when}"),
+        refused_by_gateway: |when: &str| format!("Your company refused this on {when}"),
         now_on_device: |value: &str, checked: &str| {
             format!("Now on this device: {value} (checked {checked})")
         },
@@ -267,91 +323,91 @@ pub const WORDS: Words = Words {
         company_answered: |when: &str| format!("Company check: answered {when}"),
         fixed_waiting: "Fixed, waiting for the company check",
         fixes_wait: "Fixes wait for the company check",
-        could_not_be_read: |name: &str| format!("{name} could not be read"),
+        could_not_be_read: |name: &str| format!("The app could not check {name}"),
         finding: |name: &str, value: &str, required: &str| {
             format!("{name} is {value}, it must be {required}")
         },
         at_least: |sentence: &str, limit: &str| format!("{sentence}, at least {limit} needed"),
         at_most: |sentence: &str, limit: &str| format!("{sentence}, at most {limit} allowed"),
         five_minutes_or_less: "5 minutes or less",
-        install_job: "Install job",
-        turn_off_job: "Turn off job",
+        install_job: "Set up",
+        turn_off_job: "Remove task",
         retry: "Retry",
-        review_changes: "Review changes",
-        job_check: "Job check",
-        machine_client: "Machine client",
+        review_changes: "Review new rules",
+        job_check: "Background task",
+        machine_client: "Computer-wide copy",
         control_names: &[
             ("os_auto_updates", "Automatic updates"),
             ("antimalware_realtime", "Real-time malware protection"),
-            ("antimalware_active_threats", "Active threats"),
+            ("antimalware_active_threats", "Threats found"),
             ("disk_encryption", "Disk encryption"),
             ("firewall", "Firewall"),
             ("sip_enabled", "System Integrity Protection"),
             ("gatekeeper", "Gatekeeper"),
             ("screen_lock", "Screen lock"),
-            ("os_supported", "Operating system support"),
-            ("os_patch_age_days", "System update age"),
+            ("os_supported", "Supported system version"),
+            ("os_patch_age_days", "System updates"),
             ("password_set", "Password"),
             ("password_min_length", "Password length"),
             ("auto_login", "Automatic login"),
             ("secure_boot", "Secure boot"),
-            ("antimalware_active", "Malware protection"),
-            ("preboot_auth", "Boot-time sign-in"),
-            ("antimalware_signature_age_days", "Malware signature age"),
-            ("antimalware_full_scan_age_days", "Malware scan age"),
-            ("web_protection", "Web protection"),
+            ("antimalware_active", "Antivirus"),
+            ("preboot_auth", "Password at startup"),
+            ("antimalware_signature_age_days", "Antivirus updates"),
+            ("antimalware_full_scan_age_days", "Last full virus scan"),
+            ("web_protection", "Safe browsing"),
             ("log_oldest_record_days", "Event log history"),
             ("process_audit", "Process auditing"),
             ("remote_wipe", "Remote wipe"),
             ("powershell_logging", "PowerShell logging"),
-            ("log_cleared", "Cleared event log"),
+            ("log_cleared", "Event log cleared"),
         ],
         measures: &[
             (
                 "password_min_length",
-                "Password policy allows {} characters",
+                "Passwords can be as short as {} characters",
             ),
             ("os_patch_age_days", "System updates are {} days old"),
             (
                 "antimalware_signature_age_days",
-                "Antimalware signatures are {} days old",
+                "Antivirus updates are {} days old",
             ),
             (
                 "antimalware_full_scan_age_days",
-                "The last malware scan was {} days ago",
+                "The last full virus scan was {} days ago",
             ),
             ("log_oldest_record_days", "The event log covers {} days"),
         ],
         approved: "Approved",
-        approved_last_known: "Approved · last known, not confirmed now",
-        waiting_for_it: "Waiting for IT to approve",
+        approved_last_known: "Approved (last known, not checked now)",
+        waiting_for_it: "Waiting for IT",
         removed_by_it: "Removed by IT",
-        not_enrolled: "Not enrolled",
-        job_not_installed: "Not installed",
-        job_installed_not_checked: "Installed · not checked yet",
+        not_enrolled: "Not registered",
+        job_not_installed: "Not set up",
+        job_installed_not_checked: "Set up (not checked yet)",
         job_unknown: "Unknown",
-        job_needs_update: "Needs update",
-        job_needs_installation: "Needs installation",
-        job_installed: "Installed",
-        job_leftover: "Leftover job",
-        same_list: "Same list as the company",
-        list_differs: "The company list is different",
-        library: &[],
+        job_needs_update: "Needs repair",
+        job_needs_installation: "Not set up",
+        job_installed: "Working",
+        job_leftover: "Left over (remove it)",
+        same_list: "Same as your company's current rules",
+        list_differs: "Your company changed the rules",
+        library: LIBRARY,
     },
     check: CheckWords {
-        translated: false,
-        grace_ended: "Grace ended",
-        grace_ends: |left: &str, when: &str| format!("Grace ends {left} ({when})"),
+        translated: true,
+        grace_ended: "Time to fix is over",
+        grace_ends: |left: &str, when: &str| format!("Fix {left} ({when})"),
         in_days: |days: i64| format!("in {days} days"),
         in_one_day: "in 1 day",
         in_day_and_hours: |hours: i64| format!("in 1 day {hours} h"),
         in_hours: |hours: i64| format!("in {hours} h"),
         in_minutes: |minutes: i64| format!("in {minutes} min"),
         app_version: "App version",
-        app_version_detail: "The company cannot read the version this app sent",
-        not_reported_on: |os: &str| format!("Not reported, required on {os}"),
-        new_rule_waits: "A new rule waits for you. Review the changes and sign them",
-        unreadable_value: "Could not be read",
+        app_version_detail: "Your company cannot read the app version. Update open-pact or tell IT.",
+        not_reported_on: |os: &str| format!("Not checked, but required on {os}"),
+        new_rule_waits: "New company rule. Review it and agree to it.",
+        unreadable_value: "Could not check",
         age_days: |days: i64| format!("{days} {} old", if days == 1 { "day" } else { "days" }),
         days: |days: i64| format!("{days} {}", if days == 1 { "day" } else { "days" }),
         characters: |count: i64| {
@@ -374,87 +430,769 @@ pub const WORDS: Words = Words {
         at_least: |limit: &str| format!("at least {limit} needed"),
         must_be: |label: &str, wanted: &str| format!("{label}, must be {wanted}"),
         one_of: |list: &str| format!("one of {list}"),
-        names: &[],
-        values: &[],
         lines: &[],
+        not_required: "not required",
+        on_systems: |systems: &str| format!("on {systems}"),
+        time_to_fix: |span: &str| format!("time to fix {span}"),
+        names: &[
+            ("Active threats", "Active threats"),
+            ("Antimalware active", "Antivirus on"),
+            ("Antimalware real-time", "Antimalware real-time"),
+            ("Antimalware signatures", "Antivirus updates"),
+            ("Automatic login", "Automatic login"),
+            ("Automatic OS updates", "Automatic updates"),
+            ("Disk encryption", "Disk encryption"),
+            ("Firewall", "Firewall"),
+            ("Gatekeeper", "Gatekeeper"),
+            ("Log cleared", "Event log cleared"),
+            ("Malware scan age", "Last full virus scan"),
+            ("Oldest log record", "Event log history"),
+            ("OS updates", "System updates"),
+            ("Password policy", "Minimum password length"),
+            ("Password set", "Password"),
+            ("PowerShell logging", "PowerShell logging"),
+            ("Pre-boot login", "Password at startup"),
+            ("Process audit", "Process audit"),
+            ("Remote wipe", "Remote wipe"),
+            ("Screen lock", "Screen lock"),
+            ("Secure boot", "Secure boot"),
+            ("Supported OS", "Supported system version"),
+            ("System Integrity Protection", "System Integrity Protection"),
+            ("Uptime", "Time since restart"),
+            ("Web protection", "Safe browsing"),
+            ("Work account", "Account type"),
+        ],
+        values: &[
+            ("User secret", "Password or PIN"),
+            ("Hardware only", "Chip only, no password"),
+            ("Not applicable", "Does not apply"),
+            ("n/a", "does not apply"),
+        ],
     },
     screen: ScreenWords {
-        install_title: "Set up open-pact on this computer",
-        install_intro: "The app puts the small command line tool that comes with it in a fixed place, so the check keeps working when you move or update the app, and keeps it up to date. A scheduled check that runs as you runs this copy and no other.",
-        bundled_tool: "Bundled command line tool",
-        command_line_tool: "Command line tool",
+        install_title: "Set up open-pact",
+        install_intro: "The app copies its helper program to a fixed place on this computer. The checks then keep working when you move or update the app.",
+        bundled_tool: "Included helper program",
+        command_line_tool: "Helper program",
         version: "Version",
-        system_job_here: "This computer runs its scheduled check as SYSTEM, with the machine client for all users: %ProgramFiles%\\open-pact-client\\open-pact-client.exe. This copy does not run it.",
-        system_job_elsewhere: "A scheduled check that runs as SYSTEM uses the machine client for all users instead: %ProgramFiles%\\open-pact-client\\open-pact-client.exe, installed by an administrator, IT or the release MSI.",
-        also_terminal: "Also use it in Terminal",
-        path_note: "Adds the folder to your PATH. You can skip this. Open a new Terminal after installation.",
-        install_continue: "Install and continue",
-        install_runs: "copies the bundled tool, then runs",
+        system_job_here: "IT set up the automatic checks for the whole computer. This copy does not run them.",
+        system_job_elsewhere: "If IT sets up automatic checks for the whole computer, they use IT's copy instead of this one.",
+        also_terminal: "Also add it to Terminal (for IT and developers)",
+        path_note: "You can skip this. If you turn it on, open a new Terminal window after setup.",
+        install_continue: "Set up and continue",
+        install_runs: "copies the helper program, then runs",
         join_title: "Join your company",
         invitation_label: "Invitation",
         continue_button: "Continue",
         and_more: |count: usize| format!("and {count} more"),
         show_all: "Show all",
-        asks_to_check: |name: &str| format!("{name} asks to check this device"),
-        company_key: "Company key",
+        asks_to_check: |name: &str| format!("{name} wants to check this computer"),
+        company_key: "Company identity",
         key_matches: "matches your invitation",
-        key_differs: "does not match your invitation",
-        sent_to_company: |list: &str| format!("Sent to the company: {list}."),
+        key_differs: "does not match your invitation. Do not continue. Tell IT.",
+        sent_to_company: |list: &str| format!("Each check sends your company: {list}."),
         cancel: "Cancel",
-        sign_and_join: "Sign and join",
-        needs_admin_title: "Administrator rights are needed",
+        sign_and_join: "Agree and join",
+        needs_admin_title: "Administrator rights needed",
         needs_admin_body: |tail: &str| {
             format!(
-                "Joining a Windows computer needs administrator rights, so that the device key goes into the TPM and the scheduled job runs as SYSTEM. Nothing was sent. Restart the app as administrator with the account you sign in with every day: the join enrols the account that runs the app. If Windows asks for another person's password, ask IT. {tail}"
+                "To join, Windows needs administrator rights once. Nothing was sent. Press Restart as administrator and sign in with your everyday account. If Windows asks for someone else's password, ask IT. {tail}"
             )
         },
         paste_again: "Then paste the invitation again.",
         restart_as_admin: "Restart as administrator",
         joining_title: "Joining your company",
-        closing_safe: "Closing the window is safe. Reopen it to check saved status.",
-        device_code: |code: &str| format!("Device code {code}. Send it to IT."),
-        system_wait: "Automatic sending waits for the SYSTEM job. Install the machine client, or remove the other task, as the notice on this screen says. Then press Install job.",
+        closing_safe: "You can close this window. Open the app again later to see if IT approved this computer.",
+        device_code: |code: &str| format!("Computer code {code}. Send it to IT."),
+        system_wait: "Automatic checks wait for IT. IT must install the computer-wide copy or remove the old task. Then press Set up.",
         loading_title: "Opening open-pact",
         open_step: |step: OpenStep| match step {
-            OpenStep::Tool => "Checking the command line tool",
-            OpenStep::Gateway => "Checking the gateway and the state of this device",
-            OpenStep::Job => "Moving the scheduled job",
-            OpenStep::Copies => "Looking for other copies of the command line tool",
+            OpenStep::Tool => "Checking the helper program",
+            OpenStep::Gateway => "Contacting your company and reading this computer's status",
+            OpenStep::Job => "Moving the background task",
+            OpenStep::Copies => "Looking for other copies of the helper program",
         },
         package_tool_missing: |path: &str| {
             format!(
-                "The command line tool inside the app is missing: {path}. Install the open-pact package again."
+                "The helper program inside the app is missing: {path}. Install open-pact again."
             )
         },
     },
     engine: EngineWords {
         tool_replaced: |path: &str, version: &str| format!("{path} is now {version}"),
-        system_job_finished: "The administrator process finished. The status shows whether the SYSTEM job is confirmed.",
-        verdicts: &[],
-        not_installed: "the command line tool is not installed yet",
+        system_job_finished: "The administrator step finished. The main screen shows if the computer-wide task is working.",
+        verdicts: &[("alarm", "serious problem")],
+        not_installed: "the helper program is not set up yet",
         accepted: "accepted",
         opened: |verdict: &str, others: usize| {
-            format!("{verdict}, other copies of the command line tool: {others}")
+            format!("{verdict}, other copies of the helper program: {others}")
         },
         preview: |company: &str, matches: bool| {
             format!(
-                "{company}, company key {}",
+                "{company}, company identity {}",
                 if matches { "matches" } else { "does not match" }
             )
         },
-        needs_admin: "needs an administrator; nothing was sent",
+        needs_admin: "needs administrator rights; nothing was sent",
         restarted: "the administrator copy of the app started",
         denied: |reasons: &str| format!("denied: {reasons}"),
         changes: |count: usize| format!("{count} changes"),
         steps_notes: |steps: usize, notes: usize| format!("{steps} steps, {notes} notes"),
         steps_done_left: |done: usize, left: usize| format!("{done} steps done, {left} left"),
         failed: |why: &str| format!("failed: {why}"),
-        manifest_changed: "the company changed the manifest; nothing was signed",
+        manifest_changed: "your company changed its rules; you agreed to nothing",
         waits_for_approval: |steps: usize| format!("{steps} steps wait for approval"),
         unknown: |why: &str| format!("unknown: {why}"),
     },
     schedule: ScheduleWords {
-        prefix: "Automatic claims: ",
-        render: None,
+        prefix: "Automatic checks: ",
+        render: Some(policy),
     },
 };
+
+/// The words that end a schedule sentence.
+const AT_ONCE: &str = "and at once when something changes";
+
+/// "every hour", "every 2 h", "every 55 min": how often, from the minutes.
+fn every(minutes: u32) -> String {
+    if minutes.is_multiple_of(60) {
+        format!("every {} h", minutes / 60)
+    } else {
+        format!("every {minutes} min")
+    }
+}
+
+fn probe(probe: &Probe) -> String {
+    match probe.name {
+        Some(name) => format!("{name} at {}", probe.address),
+        None => probe.address.to_owned(),
+    }
+}
+
+fn clause(clause: &Clause) -> String {
+    match clause {
+        Clause::Vpn {
+            probe: place,
+            check_minutes,
+            send_minutes,
+        } => format!(
+            "on the company VPN ({}) it checks {}, sends at once when you connect or when something changes, and at least {}",
+            probe(place),
+            every(*check_minutes),
+            every(*send_minutes)
+        ),
+        Clause::Always { minutes } => format!("on any network {}, {AT_ONCE}", every(*minutes)),
+    }
+}
+
+/// The schedule sentence of a signed manifest, in plain English.
+fn policy(policy: &Policy) -> String {
+    match policy {
+        Policy::Flat {
+            probe: Some(_),
+            minutes,
+        } => format!(
+            "{} while you are on the company VPN, {AT_ONCE}",
+            every(*minutes)
+        ),
+        Policy::Flat {
+            probe: None,
+            minutes,
+        } => format!("{} on any network, {AT_ONCE}", every(*minutes)),
+        Policy::Clauses(clauses) => clauses.iter().map(clause).collect::<Vec<_>>().join("; "),
+    }
+}
+
+/// The plain English text of what the client library sends in English: see
+/// `IssueWords::library`. A text that the table does not list stays as the library wrote it.
+const LIBRARY: &[(&str, &str)] = &[
+    (
+        "Sign the manifest {} with your owner key {}.",
+        "Record that you agree to your company's rules (version {}, your key {}).",
+    ),
+    (
+        "Create the device key in the Secure Enclave ({} names it). A Mac without one gets a key file instead.",
+        "Create a key for this computer in the Mac's security chip ({}).",
+    ),
+    (
+        "Create the device key in the TPM ({} names it).",
+        "Create a key for this computer in the security chip (TPM, {}).",
+    ),
+    (
+        "Create the device key as a file: {}.",
+        "Create a key for this computer in a file: {}.",
+    ),
+    (
+        "Enrol this device at {} and wait until IT approves it.",
+        "Register this computer with {} and wait for IT to approve it.",
+    ),
+    (
+        "Enrol this device at {}. This command does not wait for IT to approve it.",
+        "Register this computer with {}. IT approves it later.",
+    ),
+    (
+        "After IT approves it, turn on automatic sending. {schedule}. The job is the {}.",
+        "After IT approves it, the app starts the checks. {}.",
+    ),
+    (
+        "After IT approves it, stop the job that runs now: turn off automatic sending. The job is the {} (this account cannot read SYSTEM jobs, so it cannot check that job: IT verifies it from an elevated prompt before it is removed).",
+        "After IT approves it, turn off the old automatic checks ({}). IT checks the computer-wide task before it is removed.",
+    ),
+    (
+        "After IT approves it, stop the job that runs now: turn off automatic sending. The job is the {}.",
+        "After IT approves it, turn off the old automatic checks ({}).",
+    ),
+    (
+        "Run the checks and send the first claim.",
+        "Run the first check and send the result.",
+    ),
+    (
+        "Send the first check under the manifest {}.",
+        "Send the first result under the rules you agreed to ({}).",
+    ),
+    (
+        "The manifest hash that you gave differs from the signed manifest.",
+        "The rules you reviewed are not the rules you agreed to. Review them again.",
+    ),
+    (
+        "You signed it after you approved the first send.",
+        "You agreed to them after you approved the first result.",
+    ),
+    (
+        "No approval of the first send is saved for this device.",
+        "You have not approved sending the first result.",
+    ),
+    (
+        "What this device would do changed after you read the list. Read the new list and approve it again: {}. Nothing was done.",
+        "The steps changed after you read them. Read the new list and approve it again: {}. Nothing was done.",
+    ),
+    (
+        "Review and sign the manifest",
+        "Review and agree to the rules",
+    ),
+    ("Enrol this device", "Register this computer"),
+    ("Wait for IT approval", "Wait for IT to approve"),
+    ("Set up this device", "Set up this computer"),
+    ("First check and claim", "First check"),
+    (
+        "Waiting for the scheduled job",
+        "Waiting for the automatic check",
+    ),
+    ("manifest_hash", "rule version"),
+    ("device_pseudonym", "a computer ID that does not name you"),
+    ("device_key", "computer key"),
+    ("nonce", "one-time code"),
+    ("client_version", "app version"),
+    ("os", "operating system"),
+    ("trust_level", "protection level of the computer key"),
+    ("vpn_certificate_request", "request for a VPN certificate"),
+    ("virtualized", "whether it is a virtual machine"),
+    ("log_checkpoint", "position in your company's records"),
+    (
+        "Saved scheduled log alarm: {}",
+        "An automatic check found a problem with your company's records: {}",
+    ),
+    (
+        "This device is not enrolled.",
+        "This computer is not registered with your company.",
+    ),
+    (
+        "The signed local manifest is unavailable: {}",
+        "The app cannot read the rules you agreed to: {}",
+    ),
+    (
+        "Automatic sending is on, but the signed manifest has no schedule.",
+        "Automatic checks are on, but your company's rules do not say when to run them.",
+    ),
+    (
+        "The OS job could not be inspected.",
+        "The app could not check the background task.",
+    ),
+    (
+        "The gateway enforces a manifest you have not signed.",
+        "Your company changed its rules. You have not agreed to the new rules yet.",
+    ),
+    (
+        "The signed VPN probe failed.",
+        "The app cannot reach your company network.",
+    ),
+    (
+        "Live approval and manifest agreement could not be confirmed.",
+        "The app could not reach your company to confirm your status.",
+    ),
+    (
+        "An installation record remains while automatic sending is off.",
+        "Automatic checks are off, but their setup is still on this computer.",
+    ),
+    (
+        "The job last reported a changed manifest: {}",
+        "The last automatic check found new company rules: {}",
+    ),
+    (
+        "This device waits for IT approval.",
+        "This computer is waiting for IT to approve it.",
+    ),
+    (
+        "IT revoked this device. It cannot send claims. Contact IT.",
+        "IT removed this computer. It cannot send results. Contact IT.",
+    ),
+    (
+        "The local claim log has {} damaged records; the latest outcome is unknown.",
+        "The app's record of sent results is damaged ({} entries). The last result is unknown.",
+    ),
+    (
+        "No claim response is recorded yet.",
+        "Your company has not answered a check yet.",
+    ),
+    (
+        "The last claim response is unconfirmed.",
+        "Your company's answer to the last check did not arrive.",
+    ),
+    (
+        "The gateway denied the last claim without a reason.",
+        "Your company refused the last check and gave no reason.",
+    ),
+    (
+        "The saved claim belongs to another device.",
+        "The saved result belongs to another computer.",
+    ),
+    (
+        "The recorded claim is stale or has a future time.",
+        "The saved result is too old or has a wrong time.",
+    ),
+    (
+        "The saved claim signature could not be verified.",
+        "The app could not verify the saved result.",
+    ),
+    (
+        "The machine client is not installed.",
+        "The computer-wide copy is not installed.",
+    ),
+    (
+        "The machine client is not protected.",
+        "The computer-wide copy is not protected against changes.",
+    ),
+    (
+        "The machine client cannot be read.",
+        "The app cannot read the computer-wide copy.",
+    ),
+    (
+        "The machine client is older than this client.",
+        "The computer-wide copy is older than this app.",
+    ),
+    (
+        "A SYSTEM task for this home is not the machine client's. open-pact does not change it.",
+        "Another computer-wide task for this account is in the way. open-pact does not change it. Tell IT.",
+    ),
+    (
+        "Automatic sending is on, but its job needs installation or update.",
+        "Automatic checks are on, but they are not set up on this computer.",
+    ),
+    (
+        "A job or saved state remains while automatic sending is off.",
+        "Automatic checks are off, but their background task is still on this computer.",
+    ),
+    (
+        "Automatic sending waits for the SYSTEM job.",
+        "Automatic checks wait for IT to set up the computer-wide task.",
+    ),
+    (
+        "Keep the last checkpoint and tell IT.",
+        "Do not delete or reinstall anything. Tell IT now.",
+    ),
+    ("Get an invitation from IT.", "Ask IT for an invitation."),
+    (
+        "Finish the manifest review.",
+        "Review the new rules and agree to them.",
+    ),
+    ("Turn automatic sending off.", "Turn automatic checks off."),
+    (
+        "Inspect automatic sending before relying on it.",
+        "Ask IT to check the automatic checks.",
+    ),
+    (
+        "Review the changes and sign if you agree.",
+        "Review the new rules and agree to them if they are acceptable.",
+    ),
+    (
+        "Connect the company network and retry.",
+        "Connect to the company network, then press Retry.",
+    ),
+    (
+        "Connect the company VPN, then retry.",
+        "Connect to the company VPN, then press Retry.",
+    ),
+    ("Remove the job and its saved state.", "Press Remove task."),
+    (
+        "Refresh status online, then review the manifest if it still differs.",
+        "Press Retry. If the rules are still different, press Review new rules.",
+    ),
+    (
+        "Continue enrolment and wait for IT.",
+        "Finish joining and wait for IT.",
+    ),
+    (
+        "Keep the file and tell IT.",
+        "Do not delete the file. Tell IT.",
+    ),
+    (
+        "Keep the log and tell IT.",
+        "Do not delete the record. Tell IT.",
+    ),
+    (
+        "Run the signed checks and send the first claim.",
+        "Press Check now to send the first result.",
+    ),
+    (
+        "Refresh with a new check. Keep the log if the failure repeats.",
+        "Press Check now. If this happens again, tell IT.",
+    ),
+    (
+        "Tell IT and retry the check.",
+        "Tell IT, then press Check now.",
+    ),
+    (
+        "Check the device clock, then send a new claim.",
+        "Check that the computer's date and time are correct, then press Check now.",
+    ),
+    (
+        "From an elevated prompt, install the job for the signed schedule.",
+        "Press Set up (needs administrator).",
+    ),
+    ("Install the job for the signed schedule.", "Press Set up."),
+    (
+        "Fix the reported item. Tell IT if the cause is unclear.",
+        "Fix this item. If you do not know how, tell IT.",
+    ),
+    ("Review now.", "Do this now."),
+    ("Not applicable before enrolment.", ""),
+    ("Before the next claim.", "Before the next check."),
+    (
+        "No automatic claim can run under this manifest.",
+        "Automatic checks cannot run until this is fixed.",
+    ),
+    (
+        "Before relying on automatic sending.",
+        "Before you rely on automatic checks.",
+    ),
+    (
+        "Unknown; new controls can already be in grace.",
+        "Unknown. New rules may already have a deadline.",
+    ),
+    (
+        "Unknown while the consistency proof is unavailable.",
+        "Unknown until your company confirms its records.",
+    ),
+    (
+        "No grace deadline follows from the VPN probe.",
+        "This does not shorten your time to fix.",
+    ),
+    (
+        "Unknown while the gateway cannot be reached.",
+        "Unknown until the app reaches your company.",
+    ),
+    ("No grace deadline.", "No deadline."),
+    (
+        "Unknown; the saved job note has no grace deadline.",
+        "Unknown.",
+    ),
+    (
+        "IT has not supplied an approval deadline.",
+        "IT did not set a deadline.",
+    ),
+    ("Revoked now.", "Access has stopped."),
+    (
+        "Revoked now if the saved state is current.",
+        "Access has probably stopped.",
+    ),
+    (
+        "Review before trusting this evidence.",
+        "Ask IT before you trust this result.",
+    ),
+    (
+        "Review before trusting claim history.",
+        "Ask IT before you trust earlier results.",
+    ),
+    (
+        "Unknown until the gateway answers a claim.",
+        "Unknown until your company answers a check.",
+    ),
+    (
+        "Unknown; a lost response does not prove rejection.",
+        "Unknown. A missing answer does not mean your company refused the check.",
+    ),
+    (
+        "The gateway denied that claim at the recorded time.",
+        "Your company refused that check.",
+    ),
+    (
+        "Claim validity ends at {}.",
+        "The last result is valid until {}.",
+    ),
+    (
+        "Before the next automatic claim can run.",
+        "Before the next automatic check.",
+    ),
+    (
+        "Exact deadline unknown; the gateway warning gives no time.",
+        "The exact deadline is unknown.",
+    ),
+    (
+        "Exact deadline unknown; the claim time is unreadable.",
+        "The exact deadline is unknown.",
+    ),
+    ("report only", "checked, not required"),
+    (
+        "unknown without a signed manifest",
+        "unknown until you agree to the rules",
+    ),
+    (
+        "none; the signed manifest defines no automatic sending",
+        "off: your company did not set automatic checks",
+    ),
+    (
+        "An accepted saved response does not prove a verified certificate install.",
+        "An accepted result does not prove that the VPN certificate was installed.",
+    ),
+    (
+        "Exact grace deadlines are unavailable; the gateway returns text, not first-failure times.",
+        "The exact deadlines to fix are not known.",
+    ),
+    (
+        "Automatic sending consent is unknown because device.json is damaged.",
+        "The app cannot tell if you turned automatic checks on, because a settings file is damaged.",
+    ),
+    (
+        "busy: another command changed this device during status",
+        "busy: something else changed open-pact while the app read it; try again",
+    ),
+    (
+        "Local mode makes no network or OS job queries.",
+        "The app did not contact your company for this view.",
+    ),
+    (
+        "Approval, manifest agreement, and live VPN state can have changed.",
+        "Your approval, the rules and the VPN state may have changed since.",
+    ),
+    (
+        "Gateway refresh failed: {}",
+        "The app could not reach your company: {}",
+    ),
+    (
+        "The gateway company key differs from the pinned key.",
+        "Your company's identity changed since you joined. Do not continue. Tell IT.",
+    ),
+    (
+        "The gateway manifest signature did not verify.",
+        "The app could not verify the company rules. Tell IT.",
+    ),
+    (
+        "No consistency proof from the gateway: {}",
+        "Your company could not confirm its records: {}",
+    ),
+    (
+        "no consistency proof from the gateway: {}",
+        "your company could not confirm its records: {}",
+    ),
+    (
+        "the company key changed: pinned {}, gateway now shows {}",
+        "your company's identity changed: was {}, now {}",
+    ),
+    (
+        "the log key changed: pinned {}, gateway now shows {}",
+        "your company's record key changed: was {}, now {}",
+    ),
+    (
+        "SYSTEM job; installation and protected state not inspected",
+        "computer-wide task; not checked",
+    ),
+    (
+        "a SYSTEM task that is not the machine client's; OS checked now",
+        "another computer-wide task is in the way",
+    ),
+    (
+        "The scheduled job is out of date. Run `{} schedule on`.",
+        "The background task is out of date. Press Set up.",
+    ),
+    (
+        "Turn off automatic sending: remove the {}.",
+        "Turn off automatic checks: remove the {}.",
+    ),
+    (
+        "Delete the device key ({}). This device can no longer sign claims.",
+        "Delete this computer's key ({}). This computer can then no longer send results.",
+    ),
+    (
+        "Delete the client files in {}: {}. Then delete the folders {} when they are empty.",
+        "Delete the open-pact files in {}: {}. Then delete the empty folders {}.",
+    ),
+    (
+        "Delete the client files in {}: {}.",
+        "Delete the open-pact files in {}: {}.",
+    ),
+    (
+        "The lock file {} stays. It is empty. Every command of open-pact for this home uses it, so it is never deleted. Delete it by hand when you do not use open-pact on this computer anymore.",
+        "The empty file {} stays. Delete it when you no longer use open-pact on this computer.",
+    ),
+    (
+        "{} still lists this device ({}). It is not revoked. Ask IT to revoke it.",
+        "{} still lists this computer ({}). Ask IT to remove it.",
+    ),
+    (
+        "Then remove the program itself: {words}.",
+        "Then remove the program: {}.",
+    ),
+    (
+        "The TPM key stays: this account cannot delete it. Only {words} may remove it, with `{} delete-device-key`.",
+        "The computer's key in the security chip (TPM) stays, because your account cannot delete it. Ask IT to delete it: {}, `{} delete-device-key`.",
+    ),
+    (
+        "A SYSTEM job ({}) runs for this device.",
+        "A computer-wide task ({}) runs for this computer.",
+    ),
+    (
+        "A SYSTEM job runs for this device.",
+        "A computer-wide task runs for this computer.",
+    ),
+    (
+        "This client never removes it or its state.",
+        "This app does not remove it. IT removes it.",
+    ),
+    (
+        "This account cannot read SYSTEM jobs.",
+        "Your account cannot see computer-wide tasks.",
+    ),
+    (
+        "the list names {}, which is not inside the client home",
+        "the list names {}, which is outside the open-pact folder",
+    ),
+    (
+        "the list names {}, which is not this client home",
+        "the list names {}, which is not this open-pact folder",
+    ),
+    (
+        "A device key is here that the list you approved does not name.",
+        "This computer has a key that is not on the list you approved.",
+    ),
+    (
+        "The home folder is not the one in the list you approved.",
+        "The open-pact folder is not the one on the list you approved.",
+    ),
+    (
+        "Run uninstall again for a new list.",
+        "Press Make a new list.",
+    ),
+    (
+        "read who the home folder is",
+        "check who owns the open-pact folder",
+    ),
+    (
+        "{} did not finish within {} seconds and was stopped.",
+        "{} took longer than {} seconds, so the app stopped it. Try again.",
+    ),
+    (
+        "Installed CLI version does not match the bundled CLI",
+        "The installed helper program is not the version this app needs. Quit the app and open it again.",
+    ),
+    (
+        "Invalid CLI location",
+        "The helper program is in an unexpected place",
+    ),
+    (
+        "The profile of the user who runs this app was not found, so the SYSTEM job cannot know whose profile to use.",
+        "The app could not find your user profile, so it cannot set up the computer-wide task. Tell IT.",
+    ),
+    (
+        "{} is the copy that the scheduled job runs, so it is not removed.",
+        "{} is the copy that the background task uses, so it stays.",
+    ),
+    (
+        "The machine client is managed by an administrator and is not removed here.",
+        "IT manages the computer-wide copy, so the app does not remove it.",
+    ),
+    (
+        "The restart as administrator was cancelled or did not start: {words}",
+        "The app did not restart as administrator: {}",
+    ),
+    (
+        "The scheduled job still runs {}, not the installed command line tool: {words}",
+        "The background task still uses {}, not the installed helper program: {}",
+    ),
+    (
+        "Run the client as a SYSTEM scheduled task or an administrator. Check that the Windows security provider and event logs are available.",
+        "The app could not check this without administrator rights. Tell IT.",
+    ),
+    (
+        "This platform does not provide a built-in remote erase check.",
+        "This system has no built-in remote wipe that the app can check. Tell IT.",
+    ),
+    (
+        "Encrypt the root volume with LUKS. This usually needs a reinstall or a supported conversion tool.",
+        "Ask IT to encrypt the disk.",
+    ),
+    (
+        "This control applies only to macOS, so it needs no fix on this system.",
+        "This rule is only for Macs. You do not need to do anything.",
+    ),
+    (
+        "Ask IT to push a password policy with a minimum length, then run the check again.",
+        "Ask IT to set a minimum password length, then press Check now.",
+    ),
+    (
+        "Enable Secure Boot in the UEFI firmware settings.",
+        "Ask IT to turn on Secure Boot.",
+    ),
+    (
+        "Enable Secure Boot in the UEFI firmware settings and use a signed bootloader.",
+        "Ask IT to turn on Secure Boot.",
+    ),
+    (
+        "Install macOS security updates and restore the XProtect scan service if it was disabled.",
+        "Install macOS updates: System Settings > General > Software Update. If this stays red, tell IT.",
+    ),
+    (
+        "Require a BitLocker startup PIN.",
+        "Ask IT to turn on a BitLocker PIN at startup.",
+    ),
+    (
+        "Increase the Security and System event log sizes in Event Viewer. Keep enough history for the required number of days.",
+        "Ask IT to keep more event log history.",
+    ),
+    (
+        "Enable successful Audit Process Creation and Include command line in process creation events in Group Policy.",
+        "Ask IT to turn on process auditing.",
+    ),
+    (
+        "Enable Turn on PowerShell Script Block Logging in Group Policy > Windows Components > Windows PowerShell.",
+        "Ask IT to turn on PowerShell logging.",
+    ),
+    (
+        "Review Security event 1102 and System event 104 in Event Viewer. Investigate why the logs were cleared.",
+        "Someone cleared this computer's event log. Tell IT.",
+    ),
+    (
+        "Review journald storage limits and access to the system journal.",
+        "Ask IT to keep more system log history.",
+    ),
+    (
+        "Review the antivirus scan history. XProtect has no user-requested full scan.",
+        "macOS checks files on its own. If this stays red, tell IT.",
+    ),
+    (
+        "Review Windows audit and PowerShell logging policy and event history.",
+        "Ask IT to check the Windows logging settings.",
+    ),
+    (
+        "Review the system log storage policy. macOS unified log retention is size-based.",
+        "Ask IT to keep more system log history.",
+    ),
+    // The notes of the Terminal strip that the app writes itself.
+    (
+        "The machine install registers open-pact:// links (HKLM)",
+        "The computer-wide install registers open-pact:// links (HKLM)",
+    ),
+    (
+        "Windows reopens this app after an upgrade",
+        "Windows opens this app again after an update",
+    ),
+];

@@ -444,11 +444,17 @@ mod tests {
     #[test]
     fn a_refused_link_is_worded_in_both_languages() {
         let czech = &crate::words::CS.link;
-        assert_eq!(LinkError::TooLong.to_string(), "The link is too long.");
-        assert_eq!(LinkError::TooLong.text(czech), "Odkaz je příliš dlouhý.");
+        assert_eq!(
+            LinkError::TooLong.to_string(),
+            "The link is too long. Ask IT for a new link."
+        );
+        assert_eq!(
+            LinkError::TooLong.text(czech),
+            "Odkaz je příliš dlouhý. Požádejte IT o nový odkaz."
+        );
         assert_eq!(
             LinkError::Invalid("x".into()).text(czech),
-            "Odkaz neobsahuje platnou pozvánku: x"
+            "Pozvánka v odkazu nefunguje: x. Požádejte IT o novou."
         );
     }
 

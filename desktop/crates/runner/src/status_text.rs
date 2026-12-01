@@ -445,7 +445,9 @@ pub fn issue_view_on_device(
         IssueView {
             title: library_text(w, title),
             fix: fix(),
-            note: deadline_text(issue).map(|note| library_text(w, &note)),
+            note: deadline_text(issue)
+                .map(|note| library_text(w, &note))
+                .filter(|note| !note.is_empty()),
             action,
             rows: None,
         }
@@ -563,17 +565,83 @@ pub fn issue_view_local(
     )
 }
 
-/// The name of a control in the words of the language: the name of the built-in catalog when the
-/// table has its text, else the id made readable. The English words keep the readable id.
+/// The name of a control in the words of the language: the name of the built-in catalog in the
+/// table of the words, else the id made readable.
 pub fn control_label(w: &Words, id: &str) -> String {
     crate::manifest::builtin(id)
         .map(|known| translate(w.check.names, known.name))
-        .filter(|name| name != known_name(id))
         .unwrap_or_else(|| humanize(id))
 }
 
-fn known_name(id: &str) -> &'static str {
-    crate::manifest::builtin(id).map_or("", |known| known.name)
+/// The name of a changed rule: a control by its name, a term of the manifest by its text.
+pub fn change_name(w: &Words, id: &str) -> String {
+    match w.status.change_names.iter().find(|(known, _)| *known == id) {
+        Some((_, name)) => (*name).to_owned(),
+        None => control_label(w, id),
+    }
+}
+
+/// One side of a change in words. `state` is a control as the client library writes it,
+/// "must be >= 12 on macos, windows, linux (grace 7d, reports value); check password_min_length",
+/// or the value of a term of the manifest. A text that is none of them stays as it is.
+pub fn change_value(w: &Words, id: &str, state: &str) -> String {
+    if let Some(text) = control_state_text(w, id, state) {
+        return text;
+    }
+    if id == "schedule" {
+        return crate::words::policy_text(w, state);
+    }
+    if id == "disclosed_metadata" {
+        return state
+            .split(", ")
+            .map(|name| library_text(w, name))
+            .collect::<Vec<_>>()
+            .join(", ");
+    }
+    crate::text::duration_text(w, state)
+}
+
+/// The requirement of a control, with its time to fix: "at least 12 characters needed, time to fix
+/// 7 days". A control with another requirement on some systems names them: "on: on macOS; not
+/// required on Windows".
+fn control_state_text(w: &Words, id: &str, state: &str) -> Option<String> {
+    let (rule, _check) = state.rsplit_once("; check ")?;
+    let (clauses, tail) = rule.rsplit_once(" (grace ")?;
+    let grace = tail.split_once(", reports ")?.0;
+    let clauses: Vec<(String, &str)> = clauses
+        .split("; ")
+        .map(|clause| {
+            let (requirement, systems) = clause.rsplit_once(" on ")?;
+            let text = match requirement.strip_prefix("must be ") {
+                Some(required) => {
+                    crate::rejection::requirement_label(w, id, required).to_lowercase()
+                }
+                None => w.check.not_required.to_owned(),
+            };
+            Some((text, systems))
+        })
+        .collect::<Option<_>>()?;
+    let systems = |list: &str| {
+        list.split(", ")
+            .map(|system| match system {
+                "macos" => "macOS".to_owned(),
+                "windows" => "Windows".to_owned(),
+                "linux" => "Linux".to_owned(),
+                other => other.to_owned(),
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let said = match clauses.as_slice() {
+        [(text, _)] => text.clone(),
+        many => many
+            .iter()
+            .map(|(text, list)| format!("{text} {}", (w.check.on_systems)(&systems(list))))
+            .collect::<Vec<_>>()
+            .join("; "),
+    };
+    let fix = (w.check.time_to_fix)(&crate::text::duration_text(w, grace));
+    Some(format!("{said}, {fix}"))
 }
 
 /// The title, value and verdict of one control of a claim. A control the manifest does not require
@@ -944,13 +1012,13 @@ mod tests {
         assert_eq!(
             schedule_fix_rows_en(&schedule, &[]),
             [
-                ("Job check", "Task fix"),
-                ("Machine client", "Install block")
+                ("Background task", "Task fix"),
+                ("Computer-wide copy", "Install block")
             ]
         );
         assert_eq!(
             schedule_fix_rows_en(&schedule, &[issue("Install block")]),
-            [("Job check", "Task fix")]
+            [("Background task", "Task fix")]
         );
         assert!(
             schedule_fix_rows_en(&schedule, &[issue("Install block"), issue("Task fix")])
@@ -1014,7 +1082,7 @@ mod tests {
         let (title, value, ok) = result_control(&EN, &check.controls[0]);
         assert_eq!(
             (title.as_str(), value.as_str(), ok),
-            ("Password min length", "4", false)
+            ("Minimum password length", "4", false)
         );
         let unrequired = ControlReport {
             id: "disk_encryption".into(),
@@ -1050,17 +1118,17 @@ mod tests {
         // The finding of the gateway: the name, the measured value and the limit, and the time left.
         assert_eq!(
             views[0].title,
-            "Pravidla hesla povolují délku 4, potřeba alespoň 10"
+            "Minimální délka hesla je 4, potřeba alespoň 10"
         );
         assert_eq!(
             views[0].fix.as_deref(),
             Some(
-                "Požádejte IT, aby nasadilo pravidla hesla s minimální délkou, a pak spusťte kontrolu znovu."
+                "Požádejte IT o nastavení minimální délky hesla a potom stiskněte Zkontrolovat teď."
             )
         );
         assert_eq!(
             views[0].note.as_deref(),
-            Some("Přístup skončí za 18 h (17. 11. 10:10), pokud se nenapraví")
+            Some("Opravte do 17. 11. 10:10 (za 18 h), jinak přestane fungovat VPN")
         );
         // The screen lock: the fix of the library in Czech, the rule in Czech.
         assert!(
@@ -1084,21 +1152,18 @@ mod tests {
         // The fixed texts of the client: message, fix and deadline.
         assert_eq!(
             views[2].title,
-            "Automatické odesílání je zapnuté, ale jeho úloha vyžaduje instalaci nebo aktualizaci."
+            "Automatické kontroly jsou zapnuté, ale na tomto počítači nejsou nastavené."
         );
-        assert_eq!(
-            views[2].fix.as_deref(),
-            Some("Nainstalujte úlohu pro podepsaný plán.")
-        );
+        assert_eq!(views[2].fix.as_deref(), Some("Stiskněte Nastavit."));
         assert_eq!(
             views[2].note.as_deref(),
-            Some("Dříve, než proběhne další automatická kontrola.")
+            Some("Před další automatickou kontrolou.")
         );
         assert_eq!(
             views[3].title,
-            "Odpověď na poslední kontrolu není potvrzena."
+            "Odpověď firmy na poslední kontrolu nedorazila."
         );
-        // The English words keep the text of the library as it was.
+        // The English words say the text of the library in plain words.
         let english = issue_view(
             &EN,
             &report.issues[2],
@@ -1106,11 +1171,14 @@ mod tests {
             at("2026-11-16T15:00:00Z"),
             prague(),
         );
-        assert_eq!(english.title, report.issues[2].message);
-        assert_eq!(english.fix, report.issues[2].fix);
+        assert_eq!(
+            english.title,
+            "Automatic checks are on, but they are not set up on this computer."
+        );
+        assert_eq!(english.fix.as_deref(), Some("Press Set up."));
         assert_eq!(
             english.note.as_deref(),
-            Some(report.issues[2].deadline.as_str())
+            Some("Before the next automatic check.")
         );
     }
 
@@ -1120,11 +1188,11 @@ mod tests {
         report.issues[0].fix = Some("Keep the last checkpoint and tell IT.".into());
         assert_eq!(
             headline(&report, &CS).detail,
-            "Ponechte poslední kontrolní bod a řekněte to IT."
+            "Nic nemažte ani nepřeinstalovávejte. Ihned informujte IT."
         );
         assert_eq!(
             headline(&report, &EN).detail,
-            "Keep the last checkpoint and tell IT."
+            "Do not delete or reinstall anything. Tell IT now."
         );
     }
 
@@ -1134,7 +1202,7 @@ mod tests {
         let (title, value, ok) = result_control(&CS, &check.controls[0]);
         assert_eq!(
             (title.as_str(), value.as_str(), ok),
-            ("Pravidla hesla", "4", false)
+            ("Minimální délka hesla", "4", false)
         );
         // A control that the catalog does not know keeps its readable id in both languages.
         let future = ControlReport {
@@ -1149,7 +1217,7 @@ mod tests {
     #[test]
     fn the_value_none_of_a_check_reads_as_a_czech_word_and_the_requirement_reads_in_czech() {
         use crate::rejection::{requirement_label, result_value};
-        assert_eq!(result_value(&CS, "full_disk_encryption", "none"), "Žádná");
+        assert_eq!(result_value(&CS, "full_disk_encryption", "none"), "Žádné");
         assert_eq!(result_value(&EN, "full_disk_encryption", "none"), "none");
         assert_eq!(
             result_value(&CS, "screen_lock", "none"),
@@ -1160,13 +1228,13 @@ mod tests {
             value: ControlValue::Text("none".into()),
             ok: Some(false),
         };
-        assert_eq!(result_control(&CS, &none).1, "Žádná");
+        assert_eq!(result_control(&CS, &none).1, "Žádné");
         assert_eq!(result_control(&EN, &none).1, "none");
         assert_eq!(
             requirement_label(&CS, "full_disk_encryption", "on"),
             "Zapnuto"
         );
-        assert_eq!(requirement_label(&EN, "full_disk_encryption", "on"), "on");
+        assert_eq!(requirement_label(&EN, "full_disk_encryption", "on"), "On");
     }
 
     #[test]
@@ -1230,7 +1298,7 @@ mod tests {
         );
         assert_eq!(
             view.note.as_deref(),
-            Some("Access ends in 2 days (18 Nov, 20:10) unless fixed")
+            Some("Fix by 18 Nov, 20:10 (in 2 days), or VPN access stops")
         );
     }
 
@@ -1245,7 +1313,7 @@ mod tests {
         );
         assert_eq!(
             view.note.as_deref(),
-            Some("Access ends in 23 h (17 Nov, 11:00) unless fixed")
+            Some("Fix by 17 Nov, 11:00 (in 23 h), or VPN access stops")
         );
         assert_eq!(
             view.title,
@@ -1265,7 +1333,10 @@ mod tests {
             at("2026-11-17T10:01:05Z"),
             prague(),
         );
-        assert_eq!(view.note.as_deref(), Some("Access ended 17 Nov, 11:01"));
+        assert_eq!(
+            view.note.as_deref(),
+            Some("VPN access stopped 17 Nov, 11:01")
+        );
     }
 
     #[test]
@@ -1281,7 +1352,7 @@ mod tests {
         );
         assert_eq!(
             view.note.as_deref(),
-            Some("Refused by the gateway on 16 Nov, 10:51")
+            Some("Your company refused this on 16 Nov, 10:51")
         );
     }
 
@@ -1296,7 +1367,10 @@ mod tests {
             at("2026-11-17T10:00:05Z"),
             prague(),
         );
-        assert_eq!(view.note.as_deref(), Some("Access ended 17 Nov, 11:00"));
+        assert_eq!(
+            view.note.as_deref(),
+            Some("VPN access stopped 17 Nov, 11:00")
+        );
     }
 
     #[test]
@@ -1313,11 +1387,11 @@ mod tests {
         );
         assert_eq!(
             view.title,
-            "Password policy allows 4 characters, at least 10 needed"
+            "Passwords can be as short as 4 characters, at least 10 needed"
         );
         assert_eq!(
             view.note.as_deref(),
-            Some("Access ends in 18 h (17 Nov, 10:10) unless fixed")
+            Some("Fix by 17 Nov, 10:10 (in 18 h), or VPN access stops")
         );
         assert_eq!(view.action, None);
         let view = issue_view_en(
@@ -1331,7 +1405,7 @@ mod tests {
         );
         assert_eq!(
             view.title,
-            "Antimalware signatures are 4 days old, at most 3 allowed"
+            "Antivirus updates are 4 days old, at most 3 allowed"
         );
         let view = issue_view_en(
             &issue(
@@ -1343,7 +1417,10 @@ mod tests {
             prague(),
         );
         assert_eq!(view.title, "Firewall is off, it must be on");
-        assert_eq!(view.note.as_deref(), Some("Access ended 16 Nov, 12:00"));
+        assert_eq!(
+            view.note.as_deref(),
+            Some("VPN access stopped 16 Nov, 12:00")
+        );
         let view = issue_view_en(
             &issue(
                 "Gateway at 2026-11-16T09:00:00Z: disk_encryption = unknown, full required",
@@ -1353,10 +1430,10 @@ mod tests {
             now,
             prague(),
         );
-        assert_eq!(view.title, "Disk encryption could not be read");
+        assert_eq!(view.title, "The app could not check Disk encryption");
         assert_eq!(
             view.note.as_deref(),
-            Some("Refused by the gateway on 16 Nov, 10:00")
+            Some("Your company refused this on 16 Nov, 10:00")
         );
     }
 
@@ -1368,7 +1445,10 @@ mod tests {
             Some("open-pact-client schedule on"),
         );
         let view = issue_view_en(&job, None, now, prague());
-        assert_eq!(view.title, job.message);
+        assert_eq!(
+            view.title,
+            "Automatic checks are on, but they are not set up on this computer."
+        );
         assert_eq!(view.action, Some(IssueAction::InstallJob));
         assert_eq!(
             issue_action(&issue(
@@ -1408,7 +1488,7 @@ mod tests {
         assert!(both.detail.contains("then press Check now."));
         assert!(
             both.detail
-                .ends_with("so that the next check reaches the company.")
+                .ends_with("so that the next check reaches your company.")
         );
         shown.issues.truncate(1);
         shown.issues.remove(0);
@@ -1417,7 +1497,7 @@ mod tests {
             Some("open-pact-client check"),
         ));
         let vpn = headline_en(&shown);
-        assert_eq!(vpn.heading, "Not on the company VPN");
+        assert_eq!(vpn.heading, "Not connected to the company VPN");
         assert!(!vpn.detail.contains("Check now"));
         let sample = samples::report_needs_action();
         assert_eq!(
@@ -1592,11 +1672,11 @@ mod tests {
         assert_eq!(view.rows, None);
         assert_eq!(
             view.title,
-            "Password policy allows 4 characters, at least 10 needed"
+            "Passwords can be as short as 4 characters, at least 10 needed"
         );
         assert_eq!(
             view.note.as_deref(),
-            Some("Refused by the gateway on 16 Nov, 11:00")
+            Some("Your company refused this on 16 Nov, 11:00")
         );
         // A check that measured another control gives this item nothing.
         let other = ClaimReport {
@@ -1767,7 +1847,7 @@ mod tests {
         assert!(
             view.note
                 .as_deref()
-                .is_some_and(|note| note.starts_with("Access ends")),
+                .is_some_and(|note| note.starts_with("Fix by")),
             "{:?}",
             view.note
         );
@@ -2128,7 +2208,7 @@ mod tests {
         assert!(
             open.note
                 .as_deref()
-                .is_some_and(|note| note.ends_with("unless fixed")),
+                .is_some_and(|note| note.ends_with("or VPN access stops")),
             "{:?}",
             open.note
         );
@@ -2149,12 +2229,57 @@ mod tests {
         let rows = view_on(&CS, &issue, &device).rows.expect("rows");
         assert_eq!(
             rows.required,
-            "Firma vyžaduje: Nejkratší heslo, které zařízení přijme"
+            "Firma vyžaduje: Nejkratší heslo, které počítač přijme"
         );
         let rows = view_on(&EN, &issue, &device).rows.expect("rows");
         assert_eq!(
             rows.required,
             "Required: The shortest password the device accepts"
+        );
+    }
+
+    #[test]
+    fn a_changed_rule_shows_its_name_and_the_old_and_new_requirement_in_words() {
+        let state = |required: &str| {
+            format!("{required} (grace 7d, reports value); check password_min_length")
+        };
+        assert_eq!(
+            change_name(&EN, "password_min_length"),
+            "Minimum password length"
+        );
+        assert_eq!(
+            change_name(&CS, "password_min_length"),
+            "Minimální délka hesla"
+        );
+        assert_eq!(change_name(&EN, "claim_max_age"), "Results valid for");
+        assert_eq!(
+            change_value(
+                &EN,
+                "password_min_length",
+                &state("must be >= 12 on macos, windows, linux")
+            ),
+            "at least 12 characters needed, time to fix 7 days"
+        );
+        assert_eq!(
+            change_value(
+                &CS,
+                "password_min_length",
+                &state("must be >= 12 on macos, windows, linux")
+            ),
+            "alespoň 12 znaků, lhůta na opravu 7 dní"
+        );
+        assert_eq!(
+            change_value(
+                &EN,
+                "screen_lock",
+                "must be le_5min on macos, windows; not required on linux (grace 3d, reports value); check screen_lock"
+            ),
+            "locks within 5 min on macOS, Windows; not required on Linux, time to fix 3 days"
+        );
+        assert_eq!(change_value(&EN, "claim_max_age", "12h"), "12 h");
+        assert_eq!(
+            change_value(&EN, "disclosed_metadata", "manifest_hash, nonce"),
+            "rule version, one-time code"
         );
     }
 }

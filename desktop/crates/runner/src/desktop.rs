@@ -440,7 +440,11 @@ pub fn terminal(w: &Words, runner: &crate::Runner) -> Div {
         .font_family(mono())
         .text_color(rgb(TERM_INK));
     if logs.is_empty() {
-        panel = panel.child(div().text_color(rgb(TERM_DIM)).child("No commands yet."));
+        panel = panel.child(
+            div()
+                .text_color(rgb(TERM_DIM))
+                .child(w.chrome.no_operations),
+        );
     }
     for log in logs {
         if let Some(input) = &log.stdin {
@@ -824,16 +828,22 @@ mod tests {
         assert_eq!(exit_line(&EN, &log(End::Ended, Some(2))), "Exit 2");
         assert_eq!(exit_line(&CS, &log(End::Ended, Some(0))), "Kód ukončení 0");
         // Only a command that the runner stopped is killed.
-        assert_eq!(exit_line(&EN, &log(End::Killed, None)), "Exit: killed");
+        assert_eq!(
+            exit_line(&EN, &log(End::Killed, None)),
+            "Exit: stopped by the app"
+        );
         assert_eq!(
             exit_line(&CS, &log(End::Killed, None)),
-            "Ukončení: zastaveno"
+            "Ukončení: zastaveno aplikací"
         );
         // A stopped command is killed, whatever exit code the process reported.
-        assert_eq!(exit_line(&EN, &log(End::Killed, Some(0))), "Exit: killed");
+        assert_eq!(
+            exit_line(&EN, &log(End::Killed, Some(0))),
+            "Exit: stopped by the app"
+        );
         assert_eq!(
             exit_line(&CS, &log(End::Killed, Some(0))),
-            "Ukončení: zastaveno"
+            "Ukončení: zastaveno aplikací"
         );
         assert_eq!(
             exit_line(&EN, &log(End::Ended, None)),
