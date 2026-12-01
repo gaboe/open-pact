@@ -4,6 +4,7 @@ use open_pact_core::{FirstFailures, GraceEnds, NotCollected, Pseudonym};
 use sqlx::PgConnection;
 use time::OffsetDateTime;
 
+#[cfg(test)]
 pub async fn load(
     conn: &mut PgConnection,
     device: &Pseudonym,
@@ -13,13 +14,14 @@ pub async fn load(
 }
 
 /// The stored starts, and which of them began because the signed manifest does not collect the
-/// control.
+/// control. A row with no cause (written before the column, or by an older pod) is a failure by
+/// value.
 pub async fn load_with_causes(
     conn: &mut PgConnection,
     device: &Pseudonym,
     manifest: &str,
 ) -> sqlx::Result<(FirstFailures, NotCollected)> {
-    let rows: Vec<(String, OffsetDateTime, String)> = sqlx::query_as(
+    let rows: Vec<(String, OffsetDateTime, Option<String>)> = sqlx::query_as(
         "SELECT control, first_failed_at, cause FROM control_failures WHERE pseudonym = $1 AND manifest_hash = $2",
     )
     .bind(device.as_str())
@@ -28,7 +30,7 @@ pub async fn load_with_causes(
     .await?;
     let waiting = rows
         .iter()
-        .filter(|(_, _, cause)| cause == NOT_COLLECTED)
+        .filter(|(_, _, cause)| cause.as_deref() == Some(NOT_COLLECTED))
         .map(|(control, ..)| control.clone())
         .collect();
     Ok((
@@ -46,7 +48,7 @@ const NOT_COLLECTED: &str = "not_collected";
 /// Two claims of one device racing converge: an insert keeps the earlier start. The end of a grace
 /// follows the newest decision only while the start of the failure stays the same. A failure with a
 /// different cause than the stored one takes the start and the end of this claim: the stored start
-/// belongs to the old cause.
+/// belongs to the old cause. A stored row with no cause has the cause `value`.
 pub async fn save(
     conn: &mut PgConnection,
     device: &Pseudonym,
@@ -83,7 +85,7 @@ pub async fn save(
          SELECT $1, $2, * FROM unnest($3::text[], $4::timestamptz[], $5::timestamptz[], $6::text[]) \
          ON CONFLICT (pseudonym, manifest_hash, control) DO UPDATE SET \
              first_failed_at = EXCLUDED.first_failed_at, grace_ends_at = EXCLUDED.grace_ends_at, cause = EXCLUDED.cause \
-         WHERE control_failures.cause <> EXCLUDED.cause OR control_failures.first_failed_at = EXCLUDED.first_failed_at",
+         WHERE COALESCE(control_failures.cause, 'value') <> EXCLUDED.cause OR control_failures.first_failed_at = EXCLUDED.first_failed_at",
     )
     .bind(device.as_str())
     .bind(manifest)
@@ -327,6 +329,94 @@ mod tests {
             (by_acceptance, waiting),
             "the same cause keeps the earlier start"
         );
+    }
+
+    /// A row from before the cause column, or one that an older pod writes during a rolling update,
+    /// has no cause. It counts as a failure by value: a claim that finds the control waiting for
+    /// acceptance starts the grace again, and a claim that finds a failing value keeps the start.
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL"]
+    async fn a_row_with_no_cause_counts_as_a_failure_by_value() {
+        let db = testdb::fresh().await;
+        let device = Pseudonym::of(&PublicKey::from(&dev_key::generate()));
+        testdb::enrolled_device(&db, device.as_str(), "m").await;
+        let mut conn = db.acquire().await.unwrap();
+        let t0: OffsetDateTime =
+            open_pact_core::timestamp::parse_rfc3339("2026-10-12T09:00:00Z").unwrap();
+        sqlx::query(
+            "INSERT INTO control_failures (pseudonym, manifest_hash, control, first_failed_at) VALUES ($1, 'm', 'firewall', $2)",
+        )
+        .bind(device.as_str())
+        .bind(t0)
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+        assert_eq!(
+            stored_causes(&mut conn, &device, "m").await,
+            vec![("firewall".to_string(), None)],
+            "a row written without a cause has none"
+        );
+        let start = FirstFailures::from([("firewall".into(), t0)]);
+        assert_eq!(
+            load_with_causes(&mut conn, &device, "m").await.unwrap(),
+            (start.clone(), NotCollected::new()),
+            "no cause is a failure by value"
+        );
+
+        let later = FirstFailures::from([("firewall".into(), t0 + Duration::hours(1))]);
+        save(
+            &mut conn,
+            &device,
+            "m",
+            &later,
+            &NotCollected::new(),
+            &ends_for(&later),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            load(&mut conn, &device, "m").await.unwrap(),
+            start,
+            "a failing value keeps the start of a row with no cause"
+        );
+
+        let t2 = t0 + Duration::days(2);
+        let waiting = NotCollected::from(["firewall".to_string()]);
+        let by_acceptance = FirstFailures::from([("firewall".into(), t2)]);
+        save(
+            &mut conn,
+            &device,
+            "m",
+            &by_acceptance,
+            &waiting,
+            &ends_for(&by_acceptance),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            load_with_causes(&mut conn, &device, "m").await.unwrap(),
+            (by_acceptance, waiting),
+            "a wait for acceptance starts again at its own claim"
+        );
+        assert_eq!(
+            stored_causes(&mut conn, &device, "m").await,
+            vec![("firewall".to_string(), Some("not_collected".to_string()))]
+        );
+    }
+
+    async fn stored_causes(
+        conn: &mut PgConnection,
+        device: &Pseudonym,
+        manifest: &str,
+    ) -> Vec<(String, Option<String>)> {
+        sqlx::query_as(
+            "SELECT control, cause FROM control_failures WHERE pseudonym = $1 AND manifest_hash = $2 ORDER BY control",
+        )
+        .bind(device.as_str())
+        .bind(manifest)
+        .fetch_all(conn)
+        .await
+        .unwrap()
     }
 
     async fn stored_ends(

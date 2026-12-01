@@ -429,7 +429,7 @@ pub async fn show(
 
     let (controls, failed) = match &manifest {
         Some(manifest) => {
-            let failures = grace::load(
+            let (failures, waiting) = grace::load_with_causes(
                 &mut *db.acquire().await?,
                 &Pseudonym::try_from(device.clone()).map_err(anyhow::Error::msg)?,
                 &hash,
@@ -441,12 +441,26 @@ pub async fn show(
             for control in &body.controls {
                 let value = claim.results.get(&control.id).cloned();
                 let required = control.required.get(&claim.os);
+                // A wait for the owner's acceptance ran on the grace of the enforced control,
+                // whatever the value is; the startup manifest is the enforced one.
+                let waits = waiting.contains(&control.id);
+                let own = startup
+                    .and_then(|enforced| enforced.body().control(&control.id))
+                    .unwrap_or(control);
                 let (status, span) = match (required, compliance.get(&control.id)) {
                     (Some(_), Some(false)) => match &value {
-                        Some(ControlValue::Text(text)) if text == "unknown" => {
-                            (Status::Unknown, Some(&body.unknown_grace))
-                        }
-                        Some(_) => (Status::Fail, Some(&control.grace)),
+                        Some(ControlValue::Text(text)) if text == "unknown" => (
+                            Status::Unknown,
+                            Some(if waits {
+                                &own.grace
+                            } else {
+                                &body.unknown_grace
+                            }),
+                        ),
+                        Some(_) => (
+                            Status::Fail,
+                            Some(if waits { &own.grace } else { &control.grace }),
+                        ),
                         None => (Status::Fail, None),
                     },
                     (Some(_), Some(true)) => (Status::Pass, None),
@@ -1276,6 +1290,33 @@ grace = "1d"
             "the gateway holds no start for it"
         );
         assert_eq!(disk.deadline, None);
+    }
+
+    /// A control that waits for the owner's acceptance ends its grace as the verdict counted it: the
+    /// control's own grace, even when the claim reports `unknown`.
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL"]
+    async fn show_counts_the_grace_of_a_wait_for_acceptance_from_its_own_grace() {
+        let w = world().await;
+        sqlx::query(
+            "INSERT INTO control_failures (pseudonym, manifest_hash, control, first_failed_at, cause) VALUES ($1, $2, 'disk_encryption', $3, 'not_collected')",
+        )
+        .bind(w.a.as_str())
+        .bind(w.manifest.hash().as_str())
+        .bind(at("2026-10-04T08:00:00Z"))
+        .execute(&w.db)
+        .await
+        .unwrap();
+
+        let unknown = show(&w.db, &w.kek, None, None, w.ids[4]).await.unwrap();
+        let disk = &unknown.controls[0];
+        assert_eq!(disk.status, Status::Unknown);
+        assert_eq!(
+            disk.grace.as_deref(),
+            Some("0d"),
+            "the gateway decided a wait with the grace of the control, not unknown_grace"
+        );
+        assert_eq!(disk.deadline.as_deref(), Some("2026-10-04T08:00:00Z"));
     }
 
     /// A month of grace ends when the evaluator stops accepting the failure: 28 days, not a

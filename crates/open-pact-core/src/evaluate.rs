@@ -21,8 +21,9 @@ pub type FirstFailures = BTreeMap<String, OffsetDateTime>;
 
 /// The controls in `FirstFailures` whose start comes from a claim that the signed manifest did not
 /// collect: the owner has not accepted the manifest that requires them. Any other failing control
-/// started by its value. A start counts only for the cause that began it, so a control that moves
-/// from one cause to the other starts its grace again.
+/// started by its value, and so does a stored start with no recorded cause (a row from before the
+/// cause was kept). A start counts only for the cause that began it, so a control that moves from one
+/// cause to the other starts its grace again.
 pub type NotCollected = BTreeSet<String>;
 
 /// When the grace of each failing control ends, keyed like `FirstFailures`, as the decision left it:

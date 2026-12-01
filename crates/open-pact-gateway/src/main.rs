@@ -1300,6 +1300,19 @@ async fn accept_manifest(
         .execute(&mut *tx)
         .await
         .map_err(internal)?;
+        // The acceptance ends the wait for it: the gateway holds no copy of the earlier manifest,
+        // so it drops every start that is not known to come from a failing value. That covers the
+        // controls the signed manifest did not collect, and the rows of an older pod, which have no
+        // cause. A failing value after it starts its own grace.
+        sqlx::query(
+            "DELETE FROM control_failures WHERE pseudonym = $1 AND manifest_hash = $2 \
+             AND cause IS DISTINCT FROM 'value'",
+        )
+        .bind(req.pseudonym.as_str())
+        .bind(current.as_str())
+        .execute(&mut *tx)
+        .await
+        .map_err(internal)?;
         translog::append(
             &mut tx,
             EntryKind::ManifestAccepted,
@@ -7044,6 +7057,78 @@ grace = "1d"
         let (status, body) = send_claim(&app, &owned.device, &claim, None).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["warnings"], json!([]));
+    }
+
+    /// An acceptance ends the wait for it: the stored starts of the controls that the signed
+    /// manifest did not collect go, whatever cause they hold, and a row from before the upgrade has
+    /// none. The first failing value after it starts its own grace.
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL"]
+    async fn an_acceptance_ends_the_wait_and_a_failing_value_starts_its_own_grace() {
+        let a = manifest_a();
+        for cause in [None, Some("not_collected")] {
+            let (app, db) = test_app_with(DEMO, 10, 100).await;
+            let owned = device_on(&db, &a).await;
+            sqlx::query(
+                "INSERT INTO control_failures (pseudonym, manifest_hash, control, first_failed_at) \
+                 VALUES ($1, $2, 'password_min_length', now() - interval '2 days')",
+            )
+            .bind(owned.pseudonym.as_str())
+            .bind(hash_of(&a))
+            .execute(&db)
+            .await
+            .unwrap();
+            if let Some(cause) = cause {
+                sqlx::query("UPDATE control_failures SET cause = $1")
+                    .bind(cause)
+                    .execute(&db)
+                    .await
+                    .unwrap();
+            }
+
+            let (status, body) = post_accept(&app, &accept_request(&app, &owned, &a).await).await;
+            assert_eq!(status, StatusCode::OK, "{cause:?}: {body}");
+            let left: i64 =
+                sqlx::query_scalar("SELECT count(*) FROM control_failures WHERE pseudonym = $1")
+                    .bind(owned.pseudonym.as_str())
+                    .fetch_one(&db)
+                    .await
+                    .unwrap();
+            assert_eq!(left, 0, "{cause:?}: the acceptance ends the wait");
+
+            let mut claim = claim_under(&app, &owned.device, DEMO).await;
+            claim.results.insert("password_min_length".into(), 5.into());
+            let (pem, der) = bare_csr();
+            claim.csr_sha256 = Some(CsrHash::of(&der));
+            let jws = open_pact_core::sign_claim(&claim, &owned.device).unwrap();
+            let (status, body) =
+                post_json(&app, "/v1/claim", &json!({"jws": jws, "csr_pem": pem})).await;
+            assert_eq!(status, StatusCode::OK, "{cause:?}: {body}");
+            let warnings = body["warnings"].to_string();
+            assert!(
+                warnings.contains("password_min_length = 5") && warnings.contains("access ends in"),
+                "{cause:?}: {warnings}"
+            );
+            assert!(body["certificate_pem"].is_string(), "{cause:?}: {body}");
+            let (first, end, stored): (OffsetDateTime, Option<OffsetDateTime>, Option<String>) =
+                sqlx::query_as(
+                    "SELECT first_failed_at, grace_ends_at, cause FROM control_failures WHERE pseudonym = $1",
+                )
+                .bind(owned.pseudonym.as_str())
+                .fetch_one(&db)
+                .await
+                .unwrap();
+            assert!(
+                OffsetDateTime::now_utc() - first < time::Duration::minutes(1),
+                "{cause:?}: the grace starts at this claim, not two days ago: {first}"
+            );
+            let grace = end.expect("a grace end") - first;
+            assert!(
+                grace > time::Duration::hours(23) && grace <= time::Duration::days(1),
+                "{cause:?}: the grace of 1d: {grace}"
+            );
+            assert_eq!(stored.as_deref(), Some("value"), "{cause:?}");
+        }
     }
 
     /// Item 8: the gateway holds no copy of A. The device's copy works only if its hash is A's.
