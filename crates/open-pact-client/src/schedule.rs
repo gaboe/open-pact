@@ -10455,6 +10455,38 @@ Write-Output 'refused'
     }
 
     #[cfg(windows)]
+    #[test]
+    fn a_short_8_3_spelling_of_a_home_below_a_junction_is_still_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let target = root.join("target");
+        let link = root.join("a-long-junction-name");
+        std::fs::create_dir_all(target.join("home")).unwrap();
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&link)
+            .arg(&target)
+            .stdout(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success(), "mklink /J failed");
+        let Some(short) = crate::home_fs::short_spelling(&link.join("home")) else {
+            eprintln!("skipped: no 8.3 names on this volume");
+            return;
+        };
+        let resolved = schedule_home(&short, true).unwrap();
+        assert!(
+            crate::home_fs::same_path(
+                resolved.to_str().unwrap(),
+                target.join("home").to_str().unwrap()
+            ),
+            "the short spelling must lead through the junction: {resolved:?}"
+        );
+        let error = require_home_without_link(&short, &resolved).unwrap_err();
+        assert!(error.to_string().contains("a link leads to"), "{error:#}");
+    }
+
+    #[cfg(windows)]
     #[tokio::test]
     async fn an_elevated_schedule_off_in_a_home_that_is_a_junction_fails_before_any_lock_exists() {
         if windows_require_elevation().is_err() {

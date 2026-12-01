@@ -2517,9 +2517,11 @@ mod tests {
 
     #[test]
     fn the_review_shows_and_runs_the_same_trimmed_paths() {
-        // An absolute path on every system: "/fictional/one" has no drive on Windows, so the
-        // join would put the current drive in front of it.
-        let typed = std::env::temp_dir().join("fictional").join("one");
+        // An absolute path on every system, with no dependence on TMPDIR or TEMP.
+        #[cfg(not(windows))]
+        let typed = std::path::PathBuf::from("/fictional/one");
+        #[cfg(windows)]
+        let typed = std::path::PathBuf::from(r"C:\fictional\one");
         let boxes = vec![
             format!("  {}  ", typed.display()),
             "   ".to_owned(),

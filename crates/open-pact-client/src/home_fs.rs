@@ -236,6 +236,40 @@ pub(crate) fn with_long_names(path: &Path) -> PathBuf {
     }
 }
 
+/// The 8.3 spelling that `GetShortPathNameW` gives for the existing `path`, or `None` when the
+/// volume keeps no short names (the spelling is the long one). A failed lookup or a buffer that is
+/// too small panics, so a broken lookup cannot pass as "no short names".
+#[cfg(all(test, windows))]
+pub(crate) fn short_spelling(path: &Path) -> Option<PathBuf> {
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use windows_sys::Win32::Storage::FileSystem::GetShortPathNameW;
+
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    let mut buffer = vec![0u16; 4096];
+    // SAFETY: `wide` is NUL-terminated and the buffer holds `buffer.len()` UTF-16 units.
+    let length =
+        unsafe { GetShortPathNameW(wide.as_ptr(), buffer.as_mut_ptr(), buffer.len() as u32) }
+            as usize;
+    assert!(
+        length != 0,
+        "GetShortPathNameW failed for {}: {}",
+        path.display(),
+        io::Error::last_os_error()
+    );
+    assert!(
+        length < buffer.len(),
+        "GetShortPathNameW needs {length} UTF-16 units for {}, the buffer holds {}",
+        path.display(),
+        buffer.len()
+    );
+    let short = PathBuf::from(std::ffi::OsString::from_wide(&buffer[..length]));
+    if same_path(short.to_str().unwrap(), path.to_str().unwrap()) {
+        None
+    } else {
+        Some(short)
+    }
+}
+
 /// How `open` opens a file.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Open {
@@ -1818,28 +1852,15 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn a_short_8_3_spelling_names_the_same_path_as_the_long_one() {
-        use std::os::windows::ffi::{OsStrExt, OsStringExt};
-        use windows_sys::Win32::Storage::FileSystem::GetShortPathNameW;
-
         let dir = tempfile::Builder::new()
             .prefix("open-pact-a-long-folder-name-")
             .tempdir()
             .unwrap();
         let long = std::fs::canonicalize(dir.path()).unwrap();
-        let wide: Vec<u16> = long.as_os_str().encode_wide().chain([0]).collect();
-        let mut buffer = vec![0u16; 1024];
-        // SAFETY: `wide` is NUL-terminated and the buffer holds `buffer.len()` UTF-16 units.
-        let length =
-            unsafe { GetShortPathNameW(wide.as_ptr(), buffer.as_mut_ptr(), buffer.len() as u32) }
-                as usize;
-        if length == 0 || length >= buffer.len() {
+        let Some(short) = short_spelling(&long) else {
+            eprintln!("skipped: no 8.3 names on this volume");
             return;
-        }
-        let short = PathBuf::from(OsString::from_wide(&buffer[..length]));
-        if same_path(short.to_str().unwrap(), long.to_str().unwrap()) {
-            // This volume keeps no 8.3 names.
-            return;
-        }
+        };
         let named = |path: &Path| with_long_names(path).to_str().unwrap().to_owned();
         assert!(same_path(&named(&short), long.to_str().unwrap()));
         let below = long.join("not-there-yet");
