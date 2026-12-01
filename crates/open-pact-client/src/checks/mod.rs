@@ -29,6 +29,8 @@ pub use {
     buckets::Lock,
     macos::{DisplaySources, IdleTrigger, ScreenLockParts, screen_lock_parts},
 };
+#[cfg(target_os = "macos")]
+pub use macos_v3::password_policy_with_min_length;
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub(crate) struct EventMarkers {

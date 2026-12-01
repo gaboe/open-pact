@@ -226,6 +226,8 @@ enum Operation {
     Restart(Option<String>),
     Status,
     Check,
+    /// Sets the minimum password length of this Mac through the administrator prompt, then checks.
+    SetMinLength(i32),
     Changes,
     /// The manifest the owner read in the preview: only that one is signed.
     Accept(open_pact_core::ManifestHash),
@@ -251,6 +253,8 @@ enum Outcome {
     /// The administrator copy of the app started.
     Restarted,
     Check(ClaimReport, Report),
+    /// The owner closed the administrator prompt: nothing was changed.
+    NotChanged,
     /// The preview, and whether agreeing turns automatic sending on (false when unknown).
     Changes(AcceptPreview, bool),
     /// The accept signed and moved the device. The text is the warning that it printed when
@@ -386,6 +390,7 @@ impl Outcome {
             Self::Restarted => e.restarted.into(),
             Self::Check(check, _) if check.accepted => e.accepted.into(),
             Self::Check(check, _) => (e.denied)(&check.reasons.join("; ")),
+            Self::NotChanged => w.issue.not_changed.into(),
             Self::Changes(changes, _) => (e.changes)(changes.changes.len()),
             Self::Accepted(status, _) => verdict_text(w, status.verdict),
             Self::AcceptRefused(_) => e.manifest_changed.into(),
@@ -495,6 +500,8 @@ enum Notice {
     Unreadable(Unreadable),
     /// A button was pressed while a step still runs.
     Busy,
+    /// The administrator prompt was closed, so the password length is as it was.
+    NotChanged,
     /// The SYSTEM job cannot be installed yet: the app waits for the administrator step.
     SystemWait,
     /// The command line tool inside the package app is missing. The path is the one that the app
@@ -506,6 +513,7 @@ impl Notice {
     fn text(&self, w: &Words) -> String {
         match self {
             Notice::Busy => w.chrome.busy.to_owned(),
+            Notice::NotChanged => w.issue.not_changed.to_owned(),
             Notice::SystemWait => w.screen.system_wait.to_owned(),
             Notice::PackageToolMissing(path) => (w.screen.package_tool_missing)(path),
             Notice::Text(text) => library_text(w, text),
@@ -836,6 +844,28 @@ impl AppView {
                 let status = status_of(&session).await?;
                 Ok(Outcome::Check(check, status))
             }),
+            Operation::SetMinLength(min) => engine.call(
+                "Set minimum password length",
+                Outcome::summary,
+                async move {
+                    let session = engine::session(&installed)?;
+                    let home = session.home().to_path_buf();
+                    let set = engine::blocking(move || {
+                        runner::password_policy::set_min_length(&runner, &home, min)
+                    })
+                    .await?;
+                    if set == runner::password_policy::Set::Cancelled {
+                        return Ok(Outcome::NotChanged);
+                    }
+                    // The policy changed: the check runs at once, so that the screen shows it.
+                    let check = session
+                        .check_with(on_step())
+                        .await
+                        .map_err(|e| format!("{e:#}"))?;
+                    let status = status_of(&session).await?;
+                    Ok(Outcome::Check(check, status))
+                },
+            ),
             Operation::Changes => engine.call("Accept preview", Outcome::summary, async move {
                 let session = session_of(&installed)?;
                 let preview = session
@@ -1133,6 +1163,7 @@ impl AppView {
                 self.last_check = Some(check);
                 self.show_status(status);
             }
+            Ok(Outcome::NotChanged) => self.error = Some(Notice::NotChanged),
             Ok(Outcome::Changes(changes, turns_on)) => {
                 self.screen = Screen::Changed(Arc::new((changes, turns_on)))
             }
@@ -1741,6 +1772,7 @@ impl AppView {
                         held: self.manifest.as_ref(),
                         ..device
                     };
+                    let narrow = self.narrow;
                     view = view.child(div().flex().flex_col().children(
                         status.issues.iter().enumerate().map(|(i, issue)| {
                             let shown = issue_view_local(
@@ -1753,6 +1785,9 @@ impl AppView {
                                 self.clock.as_deref(),
                                 &device,
                             );
+                            // The long button of a password length goes under the text of a narrow window.
+                            let stacked = narrow
+                                && matches!(shown.action, Some(IssueAction::SetMinLength(_)));
                             let button =
                                 issue_action_shown(&status.schedule, shown.action).map(|action| {
                                     let check_now = check_button(w, self.running_check);
@@ -1771,6 +1806,9 @@ impl AppView {
                                                 IssueAction::Retry => Operation::Status,
                                                 IssueAction::CheckNow => Operation::Check,
                                                 IssueAction::Review => Operation::Changes,
+                                                IssueAction::SetMinLength(min) => {
+                                                    Operation::SetMinLength(min)
+                                                }
                                             };
                                             view.update(cx, |this, cx| this.start(operation, cx))
                                         };
@@ -1801,6 +1839,7 @@ impl AppView {
                                 .flex()
                                 .items_start()
                                 .gap_4()
+                                .when(stacked, |row| row.flex_col().items_stretch().gap_2())
                                 .pt(px(10.))
                                 .pb(px(10.))
                                 .child(
@@ -3027,6 +3066,10 @@ fn snapshots(output: PathBuf) {
         ("client-n-check-rejected-420-cs", Screen::Status(Arc::new(samples::report_good()))),
         ("client-n-check-locked-420", Screen::Status(Arc::new(samples::report_good()))),
         ("client-n-check-locked-420-cs", Screen::Status(Arc::new(samples::report_good()))),
+        ("client-p-password-length", Screen::Status(Arc::new(samples::report_current_state()))),
+        ("client-p-password-length-cs", Screen::Status(Arc::new(samples::report_current_state()))),
+        ("client-p-password-length-420", Screen::Status(Arc::new(samples::report_current_state()))),
+        ("client-p-password-length-420-cs", Screen::Status(Arc::new(samples::report_current_state()))),
         ("client-8-denied-420", Screen::Status(Arc::new(status()))),
         ("client-8-denied-420-cs", Screen::Status(Arc::new(status()))),
         (
@@ -3257,6 +3300,7 @@ fn snapshots(output: PathBuf) {
             _ if name.ends_with("-2560") => (2560., 1440.),
             "client-k-cli-issues" | "client-k-cli-issues-cs" => (1100., 1100.),
             "client-m-current-state" | "client-m-current-state-cs" => (1100., 900.),
+            "client-p-password-length" | "client-p-password-length-cs" => (1100., 900.),
             _ => (520., 740.),
         };
         snapshot(&output, name, width, height, |window, cx| {
@@ -3360,6 +3404,11 @@ fn snapshots(output: PathBuf) {
                             LockBreakdown::single(display(300, 300))
                         };
                         app.lock.apply(1, Some(breakdown));
+                    }
+                    if name.starts_with("client-p-password-length") {
+                        // The manifest that the device holds judges the item: the length fails, so
+                        // the item gets the button that sets it.
+                        app.manifest = Some(samples::manifest());
                     }
                     if name.starts_with("client-8-denied") {
                         app.last_check = Some(samples::denied_check());

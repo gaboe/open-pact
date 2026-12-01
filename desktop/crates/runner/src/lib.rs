@@ -9,6 +9,8 @@ pub mod link;
 pub mod manifest;
 pub mod ownership;
 #[cfg(feature = "client")]
+pub mod password_policy;
+#[cfg(feature = "client")]
 pub mod rejection;
 pub mod restart;
 pub mod results;

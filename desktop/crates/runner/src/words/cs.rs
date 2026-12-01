@@ -434,6 +434,8 @@ pub const WORDS: Words = Words {
         turn_off_job: "Odebrat úlohu",
         retry: "Zkusit znovu",
         review_changes: "Nová pravidla",
+        set_min_length: |length: &str| format!("Nastavit minimální délku na {length}"),
+        not_changed: "Nezměněno.",
         job_check: "Úloha na pozadí",
         machine_client: "Kopie pro celý počítač",
         control_names: &[
@@ -1229,12 +1231,12 @@ const LIBRARY: &[(&str, &str)] = &[
         "Nainstalujte aktualizace: spusťte 'sudo apt update && sudo apt upgrade' nebo 'sudo dnf upgrade'.",
     ),
     (
-        "Ask IT to push a password policy with a minimum length, then run the check again.",
-        "Požádejte IT o nastavení minimální délky hesla a potom stiskněte Zkontrolovat teď.",
+        "This is a rule of this computer, not your password: it still accepts a short password. Press Set minimum length, or ask whoever manages this computer. Your current password stays valid until you change it.",
+        "Toto je pravidlo tohoto počítače, ne vaše heslo: počítač zatím přijme i krátké heslo. Stiskněte Nastavit minimální délku, nebo požádejte toho, kdo počítač spravuje. Současné heslo platí, dokud ho nezměníte.",
     ),
     (
-        "Set a minimum password length: run 'secpol.msc' > Account Policies > Password Policy > Minimum password length.",
-        "Nastavte minimální délku hesla: spusťte 'secpol.msc' > Zásady účtu > Zásady hesla > Minimální délka hesla.",
+        "This is a rule of this computer, not your password. In an administrator terminal run net accounts /minpwlen:<N from the Required row>, or ask whoever manages this computer, then press Check now.",
+        "Toto je pravidlo tohoto počítače, ne vaše heslo. V terminálu správce spusťte net accounts /minpwlen:<N z řádku Firma vyžaduje>, nebo požádejte toho, kdo počítač spravuje, a potom stiskněte Zkontrolovat teď.",
     ),
     (
         "Set 'minlen' in /etc/security/pwquality.conf and make sure PAM uses pam_pwquality.",

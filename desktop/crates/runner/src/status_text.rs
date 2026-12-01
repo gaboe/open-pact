@@ -9,7 +9,7 @@ use open_pact_client::machine::MachineState;
 use open_pact_client::status::{ClaimEvidence, Issue, Report, ScheduleEvidence, Verdict};
 use open_pact_client::{ClaimReport, ControlReport};
 use open_pact_core::timestamp::{parse_rfc3339, seconds};
-use open_pact_core::{Accepted, ControlValue, DeviceStatus, Manifest};
+use open_pact_core::{Accepted, ControlValue, DeviceStatus, Manifest, Os};
 use time::{Duration, OffsetDateTime};
 
 pub fn headline(status: &Report, w: &Words) -> Headline {
@@ -136,16 +136,19 @@ pub enum IssueAction {
     CheckNow,
     /// `accept`: the manifest review.
     Review,
+    /// A personal Mac: set the global minimum password length to this many characters.
+    SetMinLength(i32),
 }
 
 impl IssueAction {
-    pub fn label(self, w: &Words) -> &'static str {
+    pub fn label(self, w: &Words) -> String {
         match self {
-            Self::InstallJob => w.issue.install_job,
-            Self::TurnOffJob => w.issue.turn_off_job,
-            Self::Retry => w.issue.retry,
-            Self::CheckNow => w.status.check_now,
-            Self::Review => w.issue.review_changes,
+            Self::InstallJob => w.issue.install_job.into(),
+            Self::TurnOffJob => w.issue.turn_off_job.into(),
+            Self::Retry => w.issue.retry.into(),
+            Self::CheckNow => w.status.check_now.into(),
+            Self::Review => w.issue.review_changes.into(),
+            Self::SetMinLength(length) => (w.issue.set_min_length)(&length.to_string()),
         }
     }
 }
@@ -818,7 +821,7 @@ pub fn issue_view_on_device(
         action: if fixed {
             Some(IssueAction::CheckNow)
         } else {
-            action
+            set_length_action(subject.id, this_os(), judged.as_ref()).or(action)
         },
         rows: Some(DeviceRows {
             now: (words.now_on_device)(
@@ -839,6 +842,21 @@ pub fn issue_view_on_device(
             fixed,
         }),
         lock_now: None,
+    }
+}
+
+/// The button that fixes a failing minimum password length on a Mac: the manifest requires an
+/// integer minimum, and nobody else manages this computer's password policy.
+fn set_length_action(
+    id: &str,
+    os: Option<Os>,
+    judged: Option<&(Accepted, bool)>,
+) -> Option<IssueAction> {
+    match (id, os, judged) {
+        ("password_min_length", Some(Os::Macos), Some((Accepted::Min(limit), false))) => {
+            Some(IssueAction::SetMinLength(limit.min))
+        }
+        _ => None,
     }
 }
 
@@ -1609,7 +1627,7 @@ mod tests {
         assert_eq!(
             views[0].fix.as_deref(),
             Some(
-                "Požádejte IT o nastavení minimální délky hesla a potom stiskněte Zkontrolovat teď."
+                "Toto je pravidlo tohoto počítače, ne vaše heslo: počítač zatím přijme i krátké heslo. Stiskněte Nastavit minimální délku, nebo požádejte toho, kdo počítač spravuje. Současné heslo platí, dokud ho nezměníte."
             )
         );
         assert_eq!(
@@ -2580,7 +2598,7 @@ mod tests {
             Some("Company check: rejected 16 Nov, 11:00")
         );
         assert!(!rows.fixed);
-        assert_eq!(view.action, None);
+        assert_eq!(view.action, mac_button(10), "only a Mac gets the button");
         assert!(view.fix.is_some(), "an unfixed item keeps its fix");
         assert_eq!(view.note, None);
         let czech = view_on(&CS, &issue, &device).rows.expect("rows");
@@ -2827,7 +2845,7 @@ mod tests {
         let rows = view.rows.expect("rows");
         assert!(!rows.fixed);
         assert_eq!(rows.required, "Required: at least 14 characters needed");
-        assert_eq!(view.action, None);
+        assert_eq!(view.action, mac_button(14));
         // The same value passes the manifest of 10, even when the app's ok flag says no.
         let failing = check_of("2026-11-16T14:30:00Z", 12, false);
         let manifest = samples::manifest();
@@ -3494,5 +3512,49 @@ mod tests {
         );
         assert!(CS.status.widened_on_note.contains("zapnou"));
         assert!(CS.status.widened_note.contains("po vašem souhlasu"));
+    }
+
+    /// The button that a failing length of the manifest gets on the computer that runs the test.
+    fn mac_button(min: i32) -> Option<IssueAction> {
+        cfg!(target_os = "macos").then_some(IssueAction::SetMinLength(min))
+    }
+
+    #[test]
+    fn a_failing_length_on_a_mac_gets_the_button_with_the_required_minimum() {
+        let min = (Accepted::Min(open_pact_core::Minimum { min: 12 }), false);
+        let action = |id, os, judged| set_length_action(id, os, judged);
+        assert_eq!(
+            action("password_min_length", Some(Os::Macos), Some(&min)),
+            Some(IssueAction::SetMinLength(12))
+        );
+        // Not a Mac, not this control, a requirement that is met, or none: no button.
+        assert_eq!(
+            action("password_min_length", Some(Os::Windows), Some(&min)),
+            None
+        );
+        assert_eq!(
+            action("password_min_length", Some(Os::Linux), Some(&min)),
+            None
+        );
+        assert_eq!(action("screen_lock", Some(Os::Macos), Some(&min)), None);
+        let met = (Accepted::Min(open_pact_core::Minimum { min: 12 }), true);
+        assert_eq!(
+            action("password_min_length", Some(Os::Macos), Some(&met)),
+            None
+        );
+        let values = (Accepted::Max(open_pact_core::Maximum { max: 12 }), false);
+        assert_eq!(
+            action("password_min_length", Some(Os::Macos), Some(&values)),
+            None
+        );
+        assert_eq!(action("password_min_length", Some(Os::Macos), None), None);
+        assert_eq!(action("password_min_length", None, Some(&min)), None);
+    }
+
+    #[test]
+    fn the_button_names_the_length_in_both_languages() {
+        let action = IssueAction::SetMinLength(12);
+        assert_eq!(action.label(&EN), "Set minimum length to 12");
+        assert_eq!(action.label(&CS), "Nastavit minimální délku na 12");
     }
 }

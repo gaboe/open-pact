@@ -107,7 +107,7 @@ fn base() -> Report {
             issue(
                 Urgency::Action,
                 "Gateway at 2026-11-16T10:53:00Z: password_min_length = 4, >= 10 required, access ends in 19h",
-                "Ask IT to push a password policy with a minimum length, then run the check again.",
+                "This is a rule of this computer, not your password: it still accepts a short password. Press Set minimum length, or ask whoever manages this computer. Your current password stays valid until you change it.",
                 None,
                 "about 2026-11-17T05:53:00Z (gateway said 'access ends in 19h' at 2026-11-16T10:53:00Z)",
             ),
@@ -145,7 +145,7 @@ pub fn report_cli_issues() -> Report {
         issue(
             Urgency::Action,
             "Gateway at 2026-11-16T14:10:35Z: password_min_length = 4, >= 10 required, access ends in 19h",
-            "Ask IT to push a password policy with a minimum length, then run the check again.",
+            "This is a rule of this computer, not your password: it still accepts a short password. Press Set minimum length, or ask whoever manages this computer. Your current password stays valid until you change it.",
             Some("open-pact-client check"),
             "The gateway denied that claim at the recorded time.",
         ),
@@ -276,7 +276,7 @@ pub fn report_needs_action() -> Report {
         ),
         finding(
             "Gateway at 2026-11-16T14:10:35Z: password_min_length = 4, >= 10 required, access ends in 19h",
-            "Ask IT to push a password policy with a minimum length, then run the check again.",
+            "This is a rule of this computer, not your password: it still accepts a short password. Press Set minimum length, or ask whoever manages this computer. Your current password stays valid until you change it.",
         ),
     ];
     report
@@ -322,7 +322,7 @@ pub fn report_current_state() -> Report {
         ),
         finding(
             "Gateway at 2026-11-16T10:00:00Z: password_min_length = 4, >= 10 required",
-            "Ask IT to push a password policy with a minimum length, then run the check again.",
+            "This is a rule of this computer, not your password: it still accepts a short password. Press Set minimum length, or ask whoever manages this computer. Your current password stays valid until you change it.",
         ),
     ];
     report

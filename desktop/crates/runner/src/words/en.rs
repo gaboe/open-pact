@@ -409,6 +409,8 @@ pub const WORDS: Words = Words {
         turn_off_job: "Remove task",
         retry: "Retry",
         review_changes: "Review new rules",
+        set_min_length: |length: &str| format!("Set minimum length to {length}"),
+        not_changed: "Not changed.",
         job_check: "Background task",
         machine_client: "Computer-wide copy",
         control_names: &[
@@ -1221,10 +1223,6 @@ const LIBRARY: &[(&str, &str)] = &[
     (
         "This control applies only to macOS, so it needs no fix on this system.",
         "This rule is only for Macs. You do not need to do anything.",
-    ),
-    (
-        "Ask IT to push a password policy with a minimum length, then run the check again.",
-        "Ask IT to set a minimum password length, then press Check now.",
     ),
     (
         "Enable Secure Boot in the UEFI firmware settings.",

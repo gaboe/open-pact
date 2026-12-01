@@ -134,10 +134,10 @@ fn fix_hint_version(check: &str, value: &str, os: Os, version: u32) -> Option<&'
             "Install updates: run 'sudo apt update && sudo apt upgrade' or 'sudo dnf upgrade'.",
         ),
         ("password_min_length", Os::Macos) => Some(
-            "Ask IT to push a password policy with a minimum length, then run the check again.",
+            "This is a rule of this computer, not your password: it still accepts a short password. Press Set minimum length, or ask whoever manages this computer. Your current password stays valid until you change it.",
         ),
         ("password_min_length", Os::Windows) => Some(
-            "Set a minimum password length: run 'secpol.msc' > Account Policies > Password Policy > Minimum password length.",
+            "This is a rule of this computer, not your password. In an administrator terminal run net accounts /minpwlen:<N from the Required row>, or ask whoever manages this computer, then press Check now.",
         ),
         ("password_min_length", Os::Linux) => Some(
             "Set 'minlen' in /etc/security/pwquality.conf and make sure PAM uses pam_pwquality.",
