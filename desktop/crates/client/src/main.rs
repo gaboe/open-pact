@@ -239,6 +239,7 @@ enum Operation {
 }
 
 /// How the password length step ended.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 enum SetResult {
     Cancelled,
     /// Nothing was written.
@@ -610,13 +611,17 @@ enum Notice {
     /// The administrator prompt was closed, so the password length is as it was.
     NotChanged,
     /// The password rule changed while the owner confirmed, so nothing was written.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     PolicyChanged,
     /// Another change of the password length holds the lock.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     AnotherChange,
     /// The password length was written, but the app could not read it back.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     Unconfirmed,
     /// The administrator step gave no answer that the app can read, so it cannot tell whether the
     /// rule changed.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     ResultUnknown,
     /// Two notices at once: the first, then the second.
     Both(Box<Notice>, Box<Notice>),
