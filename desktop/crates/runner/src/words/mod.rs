@@ -9,6 +9,11 @@ mod schedule;
 use crate::lang::Lang;
 use time::{OffsetDateTime, UtcOffset};
 
+/// How many minutes a claim that the company answered holds back the claim of a VPN connect. The
+/// client library owns the rule (`CONNECT_REUSE_SECS`); a test keeps the two equal, because the
+/// admin app does not link the library.
+pub const CONNECT_WAIT_MINUTES: u32 = 5;
+
 pub use cs::WORDS as CS;
 pub use en::WORDS as EN;
 pub use schedule::{Clause, Policy, Probe};
@@ -1748,7 +1753,7 @@ mod tests {
         );
         assert_eq!(
             czech[4],
-            "ve firemní VPN (vpn.example.org na 10.0.0.1:443) kontroluje každých 5 minut a po připojení, odesílá, když se výsledek zhorší nebo když pravidlo, které nevyhovovalo, znovu vyhovuje, a nejméně každou hodinu; v jakékoli síti každých 24 hodin, a ihned, když se výsledek zhorší nebo když pravidlo, které nevyhovovalo, znovu vyhovuje."
+            "ve firemní VPN (vpn.example.org na 10.0.0.1:443) kontroluje každých 5 minut; po připojení odešle výsledek hned, ledaže firma odpověděla před méně než 5 min; odesílá také, když se výsledek zhorší nebo když pravidlo, které nevyhovovalo, znovu vyhovuje, a nejméně každou hodinu; v jakékoli síti každých 24 hodin, a ihned, když se výsledek zhorší nebo když pravidlo, které nevyhovovalo, znovu vyhovuje."
         );
         assert!(
             czech[5].contains("kontroluje každou minutu"),
@@ -1805,12 +1810,36 @@ mod tests {
         );
         assert_eq!(
             english[4],
-            "on the company VPN (vpn.example.org at 10.0.0.1:443) it checks every 5 min and when you connect, sends when a result gets worse or when a failing rule passes again, and at least every 1 h; on any network every 24 h, and at once when a result gets worse or a failing rule passes again."
+            "on the company VPN (vpn.example.org at 10.0.0.1:443) it checks every 5 min; when you connect, it sends at once unless the company answered less than 5 min ago; it also sends when a result gets worse or when a failing rule passes again, and at least every 1 h; on any network every 24 h, and at once when a result gets worse or a failing rule passes again."
         );
         assert!(
             english[5].contains("it checks every 1 min"),
             "{}",
             english[5]
+        );
+    }
+
+    /// The connect sentence names the limit of the client library: a connect sends unless a claim
+    /// was answered within it, and not before (`schedule.rs`, case "connect, last answer 5m ago").
+    #[cfg(feature = "client")]
+    #[test]
+    fn the_connect_sentence_names_the_limit_of_the_library() {
+        assert_eq!(
+            i64::from(CONNECT_WAIT_MINUTES) * 60,
+            open_pact_client::CONNECT_REUSE_SECS
+        );
+        let sentence = "on the company VPN (10.0.0.1:443) checks every 5 minutes, sends at once on connect or when a result gets worse or a failing control passes again, and at least every hour.";
+        let english = policy_text(&EN, sentence);
+        assert!(
+            english.contains(
+                "when you connect, it sends at once unless the company answered less than 5 min ago"
+            ),
+            "{english}"
+        );
+        let czech = policy_text(&CS, sentence);
+        assert!(
+            czech.contains("ledaže firma odpověděla před méně než 5 min"),
+            "{czech}"
         );
     }
 

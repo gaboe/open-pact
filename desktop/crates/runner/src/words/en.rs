@@ -1,11 +1,11 @@
 //! English wording: the texts the apps showed before the language choice existed.
 
+use super::{CONNECT_WAIT_MINUTES, Clause, Policy, Probe};
 use super::{
     CheckWords, ChromeWords, EngineWords, FailingWords, IssueWords, LinkWords, MenuWords,
     NoteWords, OpenStep, RemoveWords, ScheduleWords, ScreenWords, SetupWords, StatusWords,
     TimeWords, UpdateWords, Words,
 };
-use super::{Clause, Policy, Probe};
 use crate::lang::Lang;
 use time::macros::format_description;
 
@@ -582,9 +582,10 @@ fn clause(clause: &Clause) -> String {
             check_minutes,
             send_minutes,
         } => format!(
-            "on the company VPN ({}) it checks {} and when you connect, sends when a result gets worse or when a failing rule passes again, and at least {}",
+            "on the company VPN ({}) it checks {}; when you connect, it sends at once unless the company answered less than {} min ago; it also sends when a result gets worse or when a failing rule passes again, and at least {}",
             probe(place),
             every(*check_minutes),
+            CONNECT_WAIT_MINUTES,
             every(*send_minutes)
         ),
         Clause::Always { minutes } => format!("on any network {}, {AT_ONCE}", every(*minutes)),

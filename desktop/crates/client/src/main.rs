@@ -449,9 +449,6 @@ struct AppView {
     /// The pending SYSTEM choice waits for a step that the status names, so the switch must not
     /// install a user job in its place.
     enable_blocked: bool,
-    /// Whether the owner agreed to automatic checks when the app last read the status. Agreeing to
-    /// a wider schedule turns them off only then.
-    auto_on: bool,
     /// Fixtures set this RFC 3339 time. The app uses the real clock.
     clock: Option<String>,
     update: UpdateState,
@@ -510,7 +507,6 @@ impl AppView {
             system_job: false,
             system_route: false,
             enable_blocked: false,
-            auto_on: false,
             clock: None,
             update: UpdateState::None,
             lang: Lang::En,
@@ -1003,7 +999,6 @@ impl AppView {
         self.system_pending = status.schedule.system_job_pending;
         self.system_route = job_install(&status.schedule) == JobInstall::System;
         self.enable_blocked = enable_blocked(&status.schedule);
-        self.auto_on = status.schedule.owner_consented == Some(true);
         self.screen = if is_enrolled(&status) {
             Screen::Status(Arc::new(status))
         } else {
@@ -1988,7 +1983,7 @@ impl AppView {
                     ))
                     .child(list)
                     .children(
-                        widened_notes(w, changes.schedule_widened, self.auto_on)
+                        widened_notes(w, changes.schedule_widened, changes.auto_send_turns_off)
                             .into_iter()
                             .map(note),
                     )
@@ -3082,7 +3077,17 @@ mod tests {
         let czech = change_text(&CS, &change.id, before);
         assert!(czech.contains("každých 55 minut"), "{czech}");
         assert!(!czech.contains("every"), "{czech}");
-        assert!(change_text(&CS, &change.id, after).contains("každé 2 hodiny"));
+        let czech_after = change_text(&CS, &change.id, after);
+        assert!(
+            czech_after.contains("po připojení odešle výsledek hned"),
+            "{czech_after}"
+        );
+        assert!(
+            czech_after.contains("nejméně každých 55 minut"),
+            "{czech_after}"
+        );
+        // The place form is wider for the core, so the screen shows the note.
+        assert!(sample.schedule_widened && sample.auto_send_turns_off);
         // Another value stays a duration.
         assert_eq!(change_text(&CS, "claim_max_age", "55m"), "55 min");
     }

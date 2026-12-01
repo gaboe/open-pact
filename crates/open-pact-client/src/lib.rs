@@ -104,6 +104,7 @@ use sha2::{Digest, Sha256};
 pub use host::{Host, InputSource, InterruptFuture, Interrupted, with_host};
 pub use json_out::{ClaimReport, ControlReport, JoinStep, StepState, WAITING_FOR_JOB};
 pub use schedule::Command as ScheduleCommand;
+pub use schedule::CONNECT_REUSE_SECS;
 pub use schedule::JobStatus;
 pub use session::{Cancelled, JoinChoices, Session};
 pub use status::{EnrolmentChanged, Options as StatusOptions};
@@ -5102,8 +5103,10 @@ async fn accept(home: &Home, yes: bool, insecure_dev: bool, executable: &Path) -
         return Ok(ExitCode::from(2));
     }
     let turn_off_auto_send = !resumed
-        && schedule_widened(old.body().schedule.as_ref(), new.body().schedule.as_ref())
-        && device_config::DeviceConfig::load(home)?.auto_send;
+        && auto_send_turns_off(
+            home,
+            schedule_widened(old.body().schedule.as_ref(), new.body().schedule.as_ref()),
+        )?;
     let _reading;
     if !resumed {
         let os = current_os()?;
@@ -5215,6 +5218,15 @@ pub struct AcceptPreview {
     pub published_hash: ManifestHash,
     pub changes: Vec<ManifestChange>,
     pub schedule_widened: bool,
+    /// Agreeing turns automatic sending off: the schedule is wider and the profile has automatic
+    /// sending on now. Read from the profile when the preview is built, as `accept` reads it.
+    pub auto_send_turns_off: bool,
+}
+
+/// Whether agreeing to a manifest turns automatic sending off: a wider schedule, and automatic
+/// sending that the profile has on now. `accept` and `accept --preview` both ask this.
+fn auto_send_turns_off(home: &Home, widened: bool) -> Result<bool> {
+    Ok(widened && device_config::DeviceConfig::load(home)?.auto_send)
 }
 
 /// `accept --preview`: the changes of the manifest the gateway enforces against the one this
@@ -5238,6 +5250,7 @@ async fn accept_preview(home: &Home, insecure_dev: bool) -> Result<AcceptPreview
         published_hash: new.hash().clone(),
         changes,
         schedule_widened: false,
+        auto_send_turns_off: false,
     };
     if new.hash() == &enrolment.manifest {
         return Ok(unchanged(Vec::new()));
@@ -5264,14 +5277,13 @@ async fn accept_preview(home: &Home, insecure_dev: bool) -> Result<AcceptPreview
     {
         bail!("{error}");
     }
+    let widened = schedule_widened(old.body().schedule.as_ref(), new.body().schedule.as_ref());
     Ok(AcceptPreview {
         signed_hash: enrolment.manifest.clone(),
         published_hash: new.hash().clone(),
         changes: manifest_change_list(&old, &new),
-        schedule_widened: schedule_widened(
-            old.body().schedule.as_ref(),
-            new.body().schedule.as_ref(),
-        ),
+        schedule_widened: widened,
+        auto_send_turns_off: auto_send_turns_off(home, widened)?,
     })
 }
 
@@ -14512,6 +14524,34 @@ grace = "1d"
         assert!(schedule["after"].as_str().unwrap().contains("30 minutes"));
         assert!(changes.iter().all(|change| change.get("line").is_none()));
         assert_eq!(preview["schedule_widened"], true);
+    }
+
+    #[tokio::test]
+    async fn accept_preview_reads_the_automatic_sending_setting_of_the_profile_now() {
+        let company = Company::new();
+        let witness = Witness::new();
+        let old = witnessed_manifest(&witness);
+        let new_toml = old.replacen("interval = \"55m\"", "interval = \"30m\"", 1);
+        let published = Company::published(&new_toml, &company.key);
+        let log = company.log.vkey();
+        let checkpoint = cosigned_empty_checkpoint(&company, &witness);
+        let gateway = FakeGateway::start(move |line, _| match line {
+            "GET /v1/manifest" => (200, published.clone()),
+            "GET /v1/log/key" => (200, format!("{log}\n")),
+            "GET /v1/log/checkpoint" => (200, checkpoint.clone()),
+            _ => not_found(),
+        })
+        .await;
+        let (dir, _) = accept_home(&gateway.url, &company, &old);
+        let home = Home(dir.path().to_path_buf());
+        for auto_send in [true, false, true] {
+            let mut config = device_config::DeviceConfig::load(&home).unwrap();
+            config.auto_send = auto_send;
+            config.save(&home).unwrap();
+            let preview = accept_preview(&home, false).await.unwrap();
+            assert!(preview.schedule_widened);
+            assert_eq!(preview.auto_send_turns_off, auto_send);
+        }
     }
 
     #[tokio::test]

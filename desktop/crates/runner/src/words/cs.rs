@@ -1,11 +1,11 @@
 //! Czech wording. The formal "vy" form, with imperatives where a text asks the user to act.
 
+use super::{CONNECT_WAIT_MINUTES, Clause, Policy, Probe};
 use super::{
     CheckWords, ChromeWords, EngineWords, FailingWords, IssueWords, LinkWords, MenuWords,
     NoteWords, OpenStep, RemoveWords, ScheduleWords, ScreenWords, SetupWords, StatusWords,
     TimeWords, UpdateWords, Words,
 };
-use super::{Clause, Policy, Probe};
 use crate::lang::Lang;
 use time::macros::format_description;
 
@@ -754,9 +754,10 @@ fn clause(clause: &Clause) -> String {
             check_minutes,
             send_minutes,
         } => format!(
-            "ve firemní VPN ({}) kontroluje {} a po připojení, odesílá, když se výsledek zhorší nebo když pravidlo, které nevyhovovalo, znovu vyhovuje, a nejméně {}",
+            "ve firemní VPN ({}) kontroluje {}; po připojení odešle výsledek hned, ledaže firma odpověděla před méně než {} min; odesílá také, když se výsledek zhorší nebo když pravidlo, které nevyhovovalo, znovu vyhovuje, a nejméně {}",
             probe(place),
             every(*check_minutes),
+            CONNECT_WAIT_MINUTES,
             every(*send_minutes)
         ),
         Clause::Always { minutes } => format!("v jakékoli síti {}, {AT_ONCE}", every(*minutes)),

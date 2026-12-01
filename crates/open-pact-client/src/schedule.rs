@@ -401,7 +401,7 @@ fn newer(current: checks::EventMarkerRead, initialized: bool, previous: Option<i
 /// A connect claim comes at most this often (seconds). A VPN that flaps does not flood the gateway:
 /// the claim that went out within this window already proves the device, and any change in a
 /// result still sends at once.
-const CONNECT_REUSE_SECS: i64 = 5 * 60;
+pub const CONNECT_REUSE_SECS: i64 = 5 * 60;
 /// A check falls due this long before its period ends, counted from the start of the last
 /// checking wake, and never into the last wake period (a one-minute period has none). It covers the lateness or earliness of a wake
 /// and the time the check and the send take, so a result that changes right after one check is

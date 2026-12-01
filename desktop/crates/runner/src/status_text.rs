@@ -601,15 +601,36 @@ pub fn change_value(w: &Words, id: &str, state: &str) -> String {
     crate::text::duration_text(w, state)
 }
 
+/// One field of a control state: the text the manifest wrote, its words, and the raw text in
+/// quotes in the same place of the line, for a change that the words alone would hide.
+struct Field {
+    raw: String,
+    text: String,
+    quoted: String,
+}
+
 /// The requirement of a control, with its time to fix: "at least 12 characters needed, time to fix
 /// 7 days". A control with another requirement on some systems names them: "on: on macOS; not
 /// required on Windows".
 fn control_state_text(w: &Words, id: &str, state: &str) -> Option<String> {
+    let fields = control_fields(w, id, state)?;
+    Some(
+        fields
+            .iter()
+            .map(|field| field.text.as_str())
+            .collect::<Vec<_>>()
+            .join(", "),
+    )
+}
+
+/// The four fields of a control state, in the order of the line: the requirement, the time to
+/// fix, what it reports and the check.
+fn control_fields(w: &Words, id: &str, state: &str) -> Option<[Field; 4]> {
     let (rule, check) = state.rsplit_once("; check ")?;
     let (clauses, tail) = rule.rsplit_once(" (grace ")?;
     let (grace, output) = tail.split_once(", reports ")?;
     let output = output.strip_suffix(')')?;
-    let clauses: Vec<(String, &str)> = clauses
+    let parts: Vec<(String, &str)> = clauses
         .split("; ")
         .map(|clause| {
             let (requirement, systems) = clause.rsplit_once(" on ")?;
@@ -633,7 +654,7 @@ fn control_state_text(w: &Words, id: &str, state: &str) -> Option<String> {
             .collect::<Vec<_>>()
             .join(", ")
     };
-    let said = match clauses.as_slice() {
+    let said = match parts.as_slice() {
         [(text, _)] => text.clone(),
         many => many
             .iter()
@@ -641,35 +662,101 @@ fn control_state_text(w: &Words, id: &str, state: &str) -> Option<String> {
             .collect::<Vec<_>>()
             .join("; "),
     };
-    let fix = (w.check.time_to_fix)(&crate::text::duration_text(w, grace));
-    let reports = (w.check.reports)(&output_text(w, id, output));
-    Some(format!(
-        "{said}, {fix}, {reports}, {}",
-        check_text(w, id, check)
-    ))
+    let quote = |raw: &str| format!("\"{raw}\"");
+    Some([
+        Field {
+            raw: clauses.to_owned(),
+            text: said,
+            quoted: quote(clauses),
+        },
+        Field {
+            raw: grace.to_owned(),
+            text: (w.check.time_to_fix)(&crate::text::duration_text(w, grace)),
+            quoted: (w.check.time_to_fix)(&quote(grace)),
+        },
+        Field {
+            raw: output.to_owned(),
+            text: (w.check.reports)(&output_text(w, id, output)),
+            quoted: (w.check.reports)(&quote(output)),
+        },
+        Field {
+            raw: check.to_owned(),
+            text: check_text(w, id, check),
+            quoted: quote(check),
+        },
+    ])
 }
 
 /// What a control reports: the list of values the manifest allows. A value that the catalog names
 /// exactly reads in words: a number range, a time, "partial". Any other value stays as written.
 fn output_text(w: &Words, id: &str, output: &str) -> String {
-    output
-        .split(", ")
-        .map(|item| output_item(w, id, item))
+    let items: Vec<&str> = output.split(", ").collect();
+    let lead = match output_kind(output) {
+        OutputKind::Range(min, max) => Some((w.check.whole_number)(&min, &max)),
+        OutputKind::Time => Some(w.check.utc_time.to_owned()),
+        OutputKind::Values => None,
+    };
+    let rest = if lead.is_some() { 1 } else { 0 };
+    lead.into_iter()
+        .chain(items[rest..].iter().map(|item| output_item(w, id, item)))
         .collect::<Vec<_>>()
         .join(", ")
 }
 
-/// One value of the list of a control, in words when it is exactly a value of the catalog.
-fn output_item(w: &Words, id: &str, item: &str) -> String {
-    if let Some((min, max)) = item
+/// What the core says an output list is. The core writes a number output as
+/// "integer 0..=3650, unknown" and a time output as "RFC 3339 UTC, unknown", and any other list is
+/// a list of text values, which can hold a text that looks the same.
+enum OutputKind {
+    Range(String, String),
+    Time,
+    Values,
+}
+
+/// Reads the list as the core would write it: it builds the number or time output that the list
+/// names and keeps it only when the core's own text of that output is the list again.
+fn output_kind(output: &str) -> OutputKind {
+    use open_pact_core::{IntegerOutput, IntegerRange, Output, TimestampOutput};
+    let items: Vec<&str> = output.split(", ").collect();
+    let words = |rest: &[&str]| {
+        rest.iter()
+            .map(|item| (*item).to_owned())
+            .collect::<Vec<_>>()
+    };
+    let range = items[0]
         .strip_prefix("integer ")
         .and_then(|range| range.split_once("..="))
+        .and_then(|(min, max)| Some((min.parse::<i32>().ok()?, max.parse::<i32>().ok()?)));
+    if let (Some((min, max)), Some(["unknown", rest @ ..])) =
+        (range, items.get(1..).map(<[_]>::as_ref))
     {
-        return (w.check.whole_number)(min, max);
+        let integer = Output::Integer(IntegerOutput {
+            integer: IntegerRange { min, max },
+            values: words(rest),
+        });
+        let allowed = rest.iter().all(|value| matches!(*value, "n/a" | "none"));
+        if min <= max && allowed && integer.to_string() == output {
+            return OutputKind::Range(min.to_string(), max.to_string());
+        }
     }
-    if item == "RFC 3339 UTC" {
-        return w.check.utc_time.to_owned();
+    if let Some(["RFC 3339 UTC", "unknown", rest @ ..]) = Some(items.as_slice()) {
+        let (nullable, values) = match rest {
+            ["null", values @ ..] => (true, values),
+            values => (false, values),
+        };
+        let time = Output::Timestamp(TimestampOutput {
+            timestamp: true,
+            nullable,
+            values: words(values),
+        });
+        if values.iter().all(|value| *value == "n/a") && time.to_string() == output {
+            return OutputKind::Time;
+        }
     }
+    OutputKind::Values
+}
+
+/// One value of the list of a control, in words when it is exactly a value of the catalog.
+fn output_item(w: &Words, id: &str, item: &str) -> String {
     if item.chars().any(char::is_uppercase) {
         return item.to_owned();
     }
@@ -695,10 +782,27 @@ pub fn widened_notes(w: &Words, widened: bool, auto_on: bool) -> Vec<&'static st
     notes
 }
 
-/// Both sides of a change in words, as (new, old). When the words of both sides read the same but
-/// the manifest wrote them differently, each side shows what the manifest wrote, in quotes, so a
-/// change is never hidden by the translation.
+/// Both sides of a change in words, as (new, old). When a field of a control, or a whole other
+/// value, reads the same in words on both sides but the manifest wrote it differently, each side
+/// shows what the manifest wrote, in quotes, so a change is never hidden by the translation. The
+/// other fields of the line keep their words.
 pub fn change_values(w: &Words, id: &str, before: &str, after: &str) -> (String, String) {
+    if let (Some(new), Some(old)) = (control_fields(w, id, after), control_fields(w, id, before)) {
+        let line = |side: &[Field; 4], other: &[Field; 4]| {
+            side.iter()
+                .zip(other)
+                .map(|(field, other)| {
+                    if field.text == other.text && field.raw != other.raw {
+                        field.quoted.as_str()
+                    } else {
+                        field.text.as_str()
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        return (line(&new, &old), line(&old, &new));
+    }
     let (new, old) = (change_value(w, id, after), change_value(w, id, before));
     if new == old && before != after {
         (format!("\"{after}\""), format!("\"{before}\""))
@@ -2412,14 +2516,37 @@ mod tests {
             )
         };
         for (words, shown) in [(&EN, "UTC time"), (&CS, "čas v UTC")] {
-            let (new, old) = change_values(words, "firewall", &time("RFC 3339 UTC"), &time(shown));
+            let (new, old) = change_values(
+                words,
+                "firewall",
+                &time("RFC 3339 UTC, unknown"),
+                &time(&format!("{shown}, unknown")),
+            );
             assert_ne!(new, old);
             assert!(
                 new.contains(shown) && old.contains("RFC 3339 UTC"),
                 "{new} / {old}"
             );
+            assert!(new.contains('"') && old.contains('"'), "{new} / {old}");
+            // A change in another field at the same time does not hide it: the field that the
+            // words hide shows both raw values, and the time to fix shows its change in words.
+            let both = |grace: &str, output: &str| {
+                format!(
+                    "must be on on macos, windows, linux (grace {grace}, reports {output}); check builtin:firewall@1"
+                )
+            };
+            let (new, old) = change_values(
+                words,
+                "firewall",
+                &both("1d", "RFC 3339 UTC, unknown"),
+                &both("2d", &format!("{shown}, unknown")),
+            );
+            assert_ne!(new, old);
+            assert!(new.contains(&format!("\"{shown}, unknown\"")), "{new}");
+            assert!(old.contains("\"RFC 3339 UTC, unknown\""), "{old}");
+            assert!(new.contains("2 ") && old.contains("1 "), "{new} / {old}");
             assert!(
-                new.starts_with('"') && old.starts_with('"'),
+                !new.contains("\"2d\"") && !old.contains("\"1d\""),
                 "{new} / {old}"
             );
             // A change that reads differently needs no quotes.
@@ -2429,6 +2556,32 @@ mod tests {
                 "{new} / {old}"
             );
         }
+        // A text value that looks like a range is a value, not a range: only the core's own shape of
+        // a number output reads as one.
+        let looks = |output: &str| {
+            format!(
+                "must be on on macos, windows, linux (grace 1d, reports {output}); check builtin:firewall@1"
+            )
+        };
+        let appended = change_value(&EN, "firewall", &looks("on, off, unknown, integer 0..=1"));
+        assert!(
+            appended.contains("reports on, off, unknown, integer 0..=1"),
+            "{appended}"
+        );
+        assert!(!appended.contains("whole number"), "{appended}");
+        let czech_appended =
+            change_value(&CS, "firewall", &looks("on, off, unknown, integer 0..=1"));
+        assert!(czech_appended.contains("integer 0..=1"), "{czech_appended}");
+        assert!(!czech_appended.contains("celé číslo"), "{czech_appended}");
+        // The first value of a text list is a text too: no "unknown" follows it as the core writes.
+        assert!(
+            change_value(&EN, "firewall", &looks("integer 0..=1, on"))
+                .contains("reports integer 0..=1, on")
+        );
+        assert!(
+            change_value(&EN, "firewall", &looks("RFC 3339 UTC, on"))
+                .contains("reports RFC 3339 UTC, on")
+        );
         assert!(
             change_value(&EN, "os_patch_age_days", "must be <= 14 on macos (grace 1d, reports integer 0..=3650, unknown); check builtin:os_patch_age_days@1")
                 .contains("reports whole number 0 to 3650, unknown"),
