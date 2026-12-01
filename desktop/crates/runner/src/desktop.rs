@@ -1,6 +1,6 @@
 use crate::lang::Lang;
 use crate::text::{Tone, short_hash};
-use crate::update::{self, Platform, UpdateState};
+use crate::update::{self, CheckError, Platform, UpdateState};
 use crate::words::{MenuWords, Words};
 use gpui::{prelude::*, *};
 use gpui_component::{
@@ -239,8 +239,29 @@ fn update_checks_on() -> bool {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CheckOutcome {
     Newer(String),
+    /// The newer release is already installed and waits for a reopen.
+    Installed(String),
     Current,
-    Failed(String),
+    Failed(CheckError),
+}
+
+/// The outcome of a check that the user asked for, given the update state before the check.
+/// `None` while an update runs: the banner shows it and no dialog is needed.
+pub fn check_outcome(
+    before: &UpdateState,
+    result: Result<Option<String>, CheckError>,
+) -> Option<CheckOutcome> {
+    if before.running() {
+        return None;
+    }
+    Some(match result {
+        Ok(Some(version)) if before.installed() == Some(version.as_str()) => {
+            CheckOutcome::Installed(version)
+        }
+        Ok(Some(version)) => CheckOutcome::Newer(version),
+        Ok(None) => CheckOutcome::Current,
+        Err(error) => CheckOutcome::Failed(error),
+    })
 }
 
 /// The dialog that answers a check that the user asked for. Button 0 is the default.
@@ -249,10 +270,11 @@ pub struct CheckPrompt {
     pub level: PromptLevel,
     pub title: String,
     pub detail: String,
-    pub buttons: Vec<&'static str>,
+    pub buttons: Vec<PromptButton>,
 }
 
-/// The dialog texts for `outcome`. `current` is the version that runs.
+/// The dialog texts for `outcome`. `current` is the version that runs. "Later" is the cancel
+/// button, so Escape answers it.
 pub fn check_prompt(words: &Words, outcome: &CheckOutcome, current: &str) -> CheckPrompt {
     let w = &words.update;
     match outcome {
@@ -260,19 +282,28 @@ pub fn check_prompt(words: &Words, outcome: &CheckOutcome, current: &str) -> Che
             level: PromptLevel::Info,
             title: (w.check_newer)(version),
             detail: (w.check_newer_detail)(current),
-            buttons: vec![w.update_button, w.check_later_button],
+            buttons: vec![
+                PromptButton::ok(w.update_button),
+                PromptButton::cancel(w.check_later_button),
+            ],
+        },
+        CheckOutcome::Installed(version) => CheckPrompt {
+            level: PromptLevel::Info,
+            title: (w.check_installed)(version),
+            detail: (w.check_current_detail)(current),
+            buttons: vec![PromptButton::ok(w.check_ok_button)],
         },
         CheckOutcome::Current => CheckPrompt {
             level: PromptLevel::Info,
             title: w.check_current.to_owned(),
             detail: (w.check_current_detail)(current),
-            buttons: vec![w.check_ok_button],
+            buttons: vec![PromptButton::ok(w.check_ok_button)],
         },
         CheckOutcome::Failed(error) => CheckPrompt {
             level: PromptLevel::Warning,
             title: w.check_failed.to_owned(),
-            detail: error.clone(),
-            buttons: vec![w.check_ok_button],
+            detail: error.text(words),
+            buttons: vec![PromptButton::ok(w.check_ok_button)],
         },
     }
 }
@@ -317,38 +348,29 @@ fn check_updates_now<V: 'static>(
 ) {
     cx.spawn(async move |this, cx| {
         let timed = runner.with_timeout(Duration::from_secs(10));
-        let wanted = this.update(cx, |view, _| words(view));
-        let Ok(wanted) = wanted else {
-            return;
-        };
         let result = cx
             .background_executor()
-            .spawn(async move { update::check(&timed, wanted) })
+            .spawn(async move { update::check(&timed) })
             .await;
         let shown = this.update(cx, |view, cx| {
             let slot = state(view);
-            let running = slot.running();
+            let outcome = check_outcome(slot, result.clone());
             if let Ok(found) = &result {
                 *slot = std::mem::take(slot).after_check(found.clone());
                 cx.notify();
             }
-            (words(view), running)
+            // One snapshot of the words builds the title and the detail.
+            outcome.map(|outcome| {
+                let prompt = check_prompt(words(view), &outcome, update::CURRENT);
+                (prompt, outcome)
+            })
         });
-        let Ok((shown, running)) = shown else {
+        let Ok(Some((prompt, outcome))) = shown else {
             return;
-        };
-        if running {
-            return;
-        }
-        let outcome = match result {
-            Ok(Some(version)) => CheckOutcome::Newer(version),
-            Ok(None) => CheckOutcome::Current,
-            Err(error) => CheckOutcome::Failed(error),
         };
         let Some(window) = window else {
             return;
         };
-        let prompt = check_prompt(shown, &outcome, update::CURRENT);
         let answer = window.update(cx, |_, window, app| {
             window.prompt(
                 prompt.level,
@@ -361,10 +383,13 @@ fn check_updates_now<V: 'static>(
         let Ok(answer) = answer else {
             return;
         };
-        if matches!(outcome, CheckOutcome::Newer(_)) && answer.await == Ok(0) {
+        // The dialog offered this version: Update starts it, whatever a later check found.
+        if let CheckOutcome::Newer(version) = outcome
+            && answer.await == Ok(0)
+        {
             let _ = this.update(cx, |view, cx| {
                 let words = words(view);
-                start_update(state(view), cx, runner, words, state);
+                begin_update(state(view), version, cx, runner, words, state);
             });
         }
     })
@@ -376,7 +401,6 @@ fn check_updates_now<V: 'static>(
 pub fn watch_updates<V: 'static>(
     cx: &mut Context<V>,
     runner: crate::Runner,
-    words: &'static Words,
     state: fn(&mut V) -> &mut UpdateState,
 ) {
     if !update_checks_on() {
@@ -387,11 +411,11 @@ pub fn watch_updates<V: 'static>(
             let runner = runner.with_timeout(Duration::from_secs(10));
             let found = cx
                 .background_executor()
-                .spawn(async move { update::check(&runner, words).ok().flatten() })
+                .spawn(async move { update::check(&runner) })
                 .await;
             let alive = this.update(cx, |view, cx| {
                 let slot = state(view);
-                *slot = std::mem::take(slot).after_check(found);
+                *slot = std::mem::take(slot).after_background_check(found);
                 cx.notify();
             });
             if alive.is_err() {
@@ -416,6 +440,21 @@ pub fn start_update<V: 'static>(
     let Some(version) = current.startable().map(str::to_owned) else {
         return;
     };
+    begin_update(current, version, cx, runner, words, state);
+}
+
+/// Starts the update to `version`, the one that the banner or the dialog showed.
+fn begin_update<V: 'static>(
+    current: &mut UpdateState,
+    version: String,
+    cx: &mut Context<V>,
+    runner: crate::Runner,
+    words: &'static Words,
+    state: fn(&mut V) -> &mut UpdateState,
+) {
+    if !current.may_start(&version) {
+        return;
+    }
     let exe = std::env::current_exe().unwrap_or_default();
     // Only Linux has no installer command.
     if Platform::current() == Platform::Other {
@@ -962,9 +1001,10 @@ pub fn snapshot<V: Render + 'static>(
 #[cfg(test)]
 mod tests {
     use super::{
-        CheckOutcome, SIDEBAR_MIN, SIDEBAR_WIDTH, app_menu, check_prompt, exit_line,
-        sidebar_max_for,
+        CheckOutcome, CheckPrompt, SIDEBAR_MIN, SIDEBAR_WIDTH, app_menu, check_outcome,
+        check_prompt, exit_line, sidebar_max_for,
     };
+    use crate::update::{CheckError, UpdateState};
     use crate::words::{CS, EN};
     use crate::{CommandLog, End};
     use gpui::{MenuItem, PromptLevel, px};
@@ -1008,33 +1048,93 @@ mod tests {
     }
 
     #[test]
+    fn the_dialog_for_an_installed_release_asks_for_a_reopen() {
+        let installed = CheckOutcome::Installed("0.9.0".into());
+        let en = check_prompt(&EN, &installed, "0.8.0");
+        assert_eq!(
+            en.title,
+            "open-pact 0.9.0 is installed. Reopen the app to use it."
+        );
+        assert_eq!(labels(&en), ["OK"]);
+        let cs = check_prompt(&CS, &installed, "0.8.0");
+        assert_eq!(
+            cs.title,
+            "open-pact 0.9.0 je nainstalován. Otevřete aplikaci znovu."
+        );
+    }
+
+    #[test]
+    fn a_check_after_an_install_or_during_one_offers_no_update() {
+        let found = || Ok(Some("0.9.0".to_owned()));
+        let done = UpdateState::Done("0.9.0".into());
+        assert_eq!(
+            check_outcome(&done, found()),
+            Some(CheckOutcome::Installed("0.9.0".into()))
+        );
+        let running = UpdateState::Running("0.9.0".into());
+        assert_eq!(check_outcome(&running, found()), None);
+        assert_eq!(
+            check_outcome(&UpdateState::None, found()),
+            Some(CheckOutcome::Newer("0.9.0".into()))
+        );
+        let other = UpdateState::Done("0.8.5".into());
+        assert_eq!(
+            check_outcome(&other, found()),
+            Some(CheckOutcome::Newer("0.9.0".into()))
+        );
+    }
+
+    #[test]
+    fn the_failed_dialog_takes_title_and_detail_from_one_language() {
+        let failed = CheckOutcome::Failed(CheckError::NoUsableVersion);
+        let en = check_prompt(&EN, &failed, "0.8.0");
+        assert_eq!(en.title, "Cannot check for updates.");
+        assert_eq!(en.detail, "No update was found. Try again later.");
+        let cs = check_prompt(&CS, &failed, "0.8.0");
+        assert_eq!(cs.title, "Nelze vyhledat aktualizace.");
+        assert_eq!(cs.detail, "Aktualizace nebyla nalezena. Zkuste to později.");
+    }
+
+    fn labels(prompt: &CheckPrompt) -> Vec<String> {
+        prompt
+            .buttons
+            .iter()
+            .map(|b| b.label().to_string())
+            .collect()
+    }
+
+    #[test]
     fn the_check_dialog_words_each_outcome_in_the_shown_language() {
         let newer = CheckOutcome::Newer("0.9.0".into());
         let en = check_prompt(&EN, &newer, "0.8.0");
         assert_eq!(en.level, PromptLevel::Info);
         assert_eq!(en.title, "open-pact 0.9.0 is available.");
         assert_eq!(en.detail, "You have 0.8.0.");
-        assert_eq!(en.buttons, ["Update", "Later"]);
+        assert_eq!(labels(&en), ["Update", "Later"]);
+        assert!(!en.buttons[0].is_cancel());
+        assert!(en.buttons[1].is_cancel());
         let cs = check_prompt(&CS, &newer, "0.8.0");
         assert_eq!(cs.title, "open-pact 0.9.0 je k dispozici.");
         assert_eq!(cs.detail, "Máte verzi 0.8.0.");
-        assert_eq!(cs.buttons, ["Aktualizovat", "Později"]);
+        assert_eq!(labels(&cs), ["Aktualizovat", "Později"]);
+        assert!(cs.buttons[1].is_cancel());
 
         let en = check_prompt(&EN, &CheckOutcome::Current, "0.8.0");
         assert_eq!(en.level, PromptLevel::Info);
         assert_eq!(en.title, "open-pact is up to date.");
         assert_eq!(en.detail, "You have version 0.8.0.");
-        assert_eq!(en.buttons, ["OK"]);
+        assert_eq!(labels(&en), ["OK"]);
+        assert!(!en.buttons[0].is_cancel());
         let cs = check_prompt(&CS, &CheckOutcome::Current, "0.8.0");
         assert_eq!(cs.title, "open-pact je aktuální.");
         assert_eq!(cs.detail, "Máte verzi 0.8.0.");
 
-        let failed = CheckOutcome::Failed("fictional error".into());
+        let failed = CheckOutcome::Failed(CheckError::Run("fictional error".into()));
         let en = check_prompt(&EN, &failed, "0.8.0");
         assert_eq!(en.level, PromptLevel::Warning);
         assert_eq!(en.title, "Cannot check for updates.");
         assert_eq!(en.detail, "fictional error");
-        assert_eq!(en.buttons, ["OK"]);
+        assert_eq!(labels(&en), ["OK"]);
         let cs = check_prompt(&CS, &failed, "0.8.0");
         assert_eq!(cs.title, "Nelze vyhledat aktualizace.");
         assert_eq!(cs.detail, "fictional error");

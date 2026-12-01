@@ -92,6 +92,9 @@ pub const WORDS: Words = Words {
         check_newer: |version: &str| format!("open-pact {version} is available."),
         check_newer_detail: |current: &str| format!("You have {current}."),
         check_later_button: "Later",
+        check_installed: |version: &str| {
+            format!("open-pact {version} is installed. Reopen the app to use it.")
+        },
         check_current: "open-pact is up to date.",
         check_current_detail: |current: &str| format!("You have version {current}."),
         check_failed: "Cannot check for updates.",

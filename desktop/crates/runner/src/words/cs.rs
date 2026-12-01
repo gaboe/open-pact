@@ -109,6 +109,9 @@ pub const WORDS: Words = Words {
         check_newer: |version: &str| format!("open-pact {version} je k dispozici."),
         check_newer_detail: |current: &str| format!("Máte verzi {current}."),
         check_later_button: "Později",
+        check_installed: |version: &str| {
+            format!("open-pact {version} je nainstalován. Otevřete aplikaci znovu.")
+        },
         check_current: "open-pact je aktuální.",
         check_current_detail: |current: &str| format!("Máte verzi {current}."),
         check_failed: "Nelze vyhledat aktualizace.",

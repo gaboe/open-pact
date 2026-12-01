@@ -267,6 +267,32 @@ impl UpdateState {
         matches!(self, Self::Running(_))
     }
 
+    /// The state after a check in the background. A failed check keeps the last offer.
+    pub fn after_background_check(self, found: Result<Option<String>, CheckError>) -> Self {
+        match found {
+            Ok(found) => self.after_check(found),
+            Err(_) => self,
+        }
+    }
+
+    /// Whether an update to `version` may start: not while one runs, and not for the version
+    /// that is already installed and waits for a reopen.
+    pub fn may_start(&self, version: &str) -> bool {
+        match self {
+            Self::Running(_) => false,
+            Self::Done(done) => done != version,
+            _ => true,
+        }
+    }
+
+    /// The version that is installed and waits for a reopen.
+    pub fn installed(&self) -> Option<&str> {
+        match self {
+            Self::Done(version) => Some(version),
+            _ => None,
+        }
+    }
+
     /// The version an update would install, when one may start now.
     pub fn startable(&self) -> Option<&str> {
         match self {
@@ -276,12 +302,30 @@ impl UpdateState {
     }
 }
 
+/// Why a check for a newer release failed. The words come when the dialog shows, so the title and
+/// the detail share one language.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CheckError {
+    NoUsableVersion,
+    Run(String),
+}
+
+impl CheckError {
+    pub fn text(&self, w: &Words) -> String {
+        match self {
+            Self::NoUsableVersion => w.update.no_usable_version.to_owned(),
+            Self::Run(error) => error.clone(),
+        }
+    }
+}
+
 /// The newer version GitHub lists, when there is one.
-pub fn check(runner: &Runner, w: &Words) -> Result<Option<String>, String> {
+pub fn check(runner: &Runner) -> Result<Option<String>, CheckError> {
     let call = check_invocation(Platform::current());
-    let log = runner.run(std::path::Path::new(&call.program), &call.args)?;
-    let latest =
-        latest_version(&log.stdout).ok_or_else(|| w.update.no_usable_version.to_owned())?;
+    let log = runner
+        .run(std::path::Path::new(&call.program), &call.args)
+        .map_err(CheckError::Run)?;
+    let latest = latest_version(&log.stdout).ok_or(CheckError::NoUsableVersion)?;
     Ok(newer(&latest, CURRENT).then_some(latest))
 }
 
@@ -456,6 +500,31 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn a_failed_background_check_keeps_the_offer_and_the_dialog_version_may_start() {
+        let offered = UpdateState::Available("0.1.1".into());
+        assert_eq!(
+            offered
+                .clone()
+                .after_background_check(Err(CheckError::Run("no network".into()))),
+            offered
+        );
+        assert_eq!(
+            offered
+                .clone()
+                .after_background_check(Err(CheckError::NoUsableVersion)),
+            offered
+        );
+        // A check that finds another version moves the banner, but the dialog still starts its own.
+        let moved = offered.after_background_check(Ok(Some("0.1.2".into())));
+        assert_eq!(moved, UpdateState::Available("0.1.2".into()));
+        assert!(moved.may_start("0.1.1"));
+        assert!(UpdateState::None.may_start("0.1.1"));
+        assert!(!UpdateState::Running("0.1.1".into()).may_start("0.1.1"));
+        assert!(!UpdateState::Done("0.1.1".into()).may_start("0.1.1"));
+        assert!(UpdateState::Done("0.1.1".into()).may_start("0.1.2"));
     }
 
     #[test]

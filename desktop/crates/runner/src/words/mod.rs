@@ -120,6 +120,8 @@ pub struct UpdateWords {
     /// The detail of that dialog. The argument is the running version.
     pub check_newer_detail: fn(&str) -> String,
     pub check_later_button: &'static str,
+    /// The dialog when the newer release is installed and waits for a reopen. The argument is the version.
+    pub check_installed: fn(&str) -> String,
     pub check_current: &'static str,
     /// The argument is the running version.
     pub check_current_detail: fn(&str) -> String,
@@ -1443,6 +1445,7 @@ mod tests {
             (CS.menu.quit)("open-pact"),
             (CS.update.check_newer)("0.1.1"),
             (CS.update.check_newer_detail)("0.1.0"),
+            (CS.update.check_installed)("0.1.1"),
             (CS.update.check_current_detail)("0.1.0"),
             (CS.chrome.save_failed)("fictional error"),
             (CS.chrome.load_failed)("fictional error"),
