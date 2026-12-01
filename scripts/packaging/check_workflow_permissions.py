@@ -4,6 +4,7 @@
 
 It is not named test_*.py: the plain `unittest discover` run in the release workflow has no PyYAML.
 It also pins the permissions of rerun-no-runner.yml to its one job.
+It also checks that every job after an authenticode-* job still runs when that job is skipped.
 Policy: the sign job of client-release.yml mints the release signature. The jobs that call
 authenticode.yml and its own sign job also hold id-token: write, but their token names
 authenticode.yml, which the release verification rejects.
@@ -116,6 +117,38 @@ class AuthenticodeWorkflowTest(unittest.TestCase):
         self.assertEqual(name, "${{ inputs.artifact }}-signed")
         self.assertNotEqual(name, "${{ inputs.artifact }}")
         self.assertNotIn("overwrite", uploads[0]["with"])
+
+
+class SkippedAuthenticodeTest(unittest.TestCase):
+    # A job is skipped when a job it needs is skipped. Without the signing variables the
+    # authenticode-* jobs are skipped, so each job after them needs !cancelled() in its if: to run.
+    def setUp(self):
+        self.jobs = load("client-release.yml")["jobs"]
+
+    def needs(self, name):
+        value = self.jobs[name].get("needs", [])
+        return [value] if isinstance(value, str) else list(value)
+
+    def upstream(self, name):
+        seen = set()
+        pending = self.needs(name)
+        while pending:
+            current = pending.pop()
+            if current not in seen:
+                seen.add(current)
+                pending.extend(self.needs(current))
+        return seen
+
+    def test_the_check_sees_the_authenticode_jobs_upstream(self):
+        self.assertIn("authenticode-msi", self.upstream("package"))
+
+    def test_a_job_after_an_authenticode_job_runs_when_that_job_is_skipped(self):
+        for name, job in self.jobs.items():
+            if job.get("uses") == CALL:
+                continue
+            if any(self.jobs[up].get("uses") == CALL for up in self.upstream(name)):
+                with self.subTest(job=name):
+                    self.assertIn("!cancelled()", str(job.get("if", "")))
 
 
 if __name__ == "__main__":

@@ -376,6 +376,7 @@ jobs:
     # authenticode.yml, which release_verify and the Cosign identity checks reject.
     name: Sign the checksums
     needs: package
+    if: ${{ !cancelled() && needs.package.result == 'success' }}
     runs-on: ubuntu-latest
     permissions:
       id-token: write
@@ -407,6 +408,7 @@ jobs:
   release:
     name: Publish the release
     needs: [package, sign]
+    if: ${{ !cancelled() && needs.package.result == 'success' && needs.sign.result == 'success' }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
