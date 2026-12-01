@@ -62,6 +62,7 @@ pub enum OpenStep {
 
 /// The app menu and the Window menu. The app name is passed in.
 pub struct MenuWords {
+    pub check_updates: &'static str,
     pub quit: fn(&str) -> String,
     pub window: &'static str,
     pub minimize: &'static str,
@@ -114,6 +115,17 @@ pub struct UpdateWords {
     pub done: fn(&str) -> String,
     pub update_button: &'static str,
     pub retry_button: &'static str,
+    /// The dialog of "Check for Updates…": a newer release exists. The argument is the version.
+    pub check_newer: fn(&str) -> String,
+    /// The detail of that dialog. The argument is the running version.
+    pub check_newer_detail: fn(&str) -> String,
+    pub check_later_button: &'static str,
+    pub check_current: &'static str,
+    /// The argument is the running version.
+    pub check_current_detail: fn(&str) -> String,
+    /// The title of the dialog when the check failed. The detail is the error.
+    pub check_failed: &'static str,
+    pub check_ok_button: &'static str,
     pub cli_available: fn(&str) -> String,
     /// Added to the command line tool row when the app update brings the tool.
     pub app_update_brings_cli: &'static str,
@@ -1340,6 +1352,7 @@ mod tests {
     #[test]
     fn czech_wording_differs_from_english_where_the_words_differ() {
         let pairs = [
+            (EN.menu.check_updates, CS.menu.check_updates),
             (EN.menu.window, CS.menu.window),
             (EN.menu.minimize, CS.menu.minimize),
             (EN.menu.close_window, CS.menu.close_window),
@@ -1428,6 +1441,9 @@ mod tests {
             (CS.engine.waits_for_approval)(2),
             (CS.engine.unknown)("fictional reason"),
             (CS.menu.quit)("open-pact"),
+            (CS.update.check_newer)("0.1.1"),
+            (CS.update.check_newer_detail)("0.1.0"),
+            (CS.update.check_current_detail)("0.1.0"),
             (CS.chrome.save_failed)("fictional error"),
             (CS.chrome.load_failed)("fictional error"),
             (CS.chrome.old_zip_copy)("/fictional/open-pact.app"),

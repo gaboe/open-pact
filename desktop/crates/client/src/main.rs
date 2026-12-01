@@ -2573,9 +2573,15 @@ fn main() {
                 })
                 .detach();
                 let runner = app.runner.clone();
-                watch_updates(cx, runner, lang.words(), |view: &mut AppView| {
+                watch_updates(cx, runner.clone(), lang.words(), |view: &mut AppView| {
                     &mut view.update
                 });
+                handle_check_for_updates(
+                    cx,
+                    runner,
+                    |view: &AppView| view.lang.words(),
+                    |view: &mut AppView| &mut view.update,
+                );
                 app
             })
         },

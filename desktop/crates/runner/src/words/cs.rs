@@ -12,6 +12,7 @@ use time::macros::format_description;
 pub const WORDS: Words = Words {
     lang: Lang::Cs,
     menu: MenuWords {
+        check_updates: "Vyhledat aktualizace…",
         quit: |name: &str| format!("Ukončit {name}"),
         window: "Okno",
         minimize: "Minimalizovat",
@@ -105,6 +106,13 @@ pub const WORDS: Words = Words {
         },
         update_button: "Aktualizovat",
         retry_button: "Zkusit znovu",
+        check_newer: |version: &str| format!("open-pact {version} je k dispozici."),
+        check_newer_detail: |current: &str| format!("Máte verzi {current}."),
+        check_later_button: "Později",
+        check_current: "open-pact je aktuální.",
+        check_current_detail: |current: &str| format!("Máte verzi {current}."),
+        check_failed: "Nelze vyhledat aktualizace.",
+        check_ok_button: "OK",
         cli_available: |latest: &str| {
             format!("Je k dispozici nová verze pomocného programu ({latest})")
         },

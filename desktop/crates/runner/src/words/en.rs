@@ -12,6 +12,7 @@ use time::macros::format_description;
 pub const WORDS: Words = Words {
     lang: Lang::En,
     menu: MenuWords {
+        check_updates: "Check for Updates…",
         quit: |name: &str| format!("Quit {name}"),
         window: "Window",
         minimize: "Minimize",
@@ -88,6 +89,13 @@ pub const WORDS: Words = Words {
         },
         update_button: "Update",
         retry_button: "Try again",
+        check_newer: |version: &str| format!("open-pact {version} is available."),
+        check_newer_detail: |current: &str| format!("You have {current}."),
+        check_later_button: "Later",
+        check_current: "open-pact is up to date.",
+        check_current_detail: |current: &str| format!("You have version {current}."),
+        check_failed: "Cannot check for updates.",
+        check_ok_button: "OK",
         cli_available: |latest: &str| {
             format!("A new version of the helper program ({latest}) is available")
         },

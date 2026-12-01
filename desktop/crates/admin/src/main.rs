@@ -1752,9 +1752,15 @@ fn main() {
                 let mut app = AppView::new(settings.clone().unwrap_or_default(), window, cx);
                 app.load_contexts(window, cx);
                 let runner = app.admin.runner.clone();
-                watch_updates(cx, runner, &words::ADMIN, |view: &mut AppView| {
+                watch_updates(cx, runner.clone(), &words::ADMIN, |view: &mut AppView| {
                     &mut view.update
                 });
+                handle_check_for_updates(
+                    cx,
+                    runner,
+                    |_: &AppView| &words::ADMIN,
+                    |view: &mut AppView| &mut view.update,
+                );
                 match settings {
                     Ok(settings) if !settings.context.is_empty() => {
                         app.run(Operation::Setup(settings), window, cx)

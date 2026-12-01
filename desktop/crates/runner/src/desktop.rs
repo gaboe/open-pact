@@ -229,6 +229,148 @@ pub fn update_banner(
     )
 }
 
+/// False when `OPEN_PACT_NO_UPDATE_CHECK` turns the checks off, or the system has no installer.
+fn update_checks_on() -> bool {
+    let disabled = std::env::var("OPEN_PACT_NO_UPDATE_CHECK").ok();
+    update::checks_enabled(disabled.as_deref()) && Platform::current() != Platform::Other
+}
+
+/// How a check that the user asked for ended.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CheckOutcome {
+    Newer(String),
+    Current,
+    Failed(String),
+}
+
+/// The dialog that answers a check that the user asked for. Button 0 is the default.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CheckPrompt {
+    pub level: PromptLevel,
+    pub title: String,
+    pub detail: String,
+    pub buttons: Vec<&'static str>,
+}
+
+/// The dialog texts for `outcome`. `current` is the version that runs.
+pub fn check_prompt(words: &Words, outcome: &CheckOutcome, current: &str) -> CheckPrompt {
+    let w = &words.update;
+    match outcome {
+        CheckOutcome::Newer(version) => CheckPrompt {
+            level: PromptLevel::Info,
+            title: (w.check_newer)(version),
+            detail: (w.check_newer_detail)(current),
+            buttons: vec![w.update_button, w.check_later_button],
+        },
+        CheckOutcome::Current => CheckPrompt {
+            level: PromptLevel::Info,
+            title: w.check_current.to_owned(),
+            detail: (w.check_current_detail)(current),
+            buttons: vec![w.check_ok_button],
+        },
+        CheckOutcome::Failed(error) => CheckPrompt {
+            level: PromptLevel::Warning,
+            title: w.check_failed.to_owned(),
+            detail: error.clone(),
+            buttons: vec![w.check_ok_button],
+        },
+    }
+}
+
+/// Makes the menu item "Check for Updates…" work: the view checks once, shows the result in the
+/// banner, and answers in a dialog of the active window. `words` gives the language that the
+/// window shows now. Does nothing when the checks are off.
+pub fn handle_check_for_updates<V: 'static>(
+    cx: &mut Context<V>,
+    runner: crate::Runner,
+    words: fn(&V) -> &'static Words,
+    state: fn(&mut V) -> &mut UpdateState,
+) {
+    if !update_checks_on() {
+        return;
+    }
+    let this = cx.entity().downgrade();
+    let app: &mut App = cx;
+    app.on_action(move |_: &CheckForUpdates, app: &mut App| {
+        let Some(this) = this.upgrade() else {
+            return;
+        };
+        let window = app
+            .active_window()
+            .or_else(|| app.windows().first().copied());
+        let runner = runner.clone();
+        this.update(app, |view, cx| {
+            if state(view).running() {
+                return;
+            }
+            check_updates_now(window, runner, words, state, cx);
+        });
+    });
+}
+
+fn check_updates_now<V: 'static>(
+    window: Option<AnyWindowHandle>,
+    runner: crate::Runner,
+    words: fn(&V) -> &'static Words,
+    state: fn(&mut V) -> &mut UpdateState,
+    cx: &mut Context<V>,
+) {
+    cx.spawn(async move |this, cx| {
+        let timed = runner.with_timeout(Duration::from_secs(10));
+        let wanted = this.update(cx, |view, _| words(view));
+        let Ok(wanted) = wanted else {
+            return;
+        };
+        let result = cx
+            .background_executor()
+            .spawn(async move { update::check(&timed, wanted) })
+            .await;
+        let shown = this.update(cx, |view, cx| {
+            let slot = state(view);
+            let running = slot.running();
+            if let Ok(found) = &result {
+                *slot = std::mem::take(slot).after_check(found.clone());
+                cx.notify();
+            }
+            (words(view), running)
+        });
+        let Ok((shown, running)) = shown else {
+            return;
+        };
+        if running {
+            return;
+        }
+        let outcome = match result {
+            Ok(Some(version)) => CheckOutcome::Newer(version),
+            Ok(None) => CheckOutcome::Current,
+            Err(error) => CheckOutcome::Failed(error),
+        };
+        let Some(window) = window else {
+            return;
+        };
+        let prompt = check_prompt(shown, &outcome, update::CURRENT);
+        let answer = window.update(cx, |_, window, app| {
+            window.prompt(
+                prompt.level,
+                &prompt.title,
+                Some(&prompt.detail),
+                &prompt.buttons,
+                app,
+            )
+        });
+        let Ok(answer) = answer else {
+            return;
+        };
+        if matches!(outcome, CheckOutcome::Newer(_)) && answer.await == Ok(0) {
+            let _ = this.update(cx, |view, cx| {
+                let words = words(view);
+                start_update(state(view), cx, runner, words, state);
+            });
+        }
+    })
+    .detach();
+}
+
 /// Checks for a newer release once now and then every 24 hours, unless
 /// `OPEN_PACT_NO_UPDATE_CHECK` turns it off. A failed check stays quiet; the Terminal strip shows it.
 pub fn watch_updates<V: 'static>(
@@ -237,8 +379,7 @@ pub fn watch_updates<V: 'static>(
     words: &'static Words,
     state: fn(&mut V) -> &mut UpdateState,
 ) {
-    let disabled = std::env::var("OPEN_PACT_NO_UPDATE_CHECK").ok();
-    if !update::checks_enabled(disabled.as_deref()) || Platform::current() == Platform::Other {
+    if !update_checks_on() {
         return;
     }
     cx.spawn(async move |this, cx| {
@@ -660,7 +801,7 @@ pub fn toml_highlight_theme() -> std::sync::Arc<gpui_component::highlighter::Hig
 /// the Dock icon would not bring one back.
 pub const QUIT_MODE: QuitMode = QuitMode::LastWindowClosed;
 
-actions!(open_pact, [Quit, CloseWindow, Minimize]);
+actions!(open_pact, [Quit, CloseWindow, Minimize, CheckForUpdates]);
 
 /// The language switch at the top right of a screen: "CS" and "EN", with the current one filled.
 /// `pick` runs with the language that the user picks.
@@ -714,11 +855,22 @@ fn window_keys(cx: &mut App) {
     });
 }
 
+/// The app menu: "Check for Updates…" first, when `with_check`, then Quit.
+fn app_menu(name: &str, words: &MenuWords, with_check: bool) -> Menu {
+    let mut items = Vec::new();
+    if with_check {
+        items.push(MenuItem::action(words.check_updates, CheckForUpdates));
+        items.push(MenuItem::separator());
+    }
+    items.push(MenuItem::action((words.quit)(name), Quit));
+    Menu::new(name.to_owned()).items(items)
+}
+
 /// The app menu and the Window menu, in the language of `words`. The client app calls it again
 /// when the language changes.
 pub fn set_menus(cx: &mut App, name: &str, words: &MenuWords) {
     cx.set_menus(vec![
-        Menu::new(name.to_owned()).items([MenuItem::action((words.quit)(name), Quit)]),
+        app_menu(name, words, update_checks_on()),
         Menu::new(words.window).items([
             MenuItem::action(words.minimize, Minimize),
             MenuItem::action(words.close_window, CloseWindow),
@@ -809,10 +961,84 @@ pub fn snapshot<V: Render + 'static>(
 
 #[cfg(test)]
 mod tests {
-    use super::{SIDEBAR_MIN, SIDEBAR_WIDTH, exit_line, sidebar_max_for};
+    use super::{
+        CheckOutcome, SIDEBAR_MIN, SIDEBAR_WIDTH, app_menu, check_prompt, exit_line,
+        sidebar_max_for,
+    };
     use crate::words::{CS, EN};
     use crate::{CommandLog, End};
-    use gpui::px;
+    use gpui::{MenuItem, PromptLevel, px};
+
+    fn action_names(items: &[MenuItem]) -> Vec<String> {
+        items
+            .iter()
+            .map(|item| match item {
+                MenuItem::Action { name, action, .. } => format!("{name} / {}", action.name()),
+                MenuItem::Separator => "-".to_owned(),
+                _ => "other".to_owned(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_app_menu_starts_with_the_update_check_when_checks_are_on() {
+        let menu = app_menu("open-pact", &EN.menu, true);
+        assert_eq!(
+            action_names(&menu.items),
+            [
+                "Check for Updates… / open_pact::CheckForUpdates",
+                "-",
+                "Quit open-pact / open_pact::Quit"
+            ]
+        );
+        let menu = app_menu("open-pact", &CS.menu, true);
+        assert_eq!(
+            action_names(&menu.items)[0],
+            "Vyhledat aktualizace… / open_pact::CheckForUpdates"
+        );
+    }
+
+    #[test]
+    fn the_app_menu_has_only_quit_when_checks_are_off() {
+        let menu = app_menu("open-pact", &EN.menu, false);
+        assert_eq!(
+            action_names(&menu.items),
+            ["Quit open-pact / open_pact::Quit"]
+        );
+    }
+
+    #[test]
+    fn the_check_dialog_words_each_outcome_in_the_shown_language() {
+        let newer = CheckOutcome::Newer("0.9.0".into());
+        let en = check_prompt(&EN, &newer, "0.8.0");
+        assert_eq!(en.level, PromptLevel::Info);
+        assert_eq!(en.title, "open-pact 0.9.0 is available.");
+        assert_eq!(en.detail, "You have 0.8.0.");
+        assert_eq!(en.buttons, ["Update", "Later"]);
+        let cs = check_prompt(&CS, &newer, "0.8.0");
+        assert_eq!(cs.title, "open-pact 0.9.0 je k dispozici.");
+        assert_eq!(cs.detail, "Máte verzi 0.8.0.");
+        assert_eq!(cs.buttons, ["Aktualizovat", "Později"]);
+
+        let en = check_prompt(&EN, &CheckOutcome::Current, "0.8.0");
+        assert_eq!(en.level, PromptLevel::Info);
+        assert_eq!(en.title, "open-pact is up to date.");
+        assert_eq!(en.detail, "You have version 0.8.0.");
+        assert_eq!(en.buttons, ["OK"]);
+        let cs = check_prompt(&CS, &CheckOutcome::Current, "0.8.0");
+        assert_eq!(cs.title, "open-pact je aktuální.");
+        assert_eq!(cs.detail, "Máte verzi 0.8.0.");
+
+        let failed = CheckOutcome::Failed("fictional error".into());
+        let en = check_prompt(&EN, &failed, "0.8.0");
+        assert_eq!(en.level, PromptLevel::Warning);
+        assert_eq!(en.title, "Cannot check for updates.");
+        assert_eq!(en.detail, "fictional error");
+        assert_eq!(en.buttons, ["OK"]);
+        let cs = check_prompt(&CS, &failed, "0.8.0");
+        assert_eq!(cs.title, "Nelze vyhledat aktualizace.");
+        assert_eq!(cs.detail, "fictional error");
+    }
 
     fn log(end: End, exit: Option<i32>) -> CommandLog {
         CommandLog {

@@ -45,6 +45,7 @@ pub static ADMIN: Words = Words {
         app_update_brings_cli: ". The app update brings it.",
         no_usable_version: "The release has no usable version",
         no_installer: "There is no installer for this system",
+        ..EN.update
     },
     issue: IssueWords {
         library: &[],
