@@ -17,6 +17,8 @@ const RESULT_PREFIX: &str = "OPEN_PACT_RESULT=";
 const FAILED: &str = "failed:";
 /// A failure of the write itself: the policy may or may not have changed.
 const FAILED_WRITE: &str = "failed:write";
+/// An interrupt after the write began: the policy may or may not have changed.
+const FAILED_UNKNOWN: &str = "failed:unknown";
 
 /// How the call ended.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -47,7 +49,7 @@ pub fn parse_result(stdout: &str) -> Set {
         Some("ok") => Set::Done,
         Some("policy_changed") => Set::PolicyChanged,
         Some("busy") => Set::Busy,
-        Some(FAILED_WRITE) => Set::Unknown,
+        Some(FAILED_WRITE | FAILED_UNKNOWN) => Set::Unknown,
         Some(reason) if reason.starts_with(FAILED) => {
             Set::Failed(reason[FAILED.len()..].to_owned())
         }
@@ -187,6 +189,14 @@ mod tests {
         assert_eq!(
             parse_result("OPEN_PACT_RESULT=failed:write\n"),
             Set::Unknown
+        );
+        assert_eq!(
+            parse_result("OPEN_PACT_RESULT=failed:unknown\n"),
+            Set::Unknown
+        );
+        assert_eq!(
+            parse_result("OPEN_PACT_RESULT=failed:read\n"),
+            Set::Failed("read".into())
         );
         // Only the last line counts: an earlier marker does not.
         assert_eq!(

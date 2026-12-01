@@ -591,7 +591,12 @@ impl<'a> Device<'a> {
             return Some(library_text(w, MAC_PASSWORD_HINT));
         }
         let fix = issue.fix.as_deref()?;
-        if fix == MAC_PASSWORD_HINT {
+        // A missing result of the password length on a Mac, with no button: the generic text of the
+        // gateway would send the owner to a button that is not there.
+        let missing_on_mac = issue.message.contains("password_min_length missing")
+            && issue.message.contains("on macos");
+        if fix == MAC_PASSWORD_HINT || (missing_on_mac && fix.starts_with("Fix the reported item"))
+        {
             return Some(w.issue.password_hint_no_button.to_owned());
         }
         Some(library_text(w, fix))
@@ -3752,10 +3757,13 @@ mod tests {
                     shown.fix
                 );
             }
-            // No button: the generic text stays, and names no button.
+            // No button: the text of the computer without a button, not the generic one.
             let hidden = view_on(w, &issue, &reading(&manifest, None));
             assert_eq!(hidden.action, None);
-            assert!(!hidden.fix.as_deref().unwrap_or_default().contains(with));
+            let text = hidden.fix.as_deref().unwrap_or_default();
+            assert!(!text.contains(with));
+            assert_eq!(text, w.issue.password_hint_no_button);
+            assert!(!text.contains("Fix the reported item"));
         }
     }
 

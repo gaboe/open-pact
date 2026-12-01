@@ -15,7 +15,7 @@ mod macos;
 mod macos_v3;
 #[cfg(any(target_os = "macos", test))]
 pub mod password_policy;
-#[cfg(test)]
+#[cfg(any(target_os = "macos", test))]
 mod plist_xml;
 #[cfg(any(target_os = "windows", test))]
 mod windows;
