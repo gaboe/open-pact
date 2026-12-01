@@ -558,6 +558,14 @@ impl<'a> Device<'a> {
     /// that the app cannot read, or that it does not change (`minChars`, an unknown shape), gets no
     /// button, and neither does a gateway message or an old result: only the fresh reading counts.
     fn length_to_raise(&self, id: &str) -> Option<i32> {
+        let min = self.password_requirement(id)?;
+        self.fresh_length.filter(|now| *now < min).map(|_| min)
+    }
+
+    /// The minimum that the held manifest requires of `id` on a personal Mac, when the step can
+    /// write it: an integer minimum up to the longest that the client writes (a larger number is a
+    /// typing error). The app reads and dry-runs the policy for this number.
+    pub fn password_requirement(&self, id: &str) -> Option<i32> {
         if id != "password_min_length" || this_os() != Some(Os::Macos) {
             return None;
         }
@@ -570,19 +578,20 @@ impl<'a> Device<'a> {
         else {
             return None;
         };
-        let min = limit.min;
-        // The longest minimum that the client writes; a larger number is a typing error.
-        if !(1..=1000).contains(&min) {
-            return None;
-        }
-        self.fresh_length.filter(|now| *now < min).map(|_| min)
+        (1..=1000).contains(&limit.min).then_some(limit.min)
     }
 
     /// The fix text for an item, worded with the button of the screen. The text of a personal Mac
     /// that names a button is shown only with the button.
     fn fix_text(&self, w: &Words, issue: &Issue, button: bool) -> Option<String> {
+        // The button is only ever offered for the password length of a Mac, so the text that
+        // names it goes with it whatever text the status carries: a result that is missing has the
+        // generic text.
+        if button {
+            return Some(library_text(w, MAC_PASSWORD_HINT));
+        }
         let fix = issue.fix.as_deref()?;
-        if fix == MAC_PASSWORD_HINT && !button {
+        if fix == MAC_PASSWORD_HINT {
             return Some(w.issue.password_hint_no_button.to_owned());
         }
         Some(library_text(w, fix))
@@ -3722,6 +3731,47 @@ mod tests {
             let none = view_on(w, &issue, &Device::default());
             assert_eq!(none.fix.as_deref(), Some(text.as_str()));
         }
+    }
+
+    #[test]
+    fn a_missing_result_with_the_button_gets_the_text_of_the_button() {
+        let manifest = manifest_requiring(10);
+        // The gateway says the result is missing, and the status carries the generic text.
+        let mut issue = refused("password_min_length missing, required on macos");
+        issue.fix = Some("Fix the reported item. Tell IT if the cause is unclear.".into());
+        for (w, with) in [
+            (&EN, "Press Set minimum length"),
+            (&CS, "Stiskněte Nastavit minimální délku"),
+        ] {
+            let shown = view_on(w, &issue, &reading(&manifest, Some(4)));
+            if cfg!(target_os = "macos") {
+                assert!(shown.action.is_some());
+                assert!(
+                    shown.fix.as_deref().unwrap().contains(with),
+                    "{:?}",
+                    shown.fix
+                );
+            }
+            // No button: the generic text stays, and names no button.
+            let hidden = view_on(w, &issue, &reading(&manifest, None));
+            assert_eq!(hidden.action, None);
+            assert!(!hidden.fix.as_deref().unwrap_or_default().contains(with));
+        }
+    }
+
+    #[test]
+    fn the_requirement_of_the_button_is_the_integer_minimum_of_the_manifest() {
+        let manifest = manifest_requiring(10);
+        let device = reading(&manifest, None);
+        assert_eq!(
+            device.password_requirement("password_min_length"),
+            cfg!(target_os = "macos").then_some(10)
+        );
+        assert_eq!(device.password_requirement("firewall"), None);
+        assert_eq!(
+            Device::default().password_requirement("password_min_length"),
+            None
+        );
     }
 
     #[test]

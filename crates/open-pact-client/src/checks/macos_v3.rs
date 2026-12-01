@@ -169,59 +169,13 @@ pub fn password_min_length() -> ControlValue {
         .map_or_else(|| "unknown".into(), |text| parse_pwpolicy_min_length(&text))
 }
 
-/// Reads the global account policy plist. Each `policyAttributePassword matches '.{N,}'` rule
-/// requires N characters, and every rule must hold, so the largest N is the enforced minimum.
-/// A length rule in a shape this parser does not know makes the result `unknown`.
+/// Reads the global account policy plist. Each `policyAttributePassword matches '.{N,}'` rule in
+/// `policyCategoryPasswordContent[].policyContent` requires N characters, and every rule must hold,
+/// so the largest N is the enforced minimum. A length rule in a shape this parser does not know makes
+/// the result `unknown`. The plist is read by its structure (see `password_policy::shown_min`), so
+/// the same words under another key are no rule.
 pub(super) fn parse_pwpolicy_min_length(text: &str) -> ControlValue {
-    const RULE: &str = "policyAttributePassword matches ";
-    if !text.contains("<plist") || !text.contains("</plist>") {
-        return "unknown".into();
-    }
-    if ["minchars", "minimumlength"]
-        .iter()
-        .any(|key| text.to_ascii_lowercase().contains(key))
-    {
-        return "unknown".into();
-    }
-    let mut longest = 0;
-    // Only the string right after a policyContent key is a rule. The same words in another key,
-    // such as policyParameters, are no rule of the policy.
-    for after_key in text.split("<key>policyContent</key>").skip(1) {
-        let Some(value) = after_key.trim_start().strip_prefix("<string>") else {
-            continue;
-        };
-        let value = value.split("</string>").next().unwrap_or_default();
-        let value = value.replace("&apos;", "'").replace("&#39;", "'");
-        let Some(rule) = value.trim_start().strip_prefix(RULE) else {
-            continue;
-        };
-        let Some(pattern) = rule
-            .trim()
-            .strip_prefix('\'')
-            .and_then(|r| r.strip_suffix('\''))
-        else {
-            return "unknown".into();
-        };
-        let pattern = pattern.trim_start_matches('^').trim_end_matches('$');
-        if !pattern.starts_with(".{") {
-            continue;
-        }
-        let Some(length) = pattern
-            .strip_prefix(".{")
-            .and_then(|r| r.strip_suffix('}').or_else(|| r.strip_suffix("}+")))
-            .and_then(|r| r.split_once(','))
-            .filter(|(_, max)| max.bytes().all(|b| b.is_ascii_digit()))
-            .and_then(|(min, _)| min.parse::<i32>().ok())
-        else {
-            return "unknown".into();
-        };
-        longest = longest.max(length);
-    }
-    if longest == 0 {
-        "none".into()
-    } else {
-        longest.into()
-    }
+    super::password_policy::text_min_length(text)
 }
 
 pub fn preboot_auth() -> ControlValue {

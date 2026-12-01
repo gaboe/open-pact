@@ -405,6 +405,8 @@ pub struct IssueWords {
     pub policy_changed: &'static str,
     /// The note after a change that the app could not read back.
     pub unconfirmed: &'static str,
+    /// The note when the administrator step gave no answer that the app can read.
+    pub result_unknown: &'static str,
     /// The note when another change of the password length holds the lock.
     pub another_change: &'static str,
     /// The fix text of a personal Mac when the screen has no button for it.
@@ -883,6 +885,7 @@ pub(crate) mod wording_checks {
             EN.issue.not_changed,
             EN.issue.policy_changed,
             EN.issue.unconfirmed,
+            EN.issue.result_unknown,
             EN.issue.another_change,
             EN.issue.password_hint_no_button,
             EN.issue.job_check,

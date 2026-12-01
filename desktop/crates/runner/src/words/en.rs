@@ -413,6 +413,7 @@ pub const WORDS: Words = Words {
         not_changed: "Not changed.",
         policy_changed: "The password rule changed while you confirmed. Nothing was changed. Try again.",
         unconfirmed: "Changed, but the app could not confirm it. Press Check now to confirm.",
+        result_unknown: "Unconfirmed: the app could not tell whether the rule changed. Press Check now.",
         another_change: "Another change of the password length is running. Try again in a moment.",
         password_hint_no_button: "This is a rule of this computer, not your password. Ask whoever manages this computer, or set it in a configuration profile.",
         job_check: "Background task",

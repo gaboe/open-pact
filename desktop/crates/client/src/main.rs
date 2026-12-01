@@ -259,21 +259,35 @@ fn set_min_length(runner: &Runner, min: i32) -> Result<SetResult, String> {
         Plan::Change {
             expected_sha256,
             plist,
+            ..
         } => (expected_sha256, plist),
     };
     let script = policy::root_script(&expected_sha256, &plist)?;
-    match run_as_administrator(runner, &script)? {
+    let unknown = match run_as_administrator(runner, &script)? {
         Set::Cancelled => return Ok(SetResult::Cancelled),
         Set::PolicyChanged => return Ok(SetResult::Refused(Notice::PolicyChanged)),
         Set::Busy => return Ok(SetResult::Refused(Notice::AnotherChange)),
-        Set::Done => {}
-    }
-    Ok(SetResult::Done(match policy::prove_min_length(min) {
-        Proof::Met(_) => None,
-        Proof::Unreadable => Some(Notice::Unconfirmed),
-        Proof::Below(shown) => Some(Notice::Text(format!(
-            "The policy was written, but it reads as {shown}, not {min} or more."
-        ))),
+        Set::Failed(reason) => {
+            return Ok(SetResult::Refused(Notice::Text(format!(
+                "The password rule was not changed: the administrator step stopped ({reason})."
+            ))));
+        }
+        Set::Done => false,
+        Set::Unknown => true,
+    };
+    // The policy is read again whatever the script said, and the check runs after this.
+    let proof = policy::prove_min_length(min);
+    Ok(SetResult::Done(if unknown {
+        // The script did not say what happened: the notice stays whatever the read shows.
+        Some(Notice::ResultUnknown)
+    } else {
+        match proof {
+            Proof::Met(_) => None,
+            Proof::Unreadable => Some(Notice::Unconfirmed),
+            Proof::Below(shown) => Some(Notice::Text(format!(
+                "The policy was written, but it reads as {shown}, not {min} or more."
+            ))),
+        }
     }))
 }
 
@@ -282,15 +296,24 @@ fn set_min_length(_runner: &Runner, _min: i32) -> Result<SetResult, String> {
     Err("The minimum password length is set only on a Mac.".into())
 }
 
-/// The minimum password length that this Mac enforces, read just now as the user.
+/// The minimum password length that this Mac enforces, read just now as the user, when the policy
+/// can be changed to `min` (a dry run of the change). This runs a process: call it off the window
+/// thread.
 #[cfg(all(target_os = "macos", not(test), not(feature = "snapshot")))]
-fn read_policy_length() -> Option<i32> {
-    open_pact_client::password_policy::fresh_min_length()
+fn read_policy_length(min: i32) -> Option<i32> {
+    open_pact_client::password_policy::editable_min_length(min)
 }
 
+/// What the reading finds where the app does not read a policy: no reading, and in a test the number
+/// that the test sets. No test reads the policy of the Mac it runs on.
 #[cfg(not(all(target_os = "macos", not(test), not(feature = "snapshot"))))]
-fn read_policy_length() -> Option<i32> {
-    None
+static FAKE_POLICY_READING: Mutex<Option<i32>> = Mutex::new(None);
+
+#[cfg(not(all(target_os = "macos", not(test), not(feature = "snapshot"))))]
+fn read_policy_length(_min: i32) -> Option<i32> {
+    *FAKE_POLICY_READING
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
 }
 
 enum Outcome {
@@ -314,6 +337,9 @@ enum Outcome {
     Refused(Notice),
     /// The password length changed. The check ran; the note says what the app could not confirm.
     Rechecked(ClaimReport, Report, Option<Notice>),
+    /// The password length step ended with a note, and the check that follows it failed: both are
+    /// shown, so that the failure of the check does not hide the note.
+    RecheckFailed(Notice, String),
     /// The preview, and whether agreeing turns automatic sending on (false when unknown).
     Changes(AcceptPreview, bool),
     /// The accept signed and moved the device. The text is the warning that it printed when
@@ -452,6 +478,7 @@ impl Outcome {
             Self::NotChanged => w.issue.not_changed.into(),
             Self::Refused(notice) => notice.text(w),
             Self::Rechecked(check, _, _) if check.accepted => e.accepted.into(),
+            Self::RecheckFailed(note, _) => note.text(w),
             Self::Rechecked(check, _, _) => (e.denied)(&check.reasons.join("; ")),
             Self::Changes(changes, _) => (e.changes)(changes.changes.len()),
             Self::Accepted(status, _) => verdict_text(w, status.verdict),
@@ -570,6 +597,11 @@ enum Notice {
     AnotherChange,
     /// The password length was written, but the app could not read it back.
     Unconfirmed,
+    /// The administrator step gave no answer that the app can read, so it cannot tell whether the
+    /// rule changed.
+    ResultUnknown,
+    /// Two notices at once: the first, then the second.
+    Both(Box<Notice>, Box<Notice>),
     /// The SYSTEM job cannot be installed yet: the app waits for the administrator step.
     SystemWait,
     /// The command line tool inside the package app is missing. The path is the one that the app
@@ -585,6 +617,8 @@ impl Notice {
             Notice::PolicyChanged => w.issue.policy_changed.to_owned(),
             Notice::AnotherChange => w.issue.another_change.to_owned(),
             Notice::Unconfirmed => w.issue.unconfirmed.to_owned(),
+            Notice::ResultUnknown => w.issue.result_unknown.to_owned(),
+            Notice::Both(first, second) => format!("{} {}", first.text(w), second.text(w)),
             Notice::SystemWait => w.screen.system_wait.to_owned(),
             Notice::PackageToolMissing(path) => (w.screen.package_tool_missing)(path),
             Notice::Text(text) => library_text(w, text),
@@ -933,12 +967,21 @@ impl AppView {
                         SetResult::Done(note) => note,
                     };
                     // The check runs at once, so that the screen shows the policy as it is.
-                    let check = session
-                        .check_with(on_step())
-                        .await
-                        .map_err(|e| format!("{e:#}"))?;
-                    let status = status_of(&session).await?;
-                    Ok(Outcome::Rechecked(check, status, note))
+                    let rechecked = async {
+                        let check = session
+                            .check_with(on_step())
+                            .await
+                            .map_err(|e| format!("{e:#}"))?;
+                        let status = status_of(&session).await?;
+                        Ok::<_, String>((check, status))
+                    }
+                    .await;
+                    match (rechecked, note) {
+                        (Ok((check, status)), note) => Ok(Outcome::Rechecked(check, status, note)),
+                        // The note about the policy stays visible beside the failure of the check.
+                        (Err(error), Some(note)) => Ok(Outcome::RecheckFailed(note, error)),
+                        (Err(error), None) => Err(error),
+                    }
                 },
             ),
             Operation::Changes => engine.call("Accept preview", Outcome::summary, async move {
@@ -1248,6 +1291,9 @@ impl AppView {
                 self.show_status(status);
                 self.error = note;
             }
+            Ok(Outcome::RecheckFailed(note, error)) => {
+                self.error = Some(Notice::Both(Box::new(note), Box::new(Notice::Text(error))));
+            }
             Ok(Outcome::Changes(changes, turns_on)) => {
                 self.screen = Screen::Changed(Arc::new((changes, turns_on)))
             }
@@ -1305,17 +1351,31 @@ impl AppView {
     /// Reads the password length of this Mac again, as the user, while the status screen shows an
     /// item of it. The button of the item is offered only for what this reading shows.
     fn refresh_policy_length(&mut self, cx: &mut Context<Self>) {
-        let shows_length = matches!(&self.screen, Screen::Status(status)
-            if status.issues.iter().any(|issue| issue.message.contains("password_min_length")));
-        if !shows_length {
-            self.policy_length = None;
+        // The reading is for the minimum that the held manifest requires of this Mac.
+        let target = match &self.screen {
+            Screen::Status(status)
+                if status
+                    .issues
+                    .iter()
+                    .any(|issue| issue.message.contains("password_min_length")) =>
+            {
+                Device::of(status, self.last_check.as_ref(), self.manifest.as_ref())
+                    .password_requirement("password_min_length")
+            }
+            _ => None,
+        };
+        // An older reading never offers the button while the new one is read.
+        self.policy_length = None;
+        let Some(min) = target else {
             return;
-        }
+        };
         cx.spawn(async move |this, cx| {
-            let reading = engine::blocking(|| Ok(read_policy_length()))
-                .await
-                .ok()
-                .flatten();
+            // The reading runs a process. This task runs on the window thread, where no Tokio
+            // runtime is entered, so the executor of the window does the blocking work.
+            let reading = cx
+                .background_executor()
+                .spawn(async move { read_policy_length(min) })
+                .await;
             let _ = this.update(cx, |this, cx| {
                 this.policy_length = reading;
                 cx.notify();
@@ -4980,5 +5040,113 @@ mod tests {
             "{lines:?}"
         );
         assert!(lines[2].starts_with("Required:"), "{lines:?}");
+    }
+
+    #[test]
+    fn two_notices_read_one_after_the_other_in_both_languages() {
+        let both = Notice::Both(
+            Box::new(Notice::ResultUnknown),
+            Box::new(Notice::Text("The gateway did not answer.".into())),
+        );
+        assert_eq!(
+            both.text(&EN),
+            format!("{} The gateway did not answer.", EN.issue.result_unknown)
+        );
+        assert!(both.text(&CS).starts_with(CS.issue.result_unknown));
+        assert!(
+            EN.issue
+                .result_unknown
+                .contains("could not tell whether the rule changed")
+        );
+        assert!(EN.issue.result_unknown.contains("Check now"));
+        assert!(CS.issue.result_unknown.contains("Zkontrolovat teď"));
+    }
+
+    /// The root script and the app must agree on the last line.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_app_reads_the_marker_that_the_library_script_prints() {
+        use open_pact_client::password_policy as library;
+        use runner::password_policy::{Set, parse_result};
+        let line = |result: &str| format!("noise\n{}{result}\n", library::RESULT_PREFIX);
+        assert_eq!(parse_result(&line(library::RESULT_OK)), Set::Done);
+        assert_eq!(
+            parse_result(&line(library::RESULT_POLICY_CHANGED)),
+            Set::PolicyChanged
+        );
+        assert_eq!(parse_result(&line(library::RESULT_BUSY)), Set::Busy);
+        assert_eq!(parse_result(&line(library::FAILED_WRITE)), Set::Unknown);
+        assert_eq!(
+            parse_result(&line(&format!("{}scratch", library::RESULT_FAILED))),
+            Set::Failed("scratch".into())
+        );
+    }
+
+    /// The reading of the password policy runs a process. It once ran through a Tokio call from the
+    /// window thread, which panics there, and it ran on every status screen with the item.
+    #[cfg(feature = "snapshot")]
+    #[gpui::test]
+    fn the_policy_reading_runs_off_the_window_thread_and_a_status_with_the_item_does_not_panic(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(runner::desktop::init);
+        // The measured length is 4 and the manifest requires 10 (the sample of the screenshots).
+        *super::FAKE_POLICY_READING.lock().unwrap() = Some(4);
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            let mut app = AppView::new(
+                Screen::Status(std::sync::Arc::new(samples::report_current_state())),
+                Engine::start(&runner::words::EN).expect("the background runtime"),
+                Runner::default(),
+                "open-pact-client".into(),
+                "open-pact-client".into(),
+                window,
+                cx,
+            );
+            app.lang = Lang::En;
+            app.manifest = Some(samples::manifest());
+            app
+        });
+        view.update_in(cx, |view, _, cx| view.refresh_policy_length(cx));
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+        });
+        let reading = view.read_with(cx, |view, _| view.policy_length);
+        *super::FAKE_POLICY_READING.lock().unwrap() = None;
+        // Only a Mac offers the step, so only a Mac reads the policy.
+        assert_eq!(reading, cfg!(target_os = "macos").then_some(4));
+    }
+
+    #[cfg(feature = "snapshot")]
+    #[gpui::test]
+    fn a_failed_check_after_an_unconfirmed_step_shows_both_notices(cx: &mut gpui::TestAppContext) {
+        cx.update(runner::desktop::init);
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            let mut app = AppView::new(
+                Screen::Install,
+                Engine::start(&runner::words::EN).expect("the background runtime"),
+                Runner::default(),
+                "open-pact-client".into(),
+                "open-pact-client".into(),
+                window,
+                cx,
+            );
+            app.lang = Lang::En;
+            app
+        });
+        view.update_in(cx, |view, _, cx| {
+            view.finish(
+                Ok(Outcome::RecheckFailed(
+                    Notice::ResultUnknown,
+                    "The gateway did not answer.".into(),
+                )),
+                cx,
+            )
+        });
+        let text = view
+            .read_with(cx, |view, _| view.error_text())
+            .expect("a notice");
+        assert!(text.contains(EN.issue.result_unknown), "{text}");
+        assert!(text.contains("The gateway did not answer."), "{text}");
     }
 }

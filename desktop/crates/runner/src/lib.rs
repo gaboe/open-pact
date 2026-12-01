@@ -226,6 +226,8 @@ pub struct Runner {
     log: Arc<Mutex<Vec<CommandLog>>>,
     timeout: Option<Duration>,
     env: Vec<(String, String)>,
+    /// The command gets no variable of this process, only `env`.
+    clean_env: bool,
     /// The arguments that the log records in place of the real ones, for a command whose
     /// arguments hold a secret. The process still gets the real arguments.
     shown_args: Option<Vec<String>>,
@@ -301,6 +303,7 @@ impl Runner {
             log: self.log.clone(),
             timeout: Some(timeout),
             env: self.env.clone(),
+            clean_env: self.clean_env,
             shown_args: self.shown_args.clone(),
         }
     }
@@ -312,6 +315,7 @@ impl Runner {
             log: self.log.clone(),
             timeout: self.timeout,
             env: self.env.clone(),
+            clean_env: self.clean_env,
             shown_args: Some(shown),
         }
     }
@@ -322,6 +326,20 @@ impl Runner {
             log: self.log.clone(),
             timeout: self.timeout,
             env: self.env.iter().chain(env.iter()).cloned().collect(),
+            clean_env: self.clean_env,
+            shown_args: self.shown_args.clone(),
+        }
+    }
+
+    /// A runner that shares this one's log and starts each command with exactly `env` and no
+    /// variable of this process: for a command that runs a script as an administrator, which must
+    /// not read what a user can put in the environment of the app.
+    pub fn with_clean_env(&self, env: &[(String, String)]) -> Self {
+        Self {
+            log: self.log.clone(),
+            timeout: self.timeout,
+            env: env.to_vec(),
+            clean_env: true,
             shown_args: self.shown_args.clone(),
         }
     }
@@ -395,6 +413,9 @@ impl Runner {
         let deadline = self.timeout.map(|timeout| Instant::now() + timeout);
         let result = (|| {
             let mut command = command(program);
+            if self.clean_env {
+                command.env_clear();
+            }
             command
                 .args(args)
                 .envs(self.env.iter().map(|(key, value)| (key, value)))

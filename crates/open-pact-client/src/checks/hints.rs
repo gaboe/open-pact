@@ -1,4 +1,4 @@
-use open_pact_core::Os;
+use open_pact_core::{Accepted, Os};
 
 const COMPLIANT: &[(&str, &[&str])] = &[
     ("os_auto_updates", &["on"]),
@@ -30,15 +30,63 @@ const COMPLIANT: &[(&str, &[&str])] = &[
 /// The hint for the control whose rule is `rule` (`builtin:<id>@2`). The rule version sets what
 /// the value measures, so a version-2 text never reaches a version-1 item.
 pub fn fix_hint_for_rule(rule: &str, check: &str, value: &str, os: Os) -> Option<&'static str> {
+    fix_hint_for_rule_requiring(rule, check, value, os, None)
+}
+
+/// `fix_hint_for_rule`, with the requirement of the manifest for the control, when the caller
+/// has it.
+pub fn fix_hint_for_rule_requiring(
+    rule: &str,
+    check: &str,
+    value: &str,
+    os: Os,
+    required: Option<&Accepted>,
+) -> Option<&'static str> {
     let version = if rule == format!("builtin:{check}@2") {
         2
     } else {
         1
     };
-    fix_hint_version(check, value, os, version)
+    fix_hint_version(check, value, os, version, required)
 }
 
-fn fix_hint_version(check: &str, value: &str, os: Os, version: u32) -> Option<&'static str> {
+/// `fix_hint_for_rule` for a version-1 rule, with the requirement of the manifest for the control.
+pub fn fix_hint_for(
+    check: &str,
+    value: &str,
+    os: Os,
+    required: Option<&Accepted>,
+) -> Option<&'static str> {
+    fix_hint_version(check, value, os, 1, required)
+}
+
+/// The fix text for the Windows password length, picked by the minimum that the manifest requires:
+/// a limit that `net accounts` takes, a limit that only Local Security Policy takes, or one that
+/// Windows does not allow. Without a required minimum, it gives no steps.
+fn windows_length_hint(required: Option<&Accepted>) -> &'static str {
+    match required {
+        Some(Accepted::Min(limit)) if limit.min <= 14 => {
+            "This is a rule of this computer, not your password. Run net accounts /minpwlen:<N> in an administrator terminal, or ask whoever manages this computer."
+        }
+        Some(Accepted::Min(limit)) if limit.min <= 128 => {
+            "This is a rule of this computer, not your password. Open Local Security Policy > Account Policies > Password Policy > Minimum password length, with 'Relax minimum password length limits' enabled, or ask whoever manages this computer."
+        }
+        Some(Accepted::Min(_)) => {
+            "Windows allows at most 128 characters for this rule. Ask the company to lower this requirement."
+        }
+        _ => {
+            "This is a rule of this computer, not your password. Ask whoever manages this computer."
+        }
+    }
+}
+
+fn fix_hint_version(
+    check: &str,
+    value: &str,
+    os: Os,
+    version: u32,
+    required: Option<&Accepted>,
+) -> Option<&'static str> {
     let (_, good) = COMPLIANT.iter().find(|(id, _)| *id == check)?;
     if good.contains(&value) {
         return None;
@@ -136,9 +184,7 @@ fn fix_hint_version(check: &str, value: &str, os: Os, version: u32) -> Option<&'
         ("password_min_length", Os::Macos) => Some(
             "This is a rule of this computer, not your password. The open-pact app can raise it with an admin prompt, or ask whoever manages this computer.",
         ),
-        ("password_min_length", Os::Windows) => Some(
-            "This is a rule of this computer, not your password. For a minimum up to 14, run net accounts /minpwlen:<N> in an administrator terminal. For a minimum from 15 to 128, open Local Security Policy > Account Policies > Password Policy > Minimum password length, with 'Relax minimum password length limits' enabled. Windows allows at most 128 characters: for a higher requirement, ask the company to lower it. Or ask whoever manages this computer.",
-        ),
+        ("password_min_length", Os::Windows) => Some(windows_length_hint(required)),
         ("password_min_length", Os::Linux) => Some(
             "Set 'minlen' in /etc/security/pwquality.conf and make sure PAM uses pam_pwquality.",
         ),
@@ -232,11 +278,6 @@ fn fix_hint_version(check: &str, value: &str, os: Os, version: u32) -> Option<&'
 mod tests {
     use super::*;
 
-    /// The hint under the version-1 rule, the one a control without `@2` runs.
-    fn fix_hint(check: &str, value: &str, os: Os) -> Option<&'static str> {
-        fix_hint_version(check, value, os, 1)
-    }
-
     #[test]
     fn compliant_values_need_no_hint() {
         assert_eq!(fix_hint("disk_encryption", "full", Os::Macos), None);
@@ -302,10 +343,25 @@ mod tests {
         }
     }
 
+    /// The hint under the version-1 rule, the one a control without `@2` runs.
+    fn fix_hint(check: &str, value: &str, os: Os) -> Option<&'static str> {
+        fix_hint_for(check, value, os, None)
+    }
+
+    fn minimum(min: i32) -> Accepted {
+        Accepted::Min(open_pact_core::Minimum { min })
+    }
+
     #[test]
     fn the_password_length_hints_name_no_control_of_an_app() {
-        for os in [Os::Macos, Os::Windows] {
-            let hint = fix_hint("password_min_length", "4", os).unwrap();
+        let mut hints = vec![fix_hint("password_min_length", "4", Os::Macos).unwrap()];
+        for min in [None, Some(10), Some(14), Some(15), Some(128), Some(129)] {
+            let required = min.map(minimum);
+            hints.push(
+                fix_hint_for("password_min_length", "4", Os::Windows, required.as_ref()).unwrap(),
+            );
+        }
+        for hint in hints {
             for word in [
                 "Press",
                 "Check now",
@@ -320,10 +376,40 @@ mod tests {
         let mac = fix_hint("password_min_length", "4", Os::Macos).unwrap();
         assert!(mac.contains("open-pact app can raise it with an admin prompt"));
         assert!(!mac.contains("sudo") && !mac.contains("password-policy"));
-        let windows = fix_hint("password_min_length", "4", Os::Windows).unwrap();
-        assert!(windows.contains("net accounts /minpwlen:"));
-        assert!(windows.contains("from 15 to 128"));
-        assert!(windows.contains("at most 128"));
-        assert!(windows.contains("Relax minimum password length limits"));
+    }
+
+    #[test]
+    fn the_windows_length_hint_is_one_instruction_picked_by_the_minimum() {
+        let hint = |min: Option<i32>| {
+            let required = min.map(minimum);
+            fix_hint_for("password_min_length", "4", Os::Windows, required.as_ref()).unwrap()
+        };
+        for min in [1, 10, 14] {
+            assert!(hint(Some(min)).contains("net accounts /minpwlen:"), "{min}");
+            assert!(!hint(Some(min)).contains("Local Security Policy"), "{min}");
+        }
+        for min in [15, 16, 128] {
+            let text = hint(Some(min));
+            assert!(text.contains("Local Security Policy"), "{min}");
+            assert!(
+                text.contains("Relax minimum password length limits"),
+                "{min}"
+            );
+            assert!(!text.contains("net accounts"), "{min}");
+        }
+        for min in [129, 200, 1000] {
+            let text = hint(Some(min));
+            assert!(
+                text.contains("at most 128") && text.contains("lower this requirement"),
+                "{min}"
+            );
+            assert!(
+                !text.contains("net accounts") && !text.contains("Local Security Policy"),
+                "{min}"
+            );
+        }
+        // Without a requirement the text names no steps.
+        let text = hint(None);
+        assert!(!text.contains("net accounts") && !text.contains("Local Security Policy"));
     }
 }

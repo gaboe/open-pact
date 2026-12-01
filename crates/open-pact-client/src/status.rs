@@ -1390,7 +1390,13 @@ fn finding_hint(
                 {
                     return None;
                 }
-                crate::checks::fix_hint_for_rule(&control.check, id, &value.to_string(), os)
+                crate::checks::fix_hint_for_rule_requiring(
+                    &control.check,
+                    id,
+                    &value.to_string(),
+                    os,
+                    control.required.get(&os),
+                )
             })
         })
         .unwrap_or("Fix the reported item. Tell IT if the cause is unclear.")

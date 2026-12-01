@@ -438,6 +438,7 @@ pub const WORDS: Words = Words {
         not_changed: "Nezměněno.",
         policy_changed: "Pravidlo hesla se změnilo, než jste potvrdili. Nic se nezměnilo. Zkuste to znovu.",
         unconfirmed: "Změněno, ale aplikace to nemohla potvrdit. Potvrďte stiskem Zkontrolovat teď.",
+        result_unknown: "Nepotvrzeno: aplikace nemohla zjistit, zda se pravidlo změnilo. Stiskněte Zkontrolovat teď.",
         another_change: "Právě běží jiná změna délky hesla. Za chvíli to zkuste znovu.",
         password_hint_no_button: "Toto je pravidlo tohoto počítače, ne vaše heslo. Požádejte toho, kdo počítač spravuje, nebo ho nastavte v konfiguračním profilu.",
         job_check: "Úloha na pozadí",
@@ -1239,8 +1240,20 @@ const LIBRARY: &[(&str, &str)] = &[
         "Toto je pravidlo tohoto počítače, ne vaše heslo: počítač zatím přijme i krátké heslo. Stiskněte Nastavit minimální délku, nebo požádejte toho, kdo počítač spravuje. Současné heslo platí, dokud ho nezměníte.",
     ),
     (
-        "This is a rule of this computer, not your password. For a minimum up to 14, run net accounts /minpwlen:<N> in an administrator terminal. For a minimum from 15 to 128, open Local Security Policy > Account Policies > Password Policy > Minimum password length, with 'Relax minimum password length limits' enabled. Windows allows at most 128 characters: for a higher requirement, ask the company to lower it. Or ask whoever manages this computer.",
-        "Toto je pravidlo tohoto počítače, ne vaše heslo. Pro minimum do 14 spusťte v terminálu správce net accounts /minpwlen:<N>. Pro minimum od 15 do 128 otevřete Místní zásady zabezpečení > Zásady účtu > Zásady hesla > Minimální délka hesla se zapnutou možností „Relax minimum password length limits“. Windows povoluje nejvýše 128 znaků: u vyššího požadavku požádejte firmu, aby ho snížila. Nebo požádejte toho, kdo počítač spravuje.",
+        "This is a rule of this computer, not your password. Run net accounts /minpwlen:<N> in an administrator terminal, or ask whoever manages this computer.",
+        "Toto je pravidlo tohoto počítače, ne vaše heslo. Spusťte v terminálu správce net accounts /minpwlen:<N>, nebo požádejte toho, kdo počítač spravuje.",
+    ),
+    (
+        "This is a rule of this computer, not your password. Open Local Security Policy > Account Policies > Password Policy > Minimum password length, with 'Relax minimum password length limits' enabled, or ask whoever manages this computer.",
+        "Toto je pravidlo tohoto počítače, ne vaše heslo. Otevřete Místní zásady zabezpečení > Zásady účtu > Zásady hesla > Minimální délka hesla se zapnutou možností „Relax minimum password length limits“, nebo požádejte toho, kdo počítač spravuje.",
+    ),
+    (
+        "Windows allows at most 128 characters for this rule. Ask the company to lower this requirement.",
+        "Windows u tohoto pravidla povoluje nejvýše 128 znaků. Požádejte firmu, aby tento požadavek snížila.",
+    ),
+    (
+        "This is a rule of this computer, not your password. Ask whoever manages this computer.",
+        "Toto je pravidlo tohoto počítače, ne vaše heslo. Požádejte toho, kdo počítač spravuje.",
     ),
     (
         "Set 'minlen' in /etc/security/pwquality.conf and make sure PAM uses pam_pwquality.",

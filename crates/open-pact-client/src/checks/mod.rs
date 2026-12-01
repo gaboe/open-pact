@@ -15,6 +15,8 @@ mod macos;
 mod macos_v3;
 #[cfg(any(target_os = "macos", test))]
 pub mod password_policy;
+#[cfg(test)]
+mod plist_xml;
 #[cfg(any(target_os = "windows", test))]
 mod windows;
 
@@ -25,7 +27,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::device_config::DeviceConfig;
 
-pub use hints::fix_hint_for_rule;
+pub use hints::{fix_hint_for_rule, fix_hint_for_rule_requiring};
 #[cfg(target_os = "macos")]
 pub use {
     buckets::Lock,

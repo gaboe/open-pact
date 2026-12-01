@@ -4717,7 +4717,13 @@ fn hint_lines(
         if required.contains(value) {
             continue;
         }
-        if let Some(hint) = checks::fix_hint_for_rule(&c.check, &c.id, &value.to_string(), os) {
+        if let Some(hint) = checks::fix_hint_for_rule_requiring(
+            &c.check,
+            &c.id,
+            &value.to_string(),
+            os,
+            Some(required),
+        ) {
             lines.push(format!("  fix {}: {hint}", c.id));
         }
     }
