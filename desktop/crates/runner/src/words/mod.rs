@@ -315,7 +315,11 @@ pub struct IssueWords {
     pub now_on_device: fn(&str, &str) -> String,
     pub required_row: fn(&str) -> String,
     pub company_rejected: fn(&str) -> String,
+    /// The company row of an answer that lets access run on for a while.
+    pub company_answered: fn(&str) -> String,
     pub fixed_waiting: &'static str,
+    /// The heading when every item waits only for the company check.
+    pub fixes_wait: &'static str,
     pub could_not_be_read: fn(&str) -> String,
     pub finding: fn(&str, &str, &str) -> String,
     pub at_least: fn(&str, &str) -> String,
@@ -767,6 +771,7 @@ pub(crate) mod wording_checks {
             EN.issue.not_checked_yet,
             EN.issue.press_check_now,
             EN.issue.fixed_waiting,
+            EN.issue.fixes_wait,
             EN.issue.five_minutes_or_less,
             EN.issue.install_job,
             EN.issue.turn_off_job,
@@ -902,6 +907,7 @@ pub(crate) mod wording_checks {
             (EN.issue.not_checked_yet, CS.issue.not_checked_yet),
             (EN.issue.press_check_now, CS.issue.press_check_now),
             (EN.issue.fixed_waiting, CS.issue.fixed_waiting),
+            (EN.issue.fixes_wait, CS.issue.fixes_wait),
             (EN.issue.five_minutes_or_less, CS.issue.five_minutes_or_less),
             (EN.issue.install_job, CS.issue.install_job),
             (EN.issue.turn_off_job, CS.issue.turn_off_job),
@@ -1081,6 +1087,11 @@ pub(crate) mod wording_checks {
             (EN.issue.company_rejected)("x"),
             (CS.issue.company_rejected)("x"),
             "IssueWords::company_rejected"
+        );
+        assert_ne!(
+            (EN.issue.company_answered)("x"),
+            (CS.issue.company_answered)("x"),
+            "IssueWords::company_answered"
         );
         assert_ne!(
             (EN.issue.could_not_be_read)("x"),

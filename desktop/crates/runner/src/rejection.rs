@@ -5,7 +5,7 @@ use crate::manifest::{builtin, value_label};
 use crate::status_text::access_deadline;
 use crate::text::{Tone, humanize};
 use crate::words::{Words, translate};
-use open_pact_core::ControlValue;
+use open_pact_core::{Accepted, AcceptedValues, ControlValue, Maximum, Minimum};
 use time::{Duration, OffsetDateTime};
 
 /// Where a failing control stands against its grace period.
@@ -235,40 +235,104 @@ pub fn result_value(w: &Words, id: &str, value: &str) -> String {
     }
 }
 
-/// A value a device measured, as a short phrase such as "4 characters" or "on". A number gets its
-/// unit when the control has one.
+/// The requirement text of a gateway answer, such as ">= 10", "le_5min" or "one of full, none",
+/// read back as the core type that the evaluation uses. Text that the core does not print for a
+/// requirement reads as `None`.
+pub fn parse_requirement(text: &str) -> Option<Accepted> {
+    let accepted = if let Some(limit) = text.strip_prefix("<= ") {
+        Accepted::Max(Maximum {
+            max: limit.parse().ok()?,
+        })
+    } else if let Some(limit) = text.strip_prefix(">= ") {
+        Accepted::Min(Minimum {
+            min: limit.parse().ok()?,
+        })
+    } else if text.is_empty() || (text.contains(' ') && !text.starts_with("one of ")) {
+        return None;
+    } else {
+        let list = text.strip_prefix("one of ").unwrap_or(text);
+        Accepted::Values(AcceptedValues(
+            list.split(", ").map(str::to_owned).collect(),
+        ))
+    };
+    (accepted.to_string() == text).then_some(accepted)
+}
+
+/// Whether a value meets a requirement text, by the evaluation of the core. `None` when the text
+/// is not a requirement the core prints.
+pub fn meets_requirement(required: &str, value: &ControlValue) -> Option<bool> {
+    parse_requirement(required).map(|accepted| accepted.contains(value))
+}
+
+/// The catalog's readable name of an enumerated value, such as "Locks within 15 min" for
+/// `le_15min`, in the words of the language. `None` for a value the catalog has no name for, and
+/// for `null` that no control names.
+fn readable_value(w: &Words, id: &str, value: &str) -> Option<String> {
+    let label = value_label(id, value, true);
+    let named = label != humanize(value);
+    (named || !(value.contains('_') || value == "null")).then(|| translate(w.check.values, &label))
+}
+
+/// A value a device measured, as a short phrase such as "4 characters", "On" or "Never cleared". A
+/// number gets its unit when the control has one. It never reads as a code or as "null".
 pub fn measured_value(w: &Words, id: &str, value: &ControlValue) -> String {
     match value {
         ControlValue::Integer(number) => amount(w, id, i64::from(*number)),
-        other => result_value(w, id, &other.to_string()),
+        ControlValue::Null => readable_value(w, id, "null")
+            .or_else(|| readable_value(w, id, "none"))
+            .unwrap_or_default(),
+        ControlValue::Text(text) => {
+            readable_value(w, id, text).unwrap_or_else(|| text.replace('_', " "))
+        }
     }
 }
 
+/// What the control asks for, as the sentence of the catalog. It stands for a requirement that has
+/// no readable form of its own, and for an answer that does not name the requirement.
+pub fn requirement_sentence(w: &Words, id: &str) -> String {
+    builtin(id).map_or_else(
+        || humanize(id),
+        |known| {
+            crate::words::translate_text(w.issue.library, known.line)
+                .unwrap_or_else(|| known.line.to_owned())
+        },
+    )
+}
+
 /// What a manifest requires of a control as one short phrase for a row of its own, such as
-/// "at least 10 characters" or "5 minutes or less". The same phrase in both languages.
+/// "at least 10 characters" or "Locks within 15 min". The same phrase in both languages. A
+/// requirement with no readable form reads as the sentence of the control.
 pub fn requirement_text(w: &Words, id: &str, required: &str) -> String {
     if required == "le_5min" {
         return w.issue.five_minutes_or_less.into();
     }
-    for (prefix, at_limit) in [("<= ", w.check.at_most), (">= ", w.check.at_least)] {
-        if let Some(number) = required
-            .strip_prefix(prefix)
-            .and_then(|limit| limit.parse::<i64>().ok())
-        {
-            // A limit on an age reads "3 days", not "3 days old".
-            let limit = if id.ends_with("_age_days") {
-                (w.check.days)(number)
-            } else {
-                amount(w, id, number)
-            };
-            return at_limit(&limit);
+    match parse_requirement(required) {
+        Some(Accepted::Max(limit)) => limit_text(w, id, w.check.at_most, i64::from(limit.max)),
+        Some(Accepted::Min(limit)) => limit_text(w, id, w.check.at_least, i64::from(limit.min)),
+        Some(Accepted::Values(values)) => {
+            let names: Option<Vec<String>> = values
+                .0
+                .iter()
+                .map(|value| readable_value(w, id, value))
+                .collect();
+            match names.as_deref() {
+                Some([one]) => one.clone(),
+                Some(many) => (w.check.one_of)(&many.join(", ").to_lowercase()),
+                None => requirement_sentence(w, id),
+            }
         }
+        None => requirement_sentence(w, id),
     }
-    if w.check.translated {
-        requirement_label(w, id, required).to_lowercase()
+}
+
+fn limit_text(w: &Words, id: &str, at_limit: fn(&str) -> String, number: i64) -> String {
+    // A limit on an age reads "3 days", not "3 days old".
+    let limit = if id.ends_with("_age_days") {
+        (w.check.days)(number)
     } else {
-        required.replace('_', " ")
-    }
+        amount(w, id, number)
+    };
+    at_limit(&limit)
 }
 
 /// What a manifest requires of a control, such as "on", "<= 3" or "one of le_5min, le_15min", in

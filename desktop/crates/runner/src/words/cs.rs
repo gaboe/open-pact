@@ -322,7 +322,9 @@ pub const WORDS: Words = Words {
         },
         required_row: |required: &str| format!("Firma vyžaduje: {required}"),
         company_rejected: |when: &str| format!("Kontrola firmy: odmítnuto {when}"),
+        company_answered: |when: &str| format!("Kontrola firmy: odpověď {when}"),
         fixed_waiting: "Opraveno, čeká na kontrolu firmy",
+        fixes_wait: "Opravy čekají na kontrolu firmy",
         could_not_be_read: |name: &str| format!("{name} se nepodařilo přečíst"),
         finding: |name: &str, value: &str, required: &str| {
             format!("{name}: {value}, musí být {required}")

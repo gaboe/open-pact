@@ -262,7 +262,9 @@ pub const WORDS: Words = Words {
         },
         required_row: |required: &str| format!("Required: {required}"),
         company_rejected: |when: &str| format!("Company check: rejected {when}"),
+        company_answered: |when: &str| format!("Company check: answered {when}"),
         fixed_waiting: "Fixed, waiting for the company check",
+        fixes_wait: "Fixes wait for the company check",
         could_not_be_read: |name: &str| format!("{name} could not be read"),
         finding: |name: &str, value: &str, required: &str| {
             format!("{name} is {value}, it must be {required}")

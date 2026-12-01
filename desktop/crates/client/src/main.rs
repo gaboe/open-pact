@@ -1415,7 +1415,9 @@ impl AppView {
                             )
                         });
                 }
-                let head = headline(&status, w);
+                let fixed =
+                    fixed_count(w, &status, self.last_check.as_ref(), self.clock.as_deref());
+                let head = headline_fixed(&status, w, fixed);
                 let mut view = column().child(verdict(head.tone, head.heading, head.detail));
                 if let Some(cli) = &status.update {
                     let (text, command) = update::cli_notice(w, &cli.latest, cli.command);
@@ -1455,10 +1457,7 @@ impl AppView {
                     );
                 }
                 if !status.issues.is_empty() {
-                    let device = Device {
-                        last_claim: status.last_claim.as_ref(),
-                        last_check: self.last_check.as_ref(),
-                    };
+                    let device = Device::of(&status, self.last_check.as_ref());
                     view = view.child(div().flex().flex_col().children(
                         status.issues.iter().enumerate().map(|(i, issue)| {
                             let shown = issue_view_local(
