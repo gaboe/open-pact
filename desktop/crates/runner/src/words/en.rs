@@ -1,8 +1,9 @@
 //! English wording: the texts the apps showed before the language choice existed.
 
 use super::{
-    CheckWords, ChromeWords, FailingWords, IssueWords, LinkWords, MenuWords, NoteWords,
-    RemoveWords, ScreenWords, SetupWords, StatusWords, TimeWords, UpdateWords, Words,
+    CheckWords, ChromeWords, EngineWords, FailingWords, IssueWords, LinkWords, MenuWords,
+    NoteWords, OpenStep, RemoveWords, ScheduleWords, ScreenWords, SetupWords, StatusWords,
+    TimeWords, UpdateWords, Words,
 };
 use time::macros::format_description;
 
@@ -31,6 +32,10 @@ pub const WORDS: Words = Words {
         load_failed: |error: &str| format!("The saved language choice could not be read: {error}"),
         settings_folder_unknown: "the settings folder is unknown",
         settings_damaged: "the settings file is damaged",
+        busy: "Wait until the current step ends.",
+        background_stopped: "The background task stopped.",
+        runtime_failed: |error: &str| format!("Cannot start the background runtime: {error}"),
+        operations: &[],
     },
     update: UpdateWords {
         available: |version: &str| format!("open-pact desktop {version} is available"),
@@ -43,6 +48,8 @@ pub const WORDS: Words = Words {
         retry_button: "Try again",
         cli_available: |latest: &str| format!("Command line tool {latest} is available"),
         app_update_brings_cli: ". The app update brings it.",
+        no_usable_version: "The release has no usable version",
+        no_installer: "There is no installer for this system",
     },
     link: LinkWords {
         not_join: "The link is not an open-pact join link.",
@@ -313,8 +320,10 @@ pub const WORDS: Words = Words {
         job_leftover: "Leftover job",
         same_list: "Same list as the company",
         list_differs: "The company list is different",
+        library: &[],
     },
     check: CheckWords {
+        translated: false,
         grace_ended: "Grace ended",
         grace_ends: |left: &str, when: &str| format!("Grace ends {left} ({when})"),
         in_days: |days: i64| format!("in {days} days"),
@@ -388,5 +397,65 @@ pub const WORDS: Words = Words {
         closing_safe: "Closing the window is safe. Reopen it to check saved status.",
         device_code: |code: &str| format!("Device code {code}. Send it to IT."),
         system_wait: "Automatic sending waits for the SYSTEM job. Install the machine client, or remove the other task, as the notice on this screen says. Then press Install job.",
+        loading_title: "Opening open-pact",
+        open_step: |step: OpenStep| match step {
+            OpenStep::Tool => "Checking the command line tool",
+            OpenStep::Gateway => "Checking the gateway and the state of this device",
+            OpenStep::Job => "Moving the scheduled job",
+            OpenStep::Copies => "Looking for other copies of the command line tool",
+        },
+        package_tool_missing: |path: &str| {
+            format!(
+                "The command line tool inside the app is missing: {path}. Install the open-pact package again."
+            )
+        },
+    },
+    engine: EngineWords {
+        copy_is_active: |path: &str| {
+            format!("{path} is the copy that the scheduled job runs, so it is not removed.")
+        },
+        machine_not_removed: "The machine client is managed by an administrator and is not removed here.",
+        removal_done: "Done.",
+        restart_failed: |error: &str| {
+            format!("The restart as administrator was cancelled or did not start: {error}")
+        },
+        job_not_moved: |was: &str, why: &str| {
+            format!(
+                "The scheduled job still runs {was}, not the installed command line tool: {why}"
+            )
+        },
+        terminal_failed: |error: &str, folder: &str| {
+            format!(
+                "The tool is installed, but Terminal setup failed: {error}. Add {folder} to your PATH by hand."
+            )
+        },
+        tool_replaced: |path: &str, version: &str| format!("{path} is now {version}"),
+        system_job_finished: "The administrator process finished. The status shows whether the SYSTEM job is confirmed.",
+        verdicts: &[],
+        not_installed: "the command line tool is not installed yet",
+        accepted: "accepted",
+        opened: |verdict: &str, others: usize| {
+            format!("{verdict}, other copies of the command line tool: {others}")
+        },
+        preview: |company: &str, matches: bool| {
+            format!(
+                "{company}, company key {}",
+                if matches { "matches" } else { "does not match" }
+            )
+        },
+        needs_admin: "needs an administrator; nothing was sent",
+        restarted: "the administrator copy of the app started",
+        denied: |reasons: &str| format!("denied: {reasons}"),
+        changes: |count: usize| format!("{count} changes"),
+        steps_notes: |steps: usize, notes: usize| format!("{steps} steps, {notes} notes"),
+        steps_done_left: |done: usize, left: usize| format!("{done} steps done, {left} left"),
+        failed: |why: &str| format!("failed: {why}"),
+        manifest_changed: "the company changed the manifest; nothing was signed",
+        waits_for_approval: |steps: usize| format!("{steps} steps wait for approval"),
+        unknown: |why: &str| format!("unknown: {why}"),
+    },
+    schedule: ScheduleWords {
+        prefix: "Automatic claims: ",
+        render: None,
     },
 };

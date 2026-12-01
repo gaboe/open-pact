@@ -219,6 +219,50 @@ fn amount(w: &Words, id: &str, number: i64) -> String {
     }
 }
 
+/// A value of a check result, such as "none" or "on", in the words of the language when the table
+/// has a word for it. The English words keep the value as the library wrote it.
+pub fn result_value(w: &Words, id: &str, value: &str) -> String {
+    if !w.check.translated {
+        return value.to_owned();
+    }
+    let label = value_label(id, value, false);
+    let word = translate(w.check.values, &label);
+    if word == label {
+        value.to_owned()
+    } else {
+        word
+    }
+}
+
+/// What a manifest requires of a control, such as "on", "<= 3" or "one of le_5min, le_15min", in
+/// the words of the language. The English words keep the text of the library.
+pub fn requirement_label(w: &Words, id: &str, required: &str) -> String {
+    if !w.check.translated {
+        return required.to_owned();
+    }
+    for (prefix, at_limit) in [("<= ", w.check.at_most), (">= ", w.check.at_least)] {
+        if let Some(number) = required
+            .strip_prefix(prefix)
+            .and_then(|limit| limit.parse::<i64>().ok())
+        {
+            return at_limit(&amount(w, id, number));
+        }
+    }
+    match required.strip_prefix("one of ") {
+        Some(list) => (w.check.one_of)(
+            &list
+                .split(", ")
+                .map(|one| value_text(w, id, one, true).to_lowercase())
+                .collect::<Vec<_>>()
+                .join(", "),
+        ),
+        None => match crate::words::translate_text(w.issue.library, required) {
+            Some(text) => text,
+            None => value_text(w, id, required, true),
+        },
+    }
+}
+
 /// The value label of the manifest, in the words of the language.
 fn value_text(w: &Words, check: &str, value: &str, long: bool) -> String {
     translate(w.check.values, &value_label(check, value, long))

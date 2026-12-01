@@ -728,7 +728,10 @@ mod tests {
         // The runner would fail on a missing program: only the refusal gives this text.
         let runner = crate::Runner::default();
         for active in [&fixture.shim, &fixture.target, &fixture.version] {
-            let error = remove_copy(&runner, &found[0], || Some(active.clone())).unwrap_err();
+            let error = remove_copy(&runner, &crate::words::EN, &found[0], || {
+                Some(active.clone())
+            })
+            .unwrap_err();
             assert!(error.contains("scheduled job runs"), "{error}");
         }
     }

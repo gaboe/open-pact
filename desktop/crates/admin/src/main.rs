@@ -1683,7 +1683,9 @@ impl Render for AppView {
                 &self.update,
                 cx.listener(|this, _, _, cx| {
                     let runner = this.admin.runner.clone();
-                    start_update(&mut this.update, cx, runner, |view| &mut view.update);
+                    start_update(&mut this.update, cx, runner, &runner::words::EN, |view| {
+                        &mut view.update
+                    });
                 }),
             ))
             .child(
@@ -1741,6 +1743,7 @@ fn main() {
         "open-pact admin",
         1360.,
         860.,
+        None,
         runner::lang::Lang::En,
         |_| {},
         move |window, cx| {
@@ -1748,7 +1751,9 @@ fn main() {
                 let mut app = AppView::new(settings.clone().unwrap_or_default(), window, cx);
                 app.load_contexts(window, cx);
                 let runner = app.admin.runner.clone();
-                watch_updates(cx, runner, |view: &mut AppView| &mut view.update);
+                watch_updates(cx, runner, &runner::words::EN, |view: &mut AppView| {
+                    &mut view.update
+                });
                 match settings {
                     Ok(settings) if !settings.context.is_empty() => {
                         app.run(Operation::Setup(settings), window, cx)

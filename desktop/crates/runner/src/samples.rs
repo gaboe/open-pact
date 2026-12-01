@@ -83,7 +83,7 @@ fn base() -> Report {
         }),
         schedule: ScheduleEvidence {
             owner_consented: Some(true),
-            policy: "every 55 min on VPN".into(),
+            policy: "only while vpn.example.test answers at 192.0.2.1:443, every 55 minutes, and at once when a result gets worse or a failing control passes again".into(),
             policy_defined: true,
             job: "OS job not checked".into(),
             job_status: None,
@@ -106,20 +106,20 @@ fn base() -> Report {
         issues: vec![
             issue(
                 Urgency::Action,
-                "Password is 4 characters, 10 needed",
-                "Change it in System Settings › Users & Groups.",
+                "Gateway at 2026-11-16T10:53:00Z: password_min_length = 4, >= 10 required, access ends in 19h",
+                "Ask IT to push a password policy with a minimum length, then run the check again.",
                 None,
-                "Exact deadline unavailable.",
+                "about 2026-11-17T05:53:00Z (gateway said 'access ends in 19h' at 2026-11-16T10:53:00Z)",
             ),
             issue(
                 Urgency::Warning,
-                "Antimalware signatures are 4 days old, 3 allowed",
-                "Install updates in System Settings › General › Software Update.",
+                "Gateway at 2026-11-16T10:53:00Z: antimalware_signature_age_days = 4, <= 3 required, access ends in 19h",
+                "Install security data updates in System Settings > General > Software Update > Automatic Updates.",
                 None,
-                "Exact deadline unavailable.",
+                "about 2026-11-17T05:53:00Z (gateway said 'access ends in 19h' at 2026-11-16T10:53:00Z)",
             ),
         ],
-        limitations: vec!["Local mode makes no network or OS job queries.".into()],
+        limitations: vec!["Local mode makes no network or OS job queries. Approval, manifest agreement, and live VPN state can have changed.".into()],
         update: None,
     }
 }
@@ -135,6 +135,43 @@ pub fn report(verdict: Verdict, issues: usize) -> Report {
 /// Everything in order: no issue, and the gateway agrees.
 pub fn report_good() -> Report {
     report(Verdict::NoKnownProblem, 0)
+}
+
+/// A device with the issues in the form that the command line tool writes them: a gateway finding
+/// with a running grace, one with an ended grace, and a fixed text of the client.
+pub fn report_cli_issues() -> Report {
+    let mut report = online();
+    report.issues = vec![
+        issue(
+            Urgency::Action,
+            "Gateway at 2026-11-16T14:10:35Z: password_min_length = 4, >= 10 required, access ends in 19h",
+            "Ask IT to push a password policy with a minimum length, then run the check again.",
+            Some("open-pact-client check"),
+            "The gateway denied that claim at the recorded time.",
+        ),
+        issue(
+            Urgency::Action,
+            "Gateway at 2026-11-16T14:10:35Z: screen_lock = none, le_5min required, grace 1d ended",
+            "Shorten the time before the screen locks: System Settings > Lock Screen > Start Screen Saver when inactive, Turn display off when inactive, and Require password after screen saver begins or display is turned off. Ask IT for the longest time it allows.",
+            Some("open-pact-client check"),
+            "The gateway denied that claim at the recorded time.",
+        ),
+        issue(
+            Urgency::Action,
+            "Automatic sending is on, but its job needs installation or update.",
+            "Install the job for the signed schedule.",
+            Some("open-pact-client schedule on"),
+            "Before the next automatic claim can run.",
+        ),
+        issue(
+            Urgency::Action,
+            "The last claim response is unconfirmed.",
+            "Refresh with a new check. Keep the log if the failure repeats.",
+            Some("open-pact-client check"),
+            "Unknown; a lost response does not prove rejection.",
+        ),
+    ];
+    report
 }
 
 /// An approved device that has not sent its first claim.
@@ -200,8 +237,9 @@ pub fn report_system_job_not_ours() -> Report {
     report.schedule.job = "a SYSTEM task that is not the machine client's; OS checked now".into();
     report.schedule.job_status = Some(JobStatus::NotOurs);
     report.schedule.machine_client = Some(open_pact_client::machine::MachineState::Current);
-    report.schedule.job_fix =
-        Some("Not changed by open-pact. Remove or fix that task in Task Scheduler.".into());
+    report.schedule.job_fix = Some(
+        "A SYSTEM task \\Example\\Task for this home runs C:\\Fictional\\other.exe, not the machine client at C:\\Program Files\\open-pact-client\\open-pact-client.exe. open-pact does not change it.\nRemove it from an elevated PowerShell prompt:\n& { schtasks.exe /Delete /TN '\\Example\\Task' /F }".into(),
+    );
     report
 }
 
@@ -347,23 +385,21 @@ pub fn preview() -> JoinPreview {
         controls: vec![
             control("disk_encryption", "Disk encryption", "on"),
             control("firewall", "Firewall", "on"),
-            control("screen_lock", "Screen locks after", "5 min or less"),
+            control("screen_lock", "Screen locks after", "one of le_5min"),
+            control("password_min_length", "Password length", ">= 10"),
             control(
-                "password_min_length",
-                "Password length",
-                "10 characters or more",
-            ),
-            control(
-                "antimalware",
+                "antimalware_signature_age_days",
                 "Antimalware signatures",
-                "3 days old or less",
+                "<= 3",
             ),
         ],
         disclosed_metadata: vec![
-            "check results".into(),
-            "client version".into(),
-            "OS".into(),
-            "a pseudonym for this device".into(),
+            "manifest_hash".into(),
+            "device_pseudonym".into(),
+            "nonce".into(),
+            "time".into(),
+            "client_version".into(),
+            "os".into(),
         ],
         schedule: Some(schedule),
         plan,

@@ -1,7 +1,7 @@
 //! Plain-words wording for CLI and gateway JSON. No UI code lives here.
 
 use crate::admin::FailingControl;
-use crate::words::Words;
+use crate::words::{Words, library_text};
 use crate::zone;
 use open_pact_core::timestamp::parse_rfc3339;
 use serde_json::Value;
@@ -217,7 +217,10 @@ pub fn job_text(w: &Words, raw: &str) -> String {
             "installed and current" => words.job_installed.into(),
             "not installed" => words.job_not_installed.into(),
             "leftover job or saved state" => words.job_leftover.into(),
-            _ => humanize(raw),
+            _ => match library_text(w, raw) {
+                text if text != raw => text,
+                _ => humanize(raw),
+            },
         }
     }
 }

@@ -129,7 +129,8 @@ pub fn row(key: impl IntoElement, value: impl IntoElement) -> Div {
         .border_b_1()
         .border_color(rgb(RULE_2))
         .child(key)
-        .child(div().text_color(rgb(INK_2)).child(value))
+        // The value may be narrower than its text, so that a long path wraps inside the window.
+        .child(div().min_w_0().text_color(rgb(INK_2)).child(value))
 }
 
 pub fn hash_chip(hash: &str) -> Div {
@@ -233,6 +234,7 @@ pub fn update_banner(
 pub fn watch_updates<V: 'static>(
     cx: &mut Context<V>,
     runner: crate::Runner,
+    words: &'static Words,
     state: fn(&mut V) -> &mut UpdateState,
 ) {
     let disabled = std::env::var("OPEN_PACT_NO_UPDATE_CHECK").ok();
@@ -244,7 +246,7 @@ pub fn watch_updates<V: 'static>(
             let runner = runner.with_timeout(Duration::from_secs(10));
             let found = cx
                 .background_executor()
-                .spawn(async move { update::check(&runner).ok().flatten() })
+                .spawn(async move { update::check(&runner, words).ok().flatten() })
                 .await;
             let alive = this.update(cx, |view, cx| {
                 let slot = state(view);
@@ -267,6 +269,7 @@ pub fn start_update<V: 'static>(
     current: &mut UpdateState,
     cx: &mut Context<V>,
     runner: crate::Runner,
+    words: &'static Words,
     state: fn(&mut V) -> &mut UpdateState,
 ) {
     let Some(version) = current.startable().map(str::to_owned) else {
@@ -292,7 +295,7 @@ pub fn start_update<V: 'static>(
                     &wanted,
                     kind,
                 )
-                .ok_or("There is no installer for this system")?;
+                .ok_or_else(|| words.update.no_installer.to_owned())?;
                 update::run(&runner, &call)
             })
             .await;
@@ -501,12 +504,9 @@ pub fn operations(w: &Words, log: &crate::engine::OperationLog, runner: &crate::
                         .flex()
                         .gap_2()
                         .child(div().flex_none().text_color(rgb(TERM_DIM)).child(entry.at))
-                        .child(
-                            div()
-                                .min_w_0()
-                                .text_color(rgb(0x8fb4f0))
-                                .child(entry.operation),
-                        ),
+                        .child(div().min_w_0().text_color(rgb(0x8fb4f0)).child(
+                            crate::words::translate(w.chrome.operations, &entry.operation),
+                        )),
                 )
                 .child(div().pl_6().text_color(rgb(color)).child(text)),
         );
@@ -704,6 +704,7 @@ pub fn launch<V: Render + 'static>(
     name: &'static str,
     width: f32,
     height: f32,
+    min_size: Option<(f32, f32)>,
     lang: Lang,
     open_urls: impl FnMut(Vec<String>) + 'static,
     create: impl FnOnce(&mut Window, &mut App) -> Entity<V> + 'static,
@@ -727,6 +728,7 @@ pub fn launch<V: Render + 'static>(
                     title: Some(name.into()),
                     ..Default::default()
                 }),
+                window_min_size: min_size.map(|(width, height)| size(px(width), px(height))),
                 ..Default::default()
             },
             |window, cx| {

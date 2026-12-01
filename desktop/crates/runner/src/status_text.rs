@@ -2,7 +2,7 @@
 
 use crate::rejection::time_left;
 use crate::text::{Headline, Tone, humanize, readable_local};
-use crate::words::Words;
+use crate::words::{Words, library_text, translate};
 use crate::zone;
 use open_pact_client::ControlReport;
 use open_pact_client::JobStatus;
@@ -61,8 +61,8 @@ pub fn headline(status: &Report, w: &Words) -> Headline {
             detail: status
                 .issues
                 .first()
-                .and_then(|issue| issue.fix.clone())
-                .unwrap_or_else(|| words.keep_checkpoint.into()),
+                .and_then(|issue| issue.fix.as_deref())
+                .map_or_else(|| words.keep_checkpoint.into(), |fix| library_text(w, fix)),
         },
         Verdict::Unknown => Headline {
             tone: Tone::Idle,
@@ -233,9 +233,13 @@ fn finding_title(w: &Words, finding: &Finding) -> String {
     }
     let required = match finding.required {
         "le_5min" => words.five_minutes_or_less.to_owned(),
+        other if w.check.translated => {
+            crate::rejection::requirement_label(w, finding.id, other).to_lowercase()
+        }
         other => other.replace('_', " "),
     };
-    (words.finding)(&name, finding.value, &required)
+    let value = crate::rejection::result_value(w, finding.id, finding.value);
+    (words.finding)(&name, &value, &required)
 }
 
 /// The words for one action item. The raw CLI text stays in the command log. The message names
@@ -250,6 +254,7 @@ pub fn issue_view(
 ) -> IssueView {
     let words = &w.issue;
     let action = issue_action(issue);
+    let fix = || issue.fix.as_deref().map(|fix| library_text(w, fix));
     let when = |time: OffsetDateTime| (w.time.short_date_time)(zone(time)).unwrap_or_default();
     let raw = || {
         let message = issue.message.as_str();
@@ -258,9 +263,9 @@ pub fn issue_view(
             .and_then(|rest| rest.split_once(": "))
             .map_or(message, |(_, text)| text);
         IssueView {
-            title: title.to_owned(),
-            fix: issue.fix.clone(),
-            note: deadline_text(issue),
+            title: library_text(w, title),
+            fix: fix(),
+            note: deadline_text(issue).map(|note| library_text(w, &note)),
             action,
         }
     };
@@ -295,7 +300,7 @@ pub fn issue_view(
     };
     IssueView {
         title,
-        fix: issue.fix.clone(),
+        fix: fix(),
         note,
         action,
     }
@@ -321,17 +326,39 @@ pub fn issue_view_local(
     )
 }
 
-/// The title, value and verdict of one control of a claim. A control the manifest does not require
-/// here has no verdict and reads as fine.
-pub fn result_control(control: &ControlReport) -> (String, String, bool) {
-    let value = match &control.value {
-        ControlValue::Null => String::new(),
-        other => other.to_string(),
-    };
-    (humanize(&control.id), value, control.ok.unwrap_or(true))
+/// The name of a control in the words of the language: the name of the built-in catalog when the
+/// table has its text, else the id made readable. The English words keep the readable id.
+pub fn control_label(w: &Words, id: &str) -> String {
+    crate::manifest::builtin(id)
+        .map(|known| translate(w.check.names, known.name))
+        .filter(|name| name != known_name(id))
+        .unwrap_or_else(|| humanize(id))
 }
 
-/// The verdict of a status in a few words, for the operation log.
+fn known_name(id: &str) -> &'static str {
+    crate::manifest::builtin(id).map_or("", |known| known.name)
+}
+
+/// The title, value and verdict of one control of a claim. A control the manifest does not require
+/// here has no verdict and reads as fine.
+pub fn result_control(w: &Words, control: &ControlReport) -> (String, String, bool) {
+    let value = match &control.value {
+        ControlValue::Null => String::new(),
+        other => crate::rejection::result_value(w, &control.id, &other.to_string()),
+    };
+    (
+        control_label(w, &control.id),
+        value,
+        control.ok.unwrap_or(true),
+    )
+}
+
+/// The verdict of a status in the words of the language, for the operation log.
+pub fn verdict_text(w: &Words, verdict: Verdict) -> String {
+    translate(w.engine.verdicts, verdict_word(verdict))
+}
+
+/// The verdict of a status in a few words, in English.
 pub fn verdict_word(verdict: Verdict) -> &'static str {
     match verdict {
         Verdict::NoKnownProblem => "no known problem",
@@ -725,14 +752,16 @@ mod tests {
 
     #[test]
     fn an_issue_without_an_exact_deadline_has_no_deadline_note() {
-        let shown = report(Verdict::ActionNeeded, 1);
+        let mut shown = report(Verdict::ActionNeeded, 1);
+        assert!(deadline_text(&shown.issues[0]).is_some());
+        shown.issues[0].deadline = "Exact deadline unavailable.".into();
         assert_eq!(deadline_text(&shown.issues[0]), None);
     }
 
     #[test]
     fn control_results_read_plainly() {
         let check = samples::denied_check();
-        let (title, value, ok) = result_control(&check.controls[0]);
+        let (title, value, ok) = result_control(&EN, &check.controls[0]);
         assert_eq!(
             (title.as_str(), value.as_str(), ok),
             ("Password min length", "4", false)
@@ -743,9 +772,138 @@ mod tests {
             ok: None,
         };
         assert_eq!(
-            result_control(&unrequired),
+            result_control(&EN, &unrequired),
             ("Disk encryption".into(), "on".into(), true)
         );
+    }
+
+    #[test]
+    fn a_czech_status_with_a_password_and_a_screen_lock_issue_reads_in_czech() {
+        let report = samples::report_cli_issues();
+        let now = Some("2026-11-16T15:00:00Z");
+        let sent = report
+            .last_claim
+            .as_ref()
+            .and_then(|claim| claim.sent_at.as_deref());
+        let views: Vec<_> = report
+            .issues
+            .iter()
+            .map(|issue| issue_view_local(&CS, issue, sent, now))
+            .collect();
+        // The finding of the gateway: the name, the measured value and the limit, and the time left.
+        assert_eq!(
+            views[0].title,
+            "Pravidla hesla povolují délku 4, potřeba alespoň 10"
+        );
+        assert_eq!(
+            views[0].fix.as_deref(),
+            Some(
+                "Požádejte IT, aby nasadilo pravidla hesla s minimální délkou, a pak spusťte kontrolu znovu."
+            )
+        );
+        assert_eq!(
+            views[0].note.as_deref(),
+            Some("Přístup skončí za 18 h (17. 11. 10:10), pokud se nenapraví")
+        );
+        // The screen lock: the fix of the library in Czech, the rule in Czech.
+        assert!(
+            views[1].title.starts_with("Zámek obrazovky"),
+            "{}",
+            views[1].title
+        );
+        assert!(
+            views[1].title.ends_with("musí být 5 minut nebo méně"),
+            "{}",
+            views[1].title
+        );
+        assert!(
+            views[1]
+                .fix
+                .as_deref()
+                .is_some_and(|fix| fix.starts_with("Zkraťte dobu do zamknutí obrazovky")),
+            "{:?}",
+            views[1].fix
+        );
+        // The fixed texts of the client: message, fix and deadline.
+        assert_eq!(
+            views[2].title,
+            "Automatické odesílání je zapnuté, ale jeho úloha vyžaduje instalaci nebo aktualizaci."
+        );
+        assert_eq!(
+            views[2].fix.as_deref(),
+            Some("Nainstalujte úlohu pro podepsaný plán.")
+        );
+        assert_eq!(
+            views[2].note.as_deref(),
+            Some("Dříve, než proběhne další automatická kontrola.")
+        );
+        assert_eq!(
+            views[3].title,
+            "Odpověď na poslední kontrolu není potvrzena."
+        );
+        // The English words keep the text of the library as it was.
+        let english = issue_view_local(&EN, &report.issues[2], sent, now);
+        assert_eq!(english.title, report.issues[2].message);
+        assert_eq!(english.fix, report.issues[2].fix);
+        assert_eq!(
+            english.note.as_deref(),
+            Some(report.issues[2].deadline.as_str())
+        );
+    }
+
+    #[test]
+    fn the_czech_headline_of_an_alarm_words_the_fix_of_the_first_issue() {
+        let mut report = samples::report(Verdict::Alarm, 1);
+        report.issues[0].fix = Some("Keep the last checkpoint and tell IT.".into());
+        assert_eq!(
+            headline(&report, &CS).detail,
+            "Ponechte poslední kontrolní bod a řekněte to IT."
+        );
+        assert_eq!(
+            headline(&report, &EN).detail,
+            "Keep the last checkpoint and tell IT."
+        );
+    }
+
+    #[test]
+    fn czech_control_results_use_the_catalog_names_and_unknown_ids_stay_readable() {
+        let check = samples::denied_check();
+        let (title, value, ok) = result_control(&CS, &check.controls[0]);
+        assert_eq!(
+            (title.as_str(), value.as_str(), ok),
+            ("Pravidla hesla", "4", false)
+        );
+        // A control that the catalog does not know keeps its readable id in both languages.
+        let future = ControlReport {
+            id: "future_rule".into(),
+            value: ControlValue::Text("on".into()),
+            ok: None,
+        };
+        assert_eq!(result_control(&CS, &future).0, "Future rule");
+        assert_eq!(result_control(&EN, &future).0, "Future rule");
+    }
+
+    #[test]
+    fn the_value_none_of_a_check_reads_as_a_czech_word_and_the_requirement_reads_in_czech() {
+        use crate::rejection::{requirement_label, result_value};
+        assert_eq!(result_value(&CS, "full_disk_encryption", "none"), "Žádná");
+        assert_eq!(result_value(&EN, "full_disk_encryption", "none"), "none");
+        assert_eq!(
+            result_value(&CS, "screen_lock", "none"),
+            "Nikdy se nezamyká"
+        );
+        let none = ControlReport {
+            id: "full_disk_encryption".into(),
+            value: ControlValue::Text("none".into()),
+            ok: Some(false),
+        };
+        assert_eq!(result_control(&CS, &none).1, "Žádná");
+        assert_eq!(result_control(&EN, &none).1, "none");
+        assert_eq!(
+            requirement_label(&CS, "full_disk_encryption", "on"),
+            "Zapnuto"
+        );
+        assert_eq!(requirement_label(&EN, "full_disk_encryption", "on"), "on");
     }
 
     #[test]

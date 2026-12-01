@@ -277,10 +277,11 @@ impl UpdateState {
 }
 
 /// The newer version GitHub lists, when there is one.
-pub fn check(runner: &Runner) -> Result<Option<String>, String> {
+pub fn check(runner: &Runner, w: &Words) -> Result<Option<String>, String> {
     let call = check_invocation(Platform::current());
     let log = runner.run(std::path::Path::new(&call.program), &call.args)?;
-    let latest = latest_version(&log.stdout).ok_or("The release has no usable version")?;
+    let latest =
+        latest_version(&log.stdout).ok_or_else(|| w.update.no_usable_version.to_owned())?;
     Ok(newer(&latest, CURRENT).then_some(latest))
 }
 

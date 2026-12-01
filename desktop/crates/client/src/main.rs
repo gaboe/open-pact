@@ -17,13 +17,14 @@ use runner::{
     Runner,
     client::{self, RemovalNote},
     desktop::*,
-    engine::{self, Engine, Opened, Reply, owns_progress},
+    engine::{self, Engine, Opened, Progress, Reply, owns_progress},
     lang::{self, Lang},
     ownership::{self, OtherCopy},
+    rejection::{requirement_label, result_value},
     status_text::*,
     text::*,
     update::{self, Platform, UpdateState},
-    words::Words,
+    words::{OpenStep, Words, library_text, policy_text},
 };
 use std::{
     path::PathBuf,
@@ -34,8 +35,17 @@ use std::{
 /// The app name in the window title, the menus and the launch.
 const APP_NAME: &str = "open-pact";
 
+/// The narrowest and the shortest the window can be made. Every screen wraps its text inside it.
+const MIN_WIDTH: f32 = 420.;
+const MIN_HEIGHT: f32 = 420.;
+/// Below this width a row puts its value under its label.
+const NARROW_WIDTH: f32 = 480.;
+
 #[derive(Clone)]
 enum Screen {
+    /// The first screen: the app reads what this computer has, and says which step it is on.
+    Loading,
+    /// The command line tool is not installed: the owner installs it first.
     Install,
     Invitation,
     /// The preview, and the invitation it was made from. "Sign and join" signs that invitation,
@@ -234,64 +244,41 @@ async fn remove_everything(
 }
 
 impl Outcome {
-    /// The result column of the operation log.
-    fn summary(&self) -> String {
-        let opened = |opened: &Opened| {
-            format!(
-                "{}, other copies of the command line tool: {}",
-                verdict_word(opened.status.verdict),
-                ownership::other_count(&opened.others)
-            )
-        };
+    /// The result column of the operation log, in the words of the language.
+    fn summary(&self, w: &Words) -> String {
+        let e = &w.engine;
+        let first = |text: &str| text.lines().next().unwrap_or_default().to_owned();
         match self {
-            Self::Opened(None) => "the command line tool is not installed yet".into(),
-            Self::Opened(Some(found)) | Self::Installed(found) => opened(found),
-            Self::Preview(preview, _) => format!(
-                "{}, company key {}",
-                preview.company.name,
-                if preview.company.matches_invitation {
-                    "matches"
-                } else {
-                    "does not match"
-                }
+            Self::Opened(None) => e.not_installed.into(),
+            Self::Opened(Some(found)) | Self::Installed(found) => (e.opened)(
+                &verdict_text(w, found.status.verdict),
+                ownership::other_count(&found.others),
             ),
+            Self::Preview(preview, _) => {
+                (e.preview)(&preview.company.name, preview.company.matches_invitation)
+            }
             Self::Status(status) | Self::Scheduled(status, _) | Self::Joined(status, _) => {
-                verdict_word(status.verdict).into()
+                verdict_text(w, status.verdict)
             }
-            Self::NeedsElevation => "needs an administrator; nothing was sent".into(),
-            Self::Restarted => "the administrator copy of the app started".into(),
-            Self::Check(check, _) if check.accepted => "accepted".into(),
-            Self::Check(check, _) => format!("denied: {}", check.reasons.join("; ")),
-            Self::Changes(changes) => format!("{} changes", changes.changes.len()),
-            Self::Removed(output, _) => output.lines().next().unwrap_or_default().to_owned(),
-            Self::UninstallPreview(plan, notes) => {
-                format!("{} steps, {} notes", plan.steps.len(), notes.len())
+            Self::NeedsElevation => e.needs_admin.into(),
+            Self::Restarted => e.restarted.into(),
+            Self::Check(check, _) if check.accepted => e.accepted.into(),
+            Self::Check(check, _) => (e.denied)(&check.reasons.join("; ")),
+            Self::Changes(changes) => (e.changes)(changes.changes.len()),
+            Self::Removed(output, _) => first(output),
+            Self::UninstallPreview(plan, notes) => (e.steps_notes)(plan.steps.len(), notes.len()),
+            Self::Uninstalled(removed) => {
+                (e.steps_done_left)(removed.done.len(), removed.left.len())
             }
-            Self::Uninstalled(removed) => format!(
-                "{} steps done, {} left",
-                removed.done.len(),
-                removed.left.len()
-            ),
             Self::UninstallFailed(error, ..) | Self::UninstallLost(error) => {
-                format!("failed: {}", error.lines().next().unwrap_or_default())
+                (e.failed)(&first(error))
             }
-            Self::ManifestChanged(..) => {
-                "the company changed the manifest; nothing was signed".into()
+            Self::ManifestChanged(..) => e.manifest_changed.into(),
+            Self::ApprovalNeeded(approved) => (e.waits_for_approval)(approved.steps.len()),
+            Self::Unreadable(unreadable) => {
+                (e.unknown)(unreadable.text(w).lines().last().unwrap_or_default())
             }
-            Self::ApprovalNeeded(approved) => {
-                format!("{} steps wait for approval", approved.steps.len())
-            }
-            Self::Unreadable(unreadable) => format!(
-                "unknown: {}",
-                unreadable
-                    .text(Lang::En.words())
-                    .lines()
-                    .last()
-                    .unwrap_or_default()
-            ),
-            Self::JoinFailed(_, why) => {
-                format!("failed: {}", why.lines().next().unwrap_or_default())
-            }
+            Self::JoinFailed(_, why) => (e.failed)(&first(why)),
         }
     }
 }
@@ -309,7 +296,7 @@ enum Reason {
 impl Reason {
     fn text(&self, w: &Words) -> String {
         match self {
-            Reason::Failed(why) => why.clone(),
+            Reason::Failed(why) => library_text(w, why),
             Reason::Changed => w.link.changed_while_read.to_owned(),
         }
     }
@@ -343,11 +330,11 @@ impl Unreadable {
     fn text(&self, w: &Words) -> String {
         let state = self.state.as_ref().map(|state| match state {
             ReadState::Read(reason) => (w.link.unreadable)(&reason.text(w)),
-            ReadState::Status(error) => error.clone(),
+            ReadState::Status(error) => library_text(w, error),
         });
         self.join_failure
             .iter()
-            .cloned()
+            .map(|failure| library_text(w, failure))
             .chain(state)
             .collect::<Vec<_>>()
             .join("\n")
@@ -380,15 +367,39 @@ enum Notice {
     Text(String),
     Link(LinkNotice),
     Unreadable(Unreadable),
+    /// A button was pressed while a step still runs.
+    Busy,
+    /// The command line tool inside the package app is missing. The path is the one that the app
+    /// looked at.
+    PackageToolMissing(String),
 }
 
 impl Notice {
     fn text(&self, w: &Words) -> String {
         match self {
-            Notice::Text(text) => text.clone(),
+            Notice::Busy => w.chrome.busy.to_owned(),
+            Notice::PackageToolMissing(path) => (w.screen.package_tool_missing)(path),
+            Notice::Text(text) => library_text(w, text),
             Notice::Link(link) => link.text(w),
             Notice::Unreadable(unreadable) => unreadable.text(w),
         }
+    }
+}
+
+/// What the window does when the open finds no command line tool to run.
+#[derive(Debug, PartialEq, Eq)]
+enum MissingTool {
+    /// Ask the owner to install the bundled copy.
+    Install,
+    /// The package app has no tool inside it. Installing a second copy would not repair the app.
+    PackageBroken,
+}
+
+fn screen_without_tool(package: bool) -> MissingTool {
+    if package {
+        MissingTool::PackageBroken
+    } else {
+        MissingTool::Install
     }
 }
 
@@ -446,6 +457,13 @@ struct AppView {
     old_copy: Option<PathBuf>,
     /// The client uninstall has a step to do here. The invitation screen offers the removal then.
     removable: bool,
+    /// The app runs from the macOS package. The package owns its command line tool, so the app
+    /// never asks to install it.
+    package: bool,
+    /// The step of the start that runs now, for the loading screen.
+    open_step: Arc<Mutex<Option<OpenStep>>>,
+    /// The window is too narrow for a label and its value side by side. The last draw sets it.
+    narrow: bool,
 }
 
 impl AppView {
@@ -488,6 +506,9 @@ impl AppView {
             language_load: None,
             old_copy: None,
             removable: false,
+            package: false,
+            open_step: Arc::new(Mutex::new(None)),
+            narrow: false,
         }
     }
 
@@ -522,8 +543,17 @@ impl AppView {
 
     /// Sends one operation to the runtime. The step events of the call go to `steps`, which the
     /// window reads while the call runs.
-    fn start_call(&self, operation: Operation, steps: Arc<Mutex<Vec<JoinStep>>>) -> Reply<Outcome> {
-        let engine = self.engine.clone();
+    fn start_call(
+        &self,
+        operation: Operation,
+        steps: Arc<Mutex<Vec<JoinStep>>>,
+        open_step: Arc<Mutex<Option<OpenStep>>>,
+    ) -> Reply<Outcome> {
+        let words = self.lang.words();
+        let engine = self.engine.with_words(words);
+        let progress: Progress = Arc::new(move |step| {
+            *open_step.lock().unwrap_or_else(|e| e.into_inner()) = Some(step);
+        });
         let runner = self.runner.clone();
         let bundled = self.bundled.clone();
         let installed = self.installed.clone();
@@ -535,15 +565,23 @@ impl AppView {
         let system_route = self.system_route;
         match operation {
             Operation::Open => engine.call("Open", Outcome::summary, async move {
-                engine::open(runner, log, bundled, installed)
+                engine::open(runner, log, words, bundled, installed, progress)
                     .await
                     .map(Outcome::Opened)
             }),
             Operation::Install(also_terminal) => {
                 engine.call("Install", Outcome::summary, async move {
-                    engine::install(runner, log, bundled, installed, also_terminal)
-                        .await
-                        .map(Outcome::Installed)
+                    engine::install(
+                        runner,
+                        log,
+                        words,
+                        bundled,
+                        installed,
+                        also_terminal,
+                        progress,
+                    )
+                    .await
+                    .map(Outcome::Installed)
                 })
             }
             Operation::Preview(invitation) => {
@@ -598,7 +636,7 @@ impl AppView {
                 engine.call("Restart as administrator", Outcome::summary, async move {
                     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
                     engine::blocking(move || {
-                        engine::restart_elevated(&runner, &exe, link.as_deref())
+                        engine::restart_elevated(&runner, words, &exe, link.as_deref())
                     })
                     .await?;
                     Ok(Outcome::Restarted)
@@ -643,8 +681,10 @@ impl AppView {
                     let session = engine::session(&installed)?;
                     if enabled && cfg!(windows) && system_route {
                         let home = session.home().to_path_buf();
-                        engine::blocking(move || engine::install_system_job(&runner, &log, &home))
-                            .await?;
+                        engine::blocking(move || {
+                            engine::install_system_job(&runner, &log, words, &home)
+                        })
+                        .await?;
                     } else {
                         session
                             .schedule(enabled)
@@ -700,7 +740,7 @@ impl AppView {
                     let (run, target, home) = (runner.clone(), copy, installed.clone());
                     // The live receipt decides what the job runs now, not what the window saw at open.
                     let output = engine::blocking(move || {
-                        engine::remove_copy(&run, &target, || engine::live_active(&home))
+                        engine::remove_copy(&run, words, &target, || engine::live_active(&home))
                     })
                     .await?;
                     let others = engine::blocking(move || {
@@ -715,6 +755,9 @@ impl AppView {
 
     fn run(&mut self, operation: Operation, cx: &mut Context<Self>) {
         if self.busy {
+            // A click that arrives during a step is not lost without a word.
+            self.error = Some(Notice::Busy);
+            cx.notify();
             return;
         }
         if matches!(operation, Operation::Schedule(true)) && self.enable_blocked {
@@ -728,12 +771,16 @@ impl AppView {
         self.error = None;
         self.removal_output = None;
         self.steps.clear();
+        *self.open_step.lock().unwrap_or_else(|e| e.into_inner()) = None;
         if matches!(operation, Operation::Join(..)) {
             self.screen = Screen::Joining(Vec::new());
         }
         let progress = Arc::new(Mutex::new(Vec::<JoinStep>::new()));
         let incoming = progress.clone();
+        let open_step = self.open_step.clone();
+        let seen_step = self.open_step.clone();
         cx.spawn(async move |this, cx| {
+            let mut seen = None;
             loop {
                 cx.background_executor()
                     .timer(Duration::from_millis(100))
@@ -741,6 +788,11 @@ impl AppView {
                 let Ok(keep_running) = this.update(cx, |this, cx| {
                     if !owns_progress(this.operation, mine, this.busy) {
                         return false;
+                    }
+                    let step = *seen_step.lock().unwrap_or_else(|e| e.into_inner());
+                    if step != seen {
+                        seen = step;
+                        cx.notify();
                     }
                     let steps = incoming.lock().unwrap_or_else(|e| e.into_inner()).clone();
                     if steps != this.steps {
@@ -760,11 +812,15 @@ impl AppView {
             }
         })
         .detach();
-        let reply = self.start_call(operation, progress);
+        let reply = self.start_call(operation, progress, open_step);
         cx.spawn(async move |this, cx| {
             let result = reply.await;
             let _ = this.update(cx, |this, cx| {
                 this.busy = false;
+                // The note of a click during the step has done its work.
+                if this.error == Some(Notice::Busy) {
+                    this.error = None;
+                }
                 this.finish(result, cx);
                 cx.notify();
             });
@@ -775,7 +831,16 @@ impl AppView {
 
     fn finish(&mut self, result: Result<Outcome, String>, cx: &mut Context<Self>) {
         match result {
-            Ok(Outcome::Opened(None)) => self.screen = Screen::Install,
+            Ok(Outcome::Opened(None)) => match screen_without_tool(self.package) {
+                MissingTool::Install => self.screen = Screen::Install,
+                // The package owns the tool inside the app. A copy in the user's folder would
+                // not be the one that the package upgrades, so the window offers no install.
+                MissingTool::PackageBroken => {
+                    self.error = Some(Notice::PackageToolMissing(
+                        self.installed.display().to_string(),
+                    ));
+                }
+            },
             // An install goes on like an open: a device with join steps still open resumes them.
             Ok(Outcome::Opened(Some(opened))) | Ok(Outcome::Installed(opened)) => {
                 let resume = opened.resume_join();
@@ -1041,6 +1106,28 @@ impl AppView {
     fn content(&mut self, cx: &mut Context<Self>) -> Div {
         let w = self.lang.words();
         match self.screen.clone() {
+            Screen::Loading => {
+                let step = *self.open_step.lock().unwrap_or_else(|e| e.into_inner());
+                let working = if self.busy {
+                    step.map_or(w.chrome.working, |step| (w.screen.open_step)(step))
+                } else {
+                    ""
+                };
+                column()
+                    .child(title(w.screen.loading_title))
+                    .when(self.busy, |view| view.child(note(working)))
+                    // An open that ended without a screen leaves this one. The error line says
+                    // why, and the owner can run the open again.
+                    .when(!self.busy, |view| {
+                        view.child(actions().child(self.button(
+                            "open-again",
+                            w.update.retry_button,
+                            |_, _| Operation::Open,
+                            true,
+                            cx,
+                        )))
+                    })
+            }
             Screen::Install => {
                 let version = self
                     .runner
@@ -1049,11 +1136,8 @@ impl AppView {
                     .find(|entry| entry.args == ["--version"])
                     .map(|entry| entry.stdout.trim().to_owned())
                     .unwrap_or_else(|| w.screen.bundled_tool.into());
-                let location = if cfg!(windows) {
-                    "%LOCALAPPDATA%\\open-pact\\open-pact-client.exe"
-                } else {
-                    "~/.local/bin/open-pact-client"
-                };
+                // The place that the install writes to, not a guess: the runner decided it.
+                let location = self.installed.display().to_string();
                 column()
                     .child(title(w.screen.install_title))
                     .child(div().text_color(rgb(INK_2)).child(w.screen.install_intro))
@@ -1160,7 +1244,15 @@ impl AppView {
                 let shown = if self.all_controls { usize::MAX } else { 5 };
                 let mut checks = table();
                 for control in preview.controls.iter().take(shown) {
-                    checks = checks.child(row(control.title.clone(), control.requirement.clone()));
+                    let (name, requirement) = if w.check.translated {
+                        (
+                            control_label(w, &control.id),
+                            requirement_label(w, &control.id, &control.requirement),
+                        )
+                    } else {
+                        (control.title.clone(), control.requirement.clone())
+                    };
+                    checks = checks.child(row(name, requirement));
                 }
                 if preview.controls.len() > 5 && !self.all_controls {
                     checks = checks.child(row(
@@ -1212,13 +1304,22 @@ impl AppView {
                     )
                     .child(checks)
                     .child(note((w.screen.sent_to_company)(
-                        &preview.disclosed_metadata.join(", "),
+                        &preview
+                            .disclosed_metadata
+                            .iter()
+                            .map(|name| library_text(w, name))
+                            .collect::<Vec<_>>()
+                            .join(", "),
                     )));
-                let lines: Vec<String> = preview.plan.iter().map(ToString::to_string).collect();
+                let lines: Vec<String> = preview
+                    .plan
+                    .iter()
+                    .map(|action| library_text(w, &action.to_string()))
+                    .collect();
                 let manifest = preview.manifest_hash.clone();
                 view.child(plan_list(w.setup.plan_heading, lines))
                     .child(note(match &preview.schedule {
-                        Some(schedule) => (w.setup.schedule_note)(&schedule_text(schedule)),
+                        Some(schedule) => (w.setup.schedule_note)(&schedule_text(w, schedule)),
                         None => w.setup.no_schedule.to_owned(),
                     }))
                     .child(
@@ -1497,6 +1598,8 @@ impl AppView {
                                     .justify_between()
                                     .gap_4()
                                     .py(px(9.))
+                                    // A narrow window puts the policy under its label.
+                                    .when(self.narrow, |row| row.flex_col().items_stretch().gap_1())
                                     .border_b_1()
                                     .border_color(rgb(RULE_2))
                                     .child(
@@ -1516,7 +1619,7 @@ impl AppView {
                                                     .min_w_0()
                                                     .text_right()
                                                     .text_color(rgb(INK_2))
-                                                    .child(status.schedule.policy.clone()),
+                                                    .child(policy_text(w, &status.schedule.policy)),
                                             )
                                             .child(
                                                 div().flex_none().child(
@@ -1554,6 +1657,8 @@ impl AppView {
                                     .flex()
                                     .items_center()
                                     .gap_3()
+                                    // A narrow window puts the button under the state.
+                                    .when(self.narrow, |value| value.flex_col().items_end().gap_1())
                                     .child(job_text(w, &raw))
                                     .when(install_button_shown(&status.schedule, &raw), |value| {
                                         value.child(
@@ -1574,7 +1679,7 @@ impl AppView {
                             .children(
                                 schedule_fix_rows(w, &status.schedule, &status.issues)
                                     .into_iter()
-                                    .map(|(label, text)| row(label, text.to_owned())),
+                                    .map(|(label, text)| row(label, library_text(w, text))),
                             )
                             .child(row(
                                 w.status.what_is_checked,
@@ -1601,7 +1706,7 @@ impl AppView {
                     let mut every = table();
                     if let Some(check) = last_check {
                         for control in &check.controls {
-                            let (name, value, ok) = result_control(control);
+                            let (name, value, ok) = result_control(w, control);
                             every = every.child(row(
                                 name,
                                 div()
@@ -1611,12 +1716,15 @@ impl AppView {
                         }
                     } else if let Some(claim) = status.last_claim.as_ref() {
                         for (id, value) in &claim.results {
-                            every = every.child(row(humanize(id), value.to_string()));
+                            every = every.child(row(
+                                control_label(w, id),
+                                result_value(w, id, &value.to_string()),
+                            ));
                         }
                     }
                     view = view.child(every);
                     for limitation in &status.limitations {
-                        view = view.child(note(limitation.clone()));
+                        view = view.child(note(library_text(w, limitation)));
                     }
                 }
                 view.child(
@@ -1660,7 +1768,11 @@ impl AppView {
             }
             Screen::Uninstall(view) => {
                 let (plan, app_notes) = (&view.0, &view.1);
-                let steps: Vec<String> = plan.steps.iter().map(ToString::to_string).collect();
+                let steps: Vec<String> = plan
+                    .steps
+                    .iter()
+                    .map(|step| library_text(w, &step.to_string()))
+                    .collect();
                 let notes: Vec<String> = library_notes(plan.notes())
                     .chain(app_notes.iter().cloned())
                     .map(|note| note.text(w))
@@ -1704,7 +1816,7 @@ impl AppView {
                 .child(
                     div()
                         .text_color(rgb(INK_2))
-                        .child((w.remove.lost_body)(&error)),
+                        .child((w.remove.lost_body)(&library_text(w, &error))),
                 )
                 .child(
                     actions()
@@ -1726,9 +1838,23 @@ impl AppView {
             Screen::Removed(removed) => column()
                 .gap(px(14.))
                 .child(title(removed_title(&removed, w)))
-                .child(plan_list(w.remove.done_heading, removed.done))
+                .child(plan_list(
+                    w.remove.done_heading,
+                    removed
+                        .done
+                        .iter()
+                        .map(|step| library_text(w, step))
+                        .collect(),
+                ))
                 .when(!removed.left.is_empty(), |view| {
-                    view.child(plan_list(w.remove.left_heading, removed.left))
+                    view.child(plan_list(
+                        w.remove.left_heading,
+                        removed
+                            .left
+                            .iter()
+                            .map(|step| library_text(w, step))
+                            .collect(),
+                    ))
                 })
                 .children(removed.notes.iter().map(|removal| note(removal.text(w))))
                 .child(
@@ -1742,7 +1868,14 @@ impl AppView {
                 .gap(px(14.))
                 .child(title(w.setup.approve_title))
                 .child(div().text_color(rgb(INK_2)).child(w.setup.approve_body))
-                .child(plan_list(w.setup.approve_heading, approved.steps.clone()))
+                .child(plan_list(
+                    w.setup.approve_heading,
+                    approved
+                        .steps
+                        .iter()
+                        .map(|step| library_text(w, step))
+                        .collect(),
+                ))
                 .child(
                     actions()
                         .child(self.button(
@@ -1911,7 +2044,7 @@ fn rejection_panel(w: &Words, check: &ClaimReport) -> Div {
 
 fn step_view(w: &Words, event: &JoinStep) -> Div {
     let done = event.state == StepState::Done;
-    let text = event.title.clone();
+    let text = library_text(w, &event.title);
     let detail = step_detail(w, event.detail.as_ref());
     let icon = if done {
         div()
@@ -1983,9 +2116,10 @@ fn response_word(w: &Words, response: &str) -> String {
     .to_owned()
 }
 
-fn schedule_text(schedule: &Schedule) -> String {
+fn schedule_text(w: &Words, schedule: &Schedule) -> String {
     let line = schedule.to_string();
     let line = line.strip_prefix("Automatic claims: ").unwrap_or(&line);
+    let line = &policy_text(w, line);
     let mut letters = line.chars();
     let first = letters
         .next()
@@ -2066,7 +2200,7 @@ fn link_decision(enrolment: Enrolment, screen: &Screen) -> LinkDecision {
 /// or it waits for the command line tool. A note that came earlier would be overwritten by the end
 /// of that work.
 fn link_waits(busy: bool, screen: &Screen) -> bool {
-    busy || matches!(screen, Screen::Install)
+    busy || matches!(screen, Screen::Install | Screen::Loading)
 }
 
 enum IncomingStep {
@@ -2164,15 +2298,21 @@ async fn status_of(session: &Session) -> Result<Report, String> {
 }
 
 impl Render for AppView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let w = self.lang.words();
+        self.narrow = window.viewport_size().width < px(NARROW_WIDTH);
         let content = self.content(cx);
         let entity = cx.entity();
         let switch = language_switch(self.lang, move |lang, _, cx| {
             entity.update(cx, |view, cx| view.set_language(lang, cx));
         });
         // One readable column, centred, so a wide or full-screen window does not stretch lines.
-        let mut page = column().w_full().max_w(px(960.)).gap_4().child(switch);
+        let mut page = column()
+            .w_full()
+            .min_w_0()
+            .max_w(px(960.))
+            .gap_4()
+            .child(switch);
         if let Some(old) = &self.old_copy {
             page = page.child(banner(
                 (w.chrome.old_zip_copy)(&old.display().to_string()),
@@ -2184,7 +2324,8 @@ impl Render for AppView {
             page = page.child(copies);
         }
         page = page.child(content);
-        if self.busy {
+        // The loading screen names its step itself.
+        if self.busy && !matches!(self.screen, Screen::Loading) {
             let waiting = self.steps.iter().any(|step| step.title == WAITING_FOR_JOB);
             page = page.child(note(if waiting {
                 w.chrome.waiting_for_job
@@ -2214,7 +2355,8 @@ impl Render for AppView {
             &self.update,
             cx.listener(|this, _, _, cx| {
                 let runner = this.runner.clone();
-                start_update(&mut this.update, cx, runner, |view| &mut view.update);
+                let words = this.lang.words();
+                start_update(&mut this.update, cx, runner, words, |view| &mut view.update);
             }),
         );
         let page = div()
@@ -2257,7 +2399,8 @@ fn main() {
     }
     runner::tool_path();
     let runner = Runner::default();
-    let engine = Engine::start().expect("the background runtime");
+    let (lang, language_load) = lang::start_language(lang::settings_path().as_deref());
+    let engine = Engine::start(lang.words()).expect("the background runtime");
     // Join links reach the app as an argument (a new process, on Windows) or from the system while
     // it runs (macOS). Both go to the window through one channel.
     let queue = runner::link::LinkQueue::default();
@@ -2306,44 +2449,58 @@ fn main() {
             queue.push(url);
         }
     };
-    let (lang, language_load) = lang::start_language(lang::settings_path().as_deref());
-    launch(APP_NAME, 520., 680., lang, open_urls, move |window, cx| {
-        cx.new(|cx| {
-            let mut app = AppView::new(
-                Screen::Install,
-                engine,
-                runner,
-                bundled,
-                installed,
-                window,
-                cx,
-            );
-            app.lang = lang;
-            app.language_load = language_load;
-            app.old_copy = old_copy;
-            app.run(Operation::Open, cx);
-            // A link that arrives while the app opens waits until the screen can take it.
-            cx.spawn_in(window, async move |this, cx| {
-                while let Ok(item) = incoming.recv().await {
-                    loop {
-                        let step = this.update_in(cx, |view, window, cx| {
-                            view.open_incoming(&item, window, cx)
-                        });
-                        if !matches!(step, Ok(LinkStep::Waiting)) {
-                            break;
+    let package = matches!(
+        kind,
+        client::InstallKind::MacPackage(client::Package::Client)
+    );
+    launch(
+        APP_NAME,
+        520.,
+        680.,
+        Some((MIN_WIDTH, MIN_HEIGHT)),
+        lang,
+        open_urls,
+        move |window, cx| {
+            cx.new(|cx| {
+                let mut app = AppView::new(
+                    Screen::Loading,
+                    engine,
+                    runner,
+                    bundled,
+                    installed,
+                    window,
+                    cx,
+                );
+                app.lang = lang;
+                app.language_load = language_load;
+                app.old_copy = old_copy;
+                app.package = package;
+                app.run(Operation::Open, cx);
+                // A link that arrives while the app opens waits until the screen can take it.
+                cx.spawn_in(window, async move |this, cx| {
+                    while let Ok(item) = incoming.recv().await {
+                        loop {
+                            let step = this.update_in(cx, |view, window, cx| {
+                                view.open_incoming(&item, window, cx)
+                            });
+                            if !matches!(step, Ok(LinkStep::Waiting)) {
+                                break;
+                            }
+                            cx.background_executor()
+                                .timer(Duration::from_millis(200))
+                                .await;
                         }
-                        cx.background_executor()
-                            .timer(Duration::from_millis(200))
-                            .await;
                     }
-                }
+                })
+                .detach();
+                let runner = app.runner.clone();
+                watch_updates(cx, runner, lang.words(), |view: &mut AppView| {
+                    &mut view.update
+                });
+                app
             })
-            .detach();
-            let runner = app.runner.clone();
-            watch_updates(cx, runner, |view: &mut AppView| &mut view.update);
-            app
-        })
-    });
+        },
+    );
 }
 
 /// The sample removal list with the note about how the app is removed replaced by `app`.
@@ -2374,8 +2531,45 @@ fn snapshots(output: PathBuf) {
         ownership::Source::Homebrew,
     );
     for (name, screen) in [
+        ("client-0-loading", Screen::Loading),
+        ("client-0-loading-cs", Screen::Loading),
+        ("client-0-package-broken", Screen::Loading),
+        ("client-0-package-broken-cs", Screen::Loading),
         ("client-0-install", Screen::Install),
         ("client-0-install-cs", Screen::Install),
+        ("client-0-install-420", Screen::Install),
+        ("client-0-install-420-cs", Screen::Install),
+        ("client-0-install-460", Screen::Install),
+        ("client-0-loading-420", Screen::Loading),
+        ("client-1-invitation-420", Screen::Invitation),
+        (
+            "client-2-review-420",
+            Screen::Review(Arc::new(samples::preview()), "opi1:fictional".into()),
+        ),
+        ("client-4-action-420", Screen::Status(Arc::new(status()))),
+        ("client-4-action-420-cs", Screen::Status(Arc::new(status()))),
+        ("client-4-action-460", Screen::Status(Arc::new(status()))),
+        ("client-8-denied-420", Screen::Status(Arc::new(status()))),
+        ("client-8-denied-420-cs", Screen::Status(Arc::new(status()))),
+        (
+            "client-9-actions-420",
+            Screen::Status(Arc::new(samples::report_needs_action())),
+        ),
+        (
+            "client-9-actions-420-cs",
+            Screen::Status(Arc::new(samples::report_needs_action())),
+        ),
+        (
+            "client-g-uninstall-420",
+            Screen::Uninstall(Arc::new(with_app_note(client::AppInstall::MacosPackage))),
+        ),
+        (
+            "client-g-uninstall-420-cs",
+            Screen::Uninstall(Arc::new(with_app_note(client::AppInstall::MacosPackage))),
+        ),
+        ("client-k-cli-issues", Screen::Status(Arc::new(samples::report_cli_issues()))),
+        ("client-k-cli-issues-cs", Screen::Status(Arc::new(samples::report_cli_issues()))),
+        ("client-k-cli-issues-420-cs", Screen::Status(Arc::new(samples::report_cli_issues()))),
         ("client-1-invitation", Screen::Invitation),
         ("client-1-invitation-link", Screen::Invitation),
         ("client-1-invitation-cs", Screen::Invitation),
@@ -2481,11 +2675,11 @@ fn snapshots(output: PathBuf) {
             "client-h-removed",
             Screen::Removed(Removed {
                 done: vec![
-                    "Stop the scheduled job".into(),
-                    "Delete the device key".into(),
+                    "Turn off automatic sending: remove the LaunchAgent /home/example/Library/LaunchAgents/org.open-pact.report.0123456789abcdef.plist.".into(),
+                    "Delete the device key (Secure Enclave, /home/example/.config/open-pact/device-se.key). This device can no longer sign claims.".into(),
                 ],
                 left: vec![
-                    "Delete the empty folder /home/example/.config/open-pact".into(),
+                    "Delete the empty folder /home/example/.config/open-pact.".into(),
                 ],
                 notes: vec![
                     RemovalNote::Library("Keep /home/example/.config/open-pact/notes.txt: it is not a file of open-pact.".into()),
@@ -2499,11 +2693,11 @@ fn snapshots(output: PathBuf) {
             "client-h-removed-cs",
             Screen::Removed(Removed {
                 done: vec![
-                    "Stop the scheduled job".into(),
-                    "Delete the device key".into(),
+                    "Turn off automatic sending: remove the LaunchAgent /home/example/Library/LaunchAgents/org.open-pact.report.0123456789abcdef.plist.".into(),
+                    "Delete the device key (Secure Enclave, /home/example/.config/open-pact/device-se.key). This device can no longer sign claims.".into(),
                 ],
                 left: vec![
-                    "Delete the empty folder /home/example/.config/open-pact".into(),
+                    "Delete the empty folder /home/example/.config/open-pact.".into(),
                 ],
                 notes: vec![
                     RemovalNote::Library("Keep /home/example/.config/open-pact/notes.txt: it is not a file of open-pact.".into()),
@@ -2520,8 +2714,8 @@ fn snapshots(output: PathBuf) {
             Screen::Approve(ApprovedSetup {
                 auto_send: true,
                 steps: vec![
-                    "Turn on automatic sending: a job that runs as you".into(),
-                    "Send the first claim".into(),
+                    "After IT approves it, turn on automatic sending. Automatic claims: only while 10.0.0.1:443 answers, every 55 minutes, and at once when a result gets worse or a failing control passes again. The job is the LaunchAgent /Users/example/Library/LaunchAgents/org.open-pact.report.0123456789abcdef.plist.".into(),
+                    "Run the checks and send the first claim.".into(),
                 ],
                 identity: open_pact_client::SetupIdentity {
                     manifest: open_pact_core::ManifestHash::of(b"fictional manifest"),
@@ -2534,8 +2728,8 @@ fn snapshots(output: PathBuf) {
             Screen::Approve(ApprovedSetup {
                 auto_send: true,
                 steps: vec![
-                    "Turn on automatic sending: a job that runs as you".into(),
-                    "Send the first claim".into(),
+                    "After IT approves it, turn on automatic sending. Automatic claims: only while 10.0.0.1:443 answers, every 55 minutes, and at once when a result gets worse or a failing control passes again. The job is the LaunchAgent /Users/example/Library/LaunchAgents/org.open-pact.report.0123456789abcdef.plist.".into(),
+                    "Run the checks and send the first claim.".into(),
                 ],
                 identity: open_pact_client::SetupIdentity {
                     manifest: open_pact_core::ManifestHash::of(b"fictional manifest"),
@@ -2545,29 +2739,32 @@ fn snapshots(output: PathBuf) {
         ),
         (
             "client-j-uninstall-lost",
-            Screen::UninstallLost("The removal stopped: the job changed while it ran".into()),
+            Screen::UninstallLost("The job org.open-pact.report.0123456789abcdef is not in the list you approved. Nothing was removed. Run uninstall again for a new list.".into()),
         ),
         (
             "client-j-uninstall-lost-cs",
-            Screen::UninstallLost("The removal stopped: the job changed while it ran".into()),
+            Screen::UninstallLost("The job org.open-pact.report.0123456789abcdef is not in the list you approved. Nothing was removed. Run uninstall again for a new list.".into()),
         ),
     ] {
         let (width, height) = match name {
+            _ if name.contains("-420") => (420., 1500.),
+            _ if name.contains("-460") => (460., 1100.),
             "client-9-actions" | "client-9-actions-cs" | "client-a-vpn-only" => (1100., 980.),
             "client-2-review" | "client-2-review-cs" => (520., 1240.),
             _ if name.starts_with("client-g") => (520., 1240.),
             _ if name.ends_with("-1512") => (1512., 982.),
             _ if name.ends_with("-2560") => (2560., 1440.),
+            "client-k-cli-issues" | "client-k-cli-issues-cs" => (1100., 1100.),
             _ => (520., 740.),
         };
         snapshot(&output, name, width, height, |window, cx| {
             cx.new(|cx| {
                     let mut app = AppView::new(
                         screen,
-                        Engine::start().expect("the background runtime"),
+                        Engine::start(&runner::words::EN).expect("the background runtime"),
                         Runner::default(),
                         "open-pact-client".into(),
-                        "open-pact-client".into(),
+                        "/Users/fictional/.local/bin/open-pact-client".into(),
                         window,
                         cx,
                     );
@@ -2577,6 +2774,15 @@ fn snapshots(output: PathBuf) {
                     } else {
                         Lang::En
                     };
+                    if name.starts_with("client-0-loading") {
+                        app.busy = true;
+                        *app.open_step.lock().unwrap() = Some(OpenStep::Gateway);
+                    }
+                    if name.starts_with("client-0-package-broken") {
+                        app.error = Some(Notice::PackageToolMissing(
+                            "/Applications/open-pact.app/Contents/Helpers/open-pact-client".into(),
+                        ));
+                    }
                     if name.starts_with("client-3-needs-admin-link") {
                         // A join link started the join, so the restart hands the link on.
                         let opi1 = samples::invitation_text();
@@ -2625,7 +2831,14 @@ fn snapshots(output: PathBuf) {
                     if name.starts_with("client-f-operations") {
                         app.terminal = true;
                         let log = &app.engine.log;
-                        log.record("Open", Ok("action needed, other copies of the command line tool: 1".into()));
+                        let w = app.lang.words();
+                        log.record(
+                            "Open",
+                            Ok((w.engine.opened)(
+                                &runner::words::translate(w.engine.verdicts, "action needed"),
+                                1,
+                            )),
+                        );
                         log.record(
                             "Move the scheduled job to the installed command line tool",
                             Ok("/opt/fictional/bin/open-pact-client -> /Users/fictional/.local/bin/open-pact-client".into()),
@@ -2651,9 +2864,10 @@ mod tests {
     #[cfg(feature = "snapshot")]
     use super::status_after_read;
     use super::{
-        Enrolment, IncomingStep, LinkDecision, LinkNotice, Notice, Outcome, Reason, Removed,
-        Screen, Unreadable, after_failed_removal, failed_join, incoming_step, join_failure,
-        link_decision, link_waits, remove_everything, removed_title,
+        Enrolment, IncomingStep, LinkDecision, LinkNotice, MissingTool, Notice, Outcome, Reason,
+        Removed, Screen, Unreadable, after_failed_removal, failed_join, incoming_step,
+        join_failure, link_decision, link_waits, remove_everything, removed_title,
+        screen_without_tool,
     };
     #[cfg(feature = "snapshot")]
     use runner::lang::Lang;
@@ -2704,6 +2918,24 @@ mod tests {
             kept.as_deref(),
             Some(Path::new("/opt/fictional/bin/open-pact-client"))
         );
+    }
+
+    #[test]
+    fn a_package_app_that_finds_no_tool_never_shows_the_install_screen() {
+        assert_eq!(screen_without_tool(true), MissingTool::PackageBroken);
+        assert_eq!(screen_without_tool(false), MissingTool::Install);
+    }
+
+    #[test]
+    fn the_window_that_waits_for_the_open_takes_no_link_and_names_the_package_problem() {
+        assert!(link_waits(false, &Screen::Loading));
+        assert!(link_waits(true, &Screen::Loading));
+        let broken = Notice::PackageToolMissing("/fictional/open-pact-client".into());
+        assert!(broken.text(&EN).contains("/fictional/open-pact-client"));
+        assert!(broken.text(&CS).contains("/fictional/open-pact-client"));
+        assert_ne!(broken.text(&EN), broken.text(&CS));
+        assert_ne!(Notice::Busy.text(&EN), Notice::Busy.text(&CS));
+        assert_eq!(Notice::Busy.text(&EN), "Wait until the current step ends.");
     }
 
     #[test]
@@ -2876,7 +3108,7 @@ mod tests {
         let (view, cx) = cx.add_window_view(|window, cx| {
             AppView::new(
                 Screen::Install,
-                Engine::start().expect("the background runtime"),
+                Engine::start(&runner::words::EN).expect("the background runtime"),
                 Runner::default(),
                 "open-pact-client".into(),
                 "open-pact-client".into(),
@@ -3042,7 +3274,7 @@ mod tests {
 
         let removed = match block_on(remove_everything(&session, &plan, &[])) {
             Ok(Outcome::Uninstalled(removed)) => removed,
-            Ok(other) => panic!("the removal ran, but the outcome is {}", other.summary()),
+            Ok(other) => panic!("the removal ran, but the outcome is {}", other.summary(&EN)),
             Err(error) => panic!("the removal ran, but it failed: {error}"),
         };
 
@@ -3142,5 +3374,40 @@ mod tests {
             Err(text) => assert_eq!(text, "fictional failure"),
             Ok(_) => panic!("a plain failure must not open the administrator step"),
         }
+    }
+    #[test]
+    fn the_schedule_of_a_vpn_device_reads_in_czech_on_the_status_row_and_the_setup_note() {
+        use crate::schedule_text;
+        use open_pact_core::Schedule;
+        let schedule: Schedule = serde_json::from_value(serde_json::json!({
+            "mode": "vpn",
+            "vpn_probe": "192.0.2.1:443",
+            "vpn_probe_name": "vpn.example.test",
+            "interval": "55m"
+        }))
+        .expect("a fictional schedule");
+        assert_eq!(
+            schedule_text(&CS, &schedule),
+            "Pouze dokud vpn.example.test odpovídá na 192.0.2.1:443, každých 55 minut, a ihned, když se výsledek zhorší nebo selhávající kontrola znovu projde."
+        );
+        assert_eq!(
+            schedule_text(&EN, &schedule),
+            "Only while vpn.example.test answers at 192.0.2.1:443, every 55 minutes, and at once when a result gets worse or a failing control passes again."
+        );
+    }
+
+    #[cfg(feature = "snapshot")]
+    #[test]
+    fn the_status_row_of_a_vpn_device_shows_its_schedule_in_czech() {
+        use runner::words::policy_text;
+        let sample = samples::report(open_pact_client::status::Verdict::ActionNeeded, 2);
+        assert_eq!(
+            policy_text(&CS, &sample.schedule.policy),
+            "pouze dokud vpn.example.test odpovídá na 192.0.2.1:443, každých 55 minut, a ihned, když se výsledek zhorší nebo selhávající kontrola znovu projde"
+        );
+        assert_eq!(
+            policy_text(&EN, &sample.schedule.policy),
+            sample.schedule.policy
+        );
     }
 }

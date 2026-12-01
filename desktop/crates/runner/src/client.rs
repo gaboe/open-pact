@@ -1,7 +1,7 @@
 //! Where the command line tool lives on this computer: the copy bundled with an app, the copy the
 //! client app installs for the OS job, and the PATH entry that makes it work in a terminal.
 
-use crate::words::Words;
+use crate::words::{Words, library_text};
 use crate::{Runner, args, find_on_path};
 use std::path::{Path, PathBuf};
 
@@ -513,8 +513,8 @@ impl RemovalNote {
             Self::PathWindows(folder) => (w.notes.path_windows)(&shown(folder)),
             Self::PathLine(profile) => (w.notes.path_line)(PATH_COMMENT, &shown(profile)),
             Self::Kept(path) => (w.remove.kept)(&shown(path)),
-            Self::ReadAgainFailed(error) => (w.remove.read_again_failed)(error),
-            Self::Library(line) => line.clone(),
+            Self::ReadAgainFailed(error) => (w.remove.read_again_failed)(&library_text(w, error)),
+            Self::Library(line) => library_text(w, line),
         }
     }
 }

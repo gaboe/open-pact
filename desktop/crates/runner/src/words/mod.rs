@@ -4,11 +4,13 @@
 
 mod cs;
 mod en;
+mod schedule;
 
 use time::{OffsetDateTime, UtcOffset};
 
 pub use cs::WORDS as CS;
 pub use en::WORDS as EN;
+pub use schedule::{Clause, Policy, Probe};
 
 pub struct Words {
     pub menu: MenuWords,
@@ -24,6 +26,30 @@ pub struct Words {
     pub issue: IssueWords,
     pub check: CheckWords,
     pub screen: ScreenWords,
+    pub engine: EngineWords,
+    pub schedule: ScheduleWords,
+}
+
+/// How the words say the schedule sentence of a signed manifest.
+pub struct ScheduleWords {
+    /// The words that come before the sentence where the library writes "Automatic claims: ".
+    pub prefix: &'static str,
+    /// The sentence for a schedule that was read back into its parts. The English words have none:
+    /// they keep the sentence of the library.
+    pub render: Option<fn(&Policy) -> String>,
+}
+
+/// The step of the start that the loading screen names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OpenStep {
+    /// The installed command line tool is compared with the bundled one.
+    Tool,
+    /// The status is read, and the gateway is asked.
+    Gateway,
+    /// The scheduled job moves to the installed command line tool.
+    Job,
+    /// Other copies of the command line tool are looked for.
+    Copies,
 }
 
 /// The app menu and the Window menu. The app name is passed in.
@@ -56,6 +82,15 @@ pub struct ChromeWords {
     /// The reason that `load_failed` shows when the saved language file is not complete, valid
     /// UTF-8 JSON with a known language.
     pub settings_damaged: &'static str,
+    /// The note when a button is pressed while a step still runs.
+    pub busy: &'static str,
+    /// The error of a call that the runtime dropped.
+    pub background_stopped: &'static str,
+    /// The argument is the error of the runtime.
+    pub runtime_failed: fn(&str) -> String,
+    /// The names of the operations in the Terminal strip, as (English, text). A name that the
+    /// table does not list stays as it is.
+    pub operations: &'static [(&'static str, &'static str)],
 }
 
 pub struct UpdateWords {
@@ -68,6 +103,10 @@ pub struct UpdateWords {
     pub cli_available: fn(&str) -> String,
     /// Added to the command line tool row when the app update brings the tool.
     pub app_update_brings_cli: &'static str,
+    /// The release list of GitHub names no version.
+    pub no_usable_version: &'static str,
+    /// The system has no installer command for the update.
+    pub no_installer: &'static str,
 }
 
 /// The texts of the join link and of the screens that go with it: what a link that the app refuses
@@ -290,10 +329,18 @@ pub struct IssueWords {
     pub job_leftover: &'static str,
     pub same_list: &'static str,
     pub list_differs: &'static str,
+    /// The texts that the client library sends in English, as (English, text): the issue
+    /// messages, their fixes and their deadlines, and the fix of each failing check. The status
+    /// JSON has no code per issue, so the English text is the key. A `{}` in the English text
+    /// stands for one part that stays as it is. A text that the table does not list stays as it is.
+    pub library: &'static [(&'static str, &'static str)],
 }
 
 /// The reasons of a refused check, the grace times and the names and values of the checks. The names and values tables map the English text to its Czech text.
 pub struct CheckWords {
+    /// The words translate what the client library writes in English: the names and values of
+    /// the checks, and the requirements of a manifest. The English words keep those texts.
+    pub translated: bool,
     pub grace_ended: &'static str,
     pub grace_ends: fn(&str, &str) -> String,
     pub in_days: fn(i64) -> String,
@@ -351,6 +398,217 @@ pub struct ScreenWords {
     pub closing_safe: &'static str,
     pub device_code: fn(&str) -> String,
     pub system_wait: &'static str,
+    pub loading_title: &'static str,
+    /// What the loading screen says while the start runs a step.
+    pub open_step: fn(OpenStep) -> &'static str,
+    /// The command line tool inside a package app is missing. The argument is its path.
+    pub package_tool_missing: fn(&str) -> String,
+}
+
+/// The texts of the runtime and the operations: what the Terminal strip and the error line say
+/// about a call. The paths and the names of the library stay as they are.
+pub struct EngineWords {
+    /// The argument is the path of the copy.
+    pub copy_is_active: fn(&str) -> String,
+    pub machine_not_removed: &'static str,
+    pub removal_done: &'static str,
+    pub restart_failed: fn(&str) -> String,
+    /// The arguments are the executable the job runs, and why it did not move.
+    pub job_not_moved: fn(&str, &str) -> String,
+    /// The arguments are the error and the folder to add to PATH.
+    pub terminal_failed: fn(&str, &str) -> String,
+    /// The arguments are the path and the version.
+    pub tool_replaced: fn(&str, &str) -> String,
+    pub system_job_finished: &'static str,
+    /// The verdicts of a status as (English, text). See `status_text::verdict_word`.
+    pub verdicts: &'static [(&'static str, &'static str)],
+    pub not_installed: &'static str,
+    pub accepted: &'static str,
+    /// The arguments are the verdict and the number of other copies.
+    pub opened: fn(&str, usize) -> String,
+    /// The arguments are the company and whether its key matches the invitation.
+    pub preview: fn(&str, bool) -> String,
+    pub needs_admin: &'static str,
+    pub restarted: &'static str,
+    pub denied: fn(&str) -> String,
+    pub changes: fn(usize) -> String,
+    pub steps_notes: fn(usize, usize) -> String,
+    pub steps_done_left: fn(usize, usize) -> String,
+    pub failed: fn(&str) -> String,
+    pub manifest_changed: &'static str,
+    pub waits_for_approval: fn(usize) -> String,
+    pub unknown: fn(&str) -> String,
+}
+
+/// What stands for a mark of a library key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Mark {
+    /// `{}`: a part that stays as it is.
+    Kept,
+    /// `{schedule}`: a schedule sentence of the library, which the words of the language render.
+    Schedule,
+    /// `{words}`: a part that is a text of the library itself, so the table translates it too.
+    Words,
+}
+
+const MARKS: [(&str, Mark); 3] = [
+    ("{}", Mark::Kept),
+    ("{schedule}", Mark::Schedule),
+    ("{words}", Mark::Words),
+];
+
+/// The fixed pieces of a library key and the marks between them: one more piece than marks.
+fn pieces(key: &str) -> (Vec<&str>, Vec<Mark>) {
+    let mut pieces = Vec::new();
+    let mut marks = Vec::new();
+    let mut rest = key;
+    while let Some((at, text, mark)) = MARKS
+        .iter()
+        .filter_map(|(text, mark)| rest.find(text).map(|at| (at, *text, *mark)))
+        .min_by_key(|(at, ..)| *at)
+    {
+        pieces.push(&rest[..at]);
+        marks.push(mark);
+        rest = &rest[at + text.len()..];
+    }
+    pieces.push(rest);
+    (pieces, marks)
+}
+
+/// The parts of `english` that the marks of `key` stand for. A key without a mark fits only the
+/// same text. Else the first piece must start the text, the last piece must end it, and the pieces
+/// between must come in order: each mark takes what lies before the next piece.
+fn captured<'a>(key: &str, english: &'a str) -> Option<(Vec<Mark>, Vec<&'a str>)> {
+    let (pieces, marks) = pieces(key);
+    if marks.is_empty() {
+        return (key == english).then(|| (marks, Vec::new()));
+    }
+    let (head, tail) = (pieces[0], pieces[pieces.len() - 1]);
+    if english.len() < head.len() + tail.len()
+        || !english.starts_with(head)
+        || !english.ends_with(tail)
+    {
+        return None;
+    }
+    let end = english.len() - tail.len();
+    let mut at = head.len();
+    let mut parts = Vec::new();
+    for piece in &pieces[1..pieces.len() - 1] {
+        let found = english[at..end].find(piece)?;
+        parts.push(&english[at..at + found]);
+        at += found + piece.len();
+    }
+    parts.push(&english[at..end]);
+    // A key that ends a sentence stands for one sentence: a part never reaches into the next one.
+    if tail.ends_with('.') && parts.iter().any(|part| part.contains(". ")) {
+        return None;
+    }
+    Some((marks, parts))
+}
+
+/// The text of an entry with its `{}` filled, one part for each mark, in order.
+fn fill(
+    text: &str,
+    marks: &[Mark],
+    parts: &[&str],
+    with: &impl Fn(Mark, &str) -> String,
+) -> String {
+    let mut pieces = text.split("{}");
+    let mut out = pieces.next().unwrap_or_default().to_owned();
+    for ((mark, part), piece) in marks.iter().zip(parts).zip(pieces) {
+        out.push_str(&with(*mark, part));
+        out.push_str(piece);
+    }
+    out
+}
+
+fn lookup(
+    table: &[(&str, &str)],
+    english: &str,
+    with: &impl Fn(Mark, &str) -> String,
+) -> Option<String> {
+    table.iter().find_map(|(key, text)| {
+        let (marks, parts) = captured(key, english)?;
+        Some(fill(text, &marks, &parts, with))
+    })
+}
+
+/// The text of `english` in a table of library texts: an exact match, or an entry with `{}` marks.
+/// The part that a `{}` stands for stays as it is. `None` when no entry fits.
+pub fn translate_text(table: &[(&str, &str)], english: &str) -> Option<String> {
+    lookup(table, english, &|_, part| part.to_owned())
+}
+
+/// The text that the library writes before a schedule sentence.
+const SCHEDULE_PREFIX: &str = "Automatic claims: ";
+
+/// A schedule sentence of the library in the words of the language. A sentence that the words do
+/// not read stays as it is.
+fn schedule_sentence(w: &Words, english: &str) -> String {
+    match english.strip_prefix(SCHEDULE_PREFIX) {
+        Some(body) if w.schedule.render.is_some() => {
+            format!("{}{}", w.schedule.prefix, policy_text(w, body))
+        }
+        _ => english.to_owned(),
+    }
+}
+
+/// The schedule of a signed manifest as the library words it, without its first words
+/// ("only while … answers at …, every 55 minutes, and at once when …"), in the words of the
+/// language. A text that the words do not read goes through the library table.
+pub fn policy_text(w: &Words, english: &str) -> String {
+    if let Some(render) = w.schedule.render
+        && let Some((policy, dot)) = schedule::parse(english)
+    {
+        let text = render(&policy);
+        return if dot { format!("{text}.") } else { text };
+    }
+    library_text(w, english)
+}
+
+/// A text that the client library wrote, in the words of the language. The whole text is tried
+/// against the library table first, then each line of it, then each sentence of a line. What no
+/// entry fits stays as the library wrote it: a path, a command or a name stays too.
+pub fn library_text(w: &Words, english: &str) -> String {
+    let with = |mark, part: &str| match mark {
+        Mark::Kept => part.to_owned(),
+        Mark::Schedule => schedule_sentence(w, part),
+        Mark::Words => library_text(w, part),
+    };
+    let table = w.issue.library;
+    if let Some(text) = lookup(table, english, &with) {
+        return text;
+    }
+    if english.contains('\n') {
+        return english
+            .split('\n')
+            .map(|line| library_text(w, line))
+            .collect::<Vec<_>>()
+            .join("\n");
+    }
+    let sentences: Vec<&str> = english
+        .split_inclusive(". ")
+        .map(|sentence| sentence.trim_end_matches(' '))
+        .collect();
+    if sentences.len() < 2 {
+        return english.to_owned();
+    }
+    let mut found = false;
+    let words: Vec<String> = sentences
+        .into_iter()
+        .map(|sentence| match lookup(table, sentence, &with) {
+            Some(text) => {
+                found = true;
+                text
+            }
+            None => sentence.to_owned(),
+        })
+        .collect();
+    if found {
+        words.join(" ")
+    } else {
+        english.to_owned()
+    }
 }
 
 /// The Czech text of `english` in a table of pairs (English, Czech). A text that the table does
@@ -378,6 +636,13 @@ pub(crate) mod wording_checks {
         "…",
         "✓",
         "!",
+    ];
+
+    pub(crate) const ALL_STEPS: [OpenStep; 4] = [
+        OpenStep::Tool,
+        OpenStep::Gateway,
+        OpenStep::Job,
+        OpenStep::Copies,
     ];
 
     /// The English static texts of the status screen, the issue and check words and the screen
@@ -478,7 +743,21 @@ pub(crate) mod wording_checks {
             EN.screen.joining_title,
             EN.screen.closing_safe,
             EN.screen.system_wait,
+            EN.screen.loading_title,
+            EN.chrome.busy,
+            EN.chrome.background_stopped,
+            EN.update.no_usable_version,
+            EN.update.no_installer,
+            EN.engine.machine_not_removed,
+            EN.engine.removal_done,
+            EN.engine.system_job_finished,
+            EN.engine.not_installed,
+            EN.engine.accepted,
+            EN.engine.needs_admin,
+            EN.engine.restarted,
+            EN.engine.manifest_changed,
         ];
+        texts.extend(ALL_STEPS.map(|step| (EN.screen.open_step)(step)));
         texts.extend(EN.issue.control_names.iter().map(|(_, name)| *name));
         texts.extend(CS.check.names.iter().map(|(english, _)| *english));
         texts.extend(CS.check.values.iter().map(|(english, _)| *english));
@@ -609,6 +888,19 @@ pub(crate) mod wording_checks {
             (EN.screen.joining_title, CS.screen.joining_title),
             (EN.screen.closing_safe, CS.screen.closing_safe),
             (EN.screen.system_wait, CS.screen.system_wait),
+            (EN.screen.loading_title, CS.screen.loading_title),
+            (EN.chrome.busy, CS.chrome.busy),
+            (EN.chrome.background_stopped, CS.chrome.background_stopped),
+            (EN.update.no_usable_version, CS.update.no_usable_version),
+            (EN.update.no_installer, CS.update.no_installer),
+            (EN.engine.machine_not_removed, CS.engine.machine_not_removed),
+            (EN.engine.removal_done, CS.engine.removal_done),
+            (EN.engine.system_job_finished, CS.engine.system_job_finished),
+            (EN.engine.not_installed, CS.engine.not_installed),
+            (EN.engine.accepted, CS.engine.accepted),
+            (EN.engine.needs_admin, CS.engine.needs_admin),
+            (EN.engine.restarted, CS.engine.restarted),
+            (EN.engine.manifest_changed, CS.engine.manifest_changed),
         ];
         for (english, czech) in pairs {
             assert!(
@@ -812,6 +1104,98 @@ pub(crate) mod wording_checks {
             (CS.screen.device_code)("x"),
             "ScreenWords::device_code"
         );
+        assert_ne!(
+            (EN.screen.package_tool_missing)("x"),
+            (CS.screen.package_tool_missing)("x"),
+            "ScreenWords::package_tool_missing"
+        );
+        for step in ALL_STEPS {
+            assert_ne!(
+                (EN.screen.open_step)(step),
+                (CS.screen.open_step)(step),
+                "ScreenWords::open_step {step:?}"
+            );
+        }
+        assert_ne!(
+            (EN.chrome.runtime_failed)("x"),
+            (CS.chrome.runtime_failed)("x"),
+            "ChromeWords::runtime_failed"
+        );
+        assert_ne!(
+            (EN.engine.copy_is_active)("/x"),
+            (CS.engine.copy_is_active)("/x"),
+            "EngineWords::copy_is_active"
+        );
+        assert_ne!(
+            (EN.engine.restart_failed)("x"),
+            (CS.engine.restart_failed)("x"),
+            "EngineWords::restart_failed"
+        );
+        assert_ne!(
+            (EN.engine.job_not_moved)("/x", "y"),
+            (CS.engine.job_not_moved)("/x", "y"),
+            "EngineWords::job_not_moved"
+        );
+        assert_ne!(
+            (EN.engine.terminal_failed)("x", "/y"),
+            (CS.engine.terminal_failed)("x", "/y"),
+            "EngineWords::terminal_failed"
+        );
+        assert_ne!(
+            (EN.engine.tool_replaced)("/x", "y"),
+            (CS.engine.tool_replaced)("/x", "y"),
+            "EngineWords::tool_replaced"
+        );
+        assert_ne!(
+            (EN.engine.opened)("x", 2),
+            (CS.engine.opened)("x", 2),
+            "EngineWords::opened"
+        );
+        assert_ne!(
+            (EN.engine.preview)("x", true),
+            (CS.engine.preview)("x", true),
+            "EngineWords::preview"
+        );
+        assert_ne!(
+            (EN.engine.preview)("x", false),
+            (CS.engine.preview)("x", false),
+            "EngineWords::preview, key differs"
+        );
+        assert_ne!(
+            (EN.engine.denied)("x"),
+            (CS.engine.denied)("x"),
+            "EngineWords::denied"
+        );
+        assert_ne!(
+            (EN.engine.changes)(3),
+            (CS.engine.changes)(3),
+            "EngineWords::changes"
+        );
+        assert_ne!(
+            (EN.engine.steps_notes)(1, 2),
+            (CS.engine.steps_notes)(1, 2),
+            "EngineWords::steps_notes"
+        );
+        assert_ne!(
+            (EN.engine.steps_done_left)(1, 2),
+            (CS.engine.steps_done_left)(1, 2),
+            "EngineWords::steps_done_left"
+        );
+        assert_ne!(
+            (EN.engine.failed)("x"),
+            (CS.engine.failed)("x"),
+            "EngineWords::failed"
+        );
+        assert_ne!(
+            (EN.engine.waits_for_approval)(3),
+            (CS.engine.waits_for_approval)(3),
+            "EngineWords::waits_for_approval"
+        );
+        assert_ne!(
+            (EN.engine.unknown)("x"),
+            (CS.engine.unknown)("x"),
+            "EngineWords::unknown"
+        );
     }
 }
 
@@ -894,6 +1278,22 @@ mod tests {
     #[test]
     fn czech_texts_fill_every_placeholder() {
         let texts = [
+            (CS.screen.package_tool_missing)("/fictional/open-pact-client"),
+            (CS.chrome.runtime_failed)("fictional error"),
+            (CS.engine.copy_is_active)("/fictional/open-pact-client"),
+            (CS.engine.restart_failed)("fictional error"),
+            (CS.engine.job_not_moved)("/fictional/open-pact-client", "fictional error"),
+            (CS.engine.terminal_failed)("fictional error", "/fictional/bin"),
+            (CS.engine.tool_replaced)("/fictional/open-pact-client", "0.1.0"),
+            (CS.engine.opened)("fictional", 1),
+            (CS.engine.preview)("Fictional Co", true),
+            (CS.engine.denied)("fictional reason"),
+            (CS.engine.changes)(2),
+            (CS.engine.steps_notes)(1, 2),
+            (CS.engine.steps_done_left)(1, 2),
+            (CS.engine.failed)("fictional error"),
+            (CS.engine.waits_for_approval)(2),
+            (CS.engine.unknown)("fictional reason"),
             (CS.menu.quit)("open-pact"),
             (CS.chrome.save_failed)("fictional error"),
             (CS.chrome.load_failed)("fictional error"),
@@ -925,6 +1325,438 @@ mod tests {
         ];
         for text in texts {
             assert!(!text.contains(['{', '}']), "{text}");
+        }
+    }
+
+    const TABLE: &[(&str, &str)] = &[
+        ("Keep the log.", "Ponechte protokol."),
+        ("The log has {} records.", "Protokol má záznamů: {}."),
+        ("damaged: {}", "poškozeno: {}"),
+    ];
+
+    #[test]
+    fn a_library_text_is_found_exactly_or_by_the_ends_around_its_open_part() {
+        assert_eq!(
+            translate_text(TABLE, "Keep the log.").as_deref(),
+            Some("Ponechte protokol.")
+        );
+        assert_eq!(
+            translate_text(TABLE, "The log has 7 records.").as_deref(),
+            Some("Protokol má záznamů: 7.")
+        );
+        assert_eq!(
+            translate_text(TABLE, "damaged: claims.jsonl").as_deref(),
+            Some("poškozeno: claims.jsonl")
+        );
+    }
+
+    #[test]
+    fn a_library_text_that_no_entry_fits_stays_as_the_library_wrote_it() {
+        assert_eq!(translate_text(TABLE, "Keep the log"), None);
+        // The ends must not overlap: this text is shorter than the two ends together.
+        assert_eq!(translate_text(&[("ab{}ba", "x")], "aba"), None);
+        assert_eq!(
+            library_text(&EN, "Anything the library says."),
+            "Anything the library says."
+        );
+    }
+
+    /// The sources that write the texts of the table. The status JSON has no code per issue, so the
+    /// Czech table is keyed by the English text, and these tests keep the table and the sources
+    /// from drifting apart.
+    const STATUS_SOURCE: &str =
+        include_str!("../../../../../crates/open-pact-client/src/status.rs");
+    const HINTS_SOURCE: &str =
+        include_str!("../../../../../crates/open-pact-client/src/checks/hints.rs");
+    const SOURCES: [&str; 13] = [
+        STATUS_SOURCE,
+        HINTS_SOURCE,
+        include_str!("../../../../../crates/open-pact-client/src/uninstall.rs"),
+        include_str!("../../../../../crates/open-pact-client/src/lib.rs"),
+        include_str!("../../../../../crates/open-pact-client/src/schedule.rs"),
+        include_str!("../../../../../crates/open-pact-client/src/machine.rs"),
+        include_str!("../../../../../crates/open-pact-client/src/windows_key.rs"),
+        include_str!("../../../../../crates/open-pact-client/src/json_out.rs"),
+        include_str!("../../../../../crates/open-pact-core/src/manifest.rs"),
+        include_str!("../lib.rs"),
+        include_str!("../client.rs"),
+        include_str!("../engine.rs"),
+        include_str!("../samples.rs"),
+    ];
+    /// Pieces that the sources write by their format and not as one text: the debug form of an
+    /// exit code, and a sentence that the library starts with a small letter by a replacement.
+    const BY_FORMAT: &[&str] = &[
+        "Command exited Some(",
+        "Command exited None: ",
+        "it stays.",
+        // The source writes this sentence in two literals, one after the other.
+        ". Then delete the folders ",
+        // The library appends this to the place of the job, as one text.
+        " (this account cannot read SYSTEM jobs, so it cannot check that job: IT verifies it from an elevated prompt before it is removed).",
+    ];
+
+    /// Whether a source writes `part`, with a backslash that a source writes twice.
+    fn written(part: &str) -> bool {
+        part.is_empty()
+            || BY_FORMAT.contains(&part)
+            || SOURCES
+                .iter()
+                .any(|source| source.contains(part) || source.replace("\\\\", "\\").contains(part))
+    }
+
+    #[test]
+    fn every_czech_library_text_is_still_written_by_the_client_library() {
+        let mut gone = Vec::new();
+        for (english, czech) in CS.issue.library {
+            let (pieces, marks) = pieces(english);
+            if !pieces.iter().all(|part| written(part)) {
+                gone.push(*english);
+            }
+            assert_eq!(
+                marks.len(),
+                czech.matches("{}").count(),
+                "the Czech text keeps the open part of: {english}"
+            );
+            assert_ne!(english, czech, "{english}");
+        }
+        assert!(gone.is_empty(), "the library no longer writes: {gone:#?}");
+    }
+
+    #[test]
+    fn a_part_of_a_key_that_ends_a_sentence_never_reaches_into_the_next_sentence() {
+        let table: &[(&str, &str)] = &[("Send it under {}.", "Odeslat pod {}.")];
+        assert_eq!(
+            translate_text(table, "Send it under a.").as_deref(),
+            Some("Odeslat pod a.")
+        );
+        assert_eq!(translate_text(table, "Send it under a. Then stop."), None);
+    }
+
+    #[test]
+    fn a_key_with_several_open_parts_takes_each_part_between_its_pieces() {
+        let table: &[(&str, &str)] = &[
+            ("Delete {} in {}: {}.", "Smazat {} v {}: {}."),
+            ("Only {words} may do it.", "Může to jen {}."),
+            ("the owner", "vlastník"),
+        ];
+        assert_eq!(
+            translate_text(table, "Delete a, b in /x/y: c.").as_deref(),
+            Some("Smazat a, b v /x/y: c.")
+        );
+        assert_eq!(translate_text(table, "Delete a in /x."), None);
+        assert_eq!(translate_text(table, "Delete a in b: c").as_deref(), None);
+    }
+
+    #[test]
+    fn a_text_with_several_lines_or_sentences_is_read_piece_by_piece() {
+        let block = "The machine client is not installed at C:\\Fictional\\open-pact-client.exe. Install it from an elevated Windows PowerShell 5.1 prompt (powershell.exe, not pwsh):\n& { Write-Output 'kept' }\nIf you just installed an update, restart Windows.";
+        let czech = library_text(&CS, block);
+        assert_eq!(
+            czech,
+            "Strojový klient není nainstalován v C:\\Fictional\\open-pact-client.exe. Nainstalujte ho z příkazového řádku Windows PowerShell 5.1 spuštěného jako správce (powershell.exe, ne pwsh):\n& { Write-Output 'kept' }\nPokud jste právě nainstalovali aktualizaci, restartujte Windows."
+        );
+        assert_eq!(library_text(&EN, block), block);
+        // A text that no entry fits stays as the library wrote it, spaces and all.
+        assert_eq!(
+            library_text(&CS, "No entry  fits this.  Nor this."),
+            "No entry  fits this.  Nor this."
+        );
+    }
+
+    /// The schedules as the core words them, from the JSON forms that a manifest takes.
+    fn schedules() -> Vec<open_pact_core::Schedule> {
+        [
+            serde_json::json!({"mode": "vpn", "vpn_probe": "10.0.0.1:443", "vpn_probe_name": "vpn.example.org", "interval": "55m"}),
+            serde_json::json!({"mode": "vpn", "vpn_probe": "[::1]:443", "interval": "5m"}),
+            serde_json::json!({"mode": "always", "interval": "1h"}),
+            serde_json::json!({"mode": "always", "interval": "90m"}),
+            serde_json::json!({"vpn": {"probe": "10.0.0.1:443", "probe_name": "vpn.example.org", "interval": "1h"}, "always": {"interval": "24h"}}),
+            serde_json::json!({"vpn": {"probe": "10.0.0.1:443", "check": "1m", "interval": "90m"}}),
+            serde_json::json!({"always": {"interval": "2h"}}),
+        ]
+        .into_iter()
+        .map(|json| serde_json::from_value(json).expect("a fictional schedule"))
+        .collect()
+    }
+
+    #[test]
+    fn every_schedule_sentence_of_the_core_is_read_back_and_said_in_czech() {
+        for schedule in schedules() {
+            let line = schedule.to_string();
+            let body = line.strip_prefix(SCHEDULE_PREFIX).expect("the first words");
+            assert!(schedule::parse(body).is_some(), "not read: {body}");
+            assert_eq!(policy_text(&EN, body), body);
+            let czech = policy_text(&CS, body);
+            for english in [
+                "answers",
+                "every",
+                "and at once",
+                "on any network",
+                "company VPN",
+                "minutes",
+                "hour",
+            ] {
+                assert!(!czech.contains(english), "{english} in: {czech}");
+            }
+            assert_eq!(czech.ends_with('.'), body.ends_with('.'), "{czech}");
+        }
+    }
+
+    #[test]
+    fn the_czech_schedule_sentences_say_how_often_in_czech() {
+        let czech: Vec<String> = schedules()
+            .iter()
+            .map(|schedule| {
+                let line = schedule.to_string();
+                policy_text(
+                    &CS,
+                    line.strip_prefix(SCHEDULE_PREFIX).expect("the first words"),
+                )
+            })
+            .collect();
+        assert_eq!(
+            czech[0],
+            "pouze dokud vpn.example.org odpovídá na 10.0.0.1:443, každých 55 minut, a ihned, když se výsledek zhorší nebo selhávající kontrola znovu projde"
+        );
+        assert_eq!(
+            czech[1],
+            "pouze dokud [::1]:443 odpovídá, každých 5 minut, a ihned, když se výsledek zhorší nebo selhávající kontrola znovu projde"
+        );
+        assert_eq!(
+            czech[2],
+            "každou hodinu v jakékoli síti, a ihned, když se výsledek zhorší nebo selhávající kontrola znovu projde"
+        );
+        assert!(
+            czech[3].starts_with("každých 90 minut v jakékoli síti"),
+            "{}",
+            czech[3]
+        );
+        assert_eq!(
+            czech[4],
+            "ve firemní síti VPN (vpn.example.org na 10.0.0.1:443) kontroluje každých 5 minut, odesílá ihned po připojení nebo když se výsledek zhorší nebo selhávající kontrola znovu projde, a nejméně každou hodinu; v jakékoli síti každých 24 hodin, a ihned, když se výsledek zhorší nebo selhávající kontrola znovu projde."
+        );
+        assert!(
+            czech[5].contains("kontroluje každou minutu"),
+            "{}",
+            czech[5]
+        );
+        assert!(
+            czech[6].starts_with("v jakékoli síti každé 2 hodiny"),
+            "{}",
+            czech[6]
+        );
+    }
+
+    #[test]
+    fn a_schedule_inside_a_join_step_is_said_in_czech_and_the_step_keeps_its_job() {
+        let line = "After IT approves it, turn on automatic sending. Automatic claims: only while 10.0.0.1:443 answers, every 55 minutes, and at once when a result gets worse or a failing control passes again. The job is the LaunchAgent /Users/example/Library/LaunchAgents/org.open-pact.report.0123456789abcdef.plist.";
+        assert_eq!(library_text(&EN, line), line);
+        assert_eq!(
+            library_text(&CS, line),
+            "Až IT zařízení schválí, zapnout automatické odesílání. Automatické odesílání: pouze dokud 10.0.0.1:443 odpovídá, každých 55 minut, a ihned, když se výsledek zhorší nebo selhávající kontrola znovu projde. Úloha je LaunchAgent /Users/example/Library/LaunchAgents/org.open-pact.report.0123456789abcdef.plist."
+        );
+    }
+
+    #[cfg(feature = "client")]
+    #[test]
+    fn a_czech_removal_list_and_its_notes_read_in_czech() {
+        let (plan, _) = crate::samples::uninstall_plan();
+        let steps: Vec<String> = plan
+            .steps
+            .iter()
+            .map(|step| library_text(&CS, &step.to_string()))
+            .collect();
+        assert_eq!(
+            steps[0],
+            "Vypnout automatické odesílání: odebrat LaunchAgent /Users/example/Library/LaunchAgents/org.open-pact.report.0123456789abcdef.plist."
+        );
+        assert_eq!(
+            steps[1],
+            "Smazat klíč zařízení (Secure Enclave, /Users/example/.config/open-pact/device-se.key). Toto zařízení pak nemůže podepisovat výsledky."
+        );
+        assert!(
+            steps[2].starts_with(
+                "Smazat soubory klienta v /Users/example/.config/open-pact: claim.lock, "
+            ),
+            "{}",
+            steps[2]
+        );
+        assert!(
+            steps[2].ends_with(". Potom smazat složky vpn/1700000000-4242, vpn, až budou prázdné."),
+            "{}",
+            steps[2]
+        );
+        assert_eq!(
+            steps[3],
+            "Smazat prázdnou složku /Users/example/.config/open-pact."
+        );
+        let notes: Vec<String> = plan
+            .notes()
+            .iter()
+            .map(|note| library_text(&CS, note))
+            .collect();
+        assert!(
+            notes[0].starts_with("Soubor zámku /Users/example/.config/.open-pact-home-"),
+            "{}",
+            notes[0]
+        );
+        assert_eq!(
+            notes[1],
+            "https://gateway.example.invalid stále uvádí toto zařízení (pseudonym:7bfd0e4453f4). Není zrušeno. Požádejte IT, aby ho zrušilo."
+        );
+        for text in steps.iter().chain(&notes) {
+            for english in [
+                "Delete",
+                "Turn off",
+                "stays",
+                "Keep ",
+                "Ask IT",
+                "the client files",
+            ] {
+                assert!(!text.contains(english), "{english} in: {text}");
+            }
+        }
+        // The English words keep every text.
+        for step in &plan.steps {
+            assert_eq!(library_text(&EN, &step.to_string()), step.to_string());
+        }
+    }
+
+    #[test]
+    fn the_notes_about_a_system_job_and_a_kept_tpm_key_read_in_czech() {
+        let stays = "It stays. This client never removes it or its state. IT removes it before the MSI is uninstalled, because the MSI uninstall does not remove it: see docs/windows-machine-install.md, section Remove the package.";
+        let notes = [
+            format!("A SYSTEM job (\\Example\\Task) runs for this device. {stays}"),
+            format!(
+                "This account cannot read SYSTEM jobs. If the SYSTEM job \\Example\\Task runs for this device, {}",
+                stays.replacen("It stays", "it stays", 1)
+            ),
+            format!("State of the SYSTEM job \\Example\\Task is left under %ProgramData%\\open-pact\\system. {stays}"),
+            "The TPM key stays: this account cannot delete it. Only the account that made the key, or SYSTEM may remove it, with `open-pact-client delete-device-key`.".into(),
+            "The TPM key stays: this account cannot delete it. Only the account with the SID S-1-5-21-1 (the account that made the key), or SYSTEM may remove it, with `open-pact-client delete-device-key`.".into(),
+        ];
+        let czech: Vec<String> = notes.iter().map(|note| library_text(&CS, note)).collect();
+        assert_eq!(
+            czech[0],
+            "Pro toto zařízení běží úloha SYSTEM (\\Example\\Task). Zůstane. Tento klient ji ani její stav nikdy neodebírá. IT ji odebere před odinstalací balíčku MSI, protože odinstalace MSI ji neodebere: viz docs/windows-machine-install.md, část Remove the package."
+        );
+        assert!(
+            czech[1].starts_with("Tento účet nemůže číst úlohy SYSTEM. Pokud pro toto zařízení běží úloha SYSTEM \\Example\\Task, zůstane. Tento klient ji ani"),
+            "{}",
+            czech[1]
+        );
+        assert!(
+            czech[2].starts_with("Stav úlohy SYSTEM \\Example\\Task zůstává v %ProgramData%\\open-pact\\system. Zůstane."),
+            "{}",
+            czech[2]
+        );
+        assert_eq!(
+            czech[3],
+            "Klíč TPM zůstává: tento účet ho nemůže smazat. Smazat ho může jen účet, který klíč vytvořil, nebo SYSTEM, příkazem `open-pact-client delete-device-key`."
+        );
+        assert!(
+            czech[4].contains(
+                "účet s identifikátorem SID S-1-5-21-1 (účet, který klíč vytvořil), nebo SYSTEM"
+            ),
+            "{}",
+            czech[4]
+        );
+        for text in &czech {
+            for english in ["stays", "This client", "account", "removes"] {
+                assert!(!text.contains(english), "{english} in: {text}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_runner_errors_and_the_machine_fix_lines_read_in_czech() {
+        let errors = [
+            (
+                "/fictional/bin/tool: No such file. Install the command and retry.",
+                "/fictional/bin/tool: No such file. Nainstalujte příkaz a zkuste to znovu.",
+            ),
+            (
+                "/fictional/bin/tool did not finish within 30 seconds and was stopped.",
+                "/fictional/bin/tool neskončil do 30 s a byl zastaven.",
+            ),
+            (
+                "Invalid JSON from /fictional/bin/tool: expected value",
+                "Neplatný JSON od /fictional/bin/tool: expected value",
+            ),
+            (
+                "Cannot find the app folder",
+                "Složka aplikace nebyla nalezena",
+            ),
+            (
+                "Installed CLI version does not match the bundled CLI",
+                "Nainstalovaná verze nástroje příkazové řádky neodpovídá přibalené",
+            ),
+            (
+                "Task Scheduler could not be read (access denied). The job is unconfirmed. Ask IT to inspect the task from an elevated PowerShell prompt.",
+                "Plánovač úloh se nepodařilo přečíst (access denied). Úloha není potvrzena. Požádejte IT, aby úlohu zkontrolovalo z příkazového řádku PowerShell spuštěného jako správce.",
+            ),
+            (
+                "Gateway refresh failed: connection refused",
+                "Obnovení z brány se nezdařilo: connection refused",
+            ),
+            (
+                "The gateway company key differs from the pinned key.",
+                "Klíč firmy z brány se liší od připnutého klíče.",
+            ),
+            ("Check the invitation", "Kontrola pozvánky"),
+            (
+                "Then remove the program itself: brew uninstall open-pact.",
+                "Potom odeberte samotný program: brew uninstall open-pact.",
+            ),
+            (
+                "Then remove the program itself: Settings, Apps, open-pact client, Uninstall.",
+                "Potom odeberte samotný program: Nastavení, Aplikace, open-pact client, Odinstalovat.",
+            ),
+        ];
+        for (english, czech) in errors {
+            assert_eq!(library_text(&CS, english), czech);
+            assert_eq!(library_text(&EN, english), english);
+        }
+    }
+
+    /// The text of the string literals of the part of `source` before its tests that hold a
+    /// sentence.
+    fn sentences(source: &str) -> Vec<String> {
+        let code = source.split("#[cfg(test)]").next().unwrap_or(source);
+        let mut found = Vec::new();
+        let mut rest = code;
+        while let Some(start) = rest.find('"') {
+            let after = &rest[start + 1..];
+            let mut end = 0;
+            let mut escaped = false;
+            for (at, letter) in after.char_indices() {
+                if escaped {
+                    escaped = false;
+                } else if letter == '\\' {
+                    escaped = true;
+                } else if letter == '"' {
+                    end = at;
+                    break;
+                }
+            }
+            let literal = &after[..end];
+            if literal.contains(' ') && literal.chars().count() >= 20 {
+                found.push(literal.to_owned());
+            }
+            rest = &after[end + 1..];
+        }
+        found
+    }
+
+    #[test]
+    fn every_fix_hint_of_the_client_library_has_a_czech_text() {
+        let hints = sentences(HINTS_SOURCE);
+        assert!(hints.len() > 40, "the scan found only {}", hints.len());
+        for hint in hints {
+            assert!(
+                translate_text(CS.issue.library, &hint).is_some(),
+                "no Czech text for the fix hint: {hint}"
+            );
         }
     }
 
