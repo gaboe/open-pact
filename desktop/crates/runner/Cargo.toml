@@ -35,6 +35,9 @@ gpui-kit-assets = { workspace = true, optional = true }
 [target.'cfg(target_os = "macos")'.dependencies]
 gpui-apple = { workspace = true, optional = true }
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [target.'cfg(windows)'.dependencies]
 winreg = "0.56"
 

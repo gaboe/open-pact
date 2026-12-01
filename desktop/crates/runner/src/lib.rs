@@ -26,6 +26,7 @@ use std::ffi::{OsStr, OsString};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{RecvTimeoutError, channel};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -214,14 +215,32 @@ pub struct Runner {
     shown_args: Option<Vec<String>>,
 }
 
+/// How long the output of a stopped command may still arrive before the read gives up.
+const PIPE_GRACE: Duration = Duration::from_secs(1);
+
+/// Ends the command and every process in its group.
+fn kill_tree(child: &mut Child) {
+    #[cfg(unix)]
+    if let Ok(group) = i32::try_from(child.id()) {
+        // SAFETY: kill(2) takes plain integers. The child leads its own group (process_group(0)),
+        // and its pid stays taken while any process of the group lives.
+        unsafe {
+            libc::kill(-group, libc::SIGKILL);
+        }
+    }
+    let _ = child.kill();
+}
+
 fn stop_after(
     child: Arc<Mutex<Child>>,
     timeout: Duration,
+    stopped: Arc<AtomicBool>,
 ) -> (std::sync::mpsc::Sender<()>, std::thread::JoinHandle<bool>) {
     let (done, wait) = channel::<()>();
     let handle = std::thread::spawn(move || {
         if matches!(wait.recv_timeout(timeout), Err(RecvTimeoutError::Timeout)) {
-            let _ = child.lock().unwrap_or_else(|e| e.into_inner()).kill();
+            kill_tree(&mut child.lock().unwrap_or_else(|e| e.into_inner()));
+            stopped.store(true, Ordering::SeqCst);
             true
         } else {
             false
@@ -328,7 +347,8 @@ impl Runner {
             index
         };
         let result = (|| {
-            let mut child = command(program)
+            let mut command = command(program);
+            command
                 .args(args)
                 .envs(self.env.iter().map(|(key, value)| (key, value)))
                 .stdin(if input.is_some() {
@@ -337,18 +357,25 @@ impl Runner {
                     Stdio::null()
                 })
                 .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()
-                .map_err(|e| {
-                    format!("{}: {e}. Install the command and retry.", program.display())
-                })?;
-            let mut stderr = child.stderr.take().ok_or("Missing command stderr")?;
+                .stderr(Stdio::piped());
+            // The command leads its own process group, so a timeout can end the processes that it
+            // started too. One of them would keep the output pipes open, and the read would never end.
+            #[cfg(unix)]
+            {
+                use std::os::unix::process::CommandExt;
+                command.process_group(0);
+            }
+            let mut child = command.spawn().map_err(|e| {
+                format!("{}: {e}. Install the command and retry.", program.display())
+            })?;
+            let stderr = child.stderr.take().ok_or("Missing command stderr")?;
             let stdout = child.stdout.take().ok_or("Missing command stdout")?;
             let stdin = child.stdin.take();
             let child = Arc::new(Mutex::new(child));
+            let stopped = Arc::new(AtomicBool::new(false));
             let watchdog = self
                 .timeout
-                .map(|timeout| stop_after(child.clone(), timeout));
+                .map(|timeout| stop_after(child.clone(), timeout, stopped.clone()));
             let writer = input.map(|input| {
                 std::thread::spawn(move || {
                     stdin
@@ -356,32 +383,68 @@ impl Runner {
                         .write_all(input.as_bytes())
                 })
             });
-            let reader = std::thread::spawn(move || {
-                let mut bytes = Vec::new();
-                stderr
-                    .read_to_end(&mut bytes)
-                    .map(|_| String::from_utf8_lossy(&bytes).into_owned())
-            });
-            let read_result = (|| {
-                let mut stdout = BufReader::new(stdout);
-                let mut row = Vec::new();
-                loop {
-                    row.clear();
-                    if stdout
-                        .read_until(b'\n', &mut row)
-                        .map_err(|e| e.to_string())?
-                        == 0
-                    {
-                        return Ok::<_, String>(());
+            // The pipes are read on threads of their own: after a timeout this function stops
+            // waiting for them, and returns what was read so far.
+            let errors = Arc::new(Mutex::new(Vec::<u8>::new()));
+            let reader = {
+                let errors = errors.clone();
+                std::thread::spawn(move || {
+                    let mut stderr = stderr;
+                    let mut chunk = [0u8; 4096];
+                    loop {
+                        let read = stderr.read(&mut chunk)?;
+                        if read == 0 {
+                            return Ok::<_, std::io::Error>(());
+                        }
+                        errors
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .extend_from_slice(&chunk[..read]);
                     }
-                    let text = String::from_utf8_lossy(&row);
-                    entry.stdout.push_str(&text);
-                    line(text.trim_end_matches(['\n', '\r']));
-                    self.log.lock().unwrap_or_else(|e| e.into_inner())[index] = entry.clone();
+                })
+            };
+            let (rows, incoming) = channel::<std::io::Result<Vec<u8>>>();
+            std::thread::spawn(move || {
+                let mut stdout = BufReader::new(stdout);
+                loop {
+                    let mut row = Vec::new();
+                    let sent = match stdout.read_until(b'\n', &mut row) {
+                        Ok(0) => return,
+                        Ok(_) => rows.send(Ok(row)),
+                        Err(error) => {
+                            let _ = rows.send(Err(error));
+                            return;
+                        }
+                    };
+                    if sent.is_err() {
+                        return;
+                    }
                 }
-            })();
+            });
+            let mut stopped_at = None;
+            let read_result = loop {
+                match incoming.recv_timeout(Duration::from_millis(20)) {
+                    Ok(Ok(row)) => {
+                        let text = String::from_utf8_lossy(&row);
+                        entry.stdout.push_str(&text);
+                        line(text.trim_end_matches(['\n', '\r']));
+                        self.log.lock().unwrap_or_else(|e| e.into_inner())[index] = entry.clone();
+                    }
+                    Ok(Err(error)) => break Err(error.to_string()),
+                    Err(RecvTimeoutError::Disconnected) => break Ok::<_, String>(()),
+                    Err(RecvTimeoutError::Timeout) => {
+                        // A process that left its group can still hold the pipe: give the last
+                        // output a moment, then stop waiting.
+                        if stopped.load(Ordering::SeqCst)
+                            && stopped_at.get_or_insert_with(Instant::now).elapsed() >= PIPE_GRACE
+                        {
+                            break Ok(());
+                        }
+                    }
+                }
+            };
             if read_result.is_err() {
-                let _ = child.lock().unwrap_or_else(|e| e.into_inner()).kill();
+                kill_tree(&mut child.lock().unwrap_or_else(|e| e.into_inner()));
             }
             let status = loop {
                 let polled = child.lock().unwrap_or_else(|e| e.into_inner()).try_wait();
@@ -395,10 +458,25 @@ impl Runner {
                 handle.join().unwrap_or(false)
             });
             entry.exit = status.code();
-            entry.stderr = reader
+            if timed_out {
+                // The pipes may still be open in a process that left the group: take what the
+                // reader has so far and leave it behind.
+                entry.stderr =
+                    String::from_utf8_lossy(&errors.lock().unwrap_or_else(|e| e.into_inner()))
+                        .into_owned();
+                return Err(format!(
+                    "{} did not finish within {} seconds and was stopped.",
+                    program.display(),
+                    self.timeout.unwrap_or_default().as_secs()
+                ));
+            }
+            reader
                 .join()
                 .map_err(|_| "stderr reader stopped")?
                 .map_err(|e| e.to_string())?;
+            entry.stderr =
+                String::from_utf8_lossy(&errors.lock().unwrap_or_else(|e| e.into_inner()))
+                    .into_owned();
             let write_result = writer
                 .map(|writer| {
                     writer
@@ -407,13 +485,6 @@ impl Runner {
                         .and_then(|result| result.map_err(|e| e.to_string()))
                 })
                 .transpose();
-            if timed_out {
-                return Err(format!(
-                    "{} did not finish within {} seconds and was stopped.",
-                    program.display(),
-                    self.timeout.unwrap_or_default().as_secs()
-                ));
-            }
             read_result?;
             if status.success() {
                 write_result?;

@@ -6,9 +6,11 @@ use super::{
     TimeWords, UpdateWords, Words,
 };
 use super::{Clause, Policy, Probe};
+use crate::lang::Lang;
 use time::macros::format_description;
 
 pub const WORDS: Words = Words {
+    lang: Lang::Cs,
     menu: MenuWords {
         quit: |name: &str| format!("Ukončit {name}"),
         window: "Okno",
@@ -521,24 +523,6 @@ pub const WORDS: Words = Words {
         },
     },
     engine: EngineWords {
-        copy_is_active: |path: &str| {
-            format!("{path} je kopie, kterou spouští naplánovaná úloha, proto se neodebírá.")
-        },
-        machine_not_removed: "Strojového klienta spravuje správce, a proto se zde neodebírá.",
-        removal_done: "Hotovo.",
-        restart_failed: |error: &str| {
-            format!("Restart jako správce byl zrušen nebo se nespustil: {error}")
-        },
-        job_not_moved: |was: &str, why: &str| {
-            format!(
-                "Naplánovaná úloha stále spouští {was}, ne nainstalovaný nástroj příkazové řádky: {why}"
-            )
-        },
-        terminal_failed: |error: &str, folder: &str| {
-            format!(
-                "Nástroj je nainstalován, ale nastavení Terminálu selhalo: {error}. Přidejte {folder} do PATH ručně."
-            )
-        },
         tool_replaced: |path: &str, version: &str| format!("{path} je nyní {version}"),
         system_job_finished: "Proces správce skončil. Stav ukáže, zda je úloha SYSTEM potvrzena.",
         verdicts: &[
@@ -1565,6 +1549,29 @@ const LIBRARY: &[(&str, &str)] = &[
     (
         "The profile of the user who runs this app was not found, so the SYSTEM job cannot know whose profile to use.",
         "Profil uživatele, který tuto aplikaci spouští, nebyl nalezen, a úloha SYSTEM proto neví, který profil použít.",
+    ),
+    // The texts that the engine of the app writes: its errors, its warnings and the output of a
+    // removal. The engine stores them in English, and the words of the shown language say them.
+    (
+        "{} is the copy that the scheduled job runs, so it is not removed.",
+        "{} je kopie, kterou spouští naplánovaná úloha, proto se neodebírá.",
+    ),
+    (
+        "The machine client is managed by an administrator and is not removed here.",
+        "Strojového klienta spravuje správce, a proto se zde neodebírá.",
+    ),
+    ("Done.", "Hotovo."),
+    (
+        "The restart as administrator was cancelled or did not start: {words}",
+        "Restart jako správce byl zrušen nebo se nespustil: {}",
+    ),
+    (
+        "The scheduled job still runs {}, not the installed command line tool: {words}",
+        "Naplánovaná úloha stále spouští {}, ne nainstalovaný nástroj příkazové řádky: {}",
+    ),
+    (
+        "The tool is installed, but Terminal setup failed: {words}. Add {} to your PATH by hand.",
+        "Nástroj je nainstalován, ale nastavení Terminálu selhalo: {}. Přidejte {} do PATH ručně.",
     ),
 ];
 

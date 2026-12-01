@@ -16,6 +16,9 @@ pub enum Lang {
 }
 
 impl Lang {
+    /// Every language of the app.
+    pub const ALL: [Lang; 2] = [Lang::En, Lang::Cs];
+
     /// The language of the first tag whose primary subtag is `cs` or `sk` (Czech) or `en`
     /// (English). Other tags are skipped, and a list with none of them gives English.
     pub fn from_tags<I, S>(tags: I) -> Lang

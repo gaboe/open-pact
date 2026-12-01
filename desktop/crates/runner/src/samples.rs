@@ -489,12 +489,41 @@ pub fn changes() -> AcceptPreview {
     }
 }
 
+/// The change of a VPN schedule from 55 minutes to 2 hours, in the words that the library writes
+/// for it. They are long, so the screen has to wrap them.
+pub fn changes_vpn_schedule() -> AcceptPreview {
+    let schedule = |interval: &str| {
+        let schedule: open_pact_core::Schedule = serde_json::from_value(serde_json::json!({
+            "mode": "vpn",
+            "vpn_probe": "10.0.0.1:443",
+            "vpn_probe_name": "vpn.example.org",
+            "interval": interval,
+        }))
+        .expect("a fictional schedule");
+        let text = schedule.to_string();
+        text.strip_prefix("Automatic claims: ")
+            .unwrap_or(&text)
+            .to_owned()
+    };
+    AcceptPreview {
+        signed_hash: hash("a1"),
+        published_hash: hash("b2"),
+        changes: vec![ManifestChange::new(
+            "schedule",
+            Some(schedule("55m")),
+            Some(schedule("2h")),
+        )],
+        schedule_widened: true,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn every_sample_builds() {
+        assert_eq!(changes_vpn_schedule().changes.len(), 1);
         report_good();
         report_approved_without_claim();
         report_needs_action();

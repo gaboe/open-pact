@@ -6,6 +6,7 @@ mod cs;
 mod en;
 mod schedule;
 
+use crate::lang::Lang;
 use time::{OffsetDateTime, UtcOffset};
 
 pub use cs::WORDS as CS;
@@ -13,6 +14,8 @@ pub use en::WORDS as EN;
 pub use schedule::{Clause, Policy, Probe};
 
 pub struct Words {
+    /// The language that these words speak.
+    pub lang: Lang,
     pub menu: MenuWords,
     pub chrome: ChromeWords,
     pub update: UpdateWords,
@@ -405,18 +408,11 @@ pub struct ScreenWords {
     pub package_tool_missing: fn(&str) -> String,
 }
 
-/// The texts of the runtime and the operations: what the Terminal strip and the error line say
-/// about a call. The paths and the names of the library stay as they are.
+/// The texts of the Terminal strip: what it says about a call that went well. The errors and the
+/// warnings of a call are English texts that the library table of the language words when they are
+/// shown, so that a language switch changes them. The paths and the names of the library stay as
+/// they are.
 pub struct EngineWords {
-    /// The argument is the path of the copy.
-    pub copy_is_active: fn(&str) -> String,
-    pub machine_not_removed: &'static str,
-    pub removal_done: &'static str,
-    pub restart_failed: fn(&str) -> String,
-    /// The arguments are the executable the job runs, and why it did not move.
-    pub job_not_moved: fn(&str, &str) -> String,
-    /// The arguments are the error and the folder to add to PATH.
-    pub terminal_failed: fn(&str, &str) -> String,
     /// The arguments are the path and the version.
     pub tool_replaced: fn(&str, &str) -> String,
     pub system_job_finished: &'static str,
@@ -477,8 +473,13 @@ fn pieces(key: &str) -> (Vec<&str>, Vec<Mark>) {
 
 /// The parts of `english` that the marks of `key` stand for. A key without a mark fits only the
 /// same text. Else the first piece must start the text, the last piece must end it, and the pieces
-/// between must come in order: each mark takes what lies before the next piece.
-fn captured<'a>(key: &str, english: &'a str) -> Option<(Vec<Mark>, Vec<&'a str>)> {
+/// between must come in order: each mark takes what lies before the next piece. With `one_sentence`,
+/// a key that ends a sentence stands for one sentence, so a part never holds a full stop and a space.
+fn captured<'a>(
+    key: &str,
+    english: &'a str,
+    one_sentence: bool,
+) -> Option<(Vec<Mark>, Vec<&'a str>)> {
     let (pieces, marks) = pieces(key);
     if marks.is_empty() {
         return (key == english).then(|| (marks, Vec::new()));
@@ -500,7 +501,7 @@ fn captured<'a>(key: &str, english: &'a str) -> Option<(Vec<Mark>, Vec<&'a str>)
     }
     parts.push(&english[at..end]);
     // A key that ends a sentence stands for one sentence: a part never reaches into the next one.
-    if tail.ends_with('.') && parts.iter().any(|part| part.contains(". ")) {
+    if one_sentence && tail.ends_with('.') && parts.iter().any(|part| part.contains(". ")) {
         return None;
     }
     Some((marks, parts))
@@ -522,13 +523,35 @@ fn fill(
     out
 }
 
+/// How far a part of a key that ends a sentence may reach.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Reach {
+    /// Never into another sentence.
+    OneSentence,
+    /// Over a full stop and a space, unless what follows is a sentence that the table knows
+    /// itself. A value such as the path `/Users/A. B` holds one.
+    ToKnownSentence,
+}
+
 fn lookup(
     table: &[(&str, &str)],
     english: &str,
     with: &impl Fn(Mark, &str) -> String,
+    reach: Reach,
 ) -> Option<String> {
     table.iter().find_map(|(key, text)| {
-        let (marks, parts) = captured(key, english)?;
+        let (marks, parts) = captured(key, english, reach == Reach::OneSentence)?;
+        let swallows_a_sentence = |part: &&str| {
+            part.split_inclusive(". ").skip(1).any(|rest| {
+                let rest = rest.trim_end_matches(' ');
+                table
+                    .iter()
+                    .any(|(key, _)| captured(key, rest, true).is_some())
+            })
+        };
+        if reach == Reach::ToKnownSentence && parts.iter().any(swallows_a_sentence) {
+            return None;
+        }
         Some(fill(text, &marks, &parts, with))
     })
 }
@@ -536,7 +559,12 @@ fn lookup(
 /// The text of `english` in a table of library texts: an exact match, or an entry with `{}` marks.
 /// The part that a `{}` stands for stays as it is. `None` when no entry fits.
 pub fn translate_text(table: &[(&str, &str)], english: &str) -> Option<String> {
-    lookup(table, english, &|_, part| part.to_owned())
+    lookup(
+        table,
+        english,
+        &|_, part| part.to_owned(),
+        Reach::OneSentence,
+    )
 }
 
 /// The text that the library writes before a schedule sentence.
@@ -567,8 +595,10 @@ pub fn policy_text(w: &Words, english: &str) -> String {
 }
 
 /// A text that the client library wrote, in the words of the language. The whole text is tried
-/// against the library table first, then each line of it, then each sentence of a line. What no
-/// entry fits stays as the library wrote it: a path, a command or a name stays too.
+/// against the library table first, then each line of it, then each sentence of a line. When a
+/// sentence does not fit, the whole text is tried once more, with parts that may hold a full stop
+/// and a space: a value such as the path `/Users/A. B` is no sentence end. What no entry fits stays
+/// as the library wrote it: a path, a command or a name stays too.
 pub fn library_text(w: &Words, english: &str) -> String {
     let with = |mark, part: &str| match mark {
         Mark::Kept => part.to_owned(),
@@ -576,7 +606,7 @@ pub fn library_text(w: &Words, english: &str) -> String {
         Mark::Words => library_text(w, part),
     };
     let table = w.issue.library;
-    if let Some(text) = lookup(table, english, &with) {
+    if let Some(text) = lookup(table, english, &with, Reach::OneSentence) {
         return text;
     }
     if english.contains('\n') {
@@ -593,17 +623,28 @@ pub fn library_text(w: &Words, english: &str) -> String {
     if sentences.len() < 2 {
         return english.to_owned();
     }
-    let mut found = false;
+    let (mut found, mut complete) = (false, true);
     let words: Vec<String> = sentences
         .into_iter()
-        .map(|sentence| match lookup(table, sentence, &with) {
-            Some(text) => {
-                found = true;
-                text
-            }
-            None => sentence.to_owned(),
-        })
+        .map(
+            |sentence| match lookup(table, sentence, &with, Reach::OneSentence) {
+                Some(text) => {
+                    found = true;
+                    text
+                }
+                None => {
+                    complete = false;
+                    sentence.to_owned()
+                }
+            },
+        )
         .collect();
+    if found && complete {
+        return words.join(" ");
+    }
+    if let Some(text) = lookup(table, english, &with, Reach::ToKnownSentence) {
+        return text;
+    }
     if found {
         words.join(" ")
     } else {
@@ -647,6 +688,7 @@ pub(crate) mod wording_checks {
 
     /// The English static texts of the status screen, the issue and check words and the screen
     /// words. A rendered Czech screen must not contain any of them.
+    #[cfg(feature = "client")]
     pub(crate) fn english_static_texts() -> Vec<&'static str> {
         let mut texts = vec![
             EN.status.check_now,
@@ -748,8 +790,6 @@ pub(crate) mod wording_checks {
             EN.chrome.background_stopped,
             EN.update.no_usable_version,
             EN.update.no_installer,
-            EN.engine.machine_not_removed,
-            EN.engine.removal_done,
             EN.engine.system_job_finished,
             EN.engine.not_installed,
             EN.engine.accepted,
@@ -893,8 +933,6 @@ pub(crate) mod wording_checks {
             (EN.chrome.background_stopped, CS.chrome.background_stopped),
             (EN.update.no_usable_version, CS.update.no_usable_version),
             (EN.update.no_installer, CS.update.no_installer),
-            (EN.engine.machine_not_removed, CS.engine.machine_not_removed),
-            (EN.engine.removal_done, CS.engine.removal_done),
             (EN.engine.system_job_finished, CS.engine.system_job_finished),
             (EN.engine.not_installed, CS.engine.not_installed),
             (EN.engine.accepted, CS.engine.accepted),
@@ -1122,26 +1160,6 @@ pub(crate) mod wording_checks {
             "ChromeWords::runtime_failed"
         );
         assert_ne!(
-            (EN.engine.copy_is_active)("/x"),
-            (CS.engine.copy_is_active)("/x"),
-            "EngineWords::copy_is_active"
-        );
-        assert_ne!(
-            (EN.engine.restart_failed)("x"),
-            (CS.engine.restart_failed)("x"),
-            "EngineWords::restart_failed"
-        );
-        assert_ne!(
-            (EN.engine.job_not_moved)("/x", "y"),
-            (CS.engine.job_not_moved)("/x", "y"),
-            "EngineWords::job_not_moved"
-        );
-        assert_ne!(
-            (EN.engine.terminal_failed)("x", "/y"),
-            (CS.engine.terminal_failed)("x", "/y"),
-            "EngineWords::terminal_failed"
-        );
-        assert_ne!(
             (EN.engine.tool_replaced)("/x", "y"),
             (CS.engine.tool_replaced)("/x", "y"),
             "EngineWords::tool_replaced"
@@ -1280,10 +1298,6 @@ mod tests {
         let texts = [
             (CS.screen.package_tool_missing)("/fictional/open-pact-client"),
             (CS.chrome.runtime_failed)("fictional error"),
-            (CS.engine.copy_is_active)("/fictional/open-pact-client"),
-            (CS.engine.restart_failed)("fictional error"),
-            (CS.engine.job_not_moved)("/fictional/open-pact-client", "fictional error"),
-            (CS.engine.terminal_failed)("fictional error", "/fictional/bin"),
             (CS.engine.tool_replaced)("/fictional/open-pact-client", "0.1.0"),
             (CS.engine.opened)("fictional", 1),
             (CS.engine.preview)("Fictional Co", true),
@@ -1430,6 +1444,26 @@ mod tests {
             Some("Odeslat pod a.")
         );
         assert_eq!(translate_text(table, "Send it under a. Then stop."), None);
+    }
+
+    #[test]
+    fn a_value_with_a_full_stop_and_a_space_does_not_stop_a_known_text_from_being_read() {
+        let english = "Delete the client files in /Users/A. B: device.json.";
+        let czech = "Smazat soubory klienta v /Users/A. B: device.json.";
+        assert_eq!(library_text(&CS, english), czech);
+        assert_eq!(
+            library_text(
+                &CS,
+                "Delete the client files in /Users/A. B: device.json. Then delete the folders x when they are empty."
+            ),
+            "Smazat soubory klienta v /Users/A. B: device.json. Potom smazat složky x, až budou prázdné."
+        );
+        assert_eq!(library_text(&EN, english), english);
+        // Two sentences that the table knows stay two sentences.
+        assert_eq!(
+            library_text(&CS, "Delete the empty folder a. Delete the empty folder b."),
+            "Smazat prázdnou složku a. Smazat prázdnou složku b."
+        );
     }
 
     #[test]

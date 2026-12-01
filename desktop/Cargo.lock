@@ -6011,6 +6011,7 @@ dependencies = [
  "gpui-pre",
  "gpui-pre-apple",
  "gpui-pre-platform",
+ "libc",
  "open-pact-client",
  "open-pact-core",
  "percent-encoding",

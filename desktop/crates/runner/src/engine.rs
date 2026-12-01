@@ -2,6 +2,7 @@
 //! it, and keeps the log of what the app asked the library to do. A call never runs on the GPUI
 //! thread, so a claim lock that a call holds never blocks the window.
 
+use crate::lang::Lang;
 use crate::ownership::{self, OtherCopy};
 use crate::words::{OpenStep, Words};
 use crate::{Runner, args, client, find_on_path, tool_path};
@@ -34,12 +35,58 @@ pub fn silent() -> Progress {
     Arc::new(|_| {})
 }
 
-/// One call of the library, as the Terminal strip shows it. `result` is `None` while it runs.
+/// The result of an operation that went well, worded in every language of the app. A text that
+/// the words of one language make (a count with its Czech plural) cannot be made from the English
+/// one, so each language has its text, and the Terminal strip picks the one of the shown language
+/// when it draws. A language switch then changes a result that is already in the log.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Said(Vec<(Lang, String)>);
+
+impl Said {
+    /// The text that each language's words make.
+    pub fn of(say: impl Fn(&Words) -> String) -> Self {
+        Self(
+            Lang::ALL
+                .into_iter()
+                .map(|lang| (lang, say(lang.words())))
+                .collect(),
+        )
+    }
+
+    /// The text in the words of `w`.
+    pub fn text(&self, w: &Words) -> &str {
+        self.0
+            .iter()
+            .find_map(|(lang, text)| (*lang == w.lang).then_some(text.as_str()))
+            .unwrap_or_default()
+    }
+}
+
+/// A text that reads the same in every language: a path, a version, a command's output.
+impl From<String> for Said {
+    fn from(text: String) -> Self {
+        Self(
+            Lang::ALL
+                .into_iter()
+                .map(|lang| (lang, text.clone()))
+                .collect(),
+        )
+    }
+}
+
+impl From<&str> for Said {
+    fn from(text: &str) -> Self {
+        text.to_owned().into()
+    }
+}
+
+/// One call of the library, as the Terminal strip shows it. `result` is `None` while it runs. An
+/// error is the English text of the call: the words of the shown language say it when it is drawn.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OperationEntry {
     pub operation: String,
     pub at: String,
-    pub result: Option<Result<String, String>>,
+    pub result: Option<Result<Said, String>>,
 }
 
 /// What the app asked the library to do, in order: the operation, its time and its result.
@@ -70,14 +117,14 @@ impl OperationLog {
         entries.len() - 1
     }
 
-    pub fn finish(&self, place: usize, result: Result<String, String>) {
+    pub fn finish(&self, place: usize, result: Result<impl Into<Said>, String>) {
         if let Some(entry) = self.lock().get_mut(place) {
-            entry.result = Some(result);
+            entry.result = Some(result.map(Into::into));
         }
     }
 
     /// An operation that is over already.
-    pub fn record(&self, operation: &str, result: Result<String, String>) {
+    pub fn record(&self, operation: &str, result: Result<impl Into<Said>, String>) {
         let place = self.begin(operation);
         self.finish(place, result);
     }
@@ -161,7 +208,7 @@ impl Engine {
     pub fn call<T, F>(
         &self,
         operation: &str,
-        summary: impl FnOnce(&T, &Words) -> String + Send + 'static,
+        summary: impl Fn(&T, &Words) -> String + Send + 'static,
         work: F,
     ) -> Reply<T>
     where
@@ -177,7 +224,7 @@ impl Engine {
             log.finish(
                 place,
                 match &result {
-                    Ok(value) => Ok(summary(value, words)),
+                    Ok(value) => Ok(Said::of(|w| summary(value, w))),
                     Err(error) => Err(error.clone()),
                 },
             );
@@ -239,15 +286,19 @@ pub enum Installed {
 pub fn refresh_installed(
     runner: &Runner,
     log: &OperationLog,
-    w: &Words,
     bundled: &Path,
     installed: &Path,
 ) -> Result<Installed, String> {
-    if !installed.is_file() {
-        return Ok(Installed::Missing);
-    }
     // A version check that hangs must not keep the app from ever showing its first screen.
     let runner = &runner.with_timeout(STARTUP_TIMEOUT);
+    if !installed.is_file() {
+        // The install screen names the version of the bundled copy, from this run. A package app
+        // has the bundled copy as its installed one, so there is nothing else to ask.
+        if bundled != installed {
+            let _ = client::version(runner, bundled);
+        }
+        return Ok(Installed::Missing);
+    }
     let wanted = client::version(runner, bundled)?;
     if client::version(runner, installed).is_ok_and(|found| found == wanted) {
         return Ok(Installed::Current);
@@ -256,9 +307,10 @@ pub fn refresh_installed(
     let result = client::install(runner, bundled, installed);
     log.finish(
         place,
-        result
-            .clone()
-            .map(|()| (w.engine.tool_replaced)(&installed.display().to_string(), &wanted)),
+        result.clone().map(|()| {
+            let path = installed.display().to_string();
+            Said::of(|w| (w.engine.tool_replaced)(&path, &wanted))
+        }),
     );
     result.map(|()| Installed::Replaced)
 }
@@ -298,15 +350,19 @@ pub fn live_active(installed: &Path) -> Option<PathBuf> {
 /// the window opened changes what is protected.
 pub fn remove_copy(
     runner: &Runner,
-    w: &Words,
     copy: &OtherCopy,
     read_active: impl FnOnce() -> Option<PathBuf>,
 ) -> Result<String, String> {
     if ownership::is_active(copy, read_active().as_deref()) {
-        return Err((w.engine.copy_is_active)(&copy.path.display().to_string()));
+        return Err(format!(
+            "{} is the copy that the scheduled job runs, so it is not removed.",
+            copy.path.display()
+        ));
     }
-    let removal = ownership::removal(copy, crate::update::Platform::current())
-        .ok_or_else(|| w.engine.machine_not_removed.to_owned())?;
+    let removal =
+        ownership::removal(copy, crate::update::Platform::current()).ok_or_else(|| {
+            "The machine client is managed by an administrator and is not removed here.".to_owned()
+        })?;
     let log = runner
         .with_timeout(Duration::from_secs(300))
         .with_env(&removal.call.env)
@@ -314,7 +370,7 @@ pub fn remove_copy(
     let output = format!("{}\n{}", log.stdout.trim(), log.stderr.trim());
     let output = output.trim();
     Ok(if output.is_empty() {
-        w.engine.removal_done.to_owned()
+        "Done.".to_owned()
     } else {
         output.to_owned()
     })
@@ -322,12 +378,7 @@ pub fn remove_copy(
 
 /// Starts the machine client elevated to install the SYSTEM job. The library cannot elevate, so
 /// this is the one place where the app runs the command line tool as a process.
-pub fn install_system_job(
-    runner: &Runner,
-    log: &OperationLog,
-    w: &Words,
-    home: &Path,
-) -> Result<(), String> {
+pub fn install_system_job(runner: &Runner, log: &OperationLog, home: &Path) -> Result<(), String> {
     let place = log.begin("Schedule on --system (administrator)");
     let result = open_pact_client::machine::machine_executable()
         .map_err(|error| format!("{error:#}"))
@@ -343,7 +394,7 @@ pub fn install_system_job(
         place,
         result
             .clone()
-            .map(|()| w.engine.system_job_finished.to_owned()),
+            .map(|()| Said::of(|w| w.engine.system_job_finished.to_owned())),
     );
     result
 }
@@ -351,12 +402,7 @@ pub fn install_system_job(
 /// Starts this app again through the UAC prompt, for a join that needs administrator rights. The
 /// caller quits this instance when it gets `Ok`. A cancelled prompt is an error with a plain text.
 /// `link` is the join link that the new process opens with, when the join started from one.
-pub fn restart_elevated(
-    runner: &Runner,
-    w: &Words,
-    exe: &Path,
-    link: Option<&str>,
-) -> Result<(), String> {
+pub fn restart_elevated(runner: &Runner, exe: &Path, link: Option<&str>) -> Result<(), String> {
     let call = ownership::elevated_restart(exe, link);
     // The log, and the Terminal strip that shows it, get the command without the invitation.
     let shown = ownership::elevated_restart_shown(exe, link);
@@ -365,7 +411,9 @@ pub fn restart_elevated(
         .with_shown_args(shown.args)
         .run(Path::new(&call.program), &call.args)
         .map(|_| ())
-        .map_err(|error| (w.engine.restart_failed)(&error))
+        .map_err(|error| {
+            format!("The restart as administrator was cancelled or did not start: {error}")
+        })
 }
 
 /// The profile that the SYSTEM job reads its `~` paths from: the one of the user who runs the app, from
@@ -399,7 +447,6 @@ fn rewrite_wanted(
 pub async fn inspect(
     runner: Runner,
     log: OperationLog,
-    w: &'static Words,
     bundled: PathBuf,
     installed: PathBuf,
     progress: Progress,
@@ -425,8 +472,10 @@ pub async fn inspect(
             }
             Err(error) => {
                 let text = format!("{error:#}");
-                log.finish(place, Err(text.clone()));
-                warning = Some((w.engine.job_not_moved)(&was, &text));
+                log.finish(place, Err::<Said, _>(text.clone()));
+                warning = Some(format!(
+                    "The scheduled job still runs {was}, not the installed command line tool: {text}"
+                ));
             }
         }
     }
@@ -456,7 +505,6 @@ pub async fn inspect(
 pub async fn open(
     runner: Runner,
     log: OperationLog,
-    w: &'static Words,
     bundled: PathBuf,
     installed: PathBuf,
     progress: Progress,
@@ -468,13 +516,13 @@ pub async fn open(
         bundled.clone(),
         installed.clone(),
     );
-    let state = tokio::task::spawn_blocking(move || refresh_installed(&r, &l, w, &b, &i))
+    let state = tokio::task::spawn_blocking(move || refresh_installed(&r, &l, &b, &i))
         .await
         .map_err(|e| e.to_string())??;
     if state == Installed::Missing {
         return Ok(None);
     }
-    inspect(runner, log, w, bundled, installed, progress)
+    inspect(runner, log, bundled, installed, progress)
         .await
         .map(Some)
 }
@@ -485,7 +533,6 @@ pub async fn open(
 pub fn install_tool(
     runner: &Runner,
     log: &OperationLog,
-    w: &Words,
     bundled: &Path,
     installed: &Path,
     also_terminal: bool,
@@ -500,12 +547,12 @@ pub fn install_tool(
     result?;
     Ok(if also_terminal {
         client::enable_terminal(installed).err().map(|error| {
-            (w.engine.terminal_failed)(
-                &error,
-                &installed
-                    .parent()
-                    .map(|p| p.display().to_string())
-                    .unwrap_or_default(),
+            let folder = installed
+                .parent()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default();
+            format!(
+                "The tool is installed, but Terminal setup failed: {error}. Add {folder} to your PATH by hand."
             )
         })
     } else {
@@ -517,7 +564,6 @@ pub fn install_tool(
 pub async fn install(
     runner: Runner,
     log: OperationLog,
-    w: &'static Words,
     bundled: PathBuf,
     installed: PathBuf,
     also_terminal: bool,
@@ -530,11 +576,11 @@ pub async fn install(
         installed.clone(),
     );
     let terminal = tokio::task::spawn_blocking(move || {
-        install_tool(&r, &l, w, &b, &i, also_terminal, STARTUP_TIMEOUT)
+        install_tool(&r, &l, &b, &i, also_terminal, STARTUP_TIMEOUT)
     })
     .await
     .map_err(|e| e.to_string())??;
-    let mut opened = inspect(runner, log, w, bundled, installed, progress).await?;
+    let mut opened = inspect(runner, log, bundled, installed, progress).await?;
     opened.warning = terminal.or(opened.warning);
     Ok(opened)
 }
@@ -594,7 +640,7 @@ mod tests {
         assert_eq!(entries[0].operation, "Status");
         assert_eq!(
             entries[0].result,
-            Some(Ok(verdict_word(report.verdict).to_owned()))
+            Some(Ok(verdict_word(report.verdict).to_owned().into()))
         );
     }
 
@@ -683,10 +729,8 @@ mod tests {
     fn removing_the_active_user_job_copy_is_refused_before_any_command_runs() {
         let active = Path::new("/opt/fictional/bin/open-pact-client");
         let copy = OtherCopy::new(active.to_path_buf(), ownership::Source::Other);
-        let error = remove_copy(&Runner::default(), &crate::words::EN, &copy, || {
-            Some(active.to_path_buf())
-        })
-        .unwrap_err();
+        let error =
+            remove_copy(&Runner::default(), &copy, || Some(active.to_path_buf())).unwrap_err();
         assert!(error.contains("/opt/fictional/bin/open-pact-client"));
         assert!(error.contains("scheduled job runs"));
     }
@@ -698,7 +742,7 @@ mod tests {
         let copy = OtherCopy::new(path.to_path_buf(), ownership::Source::MachineClient);
         // The job was rewritten or removed after the window opened: no copy is protected now.
         let read = std::cell::Cell::new(false);
-        let outcome = remove_copy(&Runner::default(), &crate::words::EN, &copy, || {
+        let outcome = remove_copy(&Runner::default(), &copy, || {
             read.set(true);
             None
         });
@@ -746,7 +790,7 @@ mod tests {
         let log = OperationLog::default();
         let place = log.begin("Join");
         assert_eq!(log.entries()[0].result, None);
-        log.finish(place, Ok("done".into()));
+        log.finish(place, Ok::<Said, String>("done".into()));
         assert_eq!(log.entries()[0].result, Some(Ok("done".into())));
     }
 
@@ -766,7 +810,6 @@ mod tests {
         let error = install_tool(
             &Runner::default(),
             &log,
-            &crate::words::EN,
             &bundled,
             &installed,
             false,
@@ -782,5 +825,100 @@ mod tests {
         assert!(!installed.exists());
         assert_eq!(log.entries()[0].operation, "Install the command line tool");
         assert_eq!(log.entries()[0].result, Some(Err(error)));
+    }
+
+    /// A tool that starts a background process (a shell that does not `exec`) keeps the pipes of
+    /// its version check open through that process. The timeout ends the whole group, and the
+    /// install does not wait for the pipes.
+    #[cfg(unix)]
+    #[test]
+    fn an_install_stops_when_the_bundled_tool_hangs_in_a_process_that_it_started() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let bundled = temp.path().join("open-pact-client");
+        std::fs::write(&bundled, "#!/bin/sh\n/bin/sleep 602 &\nwait\n").unwrap();
+        std::fs::set_permissions(&bundled, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let installed = temp.path().join("bin").join("open-pact-client");
+        let timeout = Duration::from_millis(300);
+        let before = std::time::Instant::now();
+        let error = install_tool(
+            &Runner::default(),
+            &OperationLog::default(),
+            &bundled,
+            &installed,
+            false,
+            timeout,
+        )
+        .unwrap_err();
+        assert!(
+            before.elapsed() < timeout + Duration::from_secs(5),
+            "the install waited {:?}",
+            before.elapsed()
+        );
+        assert!(error.contains("did not finish"), "{error}");
+        assert!(!installed.exists());
+    }
+
+    /// The install screen names the bundled version, so the open asks for it even when no copy is
+    /// installed yet. A package app, whose installed copy is the bundled one, asks for nothing.
+    #[cfg(unix)]
+    #[test]
+    fn the_open_asks_the_bundled_tool_for_its_version_when_no_copy_is_installed() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let bundled = temp.path().join("open-pact-client");
+        std::fs::write(&bundled, "#!/bin/sh\necho 'open-pact-client 9.9.9'\n").unwrap();
+        std::fs::set_permissions(&bundled, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let installed = temp.path().join("bin").join("open-pact-client");
+        let runner = Runner::default();
+        let state =
+            refresh_installed(&runner, &OperationLog::default(), &bundled, &installed).unwrap();
+        assert_eq!(state, Installed::Missing);
+        let logs = runner.logs();
+        assert_eq!(logs.len(), 1);
+        assert_eq!(logs[0].args, ["--version"]);
+        assert_eq!(logs[0].stdout.trim(), "open-pact-client 9.9.9");
+        // A package app: the installed copy is the bundled one, and it is not there.
+        let package = Runner::default();
+        refresh_installed(&package, &OperationLog::default(), &installed, &installed).unwrap();
+        assert!(package.logs().is_empty());
+    }
+
+    #[test]
+    fn a_result_is_worded_in_the_language_that_is_shown_when_it_is_read() {
+        let said = Said::of(|w| (w.engine.changes)(3));
+        assert_eq!(said.text(&crate::words::EN), "3 changes");
+        assert_eq!(said.text(&crate::words::CS), "3 změny");
+        let same: Said = "/opt/fictional/bin".to_owned().into();
+        assert_eq!(same.text(&crate::words::CS), "/opt/fictional/bin");
+    }
+
+    /// The error of an operation is stored in English. Each language's words say it when it is
+    /// shown, so a switch changes it.
+    #[test]
+    fn the_engine_errors_are_english_and_the_czech_words_say_them() {
+        use crate::words::library_text;
+        let active = Path::new("/opt/fictional/bin/open-pact-client");
+        let copy = OtherCopy::new(active.to_path_buf(), ownership::Source::Other);
+        let error =
+            remove_copy(&Runner::default(), &copy, || Some(active.to_path_buf())).unwrap_err();
+        assert_eq!(
+            library_text(&crate::words::EN, &error),
+            "/opt/fictional/bin/open-pact-client is the copy that the scheduled job runs, so it is not removed."
+        );
+        assert_eq!(
+            library_text(&crate::words::CS, &error),
+            "/opt/fictional/bin/open-pact-client je kopie, kterou spouští naplánovaná úloha, proto se neodebírá."
+        );
+        let restart = "The restart as administrator was cancelled or did not start: The operation was canceled by the user. (os error 1223)";
+        let czech = library_text(&crate::words::CS, restart);
+        assert!(czech.starts_with("Restart jako správce byl zrušen nebo se nespustil: "));
+        assert_ne!(czech, restart);
+        let terminal = "The tool is installed, but Terminal setup failed: cannot write. Try again. Add /home/fictional/.local/bin to your PATH by hand.";
+        assert_eq!(
+            library_text(&crate::words::CS, terminal),
+            "Nástroj je nainstalován, ale nastavení Terminálu selhalo: cannot write. Try again. Přidejte /home/fictional/.local/bin do PATH ručně."
+        );
+        assert_eq!(library_text(&crate::words::CS, "Done."), "Hotovo.");
     }
 }

@@ -265,20 +265,20 @@ impl Outcome {
             Self::Check(check, _) if check.accepted => e.accepted.into(),
             Self::Check(check, _) => (e.denied)(&check.reasons.join("; ")),
             Self::Changes(changes) => (e.changes)(changes.changes.len()),
-            Self::Removed(output, _) => first(output),
+            Self::Removed(output, _) => library_text(w, &first(output)),
             Self::UninstallPreview(plan, notes) => (e.steps_notes)(plan.steps.len(), notes.len()),
             Self::Uninstalled(removed) => {
                 (e.steps_done_left)(removed.done.len(), removed.left.len())
             }
             Self::UninstallFailed(error, ..) | Self::UninstallLost(error) => {
-                (e.failed)(&first(error))
+                (e.failed)(&library_text(w, &first(error)))
             }
             Self::ManifestChanged(..) => e.manifest_changed.into(),
             Self::ApprovalNeeded(approved) => (e.waits_for_approval)(approved.steps.len()),
             Self::Unreadable(unreadable) => {
                 (e.unknown)(unreadable.text(w).lines().last().unwrap_or_default())
             }
-            Self::JoinFailed(_, why) => (e.failed)(&first(why)),
+            Self::JoinFailed(_, why) => (e.failed)(&library_text(w, &first(why))),
         }
     }
 }
@@ -369,6 +369,8 @@ enum Notice {
     Unreadable(Unreadable),
     /// A button was pressed while a step still runs.
     Busy,
+    /// The SYSTEM job cannot be installed yet: the app waits for the administrator step.
+    SystemWait,
     /// The command line tool inside the package app is missing. The path is the one that the app
     /// looked at.
     PackageToolMissing(String),
@@ -378,6 +380,7 @@ impl Notice {
     fn text(&self, w: &Words) -> String {
         match self {
             Notice::Busy => w.chrome.busy.to_owned(),
+            Notice::SystemWait => w.screen.system_wait.to_owned(),
             Notice::PackageToolMissing(path) => (w.screen.package_tool_missing)(path),
             Notice::Text(text) => library_text(w, text),
             Notice::Link(link) => link.text(w),
@@ -565,23 +568,15 @@ impl AppView {
         let system_route = self.system_route;
         match operation {
             Operation::Open => engine.call("Open", Outcome::summary, async move {
-                engine::open(runner, log, words, bundled, installed, progress)
+                engine::open(runner, log, bundled, installed, progress)
                     .await
                     .map(Outcome::Opened)
             }),
             Operation::Install(also_terminal) => {
                 engine.call("Install", Outcome::summary, async move {
-                    engine::install(
-                        runner,
-                        log,
-                        words,
-                        bundled,
-                        installed,
-                        also_terminal,
-                        progress,
-                    )
-                    .await
-                    .map(Outcome::Installed)
+                    engine::install(runner, log, bundled, installed, also_terminal, progress)
+                        .await
+                        .map(Outcome::Installed)
                 })
             }
             Operation::Preview(invitation) => {
@@ -636,7 +631,7 @@ impl AppView {
                 engine.call("Restart as administrator", Outcome::summary, async move {
                     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
                     engine::blocking(move || {
-                        engine::restart_elevated(&runner, words, &exe, link.as_deref())
+                        engine::restart_elevated(&runner, &exe, link.as_deref())
                     })
                     .await?;
                     Ok(Outcome::Restarted)
@@ -681,10 +676,8 @@ impl AppView {
                     let session = engine::session(&installed)?;
                     if enabled && cfg!(windows) && system_route {
                         let home = session.home().to_path_buf();
-                        engine::blocking(move || {
-                            engine::install_system_job(&runner, &log, words, &home)
-                        })
-                        .await?;
+                        engine::blocking(move || engine::install_system_job(&runner, &log, &home))
+                            .await?;
                     } else {
                         session
                             .schedule(enabled)
@@ -740,7 +733,7 @@ impl AppView {
                     let (run, target, home) = (runner.clone(), copy, installed.clone());
                     // The live receipt decides what the job runs now, not what the window saw at open.
                     let output = engine::blocking(move || {
-                        engine::remove_copy(&run, words, &target, || engine::live_active(&home))
+                        engine::remove_copy(&run, &target, || engine::live_active(&home))
                     })
                     .await?;
                     let others = engine::blocking(move || {
@@ -761,7 +754,7 @@ impl AppView {
             return;
         }
         if matches!(operation, Operation::Schedule(true)) && self.enable_blocked {
-            self.error = Some(Notice::Text(self.lang.words().screen.system_wait.into()));
+            self.error = Some(Notice::SystemWait);
             cx.notify();
             return;
         }
@@ -1055,7 +1048,6 @@ impl AppView {
                             Button::new("remove-copy")
                                 .label(w.status.remove_copy)
                                 .small()
-                                .disabled(self.busy)
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.run(Operation::RemoveCopy(copy.clone()), cx)
                                 })),
@@ -1070,7 +1062,8 @@ impl AppView {
         if let Some(output) = &self.removal_output {
             view = view
                 .child(note(w.status.output_of_removal))
-                .child(code(output.clone()));
+                // "Done." is a text of the app, and the output of a command stays as it is.
+                .child(code(library_text(w, output)));
         }
         Some(view)
     }
@@ -1085,7 +1078,8 @@ impl AppView {
     ) -> Button {
         let button = Button::new(id)
             .label(text)
-            .disabled(self.busy)
+            // A click during a step is not disabled: its handler shows the busy note and starts nothing.
+            .debug_selector(|| id.to_owned())
             .on_click(cx.listener(move |this, _, _, cx| {
                 let operation = operation(this, cx);
                 this.run(operation, cx);
@@ -1346,7 +1340,7 @@ impl AppView {
                                     },
                                     cx,
                                 )
-                                .disabled(self.busy || !matches),
+                                .disabled(!matches),
                             ),
                     )
             }
@@ -1453,7 +1447,6 @@ impl AppView {
                                         Button::new("cli-update")
                                             .label(w.update.update_button)
                                             .small()
-                                            .disabled(self.busy)
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 this.run(Operation::UpdateCli(command.clone()), cx)
                                             })),
@@ -1479,7 +1472,6 @@ impl AppView {
                                     Button::new(("issue-action", i))
                                         .label(action.label(w))
                                         .small()
-                                        .disabled(self.busy)
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             let operation = match action {
                                                 IssueAction::InstallJob => {
@@ -1625,7 +1617,6 @@ impl AppView {
                                                 div().flex_none().child(
                                                     Switch::new("schedule")
                                                         .checked(consented)
-                                                        .disabled(self.busy)
                                                         .on_click(cx.listener(
                                                             |this, checked: &bool, _, cx| {
                                                                 this.run(
@@ -1669,7 +1660,6 @@ impl AppView {
                                                     w.issue.install_job
                                                 })
                                                 .small()
-                                                .disabled(self.busy)
                                                 .on_click(cx.listener(|this, _, _, cx| {
                                                     this.run(Operation::Schedule(true), cx)
                                                 })),
@@ -1794,7 +1784,6 @@ impl AppView {
                             .child(
                                 Button::new("cancel-uninstall")
                                     .label(w.remove.cancel)
-                                    .disabled(self.busy)
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.run(Operation::Status, cx)
                                     })),
@@ -1803,7 +1792,7 @@ impl AppView {
                                 Button::new("uninstall-everything")
                                     .label(w.remove.run)
                                     .danger()
-                                    .disabled(self.busy || nothing)
+                                    .disabled(nothing)
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.run(Operation::Uninstall(view.clone()), cx)
                                     })),
@@ -1823,7 +1812,6 @@ impl AppView {
                         .child(
                             Button::new("cancel-uninstall")
                                 .label(w.remove.cancel)
-                                .disabled(self.busy)
                                 .on_click(
                                     cx.listener(|this, _, _, cx| this.run(Operation::Status, cx)),
                                 ),
@@ -1899,22 +1887,40 @@ impl AppView {
             Screen::Changed(changes) => {
                 let mut list = table();
                 for change in &changes.changes {
-                    let before = change.before.clone().unwrap_or_default();
-                    list = list.child(row(
-                        change.id.clone(),
+                    let say = |text: &str| change_text(w, &change.id, text);
+                    let now = change
+                        .after
+                        .as_deref()
+                        .map_or_else(|| w.status.removed_item.to_owned(), say);
+                    let was = match change.before.as_deref() {
+                        None | Some("") => w.status.new_item.to_owned(),
+                        Some(before) => (w.status.was_item)(&say(before)),
+                    };
+                    // Every part may shrink and wrap, so a long schedule never leaves the window.
+                    // Below the narrow width the old value stacks under the new one, and both
+                    // stack under the id, as the rows of the status screen do.
+                    list = list.child(
                         div()
                             .flex()
-                            .gap_2()
-                            .child(duration_text(
-                                w,
-                                change.after.as_deref().unwrap_or(w.status.removed_item),
-                            ))
-                            .child(div().text_color(rgb(MUTED)).child(if before.is_empty() {
-                                w.status.new_item.to_owned()
-                            } else {
-                                (w.status.was_item)(&duration_text(w, &before))
-                            })),
-                    ));
+                            .items_center()
+                            .justify_between()
+                            .gap_4()
+                            .py(px(9.))
+                            .border_b_1()
+                            .border_color(rgb(RULE_2))
+                            .when(self.narrow, |row| row.flex_col().items_stretch().gap_1())
+                            // The id keeps room for its words, and a long one wraps inside that room.
+                            .child(div().flex_none().max_w(px(200.)).child(change.id.clone()))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .flex()
+                                    .gap_2()
+                                    .when(self.narrow, |value| value.flex_col().gap_1())
+                                    .child(div().min_w_0().text_color(rgb(INK_2)).child(now))
+                                    .child(div().min_w_0().text_color(rgb(MUTED)).child(was)),
+                            ),
+                    );
                 }
                 column()
                     .child(verdict(
@@ -2114,6 +2120,16 @@ fn response_word(w: &Words, response: &str) -> String {
         other => other,
     }
     .to_owned()
+}
+
+/// A value of a manifest change in the words of the language. A schedule is said as the status
+/// screen says it. Other values are rules and their durations.
+fn change_text(w: &Words, id: &str, text: &str) -> String {
+    if id == "schedule" {
+        policy_text(w, text)
+    } else {
+        duration_text(w, text)
+    }
 }
 
 fn schedule_text(w: &Words, schedule: &Schedule) -> String {
@@ -2635,6 +2651,18 @@ fn snapshots(output: PathBuf) {
             "client-6-changed",
             Screen::Changed(Arc::new(samples::changes())),
         ),
+        (
+            "client-6-changed-schedule-420",
+            Screen::Changed(Arc::new(samples::changes_vpn_schedule())),
+        ),
+        (
+            "client-6-changed-schedule-420-cs",
+            Screen::Changed(Arc::new(samples::changes_vpn_schedule())),
+        ),
+        (
+            "client-6-changed-schedule-cs",
+            Screen::Changed(Arc::new(samples::changes_vpn_schedule())),
+        ),
         ("client-4-action-cs", Screen::Status(Arc::new(status()))),
         ("client-5-good-cs", Screen::Status(Arc::new(samples::report_good()))),
         ("client-8-denied-cs", Screen::Status(Arc::new(status()))),
@@ -2841,9 +2869,9 @@ fn snapshots(output: PathBuf) {
                         );
                         log.record(
                             "Move the scheduled job to the installed command line tool",
-                            Ok("/opt/fictional/bin/open-pact-client -> /Users/fictional/.local/bin/open-pact-client".into()),
+                            Ok::<String, String>("/opt/fictional/bin/open-pact-client -> /Users/fictional/.local/bin/open-pact-client".into()),
                         );
-                        log.record("Check", Err("The gateway did not answer.".into()));
+                        log.record("Check", Err::<String, _>("The gateway did not answer.".into()));
                         log.begin("Status");
                     }
                     if name == "client-e-waiting" {
@@ -2861,6 +2889,8 @@ mod tests {
     // Named imports: a glob would bring in the `#[gpui::test]` macro in place of `#[test]`.
     #[cfg(feature = "snapshot")]
     use super::AppView;
+    #[cfg(feature = "snapshot")]
+    use super::change_text;
     #[cfg(feature = "snapshot")]
     use super::status_after_read;
     use super::{
@@ -2936,6 +2966,58 @@ mod tests {
         assert_ne!(broken.text(&EN), broken.text(&CS));
         assert_ne!(Notice::Busy.text(&EN), Notice::Busy.text(&CS));
         assert_eq!(Notice::Busy.text(&EN), "Wait until the current step ends.");
+    }
+
+    /// The English text that the engine stores is worded when it is shown, so a language switch
+    /// changes an error that is already on screen, and so does the result in the Terminal strip.
+    #[cfg(feature = "snapshot")]
+    #[test]
+    fn an_engine_error_and_a_terminal_result_read_in_the_language_that_is_shown() {
+        let error = Notice::Text(
+            "The restart as administrator was cancelled or did not start: access denied".into(),
+        );
+        assert_eq!(
+            error.text(&EN),
+            "The restart as administrator was cancelled or did not start: access denied"
+        );
+        assert_eq!(
+            error.text(&CS),
+            "Restart jako správce byl zrušen nebo se nespustil: access denied"
+        );
+        assert_eq!(Notice::SystemWait.text(&EN), EN.screen.system_wait);
+        assert_eq!(Notice::SystemWait.text(&CS), CS.screen.system_wait);
+        let changes = Outcome::Changes(samples::changes());
+        assert_eq!(changes.summary(&EN), "2 changes");
+        assert_eq!(changes.summary(&CS), "2 změny");
+        let failed = Outcome::UninstallLost(
+            "The restart as administrator was cancelled or did not start: x".into(),
+        );
+        assert_eq!(
+            failed.summary(&CS),
+            "selhalo: Restart jako správce byl zrušen nebo se nespustil: x"
+        );
+    }
+
+    /// The old and the new schedule of a change read in the language of the window.
+    #[cfg(feature = "snapshot")]
+    #[test]
+    fn a_schedule_change_reads_in_czech_in_czech() {
+        let sample = samples::changes_vpn_schedule();
+        let change = &sample.changes[0];
+        let (before, after) = (
+            change.before.as_deref().unwrap(),
+            change.after.as_deref().unwrap(),
+        );
+        assert!(change_text(&EN, &change.id, before).contains("every 55 minutes"));
+        let czech = change_text(&CS, &change.id, before);
+        assert!(czech.contains("každých 55 minut"), "{czech}");
+        assert!(!czech.contains("every"), "{czech}");
+        assert!(change_text(&CS, &change.id, after).contains("každé 2 hodiny"));
+        // Another value stays a duration.
+        assert_eq!(
+            change_text(&CS, "Send results automatically", "55m"),
+            "55 min"
+        );
     }
 
     #[test]
@@ -3136,6 +3218,48 @@ mod tests {
             view.read_with(cx, |view, _| view.error_text()),
             Some(CS.link.already_joined.to_owned())
         );
+    }
+
+    /// A click on an action button during a step is not lost: the button is not disabled, its
+    /// handler shows the busy note and starts nothing.
+    #[cfg(feature = "snapshot")]
+    #[gpui::test]
+    fn a_click_on_an_action_button_during_a_step_shows_the_busy_note_and_starts_nothing(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(runner::desktop::init);
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            let mut app = AppView::new(
+                Screen::Status(std::sync::Arc::new(samples::report_good())),
+                Engine::start(&runner::words::EN).expect("the background runtime"),
+                Runner::default(),
+                "open-pact-client".into(),
+                "open-pact-client".into(),
+                window,
+                cx,
+            );
+            app.lang = Lang::En;
+            app.busy = true;
+            app
+        });
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+        });
+        let bounds = cx
+            .debug_bounds("check")
+            .expect("the Check now button is drawn while a step runs");
+        let operation = view.read_with(cx, |view, _| view.operation);
+        cx.simulate_click(bounds.center(), gpui::Modifiers::none());
+        view.read_with(cx, |view, _| {
+            assert_eq!(
+                view.error,
+                Some(Notice::Busy),
+                "the click shows the busy note"
+            );
+            assert_eq!(view.operation, operation, "no operation started");
+            assert!(matches!(view.screen, Screen::Status(_)));
+        });
+        assert!(view.read_with(cx, |view, _| view.engine.log.entries().is_empty()));
     }
 
     #[cfg(feature = "snapshot")]

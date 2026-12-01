@@ -1399,3 +1399,29 @@ mod results {
         }
     }
 }
+
+/// A tool that starts a background process holds the output pipes through it. The timeout must
+/// end that process too, and the call must return, not wait for the pipes.
+#[test]
+#[cfg(unix)]
+fn a_timeout_ends_the_processes_that_the_command_started_and_stops_waiting_for_their_pipes() {
+    let runner = Runner::default().with_timeout(std::time::Duration::from_millis(300));
+    let before = std::time::Instant::now();
+    let error = runner
+        .run(
+            std::path::Path::new("/bin/sh"),
+            &runner::args(&["-c", "echo started; /bin/sleep 600 & wait"]),
+        )
+        .unwrap_err();
+    let waited = before.elapsed();
+    assert!(
+        waited < std::time::Duration::from_secs(5),
+        "the call waited {waited:?}"
+    );
+    assert!(error.contains("did not finish within 0 seconds"), "{error}");
+    let log = &runner.logs()[0];
+    assert_eq!(
+        log.stdout, "started\n",
+        "what was read before the stop is kept"
+    );
+}

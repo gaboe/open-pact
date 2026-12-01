@@ -430,7 +430,7 @@ pub fn nav_item_with_icon(
         .child(text)
 }
 
-pub fn terminal(runner: &crate::Runner) -> Div {
+pub fn terminal(w: &Words, runner: &crate::Runner) -> Div {
     let logs = runner.logs();
     let mut panel = div()
         .flex()
@@ -459,14 +459,25 @@ pub fn terminal(runner: &crate::Runner) -> Div {
                     .child(log.display()),
             )
             .child(div().text_color(rgb(TERM_DIM)).child(log.stdout))
-            .child(div().text_color(rgb(0xe3b776)).child(log.stderr))
+            // The text that the runner itself made (a timeout, a missing command) is English, and
+            // the words of the shown language say it.
             .child(
                 div()
-                    .text_color(rgb(TERM_DIM))
-                    .child(format!("Exit {:?}", log.exit)),
-            );
+                    .text_color(rgb(0xe3b776))
+                    .child(crate::words::library_text(w, &log.stderr)),
+            )
+            .child(div().text_color(rgb(TERM_DIM)).child(exit_line(log.exit)));
     }
     panel
+}
+
+/// The last line of a command in the Terminal: its exit code, or that the process was killed and
+/// has none.
+fn exit_line(exit: Option<i32>) -> String {
+    match exit {
+        Some(code) => format!("Exit {code}"),
+        None => "Exit: killed".to_owned(),
+    }
 }
 
 /// What the client app asked its library to do: one line per operation with its time and result.
@@ -490,10 +501,18 @@ pub fn operations(w: &Words, log: &crate::engine::OperationLog, runner: &crate::
         );
     }
     for entry in entries {
-        let (color, text) = match entry.result {
+        // A result is worded when it is shown, so that a language switch changes it.
+        let (color, text) = match &entry.result {
             None => (TERM_DIM, w.chrome.running.to_owned()),
-            Some(Ok(text)) => (TERM_DIM, text),
-            Some(Err(text)) => (0xe3b776, format!("{} {text}", w.chrome.failed)),
+            Some(Ok(said)) => (TERM_DIM, said.text(w).to_owned()),
+            Some(Err(text)) => (
+                0xe3b776,
+                format!(
+                    "{} {}",
+                    w.chrome.failed,
+                    crate::words::library_text(w, text)
+                ),
+            ),
         };
         panel = panel.child(
             div()
@@ -514,7 +533,7 @@ pub fn operations(w: &Words, log: &crate::engine::OperationLog, runner: &crate::
     if runner.logs().is_empty() {
         panel
     } else {
-        panel.child(div().h(px(8.))).child(terminal(runner))
+        panel.child(div().h(px(8.))).child(terminal(w, runner))
     }
 }
 
@@ -525,7 +544,7 @@ pub fn terminal_drawer(
     runner: &crate::Runner,
     toggle: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Div {
-    terminal_drawer_with(w, open, || terminal(runner), toggle)
+    terminal_drawer_with(w, open, || terminal(w, runner), toggle)
 }
 
 /// The same strip around any panel.
@@ -780,8 +799,15 @@ pub fn snapshot<V: Render + 'static>(
 
 #[cfg(test)]
 mod tests {
-    use super::{SIDEBAR_MIN, SIDEBAR_WIDTH, sidebar_max_for};
+    use super::{SIDEBAR_MIN, SIDEBAR_WIDTH, exit_line, sidebar_max_for};
     use gpui::px;
+
+    #[test]
+    fn the_exit_line_shows_the_code_or_that_the_process_was_killed() {
+        assert_eq!(exit_line(Some(0)), "Exit 0");
+        assert_eq!(exit_line(Some(2)), "Exit 2");
+        assert_eq!(exit_line(None), "Exit: killed");
+    }
 
     #[test]
     fn the_menu_may_take_at_most_two_fifths_of_the_window() {

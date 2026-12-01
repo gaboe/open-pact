@@ -5,9 +5,11 @@ use super::{
     NoteWords, OpenStep, RemoveWords, ScheduleWords, ScreenWords, SetupWords, StatusWords,
     TimeWords, UpdateWords, Words,
 };
+use crate::lang::Lang;
 use time::macros::format_description;
 
 pub const WORDS: Words = Words {
+    lang: Lang::En,
     menu: MenuWords {
         quit: |name: &str| format!("Quit {name}"),
         window: "Window",
@@ -411,24 +413,6 @@ pub const WORDS: Words = Words {
         },
     },
     engine: EngineWords {
-        copy_is_active: |path: &str| {
-            format!("{path} is the copy that the scheduled job runs, so it is not removed.")
-        },
-        machine_not_removed: "The machine client is managed by an administrator and is not removed here.",
-        removal_done: "Done.",
-        restart_failed: |error: &str| {
-            format!("The restart as administrator was cancelled or did not start: {error}")
-        },
-        job_not_moved: |was: &str, why: &str| {
-            format!(
-                "The scheduled job still runs {was}, not the installed command line tool: {why}"
-            )
-        },
-        terminal_failed: |error: &str, folder: &str| {
-            format!(
-                "The tool is installed, but Terminal setup failed: {error}. Add {folder} to your PATH by hand."
-            )
-        },
         tool_replaced: |path: &str, version: &str| format!("{path} is now {version}"),
         system_job_finished: "The administrator process finished. The status shows whether the SYSTEM job is confirmed.",
         verdicts: &[],
