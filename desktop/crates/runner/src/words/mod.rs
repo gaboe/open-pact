@@ -401,6 +401,14 @@ pub struct IssueWords {
     pub set_min_length: fn(&str) -> String,
     /// The note after the owner closed the administrator prompt.
     pub not_changed: &'static str,
+    /// The note after the policy changed while the owner confirmed: nothing was written.
+    pub policy_changed: &'static str,
+    /// The note after a change that the app could not read back.
+    pub unconfirmed: &'static str,
+    /// The note when another change of the password length holds the lock.
+    pub another_change: &'static str,
+    /// The fix text of a personal Mac when the screen has no button for it.
+    pub password_hint_no_button: &'static str,
     pub job_check: &'static str,
     pub machine_client: &'static str,
     pub control_names: &'static [(&'static str, &'static str)],
@@ -873,6 +881,10 @@ pub(crate) mod wording_checks {
             EN.issue.retry,
             EN.issue.review_changes,
             EN.issue.not_changed,
+            EN.issue.policy_changed,
+            EN.issue.unconfirmed,
+            EN.issue.another_change,
+            EN.issue.password_hint_no_button,
             EN.issue.job_check,
             EN.issue.machine_client,
             EN.issue.approved,
@@ -1016,6 +1028,13 @@ pub(crate) mod wording_checks {
             (EN.issue.retry, CS.issue.retry),
             (EN.issue.review_changes, CS.issue.review_changes),
             (EN.issue.not_changed, CS.issue.not_changed),
+            (EN.issue.policy_changed, CS.issue.policy_changed),
+            (EN.issue.unconfirmed, CS.issue.unconfirmed),
+            (EN.issue.another_change, CS.issue.another_change),
+            (
+                EN.issue.password_hint_no_button,
+                CS.issue.password_hint_no_button,
+            ),
             (EN.issue.job_check, CS.issue.job_check),
             (EN.issue.machine_client, CS.issue.machine_client),
             (EN.issue.approved, CS.issue.approved),

@@ -411,6 +411,10 @@ pub const WORDS: Words = Words {
         review_changes: "Review new rules",
         set_min_length: |length: &str| format!("Set minimum length to {length}"),
         not_changed: "Not changed.",
+        policy_changed: "The password rule changed while you confirmed. Nothing was changed. Try again.",
+        unconfirmed: "Changed, but the app could not confirm it. Press Check now to confirm.",
+        another_change: "Another change of the password length is running. Try again in a moment.",
+        password_hint_no_button: "This is a rule of this computer, not your password. Ask whoever manages this computer, or set it in a configuration profile.",
         job_check: "Background task",
         machine_client: "Computer-wide copy",
         control_names: &[
@@ -1225,7 +1229,7 @@ const LIBRARY: &[(&str, &str)] = &[
         "This rule is only for Macs. You do not need to do anything.",
     ),
     (
-        "This is a rule of this computer, not your password. Raise it with: sudo open-pact-client password-policy raise --min <N from the requirement>, or ask whoever manages this computer.",
+        "This is a rule of this computer, not your password. The open-pact app can raise it with an admin prompt, or ask whoever manages this computer.",
         "This is a rule of this computer, not your password: it still accepts a short password. Press Set minimum length, or ask whoever manages this computer. Your current password stays valid until you change it.",
     ),
     (

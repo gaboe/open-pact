@@ -107,7 +107,7 @@ fn base() -> Report {
             issue(
                 Urgency::Action,
                 "Gateway at 2026-11-16T10:53:00Z: password_min_length = 4, >= 10 required, access ends in 19h",
-                "This is a rule of this computer, not your password. Raise it with: sudo open-pact-client password-policy raise --min <N from the requirement>, or ask whoever manages this computer.",
+                "This is a rule of this computer, not your password. The open-pact app can raise it with an admin prompt, or ask whoever manages this computer.",
                 None,
                 "about 2026-11-17T05:53:00Z (gateway said 'access ends in 19h' at 2026-11-16T10:53:00Z)",
             ),
@@ -145,7 +145,7 @@ pub fn report_cli_issues() -> Report {
         issue(
             Urgency::Action,
             "Gateway at 2026-11-16T14:10:35Z: password_min_length = 4, >= 10 required, access ends in 19h",
-            "This is a rule of this computer, not your password. Raise it with: sudo open-pact-client password-policy raise --min <N from the requirement>, or ask whoever manages this computer.",
+            "This is a rule of this computer, not your password. The open-pact app can raise it with an admin prompt, or ask whoever manages this computer.",
             Some("open-pact-client check"),
             "The gateway denied that claim at the recorded time.",
         ),
@@ -276,7 +276,7 @@ pub fn report_needs_action() -> Report {
         ),
         finding(
             "Gateway at 2026-11-16T14:10:35Z: password_min_length = 4, >= 10 required, access ends in 19h",
-            "This is a rule of this computer, not your password. Raise it with: sudo open-pact-client password-policy raise --min <N from the requirement>, or ask whoever manages this computer.",
+            "This is a rule of this computer, not your password. The open-pact app can raise it with an admin prompt, or ask whoever manages this computer.",
         ),
     ];
     report
@@ -322,7 +322,7 @@ pub fn report_current_state() -> Report {
         ),
         finding(
             "Gateway at 2026-11-16T10:00:00Z: password_min_length = 4, >= 10 required",
-            "This is a rule of this computer, not your password. Raise it with: sudo open-pact-client password-policy raise --min <N from the requirement>, or ask whoever manages this computer.",
+            "This is a rule of this computer, not your password. The open-pact app can raise it with an admin prompt, or ask whoever manages this computer.",
         ),
     ];
     report

@@ -184,12 +184,17 @@ pub(super) fn parse_pwpolicy_min_length(text: &str) -> ControlValue {
         return "unknown".into();
     }
     let mut longest = 0;
-    for line in text.lines() {
-        let Some((_, rule)) = line.split_once(RULE) else {
+    // Only the string right after a policyContent key is a rule. The same words in another key,
+    // such as policyParameters, are no rule of the policy.
+    for after_key in text.split("<key>policyContent</key>").skip(1) {
+        let Some(value) = after_key.trim_start().strip_prefix("<string>") else {
             continue;
         };
-        let rule = rule.split("</string>").next().unwrap_or_default();
-        let rule = rule.replace("&apos;", "'").replace("&#39;", "'");
+        let value = value.split("</string>").next().unwrap_or_default();
+        let value = value.replace("&apos;", "'").replace("&#39;", "'");
+        let Some(rule) = value.trim_start().strip_prefix(RULE) else {
+            continue;
+        };
         let Some(pattern) = rule
             .trim()
             .strip_prefix('\'')
@@ -668,6 +673,27 @@ pub fn web_protection() -> ControlValue {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn rule_text_in_policy_parameters_is_no_rule_of_the_policy() {
+        let plist = |content: &str, parameters: &str| {
+            format!(
+                "<?xml version=\"1.0\"?>\n<plist version=\"1.0\"><dict><key>policyCategoryPasswordContent</key><array><dict>\n<key>policyContent</key>\n<string>{content}</string>\n<key>policyParameters</key>\n<dict><key>note</key><string>{parameters}</string></dict>\n</dict></array></dict></plist>"
+            )
+        };
+        let rule = |n: u32| format!("policyAttributePassword matches &apos;.{{{n},}}+&apos;");
+        assert_eq!(
+            parse_pwpolicy_min_length(&plist(&rule(4), &rule(16))).to_string(),
+            "4"
+        );
+        assert_eq!(
+            parse_pwpolicy_min_length(&plist("other text", &rule(16))).to_string(),
+            "none"
+        );
+        // A key with no string after it is skipped.
+        let broken = "<plist><dict><key>policyContent</key><integer>1</integer></dict></plist>";
+        assert_eq!(parse_pwpolicy_min_length(broken).to_string(), "none");
+    }
+
     use super::*;
     #[test]
     fn filevault_preboot() {

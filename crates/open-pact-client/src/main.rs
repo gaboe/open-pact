@@ -127,22 +127,6 @@ enum Command {
     Stop,
     /// Destroy the device key before full uninstall or rotation
     DeleteDeviceKey,
-    /// The root step of the password length button of the desktop app (macOS)
-    #[command(hide = true)]
-    PasswordPolicy {
-        #[command(subcommand)]
-        command: PasswordPolicyCommand,
-    },
-}
-
-#[derive(Subcommand)]
-enum PasswordPolicyCommand {
-    /// Raise the minimum password length of this Mac. Needs root; never lowers it
-    Raise {
-        /// The minimum number of characters
-        #[arg(long)]
-        min: i32,
-    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
@@ -322,9 +306,6 @@ impl From<Command> for client::Command {
                 json: false,
             },
             Command::DeleteDeviceKey => client::Command::DeleteDeviceKey,
-            Command::PasswordPolicy {
-                command: PasswordPolicyCommand::Raise { min },
-            } => client::Command::PasswordPolicyRaise { min },
         }
     }
 }

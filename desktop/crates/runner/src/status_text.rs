@@ -228,6 +228,10 @@ pub struct Device<'a> {
     /// The manifest the app holds, read by the core. It is set only when the status reports that
     /// the signed and the enforced manifest agree. Without it the app judges no item.
     pub manifest: Option<&'a Manifest>,
+    /// The minimum password length that this Mac enforces, read by the app itself just now: a
+    /// number, or 0 for a policy with no length rule. `None` when the app has no fresh reading, or
+    /// the policy is unreadable or in a shape that the app does not change.
+    pub fresh_length: Option<i32>,
     /// The parts of the screen lock time, measured on a Mac when the screen was built.
     pub lock: Option<&'a LockBreakdown>,
     /// The manifest the app holds, whether or not the status confirms it. It tells the rule
@@ -483,6 +487,10 @@ fn lock_span(w: &Words, secs: u64) -> String {
         .join(" ")
 }
 
+/// The fix text that the client library gives a personal Mac for a short password length. With a
+/// button on the screen the app words it with the button; without one it names no button.
+pub const MAC_PASSWORD_HINT: &str = "This is a rule of this computer, not your password. The open-pact app can raise it with an admin prompt, or ask whoever manages this computer.";
+
 impl<'a> Device<'a> {
     /// The local results of the device that `status` describes. A status that reports a claim log
     /// of another device holds no local result of this one. `held` counts only when the status
@@ -501,6 +509,7 @@ impl<'a> Device<'a> {
             manifest: held.filter(|held| holds_signed(status, held)),
             lock: None,
             held,
+            fresh_length: None,
         }
     }
 
@@ -544,10 +553,11 @@ impl<'a> Device<'a> {
     }
 
     /// The minimum to set on a personal Mac for a password length that fails: the signed manifest
-    /// that the app holds requires an integer minimum that the root step writes, and the last
-    /// measured value is a number below it (or "none", or the result is missing: `measured` is
-    /// `None`). A value that is unknown gets no button, because the step refuses such a policy.
-    fn length_to_raise(&self, id: &str, measured: Option<&ControlValue>) -> Option<i32> {
+    /// that the app holds requires an integer minimum that the step writes, and the app's own fresh
+    /// reading of the policy is a number below it (0 when the policy has no length rule). A policy
+    /// that the app cannot read, or that it does not change (`minChars`, an unknown shape), gets no
+    /// button, and neither does a gateway message or an old result: only the fresh reading counts.
+    fn length_to_raise(&self, id: &str) -> Option<i32> {
         if id != "password_min_length" || this_os() != Some(Os::Macos) {
             return None;
         }
@@ -565,12 +575,17 @@ impl<'a> Device<'a> {
         if !(1..=1000).contains(&min) {
             return None;
         }
-        match measured {
-            None => Some(min),
-            Some(ControlValue::Integer(now)) if *now < min => Some(min),
-            Some(ControlValue::Text(text)) if text == "none" => Some(min),
-            _ => None,
+        self.fresh_length.filter(|now| *now < min).map(|_| min)
+    }
+
+    /// The fix text for an item, worded with the button of the screen. The text of a personal Mac
+    /// that names a button is shown only with the button.
+    fn fix_text(&self, w: &Words, issue: &Issue, button: bool) -> Option<String> {
+        let fix = issue.fix.as_deref()?;
+        if fix == MAC_PASSWORD_HINT && !button {
+            return Some(w.issue.password_hint_no_button.to_owned());
         }
+        Some(library_text(w, fix))
     }
 
     /// The newest local value of `id` across the two sources. The claim log wins a tie. A source
@@ -761,7 +776,7 @@ pub fn issue_view_on_device(
 ) -> IssueView {
     let words = &w.issue;
     let action = issue_action(issue);
-    let fix = || issue.fix.as_deref().map(|fix| library_text(w, fix));
+    let fix = |button: bool| device.fix_text(w, issue, button);
     let when = |time: OffsetDateTime| (w.time.short_date_time)(zone(time)).unwrap_or_default();
     let raw = || {
         let message = issue.message.as_str();
@@ -771,7 +786,7 @@ pub fn issue_view_on_device(
             .map_or(message, |(_, text)| text);
         IssueView {
             title: library_text(w, title),
-            fix: fix(),
+            fix: fix(false),
             note: deadline_text(issue)
                 .map(|note| library_text(w, &note))
                 .filter(|note| !note.is_empty()),
@@ -831,10 +846,10 @@ pub fn issue_view_on_device(
             .is_some_and(|finding| finding.value == "unknown");
         let raise = subject
             .filter(|_| !unknown)
-            .and_then(|subject| device.length_to_raise(subject.id, None));
+            .and_then(|subject| device.length_to_raise(subject.id));
         return IssueView {
             title,
-            fix: fix(),
+            fix: fix(raise.is_some()),
             note,
             action: raise.map(IssueAction::SetMinLength).or(action),
             rows: None,
@@ -851,19 +866,21 @@ pub fn issue_view_on_device(
         Some(_) => (words.company_answered)(&when(at)),
         None => (words.company_rejected)(&when(at)),
     });
+    let raise = if fixed {
+        None
+    } else {
+        device.length_to_raise(subject.id)
+    };
     IssueView {
         title: finding_name(w, subject.id),
-        fix: if fixed { None } else { fix() },
+        fix: if fixed { None } else { fix(raise.is_some()) },
         // The access deadline of a warning stays under the rows. A fixed item no longer ends access
         // "unless fixed".
         note: deadline.filter(|_| !fixed).and(note),
         action: if fixed {
             Some(IssueAction::CheckNow)
         } else {
-            device
-                .length_to_raise(subject.id, Some(&local.value))
-                .map(IssueAction::SetMinLength)
-                .or(action)
+            raise.map(IssueAction::SetMinLength).or(action)
         },
         rows: Some(DeviceRows {
             now: (words.now_on_device)(
@@ -1361,6 +1378,7 @@ mod tests {
                     manifest: Some(&manifest),
                     lock: None,
                     held: None,
+                    fresh_length: None,
                 };
                 let view = issue_view_local(&CS, issue, sent, now, &device);
                 if let Some(rows) = &view.rows {
@@ -1654,7 +1672,7 @@ mod tests {
         assert_eq!(
             views[0].fix.as_deref(),
             Some(
-                "Toto je pravidlo tohoto počítače, ne vaše heslo: počítač zatím přijme i krátké heslo. Stiskněte Nastavit minimální délku, nebo požádejte toho, kdo počítač spravuje. Současné heslo platí, dokud ho nezměníte."
+                "Toto je pravidlo tohoto počítače, ne vaše heslo. Požádejte toho, kdo počítač spravuje, nebo ho nastavte v konfiguračním profilu."
             )
         );
         assert_eq!(
@@ -2610,6 +2628,7 @@ mod tests {
             manifest: Some(&manifest),
             lock: None,
             held: None,
+            fresh_length: Some(4),
         };
         let issue = refused("password_min_length = 4, >= 10 required");
         let view = view_on(&EN, &issue, &device);
@@ -2651,6 +2670,7 @@ mod tests {
             manifest: Some(&manifest),
             lock: None,
             held: None,
+            fresh_length: None,
         };
         let issue = refused("antimalware_signature_age_days = 6, <= 3 required");
         let rows = view_on(&EN, &issue, &device).rows.expect("rows");
@@ -2671,6 +2691,7 @@ mod tests {
             manifest: Some(&manifest),
             lock: None,
             held: None,
+            fresh_length: None,
         };
         let issue = refused("password_min_length = 4, >= 10 required");
         let view = view_on(&EN, &issue, &device);
@@ -2795,6 +2816,7 @@ mod tests {
             manifest: Some(&manifest),
             lock: None,
             held: None,
+            fresh_length: None,
         };
         let view = view_on(
             &EN,
@@ -2867,7 +2889,10 @@ mod tests {
         let status = samples::report_current_state();
         let strict = held(&password_manifest("{ min = 14 }"));
         let strict_status = status_signing(&strict, true);
-        let device = Device::of(&strict_status, Some(&check), Some(&strict));
+        let device = Device {
+            fresh_length: Some(12),
+            ..Device::of(&strict_status, Some(&check), Some(&strict))
+        };
         let issue = refused("password_min_length = 4, >= 10 required");
         let view = view_on(&EN, &issue, &device);
         let rows = view.rows.expect("rows");
@@ -2943,6 +2968,7 @@ mod tests {
             manifest: Some(&manifest),
             lock: None,
             held: None,
+            fresh_length: None,
         };
         let issue = refused("screen_lock = le_15min, one of le_15min, le_5min required");
         let rows = view_on(&EN, &issue, &device).rows.expect("rows");
@@ -2976,6 +3002,7 @@ mod tests {
                 manifest: Some(&manifest),
                 lock: None,
                 held: None,
+                fresh_length: None,
             };
             // What the gateway printed does not matter: the manifest says what is required.
             let issue = refused("screen_lock = none, one of unrelated required");
@@ -3024,6 +3051,7 @@ mod tests {
             manifest: Some(&manifest),
             lock: None,
             held: None,
+            fresh_length: None,
         };
         let issue = refused("log_cleared = 2026-11-01T00:00:00Z, null required");
         for words in [&EN, &CS] {
@@ -3097,6 +3125,7 @@ mod tests {
                 manifest: Some(&manifest),
                 lock: None,
                 held: None,
+                fresh_length: None,
             };
             view_on(&EN, &issue, &device).rows.expect("rows").fixed
         };
@@ -3117,6 +3146,7 @@ mod tests {
             manifest: Some(&manifest),
             lock: None,
             held: None,
+            fresh_length: None,
         };
         let rows = view_on(&EN, &refused("firewall = off, on required"), &device)
             .rows
@@ -3141,6 +3171,7 @@ mod tests {
                 manifest: Some(&manifest),
                 lock: None,
                 held: None,
+                fresh_length: None,
             };
             view_on(&EN, &issue, &device).rows.expect("rows")
         };
@@ -3203,6 +3234,7 @@ mod tests {
             manifest: Some(&manifest),
             lock: None,
             held: None,
+            fresh_length: None,
         };
         let rows = view_on(&EN, &missing("password_min_length"), &device)
             .rows
@@ -3566,52 +3598,54 @@ mod tests {
         status
     }
 
-    #[test]
-    fn a_failing_length_on_a_mac_gets_the_button_with_the_required_minimum() {
-        let manifest = manifest_requiring(12);
-        let device = Device {
-            manifest: Some(&manifest),
+    fn mac_button_length(min: i32) -> Option<i32> {
+        cfg!(target_os = "macos").then_some(min)
+    }
+
+    fn reading<'a>(manifest: &'a Manifest, fresh: Option<i32>) -> Device<'a> {
+        Device {
+            manifest: Some(manifest),
+            fresh_length: fresh,
             ..Device::default()
-        };
-        let number = |value: i32| ControlValue::Integer(value);
+        }
+    }
+
+    #[test]
+    fn a_fresh_reading_below_the_requirement_gets_the_button_on_a_mac() {
+        let manifest = manifest_requiring(12);
         let id = "password_min_length";
         // Only a Mac gets the button; the other systems keep the hint of the library.
         assert_eq!(
-            device.length_to_raise(id, Some(&number(4))),
+            reading(&manifest, Some(4)).length_to_raise(id),
             mac_button_length(12)
         );
+        // A policy with no length rule reads as 0.
         assert_eq!(
-            device.length_to_raise(id, Some(&ControlValue::from("none"))),
+            reading(&manifest, Some(0)).length_to_raise(id),
             mac_button_length(12)
         );
-        // A missing result of a requirement that the manifest holds gets it too.
-        assert_eq!(device.length_to_raise(id, None), mac_button_length(12));
-        // A met requirement, an unknown or null value, and another control: no button.
-        assert_eq!(device.length_to_raise(id, Some(&number(12))), None);
-        assert_eq!(device.length_to_raise(id, Some(&number(30))), None);
+        // A met requirement, another control, and a policy that the app cannot read or change
+        // (unknown, `minChars`, a missing reading): no button.
+        assert_eq!(reading(&manifest, Some(12)).length_to_raise(id), None);
+        assert_eq!(reading(&manifest, Some(30)).length_to_raise(id), None);
+        assert_eq!(reading(&manifest, None).length_to_raise(id), None);
         assert_eq!(
-            device.length_to_raise(id, Some(&ControlValue::from("unknown"))),
+            reading(&manifest, Some(4)).length_to_raise("screen_lock"),
             None
         );
-        assert_eq!(device.length_to_raise(id, Some(&ControlValue::Null)), None);
-        assert_eq!(device.length_to_raise("screen_lock", None), None);
         // Without a held manifest nothing is judged.
-        assert_eq!(Device::default().length_to_raise(id, None), None);
-    }
-
-    fn mac_button_length(min: i32) -> Option<i32> {
-        cfg!(target_os = "macos").then_some(min)
+        let no_manifest = Device {
+            fresh_length: Some(4),
+            ..Device::default()
+        };
+        assert_eq!(no_manifest.length_to_raise(id), None);
     }
 
     #[test]
     fn a_requirement_that_the_step_refuses_gets_no_button() {
         let device_for = |min: i32| {
             let manifest = manifest_requiring(min);
-            let device = Device {
-                manifest: Some(&manifest),
-                ..Device::default()
-            };
-            device.length_to_raise("password_min_length", Some(&ControlValue::Integer(4)))
+            reading(&manifest, Some(4)).length_to_raise("password_min_length")
         };
         assert_eq!(device_for(1000), mac_button_length(1000));
         assert_eq!(device_for(1001), None);
@@ -3629,26 +3663,72 @@ mod tests {
         let status = status_signing(&held, false);
         assert!(Device::of(&status, None, Some(&held)).manifest.is_none());
         let status = status_signing(&held, true);
-        let device = Device::of(&status, None, Some(&held));
+        let device = Device {
+            fresh_length: Some(4),
+            ..Device::of(&status, None, Some(&held))
+        };
         assert_eq!(
-            device.length_to_raise("password_min_length", None),
+            device.length_to_raise("password_min_length"),
             mac_button_length(12)
         );
     }
 
     #[test]
-    fn a_missing_result_of_the_length_gets_the_button_on_a_mac() {
+    fn a_missing_result_gets_the_button_only_with_a_fresh_reading() {
         let manifest = manifest_requiring(10);
         let issue = issue(
             "Gateway at 2026-11-16T11:00:00Z: password_min_length missing, required on macos",
             None,
         );
-        let device = Device {
-            manifest: Some(&manifest),
-            ..Device::default()
-        };
-        let view = view_on(&EN, &issue, &device);
+        let view = view_on(&EN, &issue, &reading(&manifest, Some(4)));
         assert_eq!(view.action, mac_button(10));
+        // Not read, or in a shape that is not changed (`minChars`, unknown): no button.
+        let view = view_on(&EN, &issue, &reading(&manifest, None));
+        assert_eq!(view.action, None);
+    }
+
+    /// An issue with the fix text that the client library gives a Mac for a short length.
+    fn mac_length_issue(message: &str) -> Issue {
+        let mut issue = refused(message);
+        issue.fix = Some(MAC_PASSWORD_HINT.into());
+        issue
+    }
+
+    #[test]
+    fn the_fix_text_names_the_button_only_when_the_button_is_shown() {
+        let manifest = manifest_requiring(10);
+        let issue = mac_length_issue("password_min_length = 4, >= 10 required");
+        for (w, with, without) in [
+            (&EN, "Press Set minimum length", "configuration profile"),
+            (
+                &CS,
+                "Stiskněte Nastavit minimální délku",
+                "konfiguračním profilu",
+            ),
+        ] {
+            let button = view_on(w, &issue, &reading(&manifest, Some(4)));
+            let shown = button.fix.expect("a fix");
+            if cfg!(target_os = "macos") {
+                assert!(button.action.is_some());
+                assert!(shown.contains(with), "{shown}");
+            }
+            // The reading is missing: no button, and no word of one.
+            let hidden = view_on(w, &issue, &reading(&manifest, None));
+            let text = hidden.fix.expect("a fix");
+            assert_eq!(hidden.action, None);
+            assert!(text.contains(without), "{text}");
+            assert!(!text.contains(with) && !text.contains("Press") && !text.contains("Stiskněte"));
+            // The same with no manifest at all, and for an item without local rows.
+            let none = view_on(w, &issue, &Device::default());
+            assert_eq!(none.fix.as_deref(), Some(text.as_str()));
+        }
+    }
+
+    #[test]
+    fn the_english_words_of_the_mac_hint_name_the_button() {
+        assert!(library_text(&EN, MAC_PASSWORD_HINT).contains("Press Set minimum length"));
+        assert!(library_text(&CS, MAC_PASSWORD_HINT).contains("Nastavit minimální délku"));
+        assert!(!MAC_PASSWORD_HINT.contains("Press") && !MAC_PASSWORD_HINT.contains("sudo"));
     }
 
     #[test]

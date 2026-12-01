@@ -134,10 +134,10 @@ fn fix_hint_version(check: &str, value: &str, os: Os, version: u32) -> Option<&'
             "Install updates: run 'sudo apt update && sudo apt upgrade' or 'sudo dnf upgrade'.",
         ),
         ("password_min_length", Os::Macos) => Some(
-            "This is a rule of this computer, not your password. Raise it with: sudo open-pact-client password-policy raise --min <N from the requirement>, or ask whoever manages this computer.",
+            "This is a rule of this computer, not your password. The open-pact app can raise it with an admin prompt, or ask whoever manages this computer.",
         ),
         ("password_min_length", Os::Windows) => Some(
-            "This is a rule of this computer, not your password. For a minimum up to 14, run net accounts /minpwlen:<N> in an administrator terminal. For a minimum above 14, open Local Security Policy > Account Policies > Password Policy > Minimum password length, with 'Relax minimum password length limits' enabled. Or ask whoever manages this computer.",
+            "This is a rule of this computer, not your password. For a minimum up to 14, run net accounts /minpwlen:<N> in an administrator terminal. For a minimum from 15 to 128, open Local Security Policy > Account Policies > Password Policy > Minimum password length, with 'Relax minimum password length limits' enabled. Windows allows at most 128 characters: for a higher requirement, ask the company to lower it. Or ask whoever manages this computer.",
         ),
         ("password_min_length", Os::Linux) => Some(
             "Set 'minlen' in /etc/security/pwquality.conf and make sure PAM uses pam_pwquality.",
@@ -318,10 +318,12 @@ mod tests {
             }
         }
         let mac = fix_hint("password_min_length", "4", Os::Macos).unwrap();
-        assert!(mac.contains("sudo open-pact-client password-policy raise --min"));
+        assert!(mac.contains("open-pact app can raise it with an admin prompt"));
+        assert!(!mac.contains("sudo") && !mac.contains("password-policy"));
         let windows = fix_hint("password_min_length", "4", Os::Windows).unwrap();
         assert!(windows.contains("net accounts /minpwlen:"));
-        assert!(windows.contains("above 14"));
+        assert!(windows.contains("from 15 to 128"));
+        assert!(windows.contains("at most 128"));
         assert!(windows.contains("Relax minimum password length limits"));
     }
 }

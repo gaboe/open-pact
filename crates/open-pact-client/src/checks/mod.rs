@@ -14,7 +14,7 @@ mod macos;
 #[cfg(any(target_os = "macos", test))]
 mod macos_v3;
 #[cfg(any(target_os = "macos", test))]
-mod password_policy;
+pub mod password_policy;
 #[cfg(any(target_os = "windows", test))]
 mod windows;
 

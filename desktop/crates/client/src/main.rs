@@ -238,6 +238,61 @@ enum Operation {
     Uninstall(Arc<(UninstallPlan, Vec<RemovalNote>)>),
 }
 
+/// How the password length step ended.
+enum SetResult {
+    Cancelled,
+    /// Nothing was written.
+    Refused(Notice),
+    /// The step is over; the note is set when the app could not confirm the new length.
+    Done(Option<Notice>),
+}
+
+/// Sets the minimum password length of this Mac: read and edit as the user, one administrator
+/// prompt for the write, a read back as the user. Only a Mac has the step.
+#[cfg(target_os = "macos")]
+fn set_min_length(runner: &Runner, min: i32) -> Result<SetResult, String> {
+    use open_pact_client::password_policy::{self as policy, Plan, Proof};
+    use runner::password_policy::{Set, run_as_administrator};
+    let (expected_sha256, plist) = match policy::plan_raise(min)? {
+        // The policy already holds it: nothing to ask, the check shows it.
+        Plan::Already(_) => return Ok(SetResult::Done(None)),
+        Plan::Change {
+            expected_sha256,
+            plist,
+        } => (expected_sha256, plist),
+    };
+    let script = policy::root_script(&expected_sha256, &plist)?;
+    match run_as_administrator(runner, &script)? {
+        Set::Cancelled => return Ok(SetResult::Cancelled),
+        Set::PolicyChanged => return Ok(SetResult::Refused(Notice::PolicyChanged)),
+        Set::Busy => return Ok(SetResult::Refused(Notice::AnotherChange)),
+        Set::Done => {}
+    }
+    Ok(SetResult::Done(match policy::prove_min_length(min) {
+        Proof::Met(_) => None,
+        Proof::Unreadable => Some(Notice::Unconfirmed),
+        Proof::Below(shown) => Some(Notice::Text(format!(
+            "The policy was written, but it reads as {shown}, not {min} or more."
+        ))),
+    }))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn set_min_length(_runner: &Runner, _min: i32) -> Result<SetResult, String> {
+    Err("The minimum password length is set only on a Mac.".into())
+}
+
+/// The minimum password length that this Mac enforces, read just now as the user.
+#[cfg(all(target_os = "macos", not(test), not(feature = "snapshot")))]
+fn read_policy_length() -> Option<i32> {
+    open_pact_client::password_policy::fresh_min_length()
+}
+
+#[cfg(not(all(target_os = "macos", not(test), not(feature = "snapshot"))))]
+fn read_policy_length() -> Option<i32> {
+    None
+}
+
 enum Outcome {
     /// `None`: there is no installed command line tool yet.
     Opened(Option<Opened>),
@@ -255,6 +310,10 @@ enum Outcome {
     Check(ClaimReport, Report),
     /// The owner closed the administrator prompt: nothing was changed.
     NotChanged,
+    /// The password length step wrote nothing: the note says why.
+    Refused(Notice),
+    /// The password length changed. The check ran; the note says what the app could not confirm.
+    Rechecked(ClaimReport, Report, Option<Notice>),
     /// The preview, and whether agreeing turns automatic sending on (false when unknown).
     Changes(AcceptPreview, bool),
     /// The accept signed and moved the device. The text is the warning that it printed when
@@ -391,6 +450,9 @@ impl Outcome {
             Self::Check(check, _) if check.accepted => e.accepted.into(),
             Self::Check(check, _) => (e.denied)(&check.reasons.join("; ")),
             Self::NotChanged => w.issue.not_changed.into(),
+            Self::Refused(notice) => notice.text(w),
+            Self::Rechecked(check, _, _) if check.accepted => e.accepted.into(),
+            Self::Rechecked(check, _, _) => (e.denied)(&check.reasons.join("; ")),
             Self::Changes(changes, _) => (e.changes)(changes.changes.len()),
             Self::Accepted(status, _) => verdict_text(w, status.verdict),
             Self::AcceptRefused(_) => e.manifest_changed.into(),
@@ -502,6 +564,12 @@ enum Notice {
     Busy,
     /// The administrator prompt was closed, so the password length is as it was.
     NotChanged,
+    /// The password rule changed while the owner confirmed, so nothing was written.
+    PolicyChanged,
+    /// Another change of the password length holds the lock.
+    AnotherChange,
+    /// The password length was written, but the app could not read it back.
+    Unconfirmed,
     /// The SYSTEM job cannot be installed yet: the app waits for the administrator step.
     SystemWait,
     /// The command line tool inside the package app is missing. The path is the one that the app
@@ -514,6 +582,9 @@ impl Notice {
         match self {
             Notice::Busy => w.chrome.busy.to_owned(),
             Notice::NotChanged => w.issue.not_changed.to_owned(),
+            Notice::PolicyChanged => w.issue.policy_changed.to_owned(),
+            Notice::AnotherChange => w.issue.another_change.to_owned(),
+            Notice::Unconfirmed => w.issue.unconfirmed.to_owned(),
             Notice::SystemWait => w.screen.system_wait.to_owned(),
             Notice::PackageToolMissing(path) => (w.screen.package_tool_missing)(path),
             Notice::Text(text) => library_text(w, text),
@@ -575,6 +646,10 @@ struct AppView {
     /// in it. When a check ends the page scrolls there, so the result is in view.
     page_scroll: ScrollHandle,
     check_anchor: ScrollAnchor,
+    /// The minimum password length that this Mac enforces, read by the app itself (0 for no length
+    /// rule). It is read again after every step that shows a status, and the button of the password
+    /// length needs it.
+    policy_length: Option<i32>,
     /// The values that the manifest of this device declares for its controls. The status screen
     /// reads the requirement of an enumerated item only against them.
     /// The manifest this device holds, read by the core. The status screen judges its items by it.
@@ -653,6 +728,7 @@ impl AppView {
             refocus_check: false,
             page_scroll: page_scroll.clone(),
             check_anchor: ScrollAnchor::for_handle(page_scroll),
+            policy_length: None,
             manifest: None,
             steps: Vec::new(),
             others: Vec::new(),
@@ -849,21 +925,20 @@ impl AppView {
                 Outcome::summary,
                 async move {
                     let session = engine::session(&installed)?;
-                    let client = installed.clone();
-                    let set = engine::blocking(move || {
-                        runner::password_policy::raise_min_length(&runner, &client, min)
-                    })
-                    .await?;
-                    if set == runner::password_policy::Set::Cancelled {
-                        return Ok(Outcome::NotChanged);
-                    }
-                    // The policy changed: the check runs at once, so that the screen shows it.
+                    // The policy is read, edited and hashed as the user. Root gets one script that
+                    // writes it only while the policy still has that hash.
+                    let note = match engine::blocking(move || set_min_length(&runner, min)).await? {
+                        SetResult::Cancelled => return Ok(Outcome::NotChanged),
+                        SetResult::Refused(notice) => return Ok(Outcome::Refused(notice)),
+                        SetResult::Done(note) => note,
+                    };
+                    // The check runs at once, so that the screen shows the policy as it is.
                     let check = session
                         .check_with(on_step())
                         .await
                         .map_err(|e| format!("{e:#}"))?;
                     let status = status_of(&session).await?;
-                    Ok(Outcome::Check(check, status))
+                    Ok(Outcome::Rechecked(check, status, note))
                 },
             ),
             Operation::Changes => engine.call("Accept preview", Outcome::summary, async move {
@@ -1164,6 +1239,15 @@ impl AppView {
                 self.show_status(status);
             }
             Ok(Outcome::NotChanged) => self.error = Some(Notice::NotChanged),
+            Ok(Outcome::Refused(notice)) => self.error = Some(notice),
+            Ok(Outcome::Rechecked(check, status, note)) => {
+                if !check.accepted {
+                    self.all_controls = true;
+                }
+                self.last_check = Some(check);
+                self.show_status(status);
+                self.error = note;
+            }
             Ok(Outcome::Changes(changes, turns_on)) => {
                 self.screen = Screen::Changed(Arc::new((changes, turns_on)))
             }
@@ -1215,6 +1299,29 @@ impl AppView {
             }
             Err(error) => self.error = Some(Notice::Text(error)),
         }
+        self.refresh_policy_length(cx);
+    }
+
+    /// Reads the password length of this Mac again, as the user, while the status screen shows an
+    /// item of it. The button of the item is offered only for what this reading shows.
+    fn refresh_policy_length(&mut self, cx: &mut Context<Self>) {
+        let shows_length = matches!(&self.screen, Screen::Status(status)
+            if status.issues.iter().any(|issue| issue.message.contains("password_min_length")));
+        if !shows_length {
+            self.policy_length = None;
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            let reading = engine::blocking(|| Ok(read_policy_length()))
+                .await
+                .ok()
+                .flatten();
+            let _ = this.update(cx, |this, cx| {
+                this.policy_length = reading;
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// The join link to restart with: the one that filled the input, while the input is unchanged.
@@ -1764,6 +1871,7 @@ impl AppView {
                 if !status.issues.is_empty() {
                     let device = Device {
                         lock: self.lock.value.as_ref(),
+                        fresh_length: self.policy_length,
                         ..Device::of(&status, self.last_check.as_ref(), self.manifest.as_ref())
                     };
                     let device = Device {
@@ -3407,8 +3515,9 @@ fn snapshots(output: PathBuf) {
                     }
                     if name.starts_with("client-p-password-length") {
                         // The manifest that the device holds judges the item: the length fails, so
-                        // the item gets the button that sets it.
+                        // the item gets the button that sets it. The fresh reading of this Mac says 4.
                         app.manifest = Some(samples::manifest());
+                        app.policy_length = Some(4);
                     }
                     if name.starts_with("client-8-denied") {
                         app.last_check = Some(samples::denied_check());

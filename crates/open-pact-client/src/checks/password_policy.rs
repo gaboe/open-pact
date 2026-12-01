@@ -1,19 +1,22 @@
-//! Raises the global minimum password length of this Mac. The whole read-modify-write runs in one
-//! process as root (the desktop app starts it through the administrator prompt of macOS), so no
-//! file that a user can write and no stale copy of the policy is ever involved: the policy is read,
-//! edited and applied from a directory that only root can enter, and read back to prove the result.
+//! Raises the global minimum password length of this Mac. The app reads and edits the policy as
+//! the user, with Apple tools only, and hands root one script. The script holds the new policy as
+//! data and the hash of the policy that the app read: root writes it only while the policy still has
+//! that hash, and runs no program but Apple system tools by absolute path. No file that a user can
+//! write and no program of the user is ever run as root.
 #![cfg_attr(not(target_os = "macos"), allow(dead_code))]
 
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::io::Write;
 use std::process::{Command, Stdio};
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
 use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
 
 use super::macos_v3::parse_pwpolicy_min_length;
 
-const PWPOLICY: &str = "/usr/bin/pwpolicy";
 const PLUTIL: &str = "/usr/bin/plutil";
+
 /// The largest minimum that is written. A larger number is a typing error of a manifest.
 pub const MAX_MIN_LENGTH: i32 = 1000;
 const OWN_POLICY_ID: &str = "org.open-pact.password-min-length";
@@ -183,61 +186,67 @@ pub fn raise_min_length_json(mut policy: Value, min: i32) -> Result<Edit, String
     }
 }
 
-/// The process must be root: it replaces the account policy of the whole computer.
-pub fn require_root(euid: u32) -> Result<(), String> {
-    if euid == 0 {
-        Ok(())
-    } else {
-        Err("This step changes the account policy of the computer and runs only as an administrator (root).".into())
-    }
+/// Reads the account policy and keeps from the first line of the property list on: pwpolicy
+/// prints a line of text before it. The root script runs the same words, so the two hashes are of
+/// the same bytes.
+pub const READ_POLICY: &str = "/usr/bin/pwpolicy getaccountpolicies | /usr/bin/sed -n '/<?xml/,$p'";
+/// The scratch folder of root: a fixed parent that only root writes, never `TMPDIR`.
+const SCRATCH: &str = "/private/var/tmp/open-pact-pw.XXXXXX";
+const LOCK: &str = "/var/run/open-pact-pwpolicy.lock";
+/// What the script prints when the policy is not the one that the app read, and its exit code.
+pub const POLICY_CHANGED: &str = "POLICY_CHANGED";
+pub const EXIT_POLICY_CHANGED: i32 = 3;
+/// What the script prints when another change holds the lock, and its exit code.
+pub const ANOTHER_CHANGE: &str = "ANOTHER_CHANGE_RUNNING";
+pub const EXIT_ANOTHER_CHANGE: i32 = 4;
+
+/// The policy as the user reads it.
+pub struct Reading {
+    pub text: String,
+    /// The SHA-256 of exactly these bytes, in lower-case hex.
+    pub sha256: String,
 }
 
-#[cfg(unix)]
-fn effective_uid() -> u32 {
-    // SAFETY: geteuid has no arguments and cannot fail.
-    unsafe { libc::geteuid() }
+fn sha256_hex(bytes: &[u8]) -> String {
+    hex::encode(Sha256::digest(bytes))
 }
 
-#[cfg(not(unix))]
-fn effective_uid() -> u32 {
-    u32::MAX
-}
-
-/// A new directory that only its owner can enter. It is removed with everything in it when the
-/// guard drops, on every path.
-struct PrivateDir(PathBuf);
-
-impl PrivateDir {
-    fn new() -> Result<Self, String> {
-        let path = std::env::temp_dir().join(format!("open-pact-{}", uuid::Uuid::new_v4()));
-        let mut builder = fs::DirBuilder::new();
-        #[cfg(unix)]
-        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-        builder
-            .create(&path)
-            .map_err(|error| format!("A private folder could not be made: {error}"))?;
-        Ok(Self(path))
-    }
-
-    fn file(&self, name: &str) -> PathBuf {
-        self.0.join(name)
-    }
-}
-
-impl Drop for PrivateDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
-fn run(program: &str, args: &[&Path]) -> Result<String, String> {
-    let output = Command::new(program)
-        .args(args)
+/// Reads the account policy as the current user.
+pub fn read_policy() -> Result<Reading, String> {
+    let output = Command::new("/bin/sh")
+        .args(["-c", READ_POLICY])
         .stdin(Stdio::null())
         .output()
+        .map_err(|error| format!("/bin/sh: {error}"))?;
+    if !output.status.success() || !output.stdout.starts_with(b"<?xml") {
+        return Err("The account policy could not be read.".into());
+    }
+    let text = String::from_utf8(output.stdout)
+        .map_err(|_| "The account policy is not text.".to_owned())?;
+    Ok(Reading {
+        sha256: sha256_hex(text.as_bytes()),
+        text,
+    })
+}
+
+/// Feeds `input` to a program and returns what it printed.
+fn pipe(program: &str, args: &[&str], input: &[u8]) -> Result<Vec<u8>, String> {
+    let mut child = Command::new(program)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .map_err(|error| format!("{program}: {error}"))?;
+    let mut stdin = child.stdin.take().ok_or("no stdin")?;
+    let input = input.to_vec();
+    let writer = std::thread::spawn(move || stdin.write_all(&input));
+    let output = child
+        .wait_with_output()
+        .map_err(|error| format!("{program}: {error}"))?;
+    let _ = writer.join();
     if output.status.success() {
-        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+        Ok(output.stdout)
     } else {
         Err(format!(
             "{program} failed: {}",
@@ -246,23 +255,25 @@ fn run(program: &str, args: &[&Path]) -> Result<String, String> {
     }
 }
 
-fn account_policies() -> Result<String, String> {
-    run(PWPOLICY, &[Path::new("getaccountpolicies")])
+/// What the app found out before it asks for the administrator password.
+#[derive(Debug, PartialEq)]
+pub enum Plan {
+    /// A length rule already requires this many characters or more: nothing to do.
+    Already(i32),
+    /// The new policy, as a property list, and the hash of the policy it was made from.
+    Change {
+        expected_sha256: String,
+        plist: Vec<u8>,
+    },
 }
 
-fn already(min: i32) -> String {
-    format!("The minimum password length is already at least {min}.")
-}
-
-/// Raises the minimum password length of this Mac to min as root, and proves it by reading the
-/// policy back. It never reads or writes the client home.
-pub fn raise_min_length(min: i32) -> Result<String, String> {
-    require_root(effective_uid())?;
+/// Reads the policy as the user and makes the edited policy. It never lowers a minimum.
+pub fn plan_raise(min: i32) -> Result<Plan, String> {
     if !(1..=MAX_MIN_LENGTH).contains(&min) {
         return Err(format!("A minimum length of {min} is not valid."));
     }
-    let before = account_policies()?;
-    match parse_pwpolicy_min_length(&before).to_string().as_str() {
+    let before = read_policy()?;
+    match parse_pwpolicy_min_length(&before.text).to_string().as_str() {
         "unknown" => {
             return Err(
                 "The account policy is in a shape that this app does not read, so it is not changed."
@@ -270,59 +281,106 @@ pub fn raise_min_length(min: i32) -> Result<String, String> {
             );
         }
         shown if shown.parse::<i32>().is_ok_and(|current| current >= min) => {
-            return Ok(already(min));
+            return Ok(Plan::Already(shown.parse().unwrap_or(min)));
         }
         _ => {}
     }
-    let start = before
-        .find("<?xml")
-        .or_else(|| before.find("<plist"))
-        .ok_or("The account policy is not a property list.")?;
-    let dir = PrivateDir::new()?;
-    let (current, as_json, edited, new) = (
-        dir.file("current.plist"),
-        dir.file("current.json"),
-        dir.file("new.json"),
-        dir.file("new.plist"),
-    );
-    fs::write(&current, &before[start..]).map_err(|error| error.to_string())?;
-    run(
+    let converted = pipe(
         PLUTIL,
-        &[
-            Path::new("-convert"),
-            Path::new("json"),
-            Path::new("-o"),
-            &as_json,
-            &current,
-        ],
+        &["-convert", "json", "-o", "-", "-"],
+        before.text.as_bytes(),
     )?;
-    let converted = fs::read_to_string(&as_json).map_err(|error| error.to_string())?;
-    let value: Value = serde_json::from_str(&converted)
+    let value: Value = serde_json::from_slice(&converted)
         .map_err(|error| format!("The account policy is not readable: {error}"))?;
     let value = match raise_min_length_json(value, min)? {
-        Edit::Unchanged(_) => return Ok(already(min)),
+        Edit::Unchanged(current) => return Ok(Plan::Already(current)),
         Edit::Changed(value) => value,
     };
-    fs::write(&edited, value.to_string()).map_err(|error| error.to_string())?;
-    run(
+    let plist = pipe(
         PLUTIL,
-        &[
-            Path::new("-convert"),
-            Path::new("xml1"),
-            Path::new("-o"),
-            &new,
-            &edited,
-        ],
+        &["-convert", "xml1", "-o", "-", "-"],
+        value.to_string().as_bytes(),
     )?;
-    run(PWPOLICY, &[Path::new("setaccountpolicies"), &new])?;
-    let after = parse_pwpolicy_min_length(&account_policies()?).to_string();
-    if after.parse::<i32>().is_ok_and(|now| now >= min) {
-        Ok(format!("The minimum password length is now {after}."))
-    } else {
-        Err(format!(
-            "The policy was written, but it reads as {after}, not {min} or more."
-        ))
+    Ok(Plan::Change {
+        expected_sha256: before.sha256,
+        plist,
+    })
+}
+
+/// The minimum that this Mac enforces now, read fresh as the user, for the button of the app: a
+/// number, or 0 when the policy has no length rule. None when the policy is unreadable or in a
+/// shape that the app does not change.
+pub fn fresh_min_length() -> Option<i32> {
+    let shown = parse_pwpolicy_min_length(&read_policy().ok()?.text).to_string();
+    match shown.as_str() {
+        "none" => Some(0),
+        other => other.parse().ok(),
     }
+}
+
+/// What a read after the write shows.
+#[derive(Debug, PartialEq)]
+pub enum Proof {
+    Met(i32),
+    /// The policy reads as this, which is below the minimum.
+    Below(String),
+    /// The policy could not be read: the result is not confirmed.
+    Unreadable,
+}
+
+/// Reads the policy back as the user and checks it against `min`.
+pub fn prove_min_length(min: i32) -> Proof {
+    let Ok(reading) = read_policy() else {
+        return Proof::Unreadable;
+    };
+    let shown = parse_pwpolicy_min_length(&reading.text).to_string();
+    match shown.parse::<i32>() {
+        Ok(now) if now >= min => Proof::Met(now),
+        _ => Proof::Below(shown),
+    }
+}
+
+/// The step of the script that stops, with nothing written, when the policy is not the one that
+/// the app read. `read` prints the policy.
+pub fn compare_step(read: &str, expected_sha256: &str) -> String {
+    format!(
+        "now=$({read} | /usr/bin/shasum -a 256 | /usr/bin/awk '{{print $1}}')\n\
+         if [ \"$now\" != '{expected_sha256}' ]; then\n  echo {POLICY_CHANGED}\n  exit {EXIT_POLICY_CHANGED}\nfi\n"
+    )
+}
+
+/// The script that root runs: it takes a lock, checks that the policy still has the hash that the
+/// app read, and writes the new policy that the script carries. It runs only Apple tools, by
+/// absolute path, and cleans up on every exit.
+pub fn root_script(expected_sha256: &str, plist: &[u8]) -> Result<String, String> {
+    if expected_sha256.len() != 64 || !expected_sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("The hash of the policy is not a SHA-256.".into());
+    }
+    let compare = compare_step(READ_POLICY, expected_sha256);
+    let data = STANDARD.encode(plist);
+    Ok(format!(
+        "export PATH=/usr/bin:/bin:/usr/sbin:/sbin\n\
+unset TMPDIR\n\
+lock={LOCK}\n\
+d=\n\
+have=0\n\
+cleanup() {{\n  [ -n \"$d\" ] && /bin/rm -rf \"$d\"\n  [ \"$have\" = 1 ] && /bin/rm -rf \"$lock\"\n  return 0\n}}\n\
+trap cleanup EXIT\n\
+trap 'exit 130' HUP INT TERM\n\
+if ! /bin/mkdir \"$lock\" 2>/dev/null; then\n\
+  old=$(/bin/cat \"$lock/pid\" 2>/dev/null)\n\
+  if [ -n \"$old\" ] && ! kill -0 \"$old\" 2>/dev/null; then\n\
+    /bin/rm -rf \"$lock\"\n\
+    /bin/mkdir \"$lock\" 2>/dev/null || {{ echo {ANOTHER_CHANGE}; exit {EXIT_ANOTHER_CHANGE}; }}\n\
+  else\n    echo {ANOTHER_CHANGE}\n    exit {EXIT_ANOTHER_CHANGE}\n  fi\nfi\n\
+have=1\n\
+echo $$ > \"$lock/pid\"\n\
+{compare}\
+d=$(/usr/bin/mktemp -d {SCRATCH}) || exit 5\n\
+/usr/bin/base64 -D > \"$d/p.plist\" <<'OPEN_PACT_PLIST' || exit 6\n{data}\nOPEN_PACT_PLIST\n\
+/usr/bin/pwpolicy setaccountpolicies \"$d/p.plist\" || exit 7\n\
+echo CHANGED\n"
+    ))
 }
 
 #[cfg(test)]
@@ -485,47 +543,151 @@ mod tests {
         assert!(raise_min_length_json(default_policy(), MAX_MIN_LENGTH + 1).is_err());
     }
 
-    #[test]
-    fn only_root_may_run_the_step() {
-        assert!(require_root(0).is_ok());
-        assert!(require_root(501).is_err());
-        assert!(require_root(u32::MAX).is_err());
+    fn script() -> String {
+        root_script(&"ab".repeat(32), b"<plist>it's \"x\" \\ $HOME `id`</plist>").unwrap()
     }
 
-    #[cfg(unix)]
     #[test]
-    fn the_private_directory_is_closed_to_others_and_removed_on_drop() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = PrivateDir::new().unwrap();
-        let path = dir.0.clone();
-        assert_eq!(
-            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
-            0o700
-        );
-        fs::write(dir.file("a"), "x").unwrap();
-        drop(dir);
-        assert!(!path.exists());
+    fn the_script_runs_only_apple_tools_by_absolute_path() {
+        let script = script();
+        assert!(script.starts_with("export PATH=/usr/bin:/bin:/usr/sbin:/sbin\nunset TMPDIR\n"));
+        for tool in [
+            "/bin/mkdir",
+            "/bin/rm",
+            "/bin/cat",
+            "/usr/bin/pwpolicy",
+            "/usr/bin/sed",
+            "/usr/bin/shasum",
+            "/usr/bin/awk",
+            "/usr/bin/mktemp",
+            "/usr/bin/base64",
+        ] {
+            assert!(script.contains(tool), "{tool}");
+        }
+        // Every word that starts a command is a builtin or an absolute path.
+        for line in script.lines() {
+            let line = line.trim();
+            for word in line.split([' ', '(', ';']).filter(|w| w.starts_with('/')) {
+                assert!(
+                    word.starts_with("/bin/")
+                        || word.starts_with("/usr/bin/")
+                        || word.starts_with("/usr/sbin/")
+                        || word.starts_with("/var/run/")
+                        || word.starts_with("/private/var/tmp/")
+                        || word.starts_with("/dev/null")
+                        || word.starts_with("/sbin"),
+                    "{word} in {line}"
+                );
+            }
+        }
+        // It never runs a program of this app, and never reads TMPDIR.
+        assert!(!script.contains("open-pact-client"));
+        assert!(!script.contains("$TMPDIR") && !script.contains("${TMPDIR"));
+        assert!(script.contains("/usr/bin/mktemp -d /private/var/tmp/open-pact-pw.XXXXXX"));
+        assert!(!script.contains("mktemp -t"));
+    }
+
+    #[test]
+    fn the_script_compares_the_hash_before_it_writes_and_cleans_up() {
+        let script = script();
+        let at = |needle: &str| script.find(needle).unwrap_or_else(|| panic!("{needle}"));
+        assert!(at("shasum") < at("setaccountpolicies"));
+        assert!(at("exit 3") < at("setaccountpolicies"));
+        assert!(at("/bin/mkdir \"$lock\"") < at("shasum"));
+        assert!(at("POLICY_CHANGED") < at("mktemp"));
+        assert!(script.contains(&"ab".repeat(32)));
+        assert!(script.contains("trap cleanup EXIT"));
+        assert!(script.contains("/bin/rm -rf \"$d\""));
+        assert!(script.contains("/bin/rm -rf \"$lock\""));
+        assert!(script.contains("ANOTHER_CHANGE_RUNNING"));
+        assert_eq!(script.matches("setaccountpolicies").count(), 1);
+    }
+
+    #[test]
+    fn the_new_policy_is_data_that_no_shell_reads() {
+        let plist = b"<plist>it's \"x\" \\ $HOME `id` OPEN_PACT_PLIST</plist>";
+        let script = root_script(&"cd".repeat(32), plist).unwrap();
+        let encoded = STANDARD.encode(plist);
+        let heredoc = format!("<<'OPEN_PACT_PLIST' || exit 6\n{encoded}\nOPEN_PACT_PLIST\n");
+        assert!(script.contains(&heredoc));
+        for danger in ["$HOME", "`id`", "it's"] {
+            assert!(!script.contains(danger), "{danger} leaks into the script");
+        }
+        assert_eq!(STANDARD.decode(encoded).unwrap(), plist);
+    }
+
+    #[test]
+    fn a_hash_that_is_not_a_sha256_is_refused() {
+        for bad in [
+            "",
+            "abc",
+            &"g".repeat(64),
+            &"a".repeat(65),
+            "a'; rm -rf / #",
+        ] {
+            assert!(root_script(bad, b"x").is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_read_step_is_the_same_words_for_the_app_and_for_root() {
+        assert!(script().contains(&compare_step(READ_POLICY, &"ab".repeat(32))));
+        assert!(READ_POLICY.contains("/usr/bin/pwpolicy getaccountpolicies"));
+    }
+
+    /// Runs the compare step with sh on a fixture file: no pwpolicy, no root.
+    #[cfg(target_os = "macos")]
+    fn compare_on(fixture: &std::path::Path, expected: &str) -> (i32, String) {
+        let read = format!("/bin/cat '{}'", fixture.display());
+        let script = format!("{}echo PROCEED\n", compare_step(&read, expected));
+        let output = Command::new("/bin/sh")
+            .args(["-c", &script])
+            .output()
+            .unwrap();
+        (
+            output.status.code().unwrap(),
+            String::from_utf8_lossy(&output.stdout).trim().to_owned(),
+        )
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_compare_step_proceeds_on_the_same_policy_and_stops_on_another() {
+        let dir = tempfile::tempdir().unwrap();
+        let fixture = dir.path().join("policy.plist");
+        let text = "<?xml version=\"1.0\"?>\n<plist><dict/></plist>\n";
+        std::fs::write(&fixture, text).unwrap();
+        let same = sha256_hex(text.as_bytes());
+        assert_eq!(compare_on(&fixture, &same), (0, "PROCEED".into()));
+        // A policy that an administrator changed after the app read it.
+        std::fs::write(&fixture, format!("{text}<!-- changed -->\n")).unwrap();
+        assert_eq!(compare_on(&fixture, &same), (3, "POLICY_CHANGED".into()));
+        // An unreadable policy never matches.
+        std::fs::remove_file(&fixture).unwrap();
+        assert_eq!(compare_on(&fixture, &same).0, 3);
     }
 
     /// The edited policy converts to a plist that the check of the app reads as the new minimum.
     #[cfg(target_os = "macos")]
     #[test]
     fn the_edited_policy_reads_back_as_the_new_minimum_through_plutil() {
-        let dir = PrivateDir::new().unwrap();
-        let (json_path, plist_path) = (dir.file("p.json"), dir.file("p.plist"));
-        fs::write(&json_path, changed(default_policy(), 12).to_string()).unwrap();
-        run(
+        let plist = pipe(
             PLUTIL,
-            &[
-                Path::new("-convert"),
-                Path::new("xml1"),
-                Path::new("-o"),
-                &plist_path,
-                &json_path,
-            ],
+            &["-convert", "xml1", "-o", "-", "-"],
+            changed(default_policy(), 12).to_string().as_bytes(),
         )
         .unwrap();
-        let text = fs::read_to_string(&plist_path).unwrap();
+        let text = String::from_utf8(plist).unwrap();
         assert_eq!(parse_pwpolicy_min_length(&text).to_string(), "12");
+        let back = pipe(
+            PLUTIL,
+            &["-convert", "json", "-o", "-", "-"],
+            text.as_bytes(),
+        )
+        .unwrap();
+        assert_eq!(
+            enforced_min(&serde_json::from_slice(&back).unwrap()),
+            Ok(Some(12))
+        );
     }
 }
