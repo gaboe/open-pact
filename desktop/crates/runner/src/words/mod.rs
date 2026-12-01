@@ -30,6 +30,7 @@ pub enum LockFirst {
 pub enum LockSource {
     Battery,
     Adapter,
+    Ups,
 }
 
 pub struct Words {
@@ -370,6 +371,13 @@ pub struct IssueWords {
     pub lock_sum: fn(Option<LockSource>, LockFirst, &str, Option<&str>, &str) -> String,
     /// "Your settings now: <the sentences of `lock_sum`> Press Check now to send it."
     pub lock_now: fn(&str) -> String,
+    /// "Your settings now: <the sentences of `lock_never` and `lock_sum`> Turn on the password …"
+    /// when a power source never locks the screen.
+    pub lock_never_now: fn(&str) -> String,
+    /// A power source (`None` for every source) that never locks the screen.
+    pub lock_never: fn(Option<LockSource>) -> String,
+    /// "(counted as 6 min)": the whole minutes the claim value rounds up to.
+    pub lock_counted: fn(&str) -> String,
     pub company_rejected: fn(&str) -> String,
     /// The company row of an answer that lets access run on for a while.
     pub company_answered: fn(&str) -> String,
@@ -1211,6 +1219,21 @@ pub(crate) mod wording_checks {
             (EN.issue.lock_now)("x"),
             (CS.issue.lock_now)("x"),
             "IssueWords::lock_now"
+        );
+        assert_ne!(
+            (EN.issue.lock_never_now)("x"),
+            (CS.issue.lock_never_now)("x"),
+            "IssueWords::lock_never_now"
+        );
+        assert_ne!(
+            (EN.issue.lock_never)(None),
+            (CS.issue.lock_never)(None),
+            "IssueWords::lock_never"
+        );
+        assert_ne!(
+            (EN.issue.lock_counted)("6 min"),
+            (CS.issue.lock_counted)("6 min"),
+            "IssueWords::lock_counted"
         );
         assert_ne!(
             (EN.issue.required_row)("x"),

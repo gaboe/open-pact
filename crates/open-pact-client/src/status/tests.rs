@@ -1680,3 +1680,40 @@ async fn two_gateway_503s_are_a_refresh_failure_and_never_a_log_alarm() {
         "{rendered}"
     );
 }
+
+#[test]
+fn the_status_hint_of_a_macos_screen_lock_follows_the_rule_version() {
+    let demo = include_str!("../../../../examples/manifest.toml");
+    let hint_of = |version: u8, value: ControlValue| {
+        let manifest = Manifest::parse(
+            demo.replace(
+                "builtin:screen_lock@1",
+                &format!("builtin:screen_lock@{version}"),
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        let evidence = ClaimEvidence {
+            sent_at: None,
+            response_at: "2026-11-16T10:00:00Z".into(),
+            response: "denied".into(),
+            warnings: Vec::new(),
+            reasons: Vec::new(),
+            manifest: Some(manifest.hash().clone()),
+            os: Some(Os::Macos),
+            results: std::collections::BTreeMap::from([("screen_lock".into(), value)]),
+        };
+        finding_hint(Some(&manifest), &evidence, "screen_lock = x, required")
+    };
+    let v1 = hint_of(1, ControlValue::Text("gt_15min".into()));
+    assert!(v1.contains("Require password after"), "{v1}");
+    assert!(
+        !v1.contains("Turn display off") && !v1.contains("add up"),
+        "{v1}"
+    );
+    let v2 = hint_of(2, ControlValue::Integer(10));
+    assert!(
+        v2.contains("Turn display off") && v2.contains("add up"),
+        "{v2}"
+    );
+}

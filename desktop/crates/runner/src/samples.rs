@@ -152,7 +152,7 @@ pub fn report_cli_issues() -> Report {
         issue(
             Urgency::Action,
             "Gateway at 2026-11-16T14:10:35Z: screen_lock = none, le_5min required, grace 1d ended",
-            "The two times add up: the screen locks after the display turns off (or the screen saver starts, whichever is first) plus the delay before a password is needed. Change both in System Settings > Lock Screen: 'Turn display off … when inactive' and 'Require password after screen saver begins or display is turned off'. Setting the password to Immediately is the usual fix. Ask IT for the longest time it allows.",
+            "Shorten the time before the screen locks: in System Settings > Lock Screen, set 'Require password after screen saver begins or display is turned off' to a shorter time. Immediately is the usual fix. Ask IT for the longest time it allows.",
             Some("open-pact-client check"),
             "The gateway denied that claim at the recorded time.",
         ),

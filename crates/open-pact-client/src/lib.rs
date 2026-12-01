@@ -4626,6 +4626,18 @@ fn print_hints(
     results: &BTreeMap<String, open_pact_core::ControlValue>,
     os: Os,
 ) {
+    for line in hint_lines(manifest, results, os) {
+        println!("{line}");
+    }
+}
+
+/// One `  fix <id>: <hint>` line per failing control. The hint follows the rule version.
+fn hint_lines(
+    manifest: &Manifest,
+    results: &BTreeMap<String, open_pact_core::ControlValue>,
+    os: Os,
+) -> Vec<String> {
+    let mut lines = Vec::new();
     for c in &manifest.body().controls {
         let (Some(required), Some(value)) = (c.required.get(&os), results.get(&c.id)) else {
             continue;
@@ -4633,10 +4645,11 @@ fn print_hints(
         if required.contains(value) {
             continue;
         }
-        if let Some(hint) = checks::fix_hint(&c.id, &value.to_string(), os) {
-            println!("  fix {}: {hint}", c.id);
+        if let Some(hint) = checks::fix_hint_for_rule(&c.check, &c.id, &value.to_string(), os) {
+            lines.push(format!("  fix {}: {hint}", c.id));
         }
     }
+    lines
 }
 
 async fn check(home: &Home, insecure_dev: bool, executable: &Path) -> Result<ExitCode> {
@@ -6088,6 +6101,38 @@ pub async fn catch_panic(future: impl Future<Output = Result<ExitCode>>) -> Resu
 mod tests {
     use super::*;
     use crate::device_config::DeviceConfig;
+
+    #[test]
+    fn the_check_hint_of_a_macos_screen_lock_follows_the_rule_version() {
+        let demo = include_str!("../../../examples/manifest.toml");
+        let hint_of = |version: u8, value: open_pact_core::ControlValue| {
+            let manifest = Manifest::parse(
+                demo.replace(
+                    "builtin:screen_lock@1",
+                    &format!("builtin:screen_lock@{version}"),
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+            let results = BTreeMap::from([("screen_lock".to_owned(), value)]);
+            hint_lines(&manifest, &results, Os::Macos)
+                .into_iter()
+                .find(|line| line.starts_with("  fix screen_lock: "))
+                .expect("a screen_lock hint")
+        };
+        let v1 = hint_of(1, open_pact_core::ControlValue::Text("gt_15min".into()));
+        assert!(v1.contains("Require password after"), "{v1}");
+        assert!(
+            !v1.contains("Turn display off") && !v1.contains("add up"),
+            "{v1}"
+        );
+        let v2 = hint_of(2, open_pact_core::ControlValue::Integer(10));
+        assert!(
+            v2.contains("Turn display off") && v2.contains("Require password after"),
+            "{v2}"
+        );
+        assert!(v2.contains("add up"), "{v2}");
+    }
 
     #[test]
     fn the_uninstall_report_has_one_shape_for_an_empty_and_a_full_removal() {

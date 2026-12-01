@@ -1707,6 +1707,12 @@ impl AppView {
                         lock: self.lock.value.as_ref(),
                         ..Device::of(&status, self.last_check.as_ref(), self.manifest.as_ref())
                     };
+                    let device = Device {
+                        // The held manifest tells the rule version for the lock line, even when
+                        // the gateway cannot confirm it; it judges nothing.
+                        held: self.manifest.as_ref(),
+                        ..device
+                    };
                     view = view.child(div().flex().flex_col().children(
                         status.issues.iter().enumerate().map(|(i, issue)| {
                             let shown = issue_view_local(
@@ -1760,6 +1766,9 @@ impl AppView {
                                         on_click: Box::new(on_click),
                                     }
                                 });
+                            let fixed = shown.rows.as_ref().is_some_and(|rows| rows.fixed);
+                            let lines =
+                                detail_lines(shown.rows.as_ref(), shown.lock_now.as_deref());
                             let row = div()
                                 .flex()
                                 .items_start()
@@ -1778,34 +1787,21 @@ impl AppView {
                                                 .font_weight(FontWeight::SEMIBOLD)
                                                 .child(shown.title),
                                         )
-                                        .when_some(shown.rows, |item, rows| {
-                                            let fixed = rows.fixed;
-                                            item.when(fixed, |item| {
-                                                item.child(
-                                                    div()
-                                                        .text_size(px(14.))
-                                                        .font_weight(FontWeight::SEMIBOLD)
-                                                        .text_color(rgb(0x2e7d4f))
-                                                        .child(w.issue.fixed_waiting),
-                                                )
-                                            })
-                                            .children(
-                                                [
-                                                    Some(rows.now),
-                                                    rows.lock_sum,
-                                                    Some(rows.required),
-                                                    rows.company,
-                                                ]
-                                                .into_iter()
-                                                .flatten()
-                                                .map(|text| {
-                                                    div()
-                                                        .text_size(px(14.))
-                                                        .text_color(rgb(INK_2))
-                                                        .child(text)
-                                                }),
+                                        .when(fixed, |item| {
+                                            item.child(
+                                                div()
+                                                    .text_size(px(14.))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(rgb(0x2e7d4f))
+                                                    .child(w.issue.fixed_waiting),
                                             )
                                         })
+                                        .children(lines.into_iter().map(|text| {
+                                            div()
+                                                .text_size(px(14.))
+                                                .text_color(rgb(INK_2))
+                                                .child(text)
+                                        }))
                                         .when_some(shown.fix, |item, fix| {
                                             item.child(
                                                 div()
@@ -2647,6 +2643,24 @@ async fn preview_of(session: &Session, invitation: &str) -> Result<Outcome, Stri
         .map_err(|e| format!("{e:#}"))
 }
 
+/// The lines under the title of an item, in the order the window draws them: the device row, the
+/// screen lock line, the requirement and the company row. An item without rows shows what the
+/// app measured of the screen lock instead ("Your settings now: …").
+fn detail_lines(rows: Option<&DeviceRows>, lock_now: Option<&str>) -> Vec<String> {
+    match rows {
+        Some(rows) => [
+            Some(rows.now.clone()),
+            rows.lock_sum.clone(),
+            Some(rows.required.clone()),
+            rows.company.clone(),
+        ]
+        .into_iter()
+        .flatten()
+        .collect(),
+        None => lock_now.map(str::to_owned).into_iter().collect(),
+    }
+}
+
 /// The manifest of this device, read by the core. A manifest that cannot be read is none, and the
 /// status screen then judges no item.
 fn held_manifest_of(installed: &Path) -> Option<Manifest> {
@@ -3013,6 +3027,9 @@ fn snapshots(output: PathBuf) {
         ("client-n-lock-sources-cs", Screen::Status(Arc::new(samples::report_screen_lock()))),
         ("client-n-lock-now", Screen::Status(Arc::new(samples::report_screen_lock()))),
         ("client-n-lock-now-cs", Screen::Status(Arc::new(samples::report_screen_lock()))),
+        ("client-n-lock-never", Screen::Status(Arc::new(samples::report_screen_lock()))),
+        ("client-n-lock-never-cs", Screen::Status(Arc::new(samples::report_screen_lock()))),
+        ("client-n-lock-ups", Screen::Status(Arc::new(samples::report_screen_lock()))),
         ("client-1-invitation", Screen::Invitation),
         ("client-1-invitation-link", Screen::Invitation),
         ("client-1-invitation-cs", Screen::Invitation),
@@ -3295,7 +3312,18 @@ fn snapshots(output: PathBuf) {
                         let display = |after_secs, password_secs| {
                             way(LockFirst::Display, after_secs, password_secs)
                         };
-                        let breakdown = if name.starts_with("client-n-lock-sources") {
+                        let breakdown = if name.starts_with("client-n-lock-never") {
+                            LockBreakdown::from_outcomes(&[
+                                (LockSource::Battery, LockOutcome::Never),
+                                (LockSource::Adapter, LockOutcome::Locks(display(300, 0))),
+                            ])
+                        } else if name.starts_with("client-n-lock-ups") {
+                            LockBreakdown::from_outcomes(&[
+                                (LockSource::Battery, LockOutcome::Locks(display(300, 300))),
+                                (LockSource::Adapter, LockOutcome::Locks(display(300, 300))),
+                                (LockSource::Ups, LockOutcome::Locks(display(900, 300))),
+                            ])
+                        } else if name.starts_with("client-n-lock-sources") {
                             LockBreakdown::from_sources(display(300, 300), display(900, 300))
                         } else if name.starts_with("client-n-lock-now") {
                             LockBreakdown::single(display(300, 0))
@@ -4674,5 +4702,80 @@ mod tests {
                 assert_eq!(view.error, None::<Notice>);
             });
         }
+    }
+
+    #[cfg(feature = "snapshot")]
+    #[test]
+    fn the_window_draws_the_settings_now_line_when_the_item_has_no_value() {
+        use super::detail_lines;
+        use runner::status_text::{
+            Device, LockBreakdown, LockFirst, LockOutcome, LockSource, LockWay, issue_view_local,
+        };
+        let control = runner::samples::manifest_control(
+            "screen_lock",
+            "{ integer = { min = 0, max = 1440 } }",
+            "{ max = 5 }",
+        )
+        .replace("screen_lock@1", "screen_lock@2");
+        let manifest =
+            open_pact_core::Manifest::parse(runner::samples::manifest_text(&control).as_bytes())
+                .expect("a fictional manifest");
+        let mut status = runner::samples::report_screen_lock();
+        status.last_claim.as_mut().expect("claim").results.clear();
+        status.issues[0].message =
+            "Gateway at 2026-11-16T10:00:00Z: screen_lock missing, required on macos".into();
+        let lock = LockBreakdown::from_outcomes(&[
+            (LockSource::Battery, LockOutcome::Never),
+            (
+                LockSource::Adapter,
+                LockOutcome::Locks(LockWay {
+                    first: LockFirst::Display,
+                    after_secs: 300,
+                    password_secs: 0,
+                }),
+            ),
+        ]);
+        let device = Device {
+            last_claim: status.last_claim.as_ref(),
+            manifest: Some(&manifest),
+            lock: Some(&lock),
+            ..Device::default()
+        };
+        let shown = issue_view_local(&EN, &status.issues[0], None, None, &device);
+        assert_eq!(shown.rows, None);
+        let lines = detail_lines(shown.rows.as_ref(), shown.lock_now.as_deref());
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(
+            lines[0].starts_with(
+                "Your settings now: On battery: this Mac does not lock automatically."
+            ),
+            "{lines:?}"
+        );
+        // An item with rows draws the lock line between the device row and the requirement.
+        let mut with_value = runner::samples::report_screen_lock();
+        with_value
+            .last_claim
+            .as_mut()
+            .expect("claim")
+            .results
+            .insert(
+                "screen_lock".into(),
+                open_pact_core::ControlValue::Integer(10),
+            );
+        let device = Device {
+            last_claim: with_value.last_claim.as_ref(),
+            ..device
+        };
+        let shown = issue_view_local(&EN, &with_value.issues[0], None, None, &device);
+        let lines = detail_lines(shown.rows.as_ref(), shown.lock_now.as_deref());
+        assert!(
+            lines[0].starts_with("Now on this computer: 10"),
+            "{lines:?}"
+        );
+        assert!(
+            lines[1].starts_with("Your settings now: On battery"),
+            "{lines:?}"
+        );
+        assert!(lines[2].starts_with("Required:"), "{lines:?}");
     }
 }

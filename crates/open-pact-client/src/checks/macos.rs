@@ -86,11 +86,21 @@ pub struct ScreenLockParts {
     pub sources: Option<DisplaySources>,
 }
 
-/// The display sleep time on the power adapter and on the battery.
+/// The display sleep time on the power adapter and on the battery, and on a UPS when `pmset`
+/// lists that profile too.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DisplaySources {
     pub adapter: Lock,
     pub battery: Lock,
+    pub ups: Option<Lock>,
+}
+
+impl DisplaySources {
+    /// The display sleep time that counts, as `parse_display_sleep` takes it: the weakest source.
+    fn weakest(&self) -> Lock {
+        let both = self.adapter.weaker(self.battery);
+        self.ups.map_or(both, |ups| both.weaker(ups))
+    }
 }
 
 impl ScreenLockParts {
@@ -118,7 +128,7 @@ impl ScreenLockParts {
     /// The same parts with the display sleep time of each power source. They count only when the
     /// longer of them is the display sleep time the total uses.
     pub fn with_sources(mut self, sources: Option<DisplaySources>) -> Self {
-        self.sources = sources.filter(|s| s.adapter.weaker(s.battery) == self.display);
+        self.sources = sources.filter(|s| s.weakest() == self.display);
         self
     }
 }
@@ -328,10 +338,11 @@ pub fn parse_display_sleep(out: &str) -> Lock {
     found.unwrap_or(Lock::Unknown)
 }
 
-/// The display sleep time of the power adapter and of the battery, from the sections of
-/// `pmset -g custom`. `None` when either section or its `displaysleep` line is missing.
+/// The display sleep time of the power adapter, the battery and a UPS, from the sections of
+/// `pmset -g custom`. `None` when the adapter or the battery section, or its `displaysleep` line,
+/// is missing. The UPS section is optional.
 pub fn parse_display_sources(out: &str) -> Option<DisplaySources> {
-    let (mut adapter, mut battery) = (None, None);
+    let (mut adapter, mut battery, mut ups) = (None, None, None);
     let mut section = None;
     for line in out.lines() {
         let trimmed = line.trim();
@@ -351,12 +362,14 @@ pub fn parse_display_sources(out: &str) -> Option<DisplaySources> {
         match section {
             Some("AC Power") => adapter = Some(lock),
             Some("Battery Power") => battery = Some(lock),
+            Some("UPS Power") => ups = Some(lock),
             _ => {}
         }
     }
     Some(DisplaySources {
         adapter: adapter?,
         battery: battery?,
+        ups,
     })
 }
 
@@ -659,6 +672,7 @@ mod tests {
             Some(DisplaySources {
                 adapter: Lock::Seconds(300),
                 battery: Lock::Seconds(900),
+                ups: None,
             })
         );
         assert_eq!(
@@ -667,6 +681,16 @@ mod tests {
         );
         assert_eq!(parse_display_sources(" displaysleep 10\n"), None);
         assert_eq!(parse_display_sources("AC Power:\n displaysleep 10\n"), None);
+        // A UPS profile is the third source.
+        let with_ups = format!("{}UPS Power:\n displaysleep         20\n", pmset("15", "5"));
+        assert_eq!(
+            parse_display_sources(&with_ups),
+            Some(DisplaySources {
+                adapter: Lock::Seconds(300),
+                battery: Lock::Seconds(900),
+                ups: Some(Lock::Seconds(1200)),
+            })
+        );
         // The sources count only when the longer one is the display time the total uses.
         let sources = parse_display_sources(&pmset("15", "5"));
         let parts =

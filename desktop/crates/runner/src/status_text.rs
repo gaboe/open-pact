@@ -227,6 +227,9 @@ pub struct Device<'a> {
     pub manifest: Option<&'a Manifest>,
     /// The parts of the screen lock time, measured on a Mac when the screen was built.
     pub lock: Option<&'a LockBreakdown>,
+    /// The manifest the app holds, whether or not the status confirms it. It tells the rule
+    /// version for the breakdown only; it never judges an item.
+    pub held: Option<&'a Manifest>,
 }
 
 pub use crate::words::{LockFirst, LockSource};
@@ -258,109 +261,176 @@ impl LockWay {
     }
 }
 
-/// How the time to a locked screen adds up on a Mac. The total is the worst case of the two power
-/// sources: it is the claim value. When both sources give the same way, `worst_source` is `None`
-/// and `other` is empty.
+/// What one power source does on a Mac: it locks the screen by one way, or it never does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LockOutcome {
+    Locks(LockWay),
+    Never,
+}
+
+impl LockOutcome {
+    fn sentence(&self, w: &Words, source: Option<LockSource>) -> String {
+        match self {
+            Self::Locks(way) => way.sentence(w, source),
+            Self::Never => (w.issue.lock_never)(source),
+        }
+    }
+}
+
+/// How the time to a locked screen adds up on a Mac, per power source. The entries run with the
+/// sources that never lock first, then the longest way. When every source does the same, there is
+/// one entry without a source. The longest way is the claim value.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LockBreakdown {
-    pub worst: LockWay,
-    pub worst_source: Option<LockSource>,
-    pub other: Option<(LockSource, LockWay)>,
+    entries: Vec<(Option<LockSource>, LockOutcome)>,
 }
 
 impl LockBreakdown {
     /// One way that holds on every power source.
     pub fn single(way: LockWay) -> Self {
+        Self::one(LockOutcome::Locks(way))
+    }
+
+    fn one(outcome: LockOutcome) -> Self {
         Self {
-            worst: way,
-            worst_source: None,
-            other: None,
+            entries: vec![(None, outcome)],
         }
     }
 
-    /// The two ways of the two power sources. Equal ways make one line. Otherwise the longer one
-    /// is the worst case, and the battery decides a tie.
+    /// The two ways of the two power sources.
     pub fn from_sources(adapter: LockWay, battery: LockWay) -> Self {
-        if adapter == battery {
-            return Self::single(adapter);
-        }
-        let (worst, worst_source, other, other_source) =
-            if adapter.total_secs() > battery.total_secs() {
-                (adapter, LockSource::Adapter, battery, LockSource::Battery)
-            } else {
-                (battery, LockSource::Battery, adapter, LockSource::Adapter)
+        Self::from_outcomes(&[
+            (LockSource::Adapter, LockOutcome::Locks(adapter)),
+            (LockSource::Battery, LockOutcome::Locks(battery)),
+        ])
+    }
+
+    /// What each power source does. Equal outcomes make one line. Otherwise a source that never
+    /// locks comes first, then the longer way, and the battery, the adapter and the UPS decide a tie.
+    pub fn from_outcomes(sources: &[(LockSource, LockOutcome)]) -> Self {
+        let Some((_, first)) = sources.first() else {
+            return Self {
+                entries: Vec::new(),
             };
-        Self {
-            worst,
-            worst_source: Some(worst_source),
-            other: Some((other_source, other)),
+        };
+        if sources.iter().all(|(_, outcome)| outcome == first) {
+            return Self::one(*first);
         }
+        let mut entries: Vec<_> = sources
+            .iter()
+            .map(|(source, outcome)| (Some(*source), *outcome))
+            .collect();
+        entries.sort_by_key(|(source, outcome)| {
+            let rank = match source {
+                Some(LockSource::Battery) => 0,
+                Some(LockSource::Adapter) => 1,
+                Some(LockSource::Ups) | None => 2,
+            };
+            match outcome {
+                LockOutcome::Never => (0, 0, rank),
+                LockOutcome::Locks(way) => (1, u64::MAX - way.total_secs(), rank),
+            }
+        });
+        Self { entries }
     }
 
-    pub fn total_secs(&self) -> u64 {
-        self.worst.total_secs()
+    /// Whether a power source never locks the screen.
+    pub fn never_locks(&self) -> bool {
+        self.entries
+            .iter()
+            .any(|(_, outcome)| *outcome == LockOutcome::Never)
     }
 
-    /// The parts of a measurement. `None` when a part is unknown or never happens: the screen
-    /// never locks, or the total cannot be told.
+    /// The longest time to a locked screen in seconds. `None` when a power source never locks.
+    pub fn total_secs(&self) -> Option<u64> {
+        let mut longest = 0;
+        for (_, outcome) in &self.entries {
+            let LockOutcome::Locks(way) = outcome else {
+                return None;
+            };
+            longest = longest.max(way.total_secs());
+        }
+        Some(longest)
+    }
+
+    /// The parts of a measurement. `None` when a part is unknown, or the parts do not add up to
+    /// the total of the measurement. A Mac that does not lock is a result: its sources say `Never`.
     #[cfg(target_os = "macos")]
     pub fn of(parts: &open_pact_client::ScreenLockParts) -> Option<Self> {
         use open_pact_client::{IdleTrigger, Lock, ScreenLockParts};
-        let Lock::Seconds(password_secs) = parts.password else {
-            return None;
+        let password_secs = match parts.password {
+            Lock::Seconds(seconds) => Some(seconds),
+            Lock::None => None,
+            Lock::Unknown => return None,
         };
         let way = |display: Lock| {
             let each = ScreenLockParts::new(parts.saver, display, parts.password);
-            let after = match each.first? {
-                IdleTrigger::Display => display,
-                IdleTrigger::ScreenSaver => parts.saver,
+            let Some(password_secs) = password_secs else {
+                return Some(LockOutcome::Never);
             };
-            let (Lock::Seconds(after_secs), Lock::Seconds(_)) = (after, each.total) else {
+            let (Some(trigger), Lock::Seconds(_)) = (each.first, each.total) else {
+                // Nothing starts the lock, or a part cannot be read.
+                return (parts.saver == Lock::None && display == Lock::None)
+                    .then_some(LockOutcome::Never);
+            };
+            let (after, first) = match trigger {
+                IdleTrigger::Display => (display, LockFirst::Display),
+                IdleTrigger::ScreenSaver => (parts.saver, LockFirst::ScreenSaver),
+            };
+            let Lock::Seconds(after_secs) = after else {
                 return None;
             };
-            let first = match each.first? {
-                IdleTrigger::Display => LockFirst::Display,
-                IdleTrigger::ScreenSaver => LockFirst::ScreenSaver,
-            };
-            Some(LockWay {
+            Some(LockOutcome::Locks(LockWay {
                 first,
                 after_secs,
                 password_secs,
-            })
+            }))
         };
         let breakdown = match parts.sources {
-            None => Self::single(way(parts.display)?),
-            Some(sources) => Self::from_sources(way(sources.adapter)?, way(sources.battery)?),
+            None => Self::one(way(parts.display)?),
+            Some(sources) => {
+                let mut each = vec![
+                    (LockSource::Adapter, way(sources.adapter)?),
+                    (LockSource::Battery, way(sources.battery)?),
+                ];
+                if let Some(ups) = sources.ups {
+                    each.push((LockSource::Ups, way(ups)?));
+                }
+                Self::from_outcomes(&each)
+            }
         };
-        // The line explains the claim value, so it must add up to the same total.
-        let Lock::Seconds(total) = parts.total else {
-            return None;
-        };
-        (breakdown.total_secs() == total).then_some(breakdown)
+        // The line explains the claim value, so it must say the same: no lock, or the same total.
+        match (breakdown.total_secs(), parts.total) {
+            (None, Lock::None) => Some(breakdown),
+            (Some(secs), Lock::Seconds(total)) if secs == total => Some(breakdown),
+            _ => None,
+        }
     }
 
-    /// The sentences of the breakdown: the worst case first, then the other power source.
+    /// The sentences of the breakdown, one per entry.
     pub fn text(&self, w: &Words) -> String {
-        let mut text = self.worst.sentence(w, self.worst_source);
-        if let Some((source, way)) = &self.other {
-            text.push(' ');
-            text.push_str(&way.sentence(w, Some(*source)));
-        }
-        text
+        self.entries
+            .iter()
+            .map(|(source, outcome)| outcome.sentence(w, *source))
+            .collect::<Vec<_>>()
+            .join(" ")
     }
 
     /// Whether the claim value is the total of this breakdown, in the whole minutes the claim
     /// rounds up to.
     pub fn matches(&self, value: &ControlValue) -> bool {
+        let Some(total) = self.total_secs() else {
+            return false;
+        };
         matches!(value, ControlValue::Integer(minutes)
-            if i64::from(*minutes) == i64::try_from(self.total_secs().div_ceil(60)).unwrap_or(-1))
+            if i64::from(*minutes) == i64::try_from(total.div_ceil(60)).unwrap_or(-1))
     }
 }
 
 /// The newest measurement of the screen lock that the window holds. Each measurement takes a
 /// generation number when it starts, and a result older than the one applied last is dropped, so a
 /// slow old measurement never overwrites a newer one.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LockSlot {
     started: u64,
     applied: u64,
@@ -427,6 +497,7 @@ impl<'a> Device<'a> {
             last_check,
             manifest: held.filter(|_| manifests_agree(status)),
             lock: None,
+            held,
         }
     }
 
@@ -434,7 +505,13 @@ impl<'a> Device<'a> {
     /// one: the breakdown when it adds up to `value`, else "Your settings now: …".
     fn lock_line(&self, w: &Words, id: &str, value: Option<&ControlValue>) -> Option<String> {
         let lock = self.lock.filter(|_| id == "screen_lock")?;
-        let rule_is_v2 = match self.manifest.and_then(|m| m.body().control(id)) {
+        // The rule version only picks the words, so the manifest the app holds is enough even when
+        // the gateway answer cannot confirm it. Judging still needs the agreed manifest.
+        let rule_is_v2 = match self
+            .manifest
+            .or(self.held)
+            .and_then(|m| m.body().control(id))
+        {
             Some(control) => control.check == "builtin:screen_lock@2",
             None => matches!(value, Some(ControlValue::Integer(_))),
         };
@@ -443,7 +520,15 @@ impl<'a> Device<'a> {
         }
         let text = lock.text(w);
         Some(match value {
-            Some(shown) if lock.matches(shown) => text,
+            _ if lock.never_locks() => (w.issue.lock_never_now)(&text),
+            Some(shown) if lock.matches(shown) => match lock.total_secs() {
+                // The claim rounds up to whole minutes: say so when the line shows more seconds.
+                Some(total) if total % 60 != 0 => format!(
+                    "{text} {}",
+                    (w.issue.lock_counted)(&lock_span(w, total.div_ceil(60) * 60))
+                ),
+                _ => text,
+            },
             _ => (w.issue.lock_now)(&text),
         })
     }
@@ -1228,6 +1313,7 @@ mod tests {
                     last_check: Some(&check),
                     manifest: Some(&manifest),
                     lock: None,
+                    held: None,
                 };
                 let view = issue_view_local(&CS, issue, sent, now, &device);
                 if let Some(rows) = &view.rows {
@@ -1543,7 +1629,7 @@ mod tests {
             views[1]
                 .fix
                 .as_deref()
-                .is_some_and(|fix| fix.starts_with("Obě doby se sčítají")),
+                .is_some_and(|fix| fix.starts_with("Zkraťte dobu do zamknutí obrazovky")),
             "{:?}",
             views[1].fix
         );
@@ -2003,8 +2089,7 @@ mod tests {
         let adapter = way(Display, 300, 300);
         let battery = way(Display, 900, 300);
         let breakdown = LockBreakdown::from_sources(adapter, battery);
-        assert_eq!(breakdown.worst_source, Some(LockSource::Battery));
-        assert_eq!(breakdown.total_secs(), 1200);
+        assert_eq!(breakdown.total_secs(), Some(1200));
         assert_eq!(
             breakdown.text(&EN),
             "On battery: the display turns off after 15 min, then the password is asked after 5 min = 20 min. On power adapter: the display turns off after 5 min, then the password is asked after 5 min = 10 min."
@@ -2015,7 +2100,13 @@ mod tests {
         );
         // The adapter is the worst case when its time is longer.
         let flipped = LockBreakdown::from_sources(battery, adapter);
-        assert_eq!(flipped.worst_source, Some(LockSource::Adapter));
+        assert!(
+            flipped
+                .text(&EN)
+                .starts_with("On power adapter: the display turns off after 15 min"),
+            "{}",
+            flipped.text(&EN)
+        );
         // Equal sources make one line without a source.
         let equal = LockBreakdown::from_sources(adapter, adapter);
         assert_eq!(equal, LockBreakdown::single(adapter));
@@ -2059,6 +2150,7 @@ mod tests {
             last_check: None,
             manifest,
             lock,
+            held: None,
         };
         view_on(w, &status.issues[0], &device)
     }
@@ -2136,6 +2228,7 @@ mod tests {
             last_check: None,
             manifest: Some(&manifest),
             lock: Some(&lock),
+            held: None,
         };
         let view = view_on(&EN, &other, &device);
         assert_eq!(view.rows.expect("rows").lock_sum, None);
@@ -2173,17 +2266,17 @@ mod tests {
         let mut slot = LockSlot::default();
         let slow = slot.start();
         let fast = slot.start();
-        assert!(slot.apply(fast, Some(second)));
+        assert!(slot.apply(fast, Some(second.clone())));
         assert!(
-            !slot.apply(slow, Some(first)),
+            !slot.apply(slow, Some(first.clone())),
             "the older result is dropped"
         );
-        assert_eq!(slot.value, Some(second));
+        assert_eq!(slot.value, Some(second.clone()));
         // A screen without the item clears the slot and drops what is under way.
         let under_way = slot.start();
         slot.clear();
         assert_eq!(slot.value, None);
-        assert!(!slot.apply(under_way, Some(first)));
+        assert!(!slot.apply(under_way, Some(first.clone())));
         assert_eq!(slot.value, None);
     }
 
@@ -2213,41 +2306,251 @@ mod tests {
             of(Seconds(120), Seconds(300), Seconds(0)),
             Some(LockBreakdown::single(way(LockFirst::ScreenSaver, 120, 0)))
         );
-        assert_eq!(of(Off, Off, Seconds(0)), None, "nothing starts the lock");
-        assert_eq!(of(Off, Seconds(300), Off), None, "no password is needed");
+        let never = Some(LockBreakdown::one(LockOutcome::Never));
+        assert_eq!(of(Off, Off, Seconds(0)), never, "nothing starts the lock");
+        assert_eq!(of(Off, Seconds(300), Off), never, "no password is needed");
         assert_eq!(of(Unknown, Seconds(300), Seconds(0)), None);
         assert_eq!(of(Off, Seconds(300), Unknown), None);
         // The sources pick the trigger per source: the screen saver fires first on the adapter.
         let sources = DisplaySources {
             adapter: Seconds(900),
             battery: Seconds(300),
+            ups: None,
         };
         let parts = ScreenLockParts::new(Seconds(600), Seconds(900), Seconds(300))
             .with_sources(Some(sources));
         let breakdown = LockBreakdown::of(&parts).expect("breakdown");
-        assert_eq!(breakdown.worst_source, Some(LockSource::Adapter));
-        assert_eq!(breakdown.worst, way(LockFirst::ScreenSaver, 600, 300));
         assert_eq!(
-            breakdown.other,
-            Some((LockSource::Battery, way(LockFirst::Display, 300, 300)))
+            breakdown,
+            LockBreakdown::from_sources(
+                way(LockFirst::ScreenSaver, 600, 300),
+                way(LockFirst::Display, 300, 300)
+            )
+        );
+        assert!(
+            breakdown
+                .text(&EN)
+                .starts_with("On power adapter: the screen saver starts after 10 min"),
+            "{}",
+            breakdown.text(&EN)
         );
         // Sources whose trigger and time are equal make one line.
         let equal = DisplaySources {
             adapter: Seconds(900),
             battery: Seconds(1200),
+            ups: None,
         };
         let parts = ScreenLockParts::new(Seconds(600), Seconds(1200), Seconds(300))
             .with_sources(Some(equal));
-        let breakdown = LockBreakdown::of(&parts).expect("breakdown");
-        assert_eq!(breakdown.worst_source, None);
-        assert_eq!(breakdown.other, None);
-        // A battery that never turns the display off leaves no lock to explain.
+        assert_eq!(
+            LockBreakdown::of(&parts),
+            Some(LockBreakdown::single(way(LockFirst::ScreenSaver, 600, 300)))
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_mac_that_does_not_lock_is_a_result_and_never_dropped() {
+        use Lock::{None as Off, Seconds};
+        use open_pact_client::{DisplaySources, Lock, ScreenLockParts};
+        let never_text = "Your settings now: this Mac does not lock automatically. Turn on the password after the screen saver or display turns off.";
+        // The password is never asked.
+        let parts = ScreenLockParts::new(Off, Seconds(300), Off);
+        let breakdown = LockBreakdown::of(&parts).expect("a Mac that does not lock is a result");
+        assert!(breakdown.never_locks());
+        assert_eq!(breakdown.total_secs(), None);
+        assert_eq!((EN.issue.lock_never_now)(&breakdown.text(&EN)), never_text);
+        assert_eq!(
+            (CS.issue.lock_never_now)(&breakdown.text(&CS)),
+            "Vaše nastavení teď: tento Mac se automaticky nezamyká. Zapněte vyžadování hesla po spuštění spořiče obrazovky nebo vypnutí displeje."
+        );
+        // Nothing starts the lock.
+        let parts = ScreenLockParts::new(Off, Off, Seconds(0));
+        assert_eq!(
+            LockBreakdown::of(&parts).map(|b| b.never_locks()),
+            Some(true)
+        );
+        // One source locks and the other never does: each source is listed, "never" first.
         let never = DisplaySources {
             adapter: Seconds(300),
             battery: Off,
+            ups: None,
         };
         let parts = ScreenLockParts::new(Off, Off, Seconds(0)).with_sources(Some(never));
-        assert_eq!(LockBreakdown::of(&parts), None);
+        let breakdown = LockBreakdown::of(&parts).expect("a result");
+        assert_eq!(
+            breakdown.text(&EN),
+            "On battery: this Mac does not lock automatically. On power adapter: the display turns off after 5 min, then the password is asked at once = 5 min."
+        );
+        assert_eq!(
+            breakdown.text(&CS),
+            "Na baterii: tento Mac se automaticky nezamyká. Na napájecím adaptéru: displej zhasne po 5 min, pak se heslo vyžádá hned = 5 min."
+        );
+        // An unreadable part is still no result.
+        assert_eq!(
+            LockBreakdown::of(&ScreenLockParts::new(Off, Seconds(300), Lock::Unknown)),
+            None
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_ups_profile_is_the_third_source_with_the_same_rules() {
+        use Lock::Seconds;
+        use open_pact_client::{DisplaySources, Lock, ScreenLockParts};
+        let sources = DisplaySources {
+            adapter: Seconds(300),
+            battery: Seconds(300),
+            ups: Some(Seconds(900)),
+        };
+        let parts = ScreenLockParts::new(Lock::None, Seconds(900), Seconds(300))
+            .with_sources(Some(sources));
+        let breakdown = LockBreakdown::of(&parts).expect("a result");
+        assert_eq!(breakdown.total_secs(), Some(1200));
+        assert_eq!(
+            breakdown.text(&EN),
+            "On UPS: the display turns off after 15 min, then the password is asked after 5 min = 20 min. On battery: the display turns off after 5 min, then the password is asked after 5 min = 10 min. On power adapter: the display turns off after 5 min, then the password is asked after 5 min = 10 min."
+        );
+        assert!(
+            breakdown
+                .text(&CS)
+                .starts_with("Na záložním zdroji: displej zhasne po 15 min")
+        );
+        // The same display time on the adapter and the UPS makes no difference to the one lines.
+        let same = DisplaySources {
+            ups: Some(Seconds(300)),
+            ..sources
+        };
+        let parts =
+            ScreenLockParts::new(Lock::None, Seconds(300), Seconds(300)).with_sources(Some(same));
+        assert_eq!(
+            LockBreakdown::of(&parts),
+            Some(LockBreakdown::single(way(LockFirst::Display, 300, 300)))
+        );
+    }
+
+    #[test]
+    fn a_never_source_shows_as_the_settings_now_and_never_as_the_value() {
+        let manifest = manifest_with_lock(2);
+        let status = screen_lock_report(ControlValue::Integer(10));
+        let never = LockBreakdown::from_outcomes(&[
+            (LockSource::Battery, LockOutcome::Never),
+            (
+                LockSource::Adapter,
+                LockOutcome::Locks(way(LockFirst::Display, 300, 0)),
+            ),
+        ]);
+        let rows = lock_rows(&EN, &status, Some(&manifest), Some(&never))
+            .rows
+            .expect("rows");
+        assert_eq!(
+            rows.lock_sum.as_deref(),
+            Some(
+                "Your settings now: On battery: this Mac does not lock automatically. On power adapter: the display turns off after 5 min, then the password is asked at once = 5 min. Turn on the password after the screen saver or display turns off."
+            )
+        );
+        let all = LockBreakdown::from_outcomes(&[
+            (LockSource::Battery, LockOutcome::Never),
+            (LockSource::Adapter, LockOutcome::Never),
+        ]);
+        let rows = lock_rows(&CS, &status, Some(&manifest), Some(&all))
+            .rows
+            .expect("rows");
+        assert_eq!(
+            rows.lock_sum.as_deref(),
+            Some(
+                "Vaše nastavení teď: tento Mac se automaticky nezamyká. Zapněte vyžadování hesla po spuštění spořiče obrazovky nebo vypnutí displeje."
+            )
+        );
+        // A missing value shows it too.
+        let mut missing = samples::report_screen_lock();
+        missing.last_claim.as_mut().expect("claim").results.clear();
+        missing.issues[0].message =
+            "Gateway at 2026-11-16T10:00:00Z: screen_lock missing, required on macos".into();
+        let view = lock_rows(&EN, &missing, Some(&manifest), Some(&all));
+        assert_eq!(
+            view.lock_now.as_deref(),
+            Some(
+                "Your settings now: this Mac does not lock automatically. Turn on the password after the screen saver or display turns off."
+            )
+        );
+    }
+
+    #[test]
+    fn a_total_that_rounds_up_says_the_minutes_it_counts_as() {
+        let manifest = manifest_with_lock(2);
+        let status = screen_lock_report(ControlValue::Integer(6));
+        let lock = LockBreakdown::single(way(LockFirst::Display, 300, 5));
+        let rows = lock_rows(&EN, &status, Some(&manifest), Some(&lock))
+            .rows
+            .expect("rows");
+        assert_eq!(
+            rows.lock_sum.as_deref(),
+            Some(
+                "The display turns off after 5 min, then the password is asked after 5 s = 5 min 5 s. (counted as 6 min)"
+            )
+        );
+        let rows = lock_rows(&CS, &status, Some(&manifest), Some(&lock))
+            .rows
+            .expect("rows");
+        assert!(
+            rows.lock_sum
+                .as_deref()
+                .is_some_and(|t| t.ends_with("= 5 min 5 s. (počítá se jako 6 min)")),
+            "{:?}",
+            rows.lock_sum
+        );
+        // A whole-minute total needs no note.
+        let status = screen_lock_report(ControlValue::Integer(10));
+        let whole = LockBreakdown::single(way(LockFirst::Display, 300, 300));
+        let rows = lock_rows(&EN, &status, Some(&manifest), Some(&whole))
+            .rows
+            .expect("rows");
+        assert!(!rows.lock_sum.expect("line").contains("counted as"));
+    }
+
+    #[test]
+    fn the_held_manifest_gives_the_rule_version_when_the_status_cannot_confirm_it() {
+        // Value none, no confirmed manifest: the value alone cannot tell the rule.
+        let manifest = manifest_with_lock(2);
+        let status = screen_lock_report(ControlValue::Text("none".into()));
+        let lock = LockBreakdown::single(way(LockFirst::Display, 300, 300));
+        let device = Device {
+            last_claim: status.last_claim.as_ref(),
+            last_check: None,
+            manifest: None,
+            lock: Some(&lock),
+            held: None,
+        };
+        assert_eq!(
+            view_on(&EN, &status.issues[0], &device)
+                .rows
+                .expect("rows")
+                .lock_sum,
+            None
+        );
+        let device = Device {
+            held: Some(&manifest),
+            ..device
+        };
+        let rows = view_on(&EN, &status.issues[0], &device).rows.expect("rows");
+        assert!(
+            rows.lock_sum.is_some(),
+            "the held manifest says screen_lock@2"
+        );
+        // It never judges: no agreed manifest, no verdict.
+        assert_eq!(
+            device.judged("screen_lock", &ControlValue::Integer(1)),
+            None
+        );
+        // A held manifest with the @1 rule keeps the line out.
+        let old = manifest_with_lock(1);
+        let device = Device {
+            held: Some(&old),
+            ..device
+        };
+        let rows = view_on(&EN, &status.issues[0], &device).rows.expect("rows");
+        assert_eq!(rows.lock_sum, None);
     }
 
     #[test]
@@ -2259,6 +2562,7 @@ mod tests {
             last_check: None,
             manifest: Some(&manifest),
             lock: None,
+            held: None,
         };
         let issue = refused("password_min_length = 4, >= 10 required");
         let view = view_on(&EN, &issue, &device);
@@ -2299,6 +2603,7 @@ mod tests {
             last_check: None,
             manifest: Some(&manifest),
             lock: None,
+            held: None,
         };
         let issue = refused("antimalware_signature_age_days = 6, <= 3 required");
         let rows = view_on(&EN, &issue, &device).rows.expect("rows");
@@ -2318,6 +2623,7 @@ mod tests {
             last_check: Some(&check),
             manifest: Some(&manifest),
             lock: None,
+            held: None,
         };
         let issue = refused("password_min_length = 4, >= 10 required");
         let view = view_on(&EN, &issue, &device);
@@ -2441,6 +2747,7 @@ mod tests {
             last_check: Some(&check),
             manifest: Some(&manifest),
             lock: None,
+            held: None,
         };
         let view = view_on(
             &EN,
@@ -2587,6 +2894,7 @@ mod tests {
             last_check: None,
             manifest: Some(&manifest),
             lock: None,
+            held: None,
         };
         let issue = refused("screen_lock = le_15min, one of le_15min, le_5min required");
         let rows = view_on(&EN, &issue, &device).rows.expect("rows");
@@ -2619,6 +2927,7 @@ mod tests {
                 last_check: None,
                 manifest: Some(&manifest),
                 lock: None,
+                held: None,
             };
             // What the gateway printed does not matter: the manifest says what is required.
             let issue = refused("screen_lock = none, one of unrelated required");
@@ -2666,6 +2975,7 @@ mod tests {
             last_check: None,
             manifest: Some(&manifest),
             lock: None,
+            held: None,
         };
         let issue = refused("log_cleared = 2026-11-01T00:00:00Z, null required");
         for words in [&EN, &CS] {
@@ -2738,6 +3048,7 @@ mod tests {
                 last_check: None,
                 manifest: Some(&manifest),
                 lock: None,
+                held: None,
             };
             view_on(&EN, &issue, &device).rows.expect("rows").fixed
         };
@@ -2757,6 +3068,7 @@ mod tests {
             last_check: None,
             manifest: Some(&manifest),
             lock: None,
+            held: None,
         };
         let rows = view_on(&EN, &refused("firewall = off, on required"), &device)
             .rows
@@ -2780,6 +3092,7 @@ mod tests {
                 last_check: None,
                 manifest: Some(&manifest),
                 lock: None,
+                held: None,
             };
             view_on(&EN, &issue, &device).rows.expect("rows")
         };
@@ -2841,6 +3154,7 @@ mod tests {
             last_check: Some(&check),
             manifest: Some(&manifest),
             lock: None,
+            held: None,
         };
         let rows = view_on(&EN, &missing("password_min_length"), &device)
             .rows

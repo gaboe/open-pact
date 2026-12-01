@@ -357,6 +357,10 @@ pub const WORDS: Words = Words {
                     "On power adapter: the screen saver starts"
                 }
                 (None, LockFirst::ScreenSaver) => "The screen saver starts",
+                (Some(LockSource::Ups), LockFirst::Display) => "On UPS: the display turns off",
+                (Some(LockSource::Ups), LockFirst::ScreenSaver) => {
+                    "On UPS: the screen saver starts"
+                }
             };
             match password {
                 Some(more) => {
@@ -370,6 +374,25 @@ pub const WORDS: Words = Words {
             }
         },
         lock_now: |text: &str| format!("Your settings now: {text} Press Check now to send it."),
+        lock_never_now: |text: &str| {
+            format!(
+                "Your settings now: {text} Turn on the password after the screen saver or display turns off."
+            )
+        },
+        lock_never: |source| {
+            use crate::words::LockSource;
+            match source {
+                Some(LockSource::Battery) => {
+                    "On battery: this Mac does not lock automatically.".into()
+                }
+                Some(LockSource::Adapter) => {
+                    "On power adapter: this Mac does not lock automatically.".into()
+                }
+                Some(LockSource::Ups) => "On UPS: this Mac does not lock automatically.".into(),
+                None => "this Mac does not lock automatically.".into(),
+            }
+        },
+        lock_counted: |minutes: &str| format!("(counted as {minutes})"),
         company_rejected: |when: &str| format!("Company check: rejected {when}"),
         company_answered: |when: &str| format!("Company check: answered {when}"),
         fixed_waiting: "Fixed, waiting for the company check",

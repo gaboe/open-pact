@@ -382,6 +382,10 @@ pub const WORDS: Words = Words {
                     "Na napájecím adaptéru: spořič obrazovky se spustí"
                 }
                 (None, LockFirst::ScreenSaver) => "Spořič obrazovky se spustí",
+                (Some(LockSource::Ups), LockFirst::Display) => "Na záložním zdroji: displej zhasne",
+                (Some(LockSource::Ups), LockFirst::ScreenSaver) => {
+                    "Na záložním zdroji: spořič obrazovky se spustí"
+                }
             };
             match password {
                 Some(more) => {
@@ -393,6 +397,27 @@ pub const WORDS: Words = Words {
         lock_now: |text: &str| {
             format!("Vaše nastavení teď: {text} Odešlete je tlačítkem Zkontrolovat teď.")
         },
+        lock_never_now: |text: &str| {
+            format!(
+                "Vaše nastavení teď: {text} Zapněte vyžadování hesla po spuštění spořiče obrazovky nebo vypnutí displeje."
+            )
+        },
+        lock_never: |source| {
+            use crate::words::LockSource;
+            match source {
+                Some(LockSource::Battery) => {
+                    "Na baterii: tento Mac se automaticky nezamyká.".into()
+                }
+                Some(LockSource::Adapter) => {
+                    "Na napájecím adaptéru: tento Mac se automaticky nezamyká.".into()
+                }
+                Some(LockSource::Ups) => {
+                    "Na záložním zdroji: tento Mac se automaticky nezamyká.".into()
+                }
+                None => "tento Mac se automaticky nezamyká.".into(),
+            }
+        },
+        lock_counted: |minutes: &str| format!("(počítá se jako {minutes})"),
         company_rejected: |when: &str| format!("Kontrola firmy: odmítnuto {when}"),
         company_answered: |when: &str| format!("Kontrola firmy: odpověď {when}"),
         fixed_waiting: "Opraveno, čeká na kontrolu firmy",
@@ -1161,6 +1186,10 @@ const LIBRARY: &[(&str, &str)] = &[
     (
         "Enable a firewall: run 'sudo ufw enable' or 'sudo systemctl enable --now firewalld'.",
         "Zapněte firewall: spusťte 'sudo ufw enable' nebo 'sudo systemctl enable --now firewalld'.",
+    ),
+    (
+        "Shorten the time before the screen locks: in System Settings > Lock Screen, set 'Require password after screen saver begins or display is turned off' to a shorter time. Immediately is the usual fix. Ask IT for the longest time it allows.",
+        "Zkraťte dobu do zamknutí obrazovky: v Nastavení systému > Zamknutá obrazovka nastavte 'Po spuštění spořiče obrazovky nebo vypnutí monitoru požadovat heslo' na kratší dobu. Obvyklá oprava je Ihned. Zeptejte se IT, jakou nejdelší dobu povoluje.",
     ),
     (
         "The two times add up: the screen locks after the display turns off (or the screen saver starts, whichever is first) plus the delay before a password is needed. Change both in System Settings > Lock Screen: 'Turn display off … when inactive' and 'Require password after screen saver begins or display is turned off'. Setting the password to Immediately is the usual fix. Ask IT for the longest time it allows.",

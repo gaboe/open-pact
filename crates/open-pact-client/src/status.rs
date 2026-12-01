@@ -990,21 +990,7 @@ impl Report {
             (Urgency::Warning, &evidence.warnings),
         ] {
             for message in messages {
-                let hint = manifest
-                    .filter(|manifest| Some(manifest.hash()) == evidence.manifest.as_ref())
-                    .and_then(|manifest| {
-                        evidence.results.iter().find_map(|(id, value)| {
-                            let control = manifest.body().control(id)?;
-                            let os = evidence.os?;
-                            if !message.starts_with(&format!("{id} "))
-                                || control.required.get(&os)?.contains(value)
-                            {
-                                return None;
-                            }
-                            crate::checks::fix_hint(id, &value.to_string(), os)
-                        })
-                    })
-                    .unwrap_or("Fix the reported item. Tell IT if the cause is unclear.");
+                let hint = finding_hint(manifest, &evidence, message);
                 let deadline = if urgency == Urgency::Warning {
                     warning_deadline(message, counted_from, &record.time, now)
                 } else {
@@ -1384,6 +1370,30 @@ impl Report {
             }
         }
     }
+}
+
+/// The fix text of one gateway finding. It follows the rule version of the control, so a
+/// `screen_lock@1` item never gets the text of `screen_lock@2`.
+fn finding_hint(
+    manifest: Option<&Manifest>,
+    evidence: &ClaimEvidence,
+    message: &str,
+) -> &'static str {
+    manifest
+        .filter(|manifest| Some(manifest.hash()) == evidence.manifest.as_ref())
+        .and_then(|manifest| {
+            evidence.results.iter().find_map(|(id, value)| {
+                let control = manifest.body().control(id)?;
+                let os = evidence.os?;
+                if !message.starts_with(&format!("{id} "))
+                    || control.required.get(&os)?.contains(value)
+                {
+                    return None;
+                }
+                crate::checks::fix_hint_for_rule(&control.check, id, &value.to_string(), os)
+            })
+        })
+        .unwrap_or("Fix the reported item. Tell IT if the cause is unclear.")
 }
 
 #[cfg(test)]

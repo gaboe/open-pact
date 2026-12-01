@@ -27,7 +27,18 @@ const COMPLIANT: &[(&str, &[&str])] = &[
     ("password_min_length", &[]),
 ];
 
-pub fn fix_hint(check: &str, value: &str, os: Os) -> Option<&'static str> {
+/// The hint for the control whose rule is `rule` (`builtin:<id>@2`). The rule version sets what
+/// the value measures, so a version-2 text never reaches a version-1 item.
+pub fn fix_hint_for_rule(rule: &str, check: &str, value: &str, os: Os) -> Option<&'static str> {
+    let version = if rule == format!("builtin:{check}@2") {
+        2
+    } else {
+        1
+    };
+    fix_hint_version(check, value, os, version)
+}
+
+fn fix_hint_version(check: &str, value: &str, os: Os, version: u32) -> Option<&'static str> {
     let (_, good) = COMPLIANT.iter().find(|(id, _)| *id == check)?;
     if good.contains(&value) {
         return None;
@@ -94,8 +105,11 @@ pub fn fix_hint(check: &str, value: &str, os: Os) -> Option<&'static str> {
         ("firewall", Os::Linux) => Some(
             "Enable a firewall: run 'sudo ufw enable' or 'sudo systemctl enable --now firewalld'.",
         ),
-        ("screen_lock", Os::Macos) => Some(
+        ("screen_lock", Os::Macos) if version >= 2 => Some(
             "The two times add up: the screen locks after the display turns off (or the screen saver starts, whichever is first) plus the delay before a password is needed. Change both in System Settings > Lock Screen: 'Turn display off … when inactive' and 'Require password after screen saver begins or display is turned off'. Setting the password to Immediately is the usual fix. Ask IT for the longest time it allows.",
+        ),
+        ("screen_lock", Os::Macos) => Some(
+            "Shorten the time before the screen locks: in System Settings > Lock Screen, set 'Require password after screen saver begins or display is turned off' to a shorter time. Immediately is the usual fix. Ask IT for the longest time it allows.",
         ),
         ("screen_lock", Os::Windows) => Some(
             "Set a lock timeout: Settings > Accounts > Sign-in options > If you've been away, when should Windows require you to sign in again, and a screen saver that asks for a password on resume. Ask IT for the longest time it allows.",
@@ -218,6 +232,11 @@ pub fn fix_hint(check: &str, value: &str, os: Os) -> Option<&'static str> {
 mod tests {
     use super::*;
 
+    /// The hint under the version-1 rule, the one a control without `@2` runs.
+    fn fix_hint(check: &str, value: &str, os: Os) -> Option<&'static str> {
+        fix_hint_version(check, value, os, 1)
+    }
+
     #[test]
     fn compliant_values_need_no_hint() {
         assert_eq!(fix_hint("disk_encryption", "full", Os::Macos), None);
@@ -230,6 +249,25 @@ mod tests {
         assert!(hint.contains("FileVault"));
         let hint = fix_hint("remote_wipe", "off", Os::Macos).unwrap();
         assert!(hint.contains("Find My Mac"));
+    }
+
+    #[test]
+    fn the_macos_screen_lock_hint_follows_the_rule_version() {
+        let v1 =
+            fix_hint_for_rule("builtin:screen_lock@1", "screen_lock", "none", Os::Macos).unwrap();
+        let v2 =
+            fix_hint_for_rule("builtin:screen_lock@2", "screen_lock", "10", Os::Macos).unwrap();
+        assert!(v1.contains("Require password after"), "{v1}");
+        assert!(
+            !v1.contains("Turn display off") && !v1.contains("add up"),
+            "{v1}"
+        );
+        assert!(
+            v2.contains("Turn display off") && v2.contains("Require password after"),
+            "{v2}"
+        );
+        assert!(v2.contains("add up"), "{v2}");
+        assert_eq!(fix_hint("screen_lock", "none", Os::Macos), Some(v1));
     }
 
     #[test]
