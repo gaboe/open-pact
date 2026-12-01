@@ -1400,6 +1400,34 @@ mod results {
     }
 }
 
+/// A tool that starts a writer outside its process group, waits until that writer has left the
+/// group, and then exits. A deadline that fires before the writer left would end it with the
+/// group, so the tool waits for the pid file instead of trusting a delay. The writer prints a
+/// line on its stream first when `mark` is set, then writes the pid file and floods the stream.
+/// Returns the tool and the pid file.
+#[cfg(unix)]
+fn a_tool_with_a_writer_outside_its_group(
+    dir: &std::path::Path,
+    stream: &str,
+    mark: bool,
+) -> (std::path::PathBuf, std::path::PathBuf) {
+    let pid_file = dir.join("pid");
+    let tool = dir.join("tool");
+    let marker = if mark {
+        format!("echo marker {stream}; ")
+    } else {
+        String::new()
+    };
+    executable(
+        &tool,
+        &format!(
+            "#!/bin/sh\nperl -MPOSIX -e 'POSIX::setsid(); exec @ARGV' sh -c '{marker}echo $$ > \"$0\"; exec yes {stream}' '{pid}' &\nuntil [ -s '{pid}' ]; do sleep 0.05; done\necho ready\n",
+            pid = pid_file.display()
+        ),
+    );
+    (tool, pid_file)
+}
+
 #[cfg(unix)]
 fn the_stray_processes_of(pid_file: &std::path::Path) {
     // Reads the process that a test tool left behind and ends it.
@@ -1427,12 +1455,12 @@ fn the_deadline_holds_when_a_background_process_keeps_stderr_open_after_the_tool
         &tool,
         "#!/bin/sh\n(sleep 600) >/dev/null &\necho 'open-pact-client 1.0.0'\n",
     );
-    let runner = Runner::default().with_timeout(std::time::Duration::from_millis(500));
+    let runner = Runner::default().with_timeout(std::time::Duration::from_secs(2));
     let before = std::time::Instant::now();
     let error = runner.run(&tool, &[]).unwrap_err();
     let waited = before.elapsed();
     assert!(
-        waited < std::time::Duration::from_millis(500) + std::time::Duration::from_secs(5),
+        waited < std::time::Duration::from_secs(2) + std::time::Duration::from_secs(5),
         "the call waited {waited:?}"
     );
     assert!(error.contains("did not finish within"), "{error}");
@@ -1446,16 +1474,8 @@ fn the_deadline_holds_when_a_background_process_keeps_stderr_open_after_the_tool
 #[cfg(unix)]
 fn the_deadline_holds_when_a_process_that_left_the_group_floods_stdout() {
     let temp = tempfile::tempdir().unwrap();
-    let pid_file = temp.path().join("pid");
-    let tool = temp.path().join("tool");
-    executable(
-        &tool,
-        &format!(
-            "#!/bin/sh\nperl -MPOSIX -e 'POSIX::setsid(); exec @ARGV' sh -c 'echo $$ > \"$0\"; exec yes' '{}' &\necho ready\n",
-            pid_file.display()
-        ),
-    );
-    let runner = Runner::default().with_timeout(std::time::Duration::from_millis(500));
+    let (tool, pid_file) = a_tool_with_a_writer_outside_its_group(temp.path(), "", false);
+    let runner = Runner::default().with_timeout(std::time::Duration::from_secs(2));
     let before = std::time::Instant::now();
     let result = runner.run(&tool, &[]);
     let waited = before.elapsed();
@@ -1473,16 +1493,8 @@ fn the_deadline_holds_when_a_process_that_left_the_group_floods_stdout() {
 #[cfg(unix)]
 fn the_output_stops_growing_when_a_process_that_left_the_group_keeps_writing_stderr() {
     let temp = tempfile::tempdir().unwrap();
-    let pid_file = temp.path().join("pid");
-    let tool = temp.path().join("tool");
-    executable(
-        &tool,
-        &format!(
-            "#!/bin/sh\nperl -MPOSIX -e 'POSIX::setsid(); exec @ARGV' sh -c 'echo $$ > \"$0\"; exec yes >&2' '{}' &\necho ready\n",
-            pid_file.display()
-        ),
-    );
-    let runner = Runner::default().with_timeout(std::time::Duration::from_millis(200));
+    let (tool, pid_file) = a_tool_with_a_writer_outside_its_group(temp.path(), ">&2", true);
+    let runner = Runner::default().with_timeout(std::time::Duration::from_secs(2));
     let before = std::time::Instant::now();
     let result = runner.run(&tool, &[]);
     let waited = before.elapsed();
@@ -1492,7 +1504,7 @@ fn the_output_stops_growing_when_a_process_that_left_the_group_keeps_writing_std
     let after = runner.logs()[0].stderr.len();
     the_stray_processes_of(&pid_file);
     assert!(
-        waited < std::time::Duration::from_millis(200) + std::time::Duration::from_secs(5),
+        waited < std::time::Duration::from_secs(2) + std::time::Duration::from_secs(5),
         "the call waited {waited:?}"
     );
     assert!(result.unwrap_err().contains("did not finish within"));
