@@ -783,7 +783,9 @@ impl AppView {
                         no_wait: false,
                         // The owner approved the list, with its job, when they signed. A list that
                         // was approved on the Approve screen carries its own choice.
-                        auto_send: approved.as_ref().is_none_or(|approved| approved.auto_send),
+                        // The app has no checkbox here: the raw choice is on. The approved list carries its own
+                        // sending line, and the client never reads `false` out of a manifest without [schedule].
+                        auto_send: true,
                         // The join signs the manifest the owner read, or nothing.
                         manifest_hash,
                         // A join that holds no saved list asks for approval first. The command does

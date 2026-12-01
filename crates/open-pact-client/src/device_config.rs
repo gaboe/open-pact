@@ -162,6 +162,13 @@ fn stopped_job<'de, D: serde::Deserializer<'de>>(
 }
 
 impl DeviceConfig {
+    /// A join stored its approval and step 5 has not finished. A profile that an older client wrote
+    /// has the approval and no `join_unfinished` key: an approval with no answered step 5 counts as
+    /// unfinished too.
+    pub(crate) fn join_is_unfinished(&self) -> bool {
+        self.join_unfinished || (self.join_approval.is_some() && !self.setup_answered)
+    }
+
     /// No file means no choices yet.
     pub(crate) fn load(home: &Home) -> Result<Self> {
         Ok(home.read_json(FILE)?.unwrap_or_default())

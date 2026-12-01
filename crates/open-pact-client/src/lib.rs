@@ -1779,7 +1779,8 @@ fn join_plan(inputs: &PlanInputs<'_>) -> Result<Vec<JoinAction>> {
     let choices = approval_choices(
         &join_approval(manifest, *os, *elevated, current, *auto_send, stop.as_ref()),
         manifest,
-        current.owner_chose_off,
+        // The list of this run follows this run's `--auto-send`, not an older stored off.
+        false,
     );
     let rest = after_approval_actions(home, manifest, *os, &choices)?;
     if *finishes {
@@ -2398,11 +2399,13 @@ async fn setup_device(home: &Home, insecure_dev: bool, executable: &Path) -> Res
         // The owner confirmed this list now. Keep it before the first write of step 5, so that a
         // step that fails is done again from this list, not from a question.
         // A join that stored no approval has no flag on record yet: its flag is the owner's word.
+        // Only the owner's raw no is written here: a join that ends early never clears an older one.
         let owner_chose_off = context
             .current
             .join_approval
             .is_none()
-            .then(owner_flag_says_off);
+            .then(owner_flag_says_off)
+            .filter(|off| *off);
         save_join_approval(
             home,
             approval_of(&context.manifest, &choices),
@@ -5153,13 +5156,33 @@ fn sending_turns_on(home: &Home, new: &Manifest) -> bool {
 }
 
 /// The one rule: a schedule is defined, sending is off, the owner did not choose off, and no join
-/// is unfinished (`join_unfinished`, which only step 5 clears). A join that waits for IT or has a SYSTEM job pending finishes those by itself.
+/// is unfinished (`join_unfinished`, which only step 5 clears; or an approval that an older client stored and no answered step 5). A join that waits for IT or has a SYSTEM job pending finishes those by itself.
 fn accept_turns_sending_on(config: &device_config::DeviceConfig, schedule_defined: bool) -> bool {
     schedule_defined
         && !config.auto_send
         && !config.owner_chose_off
         && !config.system_job_pending
-        && !config.join_unfinished
+        && !config.join_is_unfinished()
+}
+
+/// What `accept` says when only an unfinished join stops it from turning sending on: the owner
+/// finishes the join first.
+fn finish_join_first(
+    config: &device_config::DeviceConfig,
+    schedule_defined: bool,
+    command: &str,
+) -> Option<String> {
+    (config.join_is_unfinished()
+        && accept_turns_sending_on(
+            &device_config::DeviceConfig {
+                join_approval: None,
+                join_unfinished: false,
+                setup_answered: true,
+                ..config.clone()
+            },
+            schedule_defined,
+        ))
+    .then(|| format!("Finish joining first: run {command} join."))
 }
 
 /// Turns sending on when `sending_turns_on` says so. A failure is printed with the command to
@@ -5171,6 +5194,10 @@ async fn turn_sending_on_after_accept(
     executable: &Path,
 ) -> bool {
     if !sending_turns_on(home, new) {
+        let config = device_config::DeviceConfig::load(home).unwrap_or_default();
+        if let Some(text) = finish_join_first(&config, new.body().schedule.is_some(), command) {
+            println!("{text}");
+        }
         return false;
     }
     if let Err(error) = turn_job_on(home, None, executable).await {
@@ -9804,6 +9831,31 @@ grace = "1d"
         let config = device_config::DeviceConfig::load(&home).unwrap();
         assert!(config.join_approval.is_none() && config.join_unfinished);
         assert!(!sending_turns_on(&home, &home.signed_manifest().unwrap()));
+    }
+
+    #[tokio::test]
+    async fn a_profile_of_an_older_client_with_a_stored_approval_is_an_unfinished_join() {
+        let company = Company::new();
+        let dir = tempfile::tempdir().unwrap();
+        let home = enrolled_home_with(dir.path(), "", &company, &always_schedule());
+        // The older client wrote the approval and no `join_unfinished` key.
+        std::fs::write(
+            home.file("device.json"),
+            r#"{"auto_send":false,"run_as":"user","join_approval":{"auto_send":false,"run_as":"user"}}"#,
+        )
+        .unwrap();
+        let config = device_config::DeviceConfig::load(&home).unwrap();
+        assert!(!config.join_unfinished && config.join_approval.is_some());
+        assert!(config.join_is_unfinished());
+        assert!(!sending_turns_on(&home, &home.signed_manifest().unwrap()));
+        assert_eq!(
+            finish_join_first(&config, true, "open-pact-client").as_deref(),
+            Some("Finish joining first: run open-pact-client join.")
+        );
+        // Nothing to say when no join is waiting, or when no schedule is defined.
+        let done = device_config::DeviceConfig::default();
+        assert_eq!(finish_join_first(&done, true, "c"), None);
+        assert_eq!(finish_join_first(&config, false, "c"), None);
     }
 
     #[tokio::test]

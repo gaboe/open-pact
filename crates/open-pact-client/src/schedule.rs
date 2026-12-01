@@ -1304,7 +1304,7 @@ fn register(job: &Job, action: RegistrationAction) -> Result<()> {
                 let args = job.schtasks_install(run_as);
                 match run_as {
                     TaskRunAs::System => {
-                        windows_powershell(&windows_clear_for_system_script(
+                        windows_powershell_write(&windows_clear_for_system_script(
                             job,
                             &crate::machine::machine_path(),
                         ))?;
@@ -1316,7 +1316,7 @@ fn register(job: &Job, action: RegistrationAction) -> Result<()> {
                     }
                     // The check and the create run in one PowerShell call.
                     TaskRunAs::CurrentUser => {
-                        windows_powershell(&windows_register_user_script(job, &args))?;
+                        windows_powershell_write(&windows_register_user_script(job, &args))?;
                     }
                 }
             }
@@ -1353,16 +1353,24 @@ pub(crate) fn powershell_literal(value: &str) -> String {
     literal
 }
 
+/// Runs a PowerShell script that only reads or checks. A test may run it on Windows.
 pub(crate) fn windows_powershell(script: &str) -> Result<String> {
+    windows_powershell_real(script)
+}
+
+/// Runs a PowerShell script that registers, removes or changes a task or a state folder. A test
+/// never changes the real machine: it uses `FakeJobs`, and it panics if it reaches this.
+fn windows_powershell_write(script: &str) -> Result<String> {
     #[cfg(test)]
     {
-        panic!("a test reached the real PowerShell: use FakeJobs ({script:.40})");
+        panic!(
+            "a test reached the real PowerShell that changes the OS: use FakeJobs ({script:.40})"
+        );
     }
     #[cfg(not(test))]
     windows_powershell_real(script)
 }
 
-#[cfg_attr(test, allow(dead_code))]
 fn windows_powershell_real(script: &str) -> Result<String> {
     let script =
         format!("[Console]::OutputEncoding = New-Object Text.UTF8Encoding($false);\n{script}");
@@ -1807,17 +1815,17 @@ if ($null -ne $task -and (IsSystemTask $task) -and (IsOurs $task $machine)) {{{n
 /// checked in the same call. Returns whether the task was enabled before, so a failed removal does
 /// not enable a task that the owner had disabled.
 fn windows_end_task(job: &Job, machine: &Path) -> bool {
-    windows_powershell(&windows_end_task_script(job, false, machine))
+    windows_powershell_write(&windows_end_task_script(job, false, machine))
         .map_or(true, |output| output.trim() != "disabled")
 }
 
 /// Undoes `windows_end_task` when the removal did not finish and the task still exists.
 fn windows_resume_task(job: &Job, machine: &Path) {
-    let _ = windows_powershell(&windows_end_task_script(job, true, machine));
+    let _ = windows_powershell_write(&windows_end_task_script(job, true, machine));
 }
 
 fn windows_uninstall(job: &Job, system: bool, machine: &Path) -> Result<()> {
-    windows_powershell(&windows_uninstall_script(job, system, machine))
+    windows_powershell_write(&windows_uninstall_script(job, system, machine))
         .context("run `schedule on` or `schedule off` from an elevated prompt")?;
     Ok(())
 }
@@ -4586,7 +4594,7 @@ fn refresh_system_job(
         profile,
         |desired| observe(home, Some(desired), false, machine),
         |job, seen| {
-            windows_powershell(&windows_refresh_system_script(job, machine, seen)).map(drop)
+            windows_powershell_write(&windows_refresh_system_script(job, machine, seen)).map(drop)
         },
     )
 }
