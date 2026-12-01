@@ -369,6 +369,8 @@ pub struct IssueWords {
     pub refused_by_gateway: fn(&str) -> String,
     /// The rows of an item that shows the device apart from the company verdict.
     pub now_on_device: fn(&str, &str) -> String,
+    /// The same row for the app's own reading of the policy, which has no check time.
+    pub now_read_here: fn(&str) -> String,
     pub required_row: fn(&str) -> String,
     /// How the screen lock time adds up on a Mac: the setting that starts first, its time, the
     /// password delay (`None` when the password is required at once), and the total.
@@ -1268,6 +1270,11 @@ pub(crate) mod wording_checks {
             (EN.issue.lock_counted)("6 min"),
             (CS.issue.lock_counted)("6 min"),
             "IssueWords::lock_counted"
+        );
+        assert_ne!(
+            (EN.issue.now_read_here)("x"),
+            (CS.issue.now_read_here)("x"),
+            "IssueWords::now_read_here"
         );
         assert_ne!(
             (EN.issue.required_row)("x"),

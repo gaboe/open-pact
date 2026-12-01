@@ -217,6 +217,8 @@ pub struct DeviceValue {
     /// When the client sent the claim that holds the value. No source has a time of the
     /// measurement itself, and the send time is never earlier than it.
     pub at: OffsetDateTime,
+    /// The value is the app's own reading of the policy, not a result of a check.
+    pub read_now: bool,
 }
 
 /// The local results the app holds: the last claim of the status report, and the last check the
@@ -232,6 +234,9 @@ pub struct Device<'a> {
     /// number, or 0 for a policy with no length rule. `None` when the app has no fresh reading, or
     /// the policy is unreadable or in a shape that the app does not change.
     pub fresh_length: Option<i32>,
+    /// The app's latest own reading of the password length and when it was made. It is the value of
+    /// the device when it is newer than the last check result.
+    pub read_now: Option<(i32, OffsetDateTime)>,
     /// The parts of the screen lock time, measured on a Mac when the screen was built.
     pub lock: Option<&'a LockBreakdown>,
     /// The manifest the app holds, whether or not the status confirms it. It tells the rule
@@ -510,6 +515,7 @@ impl<'a> Device<'a> {
             lock: None,
             held,
             fresh_length: None,
+            read_now: None,
         }
     }
 
@@ -610,6 +616,7 @@ impl<'a> Device<'a> {
             Some(DeviceValue {
                 value: value.clone(),
                 at: parse_rfc3339(claim.sent_at.as_deref()?)?,
+                read_now: false,
             })
         });
         let from_check = self.last_check.and_then(|check| {
@@ -617,12 +624,25 @@ impl<'a> Device<'a> {
             Some(DeviceValue {
                 value: control.value.clone(),
                 at: parse_rfc3339(&check.sent_at)?,
+                read_now: false,
             })
         });
-        match (from_claim, from_check) {
+        let held = match (from_claim, from_check) {
             (Some(claim), Some(check)) => Some(if check.at > claim.at { check } else { claim }),
             (claim, check) => claim.or(check),
-        }
+        };
+        // The app's own reading of the password length wins when it is newer than every result.
+        let own = self
+            .read_now
+            .filter(|(_, at)| {
+                id == "password_min_length" && held.as_ref().is_none_or(|h| *at > h.at)
+            })
+            .map(|(length, at)| DeviceValue {
+                value: length.into(),
+                at,
+                read_now: true,
+            });
+        own.or(held)
     }
 }
 
@@ -897,10 +917,14 @@ pub fn issue_view_on_device(
             raise.map(IssueAction::SetMinLength).or(action)
         },
         rows: Some(DeviceRows {
-            now: (words.now_on_device)(
-                &crate::rejection::measured_value(w, subject.id, &local.value),
-                &when(local.at),
-            ),
+            now: {
+                let value = crate::rejection::measured_value(w, subject.id, &local.value);
+                if local.read_now {
+                    (words.now_read_here)(&value)
+                } else {
+                    (words.now_on_device)(&value, &when(local.at))
+                }
+            },
             // A judged item shows the requirement of the manifest. Otherwise the requirement shows as
             // the gateway printed it.
             lock_sum: device.lock_line(w, subject.id, Some(&local.value)),
@@ -1393,6 +1417,7 @@ mod tests {
                     lock: None,
                     held: None,
                     fresh_length: None,
+                    read_now: None,
                 };
                 let view = issue_view_local(&CS, issue, sent, now, &device);
                 if let Some(rows) = &view.rows {
@@ -2643,6 +2668,7 @@ mod tests {
             lock: None,
             held: None,
             fresh_length: Some(4),
+            read_now: None,
         };
         let issue = refused("password_min_length = 4, >= 10 required");
         let view = view_on(&EN, &issue, &device);
@@ -2685,6 +2711,7 @@ mod tests {
             lock: None,
             held: None,
             fresh_length: None,
+            read_now: None,
         };
         let issue = refused("antimalware_signature_age_days = 6, <= 3 required");
         let rows = view_on(&EN, &issue, &device).rows.expect("rows");
@@ -2706,6 +2733,7 @@ mod tests {
             lock: None,
             held: None,
             fresh_length: None,
+            read_now: None,
         };
         let issue = refused("password_min_length = 4, >= 10 required");
         let view = view_on(&EN, &issue, &device);
@@ -2831,6 +2859,7 @@ mod tests {
             lock: None,
             held: None,
             fresh_length: None,
+            read_now: None,
         };
         let view = view_on(
             &EN,
@@ -2905,6 +2934,7 @@ mod tests {
         let strict_status = status_signing(&strict, true);
         let device = Device {
             fresh_length: Some(12),
+            read_now: None,
             ..Device::of(&strict_status, Some(&check), Some(&strict))
         };
         let issue = refused("password_min_length = 4, >= 10 required");
@@ -2983,6 +3013,7 @@ mod tests {
             lock: None,
             held: None,
             fresh_length: None,
+            read_now: None,
         };
         let issue = refused("screen_lock = le_15min, one of le_15min, le_5min required");
         let rows = view_on(&EN, &issue, &device).rows.expect("rows");
@@ -3017,6 +3048,7 @@ mod tests {
                 lock: None,
                 held: None,
                 fresh_length: None,
+                read_now: None,
             };
             // What the gateway printed does not matter: the manifest says what is required.
             let issue = refused("screen_lock = none, one of unrelated required");
@@ -3066,6 +3098,7 @@ mod tests {
             lock: None,
             held: None,
             fresh_length: None,
+            read_now: None,
         };
         let issue = refused("log_cleared = 2026-11-01T00:00:00Z, null required");
         for words in [&EN, &CS] {
@@ -3140,6 +3173,7 @@ mod tests {
                 lock: None,
                 held: None,
                 fresh_length: None,
+                read_now: None,
             };
             view_on(&EN, &issue, &device).rows.expect("rows").fixed
         };
@@ -3161,6 +3195,7 @@ mod tests {
             lock: None,
             held: None,
             fresh_length: None,
+            read_now: None,
         };
         let rows = view_on(&EN, &refused("firewall = off, on required"), &device)
             .rows
@@ -3186,6 +3221,7 @@ mod tests {
                 lock: None,
                 held: None,
                 fresh_length: None,
+                read_now: None,
             };
             view_on(&EN, &issue, &device).rows.expect("rows")
         };
@@ -3249,6 +3285,7 @@ mod tests {
             lock: None,
             held: None,
             fresh_length: None,
+            read_now: None,
         };
         let rows = view_on(&EN, &missing("password_min_length"), &device)
             .rows
@@ -3620,6 +3657,7 @@ mod tests {
         Device {
             manifest: Some(manifest),
             fresh_length: fresh,
+            read_now: None,
             ..Device::default()
         }
     }
@@ -3650,6 +3688,7 @@ mod tests {
         // Without a held manifest nothing is judged.
         let no_manifest = Device {
             fresh_length: Some(4),
+            read_now: None,
             ..Device::default()
         };
         assert_eq!(no_manifest.length_to_raise(id), None);
@@ -3679,6 +3718,7 @@ mod tests {
         let status = status_signing(&held, true);
         let device = Device {
             fresh_length: Some(4),
+            read_now: None,
             ..Device::of(&status, None, Some(&held))
         };
         assert_eq!(

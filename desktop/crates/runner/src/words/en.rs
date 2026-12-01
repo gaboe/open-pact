@@ -340,6 +340,7 @@ pub const WORDS: Words = Words {
         now_on_device: |value: &str, checked: &str| {
             format!("Now on this computer: {value} (checked {checked})")
         },
+        now_read_here: |value: &str| format!("Now on this computer: {value} (read now)"),
         required_row: |required: &str| format!("Required: {required}"),
         lock_sum: |source, first, after: &str, password: Option<&str>, total: &str| {
             use crate::words::{LockFirst, LockSource};

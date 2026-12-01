@@ -702,10 +702,12 @@ struct AppView {
     /// rule). It is read again after every step that shows a status, and the button of the password
     /// length needs it.
     policy_length: Option<i32>,
-    /// The number of the latest reading that was started, and of the latest that was applied. A
-    /// reading that finishes after a newer one was applied is dropped.
+    /// The app's latest own reading of that length and when it was made. The status row shows it
+    /// when it is newer than the last check result.
+    policy_read_now: Option<(i32, time::OffsetDateTime)>,
+    /// The number of the latest reading that was started. Only the result of that reading is
+    /// applied: any other result is stale.
     policy_started: u64,
-    policy_applied: u64,
     /// The values that the manifest of this device declares for its controls. The status screen
     /// reads the requirement of an enumerated item only against them.
     /// The manifest this device holds, read by the core. The status screen judges its items by it.
@@ -786,7 +788,7 @@ impl AppView {
             check_anchor: ScrollAnchor::for_handle(page_scroll),
             policy_length: None,
             policy_started: 0,
-            policy_applied: 0,
+            policy_read_now: None,
             manifest: None,
             steps: Vec::new(),
             others: Vec::new(),
@@ -1398,11 +1400,14 @@ impl AppView {
             }
             _ => None,
         };
-        // An older reading never offers the button while the new one is read. The number that the
-        // read after the step showed stands in until then.
+        // No reading offers the button until the dry run of the newest reading succeeds. The number
+        // that the read after the step showed stands in for the row until then.
         self.policy_started += 1;
         let started = self.policy_started;
-        self.policy_length = target.and(fresh);
+        self.policy_length = None;
+        self.policy_read_now = target
+            .and(fresh)
+            .map(|length| (length, time::OffsetDateTime::now_utc()));
         let Some(min) = target else {
             return;
         };
@@ -1422,15 +1427,30 @@ impl AppView {
         .detach();
     }
 
-    /// Takes a reading that finished. A reading that started earlier than the one already applied is
-    /// stale and is dropped.
+    /// Takes a reading that finished. Only the newest reading that was started counts: the result
+    /// of an older one is dropped, also while the newest one is still running.
     fn apply_policy_reading(&mut self, started: u64, reading: Option<i32>) -> bool {
-        if started <= self.policy_applied {
+        if started != self.policy_started {
             return false;
         }
-        self.policy_applied = started;
         self.policy_length = reading;
+        if let Some(length) = reading {
+            self.policy_read_now = Some((length, time::OffsetDateTime::now_utc()));
+        }
         true
+    }
+
+    /// The local results that the status screen judges its items by.
+    fn device<'a>(&'a self, status: &'a Report) -> Device<'a> {
+        Device {
+            lock: self.lock.value.as_ref(),
+            fresh_length: self.policy_length,
+            read_now: self.policy_read_now,
+            // The held manifest tells the rule version for the lock line, even when the gateway
+            // cannot confirm it; it judges nothing.
+            held: self.manifest.as_ref(),
+            ..Device::of(status, self.last_check.as_ref(), self.manifest.as_ref())
+        }
     }
 
     /// The join link to restart with: the one that filled the input, while the input is unchanged.
@@ -1978,17 +1998,7 @@ impl AppView {
                     );
                 }
                 if !status.issues.is_empty() {
-                    let device = Device {
-                        lock: self.lock.value.as_ref(),
-                        fresh_length: self.policy_length,
-                        ..Device::of(&status, self.last_check.as_ref(), self.manifest.as_ref())
-                    };
-                    let device = Device {
-                        // The held manifest tells the rule version for the lock line, even when
-                        // the gateway cannot confirm it; it judges nothing.
-                        held: self.manifest.as_ref(),
-                        ..device
-                    };
+                    let device = self.device(&status);
                     let narrow = self.narrow;
                     view = view.child(div().flex().flex_col().children(
                         status.issues.iter().enumerate().map(|(i, issue)| {
@@ -5183,12 +5193,16 @@ mod tests {
             )
         });
         view.update(cx, |view, _| {
-            // The second reading (10) finishes first; the first one (4) finishes late.
+            // The first reading (4) is held back while the second one (10) runs: its result is stale
+            // even though no newer result was applied yet.
+            view.policy_started = 2;
+            assert!(!view.apply_policy_reading(1, Some(4)));
+            assert_eq!(view.policy_length, None);
             assert!(view.apply_policy_reading(2, Some(10)));
+            assert_eq!(view.policy_length, Some(10));
+            // Once the newest one is applied, the late result of the older one is dropped too.
             assert!(!view.apply_policy_reading(1, Some(4)));
             assert_eq!(view.policy_length, Some(10));
-            assert!(view.apply_policy_reading(3, Some(12)));
-            assert_eq!(view.policy_length, Some(12));
         });
     }
 
@@ -5224,8 +5238,23 @@ mod tests {
                 cx,
             )
         });
-        let shown = view.read_with(cx, |view, _| view.policy_length);
-        assert_eq!(shown, cfg!(target_os = "macos").then_some(10));
+        // The dry run of the re-read policy has not finished: no button yet, but the row shows 10.
+        let (button, row) = view.read_with(cx, |view, _| {
+            let status = samples::report_current_state();
+            let issue = status
+                .issues
+                .iter()
+                .find(|issue| issue.message.contains("password_min_length"))
+                .expect("the sample has the item");
+            let device = view.device(&status);
+            let shown = runner::status_text::issue_view_local(&EN, issue, None, None, &device);
+            (view.policy_length, shown.rows.map(|rows| rows.now))
+        });
+        assert_eq!(button, None);
+        if cfg!(target_os = "macos") {
+            let row = row.expect("the device value row");
+            assert!(row.contains("10") && row.contains("(read now)"), "{row}");
+        }
     }
 
     #[cfg(feature = "snapshot")]

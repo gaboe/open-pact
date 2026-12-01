@@ -367,6 +367,7 @@ pub const WORDS: Words = Words {
         now_on_device: |value: &str, checked: &str| {
             format!("Teď na počítači: {value} (zkontrolováno {checked})")
         },
+        now_read_here: |value: &str| format!("Teď na počítači: {value} (přečteno teď)"),
         required_row: |required: &str| format!("Firma vyžaduje: {required}"),
         lock_sum: |source, first, after: &str, password: Option<&str>, total: &str| {
             use crate::words::{LockFirst, LockSource};

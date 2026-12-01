@@ -78,29 +78,81 @@ fn length_rule(content: &str) -> Result<Rule, String> {
     })
 }
 
-/// True when a text of the password content has a quantifier `{a,b}` whose upper bound b is below
-/// `min`: a rule such as `[A-Za-z]{4,8}` or `.{k,m}` that no password of `min` characters can meet.
-fn caps_below(content: &str, min: i32) -> bool {
-    let bytes = content.as_bytes();
-    let digits = |from: usize| {
-        let len = bytes[from..]
-            .iter()
-            .take_while(|b| b.is_ascii_digit())
-            .count();
-        (len > 0).then(|| (content[from..from + len].parse::<i64>().ok(), from + len))
-    };
-    (0..bytes.len()).filter(|&at| bytes[at] == b'{').any(|at| {
-        let Some((_, comma)) = digits(at + 1) else {
-            return false;
-        };
-        if bytes.get(comma) != Some(&b',') {
-            return false;
+/// What a rule of the password content says about its length bounds.
+enum Bound {
+    /// No `{a,b}` bound in the text.
+    None,
+    /// A single quantified atom over the whole value (`.{a,b}`, `[...]{a,b}`, `\S{a}`, with
+    /// `^`, `$` or a trailing `+`): its upper bound, when it has one.
+    Whole(Option<i64>),
+    /// A bound inside a longer pattern: this app does not guess what it caps.
+    Unclear,
+}
+
+/// The end of the atom at the start of `pattern`: `.`, `\x` or a bracket class.
+fn atom_len(pattern: &str) -> Option<usize> {
+    let bytes = pattern.as_bytes();
+    match *bytes.first()? {
+        b'.' => Some(1),
+        b'\\' => (bytes.len() > 1).then_some(2),
+        b'[' => {
+            let mut at = 1;
+            if bytes.get(at) == Some(&b'^') {
+                at += 1;
+            }
+            // A `]` right after the opening is a member of the class.
+            if bytes.get(at) == Some(&b']') {
+                at += 1;
+            }
+            while at < bytes.len() {
+                match bytes[at] {
+                    b'\\' => at += 2,
+                    b']' => return Some(at + 1),
+                    _ => at += 1,
+                }
+            }
+            None
         }
-        let Some((max, close)) = digits(comma + 1) else {
-            return false;
-        };
-        bytes.get(close) == Some(&b'}') && max.is_some_and(|max| max < i64::from(min))
-    })
+        _ => None,
+    }
+}
+
+/// `{a}`, `{a,}` or `{a,b}` with an optional `+`: the upper bound.
+fn bound_of(quantifier: &str) -> Option<Option<i64>> {
+    let inner = quantifier
+        .strip_suffix("}+")
+        .or_else(|| quantifier.strip_suffix('}'))?
+        .strip_prefix('{')?;
+    let digits = |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
+    match inner.split_once(',') {
+        None => digits(inner)
+            .then(|| inner.parse().ok())
+            .flatten()
+            .map(Some),
+        Some((min, "")) => digits(min).then_some(None),
+        Some((min, max)) => (digits(min) && digits(max))
+            .then(|| max.parse().ok())
+            .flatten()
+            .map(Some),
+    }
+}
+
+fn bound(content: &str) -> Bound {
+    let has_bound = content
+        .match_indices('{')
+        .any(|(at, _)| content[at + 1..].starts_with(|c: char| c.is_ascii_digit()));
+    if !has_bound {
+        return Bound::None;
+    }
+    let pattern = content
+        .strip_prefix(RULE)
+        .and_then(|raw| raw.trim().strip_prefix('\''))
+        .and_then(|rest| rest.strip_suffix('\''))
+        .unwrap_or(content);
+    let pattern = pattern.trim_start_matches('^').trim_end_matches('$');
+    atom_len(pattern)
+        .and_then(|len| bound_of(&pattern[len..]))
+        .map_or(Bound::Unclear, Bound::Whole)
 }
 
 /// The largest length rule of the password content, which is the minimum that the policy enforces.
@@ -151,19 +203,22 @@ pub fn raise_min_length_json(mut policy: Value, min: i32) -> Result<Edit, String
     {
         return Ok(Edit::Unchanged(current));
     }
-    let capped = policy
+    let contents = policy
         .get(CONTENT_KEY)
         .and_then(Value::as_array)
-        .is_some_and(|items| {
-            items
-                .iter()
-                .filter_map(|item| item.get("policyContent").and_then(Value::as_str))
-                .any(|content| caps_below(content, min))
-        });
-    if capped {
-        return Err(
-            "A rule of the account policy allows fewer characters than the minimum.".into(),
-        );
+        .into_iter()
+        .flatten()
+        .filter_map(|item| item.get("policyContent").and_then(Value::as_str));
+    for content in contents {
+        match bound(content) {
+            Bound::Whole(Some(max)) if max < i64::from(min) => {
+                return Err(
+                    "A rule of the account policy allows fewer characters than the minimum.".into(),
+                );
+            }
+            Bound::Unclear => return Err(UNKNOWN_SHAPE.into()),
+            _ => {}
+        }
     }
     let root = policy
         .as_object_mut()
@@ -346,9 +401,14 @@ fn policy_json_strict(text: &str) -> Result<Value, String> {
 pub(super) fn policy_json(text: &str) -> Result<Value, String> {
     policy_json_strict(text).or_else(|_| {
         let all = super::plist_xml::plist_to_json(plist_of(text)?)?;
-        Ok(all
+        let mut kept = all
             .get(CONTENT_KEY)
-            .map_or_else(|| json!({}), |content| json!({ CONTENT_KEY: content })))
+            .map_or_else(|| json!({}), |content| json!({ CONTENT_KEY: content }));
+        // A length key anywhere else makes the reading unknown, as it does for the whole policy.
+        if mentions_other_length_key(&all) {
+            kept["minimumLength"] = Value::Null;
+        }
+        Ok(kept)
     })
 }
 
@@ -466,7 +526,9 @@ export PATH=/usr/bin:/bin:/usr/sbin:/sbin\n";
 pub fn compare_step(read: &str, expected_sha256: &str) -> String {
     format!(
         "raw=$({read} 2>/dev/null) || {{ result='{RESULT_FAILED}read'; exit 0; }}\n\
-         now=$(/usr/bin/printf '%s\\n' \"$raw\" | {KEEP_PLIST} | /usr/bin/shasum -a 256 | /usr/bin/awk '{{print $1}}')\n\
+         kept=$(/usr/bin/printf '%s\\n' \"$raw\" | {KEEP_PLIST})\n\
+         case \"$kept\" in '<?xml'*) ;; *) result='{RESULT_FAILED}read'; exit 0;; esac\n\
+         now=$(/usr/bin/printf '%s\\n' \"$kept\" | /usr/bin/shasum -a 256 | /usr/bin/awk '{{print $1}}')\n\
          if /bin/test \"$now\" != '{expected_sha256}'; then\n  result={RESULT_POLICY_CHANGED}\n  exit 0\nfi\n"
     )
 }
@@ -1048,10 +1110,28 @@ mod tests {
         let policy = json!({CONTENT_KEY: [
             {"policyContent": "policyAttributePassword matches '.{4,}+'"},
             {"policyContent": "policyAttributePassword matches '[a-z]{2,40}'"},
-            {"policyContent": "policyAttributePassword matches '[a-z]{3,}'"},
-            {"policyContent": "policyAttributePassword matches '[a-z]{3}'"}
+            {"policyContent": "policyAttributePassword matches '[a-z]{3,}'"}
         ]});
         assert!(raise_min_length_json(policy, 10).is_ok());
+        // A bound is a cap of the whole password only on a single quantified atom; any other
+        // pattern with a bound is refused, not guessed.
+        for (content, refused) in [
+            ("[A-Z]{2,2}[a-z]{8,8}", true),
+            ("[A-Za-z]{8}", true),
+            (".{4,8}", true),
+            ("^\\S{1,9}$", true),
+            (".{4,40}", false),
+        ] {
+            let policy = json!({CONTENT_KEY: [
+                {"policyContent": "policyAttributePassword matches '.{4,}+'"},
+                {"policyContent": format!("policyAttributePassword matches '{content}'")}
+            ]});
+            assert_eq!(
+                raise_min_length_json(policy, 10).is_err(),
+                refused,
+                "{content}"
+            );
+        }
         // Nothing is needed when the minimum is already enforced, whatever else is capped.
         let held = json!({CONTENT_KEY: [
             {"policyContent": "policyAttributePassword matches '.{12,}+'"},
@@ -1068,6 +1148,22 @@ mod tests {
             );
             assert_eq!(text_min_length(&text).to_string(), "12", "{value}");
         }
+    }
+
+    #[test]
+    fn a_length_key_beside_a_date_value_still_makes_the_reading_unknown() {
+        let text = "<?xml version=\"1.0\"?>\n<plist version=\"1.0\"><dict><key>policyCategoryPasswordContent</key><array><dict><key>policyContent</key><string>policyAttributePassword matches &apos;.{4,}+&apos;</string></dict></array><key>minimumLength</key><integer>16</integer><key>other</key><date>2020-01-01T00:00:00Z</date></dict></plist>\n";
+        assert_eq!(text_min_length(text).to_string(), "unknown");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_read_without_a_property_list_is_a_failed_read_not_a_changed_policy() {
+        let dir = tempfile::tempdir().unwrap();
+        let fixture = dir.path().join("policy.txt");
+        std::fs::write(&fixture, "Getting global account policies\n").unwrap();
+        let (_, out) = compare_on(&fixture, &"ab".repeat(32));
+        assert_eq!(out, "end failed:read\n");
     }
 
     #[test]
