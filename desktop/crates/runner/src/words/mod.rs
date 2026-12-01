@@ -331,8 +331,9 @@ pub struct StatusWords {
     pub was_item: fn(&str) -> String,
     pub removed_item: &'static str,
     pub widened_note: &'static str,
-    /// Added to `widened_note` when automatic checks are on: agreeing turns them off.
-    pub widened_off_note: &'static str,
+    /// Added to `widened_note` when the manifest adds a schedule to a device that had none:
+    /// agreeing turns automatic checks on, and the switch turns them off again.
+    pub widened_on_note: &'static str,
     pub later: &'static str,
     pub review_and_sign: &'static str,
     /// The gateway's answer to a check, as the last result row shows it.
@@ -840,7 +841,7 @@ pub(crate) mod wording_checks {
             EN.status.new_item,
             EN.status.removed_item,
             EN.status.widened_note,
-            EN.status.widened_off_note,
+            EN.status.widened_on_note,
             EN.status.later,
             EN.status.review_and_sign,
             EN.issue.no_result_yet,
@@ -978,7 +979,7 @@ pub(crate) mod wording_checks {
             (EN.status.new_item, CS.status.new_item),
             (EN.status.removed_item, CS.status.removed_item),
             (EN.status.widened_note, CS.status.widened_note),
-            (EN.status.widened_off_note, CS.status.widened_off_note),
+            (EN.status.widened_on_note, CS.status.widened_on_note),
             (EN.status.later, CS.status.later),
             (EN.status.review_and_sign, CS.status.review_and_sign),
             (EN.status.accepted_result, CS.status.accepted_result),

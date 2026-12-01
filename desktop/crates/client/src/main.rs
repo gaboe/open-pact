@@ -250,7 +250,7 @@ enum Outcome {
     /// The administrator copy of the app started.
     Restarted,
     Check(ClaimReport, Report),
-    /// The preview, and whether agreeing turns automatic sending off (false when unknown).
+    /// The preview, and whether agreeing turns automatic sending on (false when unknown).
     Changes(AcceptPreview, bool),
     Removed(String, Vec<OtherCopy>),
     /// The one read of the saved enrolment could not tell whether the device joined. It holds
@@ -826,10 +826,8 @@ impl AppView {
                     .accept_preview()
                     .await
                     .map_err(|e| format!("{e:#}"))?;
-                let turns_off = session
-                    .auto_send_turns_off(preview.schedule_widened)
-                    .unwrap_or(false);
-                Ok(Outcome::Changes(preview, turns_off))
+                let turns_on = session.agreeing_turns_sending_on(preview.schedule_widened);
+                Ok(Outcome::Changes(preview, turns_on))
             }),
             Operation::Accept => engine.call("Accept", Outcome::summary, async move {
                 let session = session_of(&installed)?;
@@ -1114,8 +1112,8 @@ impl AppView {
                 self.last_check = Some(check);
                 self.show_status(status);
             }
-            Ok(Outcome::Changes(changes, turns_off)) => {
-                self.screen = Screen::Changed(Arc::new((changes, turns_off)))
+            Ok(Outcome::Changes(changes, turns_on)) => {
+                self.screen = Screen::Changed(Arc::new((changes, turns_on)))
             }
             Ok(Outcome::Removed(output, others)) => {
                 self.removal_output = Some(output);
@@ -2210,7 +2208,7 @@ impl AppView {
                         )),
                 ),
             Screen::Changed(preview) => {
-                let (changes, turns_off) = (&preview.0, preview.1);
+                let (changes, turns_on) = (&preview.0, preview.1);
                 let mut list = table();
                 for change in &changes.changes {
                     let (now, was) = match (change.after.as_deref(), change.before.as_deref()) {
@@ -2270,7 +2268,7 @@ impl AppView {
                     ))
                     .child(list)
                     .children(
-                        widened_notes(w, changes.schedule_widened, turns_off)
+                        widened_notes(w, changes.schedule_widened, turns_on)
                             .into_iter()
                             .map(note),
                     )
@@ -3512,8 +3510,9 @@ mod tests {
             czech_after.contains("nejméně každých 55 minut"),
             "{czech_after}"
         );
-        // The place form is wider for the core, so the screen shows the note.
-        assert!(sample.0.schedule_widened && sample.1);
+        // The place form is wider for the core, so the screen shows the note. The device had a
+        // schedule already, so agreeing does not turn sending on.
+        assert!(sample.0.schedule_widened && !sample.1);
         // Another value stays a duration.
         assert_eq!(change_text(&CS, "claim_max_age", "55m"), "55 min");
     }

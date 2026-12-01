@@ -227,10 +227,11 @@ impl Session {
         .await
     }
 
-    /// Whether agreeing to a wider schedule would turn automatic sending off for this profile now,
-    /// as `accept` decides it. `None` when the profile cannot be read: show no note then.
-    pub fn auto_send_turns_off(&self, widened: bool) -> Option<bool> {
-        crate::auto_send_turns_off_now(&self.home, widened)
+    /// Whether agreeing to a schedule change would turn automatic sending on, as `accept` decides
+    /// it: only when the manifest this device signed has no schedule and the new one adds it.
+    /// Any other schedule change keeps the owner's choice and the job follows the new manifest.
+    pub fn agreeing_turns_sending_on(&self, widened: bool) -> bool {
+        crate::agreeing_turns_sending_on(&self.home, widened)
     }
 
     /// Signs the manifest the gateway enforces and moves this device to it.

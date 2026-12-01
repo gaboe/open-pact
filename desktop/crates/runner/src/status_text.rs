@@ -1068,14 +1068,15 @@ fn output_item(w: &Words, id: &str, item: &str) -> String {
 }
 
 /// The notes under a list of changed rules. A wider schedule changes when the app checks or sends.
-/// Agreeing turns automatic checks off only when they are on: the client library does that for a
-/// widened schedule and an owner who agreed to automatic sending (`turn_off_auto_send`).
-pub fn widened_notes(w: &Words, widened: bool, auto_on: bool) -> Vec<&'static str> {
+/// A changed schedule takes effect when the owner agrees: automatic checks that are on follow the new
+/// manifest, and an owner who turned them off keeps that. Agreeing turns them on only for a device
+/// whose signed manifest had no schedule: the client library does that (`turn_on_sending`).
+pub fn widened_notes(w: &Words, widened: bool, turns_on: bool) -> Vec<&'static str> {
     let mut notes = Vec::new();
     if widened {
         notes.push(w.status.widened_note);
-        if auto_on {
-            notes.push(w.status.widened_off_note);
+        if turns_on {
+            notes.push(w.status.widened_on_note);
         }
     }
     notes
@@ -3468,22 +3469,24 @@ mod tests {
         assert!(open_pact_core::schedule_widened(Some(&flat), Some(&places)));
         for words in [&EN, &CS] {
             let on = widened_notes(words, true, true);
-            let off = widened_notes(words, true, false);
+            let kept = widened_notes(words, true, false);
             // The first note holds for any reason: it names no place and no rate.
             assert_eq!(on[0], words.status.widened_note);
             assert!(!on[0].contains("VPN"));
-            // Automatic checks that are already off are not turned off by agreeing.
+            // Agreeing turns checks on only when the manifest adds a schedule.
             assert_eq!(on.len(), 2);
-            assert_eq!(off, [words.status.widened_note]);
+            assert_eq!(kept, [words.status.widened_note]);
             assert!(widened_notes(words, false, true).is_empty());
         }
         assert_eq!(
             EN.status.widened_note,
-            "The new rules change when the app checks or sends results."
+            "The new rules change when the app checks or sends results. When automatic checks are on, they follow the new rules once you agree."
         );
         assert_eq!(
-            EN.status.widened_off_note,
-            "Agreeing turns automatic checks off. Turn them on again on the main screen."
+            EN.status.widened_on_note,
+            "Agreeing turns automatic checks on with the schedule shown. The switch on the main screen turns them off again."
         );
+        assert!(CS.status.widened_on_note.contains("zapnou"));
+        assert!(CS.status.widened_note.contains("po vašem souhlasu"));
     }
 }

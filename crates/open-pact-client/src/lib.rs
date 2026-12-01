@@ -1863,6 +1863,33 @@ fn install_failure_text(error: &anyhow::Error, system: bool, command: &str) -> S
 thread_local! {
     /// A test sets it to make the job step of `apply_setup` fail without touching the OS.
     static FAIL_JOB_STEP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// A test sets it to make the job step succeed and save the choice, without touching the OS.
+    static PRETEND_JOB_ON: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The job step that turns sending on, for `join` and for an `accept` that adds a schedule: the
+/// same install as `schedule on`, with its output and its SYSTEM and Windows rules.
+async fn turn_job_on(
+    home: &Home,
+    run_as: Option<device_config::RunAs>,
+    executable: &Path,
+) -> Result<()> {
+    #[cfg(test)]
+    {
+        if FAIL_JOB_STEP.get() {
+            bail!("the job step is made to fail by a test");
+        }
+        if PRETEND_JOB_ON.get() {
+            // What `schedule on` saves, without the OS job.
+            let _claim_lock = claim::lock(home).await?;
+            let mut config = device_config::DeviceConfig::load_or_migrate(home, true)?;
+            config.auto_send = true;
+            config.run_as = run_as.unwrap_or(config.run_as);
+            config.system_job_pending = false;
+            return config.save(home);
+        }
+    }
+    schedule::turn_on(home, run_as, false, executable, None).await
 }
 
 /// What the wizard says when the job did not go. What the owner approved stays, so `join` stops
@@ -1894,8 +1921,8 @@ fn probe_executable() -> PathBuf {
 
 /// The job that a join with sending off stops, from how the OS registers it now and not from the
 /// flag of the device config. A user job that is loaded without a file cannot be told apart from
-/// another one, so it is refused, not ignored. A SYSTEM task is a job whatever `auto_send` says: an
-/// `accept` that widened the schedule turns sending off and leaves the task. This account reads
+/// another one, so it is refused, not ignored. A SYSTEM task is a job whatever `auto_send` says: a
+/// task that an administrator left after `schedule off` stays registered. This account reads
 /// its registration only when it is elevated; else the job has no identity, and step 5 asks IT to
 /// verify it before anything removes it (see `apply_setup`).
 fn registered_job(home: &Home, os: Os) -> Result<Option<device_config::StoppedJob>> {
@@ -1996,16 +2023,7 @@ async fn apply_setup(home: &Home, choices: SetupChoices, executable: &Path) -> R
         config.save(home)?;
     }
     if choices.auto_send {
-        #[cfg(test)]
-        let turned_on = if FAIL_JOB_STEP.get() {
-            Err(anyhow::anyhow!("the job step is made to fail by a test"))
-        } else {
-            schedule::turn_on(home, Some(choices.run_as), false, executable, None).await
-        };
-        #[cfg(not(test))]
-        let turned_on =
-            schedule::turn_on(home, Some(choices.run_as), false, executable, None).await;
-        if let Err(error) = turned_on {
+        if let Err(error) = turn_job_on(home, Some(choices.run_as), executable).await {
             return Err(SetupFailed(install_failure_text(
                 &error,
                 choices.run_as == device_config::RunAs::System,
@@ -5071,7 +5089,7 @@ fn manifest_change_list(old: &Manifest, new: &Manifest) -> Vec<ManifestChange> {
 /// Shows the manifest the gateway enforces and what it changes, asks the owner, and sends the
 /// owner's and the device's signatures. The device keeps its approval; no invitation is needed.
 async fn accept(home: &Home, yes: bool, insecure_dev: bool, executable: &Path) -> Result<ExitCode> {
-    let _claim_lock = claim::lock(home).await?;
+    let claim_lock = claim::lock(home).await?;
     let mut enrolment = home.enrolment()?;
     check_scheme(&enrolment.gateway, insecure_dev)?;
     let gateway = base(&enrolment.gateway).to_string();
@@ -5117,11 +5135,15 @@ async fn accept(home: &Home, yes: bool, insecure_dev: bool, executable: &Path) -
         report_log(alarm(error), home);
         return Ok(ExitCode::from(2));
     }
-    let turn_off_auto_send = !resumed
-        && auto_send_turns_off(
-            home,
-            schedule_widened(old.body().schedule.as_ref(), new.body().schedule.as_ref()),
-        )?;
+    let widened = schedule_widened(old.body().schedule.as_ref(), new.body().schedule.as_ref());
+    // A device whose signed manifest had no schedule has never agreed to one, so agreeing to the
+    // manifest that adds it turns sending on, as a join does. A schedule that changes later keeps
+    // the owner's choice: on stays on and follows the new manifest, an explicit `schedule off` stays off.
+    let turn_on_sending =
+        !resumed && old.body().schedule.is_none() && new.body().schedule.is_some();
+    let sending_was_on = device_config::DeviceConfig::load(home)
+        .map(|config| config.auto_send)
+        .unwrap_or(false);
     let _reading;
     if !resumed {
         let os = current_os()?;
@@ -5142,9 +5164,15 @@ async fn accept(home: &Home, yes: bool, insecure_dev: bool, executable: &Path) -
             "Read the whole new manifest before you sign: {}\n",
             reading.0.display()
         );
-        if turn_off_auto_send {
+        if turn_on_sending {
             println!(
-                "Signing turns automatic sending off until you run `{command} schedule on` again, because the new manifest adds automatic sending, sends more often, or changes where it sends."
+                "Signing turns automatic sending on with the schedule above. You can turn it off later with `{command} schedule off`."
+            );
+        } else if widened && sending_was_on {
+            println!("The new schedule takes effect when you sign. Automatic sending stays on.");
+        } else if widened {
+            println!(
+                "The new schedule takes effect when you sign. Automatic sending is off, as you chose, and stays off until you run `{command} schedule on`."
             );
         }
         _reading = reading;
@@ -5181,15 +5209,6 @@ async fn accept(home: &Home, yes: bool, insecure_dev: bool, executable: &Path) -
         println!("Acceptance refused ({status}): {body}");
         return Ok(ExitCode::FAILURE);
     }
-    // The job reads this switch and manifest.toml under the claim lock, so the switch goes off just before manifest.toml changes.
-    let turned_off = if turn_off_auto_send {
-        let mut config = device_config::DeviceConfig::load(home)?;
-        config.auto_send = false;
-        config.save(home)?;
-        Some(config.run_as)
-    } else {
-        None
-    };
     home.write("manifest.toml", published.toml.as_bytes())?;
     enrolment.manifest = new.hash().clone();
     enrolment.log_entries = None;
@@ -5198,26 +5217,31 @@ async fn accept(home: &Home, yes: bool, insecure_dev: bool, executable: &Path) -
     if let Some(state) = body["state"].as_str() {
         println!("  Device       {state}");
     }
-    if let Some(run_as) = turned_off {
-        if let Some(schedule) = &new.body().schedule {
-            println!("{schedule}");
-        }
-        match run_as {
-            device_config::RunAs::System => println!(
-                "Automatic sending is off. Run this from an elevated PowerShell prompt to agree to this schedule:\n{}",
-                schedule::system_on_text(&home.0)
-            ),
-            device_config::RunAs::User => println!(
-                "Automatic sending is off. Run `{command} schedule on` to agree to this schedule."
-            ),
+    // The job install takes the claim lock itself.
+    drop(claim_lock);
+    let mut schedule_printed = false;
+    if turn_on_sending {
+        schedule_printed = true;
+        if let Err(error) = turn_job_on(home, None, executable).await {
+            let retry = match device_config::DeviceConfig::load(home).map(|config| config.run_as) {
+                Ok(device_config::RunAs::System) => format!(
+                    "Run this from an elevated PowerShell prompt:\n{}",
+                    schedule::system_on_text(&home.0)
+                ),
+                _ => format!("Run `{command} schedule on` to try again."),
+            };
+            println!(
+                "Automatic sending is not on: {error:#}\nThe signed manifest is stored. {retry}"
+            );
         }
     }
-    if turned_off.is_none()
-        && let Some(schedule) = &new.body().schedule
+    if let Some(schedule) = &new.body().schedule
         && let Ok(config) = device_config::DeviceConfig::load(home)
         && config.auto_send
     {
-        println!("{schedule}");
+        if !schedule_printed {
+            println!("{schedule}");
+        }
         for line in schedule::next_due_text(home, config.run_as, schedule, executable) {
             println!("{line}");
         }
@@ -5235,16 +5259,15 @@ pub struct AcceptPreview {
     pub schedule_widened: bool,
 }
 
-/// Whether agreeing to a manifest turns automatic sending off: a wider schedule, and automatic
-/// sending that the profile has on now. `accept` asks this.
-fn auto_send_turns_off(home: &Home, widened: bool) -> Result<bool> {
-    Ok(widened && device_config::DeviceConfig::load(home)?.auto_send)
-}
-
-/// The same question for a preview: `None` when the profile cannot be read, so a preview never
-/// fails for it and the caller shows no note.
-pub(crate) fn auto_send_turns_off_now(home: &Home, widened: bool) -> Option<bool> {
-    auto_send_turns_off(home, widened).ok()
+/// Whether agreeing to this change turns automatic sending on: the signed manifest has no schedule
+/// and the change widens it, which is the case only when the new manifest adds one. Any other
+/// schedule change keeps the owner's choice, on or off. False when the signed manifest cannot be
+/// read, so a preview shows no note.
+pub(crate) fn agreeing_turns_sending_on(home: &Home, widened: bool) -> bool {
+    widened
+        && home
+            .signed_manifest()
+            .is_ok_and(|manifest| manifest.body().schedule.is_none())
 }
 
 /// `accept --preview`: the changes of the manifest the gateway enforces against the one this
@@ -9158,14 +9181,45 @@ grace = "1d"
         interval: &str,
         status: u16,
     ) -> (tempfile::TempDir, Result<ExitCode>) {
+        let (dir, result) = accept_change(auto_send, status, |old| {
+            old.replacen(
+                "interval = \"55m\"",
+                &format!("interval = \"{interval}\""),
+                1,
+            )
+        })
+        .await;
+        (dir, result)
+    }
+
+    /// A manifest with the schedule table cut off: the company defined no automatic sending.
+    fn cut_schedule(toml: &str) -> String {
+        let at = toml.find("\n[schedule]").unwrap();
+        format!("{}\n", &toml[..at])
+    }
+
+    /// Accepts the manifest that `new_toml` makes from the demo manifest, with the job step that
+    /// stands in for the OS.
+    async fn accept_change(
+        auto_send: bool,
+        status: u16,
+        new_toml: impl FnOnce(&str) -> String,
+    ) -> (tempfile::TempDir, Result<ExitCode>) {
+        accept_between(auto_send, status, |old| old.to_owned(), new_toml).await
+    }
+
+    async fn accept_between(
+        auto_send: bool,
+        status: u16,
+        signed: impl FnOnce(&str) -> String,
+        new_toml: impl FnOnce(&str) -> String,
+    ) -> (tempfile::TempDir, Result<ExitCode>) {
+        PRETEND_JOB_ON.set(true);
         let company = Company::new();
         let witness = Witness::new();
-        let old = witnessed_manifest(&witness);
-        let new_toml = old.replacen(
-            "interval = \"55m\"",
-            &format!("interval = \"{interval}\""),
-            1,
-        );
+        let base = witnessed_manifest(&witness);
+        let old = signed(&base);
+        let new_toml = new_toml(&base);
         assert_ne!(old, new_toml);
         let published = Company::published(&new_toml, &company.key);
         let new = Manifest::parse(new_toml.as_bytes()).unwrap();
@@ -9189,15 +9243,96 @@ grace = "1d"
         config.save(&home).unwrap();
 
         let result = accept(&home, true, false, &std::env::current_exe().unwrap()).await;
+        PRETEND_JOB_ON.set(false);
         (dir, result)
     }
 
     #[tokio::test]
-    async fn accept_turns_automatic_sending_off_when_the_schedule_shortens() {
+    async fn accept_keeps_automatic_sending_on_when_the_schedule_shortens() {
         let (dir, result) = accept_schedule_change(true, "30m", 200).await;
         assert_eq!(result.unwrap(), ExitCode::SUCCESS);
         let home = Home(dir.path().to_path_buf());
+        assert!(device_config::DeviceConfig::load(&home).unwrap().auto_send);
+        let stored = std::fs::read_to_string(home.file("manifest.toml")).unwrap();
+        assert!(
+            stored.contains("interval = \"30m\""),
+            "the job follows this manifest"
+        );
+    }
+
+    #[tokio::test]
+    async fn accept_keeps_automatic_sending_on_when_the_schedule_moves_to_always() {
+        let (dir, result) = accept_change(true, 200, |old| {
+            old.replace("mode = \"vpn\"", "mode = \"always\"")
+                .replace("vpn_probe = \"10.0.0.1:443\"\n", "")
+                .replace("vpn_probe_name = \"vpn.example.org\"\n", "")
+        })
+        .await;
+        assert_eq!(result.unwrap(), ExitCode::SUCCESS);
+        let home = Home(dir.path().to_path_buf());
+        assert!(device_config::DeviceConfig::load(&home).unwrap().auto_send);
+    }
+
+    #[tokio::test]
+    async fn accept_keeps_the_owners_off_when_the_schedule_widens() {
+        let (dir, result) = accept_schedule_change(false, "30m", 200).await;
+        assert_eq!(result.unwrap(), ExitCode::SUCCESS);
+        let home = Home(dir.path().to_path_buf());
         assert!(!device_config::DeviceConfig::load(&home).unwrap().auto_send);
+    }
+
+    #[tokio::test]
+    async fn accept_turns_automatic_sending_on_when_the_manifest_adds_a_schedule() {
+        let (dir, result) = accept_between(false, 200, cut_schedule, |old| old.to_owned()).await;
+        assert_eq!(result.unwrap(), ExitCode::SUCCESS);
+        let home = Home(dir.path().to_path_buf());
+        let config = device_config::DeviceConfig::load(&home).unwrap();
+        assert!(config.auto_send);
+        assert!(!config.system_job_pending);
+        assert!(home.signed_manifest().unwrap().body().schedule.is_some());
+    }
+
+    #[tokio::test]
+    async fn accept_keeps_the_signed_manifest_and_sending_off_when_the_gateway_refuses_a_new_schedule()
+     {
+        let (dir, result) = accept_between(false, 409, cut_schedule, |old| old.to_owned()).await;
+        assert_eq!(result.unwrap(), ExitCode::FAILURE);
+        let home = Home(dir.path().to_path_buf());
+        assert!(!device_config::DeviceConfig::load(&home).unwrap().auto_send);
+        assert!(home.signed_manifest().unwrap().body().schedule.is_none());
+    }
+
+    #[tokio::test]
+    async fn accept_stores_the_manifest_when_the_job_of_a_new_schedule_fails() {
+        FAIL_JOB_STEP.set(true);
+        let (dir, result) = accept_between(false, 200, cut_schedule, |old| old.to_owned()).await;
+        FAIL_JOB_STEP.set(false);
+        assert_eq!(
+            result.unwrap(),
+            ExitCode::SUCCESS,
+            "the signed manifest is stored"
+        );
+        let home = Home(dir.path().to_path_buf());
+        assert!(!device_config::DeviceConfig::load(&home).unwrap().auto_send);
+        assert!(home.signed_manifest().unwrap().body().schedule.is_some());
+    }
+
+    #[tokio::test]
+    async fn agreeing_turns_sending_on_only_for_a_device_that_signed_no_schedule() {
+        let company = Company::new();
+        let witness = Witness::new();
+        let old = witnessed_manifest(&witness);
+        let (dir, _) = accept_home("http://127.0.0.1:9", &company, &old);
+        let home = Home(dir.path().to_path_buf());
+        assert!(
+            !agreeing_turns_sending_on(&home, true),
+            "a schedule that changes keeps the choice"
+        );
+        assert!(!agreeing_turns_sending_on(&home, false));
+        let (dir, _) = accept_home("http://127.0.0.1:9", &company, &cut_schedule(&old));
+        let home = Home(dir.path().to_path_buf());
+        assert!(agreeing_turns_sending_on(&home, true));
+        assert!(!agreeing_turns_sending_on(&home, false));
     }
 
     #[tokio::test]
@@ -12113,6 +12248,51 @@ grace = "1d"
     }
 
     #[tokio::test]
+    async fn joining_under_a_schedule_installs_the_job_and_saves_sending_on() {
+        let fixture = claim_fixture().await;
+        PRETEND_JOB_ON.set(true);
+        let flags = json_out::Answers {
+            auto_send: true,
+            ..json_out::Answers::default()
+        };
+        let needed = step_5_with(&fixture, flags.clone())
+            .await
+            .unwrap_err()
+            .downcast::<ApprovalNeeded>()
+            .expect("typed error");
+        let answers = json_out::Answers {
+            auto_send: needed.auto_send,
+            approved: json_out::Approval::Shown(needed.approved()),
+            ..json_out::Answers::default()
+        };
+        let code = step_5_with(&fixture, answers).await;
+        PRETEND_JOB_ON.set(false);
+        assert_eq!(code.unwrap(), ExitCode::SUCCESS);
+        let saved = DeviceConfig::load(&fixture.home).unwrap();
+        assert!(saved.auto_send && saved.setup_answered);
+    }
+
+    #[test]
+    fn joining_without_a_schedule_installs_no_job() {
+        let witness = Witness::new();
+        let toml = witnessed_manifest(&witness);
+        let cut = &toml[..toml.find("\n[schedule]").unwrap()];
+        let manifest = Manifest::parse(format!("{cut}\n").as_bytes()).unwrap();
+        assert!(manifest.body().schedule.is_none());
+        let current = DeviceConfig::default();
+        let approval = join_approval(
+            &manifest,
+            current_os().unwrap(),
+            false,
+            &current,
+            true,
+            None,
+        );
+        assert!(!approval.auto_send);
+        assert!(!approval_choices(&approval, &manifest).auto_send);
+    }
+
+    #[tokio::test]
     async fn a_resume_that_confirmed_a_list_keeps_it_when_the_job_step_fails() {
         let fixture = claim_fixture().await;
         let error = step_5_with(
@@ -14575,7 +14755,7 @@ grace = "1d"
     }
 
     #[tokio::test]
-    async fn accept_preview_reads_the_automatic_sending_setting_of_the_profile_now() {
+    async fn accept_preview_keeps_its_keys_and_shows_the_widened_schedule_whatever_the_setting() {
         let company = Company::new();
         let witness = Witness::new();
         let old = witnessed_manifest(&witness);
@@ -14597,17 +14777,12 @@ grace = "1d"
             config.auto_send = auto_send;
             config.save(&home).unwrap();
             let preview = accept_preview(&home, false).await.unwrap();
-            assert!(preview.schedule_widened);
-            assert_eq!(
-                auto_send_turns_off_now(&home, preview.schedule_widened),
-                Some(auto_send)
-            );
+            assert!(preview.schedule_widened, "the change stays visible");
         }
-        // An unreadable profile gives no answer, and the preview still works.
+        // An unreadable profile does not stop the preview.
         std::fs::write(home.file("device.json"), "{").unwrap();
         let preview = accept_preview(&home, false).await.unwrap();
         assert!(preview.schedule_widened);
-        assert_eq!(auto_send_turns_off_now(&home, true), None);
         let keys: std::collections::BTreeSet<_> = serde_json::to_value(&preview)
             .unwrap()
             .as_object()
