@@ -235,6 +235,12 @@ pub const WORDS: Words = Words {
     },
     status: StatusWords {
         check_now: "Check now",
+        checking: "Checking…",
+        check_accepted: |at: &str| format!("Checked at {at}. Your company accepted the result."),
+        check_rejected: |at: &str| {
+            format!("Checked at {at}. Your company did not accept the result; see the items above.")
+        },
+        check_failed: |why: &str| format!("The check did not finish: {why}."),
         refresh_status: "Refresh status",
         show_every_check: "Show all results",
         hide_every_check: "Hide all results",

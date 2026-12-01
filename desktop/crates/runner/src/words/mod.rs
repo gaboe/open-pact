@@ -269,6 +269,13 @@ pub struct FailingWords {
 /// The status screen: its rows, buttons, banners and the sentences of its checks.
 pub struct StatusWords {
     pub check_now: &'static str,
+    /// The label of the Check now button while the check runs.
+    pub checking: &'static str,
+    /// The line under the button when the check ended. The argument is the time of day (such as
+    /// `14:32`) in the first two, and the short reason in the third.
+    pub check_accepted: fn(&str) -> String,
+    pub check_rejected: fn(&str) -> String,
+    pub check_failed: fn(&str) -> String,
     pub refresh_status: &'static str,
     pub show_every_check: &'static str,
     pub hide_every_check: &'static str,
@@ -775,6 +782,7 @@ pub(crate) mod wording_checks {
     pub(crate) fn english_static_texts() -> Vec<&'static str> {
         let mut texts = vec![
             EN.status.check_now,
+            EN.status.checking,
             EN.status.refresh_status,
             EN.status.show_every_check,
             EN.status.hide_every_check,
@@ -897,6 +905,7 @@ pub(crate) mod wording_checks {
     fn every_czech_static_text_differs_from_its_english_text() {
         let pairs = [
             (EN.status.check_now, CS.status.check_now),
+            (EN.status.checking, CS.status.checking),
             (EN.status.refresh_status, CS.status.refresh_status),
             (EN.status.show_every_check, CS.status.show_every_check),
             (EN.status.hide_every_check, CS.status.hide_every_check),
@@ -1091,6 +1100,26 @@ pub(crate) mod wording_checks {
             (CS.status.machine_copy)("/x"),
             "StatusWords::machine_copy"
         );
+        for (english, czech, name) in [
+            (
+                (EN.status.check_accepted)("14:32"),
+                (CS.status.check_accepted)("14:32"),
+                "StatusWords::check_accepted",
+            ),
+            (
+                (EN.status.check_rejected)("14:32"),
+                (CS.status.check_rejected)("14:32"),
+                "StatusWords::check_rejected",
+            ),
+            (
+                (EN.status.check_failed)("x"),
+                (CS.status.check_failed)("x"),
+                "StatusWords::check_failed",
+            ),
+        ] {
+            assert_ne!(english, czech, "{name}");
+            assert!(!english.contains('{') && !czech.contains('{'), "{name}");
+        }
         assert_ne!(
             (EN.status.rejected_no_reason)("x"),
             (CS.status.rejected_no_reason)("x"),
