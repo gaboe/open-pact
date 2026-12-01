@@ -306,6 +306,7 @@ pub const WORDS: Words = Words {
         was_item: |old: &str| format!("was {old}"),
         removed_item: "removed",
         widened_note: "The new rules change when the app checks or sends results. When automatic checks are on, they follow the new rules once you agree.",
+        sending_not_on: "The manifest is signed, but automatic checks did not turn on.",
         widened_on_note: "Agreeing turns automatic checks on with the schedule shown. The switch on the main screen turns them off again.",
         later: "Later",
         review_and_sign: "Review and agree",

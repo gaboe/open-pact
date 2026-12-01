@@ -1213,12 +1213,31 @@ fn remove_system_state_directory(path: &Path) -> std::io::Result<()> {
     std::fs::remove_dir_all(path)
 }
 
+/// A test must never write a LaunchAgent into the real user's folder: macOS shows the owner a
+/// background-item notification for each one. A test that reaches the job install points
+/// `HOME` at a temporary folder, or sets `PRETEND_JOB_ON` and never gets here.
+#[cfg(test)]
+fn refuse_real_launch_agent(path: &Path) {
+    let temp = std::env::temp_dir();
+    let inside = |root: &Path| path.starts_with(root);
+    let canonical = temp.canonicalize().unwrap_or_else(|_| temp.clone());
+    assert!(
+        inside(&temp) || inside(&canonical),
+        "a test reached the real LaunchAgents folder: {}",
+        path.display()
+    );
+}
+
+#[cfg(not(test))]
+fn refuse_real_launch_agent(_: &Path) {}
+
 fn register(job: &Job, action: RegistrationAction) -> Result<()> {
     match crate::current_os()? {
         open_pact_core::Os::Macos => {
             let path = user_home()?
                 .join("Library/LaunchAgents")
                 .join(format!("{}.plist", job.id));
+            refuse_real_launch_agent(&path);
             let domain = launch_domain()?;
             let target = format!("{domain}/{}", job.id);
             let loaded = std::process::Command::new("launchctl")
@@ -3294,6 +3313,7 @@ pub(crate) async fn turn_on(
         let _claim_lock = claim::lock(home).await?;
         config = DeviceConfig::load_or_migrate(home, true)?;
         config.auto_send = true;
+        config.owner_chose_off = false;
         config.run_as = run_as;
         config.system_job_pending = false;
         config.save(home)?;
@@ -3327,9 +3347,12 @@ async fn turn_off_checked(
     if !dry_run && home.0.is_dir() {
         let _claim_lock = claim::lock(home).await?;
         let mut config = DeviceConfig::load(home)?;
-        if config.auto_send || config.system_job_pending {
+        // A `schedule off` is the owner's no. A join that stops a job records its own choice.
+        let owner_no = approved.is_none();
+        if config.auto_send || config.system_job_pending || (owner_no && !config.owner_chose_off) {
             config.auto_send = false;
             config.system_job_pending = false;
+            config.owner_chose_off |= owner_no;
             config.save(home)?;
         }
     }
@@ -4581,6 +4604,7 @@ fn rewrite_job(job: &Job) -> Result<()> {
     let path = user_home()?
         .join("Library/LaunchAgents")
         .join(format!("{}.plist", job.id));
+    refuse_real_launch_agent(&path);
     let domain = launch_domain()?;
     macos_rewrite(job, &path, &domain, |args| {
         // A helper that an earlier failed rewrite left behind would make `submit` fail.

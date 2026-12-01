@@ -227,36 +227,48 @@ impl Session {
         .await
     }
 
-    /// Whether agreeing to a schedule change would turn automatic sending on, as `accept` decides
-    /// it: only when the manifest this device signed has no schedule and the new one adds it.
-    /// Any other schedule change keeps the owner's choice and the job follows the new manifest.
-    pub fn agreeing_turns_sending_on(&self, widened: bool) -> bool {
-        crate::agreeing_turns_sending_on(&self.home, widened)
+    /// Whether agreeing to this manifest turns automatic sending on, as `accept` decides it: the
+    /// manifest has a schedule, sending is off, and the owner did not choose off.
+    pub fn agreeing_turns_sending_on(&self, preview: &AcceptPreview) -> bool {
+        crate::agreeing_turns_sending_on(&self.home, preview)
     }
 
-    /// Signs the manifest the gateway enforces and moves this device to it.
-    pub async fn accept(&self) -> Result<()> {
-        self.accept_with(|_| {}).await
+    /// Signs the manifest the gateway enforces and moves this device to it. With `expected`, it
+    /// signs only that manifest and fails with [`crate::MANIFEST_CHANGED`] otherwise.
+    pub async fn accept(&self, expected: Option<open_pact_core::ManifestHash>) -> Result<()> {
+        self.accept_with(expected, |_| {}).await.map(|_| ())
     }
 
-    /// `accept`, and `on_step` hears when the call waits for the scheduled job.
-    pub async fn accept_with(&self, on_step: impl FnMut(JoinStep) + Send + 'static) -> Result<()> {
+    /// `accept`, and `on_step` hears when the call waits for the scheduled job. Gives the warning
+    /// that accept printed when sending did not turn on: the failure and the command to retry.
+    pub async fn accept_with(
+        &self,
+        expected: Option<open_pact_core::ManifestHash>,
+        on_step: impl FnMut(JoinStep) + Send + 'static,
+    ) -> Result<Option<String>> {
         // The lock is taken inside the scope, so that a wait for the scheduled job reaches `on_step`.
         let code = json_out::scope(Json::observed(Answers::default(), on_step), async {
             let code = async {
                 let _lock = home_lock::writer(&self.home.0).await?;
-                crate::accept(&self.home, true, self.insecure_dev, &self.cli).await
+                crate::accept_expecting(
+                    &self.home,
+                    true,
+                    self.insecure_dev,
+                    &self.cli,
+                    expected.as_ref(),
+                )
+                .await
             }
             .await;
-            (code, json_out::last_note())
+            (code, json_out::last_note(), json_out::take_warning())
         })
         .await;
         match code {
-            (Ok(code), _) if code == std::process::ExitCode::SUCCESS => Ok(()),
-            (Ok(_), note) => Err(anyhow!(
+            (Ok(code), _, warning) if code == std::process::ExitCode::SUCCESS => Ok(warning),
+            (Ok(_), note, _) => Err(anyhow!(
                 note.unwrap_or_else(|| "accept did not finish".into())
             )),
-            (Err(error), _) => Err(error),
+            (Err(error), _, _) => Err(error),
         }
     }
 

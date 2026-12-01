@@ -333,6 +333,7 @@ pub const WORDS: Words = Words {
         was_item: |old: &str| format!("bylo {old}"),
         removed_item: "odebráno",
         widened_note: "Nová pravidla mění, kdy aplikace kontroluje nebo odesílá výsledky. Když jsou automatické kontroly zapnuté, po vašem souhlasu se řídí novými pravidly.",
+        sending_not_on: "Manifest je podepsaný, ale automatické kontroly se nezapnuly.",
         widened_on_note: "Souhlasem se automatické kontroly zapnou s ukázaným plánem. Přepínač na hlavní obrazovce je znovu vypne.",
         later: "Později",
         review_and_sign: "Zkontrolovat a souhlasit",

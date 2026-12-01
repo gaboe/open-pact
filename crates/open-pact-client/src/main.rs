@@ -90,6 +90,10 @@ enum Command {
         /// Print what accepting would change, as JSON, and stop. Signs nothing, writes no file
         #[arg(long, conflicts_with = "yes")]
         preview: bool,
+        /// Sign only the manifest with this hash (`sha256:…`, as `accept --preview` prints it). When
+        /// the gateway enforces another one, nothing is signed or sent
+        #[arg(long, value_name = "HASH", conflicts_with = "preview")]
+        hash: Option<String>,
     },
     /// Show the manifest this device signed, or check a manifest draft
     Manifest {
@@ -251,7 +255,9 @@ impl From<Command> for client::Command {
                 timings,
                 json,
             },
-            Command::Accept { yes, preview } => client::Command::Accept { yes, preview },
+            Command::Accept { yes, preview, hash } => {
+                client::Command::Accept { yes, preview, hash }
+            }
             Command::Manifest { command } => client::Command::Manifest {
                 command: match command {
                     ManifestCommand::Show => client::ManifestCommand::Show,

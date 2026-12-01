@@ -653,6 +653,7 @@ pub fn changes() -> AcceptPreview {
         ],
         // No schedule line changed here, so the core counts no widening.
         schedule_widened: false,
+        schedule_defined: true,
     }
 }
 
@@ -694,6 +695,7 @@ pub fn changes_vpn_schedule() -> (AcceptPreview, bool) {
             Some(words(&new)),
         )],
         schedule_widened: widened,
+        schedule_defined: true,
     };
     assert!(widened);
     (preview, false)

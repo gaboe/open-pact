@@ -51,6 +51,11 @@ pub(crate) struct DeviceConfig {
     /// The owner agreed to the automatic sending that the signed manifest describes.
     #[serde(default)]
     pub(crate) auto_send: bool,
+    /// The owner said no to automatic sending: `schedule off`, `join --auto-send off` or an
+    /// unchecked box. `accept` never turns sending on against it. It is never derived from
+    /// `auto_send`: a job that failed to install leaves sending off without the owner's no.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) owner_chose_off: bool,
     /// Windows only: who runs the scheduled job.
     #[serde(default)]
     pub(crate) run_as: RunAs,

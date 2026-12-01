@@ -135,6 +135,8 @@ struct State {
     claim: Option<ClaimReport>,
     notes: Vec<String>,
     partial: String,
+    /// A warning that the command printed and that a caller shows apart from the notes.
+    warning: Option<String>,
     /// The first line that could not be written. The command fails when its output was lost.
     write_error: Option<String>,
 }
@@ -259,6 +261,16 @@ pub(crate) fn note_line(text: String) {
             state.notes.remove(0);
         }
     });
+}
+
+/// A warning that a session caller gets back next to the command's success.
+pub(crate) fn set_warning(text: String) {
+    with(|json| json.state.lock().unwrap().warning = Some(text));
+}
+
+/// The warning that the command set, if any.
+pub(crate) fn take_warning() -> Option<String> {
+    with(|json| json.state.lock().unwrap().warning.take()).flatten()
 }
 
 /// What a `print!` would have printed.

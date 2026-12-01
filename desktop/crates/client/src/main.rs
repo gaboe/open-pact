@@ -227,7 +227,8 @@ enum Operation {
     Status,
     Check,
     Changes,
-    Accept,
+    /// The manifest the owner read in the preview: only that one is signed.
+    Accept(open_pact_core::ManifestHash),
     Schedule(bool),
     UpdateCli(String),
     RemoveCopy(OtherCopy),
@@ -252,6 +253,12 @@ enum Outcome {
     Check(ClaimReport, Report),
     /// The preview, and whether agreeing turns automatic sending on (false when unknown).
     Changes(AcceptPreview, bool),
+    /// The accept signed and moved the device. The text is the warning that it printed when
+    /// automatic sending did not turn on (the failure and the command to retry).
+    Accepted(Report, Option<String>),
+    /// The accept signed nothing: the company published another manifest than the one shown.
+    /// The text says so; the preview is read again.
+    AcceptRefused(String),
     Removed(String, Vec<OtherCopy>),
     /// The one read of the saved enrolment could not tell whether the device joined. It holds
     /// the reason, and the failure of a join that came before it.
@@ -380,6 +387,8 @@ impl Outcome {
             Self::Check(check, _) if check.accepted => e.accepted.into(),
             Self::Check(check, _) => (e.denied)(&check.reasons.join("; ")),
             Self::Changes(changes, _) => (e.changes)(changes.changes.len()),
+            Self::Accepted(status, _) => verdict_text(w, status.verdict),
+            Self::AcceptRefused(_) => e.manifest_changed.into(),
             Self::Removed(output, _) => library_text(w, &first(output)),
             Self::UninstallPreview(plan, notes) => (e.steps_notes)(plan.steps.len(), notes.len()),
             Self::Uninstalled(removed) => {
@@ -480,6 +489,8 @@ impl LinkNotice {
 enum Notice {
     /// A text that needs no words: an error of the runtime, or a line that the library wrote.
     Text(String),
+    /// The accept signed, but automatic sending did not turn on: the library's note.
+    SendingNotOn(String),
     Link(LinkNotice),
     Unreadable(Unreadable),
     /// A button was pressed while a step still runs.
@@ -498,6 +509,9 @@ impl Notice {
             Notice::SystemWait => w.screen.system_wait.to_owned(),
             Notice::PackageToolMissing(path) => (w.screen.package_tool_missing)(path),
             Notice::Text(text) => library_text(w, text),
+            Notice::SendingNotOn(note) => {
+                format!("{} {}", w.status.sending_not_on, library_text(w, note))
+            }
             Notice::Link(link) => link.text(w),
             Notice::Unreadable(unreadable) => unreadable.text(w),
         }
@@ -826,16 +840,21 @@ impl AppView {
                     .accept_preview()
                     .await
                     .map_err(|e| format!("{e:#}"))?;
-                let turns_on = session.agreeing_turns_sending_on(preview.schedule_widened);
+                let turns_on = session.agreeing_turns_sending_on(&preview);
                 Ok(Outcome::Changes(preview, turns_on))
             }),
-            Operation::Accept => engine.call("Accept", Outcome::summary, async move {
+            Operation::Accept(shown) => engine.call("Accept", Outcome::summary, async move {
                 let session = session_of(&installed)?;
-                session
-                    .accept_with(on_step())
+                let warning = match session.accept_with(Some(shown), on_step()).await {
+                    Ok(warning) => warning,
+                    Err(error) if format!("{error:#}") == open_pact_client::MANIFEST_CHANGED => {
+                        return Ok(Outcome::AcceptRefused(format!("{error:#}")));
+                    }
+                    Err(error) => return Err(format!("{error:#}")),
+                };
+                status_of(&session)
                     .await
-                    .map_err(|e| format!("{e:#}"))?;
-                status_of(&session).await.map(Outcome::Status)
+                    .map(|status| Outcome::Accepted(status, warning))
             }),
             Operation::Schedule(enabled) => engine.call(
                 if enabled {
@@ -1114,6 +1133,15 @@ impl AppView {
             }
             Ok(Outcome::Changes(changes, turns_on)) => {
                 self.screen = Screen::Changed(Arc::new((changes, turns_on)))
+            }
+            Ok(Outcome::Accepted(status, warning)) => {
+                self.show_status(status);
+                self.error = warning.map(Notice::SendingNotOn);
+            }
+            // Nothing was signed: read the manifest that the company publishes now.
+            Ok(Outcome::AcceptRefused(text)) => {
+                self.run(Operation::Changes, cx);
+                self.error = Some(Notice::Text(text));
             }
             Ok(Outcome::Removed(output, others)) => {
                 self.removal_output = Some(output);
@@ -2209,6 +2237,7 @@ impl AppView {
                 ),
             Screen::Changed(preview) => {
                 let (changes, turns_on) = (&preview.0, preview.1);
+                let shown = changes.published_hash.clone();
                 let mut list = table();
                 for change in &changes.changes {
                     let (now, was) = match (change.after.as_deref(), change.before.as_deref()) {
@@ -2284,7 +2313,7 @@ impl AppView {
                             .child(self.action(
                                 "accept",
                                 w.status.review_and_sign,
-                                |_, _| Operation::Accept,
+                                move |_, _| Operation::Accept(shown.clone()),
                                 cx,
                             )),
                     )
@@ -3455,6 +3484,21 @@ mod tests {
         assert_ne!(broken.text(&EN), broken.text(&CS));
         assert_ne!(Notice::Busy.text(&EN), Notice::Busy.text(&CS));
         assert_eq!(Notice::Busy.text(&EN), "Wait until the current step ends.");
+    }
+
+    /// An accept that signed but could not turn sending on shows the library's failure and its
+    /// retry command, after words that the language owns.
+    #[test]
+    fn a_failed_turn_on_after_an_accept_is_shown_with_its_retry_command() {
+        let note = "Automatic sending is not on: the job failed\nThe signed manifest is stored. Run `open-pact-client schedule on` to try again.";
+        let shown = Notice::SendingNotOn(note.into());
+        let (en, cs) = (shown.text(&EN), shown.text(&CS));
+        assert!(en.starts_with("The manifest is signed, but automatic checks did not turn on."));
+        assert!(cs.starts_with("Manifest je podepsaný, ale automatické kontroly se nezapnuly."));
+        for text in [&en, &cs] {
+            assert!(text.contains("schedule on"), "{text}");
+        }
+        assert_ne!(en, cs);
     }
 
     /// The English text that the engine stores is worded when it is shown, so a language switch
