@@ -10502,7 +10502,7 @@ Write-Output 'refused'
     }
 
     #[tokio::test]
-    async fn the_gateway_part_waits_for_the_claim_lock() {
+    async fn the_job_skips_the_gateway_part_while_the_claim_lock_is_held() {
         let dir = tempfile::tempdir().unwrap();
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let probe = listener.local_addr().unwrap().to_string();

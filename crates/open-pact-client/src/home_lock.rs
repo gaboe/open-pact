@@ -350,7 +350,7 @@ mod tests {
     async fn a_lease_sets_the_lock_down_for_a_wait_and_takes_it_up_again() {
         set_wait_for_tests(Duration::from_secs(10));
         let (_dir, home) = home();
-        // Without a lease the three calls do nothing.
+        // Without a lease the two calls do nothing.
         set_down();
         take_up().await.unwrap();
         let lease = Lease::new(&home, writer(&home).await.unwrap());
