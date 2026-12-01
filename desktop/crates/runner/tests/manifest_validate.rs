@@ -127,13 +127,6 @@ fn every_kind_of_unmodelled_edit_is_named() {
         ["Other edits in TOML: firewall.check"]
     );
     assert_eq!(
-        edits(&replaced(
-            "remotes = [\"github.com/example-org/\"]\noutput = { integer = { min = 0, max = 2147483647 } }\nrequired = { macos = { max = 0 }",
-            "remotes = [\"github.com/other-org/\"]\noutput = { integer = { min = 0, max = 2147483647 } }\nrequired = { macos = { max = 0 }"
-        )),
-        ["Other edits in TOML: managed_repos_outside.remotes"]
-    );
-    assert_eq!(
         edits(&replaced("manifest_version = 1", "manifest_version = 2")),
         ["Other edits in TOML: manifest_version"]
     );
@@ -238,7 +231,6 @@ fn a_check_key_names_the_form_field_it_belongs_to() {
     for key in [
         "log.witness_quorum",
         "controls.firewall.output",
-        "controls.firewall.remotes",
         "controls.firewall.required.beos",
         "controls.firewall",
         "disclosed_metadata",

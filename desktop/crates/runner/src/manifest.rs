@@ -303,7 +303,6 @@ impl Control {
         match self.builtin_id() {
             id if id.ends_with("_days") => "days",
             "password_min_length" => "characters",
-            "managed_repos_outside" | "managed_repos_total" => "repositories",
             "antimalware_active_threats" => "threats",
             "screen_lock" => "minutes",
             _ => "",
@@ -671,13 +670,12 @@ pub enum Group {
     LostDevice,
     Account,
     Uptime,
-    Repositories,
     /// A check that is not built in.
     Other,
 }
 
 impl Group {
-    pub const ALL: [Group; 10] = [
+    pub const ALL: [Group; 9] = [
         Self::DiskAndStartup,
         Self::SignIn,
         Self::Updates,
@@ -686,7 +684,6 @@ impl Group {
         Self::LostDevice,
         Self::Account,
         Self::Uptime,
-        Self::Repositories,
         Self::Other,
     ];
 
@@ -700,7 +697,6 @@ impl Group {
             Self::LostDevice => "Lost device",
             Self::Account => "Account rights",
             Self::Uptime => "Uptime",
-            Self::Repositories => "Work repositories",
             Self::Other => "Other",
         }
     }
@@ -746,7 +742,7 @@ const INTEGER_MAX: &str = "{ integer = { min = 0, max = 2147483647 } }";
 /// minutes that fits an i32.
 const LOCK_MINUTES: &str = r#"{ integer = { min = 0, max = 2147483647 }, values = ["none"] }"#;
 
-pub const BUILTINS: [Builtin; 32] = [
+pub const BUILTINS: [Builtin; 30] = [
     Builtin {
         id: "disk_encryption",
         version: 1,
@@ -1077,28 +1073,6 @@ pub const BUILTINS: [Builtin; 32] = [
         noun: "",
         group: Group::LogsAndAudit,
     },
-    Builtin {
-        id: "managed_repos_outside",
-        version: 1,
-        name: "Repositories outside folders",
-        line: "Work repositories outside the declared folders",
-        scope: "",
-        output: INTEGER_MAX,
-        max: true,
-        noun: "repositories",
-        group: Group::Repositories,
-    },
-    Builtin {
-        id: "managed_repos_total",
-        version: 1,
-        name: "Managed repositories",
-        line: "All work repositories on the device",
-        scope: "",
-        output: INTEGER_MAX,
-        max: true,
-        noun: "repositories",
-        group: Group::Repositories,
-    },
 ];
 
 /// The newest version of a built-in check. A control that uses an older version keeps its name,
@@ -1122,12 +1096,10 @@ pub fn builtin_of_check(check: &str) -> Option<&'static Builtin> {
         .or_else(|| builtin(id))
 }
 
-/// The built-in checks the manifest does not use yet. The two repository checks need remote
-/// patterns that only the TOML can hold, so the list leaves them out.
+/// The built-in checks the manifest does not use yet.
 pub fn addable(form: &Form) -> Vec<&'static Builtin> {
     BUILTINS
         .iter()
-        .filter(|known| !known.id.starts_with("managed_repos"))
         .filter(|known| builtin(known.id).is_some_and(|newest| newest.version == known.version))
         .filter(|known| !form.controls.iter().any(|c| c.builtin_id() == known.id))
         .collect()

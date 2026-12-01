@@ -342,12 +342,12 @@ pub fn restart_elevated(runner: &Runner, exe: &Path, link: Option<&str>) -> Resu
         })
 }
 
-/// The profile whose repositories the SYSTEM job scans: the one of the user who runs the app, from
+/// The profile that the SYSTEM job reads its `~` paths from: the one of the user who runs the app, from
 /// the profile of the token's user in Windows, never from `USERPROFILE`, which a user can point at
 /// another account.
 fn system_profile(profile: Option<PathBuf>) -> Result<PathBuf, String> {
     profile.filter(|profile| !profile.as_os_str().is_empty()).ok_or_else(|| {
-        "The profile of the user who runs this app was not found, so the SYSTEM job cannot know whose repositories it scans."
+        "The profile of the user who runs this app was not found, so the SYSTEM job cannot know whose profile to use."
             .to_owned()
     })
 }

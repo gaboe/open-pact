@@ -122,9 +122,7 @@ fn manifest_text(listed: &[String], quorum: usize, split_views: bool, real_clien
     }
     // One control that only reports a value, so every host passes it.
     let from = toml.find("[[control]]").unwrap();
-    let keep = toml
-        .find("[[control]]\nid = \"managed_repos_total\"")
-        .unwrap();
+    let keep = toml.find("[[control]]\nid = \"uptime_days\"").unwrap();
     let keep_end = keep + 1 + toml[keep + 1..].find("[[control]]").unwrap();
     let to = toml.find("[log]").unwrap();
     format!("{}{}{}", &toml[..from], &toml[keep..keep_end], &toml[to..])

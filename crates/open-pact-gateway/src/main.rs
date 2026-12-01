@@ -6352,7 +6352,6 @@ mod tests {
             .chain([
                 ("os_patch_age_days".into(), 14.into()),
                 ("antimalware_signature_age_days".into(), 0.into()),
-                ("managed_repos_outside".into(), 0.into()),
                 ("password_min_length".into(), 12.into()),
             ])
             .collect(),

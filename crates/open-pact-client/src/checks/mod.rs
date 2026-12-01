@@ -13,7 +13,6 @@ mod linux_v3;
 mod macos;
 #[cfg(any(target_os = "macos", test))]
 mod macos_v3;
-pub(crate) mod repos;
 #[cfg(any(target_os = "windows", test))]
 mod windows;
 
@@ -85,7 +84,6 @@ pub(crate) fn can_check(os: Os, id: &str) -> bool {
 pub(crate) struct CheckInput<'a> {
     pub(crate) control: &'a Control,
     pub(crate) device_config: Option<&'a DeviceConfig>,
-    pub(crate) repo_scan: Option<&'a repos::RepoScan>,
 }
 
 type CheckFn = for<'a> fn(&CheckInput<'a>) -> ControlValue;
@@ -95,20 +93,6 @@ struct OsRegistry {
     checks: Registry,
     #[cfg(test)]
     not_applicable: &'static [&'static str],
-}
-
-fn managed_repo_value(input: &CheckInput<'_>, outside: bool) -> ControlValue {
-    let Some(scan) = input.repo_scan else {
-        return "unknown".into();
-    };
-    if scan.partial {
-        return "unknown".into();
-    }
-    if outside {
-        scan.managed_repos_outside.into()
-    } else {
-        scan.managed_repos_total.into()
-    }
 }
 
 macro_rules! ignore_input {
@@ -182,12 +166,6 @@ const MACOS: Registry = &[
     ("remote_wipe", ignore_input!(macos_v3::remote_wipe)),
     ("powershell_logging", ignore_input!(common::not_applicable)),
     ("log_cleared", ignore_input!(common::not_applicable)),
-    ("managed_repos_outside", |input| {
-        managed_repo_value(input, true)
-    }),
-    ("managed_repos_total", |input| {
-        managed_repo_value(input, false)
-    }),
     (
         "password_min_length",
         ignore_input!(macos_v3::password_min_length),
@@ -245,12 +223,6 @@ const LINUX: Registry = &[
     ("remote_wipe", ignore_input!(common::not_applicable)),
     ("powershell_logging", ignore_input!(common::not_applicable)),
     ("log_cleared", ignore_input!(common::not_applicable)),
-    ("managed_repos_outside", |input| {
-        managed_repo_value(input, true)
-    }),
-    ("managed_repos_total", |input| {
-        managed_repo_value(input, false)
-    }),
     (
         "password_min_length",
         ignore_input!(linux_v3::password_min_length),
@@ -313,12 +285,6 @@ const WINDOWS: Registry = &[
         ignore_input!(windows::powershell_logging),
     ),
     ("log_cleared", ignore_input!(windows::log_cleared)),
-    ("managed_repos_outside", |input| {
-        managed_repo_value(input, true)
-    }),
-    ("managed_repos_total", |input| {
-        managed_repo_value(input, false)
-    }),
     (
         "password_min_length",
         ignore_input!(windows::password_min_length),
@@ -485,7 +451,6 @@ pub fn run(
     os: Os,
     controls: &[Control],
     device_config: Option<&DeviceConfig>,
-    repo_scan: Option<&repos::RepoScan>,
 ) -> BTreeMap<String, ControlValue> {
     registry(os)
         .checks
@@ -495,7 +460,6 @@ pub fn run(
             let input = CheckInput {
                 control,
                 device_config,
-                repo_scan,
             };
             let value =
                 std::panic::catch_unwind(|| check(&input)).unwrap_or_else(|_| "unknown".into());
@@ -520,7 +484,7 @@ mod tests {
                 controls.push(control);
             }
         }
-        run(os, &controls, None, None)
+        run(os, &controls, None)
     }
 
     #[test]
@@ -584,7 +548,7 @@ mod tests {
             .filter(|control| control.id == "firewall")
             .cloned()
             .collect::<Vec<_>>();
-        let ran = run(Os::Windows, &controls, None, None);
+        let ran = run(Os::Windows, &controls, None);
         assert_eq!(ran.into_keys().collect::<Vec<_>>(), ["firewall"]);
     }
 
@@ -601,7 +565,7 @@ mod tests {
             })
             .collect::<Vec<_>>();
         for os in Os::ALL {
-            let mut expected = legacy_registry(os)
+            let expected = legacy_registry(os)
                 .iter()
                 .map(|(id, check)| {
                     (
@@ -610,9 +574,7 @@ mod tests {
                     )
                 })
                 .collect::<BTreeMap<_, _>>();
-            expected.insert("managed_repos_outside".into(), "unknown".into());
-            expected.insert("managed_repos_total".into(), "unknown".into());
-            assert_eq!(run(os, &controls, None, None), expected, "{os}");
+            assert_eq!(run(os, &controls, None), expected, "{os}");
         }
     }
 
@@ -629,7 +591,7 @@ mod tests {
         assert_eq!(control.check, "builtin:screen_lock@2");
         // Off its own OS every check reads unknown; the value is the same for both versions there.
         for os in Os::ALL {
-            let value = run(os, std::slice::from_ref(control), None, None);
+            let value = run(os, std::slice::from_ref(control), None);
             assert!(value.contains_key("screen_lock"), "{os}");
         }
         assert_eq!(
@@ -637,7 +599,6 @@ mod tests {
                 &CheckInput {
                     control,
                     device_config: None,
-                    repo_scan: None
                 },
                 "screen_lock"
             ),
@@ -682,21 +643,21 @@ mod tests {
             // read `unknown` from the unreadable one.
             let v2 = |text: &str| {
                 macos_v3::with_log_fixture(text, || {
-                    run(Os::Macos, std::slice::from_ref(&later), None, None)
+                    run(Os::Macos, std::slice::from_ref(&later), None)
                 })
             };
             assert_eq!(v2(&complete)[id], expected, "{id}");
             assert_eq!(v2(&unreadable)[id], "unknown", "{id}");
             // Version 1 stays not applicable on macOS, whatever the log holds.
             let v1 = macos_v3::with_log_fixture(&complete, || {
-                run(Os::Macos, std::slice::from_ref(&first), None, None)
+                run(Os::Macos, std::slice::from_ref(&first), None)
             });
             assert_eq!(v1[id], "n/a", "{id}");
             // Off macOS both versions run the same check.
             for os in [Os::Linux, Os::Windows] {
                 assert_eq!(
-                    run(os, std::slice::from_ref(&first), None, None),
-                    run(os, std::slice::from_ref(&later), None, None),
+                    run(os, std::slice::from_ref(&first), None),
+                    run(os, std::slice::from_ref(&later), None),
                     "{id} {os}"
                 );
             }
@@ -734,9 +695,7 @@ mod tests {
             record(3)
         );
         let on_macos = |control: &Control, text: &str| {
-            macos_v3::with_log_fixture(text, || {
-                run(Os::Macos, std::slice::from_ref(control), None, None)
-            })
+            macos_v3::with_log_fixture(text, || run(Os::Macos, std::slice::from_ref(control), None))
         };
         assert_eq!(on_macos(&later, &text)[id], ControlValue::Integer(12));
         assert_eq!(on_macos(&later, "not json")[id], "unknown");
@@ -745,8 +704,8 @@ mod tests {
         // Off macOS both versions run the same check.
         for os in [Os::Linux, Os::Windows] {
             assert_eq!(
-                run(os, std::slice::from_ref(&first), None, None),
-                run(os, std::slice::from_ref(&later), None, None),
+                run(os, std::slice::from_ref(&first), None),
+                run(os, std::slice::from_ref(&later), None),
                 "{os}"
             );
         }

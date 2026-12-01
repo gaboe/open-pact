@@ -41,7 +41,6 @@ fn claim(m: &Manifest, value: ControlValue) -> Claim {
             ("remote_wipe", "n/a".into()),
             ("powershell_logging", "n/a".into()),
             ("log_cleared", "n/a".into()),
-            ("managed_repos_outside", 0.into()),
             ("password_min_length", 12.into()),
         ]
         .into_iter()

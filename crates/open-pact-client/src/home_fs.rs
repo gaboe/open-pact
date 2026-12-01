@@ -307,6 +307,7 @@ pub(crate) fn read(path: &Path) -> io::Result<Vec<u8>> {
 }
 
 /// Reads a whole text file of the home.
+#[cfg(test)]
 pub(crate) fn read_to_string(path: &Path) -> io::Result<String> {
     if is_protected(path) {
         return String::from_utf8(read(path)?)
@@ -318,6 +319,7 @@ pub(crate) fn read_to_string(path: &Path) -> io::Result<String> {
 /// `std::fs::canonicalize` for a folder. In a protected home a link at the folder or above it
 /// fails the call, and the answer is the final path of the checked handle, so the job never opens
 /// the folder a second time by path.
+#[cfg(test)]
 pub(crate) fn canonicalize_dir(path: &Path) -> io::Result<PathBuf> {
     #[cfg(windows)]
     if let Some(target) = protected(path) {
@@ -332,6 +334,7 @@ pub(crate) fn canonicalize_dir(path: &Path) -> io::Result<PathBuf> {
 
 /// `path` with every `.` and `..` resolved by name alone. In a protected home the result is the
 /// path the names reach, because every operation there refuses a link on the way.
+#[cfg(test)]
 pub(crate) fn lexical(path: &Path) -> PathBuf {
     let mut resolved = PathBuf::new();
     for component in path.components() {

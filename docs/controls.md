@@ -1,23 +1,5 @@
 # Client controls
 
-The client reports the controls in this table only when the signed manifest lists them.
-
-| Control | Result | Device data | Limit |
-| --- | --- | --- | --- |
-| `managed_repos_outside` | Integer count | Matching repositories outside every `[managed_repos].folders` entry | A repository must have a remote that matches a signed pattern. A copy without a remote is not counted. |
-| `managed_repos_total` | Integer count | All matching repositories | A repository must have a remote that matches a signed pattern. |
-| Either repository control when no scan exists or the scan is older than 48 hours | `unknown` | No current scan result | The scheduled scan runs at most once per 24 hours from the last scan attempt, including a partial scan. |
-| Either repository control when `repo-scan.json` is corrupt | `unknown` | No usable stored scan | The claim continues and sends the other controls. |
-| Either repository control after a partial scan | `unknown` | The scan could not read one or more folders | The local scan file keeps the attempt time, partial flag, access status, and paths found. The report sends no partial counts because an unreadable folder could hide a matching repository. |
-| Either repository control after macOS denies folder access | `unknown` | Some folders could not be read | Grant Full Disk Access to the client binary. `check` prints the binary path and does not print denied folder paths. |
-
-The client scans the user's home at `join`, `check`, and at most once per 24 hours during a scheduled run. A scheduled scan waits 24 hours after every attempt, including a partial scan. The client does not scan when the signed manifest lists neither repository control, and it then removes any earlier `repo-scan.json`. The scan walks to depth 8 and does not follow symlinks. It skips generated output directories named `node_modules`, `target`, `bin`, and `obj` because they hold build output instead of user projects. It skips package and toolchain data at `~/.bun`, `~/.cache`, `~/.cargo`, `~/.rustup`, `~/.npm`, `~/.pnpm-store`, `~/.gradle`, `~/.m2`, `~/.nuget`, `~/.platformio`, `~/.oh-my-zsh`, `~/.vscode/extensions`, `~/.cursor/extensions`, `~/.android`, `~/.gem`, `~/.pyenv`, `~/.nvm`, `~/.sdkman`, and `~/go/pkg` to avoid scanning downloaded packages, SDKs, and tool data. It skips container and VM storage at `~/OrbStack`, `~/.orbstack`, `~/.docker`, and `~/.local/share/containers` because these folders hold container images or virtual machine data. It skips `~/Library`, `~/Pictures`, `~/Movies`, `~/Music`, and folders named `*.photoslibrary` to avoid scanning OS and media libraries. macOS may ask for permission to read these folders. It skips trash at `.Trash` and `~/.local/share/Trash`. A scan result becomes `unknown` when it is older than 48 hours.
-
-The client reads remote URLs from each repository's local Git configuration. It does not run Git. It counts SSH, HTTPS, and scp-style URLs when their host and path match a pattern in the signed manifest. SSH aliases use the first `HostName` from matching `Host` blocks in file order, including wildcard and negated patterns.
-
-The device stores the scan time, counts, outside paths, and all matching repository paths in `repo-scan.json` in the client home. A claim sends only the two integer counts. The `check` command prints outside paths. Setup proposals group all matching paths by their home folders.
-
-This scan cannot find a copy without a matching remote. A `url.*.insteadOf` rewrite in `~/.gitconfig` can hide a matching remote. A repository deeper than eight levels can be missed. The scanner does not read SSH `Include` files. An unreadable folder makes both repository counts `unknown`; the scan continues and records its partial status locally.
 ## Control contracts by platform
 
 The table defines the intended result for each registered value. `unknown` means the available evidence cannot establish a result. `n/a` is an explicit provider scope decision. Numeric values are integers. `null` is JSON null, not a string.
@@ -40,12 +22,6 @@ Disk scope is the startup data volume on macOS and Windows. Linux scope is mount
 
 | Value | OS | Results | Source | Result conditions |
 | --- | --- | --- | --- | --- |
-| `managed_repos_outside` | macos | `number`, `unknown` | Stored repository scan in `repo-scan.json`. | `number` counts matching repositories outside registered folders. `unknown` means no scan, stale data, corrupt data, or a partial scan. |
-| `managed_repos_outside` | linux | `number`, `unknown` | Stored repository scan in `repo-scan.json`. | `number` counts matching repositories outside registered folders. `unknown` means no scan, stale data, corrupt data, or a partial scan. |
-| `managed_repos_outside` | windows | `number`, `unknown` | Stored repository scan in `repo-scan.json`. | `number` counts matching repositories outside registered folders. `unknown` means no scan, stale data, corrupt data, or a partial scan. |
-| `managed_repos_total` | macos | `number`, `unknown` | Stored repository scan in `repo-scan.json`. | `number` counts all matching repositories. `unknown` means no scan, stale data, corrupt data, or a partial scan. |
-| `managed_repos_total` | linux | `number`, `unknown` | Stored repository scan in `repo-scan.json`. | `number` counts all matching repositories. `unknown` means no scan, stale data, corrupt data, or a partial scan. |
-| `managed_repos_total` | windows | `number`, `unknown` | Stored repository scan in `repo-scan.json`. | `number` counts all matching repositories. `unknown` means no scan, stale data, corrupt data, or a partial scan. |
 | `disk_encryption` | macos | `full`, `partial`, `none`, `unknown` | FileVault state and conversion state. [Apple volume encryption](https://support.apple.com/guide/security/volume-encryption-with-filevault-sec4c6dc1b6e/web). | `full` means FileVault protects the startup data volume. `partial` means a known incomplete conversion. `none` means FileVault protection is disabled. `unknown` means state or conversion is ambiguous. Here `none` does not assert plaintext on Apple silicon or T2. |
 | `disk_encryption` | linux | `full`, `partial`, `none`, `unknown` | Mount set, block ancestry, active encryption mappings. [lsblk](https://man7.org/linux/man-pages/man8/lsblk.8.html). | `full` means every in-scope backing path crosses active encryption. `partial` means a mixture. `none` means all such paths are known plain. `unknown` means incomplete topology or no identifiable root. |
 | `disk_encryption` | windows | `full`, `partial`, `none`, `unknown` | GetConversionStatus and GetProtectionStatus for the OS volume. [Win32_EncryptableVolume](https://learn.microsoft.com/en-us/windows/win32/secprov/win32-encryptablevolume), [protection status](https://learn.microsoft.com/en-us/windows/win32/secprov/getprotectionstatus-win32-encryptablevolume). | `full` requires full conversion and protection on. `partial` means incomplete conversion. `none` means fully decrypted, or encrypted with protection off (suspended protectors). The client reads the Shell value for the OS volume: an administrator reads 1 for protection on, 2 for no encryption, 5 for encrypted with protection off; a standard-user token reads 0, which is `unknown`. `unknown` means either documented query is unavailable or ambiguous. |

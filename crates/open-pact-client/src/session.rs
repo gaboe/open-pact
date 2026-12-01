@@ -10,7 +10,6 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Result, anyhow};
 
-use crate::device_config;
 use crate::device_key::DeviceKey;
 use crate::json_out::{self, Answers, Json};
 use crate::{
@@ -29,15 +28,12 @@ pub struct JoinChoices {
     pub no_wait: bool,
     /// Send claims automatically, as the signed manifest allows.
     pub auto_send: bool,
-    /// Folders that hold the owner's repositories, for the manifest's repository checks. This is
-    /// the whole list the owner approved: it replaces the folders the device holds already.
-    pub folders: Vec<PathBuf>,
     /// The manifest the owner read (`JoinPreview::manifest_hash`). When the company publishes
     /// another one before the owner signs, the join refuses and signs nothing. `None` signs
     /// whatever the gateway publishes.
     pub manifest_hash: Option<open_pact_core::ManifestHash>,
-    /// What the owner approved of the steps that come after IT approves the device (the job, the
-    /// folders and the first claim). A fresh join saves the list it signed. A join that resumes an
+    /// What the owner approved of the steps that come after IT approves the device (the job and
+    /// the first claim). A fresh join saves the list it signed. A join that resumes an
     /// older record without that list ends with [`crate::ApprovalNeeded`], which carries the list
     /// to show. Pass that list back here: the join does it only while it is still the list that
     /// the device would do now, and else ends with [`crate::PlanChanged`] and the new list.
@@ -125,9 +121,7 @@ impl Session {
         let preview = PreviewChoices {
             software_key: choices.software_key,
             auto_send: choices.auto_send,
-            folders: join_folders(choices.folders.clone())?,
             no_wait: choices.no_wait,
-            answered: false,
             unattended: false,
         };
         let (preview, _) = json_out::scope(
@@ -140,8 +134,6 @@ impl Session {
 
     /// Joins with the owner's answers given up front. `on_step` hears each wizard step. When
     /// `cancel` completes, the join ends at once with [`Cancelled`], with or without `no_wait`.
-    /// A repository scan that already runs on a blocking thread keeps that thread until its read
-    /// returns.
     pub async fn join(
         &self,
         invitation: &str,
@@ -175,17 +167,11 @@ impl Session {
             software_key,
             no_wait,
             auto_send,
-            folders,
             manifest_hash,
             approved,
         } = choices;
-        // The CLI normalizes its folders before the join starts. So does a session, so that the
-        // folder API finds the same paths again.
-        let folders = join_folders(folders)?;
         let answers = Answers {
             auto_send,
-            folders,
-            exact_folders: true,
             manifest: manifest_hash,
             approved: approved.map_or(json_out::Approval::No, json_out::Approval::Shown),
             first_send: None,
@@ -306,24 +292,6 @@ impl Session {
         crate::schedule::recorded_executable(&self.home)
     }
 
-    /// The folders that hold the owner's repositories.
-    pub fn folders(&self) -> Result<Vec<PathBuf>> {
-        crate::folders_list(&self.home)
-    }
-
-    /// Adds a folder. Gives `false` when it was listed already.
-    pub async fn add_folder(&self, path: &Path) -> Result<bool> {
-        let _lock = home_lock::writer(&self.home.0).await?;
-        Ok(crate::folder_add(&self.home, path).await?.1)
-    }
-
-    /// Removes a folder. Fails when it is not listed.
-    pub async fn remove_folder(&self, path: &Path) -> Result<()> {
-        let _lock = home_lock::writer(&self.home.0).await?;
-        crate::folder_remove(&self.home, path).await?;
-        Ok(())
-    }
-
     /// Runs `flow` until it ends. When `cancel` completes first, the flow is dropped where it
     /// waits, and the call ends with [`Cancelled`]. The flow gets no interrupt of its own, so this
     /// holds for a join with `no_wait` too.
@@ -347,23 +315,6 @@ impl Session {
     }
 }
 
-/// The folders of a join, as a join takes them: normalized as the CLI normalizes its `--folder`
-/// choices. An app shows these paths and passes the same ones, so the list that the owner approves
-/// is the list that runs.
-pub fn normalize_folders(folders: &[PathBuf]) -> Result<Vec<PathBuf>> {
-    join_folders(folders.to_vec())
-}
-
-/// The folders of a join, normalized as the CLI normalizes its `--folder` choices: a `~` path
-/// expands to the owner's home, a relative path becomes absolute, and an empty path fails.
-fn join_folders(folders: Vec<PathBuf>) -> Result<Vec<PathBuf>> {
-    let user_home = crate::user_profile();
-    folders
-        .iter()
-        .map(|folder| device_config::absolute_folder(folder, user_home.as_deref()))
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -385,17 +336,6 @@ mod tests {
         assert_eq!(
             session.job_executable().unwrap(),
             Some(PathBuf::from("/fictional/brew/bin/open-pact-client"))
-        );
-    }
-
-    #[test]
-    fn join_folders_are_absolute_like_the_cli_saves_them() {
-        let folders = join_folders(vec![PathBuf::from("work")]).unwrap();
-        assert_eq!(folders, vec![std::path::absolute("work").unwrap()]);
-        let home = crate::user_profile().expect("the test runs with a home");
-        assert_eq!(
-            join_folders(vec![PathBuf::from("~/work")]).unwrap(),
-            vec![home.join("work")]
         );
     }
 }

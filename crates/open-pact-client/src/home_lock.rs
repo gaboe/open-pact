@@ -165,7 +165,7 @@ pub(crate) async fn writer(home: &Path) -> Result<HomeLock> {
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
             Err(TryLockError::WouldBlock) => bail!(
-                "Another open-pact command (join, check, accept, folders, schedule or the job) has held this home for {} s. Nothing was changed. Run the command again when it is over.",
+                "Another open-pact command (join, check, accept, schedule or the job) has held this home for {} s. Nothing was changed. Run the command again when it is over.",
                 WAIT_MS.load(Ordering::Relaxed) / 1000
             ),
             Err(TryLockError::Error(error)) => return Err(error.into()),
@@ -180,7 +180,7 @@ pub(crate) fn exclusive(home: &Path) -> Result<HomeLock> {
     match file.try_lock() {
         Ok(()) => Ok(HomeLock(file)),
         Err(TryLockError::WouldBlock) => bail!(
-            "Another open-pact command (join, check, accept, folders, schedule or the job) is running for this home. Nothing was removed. Run uninstall again when it is over."
+            "Another open-pact command (join, check, accept, schedule or the job) is running for this home. Nothing was removed. Run uninstall again when it is over."
         ),
         Err(TryLockError::Error(error)) => Err(error.into()),
     }
@@ -234,6 +234,7 @@ pub(crate) async fn scoped<F: Future>(lease: Arc<Lease>, future: F) -> F::Output
 }
 
 /// Whether this task holds the home lock now. A task without a lease never does.
+#[cfg(test)]
 pub(crate) fn is_held() -> bool {
     LEASE
         .try_with(|lease| lease.held().is_some())

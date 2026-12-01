@@ -62,9 +62,6 @@ enum Command {
         /// Print one JSON line per wizard step event. Needs --yes; nothing is asked
         #[arg(long, requires = "yes")]
         json: bool,
-        /// A folder that holds your repositories, for the manifest's repository checks. Repeatable
-        #[arg(long = "folder")]
-        folders: Vec<PathBuf>,
         /// Send claims automatically (on) or not (off), as the manifest allows [default: on]
         #[arg(long, value_enum)]
         auto_send: Option<Toggle>,
@@ -93,11 +90,6 @@ enum Command {
         /// Print what accepting would change, as JSON, and stop. Signs nothing, writes no file
         #[arg(long, conflicts_with = "yes")]
         preview: bool,
-    },
-    /// Choose the folders that hold your repositories, for the manifest's repository checks
-    Folders {
-        #[command(subcommand)]
-        command: FoldersCommand,
     },
     /// Show the manifest this device signed, or check a manifest draft
     Manifest {
@@ -137,16 +129,6 @@ enum Command {
 enum Toggle {
     On,
     Off,
-}
-
-#[derive(Subcommand)]
-enum FoldersCommand {
-    /// Show the folders
-    List,
-    /// Add a folder that holds repositories. `~` is your home folder
-    Add { path: PathBuf },
-    /// Remove a folder
-    Remove { path: PathBuf },
 }
 
 #[derive(Subcommand)]
@@ -201,7 +183,7 @@ enum ScheduleCommand {
         /// Show what would change and change nothing
         #[arg(long)]
         dry_run: bool,
-        /// Windows only: the profile whose repositories a SYSTEM job reads. Needs --system
+        /// Windows only: the profile whose `~` paths a SYSTEM job reads. Needs --system
         #[arg(long, hide = !cfg!(windows), requires = "system")]
         user_home: Option<PathBuf>,
     },
@@ -217,7 +199,7 @@ enum ScheduleCommand {
     Run {
         #[arg(long)]
         system: bool,
-        /// The profile whose repositories and `~` paths count, when the job does not run as that user
+        /// The profile whose `~` paths count, when the job does not run as that user
         #[arg(long)]
         user_home: Option<PathBuf>,
     },
@@ -245,7 +227,6 @@ impl From<Command> for client::Command {
                 no_wait,
                 preview,
                 json,
-                folders,
                 auto_send,
                 confirm_first_send,
             } => client::Command::Join {
@@ -255,7 +236,6 @@ impl From<Command> for client::Command {
                 no_wait,
                 preview,
                 json,
-                folders,
                 auto_send: auto_send.map(|toggle| match toggle {
                     Toggle::On => client::Toggle::On,
                     Toggle::Off => client::Toggle::Off,
@@ -272,13 +252,6 @@ impl From<Command> for client::Command {
                 json,
             },
             Command::Accept { yes, preview } => client::Command::Accept { yes, preview },
-            Command::Folders { command } => client::Command::Folders {
-                command: match command {
-                    FoldersCommand::List => client::FoldersCommand::List,
-                    FoldersCommand::Add { path } => client::FoldersCommand::Add { path },
-                    FoldersCommand::Remove { path } => client::FoldersCommand::Remove { path },
-                },
-            },
             Command::Manifest { command } => client::Command::Manifest {
                 command: match command {
                     ManifestCommand::Show => client::ManifestCommand::Show,
@@ -380,7 +353,7 @@ fn main() -> ExitCode {
                 .build()
                 .expect("build the CLI runtime");
             let code = runtime.block_on(cli_main());
-            // A blocking task, such as a repository scan that waits on a FIFO, cannot be stopped.
+            // A blocking task, such as a read that waits on a FIFO, cannot be stopped.
             // Dropping the runtime would wait for it, so the command ends without waiting.
             runtime.shutdown_background();
             code
@@ -489,25 +462,10 @@ mod tests {
             "preview needs the invitation"
         );
         assert!(parse(&["join", "--preview", "--yes", "opi1:x"]).is_err());
-        assert!(
-            parse(&[
-                "join",
-                "--json",
-                "--yes",
-                "--folder",
-                "/a",
-                "--auto-send",
-                "on"
-            ])
-            .is_ok()
-        );
+        assert!(parse(&["join", "--json", "--yes", "--auto-send", "on"]).is_ok());
         assert!(
             parse(&["join", "--json"]).is_err(),
             "--json asks nothing, so it needs --yes"
-        );
-        assert!(
-            parse(&["join", "--yes", "--folder", "/a"]).is_ok(),
-            "the terminal join takes the same answers as the JSON join"
         );
         assert!(parse(&["join", "--yes", "--auto-send", "off"]).is_ok());
         let hash = format!("sha256:{}", "ab".repeat(32));
@@ -558,7 +516,6 @@ mod tests {
             &["schedule", "status"],
             &["schedule", "on", "--dry-run"],
             &["schedule", "off", "--dry-run"],
-            &["folders", "list"],
             &["log", "head"],
             &["log", "show"],
             &["uninstall", "--dry-run"],
@@ -576,7 +533,6 @@ mod tests {
             &["accept"],
             &["schedule", "run"],
             &["schedule", "on"],
-            &["folders", "add", "fictional"],
             &["log", "prove"],
         ] {
             assert!(
@@ -643,9 +599,6 @@ mod schedule {
                 vec!["client", "schedule", "on", "--dry-run"],
                 vec!["client", "schedule", "off"],
                 vec!["client", "schedule", "status"],
-                vec!["client", "folders", "list"],
-                vec!["client", "folders", "add", "~/work"],
-                vec!["client", "folders", "remove", "~/work"],
             ] {
                 assert!(Cli::try_parse_from(args).is_ok());
             }

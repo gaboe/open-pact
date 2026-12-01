@@ -5,7 +5,6 @@
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::io::Write;
-use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
 
@@ -27,10 +26,6 @@ const TITLES: [&str; 6] = [
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Answers {
     pub(crate) auto_send: bool,
-    pub(crate) folders: Vec<PathBuf>,
-    /// `folders` is the whole list the owner approved: it replaces the folders the device
-    /// holds already. An app that shows the list and lets the owner edit it sets this.
-    pub(crate) exact_folders: bool,
     /// The manifest the owner read. A join refuses to sign another one.
     pub(crate) manifest: Option<open_pact_core::ManifestHash>,
     /// What the caller approved of the steps after the enrolment. Without it, a resumed join that
@@ -48,8 +43,7 @@ pub(crate) enum Approval {
     /// Not at all: a join without a saved approval asks first.
     #[default]
     No,
-    /// By its own flags: `--auto-send` is the owner's explicit answer for sending, and the
-    /// folders it names are the folders it approves.
+    /// By its own flags: `--auto-send` is the owner's explicit answer for sending.
     Flags,
     /// By the list that an app showed: step 5 does it only when it is still the list that the
     /// device would do now, else it asks again with `PlanChanged`.

@@ -89,12 +89,11 @@ enum Operation {
     Open,
     Install(bool),
     Preview(String),
-    /// The invitation the owner reviewed (empty to resume), the folders the owner approved, the
-    /// manifest they read, and the approved steps that follow the enrolment (a resume of an older
-    /// record, or the Approve screen).
+    /// The invitation the owner reviewed (empty to resume), the manifest they read, and the
+    /// approved steps that follow the enrolment (a resume of an older record, or the Approve
+    /// screen).
     Join(
         String,
-        Vec<PathBuf>,
         Option<open_pact_core::ManifestHash>,
         Option<ApprovedSetup>,
     ),
@@ -148,27 +147,6 @@ enum Outcome {
     /// The steps after the enrolment need the owner's approval first: the list to show, with the
     /// settings it was made from. A list that changed after it was shown comes back the same way.
     ApprovalNeeded(ApprovedSetup),
-}
-
-/// The join action as the folder boxes say it: the scan line lists the folders typed now.
-fn with_folders(
-    action: &open_pact_client::JoinAction,
-    folders: &[PathBuf],
-) -> open_pact_client::JoinAction {
-    use open_pact_client::JoinAction;
-    match action {
-        JoinAction::ScanFolders { .. } => JoinAction::ScanFolders {
-            folders: folders.to_vec(),
-        },
-        JoinAction::Deferred { command, actions } => JoinAction::Deferred {
-            command: command.clone(),
-            actions: actions
-                .iter()
-                .map(|inner| with_folders(inner, folders))
-                .collect(),
-        },
-        other => other.clone(),
-    }
 }
 
 /// Does the list the owner approved: the client library's steps, which remove only what this
@@ -426,7 +404,6 @@ struct AppView {
     /// The invitation of the last join link that filled the input. A restart as administrator
     /// hands the link on, while the input still holds this text.
     link: Option<String>,
-    folders: Vec<Entity<InputState>>,
     also_terminal: bool,
     busy: bool,
     /// The number of the operation in flight, or the last one. Each operation's progress loop
@@ -489,7 +466,6 @@ impl AppView {
             screen,
             invitation: cx.new(|cx| InputState::new(window, cx).placeholder("opi1:…")),
             link: None,
-            folders: Vec::new(),
             also_terminal: true,
             busy: false,
             operation: 0,
@@ -575,7 +551,7 @@ impl AppView {
                     preview_of(&engine::session(&installed)?, &invitation).await
                 })
             }
-            Operation::Join(invitation, folders, manifest_hash, approved) => engine.call(
+            Operation::Join(invitation, manifest_hash, approved) => engine.call(
                 if invitation.is_empty() {
                     "Resume join"
                 } else {
@@ -584,20 +560,12 @@ impl AppView {
                 Outcome::summary,
                 async move {
                     let session = engine::session(&installed)?;
-                    // A resume keeps the folders of the device. Else the list that the Review
-                    // screen showed is the whole list the owner approved.
-                    let folders = if invitation.is_empty() && folders.is_empty() {
-                        session.folders().map_err(|e| format!("{e:#}"))?
-                    } else {
-                        folders
-                    };
                     let choices = JoinChoices {
                         software_key: false,
                         no_wait: false,
                         // The owner approved the list, with its job, when they signed. A list that
                         // was approved on the Approve screen carries its own choice.
                         auto_send: approved.as_ref().is_none_or(|approved| approved.auto_send),
-                        folders,
                         // The join signs the manifest the owner read, or nothing.
                         manifest_hash,
                         // A join that holds no saved list asks for approval first. The command does
@@ -817,13 +785,12 @@ impl AppView {
                 let warning = opened.warning.clone();
                 self.adopt(opened);
                 if resume.is_some() {
-                    self.run(Operation::Join(String::new(), Vec::new(), None, None), cx);
+                    self.run(Operation::Join(String::new(), None, None), cx);
                     // Starting an operation clears the error; the warning of the open stays.
                     self.error = self.error.take().or(warning.map(Notice::Text));
                 }
             }
             Ok(Outcome::Preview(preview, invitation)) => {
-                self.folders.clear();
                 self.screen = Screen::Review(Arc::new(preview), invitation);
             }
             Ok(Outcome::Status(status)) => self.show_status(status),
@@ -934,7 +901,6 @@ impl AppView {
                 self.invitation
                     .update(cx, |input, cx| input.set_value(opi1.clone(), window, cx));
                 self.link = Some(opi1.clone());
-                self.folders.clear();
                 self.run(Operation::Preview(opi1), cx);
                 LinkStep::Used
             }
@@ -1078,7 +1044,7 @@ impl AppView {
         self.button(id, text, operation, true, cx)
     }
 
-    fn content(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+    fn content(&mut self, cx: &mut Context<Self>) -> Div {
         let w = self.lang.words();
         match self.screen.clone() {
             Screen::Install => {
@@ -1126,9 +1092,6 @@ impl AppView {
                 .child(div().text_color(rgb(INK_2)).child(w.link.unreadable_body))
                 .child(actions().child(self.action("check-again", w.link.check_again, |_, _| Operation::Status, cx))),
             Screen::Review(preview, reviewed) => {
-                if self.folders.is_empty() {
-                    self.folders = preview.folders.iter().map(|folder| cx.new(|cx| InputState::new(window, cx).default_value(folder.to_string_lossy().into_owned()))).collect();
-                }
                 let matches = preview.company.matches_invitation;
                 let key_color = rgb(if matches { 0x2e7d4f } else { BAD });
                 let shown = if self.all_controls { usize::MAX } else { 5 };
@@ -1139,7 +1102,7 @@ impl AppView {
                 if preview.controls.len() > 5 && !self.all_controls {
                     checks = checks.child(row(note(format!("and {} more", preview.controls.len() - 5)), ghost("show-all", "Show all").on_click(cx.listener(|this, _, _, cx| { this.all_controls = true; cx.notify(); }))));
                 }
-                let mut view = column().gap(px(14.)).child(title(format!("{} asks to check this device", preview.company.name)))
+                let view = column().gap(px(14.)).child(title(format!("{} asks to check this device", preview.company.name)))
                     .child(note((w.link.gateway)(&runner::link::gateway_host(&preview.gateway).unwrap_or_else(|| w.link.unreadable_address.to_owned()))))
                     .child(div().flex().flex_wrap().items_center().gap_2().text_size(px(13.)).text_color(key_color)
                         .child(div().font_weight(FontWeight::BOLD).child(if matches { "✓" } else { "!" }))
@@ -1148,12 +1111,7 @@ impl AppView {
                         .child(if matches { "matches your invitation" } else { "does not match your invitation" }))
                     .child(checks)
                     .child(note(format!("Sent to the company: {}.", preview.disclosed_metadata.join(", "))));
-                if !self.folders.is_empty() {
-                    view = view.child(column().gap_1p5().child(label("Folders to scan")).children(self.folders.iter().map(Input::new)));
-                }
-                // The scan line shows the folders as they are in the boxes now, which is what signing sends.
-                let typed = typed_folders(&self.folders.iter().map(|p| p.read(cx).value().to_string()).collect::<Vec<_>>());
-                let lines: Vec<String> = preview.plan.iter().map(|action| with_folders(action, &typed).to_string()).collect();
+                let lines: Vec<String> = preview.plan.iter().map(ToString::to_string).collect();
                 let manifest = preview.manifest_hash.clone();
                 view.child(plan_list(w.setup.plan_heading, lines))
                     .child(note(match &preview.schedule {
@@ -1162,7 +1120,7 @@ impl AppView {
                     }))
                     .child(actions()
                         .child(Button::new("cancel").label("Cancel").disabled(self.busy).on_click(cx.listener(|this, _, _, cx| { this.screen = Screen::Invitation; cx.notify(); })))
-                        .child(self.action("join", "Sign and join", move |this, cx| Operation::Join(reviewed.clone(), typed_folders(&this.folders.iter().map(|p| p.read(cx).value().to_string()).collect::<Vec<_>>()), Some(manifest.clone()), None), cx).disabled(self.busy || !matches)))
+                        .child(self.action("join", "Sign and join", move |_, _| Operation::Join(reviewed.clone(), Some(manifest.clone()), None), cx).disabled(self.busy || !matches)))
             }
             Screen::NeedsAdmin => column().gap(px(14.))
                 .child(title("Administrator rights are needed"))
@@ -1306,7 +1264,7 @@ impl AppView {
                     .child(self.button("approve-later", w.setup.approve_later, |_, _| Operation::Status, false, cx))
                     // The button sends the list that this screen shows, not a plain yes: the join
                     // does it only while the device would still do the same.
-                    .child(self.action("approve-rest", w.setup.approve_run, move |_, _| Operation::Join(String::new(), approved.folders.clone(), None, Some(approved.clone())), cx))),
+                    .child(self.action("approve-rest", w.setup.approve_run, move |_, _| Operation::Join(String::new(), None, Some(approved.clone())), cx))),
             Screen::Changed(changes) => {
                 let mut list = table();
                 for change in &changes.changes {
@@ -1656,27 +1614,14 @@ async fn preview_of(session: &Session, invitation: &str) -> Result<Outcome, Stri
         .map_err(|e| format!("{e:#}"))
 }
 
-/// The folders in the boxes, trimmed and normalized as a join takes them. The Review screen shows
-/// these paths and the join gets the same ones, so the list that the owner approves is the list
-/// that runs.
-fn typed_folders(boxes: &[String]) -> Vec<PathBuf> {
-    let trimmed: Vec<PathBuf> = boxes
-        .iter()
-        .map(|text| text.trim())
-        .filter(|text| !text.is_empty())
-        .map(PathBuf::from)
-        .collect();
-    open_pact_client::normalize_folders(&trimmed).unwrap_or(trimmed)
-}
-
 async fn status_of(session: &Session) -> Result<Report, String> {
     session.status(true).await.map_err(|e| format!("{e:#}"))
 }
 
 impl Render for AppView {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let w = self.lang.words();
-        let content = self.content(window, cx);
+        let content = self.content(cx);
         let entity = cx.entity();
         let switch = language_switch(self.lang, move |lang, _, cx| {
             entity.update(cx, |view, cx| view.set_language(lang, cx));
@@ -2025,10 +1970,8 @@ fn snapshots(output: PathBuf) {
             "client-i-approve",
             Screen::Approve(ApprovedSetup {
                 auto_send: true,
-                folders: vec![PathBuf::from("/Users/example/Documents")],
                 steps: vec![
                     "Turn on automatic sending: a job that runs as you".into(),
-                    "Scan ~/Documents for repositories".into(),
                     "Send the first claim".into(),
                 ],
                 identity: open_pact_client::SetupIdentity {
@@ -2041,10 +1984,8 @@ fn snapshots(output: PathBuf) {
             "client-i-approve-cs",
             Screen::Approve(ApprovedSetup {
                 auto_send: true,
-                folders: vec![PathBuf::from("/Users/example/Documents")],
                 steps: vec![
                     "Turn on automatic sending: a job that runs as you".into(),
-                    "Scan ~/Documents for repositories".into(),
                     "Send the first claim".into(),
                 ],
                 identity: open_pact_client::SetupIdentity {
@@ -2163,7 +2104,7 @@ mod tests {
     use super::{
         Enrolment, IncomingStep, LinkDecision, LinkNotice, Notice, Outcome, Reason, Removed,
         Screen, Unreadable, after_failed_removal, failed_join, incoming_step, join_failure,
-        link_decision, link_waits, remove_everything, removed_title, typed_folders,
+        link_decision, link_waits, remove_everything, removed_title,
     };
     #[cfg(feature = "snapshot")]
     use runner::lang::Lang;
@@ -2473,14 +2414,12 @@ mod tests {
         let needed = anyhow::Error::new(open_pact_client::ApprovalNeeded {
             steps: vec!["Turn on automatic sending".into()],
             auto_send: true,
-            folders: vec![PathBuf::from("/fictional/one")],
             identity: identity.clone(),
         })
         .context("join");
         match join_failure(&needed, "opi1:fictional") {
             Ok(Outcome::ApprovalNeeded(approved)) => {
                 assert_eq!(approved.steps, ["Turn on automatic sending"]);
-                assert_eq!(approved.folders, [PathBuf::from("/fictional/one")]);
                 assert!(approved.auto_send);
                 // The confirmation carries what the steps are for: the button sends it back whole.
                 assert_eq!(approved.identity, identity);
@@ -2491,7 +2430,6 @@ mod tests {
         let changed = anyhow::Error::new(open_pact_client::PlanChanged {
             steps: vec!["Stop the job that runs now".into()],
             auto_send: false,
-            folders: Vec::new(),
             identity,
         });
         match join_failure(&changed, "opi1:fictional") {
@@ -2513,24 +2451,6 @@ mod tests {
             }
             _ => panic!("a new review follows"),
         }
-    }
-
-    #[test]
-    fn the_review_shows_and_runs_the_same_trimmed_paths() {
-        // An absolute path on every system, with no dependence on TMPDIR or TEMP.
-        #[cfg(not(windows))]
-        let typed = std::path::PathBuf::from("/fictional/one");
-        #[cfg(windows)]
-        let typed = std::path::PathBuf::from(r"C:\fictional\one");
-        let boxes = vec![
-            format!("  {}  ", typed.display()),
-            "   ".to_owned(),
-            String::new(),
-        ];
-        assert_eq!(typed_folders(&boxes), [typed]);
-        let relative = typed_folders(&["fictional/two".to_owned()]);
-        assert!(relative[0].is_absolute(), "{relative:?}");
-        assert!(typed_folders(&[]).is_empty());
     }
 
     /// Runs a future that needs no reactor: the removal waits for nothing but the disk.

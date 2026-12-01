@@ -61,10 +61,6 @@ fn the_groups_hold_the_checks_the_task_names() {
         (Group::LostDevice, vec!["remote_wipe"]),
         (Group::Account, vec!["work_account"]),
         (Group::Uptime, vec!["uptime_days"]),
-        (
-            Group::Repositories,
-            vec!["managed_repos_outside", "managed_repos_total"],
-        ),
     ];
     let mut named = 0;
     for (group, ids) in &expected {

@@ -47,6 +47,7 @@ const KNOWN_FILES: &[&str] = &[
     "claim.lock",
     "device-key.lock",
     "legacy-notice.json",
+    // An older client wrote repo-scan.json and its temp file, so uninstall still removes them.
     "repo-scan.json",
     device_config::FILE,
     schedule::APPLIED,

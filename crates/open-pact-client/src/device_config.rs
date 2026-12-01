@@ -1,14 +1,11 @@
-use std::path::{Path, PathBuf};
-
 use crate::Home;
-use anyhow::{Context, Result, bail};
+use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
 /// The owner's own choices, kept by the client. The owner changes them through the wizard and the
-/// `schedule` and `folders` commands, never by editing the file.
+/// `schedule` command, never by editing the file.
 pub(crate) const FILE: &str = "device.json";
-/// The settings file of an earlier client. It is read only to explain where its values went and to
-/// offer its repository folders.
+/// The settings file of an earlier client. It is read only to explain where its values went.
 pub(crate) const LEGACY_FILE: &str = "open-pact.toml";
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -57,9 +54,10 @@ pub(crate) struct DeviceConfig {
     /// Windows only: who runs the scheduled job.
     #[serde(default)]
     pub(crate) run_as: RunAs,
-    /// Absolute folders that hold the owner's managed repositories.
-    #[serde(default)]
-    pub(crate) folders: Vec<PathBuf>,
+    /// Older clients wrote the repository folders here. This client accepts the key, ignores its
+    /// value and never writes it.
+    #[serde(default, rename = "folders", skip_serializing)]
+    pub(crate) _legacy_folders: serde::de::IgnoredAny,
     /// The owner went through wizard step 5, so `join` does not ask again. A file that an import
     /// or a command created leaves it false.
     #[serde(default)]
@@ -93,7 +91,9 @@ pub(crate) struct JoinApproval {
     pub(crate) manifest: Option<open_pact_core::ManifestHash>,
     pub(crate) auto_send: bool,
     pub(crate) run_as: RunAs,
-    pub(crate) folders: Vec<PathBuf>,
+    /// Older clients wrote the folders of the approved list here. Ignored and never written again.
+    #[serde(default, rename = "folders", skip_serializing)]
+    pub(crate) _legacy_folders: serde::de::IgnoredAny,
     /// The job that the list stops, because sending is off: the registration that the OS had when
     /// the owner approved. Step 5 stops it only while it is registered the same way, and a job
     /// that the list did not name asks again.
@@ -157,37 +157,24 @@ impl DeviceConfig {
         Ok(home.read_json(FILE)?.unwrap_or_default())
     }
 
-    /// `load`, and on the first read of a home without `device.json` it carries over what an
-    /// earlier client kept: the repository folders in `open-pact.toml` (the owner's own choice)
-    /// and a SYSTEM job on Windows. `persist` saves the result; a preview leaves the home alone.
-    pub(crate) fn load_or_migrate(
-        home: &Home,
-        user_home: Option<&Path>,
-        persist: bool,
-    ) -> Result<Self> {
-        Self::migrate(home, user_home, persist, cfg!(windows))
+    /// `load`, and on the first read of a home without `device.json` it carries over a SYSTEM job
+    /// that an earlier client installed on Windows. `persist` saves the result; a preview leaves the
+    /// home alone.
+    pub(crate) fn load_or_migrate(home: &Home, persist: bool) -> Result<Self> {
+        Self::migrate(home, persist, cfg!(windows))
     }
 
-    fn migrate(
-        home: &Home,
-        user_home: Option<&Path>,
-        persist: bool,
-        windows: bool,
-    ) -> Result<Self> {
+    fn migrate(home: &Home, persist: bool, windows: bool) -> Result<Self> {
         if let Some(config) = home.read_json(FILE)? {
             return Ok(config);
         }
-        let profile = crate::user_profile();
-        let folders = legacy_folders(home, user_home.or(profile.as_deref()));
-        let system = windows && installed_system_job(home);
-        let mut config = Self::default();
-        if folders.is_empty() && !system {
-            return Ok(config);
+        if !(windows && installed_system_job(home)) {
+            return Ok(Self::default());
         }
-        config.folders = folders;
-        if system {
-            config.run_as = RunAs::System;
-        }
+        let config = Self {
+            run_as: RunAs::System,
+            ..Self::default()
+        };
         if persist {
             config.save(home)?;
         }
@@ -198,35 +185,6 @@ impl DeviceConfig {
         home.write(FILE, &serde_json::to_vec_pretty(self)?)?;
         Ok(())
     }
-
-    /// Adds a folder. Returns `false` when it was already listed.
-    pub(crate) fn add_folder(&mut self, folder: PathBuf) -> bool {
-        if self.folders.contains(&folder) {
-            return false;
-        }
-        self.folders.push(folder);
-        true
-    }
-
-    /// Removes a folder. Returns `false` when it was not listed.
-    pub(crate) fn remove_folder(&mut self, folder: &Path) -> bool {
-        let before = self.folders.len();
-        self.folders.retain(|listed| listed != folder);
-        self.folders.len() != before
-    }
-}
-
-/// Turns what the owner typed into an absolute folder: `~` is the owner's home and a relative path
-/// starts at the current directory.
-pub(crate) fn absolute_folder(raw: &Path, user_home: Option<&Path>) -> Result<PathBuf> {
-    if raw == Path::new("~") || raw.starts_with("~/") {
-        let home = user_home.context("cannot expand ~ without a user home")?;
-        return Ok(home.join(raw.strip_prefix("~").expect("checked prefix")));
-    }
-    if raw.as_os_str().is_empty() {
-        bail!("a folder must not be empty");
-    }
-    std::path::absolute(raw).with_context(|| format!("make {} absolute", raw.display()))
 }
 
 fn legacy_value(home: &Home) -> Option<toml::Value> {
@@ -315,17 +273,6 @@ fn legacy_notice_with(
                 .into(),
         );
     }
-    if has("managed_repos", "folders") {
-        lines.push(if config.folders.is_empty() {
-            format!(
-                "  [managed_repos] folders: run `{command} folders add <path>` for each; the setup wizard offers to import them"
-            )
-        } else {
-            format!(
-                "  [managed_repos] folders: imported into {FILE} because they were your choice; `{command} folders list` shows them and `{command} folders remove <path>` drops one"
-            )
-        });
-    }
     if config.run_as == RunAs::System {
         lines.push(format!(
             "  An installed SYSTEM job was found. A SYSTEM job runs the machine client only, and this client does not change an older task. From an elevated PowerShell prompt run:\n    {}",
@@ -342,108 +289,23 @@ fn legacy_notice_with(
     Some(lines.join("\n"))
 }
 
-/// The repository folders of an earlier `open-pact.toml`, as absolute paths.
-pub(crate) fn legacy_folders(home: &Home, user_home: Option<&Path>) -> Vec<PathBuf> {
-    let Some(value) = legacy_value(home) else {
-        return Vec::new();
-    };
-    value
-        .get("managed_repos")
-        .and_then(|table| table.get("folders"))
-        .and_then(toml::Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(toml::Value::as_str)
-        .filter_map(|folder| absolute_folder(Path::new(folder), user_home).ok())
-        .collect()
-}
-
-pub(crate) fn managed_repo_summary(scan: &crate::checks::repos::RepoScan, home: &Path) -> String {
-    let mut output = String::new();
-    match &scan.managed_paths {
-        Some(paths) if paths.is_empty() => output.push_str("  No managed repositories found.\n"),
-        Some(paths) => {
-            output.push_str(&format!(
-                "  Found {} managed repositories:\n",
-                scan.managed_repos_total
-            ));
-            for (path, count) in crate::checks::repos::managed_repo_groups(paths, home) {
-                output.push_str(&format!("    {} ({count})\n", safe_comment_text(&path)));
-            }
-        }
-        None => output.push_str("  Managed repository locations are unavailable.\n"),
-    }
-    if scan.partial {
-        output.push_str("  Managed repository scan was partial; results may be incomplete.\n");
-    }
-    output
-}
-
-/// The folders that hold the managed repositories a scan found. A folder whose name needs escaping
-/// is left out, so it never reaches a prompt as something the owner did not type.
-pub(crate) fn suggested_folders(
-    scan: &crate::checks::repos::RepoScan,
-    user_home: &Path,
-) -> Vec<PathBuf> {
-    let Some(paths) = &scan.managed_paths else {
-        return Vec::new();
-    };
-    crate::checks::repos::managed_repo_groups(paths, user_home)
-        .into_iter()
-        .filter_map(|(group, _)| {
-            let folder = match group.strip_prefix("~/") {
-                Some(rest) => user_home.join(rest),
-                None => user_home.to_path_buf(),
-            };
-            (safe_comment_text(&folder.display().to_string()) == folder.display().to_string())
-                .then_some(folder)
-        })
-        .collect()
-}
-
-pub(crate) fn safe_comment_text(text: &str) -> String {
-    text.chars()
-        .map(|character| {
-            if character.is_control() {
-                character.escape_default().to_string()
-            } else {
-                character.to_string()
-            }
-        })
-        .collect()
-}
-
 pub(crate) fn print_table(
     manifest: &open_pact_core::Manifest,
     os: open_pact_core::Os,
-    config: Option<&DeviceConfig>,
     results: &std::collections::BTreeMap<String, open_pact_core::ControlValue>,
 ) {
-    println!("control | manifest requirement | device setting | result");
+    println!("control | manifest requirement | result");
     for control in &manifest.body().controls {
         let requirement = control
             .required
             .get(&os)
             .map(ToString::to_string)
             .unwrap_or_else(|| "report only".into());
-        let setting = if matches!(
-            control.id.as_str(),
-            "managed_repos_outside" | "managed_repos_total"
-        ) {
-            config
-                .map(|config| format!("folders = {:?}", config.folders))
-                .unwrap_or_else(|| "-".into())
-        } else {
-            "-".into()
-        };
         let result = results
             .get(&control.id)
             .map(ToString::to_string)
             .unwrap_or_else(|| "-".into());
-        println!("{} | {requirement} | {setting} | {result}", control.id);
-    }
-    if let Some(config) = config.filter(|config| !config.folders.is_empty()) {
-        println!("repository folders = {:?}", config.folders);
+        println!("{} | {requirement} | {result}", control.id);
     }
 }
 
@@ -489,17 +351,13 @@ mod tests {
     #[test]
     fn choices_survive_a_save_and_load() {
         let (_dir, home) = home();
-        let mut config = DeviceConfig {
+        let config = DeviceConfig {
             auto_send: true,
             run_as: RunAs::System,
             ..DeviceConfig::default()
         };
-        assert!(config.add_folder(PathBuf::from("/work")));
-        assert!(!config.add_folder(PathBuf::from("/work")));
         config.save(&home).unwrap();
         assert_eq!(DeviceConfig::load(&home).unwrap(), config);
-        assert!(config.remove_folder(Path::new("/work")));
-        assert!(!config.remove_folder(Path::new("/work")));
     }
 
     #[test]
@@ -508,26 +366,6 @@ mod tests {
         std::fs::write(home.file(FILE), "{\"unknown\": 1}").unwrap();
         let error = format!("{:#}", DeviceConfig::load(&home).unwrap_err());
         assert!(error.contains(FILE), "{error}");
-    }
-
-    #[test]
-    fn folders_become_absolute() {
-        let user_home = Path::new("/home/example");
-        assert_eq!(
-            absolute_folder(Path::new("~/work"), Some(user_home)).unwrap(),
-            PathBuf::from("/home/example/work")
-        );
-        assert_eq!(
-            absolute_folder(Path::new("~"), Some(user_home)).unwrap(),
-            PathBuf::from("/home/example")
-        );
-        assert!(absolute_folder(Path::new("~/work"), None).is_err());
-        assert!(absolute_folder(Path::new(""), None).is_err());
-        assert!(
-            absolute_folder(Path::new("work"), None)
-                .unwrap()
-                .is_absolute()
-        );
     }
 
     #[test]
@@ -540,7 +378,7 @@ mod tests {
         );
         std::fs::write(
             home.file(LEGACY_FILE),
-            "[schedule]\nenabled = true\nrun_as = 'user'\nmode = 'vpn'\nvpn_probe = '10.0.0.1:443'\n[managed_repos]\nfolders = ['/work']\n[report]\ncollector = 'https://collector.example.org'\n",
+            "[schedule]\nenabled = true\nrun_as = 'user'\nmode = 'vpn'\nvpn_probe = '10.0.0.1:443'\n[report]\ncollector = 'https://collector.example.org'\n",
         )
         .unwrap();
         let notice = legacy_notice(&home, Surface::Check, "client", &config).unwrap();
@@ -548,7 +386,6 @@ mod tests {
             "open-pact.toml is ignored now",
             "[schedule] enabled, run_as: turn automatic sending on with `client schedule on`",
             "[schedule] mode, vpn_probe, vpn_probe_name: the company sets them",
-            "[managed_repos] folders: run `client folders add <path>`",
             "[report]: removed",
         ] {
             assert!(notice.contains(expected), "{notice}");
@@ -572,88 +409,38 @@ mod tests {
     }
 
     #[test]
-    fn the_notice_says_when_the_old_folders_were_imported() {
-        let (_dir, home) = home();
-        std::fs::write(
-            home.file(LEGACY_FILE),
-            "[managed_repos]\nfolders = ['/work']\n",
-        )
-        .unwrap();
-        let config = DeviceConfig {
-            folders: vec![PathBuf::from("/work")],
-            ..DeviceConfig::default()
-        };
-        let notice = legacy_notice(&home, Surface::Check, "client", &config).unwrap();
-        assert!(
-            notice.contains("imported into device.json")
-                && notice.contains("client folders remove <path>")
-                && !notice.contains("folders add"),
-            "{notice}"
-        );
-    }
-
-    #[test]
     fn an_unparseable_toml_is_still_ignored_with_a_notice() {
         let (_dir, home) = home();
-        std::fs::write(home.file(LEGACY_FILE), "[managed_repos\n").unwrap();
+        std::fs::write(home.file(LEGACY_FILE), "[schedule\n").unwrap();
         let notice =
             legacy_notice(&home, Surface::Check, "client", &DeviceConfig::default()).unwrap();
         assert!(notice.contains("ignored now") && !notice.contains("folders add"));
-        assert!(legacy_folders(&home, None).is_empty());
     }
 
     #[test]
-    fn the_old_repository_folders_can_be_imported() {
+    fn a_device_json_with_folders_loads_and_saves_without_them() {
         let (_dir, home) = home();
         std::fs::write(
-            home.file(LEGACY_FILE),
-            "[managed_repos]\nfolders = ['~/work', '/srv/code']\n",
+            home.file(FILE),
+            r#"{"auto_send":true,"run_as":"user","folders":["/srv/code"],"setup_answered":true}"#,
         )
         .unwrap();
-        let user_home = Path::new("/home/example");
-        assert_eq!(
-            legacy_folders(&home, Some(user_home)),
-            vec![
-                user_home.join("work"),
-                std::path::absolute("/srv/code").unwrap()
-            ]
-        );
-    }
-
-    #[test]
-    fn the_first_read_carries_the_old_folders_into_device_json() {
-        let (_dir, home) = home();
-        let user_home = Path::new("/home/example");
-        std::fs::write(
-            home.file(LEGACY_FILE),
-            "[managed_repos]\nfolders = ['~/work']\n",
-        )
-        .unwrap();
-        let preview = DeviceConfig::migrate(&home, Some(user_home), false, false).unwrap();
-        assert_eq!(preview.folders, vec![user_home.join("work")]);
-        assert!(!home.file(FILE).exists(), "a preview writes nothing");
-
-        let config = DeviceConfig::migrate(&home, Some(user_home), true, false).unwrap();
-        assert_eq!(config.folders, vec![user_home.join("work")]);
-        assert!(!config.auto_send && !config.setup_answered);
-        assert_eq!(DeviceConfig::load(&home).unwrap(), config);
-
-        let mut chosen = DeviceConfig::load(&home).unwrap();
-        chosen.folders.clear();
-        chosen.save(&home).unwrap();
-        let again = DeviceConfig::migrate(&home, Some(user_home), true, false).unwrap();
-        assert!(again.folders.is_empty(), "an existing device.json wins");
+        let config = DeviceConfig::load(&home).unwrap();
+        assert!(config.auto_send && config.setup_answered);
+        config.save(&home).unwrap();
+        let text = std::fs::read_to_string(home.file(FILE)).unwrap();
+        assert!(!text.contains("folders"), "{text}");
     }
 
     #[test]
     fn a_home_with_nothing_to_carry_over_gets_no_device_json() {
         let (_dir, home) = home();
         assert_eq!(
-            DeviceConfig::migrate(&home, None, true, true).unwrap(),
+            DeviceConfig::migrate(&home, true, true).unwrap(),
             DeviceConfig::default()
         );
         std::fs::write(home.file(LEGACY_FILE), "[schedule]\nenabled = true\n").unwrap();
-        DeviceConfig::migrate(&home, None, true, true).unwrap();
+        DeviceConfig::migrate(&home, true, true).unwrap();
         assert!(!home.file(FILE).exists());
     }
 
@@ -671,12 +458,12 @@ mod tests {
         ] {
             let (_dir, home) = home();
             std::fs::write(home.file(name), content).unwrap();
-            let config = DeviceConfig::migrate(&home, None, true, true).unwrap();
+            let config = DeviceConfig::migrate(&home, true, true).unwrap();
             assert_eq!(config.run_as, RunAs::System, "{name}");
             assert_eq!(DeviceConfig::load(&home).unwrap().run_as, RunAs::System);
             let (_other_dir, other) = self::home();
             std::fs::write(other.file(name), content).unwrap();
-            let elsewhere = DeviceConfig::migrate(&other, None, false, false).unwrap();
+            let elsewhere = DeviceConfig::migrate(&other, false, false).unwrap();
             assert_eq!(
                 elsewhere.run_as,
                 RunAs::User,
@@ -686,9 +473,7 @@ mod tests {
         let (_dir, home) = home();
         std::fs::write(home.file(crate::schedule::APPLIED), "{\"run_as\":\"user\"}").unwrap();
         assert_eq!(
-            DeviceConfig::migrate(&home, None, true, true)
-                .unwrap()
-                .run_as,
+            DeviceConfig::migrate(&home, true, true).unwrap().run_as,
             RunAs::User
         );
     }
@@ -717,86 +502,6 @@ mod tests {
                 && notice.contains("Cannot read the machine client")
                 && !notice.contains("schedule on --system"),
             "{notice}"
-        );
-    }
-
-    #[test]
-    fn repository_paths_with_control_characters_are_escaped_and_never_suggested() {
-        let home = Path::new("/home/example");
-        let scan = crate::checks::repos::RepoScan {
-            scanned_at: time::OffsetDateTime::now_utc().unix_timestamp(),
-            managed_repos_outside: 2,
-            managed_repos_total: 2,
-            outside_paths: Vec::new(),
-            managed_paths: Some(vec![
-                home.join("work\nunexpected = 1\n#/repo"),
-                home.join("plain/repo"),
-            ]),
-            partial: false,
-            access_denied: false,
-            causes: Vec::new(),
-        };
-        let overview = managed_repo_summary(&scan, home);
-        assert!(
-            overview.contains("    ~/work\\nunexpected = 1\\n# (1)\n"),
-            "{overview}"
-        );
-        assert_eq!(overview.lines().count(), 3, "no raw newline from a path");
-        assert_eq!(suggested_folders(&scan, home), vec![home.join("plain")]);
-    }
-
-    #[test]
-    fn step_four_summary_groups_paths_and_places_the_partial_note_last() {
-        let home = Path::new("/home/example");
-        let scan = crate::checks::repos::RepoScan {
-            scanned_at: time::OffsetDateTime::now_utc().unix_timestamp(),
-            managed_repos_outside: 3,
-            managed_repos_total: 3,
-            outside_paths: Vec::new(),
-            managed_paths: Some(vec![
-                home.join("work/one"),
-                home.join("work/two"),
-                home.join("archive/work/three"),
-            ]),
-            partial: true,
-            access_denied: false,
-            causes: Vec::new(),
-        };
-        let text = managed_repo_summary(&scan, home);
-        assert_eq!(
-            text,
-            concat!(
-                "  Found 3 managed repositories:\n",
-                "    ~/work (2)\n",
-                "    ~/archive (1)\n",
-                "  Managed repository scan was partial; results may be incomplete.\n",
-            )
-        );
-    }
-
-    #[test]
-    fn step_four_summary_reports_no_repositories_and_unavailable_paths() {
-        let empty = crate::checks::repos::RepoScan {
-            scanned_at: time::OffsetDateTime::now_utc().unix_timestamp(),
-            managed_repos_outside: 0,
-            managed_repos_total: 0,
-            outside_paths: Vec::new(),
-            managed_paths: Some(Vec::new()),
-            partial: false,
-            access_denied: false,
-            causes: Vec::new(),
-        };
-        assert_eq!(
-            managed_repo_summary(&empty, Path::new("/home/example")),
-            "  No managed repositories found.\n"
-        );
-        let unavailable = crate::checks::repos::RepoScan {
-            managed_paths: None,
-            ..empty
-        };
-        assert_eq!(
-            managed_repo_summary(&unavailable, Path::new("/home/example")),
-            "  Managed repository locations are unavailable.\n"
         );
     }
 }

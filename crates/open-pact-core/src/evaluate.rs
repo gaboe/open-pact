@@ -479,7 +479,6 @@ mod tests {
                 ("remote_wipe".into(), "on".into()),
                 ("powershell_logging".into(), "n/a".into()),
                 ("log_cleared".into(), "n/a".into()),
-                ("managed_repos_outside".into(), 0.into()),
                 ("password_min_length".into(), 12.into()),
             ]
             .into_iter()

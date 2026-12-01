@@ -1,6 +1,5 @@
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
-use std::future::Future;
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
@@ -9,7 +8,7 @@ use open_pact_core::{CheckPeriod, Manifest, ManifestHash, OnConnect, Place, Prob
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::claim::{self, NotSent, Outcome, ScanPolicy};
+use crate::claim::{self, NotSent, Outcome};
 use crate::device_config::{self, DeviceConfig, RunAs};
 use crate::machine::{MachineClient, MachineState, same_windows_path};
 use crate::{Home, checks};
@@ -43,7 +42,6 @@ const WAKE_MINUTES: u32 = 1;
 const WAKE_SECS: u32 = WAKE_MINUTES * 60;
 /// The wake period as Task Scheduler reports a trigger's repeat interval.
 const WAKE_ISO: &str = "PT1M";
-const REPO_SCAN_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 const LOCK: &str = "report-schedule.lock";
 /// The format of `State` this client writes.
 const STATE_FORMAT: u32 = 1;
@@ -936,7 +934,7 @@ impl Job {
         })
     }
 
-    /// The job runs as SYSTEM, so repositories and `~` paths come from `user_home`, not from the
+    /// The job runs as SYSTEM, so `~` paths come from `user_home`, not from the
     /// SYSTEM profile.
     fn for_system(mut self, user_home: &Path) -> Result<Self> {
         self.argv.extend([
@@ -1968,28 +1966,6 @@ async fn may_send(schedule: &Schedule, executable: &Path) -> bool {
     schedule.may_send(place(schedule, executable).await)
 }
 
-/// One scheduled run: note whether the policy lets the job send, collect the results, and send a
-/// claim when a trigger is due and the policy still lets the job send.
-pub(crate) async fn tick(
-    home: &Home,
-    state_home: &Home,
-    user_home: Option<&Path>,
-    authorization: &ScheduleAuthorization,
-    executable: &Path,
-    read_events: impl FnOnce() -> checks::EventMarkerReads,
-) -> Result<()> {
-    tick_with_scan(
-        home,
-        state_home,
-        user_home,
-        authorization,
-        executable,
-        read_events,
-        claim::scan_if_due(home, user_home, REPO_SCAN_INTERVAL),
-    )
-    .await
-}
-
 /// The schedule and the owner's agreement to use the signed manifest's schedule.
 #[derive(Clone)]
 pub(crate) struct ScheduleAuthorization {
@@ -2001,14 +1977,14 @@ pub(crate) struct ScheduleAuthorization {
     pub(crate) self_removal: bool,
 }
 
-pub(crate) async fn tick_with_scan(
+/// One scheduled run: note whether the policy lets the job send, collect the results, and send a
+/// claim when a trigger is due and the policy still lets the job send.
+pub(crate) async fn tick(
     home: &Home,
     state_home: &Home,
-    user_home: Option<&Path>,
     authorization: &ScheduleAuthorization,
     executable: &Path,
     read_events: impl FnOnce() -> checks::EventMarkerReads,
-    scan: impl Future<Output = Result<()>>,
 ) -> Result<()> {
     // The wake starts here, before the VPN probe: the check period counts from this instant.
     let woke = time::OffsetDateTime::now_utc().unix_timestamp();
@@ -2021,16 +1997,14 @@ pub(crate) async fn tick_with_scan(
     if state != before || !state_home.file(STATE).exists() {
         save(state_home, STATE, &state)?;
     }
-    // A wake with nothing due ends here: no check, no scan, no gateway request.
+    // A wake with nothing due ends here: no check and no gateway request.
     if plan(schedule, &state, place, woke, check_floor_secs()).idle() {
         return Ok(());
     }
-    // The scan can take long. It runs before the claim lock, which `check` and `accept` wait for.
-    scan.await?;
     let Some(_claim_lock) = claim::try_lock(home)? else {
         return Ok(());
     };
-    let config = DeviceConfig::load_or_migrate(home, user_home, false)?;
+    let config = DeviceConfig::load_or_migrate(home, false)?;
     let manifest = home.signed_manifest()?;
     // `accept` can replace the signed policy during the unlocked scan.
     if !authorization.owner_consented
@@ -2040,13 +2014,7 @@ pub(crate) async fn tick_with_scan(
         return Ok(());
     }
     state.begin_check(manifest.hash());
-    let prepared = claim::prepare(
-        home,
-        user_home,
-        ScanPolicy::OlderThan(REPO_SCAN_INTERVAL),
-        false,
-    )
-    .await?;
+    let prepared = claim::prepare(home, false, false).await?;
     let events = read_events();
     let compliance = prepared.compliance().clone();
     let now = time::OffsetDateTime::now_utc().unix_timestamp();
@@ -2071,7 +2039,7 @@ pub(crate) async fn tick_with_scan(
         // The first send of a join that was approved is spent when a claim is accepted, whichever
         // command sent it. The claim lock of this run is held.
         if matches!(outcome, Outcome::Accepted { .. })
-            && let Err(error) = crate::record_verified_send(home, user_home)
+            && let Err(error) = crate::record_verified_send(home)
         {
             job_log(
                 home,
@@ -3318,14 +3286,14 @@ pub(crate) async fn turn_on(
             crate::client_command(&home.0)
         );
     };
-    let mut config = DeviceConfig::load_or_migrate(home, crate::user_profile().as_deref(), false)?;
+    let mut config = DeviceConfig::load_or_migrate(home, false)?;
     let run_as = run_as.unwrap_or(config.run_as);
     validate_system_install(run_as == RunAs::System, crate::current_os()?)?;
     println!("{schedule}");
     change_job(home, Wanted::On(run_as), dry_run, executable, user_home).await?;
     if !dry_run {
         let _claim_lock = claim::lock(home).await?;
-        config = DeviceConfig::load_or_migrate(home, crate::user_profile().as_deref(), true)?;
+        config = DeviceConfig::load_or_migrate(home, true)?;
         config.auto_send = true;
         config.run_as = run_as;
         config.system_job_pending = false;
@@ -4278,7 +4246,7 @@ fn system_choice_line(machine: &Path) -> String {
 
 /// `schedule status`: the owner's choice, the company's policy and the state of the job.
 async fn status(home: &Home, executable: &Path) -> Result<()> {
-    let config = DeviceConfig::load_or_migrate(home, crate::user_profile().as_deref(), false)?;
+    let config = DeviceConfig::load_or_migrate(home, false)?;
     let signed = home.signed_manifest();
     let signed_schedule = signed
         .as_ref()
@@ -4407,17 +4375,12 @@ pub(crate) async fn run(home: &Home, command: Command, executable: &Path) -> Res
 
 /// One run of the job. The policy comes from the manifest the owner signed, never from a manifest
 /// that waits for acceptance.
-async fn run_tick(
-    home: &Home,
-    state_home: &Home,
-    user_home: Option<&Path>,
-    executable: &Path,
-) -> Result<()> {
+async fn run_tick(home: &Home, state_home: &Home, executable: &Path) -> Result<()> {
     let authorization = {
         let Some(_claim_lock) = claim::try_lock(home)? else {
             return Ok(());
         };
-        let config = DeviceConfig::load_or_migrate(home, user_home, true)?;
+        let config = DeviceConfig::load_or_migrate(home, true)?;
         let command = crate::client_command(&home.0);
         if let Some(notice) =
             device_config::legacy_notice(home, device_config::Surface::Job, &command, &config)
@@ -4442,7 +4405,6 @@ async fn run_tick(
     tick(
         home,
         state_home,
-        user_home,
         &authorization,
         executable,
         checks::event_markers,
@@ -4779,7 +4741,7 @@ async fn operate(
                     log.file(JOB_LOG).display()
                 );
             }
-            let result = run_tick(&home, &state_home, user_home.as_deref(), executable).await;
+            let result = run_tick(&home, &state_home, executable).await;
             if let Err(error) = &result {
                 job_log(&home, &format!("error: {error:#}"));
             }
@@ -5115,24 +5077,12 @@ esac
         assert!(!DeviceConfig::load(&home).unwrap().auto_send);
         run(&["schedule", "off"], true, "no changes");
         run(&["schedule", "on"], true, "schedule: install");
-        let work = user.join("work");
-        run(&["folders", "add", "~/work"], true, "Added");
-        run(&["folders", "add", "~/work"], true, "already listed");
-        assert_eq!(
-            DeviceConfig::load(&home).unwrap().folders,
-            std::slice::from_ref(&work)
-        );
-        run(&["folders", "list"], true, &work.display().to_string());
-        run(&["folders", "remove", "~/work"], true, "Removed");
-        run(&["folders", "remove", "~/work"], false, "is not listed");
-        assert!(DeviceConfig::load(&home).unwrap().folders.is_empty());
         std::fs::write(
             home.file(crate::device_config::LEGACY_FILE),
-            "[schedule]\nenabled = true\nrun_as = 'user'\n[managed_repos]\nfolders = ['~/work']\n",
+            "[schedule]\nenabled = true\nrun_as = 'user'\n",
         )
         .unwrap();
-        let check = run(&["check"], false, "open-pact.toml is ignored now");
-        assert!(check.contains("[managed_repos] folders"), "{check}");
+        run(&["check"], false, "open-pact.toml is ignored now");
         let second = run(&["check"], false, "control | manifest requirement");
         assert!(!second.contains("is ignored now"), "{second}");
         assert!(home.file(crate::device_config::LEGACY_FILE).exists());
@@ -9111,7 +9061,7 @@ Write-Output 'refused'
             antimalware_detection: checks::EventMarkerRead::Unknown,
         };
         let before = time::OffsetDateTime::now_utc().unix_timestamp();
-        tick(&home, &state_home, None, &authorization, &probe, || events)
+        tick(&home, &state_home, &authorization, &probe, || events)
             .await
             .unwrap();
         let after = time::OffsetDateTime::now_utc().unix_timestamp();
@@ -9171,7 +9121,6 @@ Write-Output 'refused'
         tick(
             &home,
             &state_home,
-            None,
             &authorization,
             &std::env::current_exe().unwrap(),
             || events(100),
@@ -9187,7 +9136,6 @@ Write-Output 'refused'
         tick(
             &home,
             &state_home,
-            None,
             &authorization,
             &std::env::current_exe().unwrap(),
             || events(101),
@@ -9209,7 +9157,6 @@ Write-Output 'refused'
         let error = tick(
             &home,
             &state_home,
-            None,
             &authorization,
             &std::env::current_exe().unwrap(),
             || events(101),
@@ -10588,17 +10535,12 @@ Write-Output 'refused'
         tick(
             &home,
             &home,
-            None,
             &authorization,
             &std::env::current_exe().unwrap(),
             checks::EventMarkerReads::default,
         )
         .await
         .unwrap();
-        assert!(
-            home.file("repo-scan.json").is_file(),
-            "the scan finished while another command held the claim lock"
-        );
         let state: State = home.read_json(STATE).unwrap().unwrap();
         assert_eq!(
             state.last_attempt, None,
@@ -10609,7 +10551,6 @@ Write-Output 'refused'
         let error = tick(
             &home,
             &home,
-            None,
             &authorization,
             &std::env::current_exe().unwrap(),
             checks::EventMarkerReads::default,

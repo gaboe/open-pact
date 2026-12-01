@@ -7,7 +7,7 @@ Status: proof of concept, not for production. On macOS, `join` tries a Secure En
 ## Layout
 
 - `crates/open-pact-core` manifest, signatures, narrowing, claims (RFC 8785 + JWS), evaluation, the Merkle transparency log and signed checkpoints
-- `crates/open-pact-client` CLI: `join <invitation>`, `check`, `status [--online] [--json]`, `accept`, `manifest show`, `schedule on|off|status`, `folders list|add|remove`, `log head`, `log prove`, `log show`, `uninstall [--dry-run] [--yes] [--json]`
+- `crates/open-pact-client` CLI: `join <invitation>`, `check`, `status [--online] [--json]`, `accept`, `manifest show`, `schedule on|off|status`, `log head`, `log prove`, `log show`, `uninstall [--dry-run] [--yes] [--json]`
 - `crates/open-pact-gateway` HTTP gateway, small CA and transparency log, backed by PostgreSQL; admin commands `invite` and `devices`
 - `deploy/helm/open-pact` Helm chart (values use placeholders)
 
@@ -57,11 +57,6 @@ The client keeps its files in `~/.config/open-pact/`, or in the directory given 
 | `schedule.log` | notes from the scheduled job that need you: a changed manifest, a denial, a log alarm, an error. The OS also appends the job's output here. The job moves the file to `schedule.log.1` at the start of a run when it has reached 256 KiB, and keeps one old copy |
 | `claim.lock` | lock that keeps `check`, `accept`, and the gateway part of the scheduled job from running at the same time |
 | `legacy-notice.json` | which surfaces already showed the notice about an ignored `open-pact.toml` |
-| `repo-scan.json` | the local scan time, counts, matching repository paths, and up to five scan causes |
-
-Managed-repository claims send only the counts. Matching repository paths stay in `repo-scan.json` and appear only in local setup proposals and `check` output. See [client controls](docs/controls.md) for scan depth, skipped folders, and limits.
-
-On macOS, grant Full Disk Access to the client binary in System Settings before you use repository counts. If `check` reports unknown repository values, add the printed client binary under Privacy & Security, then Full Disk Access. A partial scan prints up to five unreadable paths and error kinds. These paths stay local.
 
 On Unix, `vpn/current/` is a directory link. The two top-level links can straddle a replacement between two reads.
 
@@ -286,7 +281,6 @@ open-pact-gateway devices revoke pseudonym:0a1b2c3d4e5f...   # the full pseudony
 | Free text in a claim | `client` must be a bare version; other values are denied and not stored |
 | A stolen or lost device | `devices revoke`; its next claim is denied and it gets no new certificate |
 
-
 ## Transparency log
 
 The log is a Merkle tree with RFC 9162 (Certificate Transparency 2.0) hashing. A leaf is the RFC 8785 canonical JSON of `{kind, data}`. The leaf hash is `sha256(0x00 || leaf)` and an inner node is `sha256(0x01 || left || right)`. The index is not part of the leaf, because the position in the tree fixes it.
@@ -427,7 +421,6 @@ Integer outputs always allow `"unknown"`. Both bounds are inclusive signed 32-bi
 
 The screen-lock output `"none"` means no screen lock. It replaces `"off"` in this breaking change. An enumerated control may declare `"n/a"` and accept it for an OS where the control does not apply. The gateway treats `"n/a"` as a declared string value, with no special bypass. When a check returns `"n/a"`, the client sends `"unknown"` only when the manifest allows `"unknown"` and does not allow `"n/a"`.
 
-
 ## Additional security checks
 
 All checks are read-only. macOS and Linux checks run as the device owner. Windows checks support a SYSTEM scheduled task or an elevated administrator. Each external command has a three-second timeout, except the single Windows PowerShell batch, which has a 60-second timeout. Command output uses the C locale. Unsupported sources return `unknown`.
@@ -482,7 +475,6 @@ Windows browser discovery checks standard Program Files and per-user Local AppDa
 
 As SYSTEM, the reader checks every non-special Windows user profile and its loaded HKEY_USERS policy hive. It returns `unknown` for an installed browser with an unloaded hive or unreadable settings. It does not load hives or change permissions. Custom installation locations and command-line `--user-data-dir` overrides are outside discovery. Unsupported `UserDataDir` variables return `unknown`. SmartScreen must be readable and on for Windows `web_protection=on`; an absent `SmartScreenEnabled` value is the Windows default, which is on; Windows never reports `n/a`.
 
-
 `antimalware_active` now checks XProtect instead of Gatekeeper. This is a breaking mechanism change. [Apple describes XProtect as macOS antivirus technology](https://support.apple.com/guide/security/protecting-against-malware-sec469d47bd8/web). The signature-age reader matches `CFBundleShortVersionString` with an `XProtectPlistConfigData` receipt in `InstallHistory.plist`. It uses the matching receipt date because a bundle build date or file modification date does not establish when definitions were installed.
 
 Web protection is `on` only when every installed supported browser is on. Any known disabled browser gives `off`. Otherwise an unreadable browser gives `unknown`, and a local diagnostic names that browser. Missing preference keys use browser defaults. Safari is not checked because its settings need Full Disk Access. If no supported browser is installed, the value is `n/a`. Browser installations outside standard system and user Applications directories and profiles stored outside standard browser data directories are not discovered.
@@ -504,7 +496,6 @@ You edit no settings file. The company's rules are in the signed manifest. `join
 
 - whether to send claims automatically (on by default; `--auto-send off` leaves it out), only when the manifest has `[schedule]`;
 - on Windows, whether the job runs as you or as SYSTEM;
-- the folders that hold your repositories (`--folder <path>`, repeatable, adds one to the folders the device has and the scan finds; the desktop app sends the folders in its boxes as the whole list), only when the manifest counts repositories.
 
 The client keeps the answers in `device.json` in the client home. It writes the file atomically and does not expect you to edit it. Change the answers later with commands:
 
@@ -512,14 +503,11 @@ The client keeps the answers in `device.json` in the client home. It writes the 
 open-pact-client schedule on
 open-pact-client schedule off
 open-pact-client schedule status
-open-pact-client folders list
-open-pact-client folders add ~/projects
-open-pact-client folders remove ~/projects
 ```
 
-These commands suit a job that runs as you. The `folders` commands run with your own token for either job mode, so they need no elevation. Start and stop a Windows SYSTEM job only from an elevated prompt, with the full-path commands in [Use Windows SYSTEM checks](docs/client.md#use-windows-system-checks).
+These commands suit a job that runs as you. Start and stop a Windows SYSTEM job only from an elevated prompt, with the full-path commands in [Use Windows SYSTEM checks](docs/client.md#use-windows-system-checks).
 
-An `open-pact.toml` from an earlier client is ignored. The first time the client reads a home that has no `device.json`, it carries over what your earlier choices were: the folders of `[managed_repos]` go into `device.json` (they were your own choice, so `folders list` shows them and the `join` list names them), and on Windows an installed SYSTEM job keeps `run_as` SYSTEM. `check` and the job print once that the file is ignored and where each value went. For a SYSTEM job the notice prints the exact command to run from an elevated PowerShell prompt, `schedule on --system` with the full path of the client. The client never deletes the file. The commands `apply`, `finish` and `config example` no longer exist. `~` expands to your user home, folder paths stay on the device, and the folders feed the managed repository checks.
+An `open-pact.toml` from an earlier client is ignored. The first time the client reads a home that has no `device.json`, it carries over an installed SYSTEM job: on Windows it keeps `run_as` SYSTEM. `check` and the job print once that the file is ignored and where each value went. For a SYSTEM job the notice prints the exact command to run from an elevated PowerShell prompt, `schedule on --system` with the full path of the client. The client never deletes the file. The commands `apply`, `finish` and `config example` no longer exist. `~` expands to your user home.
 
 `check` prints each manifest control, its requirement for this OS, the device setting that feeds it, and the result.
 
@@ -553,19 +541,19 @@ Without elevation, `schedule on --system` prints the exact elevated command and 
 
 The package installs the machine client at `%ProgramFiles%\open-pact-client\open-pact-client.exe`, in a folder that non-administrators cannot write. The SYSTEM job runs only that file. The same folder holds the desktop app `open-pact.exe`, and the package adds a Start menu shortcut for it.
 
-The SYSTEM job runs with `--system --user-home <profile>`. It reads the selected user's absolute `--home`. It expands `~` in the folders of `device.json` against that profile. It refuses reparse-point files. It keeps its state under `%ProgramData%\open-pact\system\<home hash>`, with access limited to SYSTEM and Administrators. Choose a home path without `%`.
+The SYSTEM job runs with `--system --user-home <profile>`. It reads the selected user's absolute `--home`. It refuses reparse-point files. It keeps its state under `%ProgramData%\open-pact\system\<home hash>`, with access limited to SYSTEM and Administrators. Choose a home path without `%`.
 
 `probe` (flat form: `vpn_probe`) must be a `host:port` that connects only on the company VPN. The job sends nothing from the VPN table while it does not connect, so an address that also answers off the VPN makes the job send off the VPN. A probe can succeed just before the VPN disconnects.
 
 A private address such as `10.0.0.1:443` can also exist on other networks, such as hotel or home routers, so a TCP connection alone can match the wrong network. With `probe_name` (flat form: `vpn_probe_name`) in the manifest, the probe connects to `probe` without a DNS lookup of the name. It needs a TLS certificate that is valid for the name and chains to a root that the client trusts for its HTTPS requests. Any HTTP status counts as an answer. The probe has five seconds in total and does not use a proxy. An empty value or an IP address for `probe_name` does not parse.
 
-The OS wakes the job every minute (launchd `StartInterval` 60, a systemd timer of one minute, Task Scheduler every minute). A wake costs one process start and one probe. It first decides, from the saved state and the clock, whether anything is due, and when nothing is due it exits at once: no check, no repository scan, no gateway request.
+The OS wakes the job every minute (launchd `StartInterval` 60, a systemd timer of one minute, Task Scheduler every minute). A wake costs one process start and one probe. It first decides, from the saved state and the clock, whether anything is due, and when nothing is due it exits at once: no check, no gateway request.
 
 On the VPN the job checks every `check` period (at least five minutes on Windows, where one check starts PowerShell) and on the first wake after the VPN connects. It sends at once on a connect, at once when a required control changes from compliant to non-compliant or passes again after it failed in the last claim, and at least every `interval`. A connect claim goes at most once every five minutes: when the gateway answered a claim less than five minutes ago, a VPN that flaps does not send again. Off the VPN the job runs no check and sends nothing, except under `[schedule.always]`, which checks every five minutes and sends every its `interval`. A claim that is due always runs fresh checks first. The flat 0.7 form keeps its interval gating (it sends when the last answered attempt is older than `interval`, also at a connect), and checks every five minutes while it may send.
 
-The probe is a TCP connection with a two-second timeout that includes name resolution. With `probe_name`, it tries the TLS probe instead. Use brackets around IPv6 addresses. A successful connection records connectivity for this check. The job probes again at the start of the send, before any gateway request (the manifest, the log, a nonce), and once more before the POST of the claim. It sends nothing more when a probe fails, so a device that left the VPN during the repository scan sends nothing, not even a log request. DNS runs in a child process that the parent kills at the deadline: two seconds for TCP, five seconds with `vpn_probe_name`. A disconnect and reconnect entirely between two probes is not observed. A send that gets no answer from the gateway (a network error) retries on the next run. If the clock moves behind the last answer time, the next connected run retries and resets that time. Without a VPN table the job does not probe and sends when `interval` has passed since the last answered attempt.
+The probe is a TCP connection with a two-second timeout that includes name resolution. With `probe_name`, it tries the TLS probe instead. Use brackets around IPv6 addresses. A successful connection records connectivity for this check. The job probes again at the start of the send, before any gateway request (the manifest, the log, a nonce), and once more before the POST of the claim. It sends nothing more when a probe fails, so a device that left the VPN sends nothing, not even a log request. DNS runs in a child process that the parent kills at the deadline: two seconds for TCP, five seconds with `vpn_probe_name`. A disconnect and reconnect entirely between two probes is not observed. A send that gets no answer from the gateway (a network error) retries on the next run. If the clock moves behind the last answer time, the next connected run retries and resets that time. Without a VPN table the job does not probe and sends when `interval` has passed since the last answered attempt.
 
-The job scans repositories at most once a day, before it takes the claim lock, and uses the stored counts in `repo-scan.json` between scans. It holds the claim lock, the lock of `check` and `accept`, only for the gateway part. When one of them runs, the job skips that run. A command you start waits up to 60 seconds for the lock and prints one line that it waits for the scheduled job. A claim that the gateway accepts or denies counts as sent. So does an answer without a verdict on the claim: the device waits for approval, IT revoked it, the manifest awaits `accept`, or the log did not verify. After any of these the job asks again only when `interval` has passed, and writes each piece of news to `schedule.log` once, when it changes.
+It holds the claim lock, the lock of `check` and `accept`, only for the gateway part. When one of them runs, the job skips that run. A command you start waits up to 60 seconds for the lock and prints one line that it waits for the scheduled job. A claim that the gateway accepts or denies counts as sent. So does an answer without a verdict on the claim: the device waits for approval, IT revoked it, the manifest awaits `accept`, or the log did not verify. After any of these the job asks again only when `interval` has passed, and writes each piece of news to `schedule.log` once, when it changes.
 
 Every check evaluates the collected results against this OS's requirements in the signed manifest. A required control that changes from compliant to non-compliant triggers an extra claim, and so does a required control that passes again after the last claim showed it failing. Missing results and `unknown` count as non-compliant, regardless of grace. Controls with no requirement for this OS never trigger. The first claim that the gateway answers sets the compliance baseline. Later answers replace that baseline with the results sent.
 
@@ -608,7 +596,6 @@ Schedule removal keeps the device key. Key deletion removes the persisted CNG ke
 On Windows, run key deletion as the user who created the key or as SYSTEM. A different administrator has no explicit key access.
 Windows CI checks creator deletion after removal of administrator membership, SYSTEM deletion, and refusal for a different administrator through the software CNG provider.
 TPM hardware deletion remains unverified on hosted runners. Marker write and ACL failures stop join without software fallback.
-
 
 ## Log-clearing output
 

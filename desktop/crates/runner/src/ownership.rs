@@ -374,7 +374,7 @@ fn windows_arg(raw: &str) -> String {
 
 /// `schedule on --system` in an elevated process, which the user's UAC prompt allows. The machine
 /// client at `machine` runs with the `runas` verb and the job's arguments: the device home, and the
-/// profile whose repositories the job scans. The client checks each argument and its own protection
+/// profile that the job uses. The client checks each argument and its own protection
 /// when it registers the job. The wrapper ends with the client's exit code. A cancelled prompt, a
 /// launch that fails and a child without an exit code all end it with a nonzero exit code.
 pub fn elevated_system_schedule(machine: &Path, home: &Path, profile: &Path) -> Invocation {

@@ -31,8 +31,6 @@ pub const BUILTINS: &[(&str, u32)] = &[
     ("remote_wipe", 1),
     ("powershell_logging", 1),
     ("log_cleared", 1),
-    ("managed_repos_outside", 1),
-    ("managed_repos_total", 1),
     ("password_min_length", 1),
 ];
 
@@ -316,25 +314,6 @@ const BUILTIN_ABOUT: &[(&str, u32, &str)] = &[
             event 104 in the System log) and reports its time, or none when no such \
             event exists; this needs administrator rights. macOS and Linux report \
             n/a.",
-    ),
-    (
-        "managed_repos_outside",
-        1,
-        "Work code outside the agreed folders is harder to find and to protect. \
-            The client scans the user's home folder, down to 8 levels, for Git \
-            repositories whose remote matches the manifest patterns, and counts \
-            those outside the listed folders. It reads the Git configuration files \
-            and does not run git; a missing or old scan (over 48 hours) gives \
-            unknown.",
-    ),
-    (
-        "managed_repos_total",
-        1,
-        "The count shows how much company code sits on the device. The client \
-            scans the user's home folder, down to 8 levels, for Git repositories \
-            whose remote matches the manifest patterns, and counts all of them. It \
-            reads the Git configuration files and does not run git; a missing or old \
-            scan (over 48 hours) gives unknown.",
     ),
     (
         "password_min_length",

@@ -258,7 +258,6 @@ async fn join_with(invitation: String) -> (Device, anyhow::Result<ExitCode>) {
                 no_wait: false,
                 preview: false,
                 json: false,
-                folders: vec![],
                 auto_send: None,
                 confirm_first_send: None,
             },

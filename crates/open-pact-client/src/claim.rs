@@ -1,6 +1,5 @@
 use std::collections::BTreeMap;
 use std::fs::File;
-use std::path::Path;
 use std::process::ExitCode;
 use std::time::Duration;
 
@@ -12,7 +11,6 @@ use open_pact_core::{
 use rcgen::KeyPair;
 use serde_json::{Value, json};
 
-use crate::checks::repos::RepoScan;
 use crate::device_config::{self, DeviceConfig};
 use crate::{
     CheckpointVerifyError, ClaimResult, DeviceKey, Enrolment, Home, LogSync, Nonce, OwnEntries,
@@ -104,17 +102,6 @@ pub(crate) fn try_lock(home: &Home) -> Result<Option<ClaimLock>> {
     }
 }
 
-/// When `prepare` scans the repositories below the user's home.
-#[derive(Clone, Copy, Debug)]
-pub(crate) enum ScanPolicy {
-    /// Scan now and store the result.
-    Always,
-    /// Scan and store only when the last attempt is this old; otherwise use the stored result.
-    OlderThan(Duration),
-    /// Scan now and store nothing, so the home stays as it is.
-    Preview,
-}
-
 /// The home holds a transparency log head in the format that came before checkpoints.
 #[derive(Debug)]
 pub(crate) struct LegacyLogHead;
@@ -134,31 +121,20 @@ pub(crate) struct Prepared {
     enrolment: Enrolment,
     manifest: Manifest,
     manifest_toml: String,
-    device_config: Option<DeviceConfig>,
     device: DeviceKey,
-    scan: Option<RepoScan>,
     os: Os,
     results: BTreeMap<String, ControlValue>,
     virtualized: Option<Virtualized>,
     compliance: BTreeMap<String, bool>,
 }
 
-/// Runs the manifest's checks. `user_home` is the profile whose repositories and `~` paths count;
-/// `None` is the profile of this process.
-pub(crate) async fn prepare(
-    home: &Home,
-    user_home: Option<&Path>,
-    policy: ScanPolicy,
-    insecure_dev: bool,
-) -> Result<Prepared> {
-    let mut can_scan_repositories = true;
-    let preview = matches!(policy, ScanPolicy::Preview);
-    let device_config = match DeviceConfig::load_or_migrate(home, user_home, !preview) {
+/// Runs the manifest's checks. A `preview` writes nothing to the home.
+pub(crate) async fn prepare(home: &Home, preview: bool, insecure_dev: bool) -> Result<Prepared> {
+    let device_config = match DeviceConfig::load_or_migrate(home, !preview) {
         Ok(config) => Some(config),
         Err(error) => {
-            can_scan_repositories = false;
             eprintln!(
-                "{error:#}\nThis file holds your choices and is not meant for hand editing. Delete it and answer again with `schedule on` and `folders add`. Other controls will still run."
+                "{error:#}\nThis file holds your choices and is not meant for hand editing. Delete it and answer again with `schedule on`. Other controls will still run."
             );
             None
         }
@@ -180,53 +156,6 @@ pub(crate) async fn prepare(
     }
     open_pact_core::check_supported(&manifest)
         .map_err(|e| anyhow::anyhow!("{e}; nothing was run or sent"))?;
-    let scan = if !can_scan_repositories {
-        None
-    } else {
-        match policy {
-            ScanPolicy::Always => {
-                crate::scan_repositories_from(
-                    home,
-                    user_home,
-                    &manifest,
-                    device_config.as_ref(),
-                    true,
-                )
-                .await?
-            }
-            ScanPolicy::Preview => {
-                crate::scan_repositories_from(
-                    home,
-                    user_home,
-                    &manifest,
-                    device_config.as_ref(),
-                    false,
-                )
-                .await?
-            }
-            ScanPolicy::OlderThan(age) => {
-                let now = time::OffsetDateTime::now_utc().unix_timestamp();
-                let age = i64::try_from(age.as_secs()).unwrap_or(i64::MAX);
-                let due = crate::checks::repos::load_attempt(&home.0)?
-                    .is_none_or(|last| now.saturating_sub(last.scanned_at) >= age);
-                if due {
-                    if crate::scans_repositories(&manifest) {
-                        crate::checks::repos::lower_process_priority();
-                    }
-                    crate::scan_repositories_from(
-                        home,
-                        user_home,
-                        &manifest,
-                        device_config.as_ref(),
-                        true,
-                    )
-                    .await?
-                } else {
-                    crate::stored_repo_scan(home)?
-                }
-            }
-        }
-    };
     let device = DeviceKey::load(&home.0)?;
     if enrolment.device != Pseudonym::of(&device.public_key()) {
         bail!("device key does not match enrolment");
@@ -234,10 +163,9 @@ pub(crate) async fn prepare(
     let os = crate::current_os()?;
     let (results, virtualized) = {
         let manifest = manifest.clone();
-        let config = device_config.clone();
-        let scan = scan.clone();
+        let config = device_config;
         tokio::task::spawn_blocking(move || {
-            let results = crate::collect_results(&manifest, os, config.as_ref(), scan.as_ref());
+            let results = crate::collect_results(&manifest, os, config.as_ref());
             let virtualized = crate::disclosable_virtualized(&manifest, crate::virtualized);
             (results, virtualized)
         })
@@ -249,45 +177,12 @@ pub(crate) async fn prepare(
         enrolment,
         manifest,
         manifest_toml,
-        device_config,
         device,
-        scan,
         os,
         results,
         virtualized,
         compliance,
     })
-}
-
-/// The daily repository scan, for the scheduled job. The job runs it before it takes the claim lock,
-/// so a long scan never makes `check` or `accept` wait. `prepare` then reads the stored result.
-/// A home that does not read cleanly is left to `prepare`, which says what is wrong.
-pub(crate) async fn scan_if_due(
-    home: &Home,
-    user_home: Option<&Path>,
-    age: Duration,
-) -> Result<()> {
-    let Ok(text) = crate::home_fs::read(&home.file("manifest.toml")) else {
-        return Ok(());
-    };
-    let Ok(manifest) = Manifest::parse(&text) else {
-        return Ok(());
-    };
-    let Ok(config) = DeviceConfig::load_or_migrate(home, user_home, false) else {
-        return Ok(());
-    };
-    if !crate::scans_repositories(&manifest) {
-        return Ok(());
-    }
-    let now = time::OffsetDateTime::now_utc().unix_timestamp();
-    let age = i64::try_from(age.as_secs()).unwrap_or(i64::MAX);
-    let due = crate::checks::repos::load_attempt(&home.0)?
-        .is_none_or(|last| now.saturating_sub(last.scanned_at) >= age);
-    if due {
-        crate::checks::repos::lower_process_priority();
-        crate::scan_repositories_from(home, user_home, &manifest, Some(&config), true).await?;
-    }
-    Ok(())
 }
 
 /// How a claim went, after the pipeline printed what happened.
@@ -390,41 +285,9 @@ impl Prepared {
         &self.results
     }
 
-    /// The table of results, and what the repository scan could not read.
+    /// The table of results.
     pub(crate) fn print_local_report(&self) {
-        device_config::print_table(
-            &self.manifest,
-            self.os,
-            self.device_config.as_ref(),
-            &self.results,
-        );
-        let Some(scan) = &self.scan else {
-            return;
-        };
-        if scan.partial {
-            println!("Repository scan is partial; repository counts are unknown.");
-            for cause in &scan.causes {
-                println!("  could not read {} ({})", cause.path.display(), cause.kind);
-            }
-            if scan.causes.is_empty() {
-                println!("  Fix access to unreadable folders or retry after they are available.");
-            } else {
-                println!("  Fix access to these locations, then run check again.");
-            }
-        }
-        if scan.partial && scan.access_denied {
-            let binary = std::env::current_exe().unwrap_or_default();
-            println!(
-                "Repository values are unknown because the client lacks access to some folders. On macOS, grant Full Disk Access to this client binary: {}",
-                binary.display()
-            );
-        }
-        for path in &scan.outside_paths {
-            println!(
-                "  outside repository: {}. Move it into a registered folder.",
-                path.display()
-            );
-        }
+        device_config::print_table(&self.manifest, self.os, &self.results);
     }
 
     fn claim(

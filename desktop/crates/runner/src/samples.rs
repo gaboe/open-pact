@@ -328,9 +328,6 @@ pub fn preview() -> JoinPreview {
             runs_as: RunAs::User,
             location: format!("LaunchAgent /Users/example/Library/LaunchAgents/{job}.plist"),
         },
-        JoinAction::ScanFolders {
-            folders: vec!["~/Documents".into()],
-        },
         JoinAction::FirstClaim,
     ];
     let control = |id: &str, title: &str, requirement: &str| PreviewControl {
@@ -369,7 +366,6 @@ pub fn preview() -> JoinPreview {
             "a pseudonym for this device".into(),
         ],
         schedule: Some(schedule),
-        folders: vec!["~/Documents".into()],
         plan,
     }
 }
@@ -471,7 +467,7 @@ mod tests {
         denied_check();
         assert_eq!(changes().changes.len(), 2);
         assert!(preview().schedule.is_some());
-        assert_eq!(preview().plan.len(), 6);
+        assert_eq!(preview().plan.len(), 5);
         let (plan, notes) = uninstall_plan();
         assert_eq!(plan.steps.len(), 4);
         assert_eq!(notes.len(), 3);

@@ -163,7 +163,7 @@ fn the_form_reads_every_section() {
     assert_eq!((vpn.interval.as_str(), vpn.check.as_str()), ("55m", "5m"));
     assert_eq!(vpn.probe, "10.0.0.1:443");
     assert!(schedule.always.is_none());
-    assert_eq!(form.controls.len(), 21);
+    assert_eq!(form.controls.len(), 19);
     let (all, required, reported) = form.counts();
     assert_eq!(all, required + reported);
     assert!(reported > 0 && required > reported);
@@ -288,7 +288,7 @@ fn a_check_is_added_as_reported_and_removed_again() {
     );
     let (text, index) = manifest::add_control(MANIFEST, "remote_wipe").unwrap();
     let after = form(&text);
-    assert_eq!(index, 21);
+    assert_eq!(index, 19);
     let added = &after.controls[index];
     assert_eq!(added.id, "remote_wipe");
     assert_eq!(added.check, "builtin:remote_wipe@1");

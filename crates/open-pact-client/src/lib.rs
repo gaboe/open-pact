@@ -105,7 +105,7 @@ pub use host::{Host, InputSource, InterruptFuture, Interrupted, with_host};
 pub use json_out::{ClaimReport, ControlReport, JoinStep, StepState, WAITING_FOR_JOB};
 pub use schedule::Command as ScheduleCommand;
 pub use schedule::JobStatus;
-pub use session::{Cancelled, JoinChoices, Session, normalize_folders};
+pub use session::{Cancelled, JoinChoices, Session};
 pub use status::{EnrolmentChanged, Options as StatusOptions};
 pub use uninstall::{Enrolled, Plan as UninstallPlan, Run as UninstallRun, Step as UninstallStep};
 pub use update::Notice;
@@ -149,7 +149,6 @@ pub enum Command {
         no_wait: bool,
         preview: bool,
         json: bool,
-        folders: Vec<PathBuf>,
         auto_send: Option<Toggle>,
         /// `--json` only: the manifest hash that the owner confirms the first send for, after
         /// `approval_needed` named it. A hash that is not the signed manifest confirms nothing.
@@ -163,9 +162,6 @@ pub enum Command {
     Accept {
         yes: bool,
         preview: bool,
-    },
-    Folders {
-        command: FoldersCommand,
     },
     Manifest {
         command: ManifestCommand,
@@ -190,13 +186,6 @@ pub enum Command {
 pub enum Toggle {
     On,
     Off,
-}
-
-#[derive(Clone, Debug)]
-pub enum FoldersCommand {
-    List,
-    Add { path: PathBuf },
-    Remove { path: PathBuf },
 }
 
 #[derive(Clone, Debug)]
@@ -265,12 +254,6 @@ struct ApprovalWaitOptions {
     interruptible: bool,
     show_waiting: bool,
     initial: Option<std::result::Result<ApprovalProgress, WaitError>>,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum JoinOrigin {
-    Enrolled,
-    Resumed,
 }
 
 #[derive(Deserialize)]
@@ -1167,144 +1150,12 @@ fn collect_results(
     manifest: &Manifest,
     os: Os,
     device_config: Option<&device_config::DeviceConfig>,
-    repo_scan: Option<&checks::repos::RepoScan>,
 ) -> BTreeMap<String, open_pact_core::ControlValue> {
     disclosable(
         manifest,
         os,
-        checks::run(os, &manifest.body().controls, device_config, repo_scan),
+        checks::run(os, &manifest.body().controls, device_config),
     )
-}
-
-/// Manifest validation allows remotes only on repository controls and requires them there.
-fn scans_repositories(manifest: &Manifest) -> bool {
-    manifest
-        .body()
-        .controls
-        .iter()
-        .any(|control| !control.remotes.is_empty())
-}
-
-async fn scan_repositories(
-    home: &Home,
-    manifest: &Manifest,
-    config: Option<&device_config::DeviceConfig>,
-) -> Result<Option<checks::repos::RepoScan>> {
-    scan_repositories_from(home, None, manifest, config, true).await
-}
-
-/// Scans below `root`, or below the current user's home when `root` is `None`. A scan that is
-/// not `store`d leaves the home untouched.
-async fn scan_repositories_from(
-    home: &Home,
-    root: Option<&Path>,
-    manifest: &Manifest,
-    config: Option<&device_config::DeviceConfig>,
-    store: bool,
-) -> Result<Option<checks::repos::RepoScan>> {
-    if !scans_repositories(manifest) {
-        if store {
-            checks::repos::forget(&home.0)?;
-        }
-        return Ok(None);
-    }
-    let root = match root {
-        Some(root) => root.to_path_buf(),
-        None => repository_scan_root(home)?,
-    };
-    let folders = config.map_or_else(Vec::new, |config| config.folders.clone());
-    let patterns = manifest
-        .body()
-        .controls
-        .iter()
-        .flat_map(|control| control.remotes.iter().map(ToString::to_string))
-        .collect::<Vec<_>>();
-    let state = home.0.clone();
-    let scan_root = root.clone();
-    let scan =
-        tokio::task::spawn_blocking(move || checks::repos::scan(&scan_root, &folders, &patterns))
-            .await
-            .context("repository scan task stopped")??;
-    if store {
-        checks::repos::store(&state, &scan)?;
-    }
-    Ok(Some(scan))
-}
-
-/// What a scan starts from: the folders it looks in and the scan that is stored. Another command may
-/// change either while the scan runs without the home lock (`folders add`, a `check` that scans).
-#[derive(PartialEq, Eq)]
-struct ScanStart {
-    folders: Vec<PathBuf>,
-    stored: Option<checks::repos::RepoScan>,
-}
-
-impl ScanStart {
-    fn read(home: &Home) -> Self {
-        Self {
-            folders: device_config::DeviceConfig::load(home)
-                .map(|config| config.folders)
-                .unwrap_or_default(),
-            // By content, not by its time in seconds: two writes in one second differ.
-            stored: checks::repos::load_attempt(&home.0).ok().flatten(),
-        }
-    }
-}
-
-/// Stores the result of a scan that ran without the home lock. It takes the lock for the write,
-/// and writes only while the device on disk is the one that waited, for the manifest it waited for
-/// (an uninstall may have removed the home meanwhile, and the write would make it again). Else the
-/// result is dropped and the join ends with that message. When the folders or the content of the
-/// stored scan changed since the scan started, the result is older than what is on disk: it is dropped, and
-/// the next `check` scans again. It sets the lock down again only when it took it. Gives whether
-/// the result was stored.
-async fn store_scan(
-    home: &Home,
-    enrolment: &Enrolment,
-    manifest: &Manifest,
-    scan: Option<&checks::repos::RepoScan>,
-    started: &ScanStart,
-) -> Result<bool> {
-    let was_held = home_lock::is_held();
-    home_lock::take_up().await?;
-    let stored = require_same_registration(home, enrolment).and_then(|()| {
-        if ScanStart::read(home) != *started {
-            return Ok(false);
-        }
-        match scan {
-            Some(scan) => checks::repos::store(&home.0, scan)?,
-            None if !scans_repositories(manifest) => checks::repos::forget(&home.0)?,
-            None => {}
-        }
-        Ok(true)
-    });
-    if !was_held {
-        home_lock::set_down();
-    }
-    stored
-}
-
-fn repository_scan_root(_home: &Home) -> Result<PathBuf> {
-    #[cfg(test)]
-    {
-        Ok(_home.0.clone())
-    }
-    #[cfg(not(test))]
-    {
-        std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
-            .map(PathBuf::from)
-            .context("user home is not set")
-    }
-}
-
-fn stored_repo_scan(home: &Home) -> Result<Option<checks::repos::RepoScan>> {
-    checks::repos::load(&home.0, time::OffsetDateTime::now_utc().unix_timestamp())
-}
-
-fn proposal_repo_scan(home: &Home) -> Result<Option<checks::repos::RepoScan>> {
-    let now = time::OffsetDateTime::now_utc().unix_timestamp();
-    Ok(checks::repos::load_attempt(&home.0)?
-        .filter(|scan| scan.partial || checks::repos::fresh(scan, now)))
 }
 
 fn disclosable(
@@ -1492,13 +1343,6 @@ fn write_summary(
         for c in controls {
             let rule = required(c).map_or(String::new(), |r| format!("must be {r}, "));
             writeln!(output, "    {:<width$}  {rule}grace {}", c.id, c.grace)?;
-            for pattern in &c.remotes {
-                writeln!(
-                    output,
-                    "    {:<width$}  counts repositories from {pattern}",
-                    ""
-                )?;
-            }
             if let Some(why) = c
                 .description
                 .as_deref()
@@ -1697,7 +1541,6 @@ fn user_profile() -> Option<PathBuf> {
 struct SetupChoices {
     auto_send: bool,
     run_as: device_config::RunAs,
-    folders: Vec<PathBuf>,
     /// The job that step 5 stops, as the OS registers it. Only when sending is off.
     stop: Option<device_config::StoppedJob>,
 }
@@ -1707,24 +1550,12 @@ struct SetupContext {
     manifest: Manifest,
     os: Os,
     current: device_config::DeviceConfig,
-    /// Folders that hold the repositories the scan found.
-    suggested: Vec<PathBuf>,
-    /// Folders from an `open-pact.toml` of an earlier client.
-    legacy: Vec<PathBuf>,
     /// This process runs elevated on Windows.
     elevated: bool,
     /// The job that a join with sending off stops, from how the OS registers it now.
     stop: Option<device_config::StoppedJob>,
     /// Why the registration could not be read or told apart: a join with sending off refuses then.
     stop_error: Option<String>,
-}
-
-fn folder_list(folders: &[PathBuf]) -> String {
-    folders
-        .iter()
-        .map(|folder| folder.display().to_string())
-        .collect::<Vec<_>>()
-        .join(", ")
 }
 
 /// One thing that joining does, in the order it does it. The owner reads the whole list and
@@ -1763,9 +1594,6 @@ pub enum JoinAction {
     TurnOffJob {
         job: String,
         location: String,
-    },
-    ScanFolders {
-        folders: Vec<PathBuf>,
     },
     FirstClaim,
 }
@@ -1839,14 +1667,6 @@ impl std::fmt::Display for JoinAction {
                 f,
                 "After IT approves it, stop the job that runs now: turn off automatic sending. The job is the {location}."
             ),
-            Self::ScanFolders { folders } if folders.is_empty() => {
-                f.write_str("Count repositories under your home folder.")
-            }
-            Self::ScanFolders { folders } => write!(
-                f,
-                "Count repositories under your home folder. Folders you chose: {}.",
-                folder_list(folders)
-            ),
             Self::FirstClaim => f.write_str("Run the checks and send the first claim."),
         }
     }
@@ -1861,17 +1681,6 @@ fn job_runner(os: Os, elevated: bool, current: &device_config::DeviceConfig) -> 
         current.setup_answered,
         current.run_as,
     )
-}
-
-/// The lists joined, each folder once, in the order given.
-fn merged_folders(lists: &[&[PathBuf]]) -> Vec<PathBuf> {
-    let mut folders: Vec<PathBuf> = Vec::new();
-    for folder in lists.iter().flat_map(|list| list.iter()) {
-        if !folders.contains(folder) {
-            folders.push(folder.clone());
-        }
-    }
-    folders
 }
 
 /// What joining does once IT approves the device: the part of the list that step 5 and step 6 run.
@@ -1910,11 +1719,6 @@ fn after_approval_actions(
         }
         actions.push(JoinAction::TurnOffJob { job, location });
     }
-    if scans_repositories(manifest) {
-        actions.push(JoinAction::ScanFolders {
-            folders: choices.folders.clone(),
-        });
-    }
     actions.push(JoinAction::FirstClaim);
     Ok(actions)
 }
@@ -1929,8 +1733,6 @@ struct PlanInputs<'a> {
     software_key: bool,
     auto_send: bool,
     current: &'a device_config::DeviceConfig,
-    /// The folders the scan will count, with the ones the owner chose.
-    folders: &'a [PathBuf],
     /// The job that a join with sending off stops: the registration the OS has now.
     stop: Option<device_config::StoppedJob>,
     /// The command stays until IT approves the device (no `--no-wait`).
@@ -1951,7 +1753,6 @@ fn join_plan(inputs: &PlanInputs<'_>) -> Result<Vec<JoinAction>> {
         software_key,
         auto_send,
         current,
-        folders,
         stop,
         waits,
         finishes,
@@ -1971,17 +1772,8 @@ fn join_plan(inputs: &PlanInputs<'_>) -> Result<Vec<JoinAction>> {
         waits: *waits,
     });
     let choices = approval_choices(
-        &join_approval(
-            manifest,
-            *os,
-            *elevated,
-            current,
-            *auto_send,
-            folders.to_vec(),
-            stop.as_ref(),
-        ),
+        &join_approval(manifest, *os, *elevated, current, *auto_send, stop.as_ref()),
         manifest,
-        current,
     );
     let rest = after_approval_actions(home, manifest, *os, &choices)?;
     if *finishes {
@@ -2003,7 +1795,6 @@ fn join_approval(
     elevated: bool,
     current: &device_config::DeviceConfig,
     auto_send: bool,
-    folders: Vec<PathBuf>,
     stop: Option<&device_config::StoppedJob>,
 ) -> device_config::JoinApproval {
     let auto_send = auto_send && manifest.body().schedule.is_some();
@@ -2015,27 +1806,17 @@ fn join_approval(
         } else {
             current.run_as
         },
-        folders,
         stops_job: if auto_send { None } else { stop.cloned() },
+        _legacy_folders: Default::default(),
     }
 }
 
-/// The choices step 5 makes from what the owner approved. Folders count only for a manifest that
-/// counts repositories.
-fn approval_choices(
-    approval: &device_config::JoinApproval,
-    manifest: &Manifest,
-    current: &device_config::DeviceConfig,
-) -> SetupChoices {
+/// The choices step 5 makes from what the owner approved.
+fn approval_choices(approval: &device_config::JoinApproval, manifest: &Manifest) -> SetupChoices {
     let auto_send = approval.auto_send && manifest.body().schedule.is_some();
     SetupChoices {
         auto_send,
         run_as: approval.run_as,
-        folders: if scans_repositories(manifest) {
-            approval.folders.clone()
-        } else {
-            current.folders.clone()
-        },
         stop: if auto_send {
             None
         } else {
@@ -2044,28 +1825,9 @@ fn approval_choices(
     }
 }
 
-/// The owner's choices of step 5. Automatic sending needs a manifest that defines it, and folders a
-/// manifest that counts repositories. `offered` adds the folders the client found: the CLI listed
-/// them when the owner signed, and an app lists the ones it wants in `answers`.
-fn setup_answers(
-    context: &SetupContext,
-    answers: &json_out::Answers,
-    offered: bool,
-) -> SetupChoices {
+/// The owner's choices of step 5. Automatic sending needs a manifest that defines it.
+fn setup_answers(context: &SetupContext, answers: &json_out::Answers) -> SetupChoices {
     let auto_send = context.manifest.body().schedule.is_some() && answers.auto_send;
-    let mut folders = context.current.folders.clone();
-    if scans_repositories(&context.manifest) {
-        let found: Vec<PathBuf> = if offered {
-            merged_folders(&[&context.legacy, &context.suggested])
-        } else {
-            Vec::new()
-        };
-        folders = if answers.exact_folders {
-            answers.folders.clone()
-        } else {
-            merged_folders(&[&context.current.folders, &found, &answers.folders])
-        };
-    }
     let run_as = if auto_send {
         job_runner(context.os, context.elevated, &context.current)
     } else {
@@ -2074,7 +1836,6 @@ fn setup_answers(
     SetupChoices {
         auto_send,
         run_as,
-        folders,
         stop: if auto_send {
             None
         } else {
@@ -2177,21 +1938,13 @@ fn stop_for_join(
 }
 
 /// The approval that the owner gives with these choices, for the manifest that is signed now.
-fn approval_of(
-    manifest: &Manifest,
-    choices: &SetupChoices,
-    current: &device_config::DeviceConfig,
-) -> device_config::JoinApproval {
+fn approval_of(manifest: &Manifest, choices: &SetupChoices) -> device_config::JoinApproval {
     device_config::JoinApproval {
         manifest: Some(manifest.hash().clone()),
         auto_send: choices.auto_send,
         run_as: choices.run_as,
-        folders: if scans_repositories(manifest) {
-            choices.folders.clone()
-        } else {
-            current.folders.clone()
-        },
         stops_job: choices.stop.clone(),
+        _legacy_folders: Default::default(),
     }
 }
 
@@ -2207,8 +1960,7 @@ async fn apply_setup(home: &Home, choices: SetupChoices, executable: &Path) -> R
     let mut to_stop = None;
     {
         let _claim_lock = claim::lock(home).await?;
-        let mut config =
-            device_config::DeviceConfig::load_or_migrate(home, user_profile().as_deref(), true)?;
+        let mut config = device_config::DeviceConfig::load_or_migrate(home, true)?;
         if !choices.auto_send {
             let now = registered_job(home, current_os()?)?;
             // A job that is gone already is a step done. A job that is another one than the owner
@@ -2231,7 +1983,6 @@ async fn apply_setup(home: &Home, choices: SetupChoices, executable: &Path) -> R
             }
             to_stop = now;
         }
-        config.folders = choices.folders.clone();
         // A SYSTEM job needs the machine client, which can be missing. `run_as` changes only when
         // the job is installed, so an active user job keeps running while the owner fixes it.
         let system = choices.auto_send && choices.run_as == device_config::RunAs::System;
@@ -2270,8 +2021,7 @@ async fn apply_setup(home: &Home, choices: SetupChoices, executable: &Path) -> R
         return Err(SetupFailed(removal_failure_text(&error, &client_command(&home.0))).into());
     }
     let _claim_lock = claim::lock(home).await?;
-    let mut config =
-        device_config::DeviceConfig::load_or_migrate(home, user_profile().as_deref(), true)?;
+    let mut config = device_config::DeviceConfig::load_or_migrate(home, true)?;
     config.setup_answered = true;
     if !choices.auto_send {
         // The job is gone or was never there: the flag says so too.
@@ -2286,9 +2036,7 @@ async fn apply_setup(home: &Home, choices: SetupChoices, executable: &Path) -> R
 fn setup_context(home: &Home) -> Result<SetupContext> {
     let manifest = home.signed_manifest()?;
     let os = current_os()?;
-    let user_home = user_profile();
-    let scan = proposal_repo_scan(home)?;
-    let current = device_config::DeviceConfig::load_or_migrate(home, user_home.as_deref(), true)?;
+    let current = device_config::DeviceConfig::load_or_migrate(home, true)?;
     let (stop, stop_error) = match registered_job(home, os) {
         Ok(stop) => (stop, None),
         Err(error) => (None, Some(format!("{error:#}"))),
@@ -2298,20 +2046,13 @@ fn setup_context(home: &Home) -> Result<SetupContext> {
         current,
         stop,
         stop_error,
-        suggested: scan
-            .as_ref()
-            .zip(user_home.as_deref())
-            .map_or_else(Vec::new, |(scan, user_home)| {
-                device_config::suggested_folders(scan, user_home)
-            }),
-        legacy: device_config::legacy_folders(home, user_home.as_deref()),
         manifest,
         elevated: DeviceKey::process_is_elevated(),
     })
 }
 
 tokio::task_local! {
-    /// What the owner passed to an interactive `join` with `--auto-send` and `--folder`.
+    /// What the owner passed to an interactive `join` with `--auto-send`.
     static JOIN_ANSWERS: json_out::Answers;
 }
 
@@ -2333,7 +2074,7 @@ fn interactive_answers() -> json_out::Answers {
 /// the job from the registration now, and the owner approves that list again.
 fn setup_choices(context: &SetupContext) -> (SetupChoices, bool) {
     if let Some(approval) = &context.current.join_approval {
-        let mut choices = approval_choices(approval, &context.manifest, &context.current);
+        let mut choices = approval_choices(approval, &context.manifest);
         let same_manifest = approval.manifest.as_ref() == Some(context.manifest.hash());
         // A job that is gone since the owner approved stopping it is a step done: a run that
         // stopped it and ended before it saved `setup_answered` resumes without asking again.
@@ -2346,8 +2087,8 @@ fn setup_choices(context: &SetupContext) -> (SetupChoices, bool) {
         return (choices, stale);
     }
     let choices = match json_out::answers() {
-        Some(answers) => setup_answers(context, &answers, false),
-        None => setup_answers(context, &interactive_answers(), true),
+        Some(answers) => setup_answers(context, &answers),
+        None => setup_answers(context, &interactive_answers()),
     };
     (choices, false)
 }
@@ -2395,8 +2136,6 @@ pub struct ApprovalNeeded {
     pub steps: Vec<String>,
     /// Whether it would send claims automatically.
     pub auto_send: bool,
-    /// The folders it would count.
-    pub folders: Vec<PathBuf>,
     /// The manifest and the job that the list is for.
     pub identity: SetupIdentity,
 }
@@ -2406,7 +2145,6 @@ impl ApprovalNeeded {
     pub fn approved(&self) -> ApprovedSetup {
         ApprovedSetup {
             auto_send: self.auto_send,
-            folders: self.folders.clone(),
             steps: self.steps.clone(),
             identity: self.identity.clone(),
         }
@@ -2430,7 +2168,6 @@ impl std::error::Error for ApprovalNeeded {}
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ApprovedSetup {
     pub auto_send: bool,
-    pub folders: Vec<PathBuf>,
     pub steps: Vec<String>,
     /// What the steps are for besides their text: the manifest the device signed and the job that
     /// step 5 stops. Step 5 does the list only while both are the ones that the app showed.
@@ -2456,15 +2193,14 @@ fn setup_identity(context: &SetupContext, choices: &SetupChoices) -> SetupIdenti
     }
 }
 
-/// The device would do something else now than the list that the owner approved: a folder, the
-/// job or the choice changed since the app showed it. Nothing was done. An app shows `steps`
+/// The device would do something else now than the list that the owner approved: the job or the
+/// choice changed since the app showed it. Nothing was done. An app shows `steps`
 /// and asks again.
 #[derive(Debug)]
 pub struct PlanChanged {
     /// What step 5 would do now, one line each.
     pub steps: Vec<String>,
     pub auto_send: bool,
-    pub folders: Vec<PathBuf>,
     /// The manifest and the job that the new list is for.
     pub identity: SetupIdentity,
 }
@@ -2474,7 +2210,6 @@ impl PlanChanged {
     pub fn approved(&self) -> ApprovedSetup {
         ApprovedSetup {
             auto_send: self.auto_send,
-            folders: self.folders.clone(),
             steps: self.steps.clone(),
             identity: self.identity.clone(),
         }
@@ -2514,15 +2249,14 @@ fn action_lines(actions: &[JoinAction]) -> Vec<String> {
 /// Forgets an approval that no longer describes this device. The owner approves again.
 async fn forget_join_approval(home: &Home) -> Result<()> {
     let _claim_lock = claim::lock(home).await?;
-    let mut config =
-        device_config::DeviceConfig::load_or_migrate(home, user_profile().as_deref(), true)?;
+    let mut config = device_config::DeviceConfig::load_or_migrate(home, true)?;
     if config.join_approval.take().is_some() {
         config.save(home)?;
     }
     Ok(())
 }
 
-/// Wizard step 5: the job and the folders that the owner approved, then the first check.
+/// Wizard step 5: the job that the owner approved, then the first check.
 async fn setup_device(home: &Home, insecure_dev: bool, executable: &Path) -> Result<ExitCode> {
     wizard_step(5, "Set up this device");
     let context = setup_context(home)?;
@@ -2550,7 +2284,6 @@ async fn setup_device(home: &Home, insecure_dev: bool, executable: &Path) -> Res
             Ok(PlanChanged {
                 steps: lines(now)?,
                 auto_send: now.auto_send,
-                folders: now.folders.clone(),
                 identity: setup_identity(&context, now),
             })
         };
@@ -2563,24 +2296,15 @@ async fn setup_device(home: &Home, insecure_dev: bool, executable: &Path) -> Res
                 let now = if approved {
                     choices.clone()
                 } else {
-                    // The folders are the ones the owner confirmed.
                     setup_answers(
                         &context,
                         &json_out::Answers {
                             auto_send: shown.auto_send,
-                            folders: shown.folders.clone(),
-                            exact_folders: true,
                             ..json_out::Answers::default()
                         },
-                        false,
                     )
                 };
-                let folders_differ =
-                    scans_repositories(&context.manifest) && now.folders != shown.folders;
-                if lines(&now)? != shown.steps
-                    || folders_differ
-                    || setup_identity(&context, &now) != shown.identity
-                {
+                if lines(&now)? != shown.steps || setup_identity(&context, &now) != shown.identity {
                     return Err(planned(&now)?.into());
                 }
                 choices = now;
@@ -2592,7 +2316,7 @@ async fn setup_device(home: &Home, insecure_dev: bool, executable: &Path) -> Res
                 // manifest or a job that is not this one. The saved approval does not run. It is
                 // dropped, the caller gets the list that these flags would do, and the same flags
                 // on the next call approve it.
-                let now = setup_answers(&context, &json_out::answers().unwrap_or_default(), false);
+                let now = setup_answers(&context, &json_out::answers().unwrap_or_default());
                 let changed = planned(&now)?;
                 forget_join_approval(home).await?;
                 return Err(changed.into());
@@ -2602,7 +2326,6 @@ async fn setup_device(home: &Home, insecure_dev: bool, executable: &Path) -> Res
                 return Err(ApprovalNeeded {
                     steps: lines(&choices)?,
                     auto_send: choices.auto_send,
-                    folders: choices.folders.clone(),
                     identity: setup_identity(&context, &choices),
                 }
                 .into());
@@ -2639,13 +2362,9 @@ async fn setup_device(home: &Home, insecure_dev: bool, executable: &Path) -> Res
     if !approved {
         // The owner confirmed this list now. Keep it before the first write of step 5, so that a
         // step that fails is done again from this list, not from a question.
-        save_join_approval(
-            home,
-            approval_of(&context.manifest, &choices, &context.current),
-        )
-        .await?;
+        save_join_approval(home, approval_of(&context.manifest, &choices)).await?;
     }
-    let detail = serde_json::json!({ "auto_send": choices.auto_send, "folders": choices.folders });
+    let detail = serde_json::json!({ "auto_send": choices.auto_send });
     if let Err(error) = Box::pin(apply_setup(home, choices.clone(), executable)).await {
         if error.is::<JobChanged>() {
             // Another process changed the job after the list was read. Nothing was done to it.
@@ -2667,7 +2386,6 @@ async fn setup_device(home: &Home, insecure_dev: bool, executable: &Path) -> Res
                 )?),
                 auto_send: now.auto_send,
                 identity: setup_identity(&context, &now),
-                folders: now.folders,
             }
             .into());
         }
@@ -2695,8 +2413,7 @@ async fn first_claim(home: &Home, insecure_dev: bool, executable: &Path) -> Resu
 /// they did not approve it for: they are asked again. An app gets [`ApprovalNeeded`] with the one
 /// line it shows, and passes it back to approve it. No saved approval asks nothing.
 async fn first_send_consent(home: &Home) -> Result<bool> {
-    let config =
-        device_config::DeviceConfig::load_or_migrate(home, user_profile().as_deref(), false)?;
+    let config = device_config::DeviceConfig::load_or_migrate(home, false)?;
     let signed = home.signed_manifest()?.hash().clone();
     let answers = if json_out::active() {
         json_out::answers().unwrap_or_default()
@@ -2710,17 +2427,17 @@ async fn first_send_consent(home: &Home) -> Result<bool> {
         .as_ref()
         .is_some_and(|given| given != &signed);
     let sent_before = claims_may_have_been_sent(home);
-    let (auto_send, folders) = match &config.join_approval {
+    let auto_send = match &config.join_approval {
         Some(approval) if !wrong_hash && approval.manifest.as_ref() == Some(&signed) => {
             return Ok(true);
         }
-        Some(approval) => (approval.auto_send, approval.folders.clone()),
+        Some(approval) => approval.auto_send,
         // A claim was accepted and its checkpoint verified: the first send is done, and nothing is
         // left to ask.
         None if !wrong_hash && config.verified_send => return Ok(true),
         // An older client finished step 5 and did not save what the owner approved: nothing says
         // that the owner approved this first send, so they are asked for the manifest of now.
-        None => (config.auto_send, config.folders.clone()),
+        None => config.auto_send,
     };
     let not_sent = if sent_before {
         ""
@@ -2754,7 +2471,6 @@ async fn first_send_consent(home: &Home) -> Result<bool> {
             return Err(ApprovalNeeded {
                 steps: vec![line],
                 auto_send,
-                folders,
                 identity: SetupIdentity {
                     manifest: signed,
                     job: None,
@@ -2772,8 +2488,7 @@ async fn first_send_consent(home: &Home) -> Result<bool> {
     // This consent holds for the manifest that is signed now, so a send that fails again does
     // not ask a second time (with a saved approval: an older client saved none).
     let _claim_lock = claim::lock(home).await?;
-    let mut config =
-        device_config::DeviceConfig::load_or_migrate(home, user_profile().as_deref(), true)?;
+    let mut config = device_config::DeviceConfig::load_or_migrate(home, true)?;
     if let Some(approval) = config.join_approval.as_mut() {
         approval.manifest = Some(signed);
         config.save(home)?;
@@ -2804,84 +2519,6 @@ async fn send_first_claim(home: &Home, insecure_dev: bool, executable: &Path) ->
     }
     wizard_step(6, "First check and claim");
     check_impl(home, insecure_dev, executable, false).await
-}
-
-/// The owner's repository folders.
-fn folders_list(home: &Home) -> Result<Vec<PathBuf>> {
-    Ok(
-        device_config::DeviceConfig::load_or_migrate(home, user_profile().as_deref(), false)?
-            .folders,
-    )
-}
-
-/// Adds a repository folder, under the claim lock. Gives the absolute folder and whether it is new.
-async fn folder_add(home: &Home, path: &Path) -> Result<(PathBuf, bool)> {
-    let user_home = user_profile();
-    let _claim_lock = claim::lock(home).await?;
-    let mut config =
-        device_config::DeviceConfig::load_or_migrate(home, user_home.as_deref(), true)?;
-    let folder = device_config::absolute_folder(path, user_home.as_deref())?;
-    let added = config.add_folder(folder.clone());
-    if added {
-        config.save(home)?;
-    }
-    Ok((folder, added))
-}
-
-/// Removes a repository folder, under the claim lock. Gives the absolute folder.
-async fn folder_remove(home: &Home, path: &Path) -> Result<PathBuf> {
-    let user_home = user_profile();
-    let _claim_lock = claim::lock(home).await?;
-    let mut config =
-        device_config::DeviceConfig::load_or_migrate(home, user_home.as_deref(), true)?;
-    let folder = device_config::absolute_folder(path, user_home.as_deref())?;
-    if !config.remove_folder(&folder) {
-        bail!("{} is not listed", folder.display());
-    }
-    config.save(home)?;
-    Ok(folder)
-}
-
-/// `folders list|add|remove`: the owner's repository folders.
-async fn folders(home: &Home, command: FoldersCommand) -> Result<ExitCode> {
-    match command {
-        FoldersCommand::List => {
-            let folders = folders_list(home)?;
-            if folders.is_empty() {
-                println!(
-                    "No folders. Add one with `{} folders add <path>`.",
-                    client_command(&home.0)
-                );
-            }
-            for folder in &folders {
-                println!("{}", folder.display());
-            }
-        }
-        FoldersCommand::Add { path } => {
-            let (folder, added) = folder_add(home, &path).await?;
-            if !folder.is_dir() {
-                println!("note: {} is not an existing folder yet.", folder.display());
-            }
-            if added {
-                println!("Added {}.", folder.display());
-            } else {
-                println!("{} is already listed.", folder.display());
-            }
-            if home
-                .signed_manifest()
-                .is_ok_and(|manifest| !scans_repositories(&manifest))
-            {
-                println!(
-                    "The manifest you signed has no repository control, so no check uses folders now."
-                );
-            }
-        }
-        FoldersCommand::Remove { path } => {
-            let folder = folder_remove(home, &path).await?;
-            println!("Removed {}.", folder.display());
-        }
-    }
-    Ok(ExitCode::SUCCESS)
 }
 
 async fn after_approval(
@@ -4042,8 +3679,8 @@ fn print_approved_next_step(command: &str, setup_pending: bool) {
     println!("\n{}", approved_next_hint(command, setup_pending));
 }
 
-/// Whether step 5 of the wizard has not run for this device: the job, the folders and the first
-/// claim that the owner approved or still has to approve wait for `join`.
+/// Whether step 5 of the wizard has not run for this device: the job and the first claim
+/// that the owner approved or still has to approve wait for `join`.
 fn setup_pending(home: &Home) -> bool {
     device_config::DeviceConfig::load(home).is_ok_and(|config| !config.setup_answered)
 }
@@ -4066,35 +3703,14 @@ fn approval_confirmation() -> &'static str {
     "This device is approved."
 }
 
-fn step_four_intro(
-    progress: Option<ApprovalProgress>,
-    device_code: &str,
-    scans_repositories: bool,
-) -> String {
+fn step_four_intro(progress: Option<ApprovalProgress>, device_code: &str) -> String {
     match progress {
         Some(ApprovalProgress::Approved) => "  This device is already approved.\n".to_string(),
         Some(ApprovalProgress::ProofPending) => String::new(),
-        _ if scans_repositories => format!(
-            "  {device_code}\n\n  Read this code to IT. IT approves the device with it.\n  The client now looks for managed repositories in your home folder to suggest folders for the repository checks.\n"
-        ),
         _ => {
             format!("  {device_code}\n\n  Read this code to IT. IT approves the device with it.\n")
         }
     }
-}
-
-fn approval_scan_output(
-    scan: Option<&checks::repos::RepoScan>,
-    user_home: &Path,
-    wait_message: Option<&str>,
-) -> String {
-    let mut output = scan.map_or_else(String::new, |scan| {
-        device_config::managed_repo_summary(scan, user_home)
-    });
-    if let Some(message) = wait_message {
-        output.push_str(&format!("  {message}\n"));
-    }
-    output
 }
 
 fn approval_exit(wait: ApprovalWait, command: &str, setup_pending: bool) -> ExitCode {
@@ -4121,7 +3737,6 @@ async fn wait_after_join(
     manifest: &Manifest,
     options: JoinOptions<'_>,
     wizard: bool,
-    origin: JoinOrigin,
 ) -> Result<ExitCode> {
     let command = client_command(&home.0);
     let wizard = wizard && !options.no_wait;
@@ -4131,20 +3746,7 @@ async fn wait_after_join(
             serde_json::json!({ "device_code": device_code(&enrolment.device) }),
         );
         let code = ui::device_code_line(&device_code(&enrolment.device), ui::styled());
-        print!(
-            "{}",
-            step_four_intro(None, &code, scans_repositories(manifest))
-        );
-        if current_os()? == Os::Macos && scans_repositories(manifest) {
-            println!("  If macOS asks for access to a folder, you can deny it.");
-        }
-        let config = device_config::DeviceConfig::load_or_migrate(home, None, false)?;
-        if let Some(scan) = scan_repositories(home, manifest, Some(&config)).await? {
-            print!(
-                "{}",
-                device_config::managed_repo_summary(&scan, &repository_scan_root(home)?)
-            );
-        }
+        print!("{}", step_four_intro(None, &code));
         println!("\nNext, after IT approves:");
         println!(
             "  1. {command} join, which does the rest of the list you approved when you signed and sends the first claim"
@@ -4153,55 +3755,22 @@ async fn wait_after_join(
         return Ok(ExitCode::SUCCESS);
     }
 
-    let resumed = origin == JoinOrigin::Resumed;
     let _ = WIZARD_APPROVAL_WAIT.try_with(|active| active.set(true));
-    wizard_step(
-        4,
-        if resumed {
-            "Review managed repositories"
-        } else {
-            "Wait for IT approval"
-        },
-    );
-    let config = match device_config::DeviceConfig::load_or_migrate(home, None, false) {
-        Ok(config) => Some(config),
-        Err(_) if resumed && wizard => None,
-        Err(error) => return Err(error),
-    };
-    // The scan stores its result under the home lock, after the wait: it runs while the lock is down.
-    let scan_started = ScanStart::read(home);
-    let scan = scan_repositories_from(home, None, manifest, config.as_ref(), false);
-    tokio::pin!(scan);
+    wizard_step(4, "Wait for IT approval");
     let result = tokio::select! {
         () = host::interrupted() => {
             println!("\n{}", stopped_message(4, &format!("{command} join")));
             return Err(Interrupted.into());
         }
         result = async {
-            let mut completed_scan = None;
             // A new enrolment reads its first status as a resume does, so a first answer that
             // ends the join shows no waiting status before it.
-            let initial = {
-                let poll = poll_approval(http, home, enrolment, manifest);
-                tokio::pin!(poll);
-                Some(tokio::select! {
-                    result = &mut poll => result,
-                    result = &mut scan => {
-                        // The first status is read without the lock; the scan stores under it.
-                        let scan = result?;
-                        let stored =
-                            store_scan(home, enrolment, manifest, scan.as_ref(), &scan_started)
-                                .await?;
-                        completed_scan = Some(scan.filter(|_| stored));
-                        poll.await
-                    }
-                })
-            };
+            let initial = Some(poll_approval(http, home, enrolment, manifest).await);
             let initial_progress = initial
                 .as_ref()
                 .and_then(|result| result.as_ref().ok().copied());
             // A first poll that ended for good (an uninstall, a changed registration, an alarm)
-            // ends the join at once: no waiting status, device code or scan is shown before it.
+            // ends the join at once: no waiting status or device code is shown before it.
             // A network error keeps the retry of the wait.
             match initial {
                 Some(Err(WaitError::Fatal(error))) => return Err(error),
@@ -4220,13 +3789,7 @@ async fn wait_after_join(
                 );
                 &code
             };
-            print!(
-                "{}",
-                step_four_intro(initial_progress, intro_code, scans_repositories(manifest))
-            );
-            if current_os()? == Os::Macos && scans_repositories(manifest) {
-                println!("  If macOS asks for access to a folder, you can deny it.");
-            }
+            print!("{}", step_four_intro(initial_progress, intro_code));
             let wait_message = if wizard {
                 match initial_progress {
                     Some(ApprovalProgress::Approved | ApprovalProgress::Revoked) => None,
@@ -4238,7 +3801,9 @@ async fn wait_after_join(
             } else {
                 None
             };
-
+            if let Some(message) = wait_message {
+                println!("  {message}");
+            }
             let approval = wait_for_approval_with_status(
                 http,
                 home,
@@ -4255,57 +3820,7 @@ async fn wait_after_join(
                     initial,
                 },
             );
-            tokio::pin!(approval);
-            let approval = if let Some(scan) = completed_scan {
-                print!(
-                    "{}",
-                    approval_scan_output(
-                        scan.as_ref(),
-                        &repository_scan_root(home)?,
-                        wait_message
-                    )
-                );
-                approval.await?
-            } else {
-                tokio::select! {
-                    result = &mut scan => {
-                        let scan = result?;
-                        // Shown only after the check and the store: a scan that is dropped, or
-                        // that ends after an uninstall, shows nothing.
-                        let stored =
-                            store_scan(home, enrolment, manifest, scan.as_ref(), &scan_started)
-                                .await?;
-                        print!(
-                            "{}",
-                            approval_scan_output(
-                                scan.filter(|_| stored).as_ref(),
-                                &repository_scan_root(home)?,
-                                wait_message
-                            )
-                        );
-                        approval.await?
-                    }
-                    result = &mut approval => {
-                        let result = result?;
-                        if matches!(&result, Ok(ApprovalWait::Approved)) {
-                            let scan = scan.await?;
-                            let stored =
-                                store_scan(home, enrolment, manifest, scan.as_ref(), &scan_started)
-                                    .await?;
-                            print!(
-                                "{}",
-                                approval_scan_output(
-                                    scan.filter(|_| stored).as_ref(),
-                                    &repository_scan_root(home)?,
-                                    wait_message
-                                )
-                            );
-                        }
-                        result
-                    }
-                }
-            };
-            Ok::<_, anyhow::Error>(approval)
+            approval.await
         } => result,
     };
     let _ = WIZARD_APPROVAL_WAIT.try_with(|active| active.set(false));
@@ -4362,11 +3877,10 @@ async fn continue_saved_join(
     enrolment: &Enrolment,
     manifest: &Manifest,
     options: JoinOptions<'_>,
-    origin: JoinOrigin,
 ) -> Result<ExitCode> {
     let wizard = wizard_enabled(options.no_wait);
     Box::pin(wait_after_join(
-        http, home, enrolment, manifest, options, wizard, origin,
+        http, home, enrolment, manifest, options, wizard,
     ))
     .await
 }
@@ -4429,39 +3943,12 @@ async fn resume_join(
             no_wait,
             poll_interval,
         },
-        JoinOrigin::Resumed,
     )
     .await
 }
 
-/// The folders joining counts: the owner's, an earlier client's, the ones the scan found, and the
-/// ones the owner passed.
-async fn join_folders(
-    home: &Home,
-    manifest: &Manifest,
-    current: &device_config::DeviceConfig,
-    chosen: &[PathBuf],
-) -> Result<Vec<PathBuf>> {
-    let user_home = user_profile();
-    let suggested = match (
-        scan_repositories_from(home, None, manifest, None, false).await?,
-        user_home.as_deref(),
-    ) {
-        (Some(scan), Some(user_home)) => device_config::suggested_folders(&scan, user_home),
-        _ => Vec::new(),
-    };
-    let legacy = device_config::legacy_folders(home, user_home.as_deref());
-    Ok(merged_folders(&[
-        &current.folders,
-        &legacy,
-        &suggested,
-        chosen,
-    ]))
-}
-
 /// What the owner approves when a caller gives the answers up front (`join --json`, an app): the
-/// list that the caller showed. An app that shows the whole list replaces the folders of the
-/// device; the CLI adds to them.
+/// list that the caller showed.
 fn answered_join_approval(
     home: &Home,
     manifest: &Manifest,
@@ -4469,13 +3956,6 @@ fn answered_join_approval(
     current: &device_config::DeviceConfig,
     answers: &json_out::Answers,
 ) -> Result<device_config::JoinApproval> {
-    let folders = if !scans_repositories(manifest) {
-        current.folders.clone()
-    } else if answers.exact_folders {
-        answers.folders.clone()
-    } else {
-        merged_folders(&[&current.folders, &answers.folders])
-    };
     let stop = stop_for_join(home, os, manifest, answers.auto_send)?;
     Ok(join_approval(
         manifest,
@@ -4483,7 +3963,6 @@ fn answered_join_approval(
         DeviceKey::process_is_elevated(),
         current,
         answers.auto_send,
-        folders,
         stop.as_ref(),
     ))
 }
@@ -4492,8 +3971,7 @@ fn answered_join_approval(
 /// later does exactly that.
 async fn save_join_approval(home: &Home, approval: device_config::JoinApproval) -> Result<()> {
     let _claim_lock = claim::lock(home).await?;
-    let mut config =
-        device_config::DeviceConfig::load_or_migrate(home, user_profile().as_deref(), true)?;
+    let mut config = device_config::DeviceConfig::load_or_migrate(home, true)?;
     config.join_approval = Some(approval);
     config.save(home)
 }
@@ -4522,10 +4000,8 @@ async fn print_join_plan(
     waits: bool,
     finishes: bool,
 ) -> Result<device_config::JoinApproval> {
-    let current =
-        device_config::DeviceConfig::load_or_migrate(home, user_profile().as_deref(), false)?;
+    let current = device_config::DeviceConfig::load_or_migrate(home, false)?;
     let answers = interactive_answers();
-    let folders = join_folders(home, manifest, &current, &answers.folders).await?;
     let elevated = DeviceKey::process_is_elevated();
     let stop = stop_for_join(home, os, manifest, answers.auto_send)?;
     let plan = join_plan(&PlanInputs {
@@ -4537,7 +4013,6 @@ async fn print_join_plan(
         software_key,
         auto_send: answers.auto_send,
         current: &current,
-        folders: &folders,
         stop: stop.clone(),
         waits,
         finishes,
@@ -4565,7 +4040,6 @@ async fn print_join_plan(
         elevated,
         &current,
         answers.auto_send,
-        folders,
         stop.as_ref(),
     ))
 }
@@ -4714,7 +4188,6 @@ async fn join(
                         no_wait,
                         poll_interval,
                     },
-                    JoinOrigin::Resumed,
                 )
                 .await;
             }
@@ -4740,8 +4213,7 @@ async fn join(
         reading.0.display()
     );
     let approval = if json_out::active() {
-        let current =
-            device_config::DeviceConfig::load_or_migrate(home, user_profile().as_deref(), false)?;
+        let current = device_config::DeviceConfig::load_or_migrate(home, false)?;
         answered_join_approval(
             home,
             &manifest,
@@ -4865,7 +4337,6 @@ async fn join(
                 no_wait,
                 poll_interval,
             },
-            JoinOrigin::Enrolled,
         )
         .await;
     }
@@ -5207,7 +4678,7 @@ async fn check_dry_run(home: &Home, insecure_dev: bool) -> Result<ExitCode> {
 }
 
 async fn check_preview(home: &Home, insecure_dev: bool) -> Result<claim::Preview> {
-    claim::prepare(home, None, claim::ScanPolicy::Preview, insecure_dev)
+    claim::prepare(home, true, insecure_dev)
         .await?
         .dry_run(home)
         .await
@@ -5274,7 +4745,7 @@ async fn check_run(
     show_resume_hint: bool,
 ) -> Result<claim::Outcome> {
     let _claim_lock = claim::lock(home).await?;
-    let prepared = claim::prepare(home, None, claim::ScanPolicy::Always, insecure_dev).await?;
+    let prepared = claim::prepare(home, false, insecure_dev).await?;
     if let Some(notice) = device_config::legacy_notice(
         home,
         device_config::Surface::Check,
@@ -5305,7 +4776,7 @@ async fn check_run(
     }
     let outcome = prepared.send(home, || std::future::ready(true)).await?;
     if matches!(outcome, claim::Outcome::Accepted { .. })
-        && let Err(error) = record_verified_send(home, user_profile().as_deref())
+        && let Err(error) = record_verified_send(home)
     {
         eprintln!("warning: could not clear the saved approval of the first send: {error:#}");
     }
@@ -5315,8 +4786,8 @@ async fn check_run(
 /// A claim is accepted and its log checkpoint verified: the first send is done, whichever command
 /// sent it. One write marks it (`verified_send`) and spends what the owner approved for the first
 /// send. Step 5 keeps its approval until it ran. The caller holds the claim lock.
-fn record_verified_send(home: &Home, user_home: Option<&Path>) -> Result<()> {
-    let mut config = device_config::DeviceConfig::load_or_migrate(home, user_home, true)?;
+fn record_verified_send(home: &Home) -> Result<()> {
+    let mut config = device_config::DeviceConfig::load_or_migrate(home, true)?;
     let spent = config.setup_answered && config.join_approval.take().is_some();
     if spent || !config.verified_send {
         config.verified_send = true;
@@ -5847,7 +5318,6 @@ pub struct JoinPreview {
     pub controls: Vec<PreviewControl>,
     pub disclosed_metadata: Vec<String>,
     pub schedule: Option<open_pact_core::Schedule>,
-    pub folders: Vec<PathBuf>,
     /// Everything joining does, in order. Signing approves all of it.
     pub plan: Vec<JoinAction>,
 }
@@ -5877,12 +5347,8 @@ fn requirement_text(control: &open_pact_core::Control, os: Os) -> String {
 pub(crate) struct PreviewChoices {
     pub(crate) software_key: bool,
     pub(crate) auto_send: bool,
-    pub(crate) folders: Vec<PathBuf>,
     /// `--no-wait`: the command ends after the enrolment.
     pub(crate) no_wait: bool,
-    /// The run it previews is `join --json`: its answers are the flags, so it counts the folders
-    /// of the device and the ones passed, and no folder that the client found.
-    pub(crate) answered: bool,
     /// The run it previews has no terminal and no `--json`: it stops after the enrolment, as with
     /// `--no-wait`, and a later `join` does the rest.
     pub(crate) unattended: bool,
@@ -5893,9 +5359,7 @@ impl Default for PreviewChoices {
         Self {
             software_key: false,
             auto_send: true,
-            folders: Vec::new(),
             no_wait: false,
-            answered: false,
             unattended: false,
         }
     }
@@ -5934,18 +5398,7 @@ async fn join_preview(
     })?;
     let os = current_os()?;
     let body = manifest.body();
-    let user_home = user_profile();
-    let current = device_config::DeviceConfig::load_or_migrate(home, user_home.as_deref(), false)
-        .unwrap_or_default();
-    // The folders the run counts: `join --json` takes the device's and the ones passed (see
-    // `answered_join_approval`), and a run with a terminal adds the ones the client found.
-    let folders = if !choices.answered {
-        join_folders(home, &manifest, &current, &choices.folders).await?
-    } else if scans_repositories(&manifest) {
-        merged_folders(&[&current.folders, &choices.folders])
-    } else {
-        current.folders.clone()
-    };
+    let current = device_config::DeviceConfig::load_or_migrate(home, false).unwrap_or_default();
     let stop = stop_for_join(home, os, &manifest, choices.auto_send)?;
     let plan = join_plan(&PlanInputs {
         home,
@@ -5956,7 +5409,6 @@ async fn join_preview(
         software_key: choices.software_key,
         auto_send: choices.auto_send,
         current: &current,
-        folders: &folders,
         stop,
         waits: !choices.no_wait,
         finishes: !choices.no_wait && !choices.unattended,
@@ -5985,7 +5437,6 @@ async fn join_preview(
             .map(ToString::to_string)
             .collect(),
         schedule: body.schedule.clone(),
-        folders,
         plan,
     };
     Ok((preview, matches))
@@ -6114,18 +5565,12 @@ async fn join_run(
 /// What the flags of `join --json` answer.
 fn join_json_answers(
     auto_send: Option<Toggle>,
-    folders: &[PathBuf],
     confirm_first_send: Option<ManifestHash>,
 ) -> Result<json_out::Answers> {
     Ok(json_out::Answers {
         auto_send: auto_send != Some(Toggle::Off),
-        folders: folders
-            .iter()
-            .map(|folder| device_config::absolute_folder(folder, user_profile().as_deref()))
-            .collect::<Result<_>>()?,
-        // `--auto-send on|off` is the caller's explicit answer for sending, and the folders it
-        // names are the folders it approves: a caller that passes them has approved the list they
-        // make. Without that flag the join approves nothing, and a resumed join that holds no
+        // `--auto-send on|off` is the caller's explicit answer for sending: it approves the list
+        // the caller makes. Without that flag the join approves nothing, and a resumed join that holds no
         // saved approval asks first.
         approved: if auto_send.is_some() {
             json_out::Approval::Flags
@@ -6340,10 +5785,6 @@ pub(crate) fn home_access(command: &Command) -> HomeAccess {
         Command::Check { dry_run: false, .. } => HomeAccess::Writes,
         Command::Accept { preview: true, .. } => HomeAccess::Reads,
         Command::Accept { preview: false, .. } => HomeAccess::Writes,
-        Command::Folders { command } => match command {
-            FoldersCommand::List => HomeAccess::Reads,
-            FoldersCommand::Add { .. } | FoldersCommand::Remove { .. } => HomeAccess::Writes,
-        },
         Command::Manifest { command } => match command {
             ManifestCommand::Show
             | ManifestCommand::Check { .. }
@@ -6443,7 +5884,6 @@ async fn dispatch(
             software_key,
             no_wait,
             json,
-            folders,
             auto_send,
             ..
         } => Ok(join_preview_json(
@@ -6455,12 +5895,7 @@ async fn dispatch(
             &PreviewChoices {
                 software_key,
                 auto_send: auto_send != Some(Toggle::Off),
-                folders: folders
-                    .iter()
-                    .map(|folder| device_config::absolute_folder(folder, user_profile().as_deref()))
-                    .collect::<Result<_>>()?,
                 no_wait,
-                answered: json,
                 unattended: !json && !host::interactive(),
             },
             json_out::Json::new(std::io::stdout(), json_out::Answers::default()),
@@ -6471,7 +5906,6 @@ async fn dispatch(
             software_key,
             no_wait,
             json: true,
-            folders,
             auto_send,
             confirm_first_send,
             ..
@@ -6487,7 +5921,7 @@ async fn dispatch(
             },
             json_out::Json::new(
                 std::io::stdout(),
-                join_json_answers(auto_send, &folders, confirm_first_send)?,
+                join_json_answers(auto_send, confirm_first_send)?,
             ),
         )
         .await),
@@ -6496,16 +5930,11 @@ async fn dispatch(
             yes,
             software_key,
             no_wait,
-            folders,
             auto_send,
             ..
         } => {
             let answers = json_out::Answers {
                 auto_send: auto_send != Some(Toggle::Off),
-                folders: folders
-                    .iter()
-                    .map(|folder| device_config::absolute_folder(folder, user_profile().as_deref()))
-                    .collect::<Result<_>>()?,
                 ..json_out::Answers::default()
             };
             JOIN_ANSWERS
@@ -6577,7 +6006,6 @@ async fn dispatch(
         )
         .await),
         Command::Accept { yes, .. } => accept(home, yes, insecure_dev, executable).await,
-        Command::Folders { command } => folders(home, command).await,
         Command::Manifest {
             command: ManifestCommand::Show,
         } => {
@@ -6890,85 +6318,15 @@ mod tests {
     }
 
     #[test]
-    fn step_four_prints_scan_summary_before_the_waiting_message() {
-        let home = Path::new("/home/example");
-        let scan = checks::repos::RepoScan {
-            scanned_at: time::OffsetDateTime::now_utc().unix_timestamp(),
-            managed_repos_outside: 2,
-            managed_repos_total: 2,
-            outside_paths: Vec::new(),
-            managed_paths: Some(vec![home.join("work/one"), home.join("work/two")]),
-            partial: true,
-            access_denied: false,
-            causes: Vec::new(),
-        };
-        let output = approval_scan_output(
-            Some(&scan),
-            home,
-            Some("The client is still waiting for IT approval. Keep this window open."),
-        );
-        let found = output.find("Found 2 managed repositories:").unwrap();
-        let locations = output.find("~/work (2)").unwrap();
-        let partial = output.find("scan was partial").unwrap();
-        let waiting = output.find("still waiting for IT approval").unwrap();
-        assert!(
-            found < locations && locations < partial && partial < waiting,
-            "{output}"
-        );
-        assert!(!approval_scan_output(Some(&scan), home, None).contains("still waiting"));
-    }
-
-    #[test]
     fn step_four_intro_distinguishes_approved_resume_from_pending_approval() {
-        let approved = step_four_intro(Some(ApprovalProgress::Approved), "CODE", true);
+        let approved = step_four_intro(Some(ApprovalProgress::Approved), "CODE");
         assert!(approved.contains("This device is already approved."));
         assert!(!approved.contains("Read this code to IT"));
         assert!(!approved.contains("Keep this window open"));
 
-        let pending = step_four_intro(Some(ApprovalProgress::Pending), "CODE", true);
+        let pending = step_four_intro(Some(ApprovalProgress::Pending), "CODE");
         assert!(pending.contains("CODE"));
         assert!(pending.contains("Read this code to IT. IT approves the device with it."));
-    }
-
-    #[tokio::test]
-    async fn manifest_without_repository_controls_skips_the_repository_scan() {
-        let dir = tempfile::tempdir().unwrap();
-        let home = Home(dir.path().to_path_buf());
-        let repo = dir.path().join("work/app");
-        fs::create_dir_all(repo.join(".git")).unwrap();
-        fs::write(
-            repo.join(".git/config"),
-            "[remote \"origin\"]\n url = git@github.com:example-org/app.git\n",
-        )
-        .unwrap();
-        let with_controls = include_str!("../../../examples/manifest.toml").replace("\r\n", "\n");
-        let without_controls = ["managed_repos_outside", "managed_repos_total"]
-            .iter()
-            .fold(with_controls.clone(), |toml, id| {
-                let start = toml.find(&format!("[[control]]\nid = \"{id}\"\n")).unwrap();
-                let end = start + toml[start..].find("\n\n").unwrap() + 2;
-                format!("{}{}", &toml[..start], &toml[end..])
-            });
-        let without_controls = Manifest::parse(without_controls.as_bytes()).unwrap();
-        assert!(!scans_repositories(&without_controls));
-        assert!(!step_four_intro(None, "CODE", false).contains("looks for managed repositories"));
-
-        fs::write(home.file("repo-scan.json"), "{}").unwrap();
-        assert!(
-            scan_repositories(&home, &without_controls, None)
-                .await
-                .unwrap()
-                .is_none()
-        );
-        assert!(!home.file("repo-scan.json").exists());
-
-        let with_controls = Manifest::parse(with_controls.as_bytes()).unwrap();
-        let scan = scan_repositories(&home, &with_controls, None)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(scan.managed_repos_total, 1);
-        assert!(home.file("repo-scan.json").is_file());
     }
 
     #[tokio::test]
@@ -6985,7 +6343,6 @@ mod tests {
         let choices = SetupChoices {
             auto_send: true,
             run_as: device_config::RunAs::System,
-            folders: Vec::new(),
             stop: None,
         };
         // Only Windows can install a SYSTEM job, so the install fails here. Step 5 fails with it, and
@@ -7004,7 +6361,6 @@ mod tests {
         let choices = SetupChoices {
             auto_send: false,
             run_as: device_config::RunAs::User,
-            folders: Vec::new(),
             stop: None,
         };
         let _ = apply_setup(&home, choices, &std::env::current_exe().unwrap()).await;
@@ -8449,19 +7805,6 @@ mod tests {
         );
     }
 
-    fn with_repository_control(toml: &str) -> String {
-        let controlled = toml.replacen(
-            "[log]",
-            "[[control]]\nid = \"managed_repos_total\"\nsource = \"company_policy\"\ncheck = \"builtin:managed_repos_total@1\"\nremotes = [\"github.com/example-org/\"]\noutput = { integer = { min = 0, max = 2147483647 } }\nrequired = {}\ngrace = \"1d\"\n\n[log]",
-            1,
-        );
-        assert_ne!(
-            controlled, toml,
-            "the [log] anchor moved, so no repository control was added"
-        );
-        controlled
-    }
-
     #[tokio::test]
     async fn approved_resume_checks_status_when_wizard_is_disabled() {
         const CHILD: &str = "OPEN_PACT_APPROVED_RESUME_TEST_CHILD";
@@ -8546,192 +7889,11 @@ mod tests {
                 poll_interval: APPROVAL_POLL_INTERVAL,
             },
             false,
-            JoinOrigin::Resumed,
         )
         .await
         .unwrap();
 
         assert_eq!(code, ExitCode::SUCCESS);
-        let requests = gateway.requests();
-        let status = requests
-            .iter()
-            .position(|request| request == "POST /v1/device/status")
-            .unwrap();
-        let proof = requests
-            .iter()
-            .position(|request| request == "POST /v1/log/mine")
-            .unwrap();
-        assert!(status < proof, "status is checked before its signed proof");
-        assert_eq!(
-            requests
-                .iter()
-                .filter(|request| request.as_str() == "POST /v1/device/status")
-                .count(),
-            1
-        );
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn resumed_join_scans_while_first_status_response_is_pending() {
-        use std::sync::{
-            Arc,
-            atomic::{AtomicBool, Ordering},
-        };
-
-        let company = Company::new();
-        let witness = Witness::new();
-        let toml = with_repository_control(&witnessed_manifest(&witness));
-        let dir = tempfile::tempdir().unwrap();
-        let home = enrolled_home_with(dir.path(), "", &company, &toml);
-        let (manifest, mut enrolment, entries, _, approved_checkpoint) =
-            approval_fixture(&home, &company, &witness);
-        let entries_for_log = entries.clone();
-        let log_key = company.log.vkey();
-        let started = Arc::new(AtomicBool::new(false));
-        let pending = Arc::new(AtomicBool::new(false));
-        let handler_started = started.clone();
-        let handler_pending = pending.clone();
-        let gateway = FakeGateway::start(move |line, nth| match line {
-            "GET /v1/log/key" => (200, format!("{log_key}\n")),
-            "GET /v1/log/checkpoint" => (200, approved_checkpoint.clone()),
-            "POST /v1/nonce" => (200, json!({"nonce":format!("delayed-{nth}")}).to_string()),
-            "POST /v1/device/status" if nth == 0 => {
-                handler_pending.store(true, Ordering::Release);
-                handler_started.store(true, Ordering::Release);
-                std::thread::sleep(Duration::from_millis(400));
-                handler_pending.store(false, Ordering::Release);
-                (200, json!({"state":"pending"}).to_string())
-            }
-            "POST /v1/device/status" => (200, json!({"state":"revoked"}).to_string()),
-            _ => serve_log(&entries_for_log, line).unwrap_or_else(not_found),
-        })
-        .await;
-        put_gateway_in_enrolment(&home, &mut enrolment, &gateway.url);
-
-        let scan_file = home.file("repo-scan.json");
-        let monitor_started = started.clone();
-        let monitor_pending = pending.clone();
-        let scan_monitor = std::thread::spawn(move || {
-            let deadline = std::time::Instant::now() + Duration::from_secs(2);
-            while !monitor_started.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
-                std::thread::sleep(Duration::from_millis(2));
-            }
-            while monitor_pending.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
-                if scan_file.is_file() {
-                    return true;
-                }
-                std::thread::sleep(Duration::from_millis(2));
-            }
-            false
-        });
-        let http = http_client().unwrap();
-        let result = wait_after_join(
-            &http,
-            &home,
-            &enrolment,
-            &manifest,
-            JoinOptions {
-                insecure_dev: true,
-                executable: &std::env::current_exe().unwrap(),
-                no_wait: false,
-                poll_interval: Duration::from_millis(1),
-            },
-            true,
-            JoinOrigin::Resumed,
-        )
-        .await
-        .unwrap();
-
-        assert_eq!(result, ExitCode::FAILURE);
-        assert!(
-            scan_monitor.join().unwrap(),
-            "the scan cache appears before the delayed status response returns"
-        );
-        assert_eq!(
-            gateway
-                .requests()
-                .iter()
-                .filter(|request| request.as_str() == "POST /v1/device/status")
-                .count(),
-            2
-        );
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn resumed_join_keeps_its_status_request_when_the_scan_finishes_first() {
-        let company = Company::new();
-        let witness = Witness::new();
-        let toml = with_repository_control(&witnessed_manifest(&witness));
-        let dir = tempfile::tempdir().unwrap();
-        let home = enrolled_home_with(dir.path(), "", &company, &toml);
-        let (manifest, mut enrolment, entries, _, approved_checkpoint) =
-            approval_fixture(&home, &company, &witness);
-        let response = my_entries_response(&approved_checkpoint, &entries, 3);
-        let entries_for_log = entries.clone();
-        let log_key = company.log.vkey();
-        // A scan of this tree outlasts the nonce and the first status request, so the scan
-        // finishes while that request is still open.
-        let tree = home.file("tree");
-        std::fs::create_dir_all(&tree).unwrap();
-        for i in 0..4000 {
-            std::fs::create_dir(tree.join(format!("{i:04}"))).unwrap();
-        }
-        let scan_file = home.file("repo-scan.json");
-        let gateway = FakeGateway::start(move |line, nth| match line {
-            "GET /v1/log/key" => (200, format!("{log_key}\n")),
-            "GET /v1/log/checkpoint" => (200, approved_checkpoint.clone()),
-            "POST /v1/nonce" => (200, json!({"nonce":"resume"}).to_string()),
-            "POST /v1/device/status" if nth == 0 => {
-                let deadline = std::time::Instant::now() + Duration::from_secs(2);
-                while !scan_file.is_file() && std::time::Instant::now() < deadline {
-                    std::thread::sleep(Duration::from_millis(2));
-                }
-                (200, json!({"state":"approved"}).to_string())
-            }
-            "POST /v1/device/status" => (200, json!({"state":"approved"}).to_string()),
-            "POST /v1/log/mine" => (200, response.clone()),
-            _ => serve_log(&entries_for_log, line).unwrap_or_else(not_found),
-        })
-        .await;
-        put_gateway_in_enrolment(&home, &mut enrolment, &gateway.url);
-        home.write(device_config::FILE, br#"{"setup_answered": true}"#)
-            .unwrap();
-        let accepted_claim = serde_json::to_vec(&json!({
-            "status": "accepted",
-            "warnings": [],
-            "certificate_pem": "earlier certificate",
-            "ca_pem": "earlier CA",
-            "log_checkpoint": "fictional verified checkpoint"
-        }))
-        .unwrap();
-        locallog::append_with_status(
-            &home.file("claims.jsonl"),
-            b"completed setup",
-            &accepted_claim,
-            Some(200),
-        )
-        .unwrap();
-        assert_eq!(wizard_resume(&home).unwrap(), WizardResume::Complete);
-
-        let code = wait_after_join(
-            &http_client().unwrap(),
-            &home,
-            &enrolment,
-            &manifest,
-            JoinOptions {
-                insecure_dev: true,
-                executable: &std::env::current_exe().unwrap(),
-                no_wait: false,
-                poll_interval: APPROVAL_POLL_INTERVAL,
-            },
-            false,
-            JoinOrigin::Resumed,
-        )
-        .await
-        .unwrap();
-
-        assert_eq!(code, ExitCode::SUCCESS);
-        assert!(home.file("repo-scan.json").is_file(), "the scan ran");
         let requests = gateway.requests();
         let status = requests
             .iter()
@@ -8861,7 +8023,6 @@ mod tests {
                 poll_interval: APPROVAL_POLL_INTERVAL,
             },
             false,
-            JoinOrigin::Enrolled,
         )
         .await
         .unwrap();
@@ -8948,10 +8109,8 @@ mod tests {
         let code = check(&home, false, &std::env::current_exe().unwrap()).await;
 
         assert_eq!(gateway.posts(), Vec::<String>::new(), "no nonce, no claim");
-        let mut after = snapshot(dir.path());
-        after.remove("repo-scan.json");
+        let after = snapshot(dir.path());
         assert_eq!(after, before, "no CA, certificate, key or log written");
-        assert!(home.file("repo-scan.json").is_file());
         assert_eq!(code.unwrap(), ExitCode::from(2));
     }
 
@@ -9362,7 +8521,6 @@ mod tests {
         schedule::tick(
             &fixture.home,
             &Home(fixture.dir.path().to_path_buf()),
-            None,
             &authorization,
             &std::env::current_exe().unwrap(),
             checks::EventMarkerReads::default,
@@ -9454,62 +8612,6 @@ mod tests {
 
         tick_once(&fixture, &address).await.unwrap();
         assert_eq!(claim_posts(&fixture), 1, "no trigger is due again so soon");
-    }
-
-    #[tokio::test]
-    async fn a_scheduled_tick_discards_scan_results_after_the_signed_policy_changes() {
-        let always = "[schedule]\nmode = \"always\"\ninterval = \"55m\"";
-        for (change, replacement) in [
-            ("VPN policy", Some(vpn_table("127.0.0.1:9"))),
-            ("no schedule", None),
-        ] {
-            let fixture = claim_fixture_replying(
-                None,
-                unchanged,
-                grown_checkpoint,
-                valid_pair,
-                Some(AGREED),
-                Some(always),
-            )
-            .await;
-            let before = fixture.home.signed_manifest().unwrap();
-            let authorization = schedule::ScheduleAuthorization {
-                manifest_hash: before.hash().clone(),
-                schedule: before.body().schedule.clone().unwrap(),
-                owner_consented: true,
-                self_removal: false,
-            };
-            let original = std::fs::read_to_string(fixture.home.file("manifest.toml")).unwrap();
-            let text = if let Some(replacement) = replacement {
-                with_schedule(&original, &replacement)
-            } else {
-                original.split("\n[schedule]").next().unwrap().to_owned()
-            };
-            let mut enrolment = fixture.home.enrolment().unwrap();
-            let accepted = Manifest::parse(text.as_bytes()).unwrap();
-            enrolment.manifest = accepted.hash().clone();
-            let home = &fixture.home;
-            schedule::tick_with_scan(
-                home,
-                home,
-                None,
-                &authorization,
-                &std::env::current_exe().unwrap(),
-                checks::EventMarkerReads::default,
-                async move {
-                    home.write("manifest.toml", text.as_bytes())?;
-                    home.write("enrolment.json", &serde_json::to_vec(&enrolment)?)?;
-                    Ok(())
-                },
-            )
-            .await
-            .unwrap();
-            assert_eq!(
-                fixture.gateway.requests(),
-                Vec::<String>::new(),
-                "{change}: the stale tick sends no gateway requests"
-            );
-        }
     }
 
     #[tokio::test]
@@ -9625,7 +8727,6 @@ mod tests {
             schedule::tick(
                 &home,
                 &home,
-                None,
                 &authorization,
                 &executable,
                 checks::EventMarkerReads::default,
@@ -9740,7 +8841,7 @@ mod tests {
         );
     }
 
-    /// A tick keeps the state lock while it scans the repositories. The manual check needs only
+    /// A tick keeps the state lock while it collects the results. The manual check needs only
     /// the claim lock, so it ends at once.
     #[tokio::test]
     async fn a_manual_check_does_not_wait_for_the_state_lock_of_a_tick() {
@@ -9888,33 +8989,6 @@ mod tests {
         assert!(state["last_success"].is_null());
         assert_eq!(state["reconnect_pending"], true);
         assert!(job_log_text(&fixture).contains("error:"));
-    }
-
-    #[tokio::test]
-    async fn a_scan_reads_the_given_user_home_and_not_the_client_home() {
-        let dir = tempfile::tempdir().unwrap();
-        let home = Home(dir.path().join("client"));
-        let profile = dir.path().join("profile");
-        let repo = profile.join("work/app");
-        fs::create_dir_all(repo.join(".git")).unwrap();
-        fs::write(
-            repo.join(".git/config"),
-            "[remote \"origin\"]\n url = git@github.com:example-org/app.git\n",
-        )
-        .unwrap();
-        fs::create_dir_all(&home.0).unwrap();
-        let manifest =
-            Manifest::parse(include_str!("../../../examples/manifest.toml").as_bytes()).unwrap();
-        let own = scan_repositories(&home, &manifest, None)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(own.managed_repos_total, 0);
-        let given = scan_repositories_from(&home, Some(&profile), &manifest, None, false)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(given.managed_repos_total, 1);
     }
 
     const PASSWORD_RULE: &str = r#"[[control]]
@@ -10714,12 +9788,8 @@ grace = "1d"
     #[tokio::test]
     async fn invalid_device_config_still_sends_all_manifest_controls() {
         use base64::Engine;
-        let (code, _, after, _) = check_with_response_checkpoint(
-            grown_checkpoint,
-            valid_pair,
-            Some("{\"folders\": \"not a list\"}"),
-        )
-        .await;
+        let (code, _, after, _) =
+            check_with_response_checkpoint(grown_checkpoint, valid_pair, Some("{not json")).await;
         assert_eq!(code.unwrap(), ExitCode::SUCCESS);
         let record: locallog::Record = serde_json::from_slice(&after["claims.jsonl"]).unwrap();
         let sent: Value = serde_json::from_slice(&record.sent().unwrap()).unwrap();
@@ -11265,7 +10335,6 @@ grace = "1d"
             schedule::tick(
                 &fixture.home,
                 &fixture.home,
-                None,
                 &authorization,
                 &executable,
                 checks::EventMarkerReads::default,
@@ -11374,7 +10443,6 @@ grace = "1d"
         schedule::tick(
             &fixture.home,
             &fixture.home,
-            None,
             &authorization,
             &std::env::current_exe().unwrap(),
             checks::EventMarkerReads::default,
@@ -11621,11 +10689,7 @@ grace = "1d"
             home: Some(home_path.clone()),
             insecure_dev: false,
             // A command that holds the home lock repairs the VPN files first.
-            command: Command::Folders {
-                command: FoldersCommand::Add {
-                    path: PathBuf::from("/fictional/work"),
-                },
-            },
+            command: Command::DeleteDeviceKey,
         };
         let executable = std::env::current_exe().unwrap();
         let lock = home.lock_vpn().unwrap();
@@ -11712,16 +10776,6 @@ grace = "1d"
         DEMO_MANIFEST.replace("\r\n", "\n")
     }
 
-    fn without_repository_controls() -> String {
-        ["managed_repos_outside", "managed_repos_total"]
-            .iter()
-            .fold(demo_manifest(), |toml, id| {
-                let start = toml.find(&format!("[[control]]\nid = \"{id}\"\n")).unwrap();
-                let end = start + toml[start..].find("\n\n").unwrap() + 2;
-                format!("{}{}", &toml[..start], &toml[end..])
-            })
-    }
-
     fn without_schedule() -> String {
         let toml = demo_manifest();
         toml[..toml.find("\n[schedule]").unwrap()].to_owned()
@@ -11739,8 +10793,6 @@ grace = "1d"
             manifest: Manifest::parse(toml.as_bytes()).unwrap(),
             os,
             current: device_config::DeviceConfig::default(),
-            suggested: Vec::new(),
-            legacy: Vec::new(),
             elevated: false,
             stop: None,
             stop_error: None,
@@ -11758,30 +10810,29 @@ grace = "1d"
         };
         let on = json_out::Answers {
             auto_send: true,
-            folders: Vec::new(),
             ..json_out::Answers::default()
         };
         let user = device_config::RunAs::User;
         let system = device_config::RunAs::System;
         assert_eq!(
-            setup_answers(&context(Os::Windows, true, false, user), &on, false).run_as,
+            setup_answers(&context(Os::Windows, true, false, user), &on).run_as,
             system
         );
         assert_eq!(
-            setup_answers(&context(Os::Windows, false, false, user), &on, false).run_as,
+            setup_answers(&context(Os::Windows, false, false, user), &on).run_as,
             user
         );
         assert_eq!(
-            setup_answers(&context(Os::Windows, true, true, user), &on, false).run_as,
+            setup_answers(&context(Os::Windows, true, true, user), &on).run_as,
             user
         );
         assert_eq!(
-            setup_answers(&context(Os::Macos, true, false, user), &on, false).run_as,
+            setup_answers(&context(Os::Macos, true, false, user), &on).run_as,
             user
         );
         let off = json_out::Answers::default();
         assert_eq!(
-            setup_answers(&context(Os::Windows, true, false, user), &off, false).run_as,
+            setup_answers(&context(Os::Windows, true, false, user), &off).run_as,
             user,
             "no job, no change"
         );
@@ -11797,7 +10848,6 @@ grace = "1d"
             SetupChoices {
                 auto_send: false,
                 run_as: device_config::RunAs::User,
-                folders: vec![PathBuf::from("/srv/code")],
                 stop: None,
             },
             &std::env::current_exe().unwrap(),
@@ -11805,45 +10855,8 @@ grace = "1d"
         .await
         .unwrap();
         let config = device_config::DeviceConfig::load(&home).unwrap();
-        assert_eq!(config.folders, [PathBuf::from("/srv/code")]);
         assert!(!config.auto_send);
         assert_eq!(wizard_resume(&home).unwrap(), WizardResume::FirstCheck);
-    }
-
-    #[tokio::test]
-    async fn the_folders_command_lists_adds_and_removes() {
-        let dir = tempfile::tempdir().unwrap();
-        let home = Home(dir.path().join("client"));
-        fs::create_dir_all(&home.0).unwrap();
-        let work = dir.path().join("work");
-        let add = |path: &Path| FoldersCommand::Add { path: path.into() };
-        assert_eq!(folders(&home, add(&work)).await.unwrap(), ExitCode::SUCCESS);
-        assert_eq!(
-            device_config::DeviceConfig::load(&home).unwrap().folders,
-            std::slice::from_ref(&work)
-        );
-        let _ = folders(&home, add(&work)).await.unwrap();
-        assert_eq!(
-            device_config::DeviceConfig::load(&home)
-                .unwrap()
-                .folders
-                .len(),
-            1
-        );
-        let _ = folders(&home, FoldersCommand::List).await.unwrap();
-        let _ = folders(&home, FoldersCommand::Remove { path: work.clone() })
-            .await
-            .unwrap();
-        assert!(
-            device_config::DeviceConfig::load(&home)
-                .unwrap()
-                .folders
-                .is_empty()
-        );
-        let error = folders(&home, FoldersCommand::Remove { path: work })
-            .await
-            .unwrap_err();
-        assert!(error.to_string().contains("is not listed"));
     }
 
     #[test]
@@ -12122,63 +11135,12 @@ grace = "1d"
             panic!("a changed company key must stop the dry run");
         };
         assert_eq!(gateway.posts(), Vec::<String>::new());
-        let mut after = snapshot(dir.path());
-        after.remove("repo-scan.json");
+        let after = snapshot(dir.path());
         assert_eq!(after, before);
         assert_eq!(
             check_dry_run(&home, false).await.unwrap(),
             ExitCode::from(2)
         );
-    }
-
-    #[tokio::test]
-    async fn an_upgraded_home_keeps_the_old_folders_through_the_job_and_check() {
-        for job_first in [true, false] {
-            let fixture = scheduled_fixture(None, unchanged, grown_checkpoint).await;
-            let home = &fixture.home;
-            home.write(
-                device_config::LEGACY_FILE,
-                b"[managed_repos]\nfolders = ['/srv/code']\n",
-            )
-            .unwrap();
-            let expected = vec![std::path::absolute("/srv/code").unwrap()];
-            let executable = std::env::current_exe().unwrap();
-            let job = || {
-                schedule::run(
-                    home,
-                    schedule::Command::Run {
-                        system: false,
-                        user_home: None,
-                    },
-                    &executable,
-                )
-            };
-            if job_first {
-                job().await.unwrap();
-            }
-            assert_eq!(
-                check(home, false, &executable).await.unwrap(),
-                ExitCode::SUCCESS
-            );
-            if !job_first {
-                job().await.unwrap();
-            }
-            let config = device_config::DeviceConfig::load(home).unwrap();
-            assert_eq!(config.folders, expected, "job first: {job_first}");
-            assert!(!config.setup_answered, "step 5 is still open");
-            assert_eq!(
-                wizard_resume(home).unwrap(),
-                WizardResume::Setup,
-                "join still asks step 5"
-            );
-            assert!(home.file(device_config::LEGACY_FILE).exists());
-            assert!(
-                !fs::read_to_string(home.file(device_config::FILE))
-                    .unwrap()
-                    .contains("legacy"),
-                "the notice flags are not in device.json"
-            );
-        }
     }
 
     // ----- JSON output for the desktop apps -----
@@ -12349,11 +11311,6 @@ grace = "1d"
         assert_eq!(preview["manifest_hash"], manifest.hash().as_str());
         let controls = preview["controls"].as_array().unwrap();
         assert_eq!(controls.len(), manifest.body().controls.len());
-        let total = controls
-            .iter()
-            .find(|control| control["id"] == "managed_repos_total")
-            .unwrap();
-        assert_eq!(total["title"], "Managed repos total");
         assert!(
             controls
                 .iter()
@@ -12368,7 +11325,6 @@ grace = "1d"
             serde_json::to_value(&manifest.body().schedule).unwrap()
         );
         assert_eq!(preview["schedule"]["mode"], "vpn");
-        assert_eq!(preview["folders"], json!([]));
         let plan: Vec<&str> = preview["plan"]
             .as_array()
             .unwrap()
@@ -12382,7 +11338,6 @@ grace = "1d"
                 "create_device_key",
                 "enrol",
                 "turn_on_job",
-                "scan_folders",
                 "first_claim"
             ],
             "the preview lists what signing does"
@@ -12405,7 +11360,6 @@ grace = "1d"
             software_key: false,
             auto_send: true,
             current,
-            folders: &[],
             stop: None,
             waits: true,
             finishes: true,
@@ -12434,7 +11388,6 @@ grace = "1d"
                 "\"create_device_key\"",
                 "\"enrol\"",
                 "\"turn_on_job\"",
-                "\"scan_folders\"",
                 "\"first_claim\""
             ]
         );
@@ -12457,7 +11410,7 @@ grace = "1d"
             "{lines:?}"
         );
         assert!(lines[3].contains("org.open-pact.report."), "{lines:?}");
-        assert_eq!(lines[5], "Run the checks and send the first claim.");
+        assert_eq!(lines[4], "Run the checks and send the first claim.");
     }
 
     #[test]
@@ -12500,9 +11453,6 @@ grace = "1d"
             off.auto_send = false;
             let plan = join_plan(&off).unwrap();
             assert!(!action_names(&plan).contains(&"\"turn_on_job\"".to_owned()));
-            let plain = Manifest::parse(without_repository_controls().as_bytes()).unwrap();
-            let plan = join_plan(&plan_inputs(&home, &plain, &current, Os::Linux)).unwrap();
-            assert!(!action_names(&plan).contains(&"\"scan_folders\"".to_owned()));
 
             std::fs::create_dir_all(&home.0).unwrap();
             std::fs::write(home.file("device-dev.pem"), "key").unwrap();
@@ -12647,15 +11597,15 @@ grace = "1d"
     }
 
     /// What the owner approved when they signed, as join keeps it for a later run.
-    fn save_approval(home: &Home, auto_send: bool, folders: &[&str]) {
+    fn save_approval(home: &Home, auto_send: bool) {
         std::fs::create_dir_all(&home.0).unwrap();
         DeviceConfig {
             join_approval: Some(device_config::JoinApproval {
                 manifest: home.signed_manifest().ok().map(|m| m.hash().clone()),
                 auto_send,
                 run_as: device_config::RunAs::User,
-                folders: folders.iter().map(PathBuf::from).collect(),
                 stops_job: None,
+                _legacy_folders: Default::default(),
             }),
             ..DeviceConfig::load(home).unwrap()
         }
@@ -12677,10 +11627,9 @@ grace = "1d"
         let asked = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         // The owner approved no automatic sending and one folder. The run that resumes says the
         // opposite on its command line.
-        save_approval(&fixture.home, false, &["/example/approved"]);
+        save_approval(&fixture.home, false);
         let flags = json_out::Answers {
             auto_send: true,
-            folders: vec![PathBuf::from("/example/other")],
             ..json_out::Answers::default()
         };
 
@@ -12703,11 +11652,6 @@ grace = "1d"
         assert_eq!(code, ExitCode::SUCCESS);
         let saved = DeviceConfig::load(&fixture.home).unwrap();
         assert!(!saved.auto_send, "no job that the owner did not approve");
-        assert!(
-            !saved.folders.contains(&PathBuf::from("/example/other")),
-            "{:?}",
-            saved.folders
-        );
         assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
@@ -12842,7 +11786,6 @@ grace = "1d"
             no_wait: false,
             preview,
             json,
-            folders: Vec::new(),
             auto_send: None,
             confirm_first_send: None,
         };
@@ -12868,7 +11811,6 @@ grace = "1d"
                 user_home: None,
             },
         };
-        let folders = |command| Command::Folders { command };
         let log = |command| Command::Log { command };
         let table = [
             (join(false, false), HomeAccess::Writes),
@@ -12890,19 +11832,6 @@ grace = "1d"
                     preview: true,
                 },
                 HomeAccess::Reads,
-            ),
-            (folders(FoldersCommand::List), HomeAccess::Reads),
-            (
-                folders(FoldersCommand::Add {
-                    path: PathBuf::from("/fictional/work"),
-                }),
-                HomeAccess::Writes,
-            ),
-            (
-                folders(FoldersCommand::Remove {
-                    path: PathBuf::from("/fictional/work"),
-                }),
-                HomeAccess::Writes,
             ),
             (on(false), HomeAccess::Writes),
             (on(true), HomeAccess::Reads),
@@ -12954,7 +11883,6 @@ grace = "1d"
                 no_wait: false,
                 preview: false,
                 json: false,
-                folders: Vec::new(),
                 auto_send: None,
                 confirm_first_send: None,
             },
@@ -12965,7 +11893,6 @@ grace = "1d"
                 no_wait: true,
                 preview: false,
                 json: true,
-                folders: Vec::new(),
                 auto_send: None,
                 confirm_first_send: None,
             },
@@ -12982,16 +11909,6 @@ grace = "1d"
             Command::Accept {
                 yes: true,
                 preview: false,
-            },
-            Command::Folders {
-                command: FoldersCommand::Add {
-                    path: PathBuf::from("/fictional/work"),
-                },
-            },
-            Command::Folders {
-                command: FoldersCommand::Remove {
-                    path: PathBuf::from("/fictional/work"),
-                },
             },
             Command::Schedule {
                 command: schedule::Command::On {
@@ -13040,15 +11957,6 @@ grace = "1d"
             session.check().await.map(|_| ()).unwrap_err(),
             session.accept().await.unwrap_err(),
             session
-                .add_folder(Path::new("/fictional/work"))
-                .await
-                .map(|_| ())
-                .unwrap_err(),
-            session
-                .remove_folder(Path::new("/fictional/work"))
-                .await
-                .unwrap_err(),
-            session
                 .join(
                     "opi1:x",
                     JoinChoices::default(),
@@ -13081,9 +11989,6 @@ grace = "1d"
                 yes: false,
                 json: false,
             },
-            Command::Folders {
-                command: FoldersCommand::List,
-            },
         ] {
             let _ = run(
                 Invocation {
@@ -13103,7 +12008,7 @@ grace = "1d"
         let fixture = claim_fixture().await;
         // The owner approved a list for another manifest. `accept` moved the device to this one
         // while the join waited for IT.
-        save_approval(&fixture.home, true, &[]);
+        save_approval(&fixture.home, true);
         DeviceConfig {
             join_approval: DeviceConfig::load(&fixture.home)
                 .unwrap()
@@ -13229,7 +12134,7 @@ grace = "1d"
         shown.auto_send = false;
         shown.steps = {
             let context = super::setup_context(&fixture.home).unwrap();
-            let now = setup_answers(&context, &json_out::Answers::default(), false);
+            let now = setup_answers(&context, &json_out::Answers::default());
             action_lines(
                 &after_approval_actions(&fixture.home, &context.manifest, context.os, &now)
                     .unwrap(),
@@ -13274,7 +12179,6 @@ grace = "1d"
         let choices = |stop| SetupChoices {
             auto_send: false,
             run_as: device_config::RunAs::User,
-            folders: Vec::new(),
             stop,
         };
         // Registered another way than the list says.
@@ -13310,11 +12214,9 @@ grace = "1d"
                 auto_send,
                 ..json_out::Answers::default()
             },
-            false,
         );
         ApprovedSetup {
             auto_send: now.auto_send,
-            folders: now.folders.clone(),
             steps: action_lines(
                 &after_approval_actions(home, &context.manifest, context.os, &now).unwrap(),
             ),
@@ -13395,7 +12297,7 @@ grace = "1d"
     #[tokio::test]
     async fn a_confirmed_list_is_compared_also_while_a_saved_approval_is_still_valid() {
         let fixture = claim_fixture().await;
-        save_approval(&fixture.home, false, &[]);
+        save_approval(&fixture.home, false);
         // The saved approval is valid: it would run without a word. The app confirms another
         // manifest, so the confirmation is compared and does not run.
         let mut shown = shown_list(&fixture.home, false);
@@ -13426,56 +12328,6 @@ grace = "1d"
     }
 
     #[tokio::test]
-    async fn step_5_does_the_folders_of_the_confirmed_list() {
-        let fixture = claim_fixture().await;
-        // A manifest that counts repositories, signed by this device.
-        let toml = with_repository_control(
-            &String::from_utf8(std::fs::read(fixture.home.file("manifest.toml")).unwrap()).unwrap(),
-        );
-        let hash = Manifest::parse(toml.as_bytes()).unwrap().hash().clone();
-        let mut enrolment = fixture.home.enrolment().unwrap();
-        enrolment.manifest = hash;
-        fixture
-            .home
-            .write("enrolment.json", &serde_json::to_vec(&enrolment).unwrap())
-            .unwrap();
-        fixture
-            .home
-            .write("manifest.toml", toml.as_bytes())
-            .unwrap();
-        // The app shows a folder from the saved approval that the device config does not list yet.
-        let context = super::setup_context(&fixture.home).unwrap();
-        let confirmed = vec![PathBuf::from("/example/confirmed")];
-        let now = SetupChoices {
-            folders: confirmed.clone(),
-            ..setup_answers(&context, &json_out::Answers::default(), false)
-        };
-        let shown = ApprovedSetup {
-            auto_send: now.auto_send,
-            folders: confirmed.clone(),
-            steps: action_lines(
-                &after_approval_actions(&fixture.home, &context.manifest, context.os, &now)
-                    .unwrap(),
-            ),
-            identity: setup_identity(&context, &now),
-        };
-        let answers = json_out::Answers {
-            auto_send: false,
-            approved: json_out::Approval::Shown(shown),
-            ..json_out::Answers::default()
-        };
-        let result = step_5_with(&fixture, answers).await;
-        assert!(
-            !result.is_err_and(|error| error.is::<PlanChanged>()),
-            "the confirmed folders are not a changed list"
-        );
-        assert_eq!(
-            DeviceConfig::load(&fixture.home).unwrap().folders,
-            confirmed
-        );
-    }
-
-    #[tokio::test]
     async fn a_job_that_is_gone_since_the_list_was_approved_is_a_finished_step() {
         let fixture = claim_fixture().await;
         let stopped = device_config::StoppedJob {
@@ -13488,8 +12340,9 @@ grace = "1d"
                 manifest: Some(fixture.home.signed_manifest().unwrap().hash().clone()),
                 auto_send: false,
                 run_as: device_config::RunAs::User,
-                folders: Vec::new(),
                 stops_job: Some(stopped.clone()),
+
+                _legacy_folders: Default::default(),
             }),
             ..DeviceConfig::load(&fixture.home).unwrap()
         }
@@ -13523,8 +12376,9 @@ grace = "1d"
             manifest: Some(context.manifest.hash().clone()),
             auto_send: false,
             run_as: device_config::RunAs::User,
-            folders: Vec::new(),
             stops_job: None,
+
+            _legacy_folders: Default::default(),
         });
         context
     }
@@ -13618,7 +12472,6 @@ grace = "1d"
         let choices = SetupChoices {
             auto_send: false,
             run_as: device_config::RunAs::User,
-            folders: Vec::new(),
             stop,
         };
         let before = DeviceConfig::load(&fixture.home).unwrap();
@@ -13673,7 +12526,7 @@ grace = "1d"
         let (dir, _) = accept_home(&gateway.url, &company, &old);
         let home = Home(dir.path().to_path_buf());
         // Step 5 is done for the old manifest, and its first send did not happen (it failed).
-        save_approval(&home, false, &[]);
+        save_approval(&home, false);
         let mut config = DeviceConfig::load(&home).unwrap();
         config.setup_answered = true;
         config.save(&home).unwrap();
@@ -13799,8 +12652,9 @@ grace = "1d"
             manifest: Some(manifest),
             auto_send: false,
             run_as: device_config::RunAs::User,
-            folders: Vec::new(),
             stops_job: None,
+
+            _legacy_folders: Default::default(),
         });
         config.save(&fixture.home).unwrap();
         fixture
@@ -13812,7 +12666,7 @@ grace = "1d"
         auto_send: Option<Toggle>,
         confirm_first_send: Option<ManifestHash>,
     ) -> Result<ExitCode> {
-        let answers = join_json_answers(auto_send, &[], confirm_first_send).unwrap();
+        let answers = join_json_answers(auto_send, confirm_first_send).unwrap();
         json_out::scope(
             json_out::Json::observed(answers, |_| {}),
             after_approval(&fixture.home, false, &executable(), true),
@@ -13882,7 +12736,7 @@ grace = "1d"
             .home
             .write(
                 device_config::FILE,
-                br#"{"auto_send":false,"run_as":"user","folders":[],"setup_answered":true}"#,
+                br#"{"auto_send":false,"run_as":"user","setup_answered":true}"#,
             )
             .unwrap();
         assert!(
@@ -14181,7 +13035,7 @@ grace = "1d"
         );
         // A hash of another manifest still asks.
         let other = ManifestHash::of(b"another manifest\n");
-        let answers = join_json_answers(None, &[], Some(other)).unwrap();
+        let answers = join_json_answers(None, Some(other)).unwrap();
         let error = json_out::scope(
             json_out::Json::observed(answers, |_| {}),
             first_send_consent(&fixture.home),
@@ -14388,102 +13242,6 @@ grace = "1d"
     }
 
     #[tokio::test]
-    async fn a_scan_result_is_dropped_when_the_folders_changed_while_it_ran() {
-        let company = Company::new();
-        let witness = Witness::new();
-        let toml = witnessed_manifest(&witness);
-        let dir = tempfile::tempdir().unwrap();
-        let home_path = dir.path().join("client");
-        std::fs::create_dir_all(&home_path).unwrap();
-        let home = enrolled_home_with(&home_path, "", &company, &toml);
-        let manifest = Manifest::parse(toml.as_bytes()).unwrap();
-        let enrolment = home.enrolment().unwrap();
-        home_lock::set_wait_for_tests(Duration::from_secs(10));
-        let scan = checks::repos::RepoScan {
-            scanned_at: time::OffsetDateTime::now_utc().unix_timestamp(),
-            managed_repos_outside: 0,
-            managed_repos_total: 1,
-            outside_paths: Vec::new(),
-            managed_paths: Some(vec![PathBuf::from("/example/work/one")]),
-            partial: false,
-            access_denied: false,
-            causes: Vec::new(),
-        };
-        let lease = home_lock::Lease::new(&home.0, home_lock::writer(&home.0).await.unwrap());
-        home_lock::scoped(lease, async {
-            home_lock::set_down();
-            // The scan starts from these folders.
-            let started = ScanStart::read(&home);
-            // Another command adds a folder while the scan runs.
-            let mut config = DeviceConfig::load(&home).unwrap();
-            config.folders.push(PathBuf::from("/example/other"));
-            config.save(&home).unwrap();
-            let stored = store_scan(&home, &enrolment, &manifest, Some(&scan), &started)
-                .await
-                .unwrap();
-            assert!(!stored, "the result is older than the folders");
-            assert!(!home.file("repo-scan.json").exists(), "nothing was stored");
-            // From the folders of now, the result is stored.
-            let started = ScanStart::read(&home);
-            let stored = store_scan(&home, &enrolment, &manifest, Some(&scan), &started)
-                .await
-                .unwrap();
-            assert!(stored);
-            assert!(home.file("repo-scan.json").is_file());
-        })
-        .await;
-    }
-
-    #[tokio::test]
-    async fn a_scan_written_in_the_same_second_is_not_replaced() {
-        let company = Company::new();
-        let witness = Witness::new();
-        let toml = witnessed_manifest(&witness);
-        let dir = tempfile::tempdir().unwrap();
-        let home_path = dir.path().join("client");
-        std::fs::create_dir_all(&home_path).unwrap();
-        let home = enrolled_home_with(&home_path, "", &company, &toml);
-        let manifest = Manifest::parse(toml.as_bytes()).unwrap();
-        let enrolment = home.enrolment().unwrap();
-        home_lock::set_wait_for_tests(Duration::from_secs(10));
-        let at = time::OffsetDateTime::now_utc().unix_timestamp();
-        let scan = |total: i32| checks::repos::RepoScan {
-            scanned_at: at,
-            managed_repos_outside: 0,
-            managed_repos_total: total,
-            outside_paths: Vec::new(),
-            managed_paths: Some(Vec::new()),
-            partial: false,
-            access_denied: false,
-            causes: Vec::new(),
-        };
-        checks::repos::store(&home.0, &scan(1)).unwrap();
-        let lease = home_lock::Lease::new(&home.0, home_lock::writer(&home.0).await.unwrap());
-        home_lock::scoped(lease, async {
-            home_lock::set_down();
-            let started = ScanStart::read(&home);
-            // A `check` stores another result in the same second while the scan runs.
-            checks::repos::store(&home.0, &scan(2)).unwrap();
-            let stored = store_scan(&home, &enrolment, &manifest, Some(&scan(3)), &started)
-                .await
-                .unwrap();
-            assert!(
-                !stored,
-                "the result of the scan is older than what is stored"
-            );
-            assert_eq!(
-                checks::repos::load_attempt(&home.0)
-                    .unwrap()
-                    .unwrap()
-                    .managed_repos_total,
-                2,
-                "the stored scan stays"
-            );
-        })
-        .await;
-    }
-
-    #[tokio::test]
     async fn a_poll_that_meets_newer_state_every_time_stops_after_five_polls_again() {
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
         let company = Company::new();
@@ -14555,12 +13313,7 @@ grace = "1d"
     /// ends the join at once, after a new enrolment as after a resume: no waiting status reaches an app before the error.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_first_poll_that_ends_for_good_shows_no_waiting_status() {
-        for (alarm, origin) in [
-            (false, JoinOrigin::Resumed),
-            (true, JoinOrigin::Resumed),
-            (false, JoinOrigin::Enrolled),
-            (true, JoinOrigin::Enrolled),
-        ] {
+        for alarm in [false, true] {
             let company = Company::new();
             let witness = Witness::new();
             let toml = witnessed_manifest(&witness);
@@ -14604,7 +13357,6 @@ grace = "1d"
                         poll_interval: Duration::from_millis(1),
                     },
                     true,
-                    origin,
                 ),
             )
             .await;
@@ -14617,11 +13369,11 @@ grace = "1d"
                 !seen
                     .iter()
                     .any(|step| step.state == json_out::StepState::Waiting),
-                "alarm={alarm} {origin:?}: no waiting status before the end: {seen:?}"
+                "alarm={alarm}: no waiting status before the end: {seen:?}"
             );
             assert!(
                 result.is_err() || result.as_ref().is_ok_and(|code| *code != ExitCode::SUCCESS),
-                "alarm={alarm} {origin:?}: {result:?}"
+                "alarm={alarm}: {result:?}"
             );
         }
     }
@@ -14640,7 +13392,6 @@ grace = "1d"
         let choices = SetupChoices {
             auto_send: false,
             run_as: device_config::RunAs::User,
-            folders: Vec::new(),
             stop: Some(stop),
         };
         // The read under the claim lock finds the approved job. Another process registers it
@@ -14707,7 +13458,6 @@ grace = "1d"
                     poll_interval: Duration::from_millis(150),
                 },
                 false,
-                JoinOrigin::Resumed,
             ),
         );
         tokio::pin!(join);
@@ -14838,7 +13588,7 @@ grace = "1d"
         .await;
         put_gateway_in_enrolment(&home, &mut enrolment, &gateway.url);
         // The owner approved the list for the manifest they signed.
-        save_approval(&home, false, &[]);
+        save_approval(&home, false);
         home_lock::set_wait_for_tests(Duration::from_secs(10));
         let http = http_client().unwrap();
         let program = std::env::current_exe().unwrap();
@@ -14859,7 +13609,6 @@ grace = "1d"
                         poll_interval: Duration::from_millis(100),
                     },
                     true,
-                    JoinOrigin::Resumed,
                 ),
             ),
         );
@@ -14963,53 +13712,6 @@ grace = "1d"
         assert!(!home.file("enrolment.json").exists(), "written again");
     }
 
-    #[tokio::test]
-    async fn a_scan_that_ends_after_an_uninstall_does_not_make_the_home_again() {
-        let company = Company::new();
-        let witness = Witness::new();
-        let toml = witnessed_manifest(&witness);
-        let dir = tempfile::tempdir().unwrap();
-        let home_path = dir.path().join("client");
-        std::fs::create_dir_all(&home_path).unwrap();
-        let home = enrolled_home_with(&home_path, "", &company, &toml);
-        let manifest = Manifest::parse(toml.as_bytes()).unwrap();
-        let enrolment = home.enrolment().unwrap();
-        home_lock::set_wait_for_tests(Duration::from_secs(10));
-        let program = std::env::current_exe().unwrap();
-        let _jobs = schedule::FakeJobs::always(schedule::fake_no_job());
-        let lease = home_lock::Lease::new(&home.0, home_lock::writer(&home.0).await.unwrap());
-        let scan = checks::repos::RepoScan {
-            scanned_at: time::OffsetDateTime::now_utc().unix_timestamp(),
-            managed_repos_outside: 0,
-            managed_repos_total: 1,
-            outside_paths: Vec::new(),
-            managed_paths: Some(vec![PathBuf::from("/example/work/one")]),
-            partial: false,
-            access_denied: false,
-            causes: Vec::new(),
-        };
-        let started = ScanStart::read(&home);
-        home_lock::scoped(lease, async {
-            // The join waits for IT and its scan still runs: the lock is down.
-            home_lock::set_down();
-            // Another process uninstalls: it gets the lock and removes the home.
-            let plan = uninstall::plan(&home, &program).unwrap();
-            uninstall::run(&home, &plan, &program).await.unwrap();
-            assert!(!home.0.exists(), "the uninstall removed the home");
-            // The scan ends now: its result is dropped, and the join ends with a clear message.
-            let error = store_scan(&home, &enrolment, &manifest, Some(&scan), &started)
-                .await
-                .unwrap_err();
-            assert!(
-                format!("{error:#}").contains("not enrolled anymore"),
-                "{error:#}"
-            );
-            assert!(!home.0.exists(), "the scan made the home again");
-            assert!(!home_lock::is_held(), "the lock is set down again");
-        })
-        .await;
-    }
-
     /// Every file below `root` with its content: a read of the folder that the test compares.
     fn listing(root: &Path) -> Vec<(String, Vec<u8>)> {
         fn walk(root: &Path, path: &Path, found: &mut Vec<(String, Vec<u8>)>) {
@@ -15067,9 +13769,6 @@ grace = "1d"
             Command::Schedule {
                 command: schedule::Command::Off { dry_run: true },
             },
-            Command::Folders {
-                command: FoldersCommand::List,
-            },
             Command::Log {
                 command: LogCommand::Head,
             },
@@ -15106,10 +13805,8 @@ grace = "1d"
 
     #[test]
     fn an_older_approval_without_a_manifest_applies_to_no_manifest() {
-        let old: device_config::JoinApproval = serde_json::from_str(
-            r#"{"auto_send":true,"run_as":"user","folders":[],"stops_job":true}"#,
-        )
-        .unwrap();
+        let old: device_config::JoinApproval =
+            serde_json::from_str(r#"{"auto_send":true,"run_as":"user","stops_job":true}"#).unwrap();
         assert_eq!(old.manifest, None);
         assert_eq!(old.stops_job, None);
     }
@@ -15118,14 +13815,13 @@ grace = "1d"
     async fn a_failed_job_install_ends_step_5_with_its_code_and_keeps_the_approved_choices() {
         let dir = tempfile::tempdir().unwrap();
         let home = Home(dir.path().to_path_buf());
-        save_approval(&home, true, &["/example/approved"]);
+        save_approval(&home, true);
         // No enrolment, so the job cannot be installed.
         let error = apply_setup(
             &home,
             SetupChoices {
                 auto_send: true,
                 run_as: device_config::RunAs::User,
-                folders: vec![PathBuf::from("/example/approved")],
                 stop: None,
             },
             &std::env::current_exe().unwrap(),
@@ -15238,18 +13934,14 @@ grace = "1d"
             manifest: None,
             auto_send: false,
             run_as: device_config::RunAs::User,
-            folders: vec![PathBuf::from("/example/approved")],
             stops_job: None,
+
+            _legacy_folders: Default::default(),
         };
 
         let outcome = keep_enrolment(&home, approval, &enrolment).await;
 
         assert!(outcome.is_err(), "the write of the enrolment failed");
-        let saved = DeviceConfig::load(&home).unwrap();
-        assert_eq!(
-            saved.join_approval.expect("the list survived").folders,
-            [PathBuf::from("/example/approved")]
-        );
     }
 
     #[tokio::test]
@@ -15390,9 +14082,7 @@ grace = "1d"
             &PreviewChoices {
                 software_key: true,
                 auto_send: false,
-                folders: vec![PathBuf::from("/example/chosen")],
                 no_wait: true,
-                answered: false,
                 unattended: false,
             },
             json,
@@ -15415,23 +14105,6 @@ grace = "1d"
         assert_eq!(preview["plan"][2]["waits"], false);
         let later = preview["plan"][3]["actions"].as_array().unwrap();
         assert!(!later.iter().any(|action| action["action"] == "turn_on_job"));
-        let scan = later
-            .iter()
-            .find(|action| action["action"] == "scan_folders")
-            .expect("the folder scan is on the list");
-        assert!(
-            scan["folders"]
-                .as_array()
-                .unwrap()
-                .contains(&json!("/example/chosen")),
-            "{scan}"
-        );
-        assert!(
-            preview["folders"]
-                .as_array()
-                .unwrap()
-                .contains(&json!("/example/chosen"))
-        );
     }
 
     #[tokio::test]
@@ -15448,10 +14121,9 @@ grace = "1d"
         let asked = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let answers = json_out::Answers {
             auto_send: false,
-            folders: Vec::new(),
             ..json_out::Answers::default()
         };
-        save_approval(&fixture.home, false, &[]);
+        save_approval(&fixture.home, false);
 
         let code = JOIN_ANSWERS
             .scope(
@@ -15484,35 +14156,6 @@ grace = "1d"
                 .posts()
                 .contains(&"POST /v1/claim".to_string())
         );
-    }
-
-    #[test]
-    fn the_folders_the_cli_found_count_only_when_the_owner_saw_them() {
-        let mut context = setup_context(&demo_manifest(), Os::Macos);
-        context.current.folders = vec![PathBuf::from("/srv/kept")];
-        context.legacy = vec![PathBuf::from("/srv/old")];
-        context.suggested = vec![PathBuf::from("/srv/found"), PathBuf::from("/srv/kept")];
-        let answers = json_out::Answers {
-            auto_send: true,
-            folders: vec![PathBuf::from("/srv/chosen")],
-            ..json_out::Answers::default()
-        };
-        assert_eq!(
-            setup_answers(&context, &answers, true).folders,
-            [
-                PathBuf::from("/srv/kept"),
-                PathBuf::from("/srv/old"),
-                PathBuf::from("/srv/found"),
-                PathBuf::from("/srv/chosen")
-            ]
-        );
-        assert_eq!(
-            setup_answers(&context, &answers, false).folders,
-            [PathBuf::from("/srv/kept"), PathBuf::from("/srv/chosen")],
-            "an app lists the folders it wants"
-        );
-        let none = setup_context(&without_repository_controls(), Os::Macos);
-        assert!(setup_answers(&none, &answers, true).folders.is_empty());
     }
 
     #[tokio::test]
@@ -15566,36 +14209,6 @@ grace = "1d"
             report["error"].as_str().unwrap().contains("opi1:"),
             "{report}"
         );
-    }
-
-    #[tokio::test]
-    async fn join_preview_lists_the_configured_folders() {
-        let company = Company::new();
-        let toml = DEMO_MANIFEST.to_string();
-        let (_gateway, invitation) = preview_gateway(&company, &toml).await;
-        let dir = tempfile::tempdir().unwrap();
-        let home = Home(dir.path().to_path_buf());
-        let config = DeviceConfig {
-            folders: vec![PathBuf::from("/example/work")],
-            ..DeviceConfig::default()
-        };
-        config.save(&home).unwrap();
-        let before = snapshot(dir.path());
-        let (capture, json) = json_capture();
-
-        let code = join_preview_json(
-            &home,
-            &invitation.encode(),
-            false,
-            &PreviewChoices::default(),
-            json,
-        )
-        .await;
-
-        assert_eq!(code, ExitCode::SUCCESS);
-        let preview: Value = serde_json::from_str(&capture.text()).unwrap();
-        assert_eq!(preview["folders"], json!(["/example/work"]));
-        assert_eq!(snapshot(dir.path()), before);
     }
 
     /// A gateway that serves a witnessed manifest and enrols a device as pending, and an invitation to it.
@@ -15810,7 +14423,6 @@ grace = "1d"
             capture.clone(),
             json_out::Answers {
                 auto_send: false,
-                folders: vec![PathBuf::from("/example/work")],
                 // The flags of `join --json` are the answers: they approve the list.
                 approved: json_out::Approval::Flags,
                 ..json_out::Answers::default()
@@ -15840,11 +14452,6 @@ grace = "1d"
             [(5, "started"), (5, "done"), (6, "started"), (6, "done")]
         );
         assert_eq!(lines[1]["detail"]["auto_send"], false);
-        assert_eq!(
-            lines[1]["detail"]["folders"],
-            json!([]),
-            "the manifest has no repository control, so the folder answer is not used"
-        );
         assert_eq!(lines[3]["detail"]["accepted"], true);
         assert_eq!(lines[3]["detail"]["controls"][0]["id"], "os_supported");
         assert!(DeviceConfig::load(&fixture.home).unwrap().setup_answered);
@@ -15853,61 +14460,6 @@ grace = "1d"
                 .gateway
                 .posts()
                 .contains(&"POST /v1/claim".to_string())
-        );
-    }
-
-    #[test]
-    fn setup_answers_follow_the_manifest_like_the_questions() {
-        let context = |toml: &str| SetupContext {
-            manifest: Manifest::parse(toml.as_bytes()).unwrap(),
-            os: Os::Linux,
-            current: DeviceConfig {
-                folders: vec![PathBuf::from("/example/kept")],
-                ..DeviceConfig::default()
-            },
-            suggested: Vec::new(),
-            legacy: Vec::new(),
-            elevated: false,
-            stop: None,
-            stop_error: None,
-        };
-        let answers = json_out::Answers {
-            auto_send: true,
-            folders: vec![
-                PathBuf::from("/example/new"),
-                PathBuf::from("/example/kept"),
-            ],
-            ..json_out::Answers::default()
-        };
-
-        let plain = setup_answers(
-            &context(&witnessed_manifest(&Witness::new())),
-            &answers,
-            false,
-        );
-        assert!(
-            plain.auto_send,
-            "the demo manifest defines automatic sending"
-        );
-        assert_eq!(plain.folders, [PathBuf::from("/example/kept")]);
-
-        let repositories = setup_answers(&context(DEMO_MANIFEST), &answers, false);
-        assert_eq!(
-            repositories.folders,
-            [
-                PathBuf::from("/example/kept"),
-                PathBuf::from("/example/new")
-            ]
-        );
-
-        let off = setup_answers(
-            &context(DEMO_MANIFEST),
-            &json_out::Answers::default(),
-            false,
-        );
-        assert!(
-            !off.auto_send,
-            "automatic sending is off unless the flag says on"
         );
     }
 
@@ -16433,34 +14985,6 @@ grace = "1d"
         assert!(error.is::<Cancelled>(), "{error:#}");
     }
 
-    #[tokio::test]
-    async fn a_session_join_rejects_an_empty_folder_before_it_contacts_the_gateway() {
-        let (gateway, invitation) = witnessed_join_fixture().await;
-        let dir = tempfile::tempdir().unwrap();
-        let session = session_of(&Home(dir.path().to_path_buf()));
-
-        let error = session
-            .join(
-                &invitation,
-                JoinChoices {
-                    software_key: true,
-                    no_wait: true,
-                    folders: vec![PathBuf::new()],
-                    ..JoinChoices::default()
-                },
-                std::future::pending(),
-                |_| {},
-            )
-            .await
-            .unwrap_err();
-
-        assert!(
-            format!("{error:#}").contains("must not be empty"),
-            "{error:#}"
-        );
-        assert!(gateway.requests().is_empty(), "{:?}", gateway.requests());
-    }
-
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_session_works_while_a_join_waits_for_it() {
         let (gateway, invitation) = join_fixture(true).await;
@@ -16493,15 +15017,12 @@ grace = "1d"
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
             let started = std::time::Instant::now();
-            let folder = PathBuf::from("/fictional/work");
-            // A call that writes the home takes the lock at once...
-            let added = session.add_folder(&folder).await.unwrap();
-            // ...and so does the uninstall, which fails when the lock is held. (On Windows it asks
+            // The uninstall does not wait for the join. (On Windows it asks
             // the task scheduler, which takes longer than the wait of the join between two polls:
             // the join then polls without the lock, and its write waits for the uninstall.)
             let plan = session.uninstall_plan().unwrap();
             let run = session.uninstall(&plan).await.map(|run| run.done.len());
-            (added, run, started.elapsed())
+            (run, started.elapsed())
         };
         // The task scheduler of Windows is slow: its time limit is longer.
         let limit = Duration::from_secs(if cfg!(windows) { 120 } else { 9 });
@@ -16514,8 +15035,7 @@ grace = "1d"
             done
         };
         let (done, joined) = tokio::join!(calls, &mut join);
-        let (added, run, took) = done.expect("the calls of the app do not wait for the join");
-        assert!(added);
+        let (run, took) = done.expect("the calls of the app do not wait for the join");
         assert!(took < limit, "{took:?}");
         // The uninstall is not refused because of the lock. (It removes the home of the join.)
         assert!(run.is_ok(), "{run:?}");
@@ -16687,30 +15207,5 @@ grace = "1d"
         assert_eq!(&home.enrolment().unwrap().manifest, new.hash());
         session.accept().await.unwrap();
         assert_eq!(gateway.posts().len(), 2, "nothing is left to accept");
-    }
-
-    #[tokio::test]
-    async fn a_session_previews_a_join_and_keeps_the_folder_list() {
-        let company = Company::new();
-        let (gateway, invitation) = preview_gateway(&company, DEMO_MANIFEST).await;
-        let dir = tempfile::tempdir().unwrap();
-        let home = Home(dir.path().join("home"));
-        let session = session_of(&home);
-
-        let preview = session.join_preview(&invitation.encode()).await.unwrap();
-
-        assert!(preview.company.matches_invitation);
-        assert_eq!(preview.gateway, gateway.url);
-        assert!(gateway.posts().is_empty());
-
-        std::fs::create_dir_all(&home.0).unwrap();
-        let work = dir.path().join("work");
-        assert!(session.folders().unwrap().is_empty());
-        assert!(session.add_folder(&work).await.unwrap());
-        assert!(!session.add_folder(&work).await.unwrap(), "listed already");
-        assert_eq!(session.folders().unwrap(), std::slice::from_ref(&work));
-        session.remove_folder(&work).await.unwrap();
-        assert!(session.remove_folder(&work).await.is_err());
-        assert!(session.folders().unwrap().is_empty());
     }
 }
