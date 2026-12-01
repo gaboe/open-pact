@@ -234,6 +234,54 @@ pub struct Runner {
 const PIPE_GRACE: Duration = Duration::from_secs(1);
 
 /// How often the read loop looks at the clock when no output arrives.
+/// The most that the runner keeps of one output stream of a command. Output past it is read and
+/// dropped, and a line marks the cut.
+const OUTPUT_CAP: usize = 1024 * 1024;
+
+/// The line that marks where the runner cut an output stream.
+const CUT_LINE: &str = "[output cut]";
+
+/// What the runner keeps of one output stream: its start, up to `OUTPUT_CAP`. A frozen capture
+/// keeps nothing more: a process that outlives the call may still write to its pipe.
+#[derive(Default)]
+struct Capture {
+    bytes: Vec<u8>,
+    cut: bool,
+    frozen: bool,
+}
+
+impl Capture {
+    /// Keeps what fits. True when the capture changed.
+    fn add(&mut self, data: &[u8]) -> bool {
+        if self.frozen || self.cut || data.is_empty() {
+            return false;
+        }
+        let room = OUTPUT_CAP - self.bytes.len();
+        if data.len() > room {
+            self.cut = true;
+        }
+        self.bytes.extend_from_slice(&data[..data.len().min(room)]);
+        true
+    }
+
+    fn text(&self) -> String {
+        let mut text = String::from_utf8_lossy(&self.bytes).into_owned();
+        if self.cut {
+            if !text.ends_with('\n') {
+                text.push('\n');
+            }
+            text.push_str(CUT_LINE);
+        }
+        text
+    }
+
+    /// The text so far. Nothing is kept after it.
+    fn freeze(&mut self) -> String {
+        self.frozen = true;
+        self.text()
+    }
+}
+
 const TICK: Duration = Duration::from_millis(20);
 
 /// Ends the command and every process in its group.
@@ -383,7 +431,7 @@ impl Runner {
             });
             // The pipes are read on threads of their own: after the deadline this function stops
             // waiting for them, and returns what was read so far.
-            let errors = Arc::new(Mutex::new(Vec::<u8>::new()));
+            let errors = Arc::new(Mutex::new(Capture::default()));
             let reader = {
                 let errors = errors.clone();
                 std::thread::spawn(move || {
@@ -397,7 +445,7 @@ impl Runner {
                         errors
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
-                            .extend_from_slice(&chunk[..read]);
+                            .add(&chunk[..read]);
                     }
                 })
             };
@@ -406,7 +454,13 @@ impl Runner {
                 let mut stdout = BufReader::new(stdout);
                 loop {
                     let mut row = Vec::new();
-                    let sent = match stdout.read_until(b'\n', &mut row) {
+                    // A row is read in pieces of at most the cap, so output with no line end
+                    // cannot grow without a limit here.
+                    let sent = match stdout
+                        .by_ref()
+                        .take(OUTPUT_CAP as u64)
+                        .read_until(b'\n', &mut row)
+                    {
                         Ok(0) => return,
                         Ok(_) => rows.send(Ok(row)),
                         Err(error) => {
@@ -422,6 +476,7 @@ impl Runner {
             // The deadline is checked on every pass, so that output which never stops cannot hold
             // the call past it.
             let mut timed_out = false;
+            let mut stdout = Capture::default();
             let read_result = loop {
                 let wait = match deadline {
                     Some(deadline) => {
@@ -436,10 +491,13 @@ impl Runner {
                 };
                 match incoming.recv_timeout(wait) {
                     Ok(Ok(row)) => {
-                        let text = String::from_utf8_lossy(&row);
-                        entry.stdout.push_str(&text);
-                        line(text.trim_end_matches(['\n', '\r']));
-                        self.log.lock().unwrap_or_else(|e| e.into_inner())[index] = entry.clone();
+                        // Past the cap the rows are read and dropped, so the tool never blocks.
+                        if stdout.add(&row) {
+                            line(String::from_utf8_lossy(&row).trim_end_matches(['\n', '\r']));
+                            entry.stdout = stdout.text();
+                            self.log.lock().unwrap_or_else(|e| e.into_inner())[index] =
+                                entry.clone();
+                        }
                     }
                     Ok(Err(error)) => break Err(error.to_string()),
                     Err(RecvTimeoutError::Disconnected) => break Ok(()),
@@ -489,9 +547,7 @@ impl Runner {
             };
             // The pipes may still be open in a process that left the group: take what the reader
             // has so far and leave it behind.
-            entry.stderr =
-                String::from_utf8_lossy(&errors.lock().unwrap_or_else(|e| e.into_inner()))
-                    .into_owned();
+            entry.stderr = errors.lock().unwrap_or_else(|e| e.into_inner()).freeze();
             if timed_out {
                 return Err(format!(
                     "{} did not finish within {} seconds and was stopped.",
@@ -587,5 +643,28 @@ pub fn command_error(log: &CommandLog) -> String {
         log.stderr.trim().into()
     } else {
         format!("Command exited {:?}: {}", log.exit, log.stdout.trim())
+    }
+}
+
+#[cfg(test)]
+mod capture_tests {
+    use super::{Capture, OUTPUT_CAP};
+
+    #[test]
+    fn a_capture_keeps_the_start_marks_the_cut_and_keeps_nothing_once_frozen() {
+        let mut capture = Capture::default();
+        assert!(capture.add(b"first\n"));
+        assert!(!capture.add(b""));
+        assert!(capture.add(&vec![b'x'; OUTPUT_CAP]));
+        assert!(!capture.add(b"more"), "past the cut nothing changes");
+        let text = capture.text();
+        assert!(text.starts_with("first\nxxx"));
+        assert!(text.ends_with("x\n[output cut]"));
+        assert_eq!(text.len(), OUTPUT_CAP + "\n[output cut]".len());
+        let mut small = Capture::default();
+        small.add(b"a");
+        assert_eq!(small.freeze(), "a");
+        assert!(!small.add(b"b"), "a frozen capture keeps nothing");
+        assert_eq!(small.text(), "a");
     }
 }

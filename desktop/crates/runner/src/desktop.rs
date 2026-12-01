@@ -479,8 +479,9 @@ fn exit_line(w: &Words, log: &crate::CommandLog) -> String {
     match (log.end, log.exit) {
         (End::Running, _) => String::new(),
         (End::NotStarted, _) => w.chrome.not_started.to_owned(),
+        // The runner stopped it: an exit code that it read on the way is no result.
+        (End::Killed, _) => w.chrome.exit_killed.to_owned(),
         (_, Some(code)) => (w.chrome.exit_code)(code),
-        (End::Killed, None) => w.chrome.exit_killed.to_owned(),
         (End::Ended, None) => w.chrome.exit_signal.to_owned(),
     }
 }
@@ -826,6 +827,12 @@ mod tests {
         assert_eq!(exit_line(&EN, &log(End::Killed, None)), "Exit: killed");
         assert_eq!(
             exit_line(&CS, &log(End::Killed, None)),
+            "Ukončení: zastaveno"
+        );
+        // A stopped command is killed, whatever exit code the process reported.
+        assert_eq!(exit_line(&EN, &log(End::Killed, Some(0))), "Exit: killed");
+        assert_eq!(
+            exit_line(&CS, &log(End::Killed, Some(0))),
             "Ukončení: zastaveno"
         );
         assert_eq!(

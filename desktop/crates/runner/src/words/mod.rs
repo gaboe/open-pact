@@ -550,6 +550,32 @@ fn lookup(
     })
 }
 
+/// Whether a value is a path: it starts at a root (`/`, `~/`, or a drive such as `C:\`).
+fn is_path(part: &str) -> bool {
+    let bytes = part.as_bytes();
+    !part.contains('\n')
+        && (part.starts_with('/')
+            || part.starts_with("~/")
+            || (bytes.len() >= 3
+                && bytes[0].is_ascii_alphabetic()
+                && bytes[1] == b':'
+                && (bytes[2] == b'\\' || bytes[2] == b'/')))
+}
+
+/// A row of the table that fits the whole of `english` with a path in every value, even when a
+/// path holds a full stop and a space.
+fn lookup_paths(
+    table: &[(&str, &str)],
+    english: &str,
+    with: &impl Fn(Mark, &str) -> String,
+) -> Option<String> {
+    table.iter().find_map(|(key, text)| {
+        let (marks, parts) = captured(key, english, false)?;
+        (!parts.is_empty() && parts.iter().all(|part| is_path(part)))
+            .then(|| fill(text, &marks, &parts, with))
+    })
+}
+
 /// The text of `english` in a table of library texts: an exact match, or an entry with `{}` marks.
 /// The part that a `{}` stands for stays as it is. `None` when no entry fits.
 pub fn translate_text(table: &[(&str, &str)], english: &str) -> Option<String> {
@@ -611,6 +637,11 @@ pub fn library_text(w: &Words, english: &str) -> String {
             .map(|line| library_text(w, line))
             .collect::<Vec<_>>()
             .join("\n");
+    }
+    // A row that fits the whole text with a path in every value keeps the path whole: a full stop
+    // and a space inside the path is no sentence end, even when each side of it is a known sentence.
+    if let Some(text) = lookup_paths(table, english, &with) {
+        return text;
     }
     let sentences: Vec<&str> = english
         .split_inclusive(". ")
@@ -1466,6 +1497,26 @@ mod tests {
                 "Delete the client files in /Users/A. Done. B: device.json."
             ),
             "Smazat soubory klienta v /Users/A. Done. B: device.json."
+        );
+        // A path that holds a sentence of the table keeps it whole in every row that has a path.
+        assert_eq!(
+            library_text(
+                &CS,
+                "Delete the empty folder /Users/A. Delete the empty folder B."
+            ),
+            "Smazat prázdnou složku /Users/A. Delete the empty folder B."
+        );
+        assert_eq!(
+            library_text(&CS, "Delete the empty folder /Users/A. Done. B."),
+            "Smazat prázdnou složku /Users/A. Done. B."
+        );
+        assert_eq!(
+            library_text(&CS, "Delete the empty folder C:\\Users\\A. Done. B."),
+            "Smazat prázdnou složku C:\\Users\\A. Done. B."
+        );
+        assert_eq!(
+            library_text(&EN, "Delete the empty folder /Users/A. Done. B."),
+            "Delete the empty folder /Users/A. Done. B."
         );
         // Two sentences that the table knows stay two sentences.
         assert_eq!(

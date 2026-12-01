@@ -320,7 +320,9 @@ pub fn refresh_installed(
 pub fn bundled_version(logs: &[crate::CommandLog]) -> Option<String> {
     let entry = logs.iter().find(|entry| entry.args == ["--version"])?;
     let version = entry.stdout.trim();
-    (entry.exit == Some(0) && !version.is_empty()).then(|| version.to_owned())
+    // A check that the runner stopped failed, whatever exit code the process had reported.
+    (entry.end != crate::End::Killed && entry.exit == Some(0) && !version.is_empty())
+        .then(|| version.to_owned())
 }
 
 /// Every other command line tool on PATH. Homebrew is asked where it keeps the package, because
@@ -612,6 +614,12 @@ mod tests {
         );
         assert_eq!(bundled_version(&[log(Some(1), "wrong output\n")]), None);
         assert_eq!(bundled_version(&[log(None, "partial")]), None);
+        // A check that the runner stopped is no answer, even with an exit code and a version.
+        let stopped = crate::CommandLog {
+            end: crate::End::Killed,
+            ..log(Some(0), "open-pact-client 1.2.3\n")
+        };
+        assert_eq!(bundled_version(&[stopped]), None);
         assert_eq!(bundled_version(&[log(Some(0), "  \n")]), None);
         assert_eq!(bundled_version(&[]), None);
     }
