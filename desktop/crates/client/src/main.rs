@@ -103,8 +103,28 @@ enum CheckLine {
     Accepted(String),
     /// The company did not accept it.
     Rejected(String),
-    /// The check did not finish. The text is the short reason.
-    Failed(String),
+    /// The check did not finish.
+    Failed(CheckFailure),
+}
+
+/// Why a check did not finish, as far as the app knows. The line says only what the app can say in
+/// the shown language; the full error stays in the Details for IT.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum CheckFailure {
+    /// Another task of the app holds the home of the client (the home lock timed out).
+    HomeBusy,
+    Unknown,
+}
+
+/// The start of the error that the home lock raises (`home_lock.rs` of the client library).
+const HOME_LOCK_ERROR: &str = "Another open-pact command (";
+
+fn check_failure(error: &str) -> CheckFailure {
+    if error.starts_with(HOME_LOCK_ERROR) {
+        CheckFailure::HomeBusy
+    } else {
+        CheckFailure::Unknown
+    }
 }
 
 /// The line under the Check now button, and whether it is good news.
@@ -112,21 +132,9 @@ fn check_line_text(w: &Words, line: &CheckLine) -> (String, bool) {
     match line {
         CheckLine::Accepted(at) => ((w.status.check_accepted)(at), true),
         CheckLine::Rejected(at) => ((w.status.check_rejected)(at), false),
-        CheckLine::Failed(why) => ((w.status.check_failed)(why), false),
+        CheckLine::Failed(CheckFailure::HomeBusy) => (w.status.check_failed_busy.to_owned(), false),
+        CheckLine::Failed(CheckFailure::Unknown) => (w.status.check_failed.to_owned(), false),
     }
-}
-
-/// The first line of an error, without its end mark and cut to a length that fits the line.
-fn short_error(error: &str) -> String {
-    const LONGEST: usize = 120;
-    let first = error.lines().next().unwrap_or_default().trim();
-    let first = first.trim_end_matches(['.', ' ']);
-    if first.chars().count() <= LONGEST {
-        return first.to_owned();
-    }
-    let mut cut: String = first.chars().take(LONGEST).collect();
-    cut.push('…');
-    cut
 }
 
 /// The time of day of an instant that is already in the shown zone, such as `14:32`.
@@ -150,6 +158,45 @@ fn check_button(w: &Words, running_check: bool) -> CheckButton {
             w.status.check_now
         },
         loading: running_check,
+    }
+}
+
+/// A button that takes the focus when it is clicked (the library keeps the focus where it was on
+/// a mouse press) and when asked to. It reads the focus handle that the button keeps under its own
+/// id, so the same handle that the keyboard reaches is the one that is focused.
+#[derive(IntoElement)]
+struct FocusingButton {
+    id: ElementId,
+    button: Button,
+    focus_now: bool,
+    focus_on_click: bool,
+    on_click: ClickHandler,
+}
+
+type ClickHandler = Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>;
+
+impl RenderOnce for FocusingButton {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        // A component pushes its type name on the element id path while it renders. The button
+        // renders one level below this component, so the lookup pushes the same name.
+        let id = self.id;
+        let handle = window.with_id(ElementId::from(std::any::type_name::<Button>()), |window| {
+            window
+                .use_keyed_state(id, cx, |_, cx| cx.focus_handle())
+                .read(cx)
+                .clone()
+        });
+        if self.focus_now {
+            window.focus(&handle, cx);
+        }
+        let on_click = self.on_click;
+        let focus_on_click = self.focus_on_click;
+        self.button.on_click(move |event, window, cx| {
+            if focus_on_click {
+                window.focus(&handle, cx);
+            }
+            on_click(event, window, cx);
+        })
     }
 }
 
@@ -491,8 +538,8 @@ struct AppView {
     running_check: bool,
     /// How the last check ended, for the line under the button.
     check_line: Option<CheckLine>,
-    /// The issue row whose Check now started the check, or none when the status button did.
-    check_origin: Option<usize>,
+    /// The status Check now button takes the focus at its next draw: a check just ended.
+    refocus_check: bool,
     /// The values that the manifest of this device declares for its controls. The status screen
     /// reads the requirement of an enumerated item only against them.
     /// The manifest this device holds, read by the core. The status screen judges its items by it.
@@ -565,7 +612,7 @@ impl AppView {
             last_check: None,
             running_check: false,
             check_line: None,
-            check_origin: None,
+            refocus_check: false,
             manifest: None,
             steps: Vec::new(),
             others: Vec::new(),
@@ -824,6 +871,11 @@ impl AppView {
 
     fn run(&mut self, operation: Operation, cx: &mut Context<Self>) {
         if self.busy {
+            // A second click on Check now before the button is drawn as loading starts nothing
+            // and says nothing: the check it asks for already runs.
+            if self.running_check && matches!(operation, Operation::Check) {
+                return;
+            }
             // A click that arrives during a step is not lost without a word, but the note of
             // another kind (a changed manifest, an error) stays: the end of the step would clear
             // this one, and it would take that one with it.
@@ -841,7 +893,7 @@ impl AppView {
         self.busy = true;
         self.running_check = matches!(operation, Operation::Check);
         self.check_line = None;
-        self.check_origin = None;
+        self.refocus_check = false;
         self.operation += 1;
         let mine = self.operation;
         self.error = None;
@@ -892,7 +944,6 @@ impl AppView {
         cx.spawn(async move |this, cx| {
             let result = reply.await;
             let _ = this.update(cx, |this, cx| {
-                let origin = this.check_origin;
                 let ended = match &result {
                     Ok(Outcome::Check(check, _)) if this.running_check => {
                         let at =
@@ -903,7 +954,9 @@ impl AppView {
                             CheckLine::Rejected(at)
                         })
                     }
-                    Err(error) if this.running_check => Some(CheckLine::Failed(short_error(error))),
+                    Err(error) if this.running_check => {
+                        Some(CheckLine::Failed(check_failure(error)))
+                    }
                     _ => None,
                 };
                 this.busy = false;
@@ -915,14 +968,20 @@ impl AppView {
                 this.finish(result, cx);
                 // A successor that the finish started owns the line from here on.
                 if !this.running_check {
-                    this.check_line = ended;
-                    this.check_origin = origin;
+                    this.settle_check(ended);
                 }
                 cx.notify();
             });
         })
         .detach();
         cx.notify();
+    }
+
+    /// A check ended: keep its line and give the focus back to the status Check now button, so a
+    /// keyboard user can repeat the check.
+    fn settle_check(&mut self, ended: Option<CheckLine>) {
+        self.refocus_check = ended.is_some();
+        self.check_line = ended;
     }
 
     fn finish(&mut self, result: Result<Outcome, String>, cx: &mut Context<Self>) {
@@ -1582,7 +1641,18 @@ impl AppView {
                                 issue_action_shown(&status.schedule, shown.action).map(|action| {
                                     let check_now = check_button(w, self.running_check);
                                     let is_check = matches!(action, IssueAction::CheckNow);
-                                    Button::new(("issue-action", i))
+                                    let id = ElementId::from(("issue-action", i));
+                                    let on_click = cx.listener(move |this, _, _, cx| {
+                                        let operation = match action {
+                                            IssueAction::InstallJob => Operation::Schedule(true),
+                                            IssueAction::TurnOffJob => Operation::Schedule(false),
+                                            IssueAction::Retry => Operation::Status,
+                                            IssueAction::CheckNow => Operation::Check,
+                                            IssueAction::Review => Operation::Changes,
+                                        };
+                                        this.run(operation, cx);
+                                    });
+                                    let button = Button::new(("issue-action", i))
                                         .label(if is_check {
                                             check_now.label
                                         } else {
@@ -1593,25 +1663,14 @@ impl AppView {
                                         .loading(is_check && check_now.loading)
                                         .when(is_check && check_now.loading, |button| {
                                             button.icon(IconName::Loader)
-                                        })
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            let operation = match action {
-                                                IssueAction::InstallJob => {
-                                                    Operation::Schedule(true)
-                                                }
-                                                IssueAction::TurnOffJob => {
-                                                    Operation::Schedule(false)
-                                                }
-                                                IssueAction::Retry => Operation::Status,
-                                                IssueAction::CheckNow => Operation::Check,
-                                                IssueAction::Review => Operation::Changes,
-                                            };
-                                            let before = this.operation;
-                                            this.run(operation, cx);
-                                            if this.operation != before && this.running_check {
-                                                this.check_origin = Some(i);
-                                            }
-                                        }))
+                                        });
+                                    FocusingButton {
+                                        id,
+                                        button,
+                                        focus_now: false,
+                                        focus_on_click: is_check,
+                                        on_click: Box::new(on_click),
+                                    }
                                 });
                             let row = div()
                                 .flex()
@@ -1667,27 +1726,12 @@ impl AppView {
                                 .when_some(button, |row, button| {
                                     row.child(div().flex_none().child(button))
                                 });
-                            // The line of a check that this row started shows under its button.
-                            let line = self
-                                .check_line
-                                .as_ref()
-                                .filter(|_| self.check_origin == Some(i))
-                                .map(|line| check_line_text(w, line));
                             div()
                                 .flex()
                                 .flex_col()
                                 .border_b_1()
                                 .border_color(rgb(RULE_2))
                                 .child(row)
-                                .when_some(line, |item, (text, good)| {
-                                    item.child(
-                                        div()
-                                            .debug_selector(move || format!("check-result-{i}"))
-                                            .pb(px(10.))
-                                            .text_color(rgb(if good { 0x2e7d4f } else { BAD }))
-                                            .child(text),
-                                    )
-                                })
                         }),
                     ));
                 }
@@ -1745,14 +1789,24 @@ impl AppView {
                                         cx.notify();
                                     })),
                             )
-                            .child(
-                                self.action("check", check_now.label, |_, _| Operation::Check, cx)
+                            .child(FocusingButton {
+                                id: ElementId::from("check"),
+                                button: Button::new("check")
+                                    .label(check_now.label)
+                                    .primary()
+                                    .debug_selector(|| "check".to_owned())
                                     .loading(check_now.loading)
                                     // Without an icon the button shows no spinner, only a dimmed label.
                                     .when(check_now.loading, |button| {
                                         button.icon(IconName::Loader)
                                     }),
-                            ),
+                                // A check just ended: the focus comes back to this button.
+                                focus_now: std::mem::take(&mut self.refocus_check),
+                                focus_on_click: true,
+                                on_click: Box::new(
+                                    cx.listener(|this, _, _, cx| this.run(Operation::Check, cx)),
+                                ),
+                            }),
                     )
                     .when_some(
                         self.check_line
@@ -1762,6 +1816,9 @@ impl AppView {
                             view.child(
                                 div()
                                     .debug_selector(|| "check-result".to_owned())
+                                    // The line wraps inside the column, also at the narrowest window.
+                                    .w_full()
+                                    .min_w_0()
                                     .text_color(rgb(if good { 0x2e7d4f } else { BAD }))
                                     .child(text),
                             )
@@ -2522,6 +2579,8 @@ impl Render for AppView {
         let w = self.lang.words();
         self.narrow = window.viewport_size().width < px(NARROW_WIDTH);
         let content = self.content(cx);
+        // The status button took the flag if it was drawn; on another screen it lapses.
+        self.refocus_check = false;
         let entity = cx.entity();
         let switch = language_switch(self.lang, move |lang, _, cx| {
             entity.update(cx, |view, cx| view.set_language(lang, cx));
@@ -2785,6 +2844,10 @@ fn snapshots(output: PathBuf) {
         ("client-n-check-done-cs", Screen::Status(Arc::new(samples::report_good()))),
         ("client-n-check-done-420", Screen::Status(Arc::new(samples::report_good()))),
         ("client-n-check-done-420-cs", Screen::Status(Arc::new(samples::report_good()))),
+        ("client-n-check-rejected-420", Screen::Status(Arc::new(samples::report_good()))),
+        ("client-n-check-rejected-420-cs", Screen::Status(Arc::new(samples::report_good()))),
+        ("client-n-check-locked-420", Screen::Status(Arc::new(samples::report_good()))),
+        ("client-n-check-locked-420-cs", Screen::Status(Arc::new(samples::report_good()))),
         ("client-8-denied-420", Screen::Status(Arc::new(status()))),
         ("client-8-denied-420-cs", Screen::Status(Arc::new(status()))),
         (
@@ -3072,6 +3135,12 @@ fn snapshots(output: PathBuf) {
                     }
                     if name.starts_with("client-n-check-done") {
                         app.check_line = Some(CheckLine::Accepted("14:32".into()));
+                    }
+                    if name.starts_with("client-n-check-rejected") {
+                        app.check_line = Some(CheckLine::Rejected("14:32".into()));
+                    }
+                    if name.starts_with("client-n-check-locked") {
+                        app.check_line = Some(CheckLine::Failed(CheckFailure::HomeBusy));
                     }
                     if name.starts_with("client-8-denied") {
                         app.last_check = Some(samples::denied_check());
@@ -3549,10 +3618,11 @@ mod tests {
 
     #[test]
     fn a_check_result_line_says_what_the_company_decided_in_each_language() {
-        use super::{CheckLine, check_line_text};
+        use super::{CheckFailure, CheckLine, check_line_text};
         let accepted = CheckLine::Accepted("14:32".into());
         let rejected = CheckLine::Rejected("09:05".into());
-        let failed = CheckLine::Failed("the gateway did not answer".into());
+        let failed = CheckLine::Failed(CheckFailure::Unknown);
+        let busy = CheckLine::Failed(CheckFailure::HomeBusy);
         assert_eq!(
             check_line_text(&EN, &accepted),
             (
@@ -3563,15 +3633,26 @@ mod tests {
         assert_eq!(
             check_line_text(&EN, &rejected),
             (
-                "Checked at 09:05. Your company did not accept the result; see the items above."
+                "Checked at 09:05. Your company did not accept the result; see the items on this screen."
                     .to_owned(),
                 false
             )
         );
         assert_eq!(
             check_line_text(&EN, &failed),
+            ("The check did not finish.".to_owned(), false)
+        );
+        assert_eq!(
+            check_line_text(&EN, &busy),
             (
-                "The check did not finish: the gateway did not answer.".to_owned(),
+                "The check did not finish. Another task of the app is still running.".to_owned(),
+                false
+            )
+        );
+        assert_eq!(
+            check_line_text(&CS, &busy),
+            (
+                "Kontrola neskončila. Jiná úloha aplikace ještě běží.".to_owned(),
                 false
             )
         );
@@ -3585,31 +3666,30 @@ mod tests {
         assert_eq!(
             check_line_text(&CS, &rejected),
             (
-                "Zkontrolováno v 09:05. Firma výsledek nepřijala, viz položky výše.".to_owned(),
+                "Zkontrolováno v 09:05. Firma výsledek nepřijala, viz položky na této obrazovce."
+                    .to_owned(),
                 false
             )
         );
         assert_eq!(
             check_line_text(&CS, &failed),
-            (
-                "Kontrola neskončila: the gateway did not answer.".to_owned(),
-                false
-            )
+            ("Kontrola neskončila.".to_owned(), false)
         );
     }
 
     #[test]
-    fn a_short_error_keeps_the_first_line_without_its_end_mark_and_cuts_a_long_one() {
-        use super::short_error;
+    fn only_the_home_lock_timeout_is_named_and_every_other_error_stays_unnamed() {
+        use super::{CheckFailure, check_failure};
         assert_eq!(
-            short_error("The gateway did not answer.\nCaused by: timeout"),
-            "The gateway did not answer"
+            check_failure(
+                "Another open-pact command (join, check, accept, schedule or the job) has held this home for 30 s. Nothing was changed. Run the command again when it is over."
+            ),
+            CheckFailure::HomeBusy
         );
-        assert_eq!(short_error("  no route "), "no route");
-        let long = "x".repeat(300);
-        let short = short_error(&long);
-        assert_eq!(short.chars().count(), 121);
-        assert!(short.ends_with('…'));
+        assert_eq!(
+            check_failure("The gateway did not answer."),
+            CheckFailure::Unknown
+        );
     }
 
     #[test]
@@ -3771,16 +3851,13 @@ mod tests {
         });
     }
 
-    /// A check that an issue row started shows its line under that row's button, and a check that
-    /// the status button started shows none there.
+    /// The result line shows only under the status button, whichever button started the check.
     #[cfg(feature = "snapshot")]
     #[gpui::test]
-    fn the_result_line_shows_under_the_issue_row_that_started_the_check(
-        cx: &mut gpui::TestAppContext,
-    ) {
+    fn an_issue_row_never_shows_the_result_line(cx: &mut gpui::TestAppContext) {
         use super::CheckLine;
         cx.update(runner::desktop::init);
-        let (view, cx) = cx.add_window_view(|window, cx| {
+        let (_view, cx) = cx.add_window_view(|window, cx| {
             let mut app = AppView::new(
                 Screen::Status(std::sync::Arc::new(samples::report_current_state())),
                 Engine::start(&runner::words::EN).expect("the background runtime"),
@@ -3802,45 +3879,31 @@ mod tests {
         let row = (0..4)
             .find(|i| cx.debug_bounds(leak(format!("issue-action-{i}"))).is_some())
             .expect("a fixed item shows a Check now button");
-        assert!(
-            cx.debug_bounds(leak(format!("check-result-{row}")))
-                .is_none(),
-            "the status button started it"
-        );
-        assert!(cx.debug_bounds("check-result").is_some());
-        view.update_in(cx, |view, _, cx| {
-            view.check_origin = Some(row);
-            cx.notify();
-        });
-        cx.update(|window, cx| {
-            window.draw(cx).clear(cx);
-        });
+        for i in 0..4 {
+            assert!(
+                cx.debug_bounds(leak(format!("check-result-{i}"))).is_none(),
+                "row {i} shows no result line"
+            );
+        }
         let line = cx
-            .debug_bounds(leak(format!("check-result-{row}")))
-            .expect("the row line is drawn");
-        let button = cx
-            .debug_bounds(leak(format!("issue-action-{row}")))
-            .expect("the row button is drawn");
+            .debug_bounds("check-result")
+            .expect("the status line is drawn");
+        let button = cx.debug_bounds("check").expect("the button is drawn");
         assert!(
             line.top() >= button.bottom(),
-            "the line is under the button"
-        );
-        assert!(
-            cx.debug_bounds("check-result").is_some(),
-            "the status line stays"
+            "the line is under the status button, not under row {row}"
         );
     }
 
-    /// The loading Check now button stays a tab stop, and every focus stays where it was when the
-    /// check ends, so a keyboard user can press the button again.
     #[cfg(feature = "snapshot")]
-    #[gpui::test]
-    fn the_focus_stays_where_it_was_when_the_check_ends(cx: &mut gpui::TestAppContext) {
-        use super::CheckLine;
+    fn check_window(
+        cx: &mut gpui::TestAppContext,
+        report: crate::Report,
+    ) -> (gpui::Entity<AppView>, &mut gpui::VisualTestContext) {
         cx.update(runner::desktop::init);
-        let (view, cx) = cx.add_window_view(|window, cx| {
+        cx.add_window_view(|window, cx| {
             let mut app = AppView::new(
-                Screen::Status(std::sync::Arc::new(samples::report_good())),
+                Screen::Status(std::sync::Arc::new(report)),
                 Engine::start(&runner::words::EN).expect("the background runtime"),
                 Runner::default(),
                 "open-pact-client".into(),
@@ -3849,67 +3912,128 @@ mod tests {
                 cx,
             );
             app.lang = Lang::En;
-            app.busy = true;
-            app.running_check = true;
+            app.last_check = Some(samples::current_state_check());
+            app.manifest = Some(samples::manifest());
             app
+        })
+    }
+
+    #[cfg(feature = "snapshot")]
+    fn draw(cx: &mut gpui::VisualTestContext) {
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
         });
-        let draw = |cx: &mut gpui::VisualTestContext| {
-            cx.update(|window, cx| {
+    }
+
+    /// The tab stops of the window, in order.
+    #[cfg(feature = "snapshot")]
+    fn tab_stops(cx: &mut gpui::VisualTestContext) -> Vec<gpui::FocusHandle> {
+        let mut handles = Vec::new();
+        cx.update(|window, cx| {
+            for _ in 0..40 {
+                window.focus_next(cx);
                 window.draw(cx).clear(cx);
-            });
-        };
-        let stops = |cx: &mut gpui::VisualTestContext| {
-            let mut handles = Vec::new();
-            cx.update(|window, cx| {
-                for _ in 0..40 {
-                    window.focus_next(cx);
-                    window.draw(cx).clear(cx);
-                    let Some(handle) = window.focused(cx) else {
-                        break;
-                    };
-                    if handles.contains(&handle) {
-                        break;
-                    }
-                    handles.push(handle);
+                let Some(handle) = window.focused(cx) else {
+                    break;
+                };
+                if handles.contains(&handle) {
+                    break;
                 }
-            });
-            handles
-        };
+                handles.push(handle);
+            }
+        });
+        handles
+    }
+
+    /// A mouse click on the status Check now button focuses it, and when a check ends the focus
+    /// comes back to it from any other control, so Enter repeats the check.
+    #[cfg(feature = "snapshot")]
+    #[gpui::test]
+    fn the_focus_goes_to_the_status_check_button_on_a_click_and_when_a_check_ends(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use super::CheckLine;
+        let (view, cx) = check_window(cx, samples::report_good());
         draw(cx);
-        let loading = stops(cx);
+        let stops = tab_stops(cx);
+        assert!(stops.len() > 1);
+        let bounds = cx.debug_bounds("check").expect("the button is drawn");
+        cx.simulate_click(bounds.center(), gpui::Modifiers::none());
+        draw(cx);
+        let check = cx
+            .update(|window, cx| window.focused(cx))
+            .expect("the click focuses the button");
+        assert!(stops.contains(&check), "it is a tab stop");
+        // Another control has the focus when the check ends.
+        let other = stops
+            .iter()
+            .find(|h| **h != check)
+            .expect("another stop")
+            .clone();
+        cx.update(|window, cx| window.focus(&other, cx));
         view.update_in(cx, |view, _, cx| {
             view.busy = false;
             view.running_check = false;
-            view.check_line = Some(CheckLine::Accepted("14:32".into()));
+            view.settle_check(Some(CheckLine::Accepted("14:32".into())));
             cx.notify();
         });
         draw(cx);
-        assert_eq!(
-            stops(cx).len(),
-            loading.len(),
-            "the loading button is a tab stop like the idle one"
-        );
-        assert!(!loading.is_empty());
-        for handle in loading {
-            view.update_in(cx, |view, _, cx| {
-                view.busy = true;
-                view.running_check = true;
-                view.check_line = None;
-                cx.notify();
-            });
-            draw(cx);
-            cx.update(|window, cx| window.focus(&handle, cx));
-            view.update_in(cx, |view, _, cx| {
-                view.busy = false;
-                view.running_check = false;
-                view.check_line = Some(CheckLine::Accepted("14:32".into()));
-                cx.notify();
-            });
-            draw(cx);
-            cx.update(|window, cx| {
-                assert_eq!(window.focused(cx), Some(handle.clone()), "the focus stays");
-            });
-        }
+        draw(cx);
+        cx.update(|window, cx| {
+            assert_eq!(
+                window.focused(cx),
+                Some(check.clone()),
+                "the focus is on the Check now button"
+            );
+        });
+        // The flag is spent: a later draw leaves the focus where the user put it.
+        cx.update(|window, cx| window.focus(&other, cx));
+        draw(cx);
+        cx.update(|window, cx| assert_eq!(window.focused(cx), Some(other.clone())));
+    }
+
+    /// A mouse click on the Check now button of an issue row focuses that button.
+    #[cfg(feature = "snapshot")]
+    #[gpui::test]
+    fn a_click_on_an_issue_row_check_button_focuses_it(cx: &mut gpui::TestAppContext) {
+        let (_view, cx) = check_window(cx, samples::report_current_state());
+        draw(cx);
+        let stops = tab_stops(cx);
+        let row = (0..4)
+            .find(|i| cx.debug_bounds(leak(format!("issue-action-{i}"))).is_some())
+            .expect("a fixed item shows a Check now button");
+        let bounds = cx
+            .debug_bounds(leak(format!("issue-action-{row}")))
+            .expect("the row button is drawn");
+        let first = stops[0].clone();
+        cx.update(|window, cx| window.focus(&first, cx));
+        cx.simulate_click(bounds.center(), gpui::Modifiers::none());
+        draw(cx);
+        let focused = cx
+            .update(|window, cx| window.focused(cx))
+            .expect("the click focuses a control");
+        assert!(stops.contains(&focused));
+        assert_ne!(focused, first, "the focus left the other control");
+    }
+
+    /// A second Check now click while the check runs starts nothing and shows no busy note, even
+    /// when it reaches a handler of an earlier draw.
+    #[cfg(feature = "snapshot")]
+    #[gpui::test]
+    fn a_second_check_while_one_runs_does_nothing_and_says_nothing(cx: &mut gpui::TestAppContext) {
+        let (view, cx) = check_window(cx, samples::report_good());
+        draw(cx);
+        view.update_in(cx, |view, _, cx| {
+            view.busy = true;
+            view.running_check = true;
+            let operation = view.operation;
+            view.run(crate::Operation::Check, cx);
+            assert_eq!(view.error, None, "no busy note");
+            assert_eq!(view.operation, operation, "no second check");
+            // Another kind of click during the check still gets the busy note.
+            view.run(crate::Operation::Status, cx);
+            assert_eq!(view.error, Some(Notice::Busy));
+        });
     }
 
     #[cfg(feature = "snapshot")]

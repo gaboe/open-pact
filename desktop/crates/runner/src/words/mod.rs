@@ -272,10 +272,13 @@ pub struct StatusWords {
     /// The label of the Check now button while the check runs.
     pub checking: &'static str,
     /// The line under the button when the check ended. The argument is the time of day (such as
-    /// `14:32`) in the first two, and the short reason in the third.
+    /// `14:32`) in the first two. The line is always in one language: the reason of a failure
+    /// is a fixed text, and any other reason stays in the Details for IT.
     pub check_accepted: fn(&str) -> String,
     pub check_rejected: fn(&str) -> String,
-    pub check_failed: fn(&str) -> String,
+    pub check_failed: &'static str,
+    /// The failure when another task of the app holds the home of the client.
+    pub check_failed_busy: &'static str,
     pub refresh_status: &'static str,
     pub show_every_check: &'static str,
     pub hide_every_check: &'static str,
@@ -1112,9 +1115,14 @@ pub(crate) mod wording_checks {
                 "StatusWords::check_rejected",
             ),
             (
-                (EN.status.check_failed)("x"),
-                (CS.status.check_failed)("x"),
+                EN.status.check_failed.to_owned(),
+                CS.status.check_failed.to_owned(),
                 "StatusWords::check_failed",
+            ),
+            (
+                EN.status.check_failed_busy.to_owned(),
+                CS.status.check_failed_busy.to_owned(),
+                "StatusWords::check_failed_busy",
             ),
         ] {
             assert_ne!(english, czech, "{name}");

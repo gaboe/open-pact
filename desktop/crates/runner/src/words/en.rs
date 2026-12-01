@@ -238,9 +238,12 @@ pub const WORDS: Words = Words {
         checking: "Checking…",
         check_accepted: |at: &str| format!("Checked at {at}. Your company accepted the result."),
         check_rejected: |at: &str| {
-            format!("Checked at {at}. Your company did not accept the result; see the items above.")
+            format!(
+                "Checked at {at}. Your company did not accept the result; see the items on this screen."
+            )
         },
-        check_failed: |why: &str| format!("The check did not finish: {why}."),
+        check_failed: "The check did not finish.",
+        check_failed_busy: "The check did not finish. Another task of the app is still running.",
         refresh_status: "Refresh status",
         show_every_check: "Show all results",
         hide_every_check: "Hide all results",

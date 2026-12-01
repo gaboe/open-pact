@@ -265,9 +265,12 @@ pub const WORDS: Words = Words {
         checking: "Kontroluji…",
         check_accepted: |at: &str| format!("Zkontrolováno v {at}. Firma výsledek přijala."),
         check_rejected: |at: &str| {
-            format!("Zkontrolováno v {at}. Firma výsledek nepřijala, viz položky výše.")
+            format!(
+                "Zkontrolováno v {at}. Firma výsledek nepřijala, viz položky na této obrazovce."
+            )
         },
-        check_failed: |why: &str| format!("Kontrola neskončila: {why}."),
+        check_failed: "Kontrola neskončila.",
+        check_failed_busy: "Kontrola neskončila. Jiná úloha aplikace ještě běží.",
         refresh_status: "Obnovit stav",
         show_every_check: "Zobrazit všechny výsledky",
         hide_every_check: "Skrýt všechny výsledky",
