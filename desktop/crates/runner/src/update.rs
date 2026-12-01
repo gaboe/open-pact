@@ -234,11 +234,11 @@ pub enum UpdateState {
 }
 
 impl UpdateState {
-    /// The state after a check. A running or finished update keeps its state.
+    /// The state after a check. A running or finished update keeps its state: after an install
+    /// the process offers nothing until the app is reopened.
     pub fn after_check(self, found: Option<String>) -> Self {
         match (self, found) {
-            (state @ Self::Running(_), _) => state,
-            (Self::Done(done), Some(found)) if done == found => Self::Done(done),
+            (state @ (Self::Running(_) | Self::Done(_)), _) => state,
             (_, Some(found)) => Self::Available(found),
             (_, None) => Self::None,
         }
@@ -275,14 +275,10 @@ impl UpdateState {
         }
     }
 
-    /// Whether an update to `version` may start: not while one runs, and not for the version
-    /// that is already installed and waits for a reopen.
-    pub fn may_start(&self, version: &str) -> bool {
-        match self {
-            Self::Running(_) => false,
-            Self::Done(done) => done != version,
-            _ => true,
-        }
+    /// Whether an update may start: not while one runs, and not after one is installed and
+    /// waits for a reopen, whatever version a dialog still shows.
+    pub fn may_start(&self) -> bool {
+        !matches!(self, Self::Running(_) | Self::Done(_))
     }
 
     /// The version that is installed and waits for a reopen.
@@ -520,11 +516,10 @@ mod tests {
         // A check that finds another version moves the banner, but the dialog still starts its own.
         let moved = offered.after_background_check(Ok(Some("0.1.2".into())));
         assert_eq!(moved, UpdateState::Available("0.1.2".into()));
-        assert!(moved.may_start("0.1.1"));
-        assert!(UpdateState::None.may_start("0.1.1"));
-        assert!(!UpdateState::Running("0.1.1".into()).may_start("0.1.1"));
-        assert!(!UpdateState::Done("0.1.1".into()).may_start("0.1.1"));
-        assert!(UpdateState::Done("0.1.1".into()).may_start("0.1.2"));
+        assert!(moved.may_start());
+        assert!(UpdateState::None.may_start());
+        assert!(!UpdateState::Running("0.1.1".into()).may_start());
+        assert!(!UpdateState::Done("0.1.1".into()).may_start());
     }
 
     #[test]
@@ -564,9 +559,14 @@ mod tests {
         assert_eq!(failed.button(&EN), Some("Try again"));
         let done = UpdateState::Done("0.1.1".into());
         assert_eq!(done.clone().after_check(Some("0.1.1".into())), done);
+        // No result leaves Done: newer, older, current or failed.
+        assert_eq!(done.clone().after_check(Some("0.1.2".into())), done);
+        assert_eq!(done.clone().after_check(Some("0.1.0".into())), done);
+        assert_eq!(done.clone().after_check(None), done);
         assert_eq!(
-            done.after_check(Some("0.1.2".into())),
-            UpdateState::Available("0.1.2".into())
+            done.clone()
+                .after_background_check(Err(CheckError::Run("no network".into()))),
+            done
         );
     }
 

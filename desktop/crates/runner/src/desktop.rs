@@ -255,8 +255,9 @@ pub fn check_outcome(
         return None;
     }
     Some(match result {
-        Ok(Some(version)) if before.installed() == Some(version.as_str()) => {
-            CheckOutcome::Installed(version)
+        // After an install the app asks for a reopen, whatever the check found.
+        Ok(_) if before.installed().is_some() => {
+            CheckOutcome::Installed(before.installed().unwrap_or_default().to_owned())
         }
         Ok(Some(version)) => CheckOutcome::Newer(version),
         Ok(None) => CheckOutcome::Current,
@@ -452,7 +453,7 @@ fn begin_update<V: 'static>(
     words: &'static Words,
     state: fn(&mut V) -> &mut UpdateState,
 ) {
-    if !current.may_start(&version) {
+    if !current.may_start() {
         return;
     }
     let exe = std::env::current_exe().unwrap_or_default();
@@ -1077,10 +1078,19 @@ mod tests {
             check_outcome(&UpdateState::None, found()),
             Some(CheckOutcome::Newer("0.9.0".into()))
         );
+        // Done stays the answer for an older, the same, a missing or any other version.
         let other = UpdateState::Done("0.8.5".into());
         assert_eq!(
             check_outcome(&other, found()),
-            Some(CheckOutcome::Newer("0.9.0".into()))
+            Some(CheckOutcome::Installed("0.8.5".into()))
+        );
+        assert_eq!(
+            check_outcome(&done, Ok(Some("0.8.0".to_owned()))),
+            Some(CheckOutcome::Installed("0.9.0".into()))
+        );
+        assert_eq!(
+            check_outcome(&done, Ok(None)),
+            Some(CheckOutcome::Installed("0.9.0".into()))
         );
     }
 
