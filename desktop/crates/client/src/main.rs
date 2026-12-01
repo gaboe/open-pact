@@ -491,6 +491,8 @@ struct AppView {
     running_check: bool,
     /// How the last check ended, for the line under the button.
     check_line: Option<CheckLine>,
+    /// The issue row whose Check now started the check, or none when the status button did.
+    check_origin: Option<usize>,
     /// The values that the manifest of this device declares for its controls. The status screen
     /// reads the requirement of an enumerated item only against them.
     /// The manifest this device holds, read by the core. The status screen judges its items by it.
@@ -563,6 +565,7 @@ impl AppView {
             last_check: None,
             running_check: false,
             check_line: None,
+            check_origin: None,
             manifest: None,
             steps: Vec::new(),
             others: Vec::new(),
@@ -838,6 +841,7 @@ impl AppView {
         self.busy = true;
         self.running_check = matches!(operation, Operation::Check);
         self.check_line = None;
+        self.check_origin = None;
         self.operation += 1;
         let mine = self.operation;
         self.error = None;
@@ -888,6 +892,7 @@ impl AppView {
         cx.spawn(async move |this, cx| {
             let result = reply.await;
             let _ = this.update(cx, |this, cx| {
+                let origin = this.check_origin;
                 let ended = match &result {
                     Ok(Outcome::Check(check, _)) if this.running_check => {
                         let at =
@@ -911,6 +916,7 @@ impl AppView {
                 // A successor that the finish started owns the line from here on.
                 if !this.running_check {
                     this.check_line = ended;
+                    this.check_origin = origin;
                 }
                 cx.notify();
             });
@@ -1574,9 +1580,20 @@ impl AppView {
                             );
                             let button =
                                 issue_action_shown(&status.schedule, shown.action).map(|action| {
+                                    let check_now = check_button(w, self.running_check);
+                                    let is_check = matches!(action, IssueAction::CheckNow);
                                     Button::new(("issue-action", i))
-                                        .label(action.label(w))
+                                        .label(if is_check {
+                                            check_now.label
+                                        } else {
+                                            action.label(w)
+                                        })
                                         .small()
+                                        .debug_selector(move || format!("issue-action-{i}"))
+                                        .loading(is_check && check_now.loading)
+                                        .when(is_check && check_now.loading, |button| {
+                                            button.icon(IconName::Loader)
+                                        })
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             let operation = match action {
                                                 IssueAction::InstallJob => {
@@ -1589,16 +1606,19 @@ impl AppView {
                                                 IssueAction::CheckNow => Operation::Check,
                                                 IssueAction::Review => Operation::Changes,
                                             };
+                                            let before = this.operation;
                                             this.run(operation, cx);
+                                            if this.operation != before && this.running_check {
+                                                this.check_origin = Some(i);
+                                            }
                                         }))
                                 });
-                            div()
+                            let row = div()
                                 .flex()
                                 .items_start()
                                 .gap_4()
-                                .py(px(10.))
-                                .border_b_1()
-                                .border_color(rgb(RULE_2))
+                                .pt(px(10.))
+                                .pb(px(10.))
                                 .child(
                                     div()
                                         .flex()
@@ -1646,6 +1666,27 @@ impl AppView {
                                 )
                                 .when_some(button, |row, button| {
                                     row.child(div().flex_none().child(button))
+                                });
+                            // The line of a check that this row started shows under its button.
+                            let line = self
+                                .check_line
+                                .as_ref()
+                                .filter(|_| self.check_origin == Some(i))
+                                .map(|line| check_line_text(w, line));
+                            div()
+                                .flex()
+                                .flex_col()
+                                .border_b_1()
+                                .border_color(rgb(RULE_2))
+                                .child(row)
+                                .when_some(line, |item, (text, good)| {
+                                    item.child(
+                                        div()
+                                            .debug_selector(move || format!("check-result-{i}"))
+                                            .pb(px(10.))
+                                            .text_color(rgb(if good { 0x2e7d4f } else { BAD }))
+                                            .child(text),
+                                    )
                                 })
                         }),
                     ));
@@ -3683,6 +3724,110 @@ mod tests {
         assert!(
             line.top() >= button.bottom(),
             "the line is under the button"
+        );
+    }
+
+    #[cfg(feature = "snapshot")]
+    fn leak(id: String) -> &'static str {
+        Box::leak(id.into_boxed_str())
+    }
+
+    /// The Check now button of an issue row loads like the status button and takes no click.
+    #[cfg(feature = "snapshot")]
+    #[gpui::test]
+    fn the_issue_row_check_button_takes_no_click_while_a_check_runs(cx: &mut gpui::TestAppContext) {
+        cx.update(runner::desktop::init);
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            let mut app = AppView::new(
+                Screen::Status(std::sync::Arc::new(samples::report_current_state())),
+                Engine::start(&runner::words::EN).expect("the background runtime"),
+                Runner::default(),
+                "open-pact-client".into(),
+                "open-pact-client".into(),
+                window,
+                cx,
+            );
+            app.lang = Lang::En;
+            app.last_check = Some(samples::current_state_check());
+            app.manifest = Some(samples::manifest());
+            app.busy = true;
+            app.running_check = true;
+            app
+        });
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+        });
+        let row = (0..4)
+            .find(|i| cx.debug_bounds(leak(format!("issue-action-{i}"))).is_some())
+            .expect("a fixed item shows a Check now button");
+        let bounds = cx
+            .debug_bounds(leak(format!("issue-action-{row}")))
+            .expect("the row button is drawn while the check runs");
+        let operation = view.read_with(cx, |view, _| view.operation);
+        cx.simulate_click(bounds.center(), gpui::Modifiers::none());
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.error, None, "no busy note: the button is loading");
+            assert_eq!(view.operation, operation, "no operation started");
+        });
+    }
+
+    /// A check that an issue row started shows its line under that row's button, and a check that
+    /// the status button started shows none there.
+    #[cfg(feature = "snapshot")]
+    #[gpui::test]
+    fn the_result_line_shows_under_the_issue_row_that_started_the_check(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use super::CheckLine;
+        cx.update(runner::desktop::init);
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            let mut app = AppView::new(
+                Screen::Status(std::sync::Arc::new(samples::report_current_state())),
+                Engine::start(&runner::words::EN).expect("the background runtime"),
+                Runner::default(),
+                "open-pact-client".into(),
+                "open-pact-client".into(),
+                window,
+                cx,
+            );
+            app.lang = Lang::En;
+            app.last_check = Some(samples::current_state_check());
+            app.manifest = Some(samples::manifest());
+            app.check_line = Some(CheckLine::Accepted("14:32".into()));
+            app
+        });
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+        });
+        let row = (0..4)
+            .find(|i| cx.debug_bounds(leak(format!("issue-action-{i}"))).is_some())
+            .expect("a fixed item shows a Check now button");
+        assert!(
+            cx.debug_bounds(leak(format!("check-result-{row}")))
+                .is_none(),
+            "the status button started it"
+        );
+        assert!(cx.debug_bounds("check-result").is_some());
+        view.update_in(cx, |view, _, cx| {
+            view.check_origin = Some(row);
+            cx.notify();
+        });
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+        });
+        let line = cx
+            .debug_bounds(leak(format!("check-result-{row}")))
+            .expect("the row line is drawn");
+        let button = cx
+            .debug_bounds(leak(format!("issue-action-{row}")))
+            .expect("the row button is drawn");
+        assert!(
+            line.top() >= button.bottom(),
+            "the line is under the button"
+        );
+        assert!(
+            cx.debug_bounds("check-result").is_some(),
+            "the status line stays"
         );
     }
 
