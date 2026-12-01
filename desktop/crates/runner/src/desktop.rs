@@ -7,6 +7,7 @@ use gpui_component::{
     Disableable, Icon, Root, Sizable, Theme, ThemeMode,
     button::{Button, ButtonVariants},
 };
+use std::cell::Cell;
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -309,6 +310,21 @@ pub fn check_prompt(words: &Words, outcome: &CheckOutcome, current: &str) -> Che
     }
 }
 
+/// Whether the menu action may start a check now. It waits while a check or its dialog is open,
+/// and while an update runs.
+pub fn may_check_now(busy: bool, updating: bool) -> bool {
+    !busy && !updating
+}
+
+/// Clears the busy flag when a check ends, on every path, including a view that is gone.
+struct Busy(Rc<Cell<bool>>);
+
+impl Drop for Busy {
+    fn drop(&mut self) {
+        self.0.set(false);
+    }
+}
+
 /// Makes the menu item "Check for Updates…" work: the view checks once, shows the result in the
 /// banner, and answers in a dialog of the active window. `words` gives the language that the
 /// window shows now. Does nothing when the checks are off.
@@ -322,6 +338,8 @@ pub fn handle_check_for_updates<V: 'static>(
         return;
     }
     let this = cx.entity().downgrade();
+    // Set while a check or its dialog is open, so a second menu click waits for the first.
+    let busy = Rc::new(Cell::new(false));
     let app: &mut App = cx;
     app.on_action(move |_: &CheckForUpdates, app: &mut App| {
         let Some(this) = this.upgrade() else {
@@ -332,10 +350,11 @@ pub fn handle_check_for_updates<V: 'static>(
             .or_else(|| app.windows().first().copied());
         let runner = runner.clone();
         this.update(app, |view, cx| {
-            if state(view).running() {
+            if !may_check_now(busy.get(), state(view).running()) {
                 return;
             }
-            check_updates_now(window, runner, words, state, cx);
+            busy.set(true);
+            check_updates_now(window, runner, words, state, busy.clone(), cx);
         });
     });
 }
@@ -345,9 +364,11 @@ fn check_updates_now<V: 'static>(
     runner: crate::Runner,
     words: fn(&V) -> &'static Words,
     state: fn(&mut V) -> &mut UpdateState,
+    busy: Rc<Cell<bool>>,
     cx: &mut Context<V>,
 ) {
     cx.spawn(async move |this, cx| {
+        let _busy = Busy(busy);
         let timed = runner.with_timeout(Duration::from_secs(10));
         let result = cx
             .background_executor()
@@ -1003,7 +1024,7 @@ pub fn snapshot<V: Render + 'static>(
 mod tests {
     use super::{
         CheckOutcome, CheckPrompt, SIDEBAR_MIN, SIDEBAR_WIDTH, app_menu, check_outcome,
-        check_prompt, exit_line, sidebar_max_for,
+        check_prompt, exit_line, may_check_now, sidebar_max_for,
     };
     use crate::update::{CheckError, UpdateState};
     use crate::words::{CS, EN};
@@ -1046,6 +1067,14 @@ mod tests {
             action_names(&menu.items),
             ["Quit open-pact / open_pact::Quit"]
         );
+    }
+
+    #[test]
+    fn the_menu_check_waits_while_a_check_or_an_update_runs() {
+        assert!(may_check_now(false, false));
+        assert!(!may_check_now(true, false));
+        assert!(!may_check_now(false, true));
+        assert!(!may_check_now(true, true));
     }
 
     #[test]
