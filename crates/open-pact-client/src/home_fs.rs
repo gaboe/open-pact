@@ -212,6 +212,30 @@ pub(crate) fn plain_path(path: &str) -> String {
     path.trim_end_matches('\\').to_lowercase()
 }
 
+/// `path` with every short 8.3 name written in full, as `std::fs::canonicalize` writes it, so a
+/// home that the owner spells with one (`RUNNER~1` in a temporary folder) is not taken for a link.
+/// It looks up names only and resolves no link. The part of the path that does not exist yet keeps
+/// the names it has.
+#[cfg(windows)]
+pub(crate) fn with_long_names(path: &Path) -> PathBuf {
+    let mut missing = Vec::new();
+    let mut existing = path;
+    loop {
+        if let Ok(long) = sys::long_path(existing) {
+            let mut full = PathBuf::from(long);
+            full.extend(missing.iter().rev());
+            return full;
+        }
+        match (existing.parent(), existing.file_name()) {
+            (Some(parent), Some(name)) => {
+                missing.push(name);
+                existing = parent;
+            }
+            _ => return path.to_path_buf(),
+        }
+    }
+}
+
 /// How `open` opens a file.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Open {
@@ -1071,7 +1095,7 @@ mod sys {
 
     /// The path with every short 8.3 name written in full. It looks up names only and resolves no
     /// link, so a junction in the path stays in the answer.
-    fn long_path(path: &Path) -> io::Result<String> {
+    pub(super) fn long_path(path: &Path) -> io::Result<String> {
         let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
         let mut buffer = vec![0u16; 512];
         loop {
@@ -1789,6 +1813,40 @@ mod tests {
             .status()
             .unwrap();
         assert!(status.success(), "mklink /J failed");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_short_8_3_spelling_names_the_same_path_as_the_long_one() {
+        use std::os::windows::ffi::{OsStrExt, OsStringExt};
+        use windows_sys::Win32::Storage::FileSystem::GetShortPathNameW;
+
+        let dir = tempfile::Builder::new()
+            .prefix("open-pact-a-long-folder-name-")
+            .tempdir()
+            .unwrap();
+        let long = std::fs::canonicalize(dir.path()).unwrap();
+        let wide: Vec<u16> = long.as_os_str().encode_wide().chain([0]).collect();
+        let mut buffer = vec![0u16; 1024];
+        // SAFETY: `wide` is NUL-terminated and the buffer holds `buffer.len()` UTF-16 units.
+        let length =
+            unsafe { GetShortPathNameW(wide.as_ptr(), buffer.as_mut_ptr(), buffer.len() as u32) }
+                as usize;
+        if length == 0 || length >= buffer.len() {
+            return;
+        }
+        let short = PathBuf::from(OsString::from_wide(&buffer[..length]));
+        if same_path(short.to_str().unwrap(), long.to_str().unwrap()) {
+            // This volume keeps no 8.3 names.
+            return;
+        }
+        let named = |path: &Path| with_long_names(path).to_str().unwrap().to_owned();
+        assert!(same_path(&named(&short), long.to_str().unwrap()));
+        let below = long.join("not-there-yet");
+        assert!(same_path(
+            &named(&short.join("not-there-yet")),
+            below.to_str().unwrap()
+        ));
     }
 
     #[cfg(windows)]

@@ -1113,8 +1113,13 @@ pub(crate) fn require_home_without_link(given: &Path, resolved: &Path) -> Result
 }
 
 /// Whether `resolved`, from `std::fs::canonicalize`, names `given`. Windows paths ignore case, and
-/// the `\\?\` prefix does not count, so the form that install stored passes.
+/// the `\\?\` prefix does not count, so the form that install stored passes. A short 8.3 name in
+/// `given` is written in full first, as `canonicalize` wrote `resolved`: it is no link.
 fn home_resolves_to_itself(given: &Path, resolved: &Path) -> bool {
+    #[cfg(windows)]
+    let given = crate::home_fs::with_long_names(given);
+    #[cfg(windows)]
+    let given = given.as_path();
     match (given.to_str(), resolved.to_str()) {
         (Some(given), Some(resolved)) => crate::home_fs::same_path(resolved, given),
         _ => false,

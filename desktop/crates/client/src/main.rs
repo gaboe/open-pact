@@ -2517,12 +2517,15 @@ mod tests {
 
     #[test]
     fn the_review_shows_and_runs_the_same_trimmed_paths() {
+        // An absolute path on every system: "/fictional/one" has no drive on Windows, so the
+        // join would put the current drive in front of it.
+        let typed = std::env::temp_dir().join("fictional").join("one");
         let boxes = vec![
-            "  /fictional/one  ".to_owned(),
+            format!("  {}  ", typed.display()),
             "   ".to_owned(),
             String::new(),
         ];
-        assert_eq!(typed_folders(&boxes), [PathBuf::from("/fictional/one")]);
+        assert_eq!(typed_folders(&boxes), [typed]);
         let relative = typed_folders(&["fictional/two".to_owned()]);
         assert!(relative[0].is_absolute(), "{relative:?}");
         assert!(typed_folders(&[]).is_empty());
@@ -2566,9 +2569,10 @@ mod tests {
             device: "pseudonym:7bfd0e4453f4".into(),
         });
 
-        let Ok(Outcome::Uninstalled(removed)) = block_on(remove_everything(&session, &plan, &[]))
-        else {
-            panic!("the removal ran");
+        let removed = match block_on(remove_everything(&session, &plan, &[])) {
+            Ok(Outcome::Uninstalled(removed)) => removed,
+            Ok(other) => panic!("the removal ran, but the outcome is {}", other.summary()),
+            Err(error) => panic!("the removal ran, but it failed: {error}"),
         };
 
         // The home is gone and the lock file next to it is not: the screen says so before it says
