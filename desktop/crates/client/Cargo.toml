@@ -13,6 +13,12 @@ path = "src/main.rs"
 [features]
 snapshot = ["runner/snapshot", "gpui/test-support", "gpui-platform/test-support"]
 
+[dev-dependencies]
+# The window tests of the Check now button run in a normal `cargo test`.
+runner = { workspace = true, features = ["snapshot"] }
+gpui = { workspace = true, features = ["test-support"] }
+gpui-platform = { workspace = true, features = ["test-support"] }
+
 [build-dependencies]
 winresource = "0.1"
 
