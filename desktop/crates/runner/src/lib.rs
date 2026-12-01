@@ -233,46 +233,27 @@ pub struct Runner {
 /// read failure, before the call stops waiting.
 const PIPE_GRACE: Duration = Duration::from_secs(1);
 
-/// How often the read loop looks at the clock when no output arrives.
-/// The most that the runner keeps of one output stream of a command. Output past it is read and
-/// dropped, and a line marks the cut.
-const OUTPUT_CAP: usize = 1024 * 1024;
-
-/// The line that marks where the runner cut an output stream.
-const CUT_LINE: &str = "[output cut]";
-
-/// What the runner keeps of one output stream: its start, up to `OUTPUT_CAP`. A frozen capture
-/// keeps nothing more: a process that outlives the call may still write to its pipe.
+/// What the runner keeps of one output stream of a command: all of it, until the call returns.
+/// A frozen capture keeps nothing more: a process that outlives the call may still write to its
+/// pipe.
 #[derive(Default)]
 struct Capture {
     bytes: Vec<u8>,
-    cut: bool,
     frozen: bool,
 }
 
 impl Capture {
-    /// Keeps what fits. True when the capture changed.
+    /// Keeps the data. True when the capture changed.
     fn add(&mut self, data: &[u8]) -> bool {
-        if self.frozen || self.cut || data.is_empty() {
+        if self.frozen || data.is_empty() {
             return false;
         }
-        let room = OUTPUT_CAP - self.bytes.len();
-        if data.len() > room {
-            self.cut = true;
-        }
-        self.bytes.extend_from_slice(&data[..data.len().min(room)]);
+        self.bytes.extend_from_slice(data);
         true
     }
 
     fn text(&self) -> String {
-        let mut text = String::from_utf8_lossy(&self.bytes).into_owned();
-        if self.cut {
-            if !text.ends_with('\n') {
-                text.push('\n');
-            }
-            text.push_str(CUT_LINE);
-        }
-        text
+        String::from_utf8_lossy(&self.bytes).into_owned()
     }
 
     /// The text so far. Nothing is kept after it.
@@ -282,7 +263,12 @@ impl Capture {
     }
 }
 
+/// How often the read loop looks at the clock when no output arrives.
 const TICK: Duration = Duration::from_millis(20);
+
+/// A row of stdout is handed over in pieces of at most this many bytes, so output with no line end
+/// does not wait for its end.
+const ROW_PIECE: u64 = 64 * 1024;
 
 /// Ends the command and every process in its group.
 fn kill_tree(child: &mut Child) {
@@ -454,13 +440,7 @@ impl Runner {
                 let mut stdout = BufReader::new(stdout);
                 loop {
                     let mut row = Vec::new();
-                    // A row is read in pieces of at most the cap, so output with no line end
-                    // cannot grow without a limit here.
-                    let sent = match stdout
-                        .by_ref()
-                        .take(OUTPUT_CAP as u64)
-                        .read_until(b'\n', &mut row)
-                    {
+                    let sent = match stdout.by_ref().take(ROW_PIECE).read_until(b'\n', &mut row) {
                         Ok(0) => return,
                         Ok(_) => rows.send(Ok(row)),
                         Err(error) => {
@@ -491,7 +471,6 @@ impl Runner {
                 };
                 match incoming.recv_timeout(wait) {
                     Ok(Ok(row)) => {
-                        // Past the cap the rows are read and dropped, so the tool never blocks.
                         if stdout.add(&row) {
                             line(String::from_utf8_lossy(&row).trim_end_matches(['\n', '\r']));
                             entry.stdout = stdout.text();
@@ -648,23 +627,28 @@ pub fn command_error(log: &CommandLog) -> String {
 
 #[cfg(test)]
 mod capture_tests {
-    use super::{Capture, OUTPUT_CAP};
+    use super::Capture;
 
     #[test]
-    fn a_capture_keeps_the_start_marks_the_cut_and_keeps_nothing_once_frozen() {
+    fn a_capture_keeps_all_of_it_until_it_is_frozen_and_nothing_after() {
         let mut capture = Capture::default();
-        assert!(capture.add(b"first\n"));
         assert!(!capture.add(b""));
-        assert!(capture.add(&vec![b'x'; OUTPUT_CAP]));
-        assert!(!capture.add(b"more"), "past the cut nothing changes");
-        let text = capture.text();
-        assert!(text.starts_with("first\nxxx"));
-        assert!(text.ends_with("x\n[output cut]"));
-        assert_eq!(text.len(), OUTPUT_CAP + "\n[output cut]".len());
-        let mut small = Capture::default();
-        small.add(b"a");
-        assert_eq!(small.freeze(), "a");
-        assert!(!small.add(b"b"), "a frozen capture keeps nothing");
-        assert_eq!(small.text(), "a");
+        assert!(capture.add(b"first\n"));
+        let big = vec![b'x'; 3 * 1024 * 1024];
+        assert!(capture.add(&big));
+        assert_eq!(capture.text().len(), 6 + big.len());
+        let frozen = capture.freeze();
+        assert_eq!(frozen.len(), 6 + big.len());
+        assert!(!capture.add(b"more"), "a frozen capture keeps nothing");
+        assert_eq!(capture.text().len(), 6 + big.len());
+    }
+
+    #[test]
+    fn a_character_split_between_two_pieces_comes_back_whole() {
+        let mut capture = Capture::default();
+        let bytes = "ř".as_bytes();
+        capture.add(&bytes[..1]);
+        capture.add(&bytes[1..]);
+        assert_eq!(capture.text(), "ř");
     }
 }

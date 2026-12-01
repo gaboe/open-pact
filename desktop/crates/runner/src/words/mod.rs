@@ -550,12 +550,14 @@ fn lookup(
     })
 }
 
-/// Whether a value is a path: it starts at a root (`/`, `~/`, or a drive such as `C:\`).
+/// Whether a value is a path: it starts at a root (`/`, `~/`, a drive such as `C:\`, or a network
+/// share such as `\\server\share`).
 fn is_path(part: &str) -> bool {
     let bytes = part.as_bytes();
     !part.contains('\n')
         && (part.starts_with('/')
             || part.starts_with("~/")
+            || part.starts_with("\\\\")
             || (bytes.len() >= 3
                 && bytes[0].is_ascii_alphabetic()
                 && bytes[1] == b':'
@@ -1522,6 +1524,14 @@ mod tests {
         assert_eq!(
             library_text(&CS, "Delete the empty folder a. Delete the empty folder b."),
             "Smazat prázdnou složku a. Smazat prázdnou složku b."
+        );
+        // A network share starts with two backslashes: it is a path too.
+        assert_eq!(
+            library_text(
+                &CS,
+                "Delete the empty folder \\\\server\\share\\A. Delete the empty folder B."
+            ),
+            "Smazat prázdnou složku \\\\server\\share\\A. Delete the empty folder B."
         );
     }
 

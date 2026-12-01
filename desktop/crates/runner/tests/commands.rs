@@ -1468,11 +1468,10 @@ fn the_deadline_holds_when_a_process_that_left_the_group_floods_stdout() {
 }
 
 /// A process that left the group of the command keeps writing to the inherited stderr. The call
-/// returns at the deadline with a capped copy of it, and the process cannot grow it afterwards.
+/// returns at the deadline with what it had read by then, and the process cannot grow it afterwards.
 #[test]
 #[cfg(unix)]
-fn the_output_stays_capped_when_a_process_that_left_the_group_floods_stderr() {
-    const CAP: usize = 1024 * 1024;
+fn the_output_stops_growing_when_a_process_that_left_the_group_keeps_writing_stderr() {
     let temp = tempfile::tempdir().unwrap();
     let pid_file = temp.path().join("pid");
     let tool = temp.path().join("tool");
@@ -1483,49 +1482,55 @@ fn the_output_stays_capped_when_a_process_that_left_the_group_floods_stderr() {
             pid_file.display()
         ),
     );
-    let runner = Runner::default().with_timeout(std::time::Duration::from_millis(500));
+    let runner = Runner::default().with_timeout(std::time::Duration::from_millis(200));
     let before = std::time::Instant::now();
     let result = runner.run(&tool, &[]);
     let waited = before.elapsed();
+    let log = runner.logs()[0].clone();
+    // The writer keeps going while the test waits: a capture that grew after the call would show it.
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    let after = runner.logs()[0].stderr.len();
     the_stray_processes_of(&pid_file);
     assert!(
-        waited < std::time::Duration::from_millis(500) + std::time::Duration::from_secs(5),
+        waited < std::time::Duration::from_millis(200) + std::time::Duration::from_secs(5),
         "the call waited {waited:?}"
     );
     assert!(result.unwrap_err().contains("did not finish within"));
-    let log = &runner.logs()[0];
     assert_eq!(log.end, runner::End::Killed);
     assert!(
-        log.stderr.len() <= CAP + "\n[output cut]".len(),
-        "stderr holds {} bytes",
-        log.stderr.len()
+        !log.stderr.is_empty(),
+        "the call keeps what it read before the deadline"
     );
-    assert!(log.stderr.ends_with("[output cut]"), "the cut is marked");
+    assert_eq!(
+        after,
+        log.stderr.len(),
+        "the output grew after the call returned"
+    );
 }
 
-/// A tool that prints more than the cap keeps the start of it and a line that marks the cut,
-/// and still ends by itself.
+/// A normal command that prints 3 MiB on each stream comes back whole.
 #[test]
 #[cfg(unix)]
-fn output_past_the_cap_is_dropped_and_marked_and_the_tool_still_ends() {
-    const CAP: usize = 1024 * 1024;
+fn a_three_mebibyte_output_of_a_normal_command_comes_back_whole() {
+    const MIB: usize = 1024 * 1024;
     let runner = Runner::default().with_timeout(std::time::Duration::from_secs(30));
     let log = runner
         .run(
             std::path::Path::new("/bin/sh"),
             &runner::args(&[
                 "-c",
-                "head -c 3145728 /dev/zero | tr '\\0' x; head -c 3145728 /dev/zero | tr '\\0' y >&2; echo done",
+                "for i in 1 2 3; do head -c 1048576 /dev/zero | tr '\\0' x; echo; done; echo done",
             ]),
         )
         .unwrap();
+    let line = format!("{}\n", "x".repeat(MIB));
+    let expected = format!("{line}{line}{line}done\n");
     assert_eq!(log.end, runner::End::Ended);
-    assert!(log.stdout.len() <= CAP + "\n[output cut]".len());
-    assert!(log.stdout.starts_with("xxxx"));
-    assert!(log.stdout.ends_with("\n[output cut]"));
-    assert!(log.stderr.len() <= CAP + "\n[output cut]".len());
-    assert!(log.stderr.starts_with("yyyy"));
-    assert!(log.stderr.ends_with("\n[output cut]"));
+    assert!(
+        log.stdout == expected,
+        "stdout holds {} bytes",
+        log.stdout.len()
+    );
 }
 
 /// A child that keeps stdin open and never reads it leaves the stdin write blocked. The write is
