@@ -1753,7 +1753,7 @@ mod tests {
         );
         assert_eq!(
             czech[4],
-            "ve firemní VPN (vpn.example.org na 10.0.0.1:443) kontroluje každých 5 minut; po připojení odešle výsledek hned, ledaže firma odpověděla před méně než 5 min; odesílá také, když se výsledek zhorší nebo když pravidlo, které nevyhovovalo, znovu vyhovuje, a nejméně každou hodinu; v jakékoli síti každých 24 hodin, a ihned, když se výsledek zhorší nebo když pravidlo, které nevyhovovalo, znovu vyhovuje."
+            "ve firemní VPN (vpn.example.org na 10.0.0.1:443) kontroluje každých 5 minut; po připojení vždy provede kontrolu a odešle výsledek hned, ledaže firma odpověděla před méně než 5 min; odesílá také, když se výsledek zhorší nebo když pravidlo, které nevyhovovalo, znovu vyhovuje, a nejméně každou hodinu; v jakékoli síti každých 24 hodin, a ihned, když se výsledek zhorší nebo když pravidlo, které nevyhovovalo, znovu vyhovuje."
         );
         assert!(
             czech[5].contains("kontroluje každou minutu"),
@@ -1810,7 +1810,7 @@ mod tests {
         );
         assert_eq!(
             english[4],
-            "on the company VPN (vpn.example.org at 10.0.0.1:443) it checks every 5 min; when you connect, it sends at once unless the company answered less than 5 min ago; it also sends when a result gets worse or when a failing rule passes again, and at least every 1 h; on any network every 24 h, and at once when a result gets worse or a failing rule passes again."
+            "on the company VPN (vpn.example.org at 10.0.0.1:443) it checks every 5 min; when you connect, it always runs a check and sends the result at once unless the company answered less than 5 min ago; it also sends when a result gets worse or when a failing rule passes again, and at least every 1 h; on any network every 24 h, and at once when a result gets worse or a failing rule passes again."
         );
         assert!(
             english[5].contains("it checks every 1 min"),
@@ -1832,7 +1832,7 @@ mod tests {
         let english = policy_text(&EN, sentence);
         assert!(
             english.contains(
-                "when you connect, it sends at once unless the company answered less than 5 min ago"
+                "when you connect, it always runs a check and sends the result at once unless the company answered less than 5 min ago"
             ),
             "{english}"
         );

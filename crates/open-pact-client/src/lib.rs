@@ -5218,15 +5218,18 @@ pub struct AcceptPreview {
     pub published_hash: ManifestHash,
     pub changes: Vec<ManifestChange>,
     pub schedule_widened: bool,
-    /// Agreeing turns automatic sending off: the schedule is wider and the profile has automatic
-    /// sending on now. Read from the profile when the preview is built, as `accept` reads it.
-    pub auto_send_turns_off: bool,
 }
 
 /// Whether agreeing to a manifest turns automatic sending off: a wider schedule, and automatic
-/// sending that the profile has on now. `accept` and `accept --preview` both ask this.
+/// sending that the profile has on now. `accept` asks this.
 fn auto_send_turns_off(home: &Home, widened: bool) -> Result<bool> {
     Ok(widened && device_config::DeviceConfig::load(home)?.auto_send)
+}
+
+/// The same question for a preview: `None` when the profile cannot be read, so a preview never
+/// fails for it and the caller shows no note.
+pub(crate) fn auto_send_turns_off_now(home: &Home, widened: bool) -> Option<bool> {
+    auto_send_turns_off(home, widened).ok()
 }
 
 /// `accept --preview`: the changes of the manifest the gateway enforces against the one this
@@ -5250,7 +5253,6 @@ async fn accept_preview(home: &Home, insecure_dev: bool) -> Result<AcceptPreview
         published_hash: new.hash().clone(),
         changes,
         schedule_widened: false,
-        auto_send_turns_off: false,
     };
     if new.hash() == &enrolment.manifest {
         return Ok(unchanged(Vec::new()));
@@ -5283,7 +5285,6 @@ async fn accept_preview(home: &Home, insecure_dev: bool) -> Result<AcceptPreview
         published_hash: new.hash().clone(),
         changes: manifest_change_list(&old, &new),
         schedule_widened: widened,
-        auto_send_turns_off: auto_send_turns_off(home, widened)?,
     })
 }
 
@@ -14550,8 +14551,25 @@ grace = "1d"
             config.save(&home).unwrap();
             let preview = accept_preview(&home, false).await.unwrap();
             assert!(preview.schedule_widened);
-            assert_eq!(preview.auto_send_turns_off, auto_send);
+            assert_eq!(
+                auto_send_turns_off_now(&home, preview.schedule_widened),
+                Some(auto_send)
+            );
         }
+        // An unreadable profile gives no answer, and the preview still works.
+        std::fs::write(home.file("device.json"), "{").unwrap();
+        let preview = accept_preview(&home, false).await.unwrap();
+        assert!(preview.schedule_widened);
+        assert_eq!(auto_send_turns_off_now(&home, true), None);
+        let keys: std::collections::BTreeSet<_> = serde_json::to_value(&preview)
+            .unwrap()
+            .as_object()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect();
+        let expected = ["signed_hash", "published_hash", "changes", "schedule_widened"];
+        assert_eq!(keys, expected.iter().map(|k| k.to_string()).collect());
     }
 
     #[tokio::test]

@@ -628,14 +628,14 @@ pub fn changes() -> AcceptPreview {
         ],
         // No schedule line changed here, so the core counts no widening.
         schedule_widened: false,
-        auto_send_turns_off: false,
     }
 }
 
 /// The change of a flat VPN schedule to the place form with the same address and interval, in the
 /// words that the library writes for it. The core counts it as wider: a connect no longer waits
 /// for the interval. The words are long, so the screen has to wrap them.
-pub fn changes_vpn_schedule() -> AcceptPreview {
+/// The second value is whether agreeing turns automatic sending off: the sample profile has it on.
+pub fn changes_vpn_schedule() -> (AcceptPreview, bool) {
     let schedule = |json: serde_json::Value| -> open_pact_core::Schedule {
         serde_json::from_value(json).expect("a fictional schedule")
     };
@@ -659,7 +659,7 @@ pub fn changes_vpn_schedule() -> AcceptPreview {
         },
     }));
     let widened = open_pact_core::schedule_widened(Some(&old), Some(&new));
-    AcceptPreview {
+    let preview = AcceptPreview {
         signed_hash: hash("a1"),
         published_hash: hash("b2"),
         changes: vec![ManifestChange::new(
@@ -668,9 +668,8 @@ pub fn changes_vpn_schedule() -> AcceptPreview {
             Some(words(&new)),
         )],
         schedule_widened: widened,
-        // The sample profile has automatic sending on.
-        auto_send_turns_off: widened,
-    }
+    };
+    (preview, widened)
 }
 
 #[cfg(test)]
@@ -680,9 +679,9 @@ mod tests {
     #[test]
     fn every_sample_builds() {
         let vpn = changes_vpn_schedule();
-        assert_eq!(vpn.changes.len(), 1);
+        assert_eq!(vpn.0.changes.len(), 1);
         // The change is one that the core counts as wider, so the note on the screen is true.
-        assert!(vpn.schedule_widened && vpn.auto_send_turns_off);
+        assert!(vpn.0.schedule_widened && vpn.1);
         assert!(!changes().schedule_widened);
         report_good();
         report_approved_without_claim();

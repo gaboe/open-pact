@@ -58,7 +58,7 @@ enum Screen {
     /// The error line says why; "Check again" reads it once more.
     Unreadable,
     Status(Arc<Report>),
-    Changed(Arc<AcceptPreview>),
+    Changed(Arc<(AcceptPreview, bool)>),
     /// The list of what removing open-pact does: the client library's steps, and the notes of the
     /// app: how the owner removes the app and the command line tool copy by hand.
     Uninstall(Arc<(UninstallPlan, Vec<RemovalNote>)>),
@@ -136,7 +136,8 @@ enum Outcome {
     /// The administrator copy of the app started.
     Restarted,
     Check(ClaimReport, Report),
-    Changes(AcceptPreview),
+    /// The preview, and whether agreeing turns automatic sending off (false when unknown).
+    Changes(AcceptPreview, bool),
     Removed(String, Vec<OtherCopy>),
     /// The one read of the saved enrolment could not tell whether the device joined. It holds
     /// the reason, and the failure of a join that came before it.
@@ -264,7 +265,7 @@ impl Outcome {
             Self::Restarted => e.restarted.into(),
             Self::Check(check, _) if check.accepted => e.accepted.into(),
             Self::Check(check, _) => (e.denied)(&check.reasons.join("; ")),
-            Self::Changes(changes) => (e.changes)(changes.changes.len()),
+            Self::Changes(changes, _) => (e.changes)(changes.changes.len()),
             Self::Removed(output, _) => library_text(w, &first(output)),
             Self::UninstallPreview(plan, notes) => (e.steps_notes)(plan.steps.len(), notes.len()),
             Self::Uninstalled(removed) => {
@@ -656,11 +657,14 @@ impl AppView {
             }),
             Operation::Changes => engine.call("Accept preview", Outcome::summary, async move {
                 let session = engine::session(&installed)?;
-                session
+                let preview = session
                     .accept_preview()
                     .await
-                    .map(Outcome::Changes)
-                    .map_err(|e| format!("{e:#}"))
+                    .map_err(|e| format!("{e:#}"))?;
+                let turns_off = session
+                    .auto_send_turns_off(preview.schedule_widened)
+                    .unwrap_or(false);
+                Ok(Outcome::Changes(preview, turns_off))
             }),
             Operation::Accept => engine.call("Accept", Outcome::summary, async move {
                 let session = engine::session(&installed)?;
@@ -881,7 +885,9 @@ impl AppView {
                 self.last_check = Some(check);
                 self.show_status(status);
             }
-            Ok(Outcome::Changes(changes)) => self.screen = Screen::Changed(Arc::new(changes)),
+            Ok(Outcome::Changes(changes, turns_off)) => {
+                self.screen = Screen::Changed(Arc::new((changes, turns_off)))
+            }
             Ok(Outcome::Removed(output, others)) => {
                 self.removal_output = Some(output);
                 self.others = others;
@@ -1923,7 +1929,8 @@ impl AppView {
                             cx,
                         )),
                 ),
-            Screen::Changed(changes) => {
+            Screen::Changed(preview) => {
+                let (changes, turns_off) = (&preview.0, preview.1);
                 let mut list = table();
                 for change in &changes.changes {
                     let (now, was) = match (change.after.as_deref(), change.before.as_deref()) {
@@ -1983,7 +1990,7 @@ impl AppView {
                     ))
                     .child(list)
                     .children(
-                        widened_notes(w, changes.schedule_widened, changes.auto_send_turns_off)
+                        widened_notes(w, changes.schedule_widened, turns_off)
                             .into_iter()
                             .map(note),
                     )
@@ -2709,7 +2716,7 @@ fn snapshots(output: PathBuf) {
         ),
         (
             "client-6-changed",
-            Screen::Changed(Arc::new(samples::changes())),
+            Screen::Changed(Arc::new((samples::changes(), false))),
         ),
         (
             "client-6-changed-schedule-420",
@@ -3051,7 +3058,7 @@ mod tests {
         );
         assert_eq!(Notice::SystemWait.text(&EN), EN.screen.system_wait);
         assert_eq!(Notice::SystemWait.text(&CS), CS.screen.system_wait);
-        let changes = Outcome::Changes(samples::changes());
+        let changes = Outcome::Changes(samples::changes(), false);
         assert_eq!(changes.summary(&EN), "4 changes");
         assert_eq!(changes.summary(&CS), "4 změny");
         let failed = Outcome::UninstallLost(
@@ -3068,7 +3075,7 @@ mod tests {
     #[test]
     fn a_schedule_change_reads_in_czech_in_czech() {
         let sample = samples::changes_vpn_schedule();
-        let change = &sample.changes[0];
+        let change = &sample.0.changes[0];
         let (before, after) = (
             change.before.as_deref().unwrap(),
             change.after.as_deref().unwrap(),
@@ -3079,7 +3086,7 @@ mod tests {
         assert!(!czech.contains("every"), "{czech}");
         let czech_after = change_text(&CS, &change.id, after);
         assert!(
-            czech_after.contains("po připojení odešle výsledek hned"),
+            czech_after.contains("po připojení vždy provede kontrolu a odešle výsledek hned"),
             "{czech_after}"
         );
         assert!(
@@ -3087,7 +3094,7 @@ mod tests {
             "{czech_after}"
         );
         // The place form is wider for the core, so the screen shows the note.
-        assert!(sample.schedule_widened && sample.auto_send_turns_off);
+        assert!(sample.0.schedule_widened && sample.1);
         // Another value stays a duration.
         assert_eq!(change_text(&CS, "claim_max_age", "55m"), "55 min");
     }
