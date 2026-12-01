@@ -184,37 +184,39 @@ pub fn result_tone(result: &str) -> Tone {
     }
 }
 
-pub fn approval_text(state: Option<&str>, live: bool) -> String {
+pub fn approval_text(w: &Words, state: Option<&str>, live: bool) -> String {
+    let words = &w.issue;
     match (state, live) {
-        (Some("approved"), true) => "Approved".into(),
-        (Some("approved"), false) => "Approved · last known, not confirmed now".into(),
-        (Some("pending"), _) => "Waiting for IT to approve".into(),
-        (Some("revoked"), _) => "Removed by IT".into(),
+        (Some("approved"), true) => words.approved.into(),
+        (Some("approved"), false) => words.approved_last_known.into(),
+        (Some("pending"), _) => words.waiting_for_it.into(),
+        (Some("revoked"), _) => words.removed_by_it.into(),
         (Some(other), _) => humanize(other),
-        (None, _) => "Not enrolled".into(),
+        (None, _) => words.not_enrolled.into(),
     }
 }
 
-pub fn job_text(raw: &str) -> String {
+pub fn job_text(w: &Words, raw: &str) -> String {
+    let words = &w.issue;
     let lower = raw.to_lowercase();
     if lower.starts_with("no installation record") {
-        "Not installed".into()
+        words.job_not_installed.into()
     } else if lower.contains("not checked") {
         if lower.starts_with("installation recorded") {
-            "Installed · not checked yet".into()
+            words.job_installed_not_checked.into()
         } else {
-            "Not checked yet".into()
+            words.not_checked_yet.into()
         }
     } else if lower.starts_with("unknown") {
-        "Unknown".into()
+        words.job_unknown.into()
     } else {
         let state = lower.strip_suffix("; os checked now").unwrap_or(&lower);
         match state {
-            "out of date" => "Needs update".into(),
-            "missing" => "Needs installation".into(),
-            "installed and current" => "Installed".into(),
-            "not installed" => "Not installed".into(),
-            "leftover job or saved state" => "Leftover job".into(),
+            "out of date" => words.job_needs_update.into(),
+            "missing" => words.job_needs_installation.into(),
+            "installed and current" => words.job_installed.into(),
+            "not installed" => words.job_not_installed.into(),
+            "leftover job or saved state" => words.job_leftover.into(),
             _ => humanize(raw),
         }
     }
@@ -226,22 +228,22 @@ pub fn job_needs_install(raw: &str) -> bool {
     lower.starts_with("out of date") || lower.starts_with("missing")
 }
 
-pub fn agreement_text(raw: &str) -> Option<String> {
+pub fn agreement_text(w: &Words, raw: &str) -> Option<String> {
     let lower = raw.to_lowercase();
     if lower.starts_with("yes") {
-        Some("Same list as the company".into())
+        Some(w.issue.same_list.into())
     } else if lower.starts_with("no") {
-        Some("The company list is different".into())
+        Some(w.issue.list_differs.into())
     } else {
         None
     }
 }
 
-pub fn step_detail(detail: Option<&Value>) -> String {
+pub fn step_detail(w: &Words, detail: Option<&Value>) -> String {
     match detail {
         Some(Value::Object(map)) => map
             .get("device_code")
-            .map(|code| format!("Device code {}. Send it to IT.", plain_value(code)))
+            .map(|code| (w.screen.device_code)(&plain_value(code)))
             .unwrap_or_default(),
         Some(other) => plain_value(other),
         None => String::new(),
@@ -407,21 +409,21 @@ mod tests {
     #[test]
     fn status_fields_map_to_human_wording() {
         assert_eq!(
-            approval_text(Some("approved"), false),
+            approval_text(&EN, Some("approved"), false),
             "Approved · last known, not confirmed now"
         );
         assert_eq!(
-            approval_text(Some("pending"), true),
+            approval_text(&EN, Some("pending"), true),
             "Waiting for IT to approve"
         );
-        assert_eq!(job_text("OS job not checked"), "Not checked yet");
+        assert_eq!(job_text(&EN, "OS job not checked"), "Not checked yet");
         assert_eq!(
-            job_text("installation recorded; OS job not checked"),
+            job_text(&EN, "installation recorded; OS job not checked"),
             "Installed · not checked yet"
         );
-        assert_eq!(agreement_text("unknown; gateway not checked"), None);
+        assert_eq!(agreement_text(&EN, "unknown; gateway not checked"), None);
         assert_eq!(
-            agreement_text("yes; gateway checked now").unwrap(),
+            agreement_text(&EN, "yes; gateway checked now").unwrap(),
             "Same list as the company"
         );
     }
@@ -429,17 +431,20 @@ mod tests {
     #[test]
     fn join_details_read_plainly() {
         assert_eq!(
-            step_detail(Some(&json!({"device_code": "0a1b2c3d"}))),
+            step_detail(&EN, Some(&json!({"device_code": "0a1b2c3d"}))),
             "Device code 0a1b2c3d. Send it to IT."
         );
     }
 
     #[test]
     fn job_states_read_as_needs_update_or_installation() {
-        assert_eq!(job_text("out of date; OS checked now"), "Needs update");
-        assert_eq!(job_text("missing; OS checked now"), "Needs installation");
+        assert_eq!(job_text(&EN, "out of date; OS checked now"), "Needs update");
         assert_eq!(
-            job_text("installed and current; OS checked now"),
+            job_text(&EN, "missing; OS checked now"),
+            "Needs installation"
+        );
+        assert_eq!(
+            job_text(&EN, "installed and current; OS checked now"),
             "Installed"
         );
         assert!(job_needs_install("out of date; OS checked now"));

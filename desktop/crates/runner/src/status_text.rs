@@ -2,6 +2,7 @@
 
 use crate::rejection::time_left;
 use crate::text::{Headline, Tone, humanize, readable_local};
+use crate::words::Words;
 use crate::zone;
 use open_pact_client::ControlReport;
 use open_pact_client::JobStatus;
@@ -9,16 +10,16 @@ use open_pact_client::machine::MachineState;
 use open_pact_client::status::{ClaimEvidence, Issue, Report, ScheduleEvidence, Verdict};
 use open_pact_core::timestamp::{parse_rfc3339, seconds};
 use open_pact_core::{ControlValue, DeviceStatus};
-use time::macros::format_description;
 use time::{Duration, OffsetDateTime};
 
-pub fn headline(status: &Report) -> Headline {
+pub fn headline(status: &Report, w: &Words) -> Headline {
+    let words = &w.issue;
     let last = status.last_claim.as_ref().map(|claim| {
-        let at = readable_local(&crate::words::EN, &claim.response_at);
+        let at = readable_local(w, &claim.response_at);
         match claim.response.as_str() {
-            "denied" => format!("The company denied access on {at}."),
-            "accepted" => format!("The company accepted the last check on {at}."),
-            other => format!("Last result {at}, {other}."),
+            "denied" => (words.last_denied)(&at),
+            "accepted" => (words.last_accepted)(&at),
+            other => (words.last_other)(&at, other),
         }
     });
     // The heading counts every row the screen lists under it. A failed VPN probe alone gets its own heading.
@@ -32,25 +33,22 @@ pub fn headline(status: &Report) -> Headline {
     match status.verdict {
         Verdict::NoKnownProblem => Headline {
             tone: Tone::Good,
-            heading: "All good".into(),
-            detail: last.unwrap_or_else(|| "No result saved on this device yet.".into()),
+            heading: words.all_good.into(),
+            detail: last.unwrap_or_else(|| words.no_result_yet.into()),
         },
         Verdict::ActionNeeded => Headline {
             tone: Tone::Warn,
             heading: match (count, off_vpn) {
-                (0, _) => "Action needed".into(),
-                (1, true) => "Not on the company VPN".into(),
-                (1, false) => "Fix 1 thing".into(),
-                (n, _) => format!("Fix {n} things"),
+                (0, _) => words.action_needed.into(),
+                (1, true) => words.not_on_vpn.into(),
+                (1, false) => words.fix_one.into(),
+                (n, _) => (words.fix_many)(i64::try_from(n).unwrap_or(i64::MAX)),
             },
             // What happened, what to do, then why the next check may not arrive.
             detail: [
                 last,
-                (fixes > 0 || !off_vpn)
-                    .then(|| "Fix the items below, then press Check now.".into()),
-                off_vpn.then(|| {
-                    "Connect the company VPN, so that the next check reaches the company.".into()
-                }),
+                (fixes > 0 || !off_vpn).then(|| words.fix_below.into()),
+                off_vpn.then(|| words.connect_vpn.into()),
             ]
             .into_iter()
             .flatten()
@@ -59,17 +57,17 @@ pub fn headline(status: &Report) -> Headline {
         },
         Verdict::Alarm => Headline {
             tone: Tone::Bad,
-            heading: "Tell IT now".into(),
+            heading: words.tell_it_now.into(),
             detail: status
                 .issues
                 .first()
                 .and_then(|issue| issue.fix.clone())
-                .unwrap_or_else(|| "Keep the last checkpoint and tell IT.".into()),
+                .unwrap_or_else(|| words.keep_checkpoint.into()),
         },
         Verdict::Unknown => Headline {
             tone: Tone::Idle,
-            heading: "Not checked yet".into(),
-            detail: "Press Check now to see where this device stands.".into(),
+            heading: words.not_checked_yet.into(),
+            detail: words.press_check_now.into(),
         },
     }
 }
@@ -95,12 +93,12 @@ pub enum IssueAction {
 }
 
 impl IssueAction {
-    pub fn label(self) -> &'static str {
+    pub fn label(self, w: &Words) -> &'static str {
         match self {
-            Self::InstallJob => "Install job",
-            Self::TurnOffJob => "Turn off job",
-            Self::Retry => "Retry",
-            Self::Review => "Review changes",
+            Self::InstallJob => w.issue.install_job,
+            Self::TurnOffJob => w.issue.turn_off_job,
+            Self::Retry => w.issue.retry,
+            Self::Review => w.issue.review_changes,
         }
     }
 }
@@ -210,94 +208,49 @@ pub(crate) fn access_deadline(at: OffsetDateTime, span: &str) -> Option<OffsetDa
     at.checked_add(span_delta(span)?)
 }
 
-const MEASURES: &[(&str, &str)] = &[
-    (
-        "password_min_length",
-        "Password policy allows {} characters",
-    ),
-    ("os_patch_age_days", "System updates are {} days old"),
-    (
-        "antimalware_signature_age_days",
-        "Antimalware signatures are {} days old",
-    ),
-    (
-        "antimalware_full_scan_age_days",
-        "The last malware scan was {} days ago",
-    ),
-    ("log_oldest_record_days", "The event log covers {} days"),
-];
-
-const CONTROL_NAMES: &[(&str, &str)] = &[
-    ("os_auto_updates", "Automatic updates"),
-    ("antimalware_realtime", "Real-time malware protection"),
-    ("antimalware_active_threats", "Active threats"),
-    ("disk_encryption", "Disk encryption"),
-    ("firewall", "Firewall"),
-    ("sip_enabled", "System Integrity Protection"),
-    ("gatekeeper", "Gatekeeper"),
-    ("screen_lock", "Screen lock"),
-    ("os_supported", "Operating system support"),
-    ("os_patch_age_days", "System update age"),
-    ("password_set", "Password"),
-    ("password_min_length", "Password length"),
-    ("auto_login", "Automatic login"),
-    ("secure_boot", "Secure boot"),
-    ("antimalware_active", "Malware protection"),
-    ("preboot_auth", "Boot-time sign-in"),
-    ("antimalware_signature_age_days", "Malware signature age"),
-    ("antimalware_full_scan_age_days", "Malware scan age"),
-    ("web_protection", "Web protection"),
-    ("log_oldest_record_days", "Event log history"),
-    ("process_audit", "Process auditing"),
-    ("remote_wipe", "Remote wipe"),
-    ("powershell_logging", "PowerShell logging"),
-    ("log_cleared", "Cleared event log"),
-];
-
-fn finding_title(finding: &Finding) -> String {
-    let name = CONTROL_NAMES
+fn finding_title(w: &Words, finding: &Finding) -> String {
+    let words = &w.issue;
+    let name = words
+        .control_names
         .iter()
         .find(|(id, _)| *id == finding.id)
         .map_or_else(|| humanize(finding.id), |(_, name)| (*name).to_owned());
     if finding.value == "unknown" {
-        return format!("{name} could not be read");
+        return (words.could_not_be_read)(&name);
     }
-    let measure = MEASURES
+    let measure = words
+        .measures
         .iter()
         .find(|(id, _)| *id == finding.id)
         .map(|(_, sentence)| sentence.replace("{}", finding.value));
     if let Some(sentence) = measure {
         if let Some(limit) = finding.required.strip_prefix(">= ") {
-            return format!("{sentence}, at least {limit} needed");
+            return (words.at_least)(&sentence, limit);
         }
         if let Some(limit) = finding.required.strip_prefix("<= ") {
-            return format!("{sentence}, at most {limit} allowed");
+            return (words.at_most)(&sentence, limit);
         }
     }
     let required = match finding.required {
-        "le_5min" => "5 minutes or less".to_owned(),
+        "le_5min" => words.five_minutes_or_less.to_owned(),
         other => other.replace('_', " "),
     };
-    format!("{name} is {}, it must be {required}", finding.value)
+    (words.finding)(&name, finding.value, &required)
 }
 
 /// The words for one action item. The raw CLI text stays in the command log. The message names
 /// the time the gateway answered; "access ends in <span>" counts from `sent_at`, the claim send
 /// time, so the end is never later than the real end. Without `sent_at` it counts from the answer.
 pub fn issue_view(
+    w: &Words,
     issue: &Issue,
     sent_at: Option<OffsetDateTime>,
     now: OffsetDateTime,
     zone: impl Fn(OffsetDateTime) -> OffsetDateTime,
 ) -> IssueView {
+    let words = &w.issue;
     let action = issue_action(issue);
-    let when = |time: OffsetDateTime| {
-        zone(time)
-            .format(format_description!(
-                "[day padding:none] [month repr:short], [hour]:[minute]"
-            ))
-            .unwrap_or_default()
-    };
+    let when = |time: OffsetDateTime| (w.time.short_date_time)(zone(time)).unwrap_or_default();
     let raw = || {
         let message = issue.message.as_str();
         let title = message
@@ -322,18 +275,19 @@ pub fn issue_view(
         .and_then(|(span, from)| access_deadline(from, span));
     let (title, note) = match (deadline, &finding) {
         (Some(deadline), _) => (
-            finding
-                .as_ref()
-                .map_or_else(|| answer.body.to_owned(), finding_title),
-            Some(match time_left(deadline, now) {
-                Some(left) => format!("Access ends {left} ({}) unless fixed", when(deadline)),
-                None => format!("Access ended {}", when(deadline)),
+            finding.as_ref().map_or_else(
+                || answer.body.to_owned(),
+                |finding| finding_title(w, finding),
+            ),
+            Some(match time_left(w, deadline, now) {
+                Some(left) => (words.access_ends)(&left, &when(deadline)),
+                None => (words.access_ended)(&when(deadline)),
             }),
         ),
         (None, Some(finding)) => (
-            finding_title(finding),
+            finding_title(w, finding),
             match (answer.span, at) {
-                (None, Some(at)) => Some(format!("Refused by the gateway on {}", when(at))),
+                (None, Some(at)) => Some((words.refused_by_gateway)(&when(at))),
                 _ => None,
             },
         ),
@@ -349,11 +303,22 @@ pub fn issue_view(
 
 /// `issue_view` in the time zone of this computer. `now` is an RFC 3339 time that a fixture sets
 /// so that a picture does not change with the day; the app passes `None`.
-pub fn issue_view_local(issue: &Issue, sent_at: Option<&str>, now: Option<&str>) -> IssueView {
+pub fn issue_view_local(
+    w: &Words,
+    issue: &Issue,
+    sent_at: Option<&str>,
+    now: Option<&str>,
+) -> IssueView {
     let now = now
         .and_then(parse_rfc3339)
         .unwrap_or_else(OffsetDateTime::now_utc);
-    issue_view(issue, sent_at.and_then(parse_rfc3339), now, zone::to_local)
+    issue_view(
+        w,
+        issue,
+        sent_at.and_then(parse_rfc3339),
+        now,
+        zone::to_local,
+    )
 }
 
 /// The title, value and verdict of one control of a claim. A control the manifest does not require
@@ -484,6 +449,7 @@ pub fn issue_action_shown(
 /// The fixes of the schedule that no issue shows already, as (label, text). The client puts the
 /// same block in an issue and in the schedule, and the screen shows each block once.
 pub fn schedule_fix_rows<'a>(
+    w: &Words,
     schedule: &'a ScheduleEvidence,
     issues: &[Issue],
 ) -> Vec<(&'static str, &'a str)> {
@@ -493,8 +459,8 @@ pub fn schedule_fix_rows<'a>(
             .any(|issue| issue.fix.as_deref() == Some(text))
     };
     [
-        ("Job check", schedule.job_fix.as_deref()),
-        ("Machine client", schedule.machine_fix.as_deref()),
+        (w.issue.job_check, schedule.job_fix.as_deref()),
+        (w.issue.machine_client, schedule.machine_fix.as_deref()),
     ]
     .into_iter()
     .filter_map(|(label, text)| text.map(|text| (label, text)))
@@ -504,6 +470,87 @@ pub fn schedule_fix_rows<'a>(
 
 #[cfg(test)]
 mod tests {
+    use crate::words::{CS, EN};
+
+    #[test]
+    fn the_czech_status_sample_shows_no_english_table_text() {
+        use crate::words::wording_checks::{SAME_IN_BOTH, english_static_texts};
+        let now = Some("2026-11-16T15:00:00Z");
+        let reports = [
+            crate::samples::report(Verdict::ActionNeeded, 2),
+            crate::samples::report_needs_action(),
+            crate::samples::report_good(),
+        ];
+        let mut shown = Vec::new();
+        for report in &reports {
+            let head = headline(report, &CS);
+            shown.push(head.heading);
+            shown.push(head.detail);
+            let sent = report
+                .last_claim
+                .as_ref()
+                .and_then(|claim| claim.sent_at.as_deref());
+            for issue in &report.issues {
+                let view = issue_view_local(&CS, issue, sent, now);
+                shown.push(view.title);
+                shown.extend(view.fix);
+                shown.extend(view.note);
+                shown.extend(view.action.map(|action| action.label(&CS).to_owned()));
+            }
+            for (label, text) in schedule_fix_rows(&CS, &report.schedule, &report.issues) {
+                shown.push(label.to_owned());
+                shown.push(text.to_owned());
+            }
+        }
+        // The text the CLI sends stays as it is: only the words that the app adds are checked.
+        let sent_text: Vec<&str> = reports
+            .iter()
+            .flat_map(|report| &report.issues)
+            .flat_map(|issue| {
+                [
+                    Some(issue.message.as_str()),
+                    Some(issue.deadline.as_str()),
+                    issue.fix.as_deref(),
+                    issue.command.as_deref(),
+                ]
+            })
+            .flatten()
+            .collect();
+        for english in english_static_texts() {
+            if SAME_IN_BOTH.contains(&english) || english.chars().count() < 4 {
+                continue;
+            }
+            for text in shown
+                .iter()
+                .filter(|text| !sent_text.contains(&text.as_str()))
+            {
+                assert!(
+                    !text.contains(english),
+                    "the Czech screen shows the English text {english:?} in {text:?}"
+                );
+            }
+        }
+    }
+
+    fn headline_en(status: &Report) -> Headline {
+        headline(status, &EN)
+    }
+
+    fn issue_view_en(
+        issue: &Issue,
+        sent_at: Option<OffsetDateTime>,
+        now: OffsetDateTime,
+        zone: impl Fn(OffsetDateTime) -> OffsetDateTime,
+    ) -> IssueView {
+        issue_view(&EN, issue, sent_at, now, zone)
+    }
+
+    fn schedule_fix_rows_en<'a>(
+        schedule: &'a ScheduleEvidence,
+        issues: &[Issue],
+    ) -> Vec<(&'static str, &'a str)> {
+        schedule_fix_rows(&EN, schedule, issues)
+    }
     use super::*;
     use crate::samples::{self, report};
     use open_pact_client::status::Urgency;
@@ -618,39 +665,40 @@ mod tests {
             deadline: "d".into(),
         };
         assert_eq!(
-            schedule_fix_rows(&schedule, &[]),
+            schedule_fix_rows_en(&schedule, &[]),
             [
                 ("Job check", "Task fix"),
                 ("Machine client", "Install block")
             ]
         );
         assert_eq!(
-            schedule_fix_rows(&schedule, &[issue("Install block")]),
+            schedule_fix_rows_en(&schedule, &[issue("Install block")]),
             [("Job check", "Task fix")]
         );
         assert!(
-            schedule_fix_rows(&schedule, &[issue("Install block"), issue("Task fix")]).is_empty()
+            schedule_fix_rows_en(&schedule, &[issue("Install block"), issue("Task fix")])
+                .is_empty()
         );
     }
 
     #[test]
     fn headlines_keep_uncertainty_in_plain_words() {
-        let action = headline(&report(Verdict::ActionNeeded, 2));
+        let action = headline_en(&report(Verdict::ActionNeeded, 2));
         assert_eq!(action.heading, "Fix 2 things");
         assert_eq!(action.tone, Tone::Warn);
         assert!(action.detail.contains("then press Check now."));
         assert!(!action.detail.contains("VPN"));
         assert_eq!(
-            headline(&report(Verdict::ActionNeeded, 1)).heading,
+            headline_en(&report(Verdict::ActionNeeded, 1)).heading,
             "Fix 1 thing"
         );
         assert_eq!(
-            headline(&report(Verdict::NoKnownProblem, 0)).heading,
+            headline_en(&report(Verdict::NoKnownProblem, 0)).heading,
             "All good"
         );
-        assert_eq!(headline(&report(Verdict::Alarm, 0)).tone, Tone::Bad);
+        assert_eq!(headline_en(&report(Verdict::Alarm, 0)).tone, Tone::Bad);
         assert_eq!(
-            headline(&report(Verdict::Unknown, 0)).heading,
+            headline_en(&report(Verdict::Unknown, 0)).heading,
             "Not checked yet"
         );
     }
@@ -750,7 +798,7 @@ mod tests {
 
     #[test]
     fn a_warning_shows_the_same_countdown_as_a_rejection() {
-        let view = issue_view(
+        let view = issue_view_en(
             &issue(
                 "Gateway at 2026-11-16T14:10:35Z: firewall = off, on required, access ends in 2d 5h",
                 None,
@@ -768,7 +816,7 @@ mod tests {
     #[test]
     fn a_new_manifest_warning_counts_down_from_the_time_it_was_sent() {
         let message = "Gateway at 2026-11-16T10:00:00Z: password_min_length is required by a new manifest that waits for your acceptance; run `open-pact-client accept`, access ends in 24h";
-        let view = issue_view(
+        let view = issue_view_en(
             &issue(message, None),
             None,
             at("2026-11-16T11:00:00Z"),
@@ -787,7 +835,7 @@ mod tests {
     #[test]
     fn a_response_that_arrives_late_does_not_move_the_end() {
         // The message names the time the response arrived; the end counts from the claim time.
-        let view = issue_view(
+        let view = issue_view_en(
             &issue(
                 "Gateway at 2026-11-17T10:00:10Z: firewall = off, on required, access ends in 1m",
                 None,
@@ -801,7 +849,7 @@ mod tests {
 
     #[test]
     fn a_denied_answer_names_the_response_time() {
-        let view = issue_view(
+        let view = issue_view_en(
             &issue(
                 "Gateway at 2026-11-16T09:51:00Z: firewall = off, on required",
                 None,
@@ -818,7 +866,7 @@ mod tests {
 
     #[test]
     fn a_rounded_zero_minutes_warning_ends_at_the_earliest_instant() {
-        let view = issue_view(
+        let view = issue_view_en(
             &issue(
                 "Gateway at 2026-11-17T10:00:00Z: firewall = off, on required, access ends in 0m",
                 None,
@@ -833,7 +881,7 @@ mod tests {
     #[test]
     fn gateway_findings_read_in_plain_words_with_local_dates() {
         let now = at("2026-11-16T15:00:00Z");
-        let view = issue_view(
+        let view = issue_view_en(
             &issue(
                 "Gateway at 2026-11-16T14:10:35Z: password_min_length = 4, >= 10 required, access ends in 19h",
                 Some("open-pact-client check"),
@@ -851,7 +899,7 @@ mod tests {
             Some("Access ends in 18 h (17 Nov, 10:10) unless fixed")
         );
         assert_eq!(view.action, None);
-        let view = issue_view(
+        let view = issue_view_en(
             &issue(
                 "Gateway at 2026-11-16T14:10:35Z: antimalware_signature_age_days = 4, <= 3 required, access ends in 19h",
                 None,
@@ -864,7 +912,7 @@ mod tests {
             view.title,
             "Antimalware signatures are 4 days old, at most 3 allowed"
         );
-        let view = issue_view(
+        let view = issue_view_en(
             &issue(
                 "Gateway at 2026-11-16T09:00:00Z: firewall = off, on required, access ends in 2h",
                 None,
@@ -875,7 +923,7 @@ mod tests {
         );
         assert_eq!(view.title, "Firewall is off, it must be on");
         assert_eq!(view.note.as_deref(), Some("Access ended 16 Nov, 12:00"));
-        let view = issue_view(
+        let view = issue_view_en(
             &issue(
                 "Gateway at 2026-11-16T09:00:00Z: disk_encryption = unknown, full required",
                 None,
@@ -898,7 +946,7 @@ mod tests {
             "Automatic sending is on, but its job needs installation or update.",
             Some("open-pact-client schedule on"),
         );
-        let view = issue_view(&job, None, now, prague());
+        let view = issue_view_en(&job, None, now, prague());
         assert_eq!(view.title, job.message);
         assert_eq!(view.action, Some(IssueAction::InstallJob));
         assert_eq!(
@@ -934,7 +982,7 @@ mod tests {
             "The signed VPN probe failed.",
             Some("open-pact-client check"),
         ));
-        let both = headline(&shown);
+        let both = headline_en(&shown);
         assert_eq!(both.heading, "Fix 3 things");
         assert!(both.detail.contains("then press Check now."));
         assert!(
@@ -947,12 +995,12 @@ mod tests {
             "The signed VPN probe failed.",
             Some("open-pact-client check"),
         ));
-        let vpn = headline(&shown);
+        let vpn = headline_en(&shown);
         assert_eq!(vpn.heading, "Not on the company VPN");
         assert!(!vpn.detail.contains("Check now"));
         let sample = samples::report_needs_action();
         assert_eq!(
-            headline(&sample).heading,
+            headline_en(&sample).heading,
             format!("Fix {} things", sample.issues.len())
         );
     }

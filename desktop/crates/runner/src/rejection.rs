@@ -4,7 +4,7 @@
 use crate::manifest::{builtin, value_label};
 use crate::status_text::access_deadline;
 use crate::text::{Tone, humanize};
-use time::macros::format_description;
+use crate::words::{Words, translate};
 use time::{Duration, OffsetDateTime};
 
 /// Where a failing control stands against its grace period.
@@ -20,12 +20,12 @@ pub enum GraceState {
 
 impl GraceState {
     /// The grace text as of `now`: the time left, and the local end time in brackets.
-    pub fn text(&self, now: OffsetDateTime) -> String {
+    pub fn text(&self, w: &Words, now: OffsetDateTime) -> String {
         match self {
-            Self::Ended => "Grace ended".into(),
-            Self::EndsAt { when, at } => match time_left(*at, now) {
-                Some(left) => format!("Grace ends {left} ({when})"),
-                None => "Grace ended".into(),
+            Self::Ended => w.check.grace_ended.into(),
+            Self::EndsAt { when, at } => match time_left(w, *at, now) {
+                Some(left) => (w.check.grace_ends)(&left, when),
+                None => w.check.grace_ended.into(),
             },
         }
     }
@@ -42,7 +42,7 @@ impl GraceState {
 
 /// The time left until `end` as of `now`, in words such as "in 19 h". `None` from the end instant on.
 /// The warning rows of an accepted check use these same words.
-pub fn time_left(end: OffsetDateTime, now: OffsetDateTime) -> Option<String> {
+pub fn time_left(w: &Words, end: OffsetDateTime, now: OffsetDateTime) -> Option<String> {
     let left = end - now;
     if left <= Duration::ZERO {
         return None;
@@ -50,16 +50,16 @@ pub fn time_left(end: OffsetDateTime, now: OffsetDateTime) -> Option<String> {
     let days = left.whole_days();
     let hours = left.whole_hours();
     Some(if days >= 2 {
-        format!("in {days} days")
+        (w.check.in_days)(days)
     } else if hours >= 24 {
         match hours - 24 {
-            0 => "in 1 day".into(),
-            rest => format!("in 1 day {rest} h"),
+            0 => w.check.in_one_day.into(),
+            rest => (w.check.in_day_and_hours)(rest),
         }
     } else if hours >= 1 {
-        format!("in {hours} h")
+        (w.check.in_hours)(hours)
     } else {
-        format!("in {} min", left.whole_minutes().max(1))
+        (w.check.in_minutes)(left.whole_minutes().max(1))
     })
 }
 
@@ -83,15 +83,16 @@ impl ReasonRow {
 
 /// `sent` is the time of the check: "access ends in 19h" counts from it.
 pub fn reason_row(
+    w: &Words,
     reason: &str,
     sent: Option<OffsetDateTime>,
     zone: impl Fn(OffsetDateTime) -> OffsetDateTime,
 ) -> ReasonRow {
-    let (body, grace) = match split_grace(reason, sent, zone) {
+    let (body, grace) = match split_grace(w, reason, sent, zone) {
         Some(split) => split,
         None => return ReasonRow::raw(reason),
     };
-    match body_row(body) {
+    match body_row(w, body) {
         Some((name, detail)) => ReasonRow {
             name,
             detail: Some(detail),
@@ -109,18 +110,15 @@ pub fn reason_row(
 }
 
 /// The reason without its grace tail. `None` when the tail names a time this module cannot read.
-fn split_grace(
-    reason: &str,
+fn split_grace<'a>(
+    w: &Words,
+    reason: &'a str,
     sent: Option<OffsetDateTime>,
     zone: impl Fn(OffsetDateTime) -> OffsetDateTime,
-) -> Option<(&str, Option<GraceState>)> {
+) -> Option<(&'a str, Option<GraceState>)> {
     if let Some((body, span)) = reason.rsplit_once(", access ends in ") {
         let deadline = access_deadline(sent?, span)?;
-        let when = zone(deadline)
-            .format(format_description!(
-                "[day padding:none] [month repr:short], [hour]:[minute]"
-            ))
-            .ok()?;
+        let when = (w.time.short_date_time)(zone(deadline))?;
         return Some((body, Some(GraceState::EndsAt { when, at: deadline })));
     }
     if let Some(head) = reason.strip_suffix(" ended") {
@@ -135,8 +133,11 @@ fn split_grace(
     Some((reason, None))
 }
 
-fn control_name(id: &str) -> String {
-    builtin(id).map_or_else(|| humanize(id), |known| known.name.to_owned())
+fn control_name(w: &Words, id: &str) -> String {
+    builtin(id).map_or_else(
+        || humanize(id),
+        |known| translate(w.check.names, known.name),
+    )
 }
 
 /// A control id is one word of lowercase letters, digits and underscores.
@@ -147,12 +148,12 @@ fn is_id(text: &str) -> bool {
             .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')
 }
 
-fn body_row(body: &str) -> Option<(String, String)> {
+fn body_row(w: &Words, body: &str) -> Option<(String, String)> {
     // Older gateways end the text after <patch>; newer ones also name the prerelease forms.
     if body.starts_with("client must be \"open-pact-client ") {
         return Some((
-            "App version".into(),
-            "The company cannot read the version this app sent".into(),
+            w.check.app_version.into(),
+            w.check.app_version_detail.into(),
         ));
     }
     if let Some((id, rest)) = body.split_once(" = ")
@@ -160,77 +161,73 @@ fn body_row(body: &str) -> Option<(String, String)> {
     {
         let (value, required) = rest.split_once(", ")?;
         let required = required.strip_suffix(" required")?;
-        return Some((control_name(id), measured(id, value, required)?));
+        return Some((control_name(w, id), measured(w, id, value, required)?));
     }
     if let Some((id, os)) = body.split_once(" missing, required on ")
         && is_id(id)
     {
-        return Some((control_name(id), format!("Not reported, required on {os}")));
+        return Some((control_name(w, id), (w.check.not_reported_on)(os)));
     }
     if let Some((id, _)) =
         body.split_once(" is required by a new manifest that waits for your acceptance")
         && is_id(id)
     {
-        return Some((
-            control_name(id),
-            "A new rule waits for you. Review the changes and sign them".into(),
-        ));
+        return Some((control_name(w, id), w.check.new_rule_waits.into()));
     }
     None
 }
 
 /// "6 days old, at most 3 allowed" or "Off, must be on".
-fn measured(id: &str, value: &str, required: &str) -> Option<String> {
+fn measured(w: &Words, id: &str, value: &str, required: &str) -> Option<String> {
     if value == "unknown" {
-        return Some("Could not be read".into());
+        return Some(w.check.unreadable_value.into());
     }
-    for (prefix, words) in [("<= ", "at most {} allowed"), (">= ", "at least {} needed")] {
+    for (prefix, at_limit) in [("<= ", w.check.at_most), (">= ", w.check.at_least)] {
         if let Some(limit) = required.strip_prefix(prefix) {
             let limit: i64 = limit.parse().ok()?;
             let amount = match value.parse::<i64>() {
-                Ok(number) => amount(id, number),
-                Err(_) => value_label(id, value, true),
+                Ok(number) => amount(w, id, number),
+                Err(_) => value_text(w, id, value, true),
             };
-            return Some(format!(
-                "{amount}, {}",
-                words.replace("{}", &limit.to_string())
-            ));
+            return Some(format!("{amount}, {}", at_limit(&limit.to_string())));
         }
     }
     let wanted = match required.strip_prefix("one of ") {
-        Some(list) => format!(
-            "one of {}",
-            list.split(", ")
-                .map(|one| value_label(id, one, true).to_lowercase())
+        Some(list) => (w.check.one_of)(
+            &list
+                .split(", ")
+                .map(|one| value_text(w, id, one, true).to_lowercase())
                 .collect::<Vec<_>>()
-                .join(", ")
+                .join(", "),
         ),
-        None => value_label(id, required, true).to_lowercase(),
+        None => value_text(w, id, required, true).to_lowercase(),
     };
-    Some(format!(
-        "{}, must be {wanted}",
-        value_label(id, value, true)
-    ))
+    Some((w.check.must_be)(&value_text(w, id, value, true), &wanted))
 }
 
-fn amount(id: &str, number: i64) -> String {
-    let unit = |one: &str, many: &str| format!("{number} {}", if number == 1 { one } else { many });
+fn amount(w: &Words, id: &str, number: i64) -> String {
     if id.ends_with("_age_days") {
-        format!("{} old", unit("day", "days"))
+        (w.check.age_days)(number)
     } else if id.ends_with("_days") {
-        unit("day", "days")
+        (w.check.days)(number)
     } else if id == "password_min_length" {
-        unit("character", "characters")
+        (w.check.characters)(number)
     } else if id == "screen_lock" {
-        unit("minute", "minutes")
+        (w.check.minutes)(number)
     } else {
         number.to_string()
     }
 }
 
+/// The value label of the manifest, in the words of the language.
+fn value_text(w: &Words, check: &str, value: &str, long: bool) -> String {
+    translate(w.check.values, &value_label(check, value, long))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::words::EN;
     use open_pact_core::timestamp::parse_rfc3339;
     use time::UtcOffset;
 
@@ -239,7 +236,7 @@ mod tests {
     }
 
     fn row(reason: &str) -> ReasonRow {
-        reason_row(reason, parse_rfc3339("2026-11-16T14:10:35Z"), prague)
+        reason_row(&EN, reason, parse_rfc3339("2026-11-16T14:10:35Z"), prague)
     }
 
     fn ends_at() -> OffsetDateTime {
@@ -253,7 +250,7 @@ mod tests {
             when: "17 Nov, 11:10".into(),
             at,
         }
-        .text(at - left)
+        .text(&EN, at - left)
     }
 
     fn read(name: &str, detail: &str, grace: Option<GraceState>) -> ReasonRow {
@@ -386,7 +383,7 @@ mod tests {
     fn the_grace_text_says_ended_from_the_end_instant_on() {
         assert_eq!(grace_left(Duration::ZERO), "Grace ended");
         assert_eq!(grace_left(Duration::seconds(-60)), "Grace ended");
-        assert_eq!(GraceState::Ended.text(ends_at()), "Grace ended");
+        assert_eq!(GraceState::Ended.text(&EN, ends_at()), "Grace ended");
     }
 
     #[test]
@@ -405,6 +402,7 @@ mod tests {
     fn a_rounded_zero_minutes_left_ends_at_the_earliest_instant() {
         let sent = parse_rfc3339("2026-11-17T10:00:00Z");
         let grace = reason_row(
+            &EN,
             "firewall = off, on required, access ends in 0m",
             sent,
             prague,
@@ -412,7 +410,7 @@ mod tests {
         .grace
         .unwrap();
         let five_seconds_later = parse_rfc3339("2026-11-17T10:00:05Z").unwrap();
-        assert_eq!(grace.text(five_seconds_later), "Grace ended");
+        assert_eq!(grace.text(&EN, five_seconds_later), "Grace ended");
         assert_eq!(grace.tone(five_seconds_later), Tone::Bad);
     }
 
@@ -423,9 +421,12 @@ mod tests {
             at: ends_at(),
         };
         let hour_before = ends_at() - Duration::hours(1);
-        assert_eq!(grace.text(hour_before), "Grace ends in 1 h (17 Nov, 11:10)");
+        assert_eq!(
+            grace.text(&EN, hour_before),
+            "Grace ends in 1 h (17 Nov, 11:10)"
+        );
         assert_eq!(grace.tone(hour_before), Tone::Warn);
-        assert_eq!(grace.text(ends_at()), "Grace ended");
+        assert_eq!(grace.text(&EN, ends_at()), "Grace ended");
         assert_eq!(grace.tone(ends_at()), Tone::Bad);
     }
 
@@ -437,7 +438,10 @@ mod tests {
         assert_eq!(row.detail, None);
         let grace = row.grace.unwrap();
         let hour_later = parse_rfc3339("2026-11-16T15:10:35Z").unwrap();
-        assert_eq!(grace.text(hour_later), "Grace ends in 23 h (17 Nov, 15:10)");
+        assert_eq!(
+            grace.text(&EN, hour_later),
+            "Grace ends in 23 h (17 Nov, 15:10)"
+        );
     }
 
     #[test]
@@ -451,6 +455,7 @@ mod tests {
         }
         assert_eq!(
             reason_row(
+                &EN,
                 "firewall = off, on required, access ends in 2h",
                 None,
                 prague

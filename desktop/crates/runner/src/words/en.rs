@@ -1,8 +1,8 @@
 //! English wording: the texts the apps showed before the language choice existed.
 
 use super::{
-    ChromeWords, FailingWords, LinkWords, MenuWords, NoteWords, RemoveWords, SetupWords, TimeWords,
-    UpdateWords, Words,
+    CheckWords, ChromeWords, FailingWords, IssueWords, LinkWords, MenuWords, NoteWords,
+    RemoveWords, ScreenWords, SetupWords, StatusWords, TimeWords, UpdateWords, Words,
 };
 use time::macros::format_description;
 
@@ -167,5 +167,226 @@ pub const WORDS: Words = Words {
             _ => None,
         },
         offset: super::utc_offset,
+        short_date_time: |time| {
+            time.format(format_description!(
+                "[day padding:none] [month repr:short], [hour]:[minute]"
+            ))
+            .ok()
+        },
+    },
+    status: StatusWords {
+        check_now: "Check now",
+        refresh_status: "Refresh status",
+        show_every_check: "Show every check",
+        hide_every_check: "Hide every check",
+        send_results_automatically: "Send results automatically",
+        last_result: "Last result",
+        last_scheduled_result: "Last scheduled result",
+        none_saved_yet: "None saved yet",
+        approval: "Approval",
+        scheduled_job: "Scheduled job",
+        install_job_administrator: "Install job (administrator)",
+        what_is_checked: "What is checked",
+        signed_by_you: "Signed by you",
+        every_check: "Every check",
+        remove_copy: "Remove",
+        runs: "runs",
+        job_runs_stays: |path: &str, stays: &str| {
+            format!("The scheduled job runs {path}. It stays {stays}.")
+        },
+        stays_until_switch: "until the SYSTEM switch succeeds",
+        stays_while_job_runs: "while the scheduled job runs it",
+        all_users_machine_client: "the machine client for all users",
+        other_copy: |copy: &str, runs_only: &str| {
+            format!(
+                "Another open-pact command line tool is on this computer: {copy}. The scheduled job runs only {runs_only}. Remove the other copy so that it cannot run by itself."
+            )
+        },
+        machine_copy: |path: &str| {
+            format!("Machine client for all users, managed by an administrator: {path}")
+        },
+        output_of_removal: "Output of the removal",
+        revoked_title: "IT removed this device",
+        revoked_body: "Ask IT if this is a mistake.",
+        rejected_title: "The company did not accept the last check",
+        rejected_no_reason: |sent: &str| {
+            format!("Sent {sent}. The company gave no reason. Tell IT.")
+        },
+        rejected_fix: |sent: &str| format!("Sent {sent}. Fix these, then press Check now."),
+        changed_title: "Your company changed what is checked",
+        changed_body: "Review and sign the new list to keep sending results.",
+        new_item: "new",
+        was_item: |old: &str| format!("was {old}"),
+        removed_item: "removed",
+        widened_note: "Signing turns automatic sending off until you turn it on again, because the schedule widened.",
+        later: "Later",
+        review_and_sign: "Review and sign",
+        accepted_result: "accepted",
+        denied_result: "denied",
+        warnings_result: "warnings",
+    },
+    issue: IssueWords {
+        last_denied: |at: &str| format!("The company denied access on {at}."),
+        last_accepted: |at: &str| format!("The company accepted the last check on {at}."),
+        last_other: |at: &str, other: &str| format!("Last result {at}, {other}."),
+        no_result_yet: "No result saved on this device yet.",
+        all_good: "All good",
+        action_needed: "Action needed",
+        not_on_vpn: "Not on the company VPN",
+        fix_one: "Fix 1 thing",
+        fix_many: |count: i64| format!("Fix {count} things"),
+        fix_below: "Fix the items below, then press Check now.",
+        connect_vpn: "Connect the company VPN, so that the next check reaches the company.",
+        tell_it_now: "Tell IT now",
+        keep_checkpoint: "Keep the last checkpoint and tell IT.",
+        not_checked_yet: "Not checked yet",
+        press_check_now: "Press Check now to see where this device stands.",
+        access_ends: |left: &str, when: &str| format!("Access ends {left} ({when}) unless fixed"),
+        access_ended: |when: &str| format!("Access ended {when}"),
+        refused_by_gateway: |when: &str| format!("Refused by the gateway on {when}"),
+        could_not_be_read: |name: &str| format!("{name} could not be read"),
+        finding: |name: &str, value: &str, required: &str| {
+            format!("{name} is {value}, it must be {required}")
+        },
+        at_least: |sentence: &str, limit: &str| format!("{sentence}, at least {limit} needed"),
+        at_most: |sentence: &str, limit: &str| format!("{sentence}, at most {limit} allowed"),
+        five_minutes_or_less: "5 minutes or less",
+        install_job: "Install job",
+        turn_off_job: "Turn off job",
+        retry: "Retry",
+        review_changes: "Review changes",
+        job_check: "Job check",
+        machine_client: "Machine client",
+        control_names: &[
+            ("os_auto_updates", "Automatic updates"),
+            ("antimalware_realtime", "Real-time malware protection"),
+            ("antimalware_active_threats", "Active threats"),
+            ("disk_encryption", "Disk encryption"),
+            ("firewall", "Firewall"),
+            ("sip_enabled", "System Integrity Protection"),
+            ("gatekeeper", "Gatekeeper"),
+            ("screen_lock", "Screen lock"),
+            ("os_supported", "Operating system support"),
+            ("os_patch_age_days", "System update age"),
+            ("password_set", "Password"),
+            ("password_min_length", "Password length"),
+            ("auto_login", "Automatic login"),
+            ("secure_boot", "Secure boot"),
+            ("antimalware_active", "Malware protection"),
+            ("preboot_auth", "Boot-time sign-in"),
+            ("antimalware_signature_age_days", "Malware signature age"),
+            ("antimalware_full_scan_age_days", "Malware scan age"),
+            ("web_protection", "Web protection"),
+            ("log_oldest_record_days", "Event log history"),
+            ("process_audit", "Process auditing"),
+            ("remote_wipe", "Remote wipe"),
+            ("powershell_logging", "PowerShell logging"),
+            ("log_cleared", "Cleared event log"),
+        ],
+        measures: &[
+            (
+                "password_min_length",
+                "Password policy allows {} characters",
+            ),
+            ("os_patch_age_days", "System updates are {} days old"),
+            (
+                "antimalware_signature_age_days",
+                "Antimalware signatures are {} days old",
+            ),
+            (
+                "antimalware_full_scan_age_days",
+                "The last malware scan was {} days ago",
+            ),
+            ("log_oldest_record_days", "The event log covers {} days"),
+        ],
+        approved: "Approved",
+        approved_last_known: "Approved · last known, not confirmed now",
+        waiting_for_it: "Waiting for IT to approve",
+        removed_by_it: "Removed by IT",
+        not_enrolled: "Not enrolled",
+        job_not_installed: "Not installed",
+        job_installed_not_checked: "Installed · not checked yet",
+        job_unknown: "Unknown",
+        job_needs_update: "Needs update",
+        job_needs_installation: "Needs installation",
+        job_installed: "Installed",
+        job_leftover: "Leftover job",
+        same_list: "Same list as the company",
+        list_differs: "The company list is different",
+    },
+    check: CheckWords {
+        grace_ended: "Grace ended",
+        grace_ends: |left: &str, when: &str| format!("Grace ends {left} ({when})"),
+        in_days: |days: i64| format!("in {days} days"),
+        in_one_day: "in 1 day",
+        in_day_and_hours: |hours: i64| format!("in 1 day {hours} h"),
+        in_hours: |hours: i64| format!("in {hours} h"),
+        in_minutes: |minutes: i64| format!("in {minutes} min"),
+        app_version: "App version",
+        app_version_detail: "The company cannot read the version this app sent",
+        not_reported_on: |os: &str| format!("Not reported, required on {os}"),
+        new_rule_waits: "A new rule waits for you. Review the changes and sign them",
+        unreadable_value: "Could not be read",
+        age_days: |days: i64| format!("{days} {} old", if days == 1 { "day" } else { "days" }),
+        days: |days: i64| format!("{days} {}", if days == 1 { "day" } else { "days" }),
+        characters: |count: i64| {
+            format!(
+                "{count} {}",
+                if count == 1 {
+                    "character"
+                } else {
+                    "characters"
+                }
+            )
+        },
+        minutes: |minutes: i64| {
+            format!(
+                "{minutes} {}",
+                if minutes == 1 { "minute" } else { "minutes" }
+            )
+        },
+        at_most: |limit: &str| format!("at most {limit} allowed"),
+        at_least: |limit: &str| format!("at least {limit} needed"),
+        must_be: |label: &str, wanted: &str| format!("{label}, must be {wanted}"),
+        one_of: |list: &str| format!("one of {list}"),
+        names: &[],
+        values: &[],
+    },
+    screen: ScreenWords {
+        install_title: "Set up open-pact on this computer",
+        install_intro: "The app puts the small command line tool that comes with it in a fixed place, so the check keeps working when you move or update the app, and keeps it up to date. A scheduled check that runs as you runs this copy and no other.",
+        bundled_tool: "Bundled command line tool",
+        command_line_tool: "Command line tool",
+        version: "Version",
+        system_job_here: "This computer runs its scheduled check as SYSTEM, with the machine client for all users: %ProgramFiles%\\open-pact-client\\open-pact-client.exe. This copy does not run it.",
+        system_job_elsewhere: "A scheduled check that runs as SYSTEM uses the machine client for all users instead: %ProgramFiles%\\open-pact-client\\open-pact-client.exe, installed by an administrator, IT or the release MSI.",
+        also_terminal: "Also use it in Terminal",
+        path_note: "Adds the folder to your PATH. You can skip this. Open a new Terminal after installation.",
+        install_continue: "Install and continue",
+        install_runs: "copies the bundled tool, then runs",
+        join_title: "Join your company",
+        invitation_label: "Invitation",
+        continue_button: "Continue",
+        and_more: |count: usize| format!("and {count} more"),
+        show_all: "Show all",
+        asks_to_check: |name: &str| format!("{name} asks to check this device"),
+        company_key: "Company key",
+        key_matches: "matches your invitation",
+        key_differs: "does not match your invitation",
+        sent_to_company: |list: &str| format!("Sent to the company: {list}."),
+        cancel: "Cancel",
+        sign_and_join: "Sign and join",
+        needs_admin_title: "Administrator rights are needed",
+        needs_admin_body: |tail: &str| {
+            format!(
+                "Joining a Windows computer needs administrator rights, so that the device key goes into the TPM and the scheduled job runs as SYSTEM. Nothing was sent. Restart the app as administrator with the account you sign in with every day: the join enrols the account that runs the app. If Windows asks for another person's password, ask IT. {tail}"
+            )
+        },
+        paste_again: "Then paste the invitation again.",
+        restart_as_admin: "Restart as administrator",
+        joining_title: "Joining your company",
+        closing_safe: "Closing the window is safe. Reopen it to check saved status.",
+        device_code: |code: &str| format!("Device code {code}. Send it to IT."),
+        system_wait: "Automatic sending waits for the SYSTEM job. Install the machine client, or remove the other task, as the notice on this screen says. Then press Install job.",
     },
 };

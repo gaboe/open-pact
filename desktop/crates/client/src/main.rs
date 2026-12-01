@@ -718,10 +718,7 @@ impl AppView {
             return;
         }
         if matches!(operation, Operation::Schedule(true)) && self.enable_blocked {
-            self.error = Some(Notice::Text(
-                "Automatic sending waits for the SYSTEM job. Install the machine client, or remove the other task, as the notice on this screen says. Then press Install job."
-                    .into(),
-            ));
+            self.error = Some(Notice::Text(self.lang.words().screen.system_wait.into()));
             cx.notify();
             return;
         }
@@ -946,17 +943,17 @@ impl AppView {
         if self.others.is_empty() && self.removal_output.is_none() {
             return None;
         }
+        let w = self.lang.words();
         let mut view = column().gap_2();
         // The machine client can come first on PATH. It never hides a copy that the app can remove.
         if let Some(active) = ownership::active_copy(&self.others, self.active.as_deref()) {
-            view = view.child(note(format!(
-                "The scheduled job runs {}. It stays {}.",
-                active.path.display(),
+            view = view.child(note((w.status.job_runs_stays)(
+                &active.path.display().to_string(),
                 if self.system_pending {
-                    "until the SYSTEM switch succeeds"
+                    w.status.stays_until_switch
                 } else {
-                    "while the scheduled job runs it"
-                }
+                    w.status.stays_while_job_runs
+                },
             )));
         }
         if let Some((copy, removal)) =
@@ -964,7 +961,7 @@ impl AppView {
         {
             let copy = copy.clone();
             let runs_only = if self.system_job {
-                "the machine client for all users".to_owned()
+                w.status.all_users_machine_client.to_owned()
             } else {
                 self.active
                     .as_deref()
@@ -974,11 +971,7 @@ impl AppView {
             };
             view = view
                 .child(banner(
-                    format!(
-                        "Another open-pact command line tool is on this computer: {}. The scheduled job runs only {}. Remove the other copy so that it cannot run by itself.",
-                        copy.path.display(),
-                        runs_only
-                    ),
+                    (w.status.other_copy)(&copy.path.display().to_string(), &runs_only),
                     BLUE_INK,
                     BLUE_WASH,
                 ))
@@ -987,30 +980,31 @@ impl AppView {
                         .flex()
                         .items_center()
                         .gap_3()
-                        .child(div().flex_1().min_w_0().child(runs("runs", removal.shown)))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .child(runs(w.status.runs, removal.shown)),
+                        )
                         .child(
                             Button::new("remove-copy")
-                                .label("Remove")
+                                .label(w.status.remove_copy)
                                 .small()
                                 .disabled(self.busy)
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.run(
-                                        Operation::RemoveCopy(copy.clone()),
-                                        cx,
-                                    )
+                                    this.run(Operation::RemoveCopy(copy.clone()), cx)
                                 })),
                         ),
                 );
         }
         if let Some(machine) = ownership::machine_copy(&self.others) {
-            view = view.child(note(format!(
-                "Machine client for all users, managed by an administrator: {}",
-                machine.path.display()
+            view = view.child(note((w.status.machine_copy)(
+                &machine.path.display().to_string(),
             )));
         }
         if let Some(output) = &self.removal_output {
             view = view
-                .child(note("Output of the removal"))
+                .child(note(w.status.output_of_removal))
                 .child(code(output.clone()));
         }
         Some(view)
@@ -1054,43 +1048,112 @@ impl AppView {
                     .into_iter()
                     .find(|entry| entry.args == ["--version"])
                     .map(|entry| entry.stdout.trim().to_owned())
-                    .unwrap_or_else(|| "Bundled command line tool".into());
+                    .unwrap_or_else(|| w.screen.bundled_tool.into());
                 let location = if cfg!(windows) {
                     "%LOCALAPPDATA%\\open-pact\\open-pact-client.exe"
                 } else {
                     "~/.local/bin/open-pact-client"
                 };
                 column()
-                    .child(title("Set up open-pact on this computer"))
-                    .child(div().text_color(rgb(INK_2)).child("The app puts the small command line tool that comes with it in a fixed place, so the check keeps working when you move or update the app, and keeps it up to date. A scheduled check that runs as you runs this copy and no other."))
-                    .child(table()
-                        .child(row("Command line tool", div().font_family(mono()).text_size(px(13.)).child(location)))
-                        .child(row("Version", version)))
-                    .when(cfg!(windows), |column| column.child(note(if self.system_job {
-                        "This computer runs its scheduled check as SYSTEM, with the machine client for all users: %ProgramFiles%\\open-pact-client\\open-pact-client.exe. This copy does not run it."
-                    } else {
-                        "A scheduled check that runs as SYSTEM uses the machine client for all users instead: %ProgramFiles%\\open-pact-client\\open-pact-client.exe, installed by an administrator, IT or the release MSI."
-                    })))
-                    .child(column().gap_1()
-                        .child(Checkbox::new("also-terminal").label("Also use it in Terminal").checked(self.also_terminal).disabled(self.busy)
-                            .on_click(cx.listener(|this, checked: &bool, _, cx| { this.also_terminal = *checked; cx.notify(); })))
-                        .child(note("Adds the folder to your PATH. You can skip this. Open a new Terminal after installation.").pl(px(26.))))
-                    .child(actions()
-                        .child(self.button("uninstall-from-install", w.remove.button, |_, _| Operation::UninstallPreview, false, cx).ghost())
-                        .child(self.action("install", "Install and continue", |this, _| Operation::Install(this.also_terminal), cx)))
-                    .child(runs("copies the bundled tool, then runs", "open-pact-client --version"))
+                    .child(title(w.screen.install_title))
+                    .child(div().text_color(rgb(INK_2)).child(w.screen.install_intro))
+                    .child(
+                        table()
+                            .child(row(
+                                w.screen.command_line_tool,
+                                div().font_family(mono()).text_size(px(13.)).child(location),
+                            ))
+                            .child(row(w.screen.version, version)),
+                    )
+                    .when(cfg!(windows), |column| {
+                        column.child(note(if self.system_job {
+                            w.screen.system_job_here
+                        } else {
+                            w.screen.system_job_elsewhere
+                        }))
+                    })
+                    .child(
+                        column()
+                            .gap_1()
+                            .child(
+                                Checkbox::new("also-terminal")
+                                    .label(w.screen.also_terminal)
+                                    .checked(self.also_terminal)
+                                    .disabled(self.busy)
+                                    .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                        this.also_terminal = *checked;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(note(w.screen.path_note).pl(px(26.))),
+                    )
+                    .child(
+                        actions()
+                            .child(
+                                self.button(
+                                    "uninstall-from-install",
+                                    w.remove.button,
+                                    |_, _| Operation::UninstallPreview,
+                                    false,
+                                    cx,
+                                )
+                                .ghost(),
+                            )
+                            .child(self.action(
+                                "install",
+                                w.screen.install_continue,
+                                |this, _| Operation::Install(this.also_terminal),
+                                cx,
+                            )),
+                    )
+                    .child(runs(w.screen.install_runs, "open-pact-client --version"))
             }
             Screen::Invitation => column()
-                .child(title("Join your company"))
-                .child(div().text_color(rgb(INK_2)).child(w.link.invitation_instruction))
-                .child(column().gap_1p5().child(label("Invitation")).child(Input::new(&self.invitation)))
-                .child(actions()
-                    .when(self.removable, |actions| actions.child(self.button("uninstall-from-invitation", w.remove.button, |_, _| Operation::UninstallPreview, false, cx).ghost()))
-                    .child(self.action("continue", "Continue", |this, cx| Operation::Preview(this.invitation.read(cx).value().to_string()), cx))),
-            Screen::Unreadable => column().gap(px(14.))
+                .child(title(w.screen.join_title))
+                .child(
+                    div()
+                        .text_color(rgb(INK_2))
+                        .child(w.link.invitation_instruction),
+                )
+                .child(
+                    column()
+                        .gap_1p5()
+                        .child(label(w.screen.invitation_label))
+                        .child(Input::new(&self.invitation)),
+                )
+                .child(
+                    actions()
+                        .when(self.removable, |actions| {
+                            actions.child(
+                                self.button(
+                                    "uninstall-from-invitation",
+                                    w.remove.button,
+                                    |_, _| Operation::UninstallPreview,
+                                    false,
+                                    cx,
+                                )
+                                .ghost(),
+                            )
+                        })
+                        .child(self.action(
+                            "continue",
+                            w.screen.continue_button,
+                            |this, cx| {
+                                Operation::Preview(this.invitation.read(cx).value().to_string())
+                            },
+                            cx,
+                        )),
+                ),
+            Screen::Unreadable => column()
+                .gap(px(14.))
                 .child(title(w.link.unreadable_title))
                 .child(div().text_color(rgb(INK_2)).child(w.link.unreadable_body))
-                .child(actions().child(self.action("check-again", w.link.check_again, |_, _| Operation::Status, cx))),
+                .child(actions().child(self.action(
+                    "check-again",
+                    w.link.check_again,
+                    |_, _| Operation::Status,
+                    cx,
+                ))),
             Screen::Review(preview, reviewed) => {
                 let matches = preview.company.matches_invitation;
                 let key_color = rgb(if matches { 0x2e7d4f } else { BAD });
@@ -1100,17 +1163,57 @@ impl AppView {
                     checks = checks.child(row(control.title.clone(), control.requirement.clone()));
                 }
                 if preview.controls.len() > 5 && !self.all_controls {
-                    checks = checks.child(row(note(format!("and {} more", preview.controls.len() - 5)), ghost("show-all", "Show all").on_click(cx.listener(|this, _, _, cx| { this.all_controls = true; cx.notify(); }))));
+                    checks = checks.child(row(
+                        note((w.screen.and_more)(preview.controls.len() - 5)),
+                        ghost("show-all", w.screen.show_all).on_click(cx.listener(
+                            |this, _, _, cx| {
+                                this.all_controls = true;
+                                cx.notify();
+                            },
+                        )),
+                    ));
                 }
-                let view = column().gap(px(14.)).child(title(format!("{} asks to check this device", preview.company.name)))
-                    .child(note((w.link.gateway)(&runner::link::gateway_host(&preview.gateway).unwrap_or_else(|| w.link.unreadable_address.to_owned()))))
-                    .child(div().flex().flex_wrap().items_center().gap_2().text_size(px(13.)).text_color(key_color)
-                        .child(div().font_weight(FontWeight::BOLD).child(if matches { "✓" } else { "!" }))
-                        .child("Company key")
-                        .child(div().px(px(7.)).py(px(2.)).rounded(px(5.)).bg(rgb(if matches { 0xe5f2ea } else { BAD_WASH })).font_family(mono()).text_size(px(12.)).child(preview.company.key_fingerprint.clone()))
-                        .child(if matches { "matches your invitation" } else { "does not match your invitation" }))
+                let view = column()
+                    .gap(px(14.))
+                    .child(title((w.screen.asks_to_check)(&preview.company.name)))
+                    .child(note((w.link.gateway)(
+                        &runner::link::gateway_host(&preview.gateway)
+                            .unwrap_or_else(|| w.link.unreadable_address.to_owned()),
+                    )))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_2()
+                            .text_size(px(13.))
+                            .text_color(key_color)
+                            .child(div().font_weight(FontWeight::BOLD).child(if matches {
+                                "✓"
+                            } else {
+                                "!"
+                            }))
+                            .child(w.screen.company_key)
+                            .child(
+                                div()
+                                    .px(px(7.))
+                                    .py(px(2.))
+                                    .rounded(px(5.))
+                                    .bg(rgb(if matches { 0xe5f2ea } else { BAD_WASH }))
+                                    .font_family(mono())
+                                    .text_size(px(12.))
+                                    .child(preview.company.key_fingerprint.clone()),
+                            )
+                            .child(if matches {
+                                w.screen.key_matches
+                            } else {
+                                w.screen.key_differs
+                            }),
+                    )
                     .child(checks)
-                    .child(note(format!("Sent to the company: {}.", preview.disclosed_metadata.join(", "))));
+                    .child(note((w.screen.sent_to_company)(
+                        &preview.disclosed_metadata.join(", "),
+                    )));
                 let lines: Vec<String> = preview.plan.iter().map(ToString::to_string).collect();
                 let manifest = preview.manifest_hash.clone();
                 view.child(plan_list(w.setup.plan_heading, lines))
@@ -1118,165 +1221,594 @@ impl AppView {
                         Some(schedule) => (w.setup.schedule_note)(&schedule_text(schedule)),
                         None => w.setup.no_schedule.to_owned(),
                     }))
-                    .child(actions()
-                        .child(Button::new("cancel").label("Cancel").disabled(self.busy).on_click(cx.listener(|this, _, _, cx| { this.screen = Screen::Invitation; cx.notify(); })))
-                        .child(self.action("join", "Sign and join", move |_, _| Operation::Join(reviewed.clone(), Some(manifest.clone()), None), cx).disabled(self.busy || !matches)))
+                    .child(
+                        actions()
+                            .child(
+                                Button::new("cancel")
+                                    .label(w.screen.cancel)
+                                    .disabled(self.busy)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.screen = Screen::Invitation;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                self.action(
+                                    "join",
+                                    w.screen.sign_and_join,
+                                    move |_, _| {
+                                        Operation::Join(
+                                            reviewed.clone(),
+                                            Some(manifest.clone()),
+                                            None,
+                                        )
+                                    },
+                                    cx,
+                                )
+                                .disabled(self.busy || !matches),
+                            ),
+                    )
             }
-            Screen::NeedsAdmin => column().gap(px(14.))
-                .child(title("Administrator rights are needed"))
-                .child(div().text_color(rgb(INK_2)).child(format!("Joining a Windows computer needs administrator rights, so that the device key goes into the TPM and the scheduled job runs as SYSTEM. Nothing was sent. Restart the app as administrator with the account you sign in with every day: the join enrols the account that runs the app. If Windows asks for another person's password, ask IT. {}", if self.restart_link(cx).is_some() { w.link.reopens_with_invitation } else { "Then paste the invitation again." })))
-                .child(actions()
-                    .child(Button::new("back").label("Cancel").disabled(self.busy).on_click(cx.listener(|this, _, _, cx| { this.error = None; this.screen = Screen::Invitation; cx.notify(); })))
-                    .child(self.action("restart-admin", "Restart as administrator", |this, cx| Operation::Restart(this.restart_link(cx)), cx))),
-            Screen::Joining(events) => column().gap(px(14.)).child(title("Joining your company"))
-                .child(column().gap_4().children(events.iter().map(step_view)))
-                .child(note("Closing the window is safe. Reopen it to check saved status."))
-                .child(actions().child(self.action("reload", "Refresh status", |_, _| Operation::Status, cx))),
+            Screen::NeedsAdmin => column()
+                .gap(px(14.))
+                .child(title(w.screen.needs_admin_title))
+                .child(
+                    div()
+                        .text_color(rgb(INK_2))
+                        .child((w.screen.needs_admin_body)(
+                            if self.restart_link(cx).is_some() {
+                                w.link.reopens_with_invitation
+                            } else {
+                                w.screen.paste_again
+                            },
+                        )),
+                )
+                .child(
+                    actions()
+                        .child(
+                            Button::new("back")
+                                .label(w.screen.cancel)
+                                .disabled(self.busy)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.error = None;
+                                    this.screen = Screen::Invitation;
+                                    cx.notify();
+                                })),
+                        )
+                        .child(self.action(
+                            "restart-admin",
+                            w.screen.restart_as_admin,
+                            |this, cx| Operation::Restart(this.restart_link(cx)),
+                            cx,
+                        )),
+                ),
+            Screen::Joining(events) => column()
+                .gap(px(14.))
+                .child(title(w.screen.joining_title))
+                .child(
+                    column()
+                        .gap_4()
+                        .children(events.iter().map(|event| step_view(w, event))),
+                )
+                .child(note(w.screen.closing_safe))
+                .child(actions().child(self.action(
+                    "reload",
+                    w.status.refresh_status,
+                    |_, _| Operation::Status,
+                    cx,
+                ))),
             Screen::Status(status) => {
                 if status.approval.state == Some(DeviceStatus::Revoked) {
                     // The owner can still remove what this client left on the computer.
                     return column()
-                        .child(verdict(Tone::Bad, "IT removed this device", "Ask IT if this is a mistake."))
-                        .when(self.removable, |view| view.child(actions().child(self.button("uninstall-from-revoked", w.remove.button, |_, _| Operation::UninstallPreview, false, cx).ghost())));
+                        .child(verdict(
+                            Tone::Bad,
+                            w.status.revoked_title,
+                            w.status.revoked_body,
+                        ))
+                        .when(self.removable, |view| {
+                            view.child(
+                                actions().child(
+                                    self.button(
+                                        "uninstall-from-revoked",
+                                        w.remove.button,
+                                        |_, _| Operation::UninstallPreview,
+                                        false,
+                                        cx,
+                                    )
+                                    .ghost(),
+                                ),
+                            )
+                        });
                 }
-                let head = headline(&status);
+                let head = headline(&status, w);
                 let mut view = column().child(verdict(head.tone, head.heading, head.detail));
                 if let Some(cli) = &status.update {
                     let (text, command) = update::cli_notice(w, &cli.latest, cli.command);
                     let command = command.map(str::to_owned);
-                    view = view.child(div().flex().items_start().gap_4().py(px(10.)).border_b_1().border_color(rgb(RULE_2))
-                        .child(div().flex().flex_col().flex_1().min_w_0().gap_1()
-                            .child(div().font_weight(FontWeight::SEMIBOLD).child(text))
-                            .when_some(command.clone(), |item, command| item.child(runs("runs", command))))
-                        .when_some(command, |row, command| row.child(div().flex_none().child(
-                            Button::new("cli-update").label("Update").small().disabled(self.busy)
-                                .on_click(cx.listener(move |this, _, _, cx| this.run(Operation::UpdateCli(command.clone()), cx)))))));
+                    view = view.child(
+                        div()
+                            .flex()
+                            .items_start()
+                            .gap_4()
+                            .py(px(10.))
+                            .border_b_1()
+                            .border_color(rgb(RULE_2))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap_1()
+                                    .child(div().font_weight(FontWeight::SEMIBOLD).child(text))
+                                    .when_some(command.clone(), |item, command| {
+                                        item.child(runs(w.status.runs, command))
+                                    }),
+                            )
+                            .when_some(command, |row, command| {
+                                row.child(
+                                    div().flex_none().child(
+                                        Button::new("cli-update")
+                                            .label(w.update.update_button)
+                                            .small()
+                                            .disabled(self.busy)
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.run(Operation::UpdateCli(command.clone()), cx)
+                                            })),
+                                    ),
+                                )
+                            }),
+                    );
                 }
                 if !status.issues.is_empty() {
-                    view = view.child(div().flex().flex_col().children(status.issues.iter().enumerate().map(|(i, issue)| {
-                        let shown = issue_view_local(issue, status.last_claim.as_ref().and_then(|claim| claim.sent_at.as_deref()), self.clock.as_deref());
-                        let button = issue_action_shown(&status.schedule, shown.action).map(|action| {
-                            Button::new(("issue-action", i)).label(action.label()).small().disabled(self.busy)
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    let operation = match action {
-                                        IssueAction::InstallJob => Operation::Schedule(true),
-                                        IssueAction::TurnOffJob => Operation::Schedule(false),
-                                        IssueAction::Retry => Operation::Status,
-                                        IssueAction::Review => Operation::Changes,
-                                    };
-                                    this.run(operation, cx);
-                                }))
-                        });
-                        div().flex().items_start().gap_4().py(px(10.)).border_b_1().border_color(rgb(RULE_2))
-                            .child(div().flex().flex_col().flex_1().min_w_0().gap_0p5()
-                                .child(div().font_weight(FontWeight::SEMIBOLD).child(shown.title))
-                                .when_some(shown.fix, |item, fix| item.child(div().text_size(px(14.)).text_color(rgb(INK_2)).child(fix)))
-                                .when_some(shown.note, |item, text| item.child(note(text))))
-                            .when_some(button, |row, button| row.child(div().flex_none().child(button)))
-                    })));
+                    view = view.child(div().flex().flex_col().children(
+                        status.issues.iter().enumerate().map(|(i, issue)| {
+                            let shown = issue_view_local(
+                                w,
+                                issue,
+                                status
+                                    .last_claim
+                                    .as_ref()
+                                    .and_then(|claim| claim.sent_at.as_deref()),
+                                self.clock.as_deref(),
+                            );
+                            let button =
+                                issue_action_shown(&status.schedule, shown.action).map(|action| {
+                                    Button::new(("issue-action", i))
+                                        .label(action.label(w))
+                                        .small()
+                                        .disabled(self.busy)
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            let operation = match action {
+                                                IssueAction::InstallJob => {
+                                                    Operation::Schedule(true)
+                                                }
+                                                IssueAction::TurnOffJob => {
+                                                    Operation::Schedule(false)
+                                                }
+                                                IssueAction::Retry => Operation::Status,
+                                                IssueAction::Review => Operation::Changes,
+                                            };
+                                            this.run(operation, cx);
+                                        }))
+                                });
+                            div()
+                                .flex()
+                                .items_start()
+                                .gap_4()
+                                .py(px(10.))
+                                .border_b_1()
+                                .border_color(rgb(RULE_2))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .gap_0p5()
+                                        .child(
+                                            div()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .child(shown.title),
+                                        )
+                                        .when_some(shown.fix, |item, fix| {
+                                            item.child(
+                                                div()
+                                                    .text_size(px(14.))
+                                                    .text_color(rgb(INK_2))
+                                                    .child(fix),
+                                            )
+                                        })
+                                        .when_some(shown.note, |item, text| item.child(note(text))),
+                                )
+                                .when_some(button, |row, button| {
+                                    row.child(div().flex_none().child(button))
+                                })
+                        }),
+                    ));
                 }
                 let consented = status.schedule.owner_consented == Some(true);
-                let last_result = status.last_claim.as_ref().map(|claim| format!("{} · {}", readable_local(w, &claim.response_at), claim.response)).unwrap_or_else(|| "None saved yet".into());
+                let last_result = status
+                    .last_claim
+                    .as_ref()
+                    .map(|claim| {
+                        format!(
+                            "{} · {}",
+                            readable_local(w, &claim.response_at),
+                            response_word(w, &claim.response)
+                        )
+                    })
+                    .unwrap_or_else(|| w.status.none_saved_yet.into());
                 let scheduled = status.schedule.last_scheduled_claim.as_ref().map(|claim| {
-                    [Some(readable_local(w, &claim.answered_at)), claim.response.clone()].into_iter().flatten().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" · ")
+                    [
+                        Some(readable_local(w, &claim.answered_at)),
+                        claim
+                            .response
+                            .as_deref()
+                            .map(|response| response_word(w, response)),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .filter(|part| !part.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" · ")
                 });
                 let signed = status.manifest.as_ref().map(|m| m.signed.to_string());
-                let agreement = status.manifest.as_ref().and_then(|m| agreement_text(&m.agreement));
+                let agreement = status
+                    .manifest
+                    .as_ref()
+                    .and_then(|m| agreement_text(w, &m.agreement));
                 // A check that the status has overtaken is not shown: the status holds the last claim.
-                let last_check = self.last_check.as_ref().filter(|check| !check_is_superseded(&check.sent_at, status.last_claim.as_ref()));
+                let last_check = self.last_check.as_ref().filter(|check| {
+                    !check_is_superseded(&check.sent_at, status.last_claim.as_ref())
+                });
                 if let Some(check) = last_check.filter(|check| !check.accepted) {
-                    view = view.child(rejection_panel(check));
+                    view = view.child(rejection_panel(w, check));
                 }
                 view = view
-                    .child(actions().child(Button::new("checks").label(if self.all_controls { "Hide every check" } else { "Show every check" }).on_click(cx.listener(|this, _, _, cx| { this.all_controls = !this.all_controls; cx.notify(); })))
-                        .child(self.action("check", "Check now", |_, _| Operation::Check, cx)))
-                    .child(table()
-                        .child(div().flex().items_center().justify_between().gap_4().py(px(9.)).border_b_1().border_color(rgb(RULE_2))
-                            .child(div().flex_none().child("Send results automatically"))
-                            .child(div().flex().items_center().justify_end().gap_3().min_w_0()
-                                .child(div().min_w_0().text_right().text_color(rgb(INK_2)).child(status.schedule.policy.clone()))
-                                .child(div().flex_none().child(Switch::new("schedule").checked(consented).disabled(self.busy).on_click(cx.listener(|this, checked: &bool, _, cx| this.run(Operation::Schedule(*checked), cx)))))))
-                        .child(row("Last result", last_result.clone()))
-                        .when_some(scheduled.filter(|text| !text.is_empty() && *text != last_result), |view, text| view.child(row("Last scheduled result", text)))
-                        .child(row("Approval", approval_text(status.approval.state.map(approval_word), status.approval.live)))
-                        .child(row("Scheduled job", {
-                            let raw = status.schedule.job.clone();
-                            div().flex().items_center().gap_3().child(job_text(&raw))
-                                .when(install_button_shown(&status.schedule, &raw), |value| value.child(Button::new("install-job").label(if self.system_route { "Install job (administrator)" } else { "Install job" }).small().disabled(self.busy)
-                                    .on_click(cx.listener(|this, _, _, cx| this.run(Operation::Schedule(true), cx)))))
-                        }))
-                        .children(schedule_fix_rows(&status.schedule, &status.issues).into_iter().map(|(label, text)| row(label, text.to_owned())))
-                        .child(row("What is checked", div().flex().flex_col().items_end().gap_1()
-                            .child(div().flex().items_center().gap_2().child("Signed by you").when_some(signed, |line, hash| line.child(hash_chip(&hash))))
-                            .when_some(agreement, |col, text| col.child(note(text))))));
+                    .child(
+                        actions()
+                            .child(
+                                Button::new("checks")
+                                    .label(if self.all_controls {
+                                        w.status.hide_every_check
+                                    } else {
+                                        w.status.show_every_check
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.all_controls = !this.all_controls;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(self.action(
+                                "check",
+                                w.status.check_now,
+                                |_, _| Operation::Check,
+                                cx,
+                            )),
+                    )
+                    .child(
+                        table()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_4()
+                                    .py(px(9.))
+                                    .border_b_1()
+                                    .border_color(rgb(RULE_2))
+                                    .child(
+                                        div()
+                                            .flex_none()
+                                            .child(w.status.send_results_automatically),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_end()
+                                            .gap_3()
+                                            .min_w_0()
+                                            .child(
+                                                div()
+                                                    .min_w_0()
+                                                    .text_right()
+                                                    .text_color(rgb(INK_2))
+                                                    .child(status.schedule.policy.clone()),
+                                            )
+                                            .child(
+                                                div().flex_none().child(
+                                                    Switch::new("schedule")
+                                                        .checked(consented)
+                                                        .disabled(self.busy)
+                                                        .on_click(cx.listener(
+                                                            |this, checked: &bool, _, cx| {
+                                                                this.run(
+                                                                    Operation::Schedule(*checked),
+                                                                    cx,
+                                                                )
+                                                            },
+                                                        )),
+                                                ),
+                                            ),
+                                    ),
+                            )
+                            .child(row(w.status.last_result, last_result.clone()))
+                            .when_some(
+                                scheduled.filter(|text| !text.is_empty() && *text != last_result),
+                                |view, text| view.child(row(w.status.last_scheduled_result, text)),
+                            )
+                            .child(row(
+                                w.status.approval,
+                                approval_text(
+                                    w,
+                                    status.approval.state.map(approval_word),
+                                    status.approval.live,
+                                ),
+                            ))
+                            .child(row(w.status.scheduled_job, {
+                                let raw = status.schedule.job.clone();
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_3()
+                                    .child(job_text(w, &raw))
+                                    .when(install_button_shown(&status.schedule, &raw), |value| {
+                                        value.child(
+                                            Button::new("install-job")
+                                                .label(if self.system_route {
+                                                    w.status.install_job_administrator
+                                                } else {
+                                                    w.issue.install_job
+                                                })
+                                                .small()
+                                                .disabled(self.busy)
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.run(Operation::Schedule(true), cx)
+                                                })),
+                                        )
+                                    })
+                            }))
+                            .children(
+                                schedule_fix_rows(w, &status.schedule, &status.issues)
+                                    .into_iter()
+                                    .map(|(label, text)| row(label, text.to_owned())),
+                            )
+                            .child(row(
+                                w.status.what_is_checked,
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .items_end()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(w.status.signed_by_you)
+                                            .when_some(signed, |line, hash| {
+                                                line.child(hash_chip(&hash))
+                                            }),
+                                    )
+                                    .when_some(agreement, |col, text| col.child(note(text))),
+                            )),
+                    );
                 if self.all_controls {
-                    view = view.child(label("Every check"));
+                    view = view.child(label(w.status.every_check));
                     let mut every = table();
                     if let Some(check) = last_check {
                         for control in &check.controls {
                             let (name, value, ok) = result_control(control);
-                            every = every.child(row(name, div().text_color(rgb(if ok { 0x2e7d4f } else { BAD })).child(value)));
+                            every = every.child(row(
+                                name,
+                                div()
+                                    .text_color(rgb(if ok { 0x2e7d4f } else { BAD }))
+                                    .child(value),
+                            ));
                         }
                     } else if let Some(claim) = status.last_claim.as_ref() {
-                        for (id, value) in &claim.results { every = every.child(row(humanize(id), value.to_string())); }
+                        for (id, value) in &claim.results {
+                            every = every.child(row(humanize(id), value.to_string()));
+                        }
                     }
                     view = view.child(every);
-                    for limitation in &status.limitations { view = view.child(note(limitation.clone())); }
+                    for limitation in &status.limitations {
+                        view = view.child(note(limitation.clone()));
+                    }
                 }
-                view.child(div().flex().gap_1()
-                        .child(self.button("refresh", "Refresh status", |_, _| Operation::Status, false, cx).ghost().small())
-                        .child(self.button("changes", "Review changes", |_, _| Operation::Changes, false, cx).ghost().small())
-                        .child(self.button("uninstall", w.remove.button, |_, _| Operation::UninstallPreview, false, cx).ghost().small()))
+                view.child(
+                    div()
+                        .flex()
+                        .gap_1()
+                        .child(
+                            self.button(
+                                "refresh",
+                                w.status.refresh_status,
+                                |_, _| Operation::Status,
+                                false,
+                                cx,
+                            )
+                            .ghost()
+                            .small(),
+                        )
+                        .child(
+                            self.button(
+                                "changes",
+                                w.issue.review_changes,
+                                |_, _| Operation::Changes,
+                                false,
+                                cx,
+                            )
+                            .ghost()
+                            .small(),
+                        )
+                        .child(
+                            self.button(
+                                "uninstall",
+                                w.remove.button,
+                                |_, _| Operation::UninstallPreview,
+                                false,
+                                cx,
+                            )
+                            .ghost()
+                            .small(),
+                        ),
+                )
             }
             Screen::Uninstall(view) => {
                 let (plan, app_notes) = (&view.0, &view.1);
                 let steps: Vec<String> = plan.steps.iter().map(ToString::to_string).collect();
-                let notes: Vec<String> = library_notes(plan.notes()).chain(app_notes.iter().cloned()).map(|note| note.text(w)).collect();
+                let notes: Vec<String> = library_notes(plan.notes())
+                    .chain(app_notes.iter().cloned())
+                    .map(|note| note.text(w))
+                    .collect();
                 let nothing = plan.steps.is_empty();
                 let view = view.clone();
-                column().gap(px(14.))
+                column()
+                    .gap(px(14.))
                     .child(title(w.remove.title))
                     .child(div().text_color(rgb(INK_2)).child(w.remove.intro))
-                    .child(if nothing { note(w.remove.nothing_left).into_any_element() } else { plan_list(w.remove.list_heading, steps).into_any_element() })
+                    .child(if nothing {
+                        note(w.remove.nothing_left).into_any_element()
+                    } else {
+                        plan_list(w.remove.list_heading, steps).into_any_element()
+                    })
                     .children(notes.into_iter().map(note))
-                    .child(actions()
-                        .child(Button::new("cancel-uninstall").label(w.remove.cancel).disabled(self.busy).on_click(cx.listener(|this, _, _, cx| this.run(Operation::Status, cx))))
-                        .child(Button::new("uninstall-everything").label(w.remove.run).danger().disabled(self.busy || nothing)
-                            .on_click(cx.listener(move |this, _, _, cx| this.run(Operation::Uninstall(view.clone()), cx)))))
+                    .child(
+                        actions()
+                            .child(
+                                Button::new("cancel-uninstall")
+                                    .label(w.remove.cancel)
+                                    .disabled(self.busy)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.run(Operation::Status, cx)
+                                    })),
+                            )
+                            .child(
+                                Button::new("uninstall-everything")
+                                    .label(w.remove.run)
+                                    .danger()
+                                    .disabled(self.busy || nothing)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.run(Operation::Uninstall(view.clone()), cx)
+                                    })),
+                            ),
+                    )
             }
-            Screen::UninstallLost(error) => column().gap(px(14.))
+            Screen::UninstallLost(error) => column()
+                .gap(px(14.))
                 .child(title(w.remove.lost_title))
-                .child(div().text_color(rgb(INK_2)).child((w.remove.lost_body)(&error)))
-                .child(actions()
-                    .child(Button::new("cancel-uninstall").label(w.remove.cancel).disabled(self.busy).on_click(cx.listener(|this, _, _, cx| this.run(Operation::Status, cx))))
-                    .child(self.action("uninstall-again", w.remove.new_list, |_, _| Operation::UninstallPreview, cx))),
-            Screen::Removed(removed) => column().gap(px(14.))
+                .child(
+                    div()
+                        .text_color(rgb(INK_2))
+                        .child((w.remove.lost_body)(&error)),
+                )
+                .child(
+                    actions()
+                        .child(
+                            Button::new("cancel-uninstall")
+                                .label(w.remove.cancel)
+                                .disabled(self.busy)
+                                .on_click(
+                                    cx.listener(|this, _, _, cx| this.run(Operation::Status, cx)),
+                                ),
+                        )
+                        .child(self.action(
+                            "uninstall-again",
+                            w.remove.new_list,
+                            |_, _| Operation::UninstallPreview,
+                            cx,
+                        )),
+                ),
+            Screen::Removed(removed) => column()
+                .gap(px(14.))
                 .child(title(removed_title(&removed, w)))
                 .child(plan_list(w.remove.done_heading, removed.done))
-                .when(!removed.left.is_empty(), |view| view.child(plan_list(w.remove.left_heading, removed.left)))
+                .when(!removed.left.is_empty(), |view| {
+                    view.child(plan_list(w.remove.left_heading, removed.left))
+                })
                 .children(removed.notes.iter().map(|removal| note(removal.text(w))))
-                .child(actions().child(Button::new("close").label(w.remove.close).on_click(cx.listener(|_, _, _, cx| cx.quit())))),
-            Screen::Approve(approved) => column().gap(px(14.))
+                .child(
+                    actions().child(
+                        Button::new("close")
+                            .label(w.remove.close)
+                            .on_click(cx.listener(|_, _, _, cx| cx.quit())),
+                    ),
+                ),
+            Screen::Approve(approved) => column()
+                .gap(px(14.))
                 .child(title(w.setup.approve_title))
                 .child(div().text_color(rgb(INK_2)).child(w.setup.approve_body))
                 .child(plan_list(w.setup.approve_heading, approved.steps.clone()))
-                .child(actions()
-                    .child(self.button("approve-later", w.setup.approve_later, |_, _| Operation::Status, false, cx))
-                    // The button sends the list that this screen shows, not a plain yes: the join
-                    // does it only while the device would still do the same.
-                    .child(self.action("approve-rest", w.setup.approve_run, move |_, _| Operation::Join(String::new(), None, Some(approved.clone())), cx))),
+                .child(
+                    actions()
+                        .child(self.button(
+                            "approve-later",
+                            w.setup.approve_later,
+                            |_, _| Operation::Status,
+                            false,
+                            cx,
+                        ))
+                        // The button sends the list that this screen shows, not a plain yes: the join
+                        // does it only while the device would still do the same.
+                        .child(self.action(
+                            "approve-rest",
+                            w.setup.approve_run,
+                            move |_, _| {
+                                Operation::Join(String::new(), None, Some(approved.clone()))
+                            },
+                            cx,
+                        )),
+                ),
             Screen::Changed(changes) => {
                 let mut list = table();
                 for change in &changes.changes {
                     let before = change.before.clone().unwrap_or_default();
-                    list = list.child(row(change.id.clone(), div().flex().gap_2()
-                        .child(duration_text(w, change.after.as_deref().unwrap_or("removed")))
-                        .child(div().text_color(rgb(MUTED)).child(if before.is_empty() { "new".to_owned() } else { format!("was {}", duration_text(w, &before)) }))));
+                    list = list.child(row(
+                        change.id.clone(),
+                        div()
+                            .flex()
+                            .gap_2()
+                            .child(duration_text(
+                                w,
+                                change.after.as_deref().unwrap_or(w.status.removed_item),
+                            ))
+                            .child(div().text_color(rgb(MUTED)).child(if before.is_empty() {
+                                w.status.new_item.to_owned()
+                            } else {
+                                (w.status.was_item)(&duration_text(w, &before))
+                            })),
+                    ));
                 }
-                column().child(verdict(Tone::Info, "Your company changed what is checked", "Review and sign the new list to keep sending results."))
+                column()
+                    .child(verdict(
+                        Tone::Info,
+                        w.status.changed_title,
+                        w.status.changed_body,
+                    ))
                     .child(list)
-                    .when(changes.schedule_widened, |view| view.child(note("Signing turns automatic sending off until you turn it on again, because the schedule widened.")))
-                    .child(actions().child(self.button("later", "Later", |_, _| Operation::Status, false, cx)).child(self.action("accept", "Review and sign", |_, _| Operation::Accept, cx)))
+                    .when(changes.schedule_widened, |view| {
+                        view.child(note(w.status.widened_note))
+                    })
+                    .child(
+                        actions()
+                            .child(self.button(
+                                "later",
+                                w.status.later,
+                                |_, _| Operation::Status,
+                                false,
+                                cx,
+                            ))
+                            .child(self.action(
+                                "accept",
+                                w.status.review_and_sign,
+                                |_, _| Operation::Accept,
+                                cx,
+                            )),
+                    )
             }
         }
     }
@@ -1284,10 +1816,11 @@ impl AppView {
 
 /// The reasons the company gave for not accepting the last check: a headline, then one row per
 /// reason with its measured value, its requirement, and its grace.
-fn rejection_panel(check: &ClaimReport) -> Div {
-    let sent = runner::text::readable_local(&runner::words::EN, &check.sent_at);
+fn rejection_panel(w: &Words, check: &ClaimReport) -> Div {
+    let sent = runner::text::readable_local(w, &check.sent_at);
     let rows = check.reasons.iter().map(|reason| {
         let row = runner::rejection::reason_row(
+            w,
             reason,
             open_pact_core::timestamp::parse_rfc3339(&check.sent_at),
             runner::zone::to_local,
@@ -1336,7 +1869,7 @@ fn rejection_panel(check: &ClaimReport) -> Div {
             )
             .when_some(row.grace, |line, grace| {
                 let now = time::OffsetDateTime::now_utc();
-                line.child(pill(grace.text(now), grace.tone(now)).flex_none())
+                line.child(pill(grace.text(w, now), grace.tone(now)).flex_none())
             })
     });
     div()
@@ -1364,22 +1897,22 @@ fn rejection_panel(check: &ClaimReport) -> Div {
                             div()
                                 .text_size(px(16.))
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .child("The company did not accept the last check"),
+                                .child(w.status.rejected_title),
                         )
                         .child(note(if check.reasons.is_empty() {
-                            format!("Sent {sent}. The company gave no reason. Tell IT.")
+                            (w.status.rejected_no_reason)(&sent)
                         } else {
-                            format!("Sent {sent}. Fix these, then press Check now.")
+                            (w.status.rejected_fix)(&sent)
                         })),
                 ),
         )
         .children(rows)
 }
 
-fn step_view(event: &JoinStep) -> Div {
+fn step_view(w: &Words, event: &JoinStep) -> Div {
     let done = event.state == StepState::Done;
     let text = event.title.clone();
-    let detail = step_detail(event.detail.as_ref());
+    let detail = step_detail(w, event.detail.as_ref());
     let icon = if done {
         div()
             .size(px(18.))
@@ -1436,6 +1969,18 @@ fn plan_list(heading: &str, lines: Vec<String>) -> Div {
                         .child(text),
                 )
         }))
+}
+
+/// The gateway's answer to a check in the words of the language. An answer the app does not know
+/// stays as the gateway sent it.
+fn response_word(w: &Words, response: &str) -> String {
+    match response {
+        "accepted" => w.status.accepted_result,
+        "denied" => w.status.denied_result,
+        "warnings" => w.status.warnings_result,
+        other => other,
+    }
+    .to_owned()
 }
 
 fn schedule_text(schedule: &Schedule) -> String {
@@ -1896,6 +2441,10 @@ fn snapshots(output: PathBuf) {
             "client-6-changed",
             Screen::Changed(Arc::new(samples::changes())),
         ),
+        ("client-4-action-cs", Screen::Status(Arc::new(status()))),
+        ("client-5-good-cs", Screen::Status(Arc::new(samples::report_good()))),
+        ("client-8-denied-cs", Screen::Status(Arc::new(status()))),
+        ("client-9-actions-cs", Screen::Status(Arc::new(samples::report_needs_action()))),
         ("client-7-revoked", Screen::Status(Arc::new(revoked()))),
         ("client-7-revoked-cs", Screen::Status(Arc::new(revoked()))),
         ("client-8-denied", Screen::Status(Arc::new(status()))),
@@ -2004,7 +2553,7 @@ fn snapshots(output: PathBuf) {
         ),
     ] {
         let (width, height) = match name {
-            "client-9-actions" | "client-a-vpn-only" => (1100., 980.),
+            "client-9-actions" | "client-9-actions-cs" | "client-a-vpn-only" => (1100., 980.),
             "client-2-review" | "client-2-review-cs" => (520., 1240.),
             _ if name.starts_with("client-g") => (520., 1240.),
             _ if name.ends_with("-1512") => (1512., 982.),
