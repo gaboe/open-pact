@@ -191,7 +191,7 @@ pub struct IssueView {
 /// device now.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DeviceRows {
-    /// "Now on this device: <value> (checked <time>)"
+    /// "Now on this computer: <value> (checked <time>)"
     pub now: String,
     /// "Required: <requirement>"
     pub required: String,
@@ -605,9 +605,10 @@ pub fn change_value(w: &Words, id: &str, state: &str) -> String {
 /// 7 days". A control with another requirement on some systems names them: "on: on macOS; not
 /// required on Windows".
 fn control_state_text(w: &Words, id: &str, state: &str) -> Option<String> {
-    let (rule, _check) = state.rsplit_once("; check ")?;
+    let (rule, check) = state.rsplit_once("; check ")?;
     let (clauses, tail) = rule.rsplit_once(" (grace ")?;
-    let grace = tail.split_once(", reports ")?.0;
+    let (grace, output) = tail.split_once(", reports ")?;
+    let output = output.strip_suffix(')')?;
     let clauses: Vec<(String, &str)> = clauses
         .split("; ")
         .map(|clause| {
@@ -641,7 +642,45 @@ fn control_state_text(w: &Words, id: &str, state: &str) -> Option<String> {
             .join("; "),
     };
     let fix = (w.check.time_to_fix)(&crate::text::duration_text(w, grace));
-    Some(format!("{said}, {fix}"))
+    let reports = (w.check.reports)(&output_text(w, output));
+    Some(format!(
+        "{said}, {fix}, {reports}, {}",
+        check_text(w, id, check)
+    ))
+}
+
+/// What a control reports: the list of values the manifest allows. A number range and a time read
+/// in words; a list of values stays as written.
+fn output_text(w: &Words, output: &str) -> String {
+    if let Some(rest) = output.strip_prefix("integer ") {
+        let (range, more) = rest
+            .split_once(", ")
+            .map_or((rest, None), |(r, m)| (r, Some(m)));
+        if let Some((min, max)) = range.split_once("..=") {
+            let number = (w.check.whole_number)(min, max);
+            return more.map_or(number.clone(), |more| format!("{number}, {more}"));
+        }
+    }
+    match output.strip_prefix("RFC 3339 UTC") {
+        Some(rest) => format!("{}{rest}", w.check.utc_time),
+        None => output.to_owned(),
+    }
+}
+
+/// The check of a control, as "check builtin:firewall@2": its version, and its name when it is not
+/// the built-in check of the control.
+fn check_text(w: &Words, id: &str, check: &str) -> String {
+    match check.rsplit_once('@') {
+        Some((name, version)) if name.strip_prefix("builtin:") == Some(id) => {
+            (w.check.check_version)(version)
+        }
+        Some((name, version)) => format!(
+            "{}, {}",
+            (w.check.check_name)(name),
+            (w.check.check_version)(version)
+        ),
+        None => (w.check.check_name)(check),
+    }
 }
 
 /// The title, value and verdict of one control of a claim. A control the manifest does not require
@@ -1154,14 +1193,17 @@ mod tests {
             views[2].title,
             "Automatické kontroly jsou zapnuté, ale na tomto počítači nejsou nastavené."
         );
-        assert_eq!(views[2].fix.as_deref(), Some("Stiskněte Nastavit."));
+        assert_eq!(
+            views[2].fix.as_deref(),
+            Some("Nainstalujte úlohu na pozadí podle plánu firmy.")
+        );
         assert_eq!(
             views[2].note.as_deref(),
             Some("Před další automatickou kontrolou.")
         );
         assert_eq!(
             views[3].title,
-            "Odpověď firmy na poslední kontrolu nedorazila."
+            "Odpověď firmy na poslední kontrolu došla, ale aplikace ji nemohla potvrdit."
         );
         // The English words say the text of the library in plain words.
         let english = issue_view(
@@ -1175,7 +1217,10 @@ mod tests {
             english.title,
             "Automatic checks are on, but they are not set up on this computer."
         );
-        assert_eq!(english.fix.as_deref(), Some("Press Set up."));
+        assert_eq!(
+            english.fix.as_deref(),
+            Some("Install the background task for your company's schedule.")
+        );
         assert_eq!(
             english.note.as_deref(),
             Some("Before the next automatic check.")
@@ -1550,10 +1595,10 @@ mod tests {
         let issue = refused("password_min_length = 4, >= 10 required");
         let view = view_on(&EN, &issue, &device);
         let rows = view.rows.expect("the claim holds a value");
-        assert_eq!(view.title, "Password length");
+        assert_eq!(view.title, "Minimum password length");
         assert_eq!(
             rows.now,
-            "Now on this device: 4 characters (checked 16 Nov, 11:00)"
+            "Now on this computer: 4 characters (checked 16 Nov, 11:00)"
         );
         assert_eq!(rows.required, "Required: at least 10 characters needed");
         assert_eq!(
@@ -1573,7 +1618,7 @@ mod tests {
         assert!(
             czech
                 .now
-                .starts_with("Teď na zařízení: 4 znaky (zkontrolováno ")
+                .starts_with("Teď na počítači: 4 znaky (zkontrolováno ")
         );
     }
 
@@ -1589,7 +1634,7 @@ mod tests {
         let issue = refused("antimalware_signature_age_days = 6, <= 3 required");
         let rows = view_on(&EN, &issue, &device).rows.expect("rows");
         assert_eq!(rows.required, "Required: at most 3 days allowed");
-        assert!(rows.now.starts_with("Now on this device: 6 days old"));
+        assert!(rows.now.starts_with("Now on this computer: 6 days old"));
         let rows = view_on(&CS, &issue, &device).rows.expect("rows");
         assert_eq!(rows.required, "Firma vyžaduje: nejvýše 3 dny");
     }
@@ -1610,7 +1655,7 @@ mod tests {
         assert!(rows.fixed);
         assert_eq!(
             rows.now,
-            "Now on this device: 12 characters (checked 16 Nov, 15:30)"
+            "Now on this computer: 12 characters (checked 16 Nov, 15:30)"
         );
         assert_eq!(
             rows.company.as_deref(),
@@ -1661,7 +1706,7 @@ mod tests {
         );
         let rows = view.rows.expect("rows");
         assert!(!rows.fixed);
-        assert!(rows.now.starts_with("Now on this device: 6 characters"));
+        assert!(rows.now.starts_with("Now on this computer: 6 characters"));
         assert_eq!(view.action, None);
     }
 
@@ -1733,7 +1778,7 @@ mod tests {
         );
         let rows = view.rows.expect("the check holds a newer value");
         assert!(rows.fixed);
-        assert!(rows.now.starts_with("Now on this device: 12 characters"));
+        assert!(rows.now.starts_with("Now on this computer: 12 characters"));
         assert_eq!(view.action, Some(IssueAction::CheckNow));
     }
 
@@ -1747,7 +1792,7 @@ mod tests {
         };
         let view = view_on(&EN, &missing("password_min_length"), &device);
         let rows = view.rows.expect("the check holds a newer value");
-        assert!(rows.now.starts_with("Now on this device: 12 characters"));
+        assert!(rows.now.starts_with("Now on this computer: 12 characters"));
         assert!(!rows.fixed, "the requirement is not in the message");
     }
 
@@ -1875,7 +1920,7 @@ mod tests {
         let rows = view_on(&EN, &issue, &device).rows.expect("rows");
         assert_eq!(
             rows.now,
-            "Now on this device: Locks after more than 15 min (checked 16 Nov, 15:30)"
+            "Now on this computer: Locks after more than 15 min (checked 16 Nov, 15:30)"
         );
         // Both buckets that end at 15 minutes read as one range.
         assert_eq!(rows.required, "Required: Locks within 15 min");
@@ -2178,7 +2223,7 @@ mod tests {
         let czech = headline_fixed(&status, &CS, fixed).detail;
         assert!(
             czech.ends_with(
-                "Opravte položky bez označení Opraveno a pak stiskněte Zkontrolovat nyní."
+                "Opravte položky bez označení Opraveno a pak stiskněte Zkontrolovat teď."
             ),
             "{czech}"
         );
@@ -2258,7 +2303,7 @@ mod tests {
                 "password_min_length",
                 &state("must be >= 12 on macos, windows, linux")
             ),
-            "at least 12 characters needed, time to fix 7 days"
+            "at least 12 characters needed, time to fix 7 days, reports value, check password_min_length"
         );
         assert_eq!(
             change_value(
@@ -2266,7 +2311,7 @@ mod tests {
                 "password_min_length",
                 &state("must be >= 12 on macos, windows, linux")
             ),
-            "alespoň 12 znaků, lhůta na opravu 7 dní"
+            "alespoň 12 znaků, lhůta na opravu 7 dní, hlásí value, kontrola password_min_length"
         );
         assert_eq!(
             change_value(
@@ -2274,9 +2319,60 @@ mod tests {
                 "screen_lock",
                 "must be le_5min on macos, windows; not required on linux (grace 3d, reports value); check screen_lock"
             ),
-            "locks within 5 min on macOS, Windows; not required on Linux, time to fix 3 days"
+            "locks within 5 min on macOS, Windows; not required on Linux, time to fix 3 days, reports value, check screen_lock"
+        );
+        // A widened output and a new check version are changes that need consent: they show.
+        let firewall = |output: &str, check: &str| {
+            format!(
+                "must be on on macos, windows, linux (grace 1d, reports {output}); check {check}"
+            )
+        };
+        let before = change_value(
+            &EN,
+            "firewall",
+            &firewall("on, off, unknown", "builtin:firewall@1"),
+        );
+        let widened = change_value(
+            &EN,
+            "firewall",
+            &firewall("on, off, partial, unknown", "builtin:firewall@1"),
+        );
+        let newer = change_value(
+            &EN,
+            "firewall",
+            &firewall("on, off, unknown", "builtin:firewall@2"),
+        );
+        assert_ne!(before, widened);
+        assert!(
+            widened.contains("reports on, off, partial, unknown"),
+            "{widened}"
+        );
+        assert_ne!(before, newer);
+        assert!(before.ends_with("check version 1"), "{before}");
+        assert!(newer.ends_with("check version 2"), "{newer}");
+        let czech = change_value(
+            &CS,
+            "firewall",
+            &firewall("on, off, unknown", "builtin:firewall@2"),
+        );
+        assert!(czech.ends_with("verze kontroly 2"), "{czech}");
+        assert!(
+            change_value(&EN, "os_patch_age_days", "must be <= 14 on macos (grace 1d, reports integer 0..=3650, unknown); check builtin:os_patch_age_days@1")
+                .contains("reports whole number 0 to 3650, unknown"),
         );
         assert_eq!(change_value(&EN, "claim_max_age", "12h"), "12 h");
+        // A schedule whose only change is the address of the VPN shows both addresses.
+        let vpn = |address: &str| {
+            format!(
+                "only while vpn.example.test answers at {address}, every 55 minutes, and at once when a result gets worse or a failing control passes again"
+            )
+        };
+        for words in [&EN, &CS] {
+            let old = change_value(words, "schedule", &vpn("10.0.0.1:443"));
+            let new = change_value(words, "schedule", &vpn("10.0.0.2:443"));
+            assert_ne!(old, new);
+            assert!(old.contains("10.0.0.1:443") && new.contains("10.0.0.2:443"));
+        }
         assert_eq!(
             change_value(&EN, "disclosed_metadata", "manifest_hash, nonce"),
             "rule version, one-time code"

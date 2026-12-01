@@ -3609,11 +3609,11 @@ mod tests {
         .expect("a fictional schedule");
         assert_eq!(
             schedule_text(&CS, &schedule),
-            "Každých 55 minut, dokud jste ve firemní VPN, a ihned, když se něco změní."
+            "Každých 55 minut, dokud jste ve firemní VPN (vpn.example.test na 192.0.2.1:443), a ihned, když se výsledek zhorší nebo když pravidlo, které nevyhovovalo, znovu vyhovuje."
         );
         assert_eq!(
             schedule_text(&EN, &schedule),
-            "Every 55 min while you are on the company VPN, and at once when something changes."
+            "Every 55 min while you are on the company VPN (vpn.example.test at 192.0.2.1:443), and at once when a result gets worse or a failing rule passes again."
         );
     }
 
@@ -3624,11 +3624,11 @@ mod tests {
         let sample = samples::report(open_pact_client::status::Verdict::ActionNeeded, 2);
         assert_eq!(
             policy_text(&CS, &sample.schedule.policy),
-            "každých 55 minut, dokud jste ve firemní VPN, a ihned, když se něco změní"
+            "každých 55 minut, dokud jste ve firemní VPN (vpn.example.test na 192.0.2.1:443), a ihned, když se výsledek zhorší nebo když pravidlo, které nevyhovovalo, znovu vyhovuje"
         );
         assert_eq!(
             policy_text(&EN, &sample.schedule.policy),
-            "every 55 min while you are on the company VPN, and at once when something changes"
+            "every 55 min while you are on the company VPN (vpn.example.test at 192.0.2.1:443), and at once when a result gets worse or a failing rule passes again"
         );
     }
 }

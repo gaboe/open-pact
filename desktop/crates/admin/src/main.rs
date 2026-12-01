@@ -2,6 +2,7 @@
 
 mod form;
 mod results;
+mod words;
 
 use form::FormState;
 use gpui::{prelude::*, *};
@@ -1679,11 +1680,11 @@ impl Render for AppView {
             .text_color(rgb(INK))
             .text_size(px(15.))
             .children(update_banner(
-                &runner::words::EN,
+                &words::ADMIN,
                 &self.update,
                 cx.listener(|this, _, _, cx| {
                     let runner = this.admin.runner.clone();
-                    start_update(&mut this.update, cx, runner, &runner::words::EN, |view| {
+                    start_update(&mut this.update, cx, runner, &words::ADMIN, |view| {
                         &mut view.update
                     });
                 }),
@@ -1703,7 +1704,7 @@ impl Render for AppView {
                 ),
             )
             .child(terminal_drawer(
-                &runner::words::EN,
+                &words::ADMIN,
                 self.terminal,
                 &self.admin.runner,
                 cx.listener(|this, _, _, cx| {
@@ -1751,7 +1752,7 @@ fn main() {
                 let mut app = AppView::new(settings.clone().unwrap_or_default(), window, cx);
                 app.load_contexts(window, cx);
                 let runner = app.admin.runner.clone();
-                watch_updates(cx, runner, &runner::words::EN, |view: &mut AppView| {
+                watch_updates(cx, runner, &words::ADMIN, |view: &mut AppView| {
                     &mut view.update
                 });
                 match settings {

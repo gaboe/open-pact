@@ -262,7 +262,7 @@ pub const WORDS: Words = Words {
             format!("Sent {sent}. Fix the items below, then press Check now.")
         },
         changed_title: "Your company changed its rules",
-        changed_body: "Review the new rules and agree to them to keep your VPN access.",
+        changed_body: "Review the new rules. Agreeing records that you accept them.",
         change_names: &[
             ("disclosed_metadata", "What each check sends"),
             ("claim_retention", "How long results are kept"),
@@ -285,7 +285,7 @@ pub const WORDS: Words = Words {
         new_item: "new",
         was_item: |old: &str| format!("was {old}"),
         removed_item: "removed",
-        widened_note: "Agreeing turns automatic checks off, because the new rules check more often or in more places. Turn them on again on the main screen.",
+        widened_note: "Agreeing turns automatic checks off, because the new rules change where or how often the app checks. Turn them on again on the main screen.",
         later: "Later",
         review_and_sign: "Review and agree",
         accepted_result: "accepted",
@@ -296,7 +296,7 @@ pub const WORDS: Words = Words {
         last_denied: |at: &str| format!("Your company refused access on {at}."),
         last_accepted: |at: &str| format!("Your company accepted the last check on {at}."),
         last_other: |at: &str, other: &str| format!("Last result {at}: {other}."),
-        no_result_yet: "This computer has not sent a result yet.",
+        no_result_yet: "Nothing sent is recorded on this computer yet.",
         all_good: "All good",
         action_needed: "Action needed",
         not_on_vpn: "Not connected to the company VPN",
@@ -316,7 +316,7 @@ pub const WORDS: Words = Words {
         access_ended: |when: &str| format!("VPN access stopped {when}"),
         refused_by_gateway: |when: &str| format!("Your company refused this on {when}"),
         now_on_device: |value: &str, checked: &str| {
-            format!("Now on this device: {value} (checked {checked})")
+            format!("Now on this computer: {value} (checked {checked})")
         },
         required_row: |required: &str| format!("Required: {required}"),
         company_rejected: |when: &str| format!("Company check: rejected {when}"),
@@ -348,7 +348,7 @@ pub const WORDS: Words = Words {
             ("os_supported", "Supported system version"),
             ("os_patch_age_days", "System updates"),
             ("password_set", "Password"),
-            ("password_min_length", "Password length"),
+            ("password_min_length", "Minimum password length"),
             ("auto_login", "Automatic login"),
             ("secure_boot", "Secure boot"),
             ("antimalware_active", "Antivirus"),
@@ -434,6 +434,11 @@ pub const WORDS: Words = Words {
         not_required: "not required",
         on_systems: |systems: &str| format!("on {systems}"),
         time_to_fix: |span: &str| format!("time to fix {span}"),
+        reports: |values: &str| format!("reports {values}"),
+        whole_number: |min: &str, max: &str| format!("whole number {min} to {max}"),
+        utc_time: "UTC time",
+        check_version: |version: &str| format!("check version {version}"),
+        check_name: |name: &str| format!("check {name}"),
         names: &[
             ("Active threats", "Active threats"),
             ("Antimalware active", "Antivirus on"),
@@ -551,7 +556,7 @@ pub const WORDS: Words = Words {
 };
 
 /// The words that end a schedule sentence.
-const AT_ONCE: &str = "and at once when something changes";
+const AT_ONCE: &str = "and at once when a result gets worse or a failing rule passes again";
 
 /// "every hour", "every 2 h", "every 55 min": how often, from the minutes.
 fn every(minutes: u32) -> String {
@@ -576,7 +581,7 @@ fn clause(clause: &Clause) -> String {
             check_minutes,
             send_minutes,
         } => format!(
-            "on the company VPN ({}) it checks {}, sends at once when you connect or when something changes, and at least {}",
+            "on the company VPN ({}) it checks {}, sends at once when you connect, when a result gets worse or when a failing rule passes again, and at least {}",
             probe(place),
             every(*check_minutes),
             every(*send_minutes)
@@ -589,11 +594,12 @@ fn clause(clause: &Clause) -> String {
 fn policy(policy: &Policy) -> String {
     match policy {
         Policy::Flat {
-            probe: Some(_),
+            probe: Some(place),
             minutes,
         } => format!(
-            "{} while you are on the company VPN, {AT_ONCE}",
-            every(*minutes)
+            "{} while you are on the company VPN ({}), {AT_ONCE}",
+            every(*minutes),
+            probe(place)
         ),
         Policy::Flat {
             probe: None,
@@ -612,7 +618,7 @@ const LIBRARY: &[(&str, &str)] = &[
     ),
     (
         "Create the device key in the Secure Enclave ({} names it). A Mac without one gets a key file instead.",
-        "Create a key for this computer in the Mac's security chip ({}).",
+        "Create a key for this computer in the Mac's security chip ({}). A Mac without one gets a key file instead.",
     ),
     (
         "Create the device key in the TPM ({} names it).",
@@ -679,7 +685,10 @@ const LIBRARY: &[(&str, &str)] = &[
         "Waiting for the automatic check",
     ),
     ("manifest_hash", "rule version"),
-    ("device_pseudonym", "a computer ID that does not name you"),
+    (
+        "device_pseudonym",
+        "a pseudonymous computer ID that your company can link to this computer's record",
+    ),
     ("device_key", "computer key"),
     ("nonce", "one-time code"),
     ("client_version", "app version"),
@@ -742,11 +751,11 @@ const LIBRARY: &[(&str, &str)] = &[
     ),
     (
         "No claim response is recorded yet.",
-        "Your company has not answered a check yet.",
+        "No answer from your company is recorded yet.",
     ),
     (
         "The last claim response is unconfirmed.",
-        "Your company's answer to the last check did not arrive.",
+        "Your company's answer to the last check came, but the app could not confirm it.",
     ),
     (
         "The gateway denied the last claim without a reason.",
@@ -845,7 +854,7 @@ const LIBRARY: &[(&str, &str)] = &[
     ),
     (
         "Refresh with a new check. Keep the log if the failure repeats.",
-        "Press Check now. If this happens again, tell IT.",
+        "Press Check now. If this happens again, do not delete the record. Tell IT.",
     ),
     (
         "Tell IT and retry the check.",
@@ -859,7 +868,10 @@ const LIBRARY: &[(&str, &str)] = &[
         "From an elevated prompt, install the job for the signed schedule.",
         "Press Set up (needs administrator).",
     ),
-    ("Install the job for the signed schedule.", "Press Set up."),
+    (
+        "Install the job for the signed schedule.",
+        "Install the background task for your company's schedule.",
+    ),
     (
         "Fix the reported item. Tell IT if the cause is unclear.",
         "Fix this item. If you do not know how, tell IT.",
@@ -980,7 +992,7 @@ const LIBRARY: &[(&str, &str)] = &[
     ),
     (
         "The gateway company key differs from the pinned key.",
-        "Your company's identity changed since you joined. Do not continue. Tell IT.",
+        "Your company's key differs from the one saved when you registered. Do not continue. Tell IT.",
     ),
     (
         "The gateway manifest signature did not verify.",
@@ -1160,7 +1172,7 @@ const LIBRARY: &[(&str, &str)] = &[
     ),
     (
         "Enable successful Audit Process Creation and Include command line in process creation events in Group Policy.",
-        "Ask IT to turn on process auditing.",
+        "Ask IT to turn on process auditing and to record the command line in process creation events.",
     ),
     (
         "Enable Turn on PowerShell Script Block Logging in Group Policy > Windows Components > Windows PowerShell.",

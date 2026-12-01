@@ -213,14 +213,14 @@ pub const WORDS: Words = Words {
         },
     },
     setup: SetupWords {
-        plan_heading: "Po stisknutí Souhlasit a zaregistrovat aplikace:",
+        plan_heading: "Po stisknutí Souhlasit a zaregistrovat aplikace provede tyto kroky:",
         schedule_note: |policy: &str| {
             format!("{policy} Automatické kontroly můžete později vypnout na hlavní obrazovce.")
         },
         no_schedule: "Firma nezapnula automatické kontroly. Výsledek odešlete tlačítkem Zkontrolovat teď.",
         approve_title: "Dokončete nastavení tohoto počítače",
         approve_body: "IT tento počítač schválilo. Několik kroků nastavení ještě potřebuje váš souhlas. Zatím se nic neprovedlo.",
-        approve_heading: "Aplikace:",
+        approve_heading: "Aplikace provede tyto kroky:",
         approve_later: "Teď ne",
         approve_run: "Provést tyto kroky",
     },
@@ -289,7 +289,7 @@ pub const WORDS: Words = Words {
             format!("Odesláno {sent}. Opravte položky níže a potom stiskněte Zkontrolovat teď.")
         },
         changed_title: "Firma změnila svá pravidla",
-        changed_body: "Projděte si nová pravidla a odsouhlaste je, abyste si zachovali přístup k VPN.",
+        changed_body: "Projděte si nová pravidla. Souhlasem zaznamenáte, že je přijímáte.",
         change_names: &[
             ("disclosed_metadata", "Co kontrola odesílá"),
             ("claim_retention", "Jak dlouho se výsledky uchovávají"),
@@ -312,7 +312,7 @@ pub const WORDS: Words = Words {
         new_item: "nové",
         was_item: |old: &str| format!("bylo {old}"),
         removed_item: "odebráno",
-        widened_note: "Souhlasem se automatické kontroly vypnou, protože nová pravidla kontrolují častěji nebo na více místech. Znovu je zapněte na hlavní obrazovce.",
+        widened_note: "Souhlasem se automatické kontroly vypnou, protože nová pravidla mění, kde nebo jak často aplikace kontroluje. Znovu je zapněte na hlavní obrazovce.",
         later: "Později",
         review_and_sign: "Zkontrolovat a souhlasit",
         accepted_result: "přijato",
@@ -323,15 +323,15 @@ pub const WORDS: Words = Words {
         last_denied: |at: &str| format!("Firma {at} odmítla přístup."),
         last_accepted: |at: &str| format!("Firma {at} přijala poslední kontrolu."),
         last_other: |at: &str, other: &str| format!("Poslední výsledek {at}: {other}."),
-        no_result_yet: "Tento počítač zatím neodeslal žádný výsledek.",
+        no_result_yet: "Na tomto počítači zatím není zaznamenáno žádné odeslání.",
         all_good: "Vše v pořádku",
         action_needed: "Je potřeba něco udělat",
         not_on_vpn: "Nejste připojeni k firemní VPN",
         fix_one: "Opravte 1 věc",
         fix_many: |count: i64| format!("Opravte {count} {}", plural(count, "věc", "věci", "věcí")),
-        fix_below: "Opravte položky níže a potom stiskněte Zkontrolovat nyní.",
-        fix_below_one: "Opravte položku níže a potom stiskněte Zkontrolovat nyní.",
-        fix_below_unfixed: "Opravte položky bez označení Opraveno a pak stiskněte Zkontrolovat nyní.",
+        fix_below: "Opravte položky níže a potom stiskněte Zkontrolovat teď.",
+        fix_below_one: "Opravte položku níže a potom stiskněte Zkontrolovat teď.",
+        fix_below_unfixed: "Opravte položky bez označení Opraveno a pak stiskněte Zkontrolovat teď.",
         connect_vpn: "Připojte se k firemní VPN, aby se další kontrola dostala k firmě.",
         tell_it_now: "Ihned informujte IT",
         keep_checkpoint: "Něco na tomto počítači neodpovídá záznamům firmy. Nic nemažte ani nepřeinstalovávejte. Ihned informujte IT.",
@@ -343,7 +343,7 @@ pub const WORDS: Words = Words {
         access_ended: |when: &str| format!("Přístup k VPN skončil {when}"),
         refused_by_gateway: |when: &str| format!("Firma to odmítla {when}"),
         now_on_device: |value: &str, checked: &str| {
-            format!("Teď na zařízení: {value} (zkontrolováno {checked})")
+            format!("Teď na počítači: {value} (zkontrolováno {checked})")
         },
         required_row: |required: &str| format!("Firma vyžaduje: {required}"),
         company_rejected: |when: &str| format!("Kontrola firmy: odmítnuto {when}"),
@@ -378,7 +378,7 @@ pub const WORDS: Words = Words {
             ("os_supported", "Podporovaná verze systému"),
             ("os_patch_age_days", "Aktualizace systému"),
             ("password_set", "Heslo"),
-            ("password_min_length", "Délka hesla"),
+            ("password_min_length", "Minimální délka hesla"),
             ("auto_login", "Automatické přihlášení"),
             ("secure_boot", "Bezpečné spouštění (Secure Boot)"),
             ("antimalware_active", "Antivirus"),
@@ -457,6 +457,11 @@ pub const WORDS: Words = Words {
         not_required: "nevyžaduje se",
         on_systems: |systems: &str| format!("na {systems}"),
         time_to_fix: |span: &str| format!("lhůta na opravu {span}"),
+        reports: |values: &str| format!("hlásí {values}"),
+        whole_number: |min: &str, max: &str| format!("celé číslo od {min} do {max}"),
+        utc_time: "čas v UTC",
+        check_version: |version: &str| format!("verze kontroly {version}"),
+        check_name: |name: &str| format!("kontrola {name}"),
         names: &[
             ("Disk encryption", "Šifrování disku"),
             ("Firewall", "Brána firewall"),
@@ -717,7 +722,8 @@ pub const WORDS: Words = Words {
 
 /// The words that end a schedule: a result that gets worse, or a failing control that passes again,
 /// sends at once.
-const AT_ONCE: &str = "a ihned, když se něco změní";
+const AT_ONCE: &str =
+    "a ihned, když se výsledek zhorší nebo když pravidlo, které nevyhovovalo, znovu vyhovuje";
 
 /// "každou hodinu", "každé 2 hodiny", "každých 55 minut": how often, from the minutes.
 fn every(minutes: u32) -> String {
@@ -747,7 +753,7 @@ fn clause(clause: &Clause) -> String {
             check_minutes,
             send_minutes,
         } => format!(
-            "ve firemní VPN ({}) kontroluje {}, odesílá ihned po připojení nebo když se něco změní, a nejméně {}",
+            "ve firemní VPN ({}) kontroluje {}, odesílá ihned po připojení, když se výsledek zhorší nebo když pravidlo, které nevyhovovalo, znovu vyhovuje, a nejméně {}",
             probe(place),
             every(*check_minutes),
             every(*send_minutes)
@@ -760,9 +766,13 @@ fn clause(clause: &Clause) -> String {
 fn policy(policy: &Policy) -> String {
     match policy {
         Policy::Flat {
-            probe: Some(_),
+            probe: Some(place),
             minutes,
-        } => format!("{}, dokud jste ve firemní VPN, {AT_ONCE}", every(*minutes)),
+        } => format!(
+            "{}, dokud jste ve firemní VPN ({}), {AT_ONCE}",
+            every(*minutes),
+            probe(place)
+        ),
         Policy::Flat {
             probe: None,
             minutes,
@@ -829,11 +839,11 @@ const LIBRARY: &[(&str, &str)] = &[
     ),
     (
         "No claim response is recorded yet.",
-        "Firma zatím na žádnou kontrolu neodpověděla.",
+        "Zatím není zaznamenána žádná odpověď firmy.",
     ),
     (
         "The last claim response is unconfirmed.",
-        "Odpověď firmy na poslední kontrolu nedorazila.",
+        "Odpověď firmy na poslední kontrolu došla, ale aplikace ji nemohla potvrdit.",
     ),
     (
         "The gateway denied the last claim without a reason.",
@@ -939,7 +949,7 @@ const LIBRARY: &[(&str, &str)] = &[
     ),
     (
         "Refresh with a new check. Keep the log if the failure repeats.",
-        "Stiskněte Zkontrolovat teď. Pokud se to opakuje, informujte IT.",
+        "Stiskněte Zkontrolovat teď. Pokud se to opakuje, záznam nemažte a informujte IT.",
     ),
     (
         "Tell IT and retry the check.",
@@ -955,7 +965,7 @@ const LIBRARY: &[(&str, &str)] = &[
     ),
     (
         "Install the job for the signed schedule.",
-        "Stiskněte Nastavit.",
+        "Nainstalujte úlohu na pozadí podle plánu firmy.",
     ),
     (
         "Fix the reported item. Tell IT if the cause is unclear.",
@@ -1234,7 +1244,7 @@ const LIBRARY: &[(&str, &str)] = &[
     ),
     (
         "Enable successful Audit Process Creation and Include command line in process creation events in Group Policy.",
-        "Požádejte IT o zapnutí auditování procesů.",
+        "Požádejte IT o zapnutí auditování procesů a zaznamenávání příkazového řádku v událostech vytvoření procesu.",
     ),
     (
         "Enable Turn on PowerShell Script Block Logging in Group Policy > Windows Components > Windows PowerShell.",
@@ -1394,7 +1404,7 @@ const LIBRARY: &[(&str, &str)] = &[
     ),
     (
         "Create the device key in the Secure Enclave ({} names it). A Mac without one gets a key file instead.",
-        "Vytvořit klíč tohoto počítače v bezpečnostním čipu Macu ({}).",
+        "Vytvořit klíč tohoto počítače v bezpečnostním čipu Macu ({}). Mac bez něj dostane místo toho soubor s klíčem.",
     ),
     (
         "Create the device key in the TPM ({} names it).",
@@ -1463,7 +1473,10 @@ const LIBRARY: &[(&str, &str)] = &[
         "Čekání na automatickou kontrolu",
     ),
     ("manifest_hash", "verze pravidel"),
-    ("device_pseudonym", "anonymní ID počítače"),
+    (
+        "device_pseudonym",
+        "pseudonymní ID počítače, které firma může spojit se záznamem tohoto počítače",
+    ),
     ("device_key", "klíč počítače"),
     ("nonce", "jednorázový kód"),
     ("time", "čas"),
@@ -1512,7 +1525,7 @@ const LIBRARY: &[(&str, &str)] = &[
     ),
     (
         "The gateway company key differs from the pinned key.",
-        "Identita firmy se od registrace změnila. Nepokračujte a informujte IT.",
+        "Klíč firmy se liší od klíče uloženého při registraci. Nepokračujte a informujte IT.",
     ),
     (
         "The gateway manifest signature did not verify.",
@@ -1583,7 +1596,7 @@ const LIBRARY: &[(&str, &str)] = &[
     ),
     (
         "Install or repair it first when it is missing.",
-        "Pokud chybí, nejdřív ho nainstalujte nebo opravte.",
+        "Pokud chybí, nejdřív ji nainstalujte nebo opravte.",
     ),
     (
         "The machine client is not installed at {}.",
@@ -1591,7 +1604,7 @@ const LIBRARY: &[(&str, &str)] = &[
     ),
     (
         "Install it from an elevated Windows PowerShell 5.1 prompt (powershell.exe, not pwsh):",
-        "Nainstalujte ho z příkazového řádku Windows PowerShell 5.1 spuštěného jako správce (powershell.exe, ne pwsh):",
+        "Nainstalujte ji z příkazového řádku Windows PowerShell 5.1 spuštěného jako správce (powershell.exe, ne pwsh):",
     ),
     ("{} is not protected ({}).", "{} není chráněn ({})."),
     (

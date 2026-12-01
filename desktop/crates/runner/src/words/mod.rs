@@ -391,6 +391,16 @@ pub struct CheckWords {
     pub on_systems: fn(&str) -> String,
     /// The time to fix of a changed rule. The argument is the time.
     pub time_to_fix: fn(&str) -> String,
+    /// What a changed rule reports: the values it may send. The argument is their list.
+    pub reports: fn(&str) -> String,
+    /// "whole number 0 to 3650": the range of a number that a rule reports.
+    pub whole_number: fn(&str, &str) -> String,
+    /// "UTC time": a time that a rule reports.
+    pub utc_time: &'static str,
+    /// The version of the check of a changed rule. The argument is the version.
+    pub check_version: fn(&str) -> String,
+    /// The name of another check of a changed rule. The argument is its name.
+    pub check_name: fn(&str) -> String,
     pub names: &'static [(&'static str, &'static str)],
     pub values: &'static [(&'static str, &'static str)],
     /// The sentence of each built-in check, as (English, text): what the check asks for.
@@ -1650,7 +1660,7 @@ mod tests {
         let czech = library_text(&CS, block);
         assert_eq!(
             czech,
-            "Kopie pro celý počítač není nainstalovaná v C:\\Fictional\\open-pact-client.exe. Nainstalujte ho z příkazového řádku Windows PowerShell 5.1 spuštěného jako správce (powershell.exe, ne pwsh):\n& { Write-Output 'kept' }\nPokud jste právě nainstalovali aktualizaci, restartujte Windows."
+            "Kopie pro celý počítač není nainstalovaná v C:\\Fictional\\open-pact-client.exe. Nainstalujte ji z příkazového řádku Windows PowerShell 5.1 spuštěného jako správce (powershell.exe, ne pwsh):\n& { Write-Output 'kept' }\nPokud jste právě nainstalovali aktualizaci, restartujte Windows."
         );
         assert_eq!(library_text(&EN, block), block);
         // A text that no entry fits stays as the library wrote it, spaces and all.
@@ -1683,13 +1693,7 @@ mod tests {
             let body = line.strip_prefix(SCHEDULE_PREFIX).expect("the first words");
             assert!(schedule::parse(body).is_some(), "not read: {body}");
             let plain = policy_text(&EN, body);
-            for core in [
-                "answers",
-                "gets worse",
-                "failing control",
-                "minutes",
-                "hour",
-            ] {
+            for core in ["answers", "failing control", "minutes", "hour"] {
                 assert!(!plain.contains(core), "{core} in: {plain}");
             }
             assert_eq!(plain.ends_with('.'), body.ends_with('.'), "{plain}");
@@ -1723,15 +1727,15 @@ mod tests {
             .collect();
         assert_eq!(
             czech[0],
-            "každých 55 minut, dokud jste ve firemní VPN, a ihned, když se něco změní"
+            "každých 55 minut, dokud jste ve firemní VPN (vpn.example.org na 10.0.0.1:443), a ihned, když se výsledek zhorší nebo když pravidlo, které nevyhovovalo, znovu vyhovuje"
         );
         assert_eq!(
             czech[1],
-            "každých 5 minut, dokud jste ve firemní VPN, a ihned, když se něco změní"
+            "každých 5 minut, dokud jste ve firemní VPN ([::1]:443), a ihned, když se výsledek zhorší nebo když pravidlo, které nevyhovovalo, znovu vyhovuje"
         );
         assert_eq!(
             czech[2],
-            "každou hodinu v jakékoli síti, a ihned, když se něco změní"
+            "každou hodinu v jakékoli síti, a ihned, když se výsledek zhorší nebo když pravidlo, které nevyhovovalo, znovu vyhovuje"
         );
         assert!(
             czech[3].starts_with("každých 90 minut v jakékoli síti"),
@@ -1740,7 +1744,7 @@ mod tests {
         );
         assert_eq!(
             czech[4],
-            "ve firemní VPN (vpn.example.org na 10.0.0.1:443) kontroluje každých 5 minut, odesílá ihned po připojení nebo když se něco změní, a nejméně každou hodinu; v jakékoli síti každých 24 hodin, a ihned, když se něco změní."
+            "ve firemní VPN (vpn.example.org na 10.0.0.1:443) kontroluje každých 5 minut, odesílá ihned po připojení, když se výsledek zhorší nebo když pravidlo, které nevyhovovalo, znovu vyhovuje, a nejméně každou hodinu; v jakékoli síti každých 24 hodin, a ihned, když se výsledek zhorší nebo když pravidlo, které nevyhovovalo, znovu vyhovuje."
         );
         assert!(
             czech[5].contains("kontroluje každou minutu"),
@@ -1759,11 +1763,11 @@ mod tests {
         let line = "After IT approves it, turn on automatic sending. Automatic claims: only while 10.0.0.1:443 answers, every 55 minutes, and at once when a result gets worse or a failing control passes again. The job is the LaunchAgent /Users/example/Library/LaunchAgents/org.open-pact.report.0123456789abcdef.plist.";
         assert_eq!(
             library_text(&EN, line),
-            "After IT approves it, the app starts the checks. Automatic checks: every 55 min while you are on the company VPN, and at once when something changes."
+            "After IT approves it, the app starts the checks. Automatic checks: every 55 min while you are on the company VPN (10.0.0.1:443), and at once when a result gets worse or a failing rule passes again."
         );
         assert_eq!(
             library_text(&CS, line),
-            "Až IT počítač schválí, aplikace spustí kontroly. Automatické kontroly: každých 55 minut, dokud jste ve firemní VPN, a ihned, když se něco změní."
+            "Až IT počítač schválí, aplikace spustí kontroly. Automatické kontroly: každých 55 minut, dokud jste ve firemní VPN (10.0.0.1:443), a ihned, když se výsledek zhorší nebo když pravidlo, které nevyhovovalo, znovu vyhovuje."
         );
     }
 
@@ -1781,23 +1785,23 @@ mod tests {
             .collect();
         assert_eq!(
             english[0],
-            "every 55 min while you are on the company VPN, and at once when something changes"
+            "every 55 min while you are on the company VPN (vpn.example.org at 10.0.0.1:443), and at once when a result gets worse or a failing rule passes again"
         );
         assert_eq!(
             english[1],
-            "every 5 min while you are on the company VPN, and at once when something changes"
+            "every 5 min while you are on the company VPN ([::1]:443), and at once when a result gets worse or a failing rule passes again"
         );
         assert_eq!(
             english[2],
-            "every 1 h on any network, and at once when something changes"
+            "every 1 h on any network, and at once when a result gets worse or a failing rule passes again"
         );
         assert_eq!(
             english[3],
-            "every 90 min on any network, and at once when something changes"
+            "every 90 min on any network, and at once when a result gets worse or a failing rule passes again"
         );
         assert_eq!(
             english[4],
-            "on the company VPN (vpn.example.org at 10.0.0.1:443) it checks every 5 min, sends at once when you connect or when something changes, and at least every 1 h; on any network every 24 h, and at once when something changes."
+            "on the company VPN (vpn.example.org at 10.0.0.1:443) it checks every 5 min, sends at once when you connect, when a result gets worse or when a failing rule passes again, and at least every 1 h; on any network every 24 h, and at once when a result gets worse or a failing rule passes again."
         );
         assert!(
             english[5].contains("it checks every 1 min"),
@@ -1965,8 +1969,10 @@ mod tests {
             ),
             (
                 "The gateway company key differs from the pinned key.",
-                Some("Your company's identity changed since you joined. Do not continue. Tell IT."),
-                "Identita firmy se od registrace změnila. Nepokračujte a informujte IT.",
+                Some(
+                    "Your company's key differs from the one saved when you registered. Do not continue. Tell IT.",
+                ),
+                "Klíč firmy se liší od klíče uloženého při registraci. Nepokračujte a informujte IT.",
             ),
             ("Check the invitation", None, "Ověření pozvánky"),
             (
@@ -2019,12 +2025,62 @@ mod tests {
     fn every_fix_hint_of_the_client_library_has_a_czech_text() {
         let hints = sentences(HINTS_SOURCE);
         assert!(hints.len() > 40, "the scan found only {}", hints.len());
+        let mut with_english = 0;
         for hint in hints {
             assert!(
                 translate_text(CS.issue.library, &hint).is_some(),
                 "no Czech text for the fix hint: {hint}"
             );
+            if translate_text(EN.issue.library, &hint).is_some() {
+                with_english += 1;
+            }
         }
+        // The English words rewrite 17 fix hints in plain words, and taking one out of the table fails here.
+        assert!(
+            with_english >= 17,
+            "only {with_english} fix hints keep an English text"
+        );
+    }
+
+    #[test]
+    fn the_fix_of_a_missing_task_names_no_button_that_the_screen_hides() {
+        let english = library_text(&EN, "Install the job for the signed schedule.");
+        let czech = library_text(&CS, "Install the job for the signed schedule.");
+        for text in [&english, &czech] {
+            assert!(
+                !text.contains("Set up") && !text.contains("Nastavit"),
+                "{text}"
+            );
+        }
+        assert_eq!(
+            english,
+            "Install the background task for your company's schedule."
+        );
+    }
+
+    #[test]
+    fn the_unconfirmed_answer_says_it_came_and_keeps_the_record_for_it() {
+        let message = "The last claim response is unconfirmed.";
+        assert_eq!(
+            library_text(&EN, message),
+            "Your company's answer to the last check came, but the app could not confirm it."
+        );
+        let fix = "Refresh with a new check. Keep the log if the failure repeats.";
+        assert!(library_text(&EN, fix).contains("do not delete the record"));
+        assert!(library_text(&CS, fix).contains("záznam nemažte"));
+    }
+
+    /// The library sentence that turns on automatic checks, read from the library source and not
+    /// from a sample that a test or a fixture holds.
+    #[test]
+    fn the_enable_automatic_checks_sentence_is_written_by_the_library_itself() {
+        let library = include_str!("../../../../../crates/open-pact-client/src/lib.rs");
+        assert!(
+            library.contains(
+                "After IT approves it, turn on automatic sending. {}. The job is the {location}."
+            ),
+            "the library no longer writes the sentence of the table"
+        );
     }
 
     #[test]
