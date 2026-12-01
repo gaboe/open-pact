@@ -9,7 +9,7 @@ pub static ADMIN: Words = Words {
         terminal: "TERMINAL",
         show: "show",
         hide: "hide",
-        no_operations: "No operations yet.",
+        no_operations: "No commands yet.",
         running: "running…",
         exit_code: |code| format!("Exit {code}"),
         exit_killed: "Exit: killed",
@@ -61,11 +61,47 @@ mod tests {
     #[test]
     fn the_admin_app_keeps_the_texts_it_had_before_the_client_texts_changed() {
         let w = &ADMIN;
-        assert_eq!(w.chrome.terminal, "TERMINAL");
-        assert_eq!(w.chrome.no_operations, "No operations yet.");
-        assert_eq!(w.chrome.exit_killed, "Exit: killed");
-        assert_eq!(w.chrome.waiting_for_job, "Waiting for the scheduled job…");
-        assert!(w.chrome.operations.is_empty());
+        // Every text below is copied from origin/main, where the admin app showed it. A changed
+        // text fails this test.
+        let chrome = &w.chrome;
+        assert_eq!(chrome.terminal, "TERMINAL");
+        assert_eq!(chrome.show, "show");
+        assert_eq!(chrome.hide, "hide");
+        assert_eq!(chrome.no_operations, "No commands yet.");
+        assert_eq!(chrome.running, "running…");
+        assert_eq!((chrome.exit_code)(2), "Exit 2");
+        assert_eq!(chrome.exit_killed, "Exit: killed");
+        assert_eq!(chrome.exit_signal, "Exit: ended by a signal");
+        assert_eq!(chrome.not_started, "Not started");
+        assert_eq!(chrome.failed, "failed:");
+        assert_eq!(chrome.working, "Working…");
+        assert_eq!(chrome.waiting_for_job, "Waiting for the scheduled job…");
+        assert_eq!(
+            (chrome.old_zip_copy)("/opt/fictional/open-pact"),
+            "An older copy of open-pact is at /opt/fictional/open-pact. Quit it, then move it to the Trash: opened again, it moves the scheduled job back to the command line tool in ~/.local/bin, which package updates do not renew."
+        );
+        assert_eq!(
+            (chrome.save_failed)("disk full"),
+            "The language choice could not be saved: disk full"
+        );
+        assert_eq!(
+            (chrome.load_failed)("bad file"),
+            "The saved language choice could not be read: bad file"
+        );
+        assert_eq!(
+            chrome.settings_folder_unknown,
+            "the settings folder is unknown"
+        );
+        assert_eq!(chrome.settings_damaged, "the settings file is damaged");
+        assert_eq!(chrome.busy, "Wait until the current step ends.");
+        assert_eq!(chrome.background_stopped, "The background task stopped.");
+        assert_eq!(
+            (chrome.runtime_failed)("no threads"),
+            "Cannot start the background runtime: no threads"
+        );
+        assert!(chrome.operations.is_empty());
+        assert_eq!(w.update.update_button, "Update");
+        assert_eq!(w.update.retry_button, "Try again");
         let available = UpdateState::Available("0.1.1".into());
         assert_eq!(
             available.text(w).as_deref(),

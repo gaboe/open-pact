@@ -449,6 +449,9 @@ struct AppView {
     /// The pending SYSTEM choice waits for a step that the status names, so the switch must not
     /// install a user job in its place.
     enable_blocked: bool,
+    /// Whether the owner agreed to automatic checks when the app last read the status. Agreeing to
+    /// a wider schedule turns them off only then.
+    auto_on: bool,
     /// Fixtures set this RFC 3339 time. The app uses the real clock.
     clock: Option<String>,
     update: UpdateState,
@@ -507,6 +510,7 @@ impl AppView {
             system_job: false,
             system_route: false,
             enable_blocked: false,
+            auto_on: false,
             clock: None,
             update: UpdateState::None,
             lang: Lang::En,
@@ -999,6 +1003,7 @@ impl AppView {
         self.system_pending = status.schedule.system_job_pending;
         self.system_route = job_install(&status.schedule) == JobInstall::System;
         self.enable_blocked = enable_blocked(&status.schedule);
+        self.auto_on = status.schedule.owner_consented == Some(true);
         self.screen = if is_enrolled(&status) {
             Screen::Status(Arc::new(status))
         } else {
@@ -1926,14 +1931,23 @@ impl AppView {
             Screen::Changed(changes) => {
                 let mut list = table();
                 for change in &changes.changes {
-                    let say = |text: &str| change_value(w, &change.id, text);
-                    let now = change
-                        .after
-                        .as_deref()
-                        .map_or_else(|| w.status.removed_item.to_owned(), say);
-                    let was = match change.before.as_deref() {
-                        None | Some("") => w.status.new_item.to_owned(),
-                        Some(before) => (w.status.was_item)(&say(before)),
+                    let (now, was) = match (change.after.as_deref(), change.before.as_deref()) {
+                        (Some(after), Some(before)) if !before.is_empty() => {
+                            let (now, old) = change_values(w, &change.id, before, after);
+                            (now, (w.status.was_item)(&old))
+                        }
+                        (after, before) => (
+                            after.map_or_else(
+                                || w.status.removed_item.to_owned(),
+                                |after| change_value(w, &change.id, after),
+                            ),
+                            match before {
+                                None | Some("") => w.status.new_item.to_owned(),
+                                Some(before) => {
+                                    (w.status.was_item)(&change_value(w, &change.id, before))
+                                }
+                            },
+                        ),
                     };
                     // Every part may shrink and wrap, so a long schedule never leaves the window.
                     // Below the narrow width the old value stacks under the new one, and both
@@ -1973,9 +1987,11 @@ impl AppView {
                         w.status.changed_body,
                     ))
                     .child(list)
-                    .when(changes.schedule_widened, |view| {
-                        view.child(note(w.status.widened_note))
-                    })
+                    .children(
+                        widened_notes(w, changes.schedule_widened, self.auto_on)
+                            .into_iter()
+                            .map(note),
+                    )
                     .child(
                         actions()
                             .child(self.button(

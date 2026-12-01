@@ -312,7 +312,8 @@ pub const WORDS: Words = Words {
         new_item: "nové",
         was_item: |old: &str| format!("bylo {old}"),
         removed_item: "odebráno",
-        widened_note: "Souhlasem se automatické kontroly vypnou, protože nová pravidla mění, kde nebo jak často aplikace kontroluje. Znovu je zapněte na hlavní obrazovce.",
+        widened_note: "Nová pravidla mění, kdy aplikace kontroluje nebo odesílá výsledky.",
+        widened_off_note: "Souhlasem se automatické kontroly vypnou. Znovu je zapněte na hlavní obrazovce.",
         later: "Později",
         review_and_sign: "Zkontrolovat a souhlasit",
         accepted_result: "přijato",
@@ -753,7 +754,7 @@ fn clause(clause: &Clause) -> String {
             check_minutes,
             send_minutes,
         } => format!(
-            "ve firemní VPN ({}) kontroluje {}, odesílá ihned po připojení, když se výsledek zhorší nebo když pravidlo, které nevyhovovalo, znovu vyhovuje, a nejméně {}",
+            "ve firemní VPN ({}) kontroluje {} a po připojení, odesílá, když se výsledek zhorší nebo když pravidlo, které nevyhovovalo, znovu vyhovuje, a nejméně {}",
             probe(place),
             every(*check_minutes),
             every(*send_minutes)
@@ -843,7 +844,7 @@ const LIBRARY: &[(&str, &str)] = &[
     ),
     (
         "The last claim response is unconfirmed.",
-        "Odpověď firmy na poslední kontrolu došla, ale aplikace ji nemohla potvrdit.",
+        "Odpověď mohla přijít, ale aplikace to nemohla potvrdit.",
     ),
     (
         "The gateway denied the last claim without a reason.",
@@ -1244,7 +1245,7 @@ const LIBRARY: &[(&str, &str)] = &[
     ),
     (
         "Enable successful Audit Process Creation and Include command line in process creation events in Group Policy.",
-        "Požádejte IT o zapnutí auditování procesů a zaznamenávání příkazového řádku v událostech vytvoření procesu.",
+        "Požádejte IT, aby ve skupinových zásadách zapnulo audit úspěšného i neúspěšného vytvoření procesu a zaznamenávání příkazového řádku v událostech vytvoření procesu.",
     ),
     (
         "Enable Turn on PowerShell Script Block Logging in Group Policy > Windows Components > Windows PowerShell.",

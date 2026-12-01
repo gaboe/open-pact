@@ -642,28 +642,68 @@ fn control_state_text(w: &Words, id: &str, state: &str) -> Option<String> {
             .join("; "),
     };
     let fix = (w.check.time_to_fix)(&crate::text::duration_text(w, grace));
-    let reports = (w.check.reports)(&output_text(w, output));
+    let reports = (w.check.reports)(&output_text(w, id, output));
     Some(format!(
         "{said}, {fix}, {reports}, {}",
         check_text(w, id, check)
     ))
 }
 
-/// What a control reports: the list of values the manifest allows. A number range and a time read
-/// in words; a list of values stays as written.
-fn output_text(w: &Words, output: &str) -> String {
-    if let Some(rest) = output.strip_prefix("integer ") {
-        let (range, more) = rest
-            .split_once(", ")
-            .map_or((rest, None), |(r, m)| (r, Some(m)));
-        if let Some((min, max)) = range.split_once("..=") {
-            let number = (w.check.whole_number)(min, max);
-            return more.map_or(number.clone(), |more| format!("{number}, {more}"));
+/// What a control reports: the list of values the manifest allows. A value that the catalog names
+/// exactly reads in words: a number range, a time, "partial". Any other value stays as written.
+fn output_text(w: &Words, id: &str, output: &str) -> String {
+    output
+        .split(", ")
+        .map(|item| output_item(w, id, item))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// One value of the list of a control, in words when it is exactly a value of the catalog.
+fn output_item(w: &Words, id: &str, item: &str) -> String {
+    if let Some((min, max)) = item
+        .strip_prefix("integer ")
+        .and_then(|range| range.split_once("..="))
+    {
+        return (w.check.whole_number)(min, max);
+    }
+    if item == "RFC 3339 UTC" {
+        return w.check.utc_time.to_owned();
+    }
+    if item.chars().any(char::is_uppercase) {
+        return item.to_owned();
+    }
+    let named = crate::rejection::result_value(w, id, item);
+    if named == item {
+        item.to_owned()
+    } else {
+        named.to_lowercase()
+    }
+}
+
+/// The notes under a list of changed rules. A wider schedule changes when the app checks or sends.
+/// Agreeing turns automatic checks off only when they are on: the client library does that for a
+/// widened schedule and an owner who agreed to automatic sending (`turn_off_auto_send`).
+pub fn widened_notes(w: &Words, widened: bool, auto_on: bool) -> Vec<&'static str> {
+    let mut notes = Vec::new();
+    if widened {
+        notes.push(w.status.widened_note);
+        if auto_on {
+            notes.push(w.status.widened_off_note);
         }
     }
-    match output.strip_prefix("RFC 3339 UTC") {
-        Some(rest) => format!("{}{rest}", w.check.utc_time),
-        None => output.to_owned(),
+    notes
+}
+
+/// Both sides of a change in words, as (new, old). When the words of both sides read the same but
+/// the manifest wrote them differently, each side shows what the manifest wrote, in quotes, so a
+/// change is never hidden by the translation.
+pub fn change_values(w: &Words, id: &str, before: &str, after: &str) -> (String, String) {
+    let (new, old) = (change_value(w, id, after), change_value(w, id, before));
+    if new == old && before != after {
+        (format!("\"{after}\""), format!("\"{before}\""))
+    } else {
+        (new, old)
     }
 }
 
@@ -1203,7 +1243,7 @@ mod tests {
         );
         assert_eq!(
             views[3].title,
-            "Odpověď firmy na poslední kontrolu došla, ale aplikace ji nemohla potvrdit."
+            "Odpověď mohla přijít, ale aplikace to nemohla potvrdit."
         );
         // The English words say the text of the library in plain words.
         let english = issue_view(
@@ -2337,25 +2377,58 @@ mod tests {
             "firewall",
             &firewall("on, off, partial, unknown", "builtin:firewall@1"),
         );
-        let newer = change_value(
-            &EN,
-            "firewall",
-            &firewall("on, off, unknown", "builtin:firewall@2"),
-        );
+        let lock = |check: &str| {
+            format!(
+                "must be on on macos, windows, linux (grace 1d, reports on, off, unknown); check {check}"
+            )
+        };
+        let newer = change_value(&EN, "screen_lock", &lock("builtin:screen_lock@2"));
+        let older = change_value(&EN, "screen_lock", &lock("builtin:screen_lock@1"));
         assert_ne!(before, widened);
         assert!(
             widened.contains("reports on, off, partial, unknown"),
             "{widened}"
         );
-        assert_ne!(before, newer);
-        assert!(before.ends_with("check version 1"), "{before}");
+        assert_ne!(older, newer);
+        assert!(older.ends_with("check version 1"), "{older}");
         assert!(newer.ends_with("check version 2"), "{newer}");
-        let czech = change_value(
+        let czech = change_value(&CS, "screen_lock", &lock("builtin:screen_lock@2"));
+        assert!(czech.ends_with("verze kontroly 2"), "{czech}");
+        // Only an exact value of the catalog reads in words, in both languages.
+        let czech_widened = change_value(
             &CS,
             "firewall",
-            &firewall("on, off, unknown", "builtin:firewall@2"),
+            &firewall("on, off, partial, unknown", "builtin:firewall@1"),
         );
-        assert!(czech.ends_with("verze kontroly 2"), "{czech}");
+        assert!(
+            czech_widened.contains("hlásí zapnuto, vypnuto, částečné, neznámé"),
+            "{czech_widened}"
+        );
+        // A rule that swaps "RFC 3339 UTC" for the words that the app uses for it is a change that
+        // the translation would hide: each side then shows the manifest's own list.
+        let time = |output: &str| {
+            format!(
+                "must be on on macos, windows, linux (grace 1d, reports {output}); check builtin:firewall@1"
+            )
+        };
+        for (words, shown) in [(&EN, "UTC time"), (&CS, "čas v UTC")] {
+            let (new, old) = change_values(words, "firewall", &time("RFC 3339 UTC"), &time(shown));
+            assert_ne!(new, old);
+            assert!(
+                new.contains(shown) && old.contains("RFC 3339 UTC"),
+                "{new} / {old}"
+            );
+            assert!(
+                new.starts_with('"') && old.starts_with('"'),
+                "{new} / {old}"
+            );
+            // A change that reads differently needs no quotes.
+            let (new, old) = change_values(words, "firewall", &time("on"), &time("on, off"));
+            assert!(
+                !new.starts_with('"') && !old.starts_with('"'),
+                "{new} / {old}"
+            );
+        }
         assert!(
             change_value(&EN, "os_patch_age_days", "must be <= 14 on macos (grace 1d, reports integer 0..=3650, unknown); check builtin:os_patch_age_days@1")
                 .contains("reports whole number 0 to 3650, unknown"),
@@ -2376,6 +2449,40 @@ mod tests {
         assert_eq!(
             change_value(&EN, "disclosed_metadata", "manifest_hash, nonce"),
             "rule version, one-time code"
+        );
+    }
+
+    #[test]
+    fn a_schedule_note_is_true_for_every_reason_the_core_asks_for_consent() {
+        // The place form that sends at once on connect where the flat form waited for its
+        // interval: nothing is checked less often, the check and the send happen sooner.
+        let flat: open_pact_core::Schedule = serde_json::from_value(serde_json::json!({
+            "mode": "vpn", "vpn_probe": "10.0.0.1:443", "interval": "1h"
+        }))
+        .expect("a fictional schedule");
+        let places: open_pact_core::Schedule = serde_json::from_value(serde_json::json!({
+            "vpn": { "probe": "10.0.0.1:443", "interval": "1h" }
+        }))
+        .expect("a fictional schedule");
+        assert!(open_pact_core::schedule_widened(Some(&flat), Some(&places)));
+        for words in [&EN, &CS] {
+            let on = widened_notes(words, true, true);
+            let off = widened_notes(words, true, false);
+            // The first note holds for any reason: it names no place and no rate.
+            assert_eq!(on[0], words.status.widened_note);
+            assert!(!on[0].contains("VPN"));
+            // Automatic checks that are already off are not turned off by agreeing.
+            assert_eq!(on.len(), 2);
+            assert_eq!(off, [words.status.widened_note]);
+            assert!(widened_notes(words, false, true).is_empty());
+        }
+        assert_eq!(
+            EN.status.widened_note,
+            "The new rules change when the app checks or sends results."
+        );
+        assert_eq!(
+            EN.status.widened_off_note,
+            "Agreeing turns automatic checks off. Turn them on again on the main screen."
         );
     }
 }

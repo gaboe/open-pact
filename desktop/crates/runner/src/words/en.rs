@@ -285,7 +285,8 @@ pub const WORDS: Words = Words {
         new_item: "new",
         was_item: |old: &str| format!("was {old}"),
         removed_item: "removed",
-        widened_note: "Agreeing turns automatic checks off, because the new rules change where or how often the app checks. Turn them on again on the main screen.",
+        widened_note: "The new rules change when the app checks or sends results.",
+        widened_off_note: "Agreeing turns automatic checks off. Turn them on again on the main screen.",
         later: "Later",
         review_and_sign: "Review and agree",
         accepted_result: "accepted",
@@ -581,7 +582,7 @@ fn clause(clause: &Clause) -> String {
             check_minutes,
             send_minutes,
         } => format!(
-            "on the company VPN ({}) it checks {}, sends at once when you connect, when a result gets worse or when a failing rule passes again, and at least {}",
+            "on the company VPN ({}) it checks {} and when you connect, sends when a result gets worse or when a failing rule passes again, and at least {}",
             probe(place),
             every(*check_minutes),
             every(*send_minutes)
@@ -755,7 +756,7 @@ const LIBRARY: &[(&str, &str)] = &[
     ),
     (
         "The last claim response is unconfirmed.",
-        "Your company's answer to the last check came, but the app could not confirm it.",
+        "An answer may have come, but the app could not confirm it.",
     ),
     (
         "The gateway denied the last claim without a reason.",
@@ -1172,7 +1173,7 @@ const LIBRARY: &[(&str, &str)] = &[
     ),
     (
         "Enable successful Audit Process Creation and Include command line in process creation events in Group Policy.",
-        "Ask IT to turn on process auditing and to record the command line in process creation events.",
+        "Ask IT to turn on auditing of successful and failed process creation in Group Policy, and to record the command line in process creation events.",
     ),
     (
         "Enable Turn on PowerShell Script Block Logging in Group Policy > Windows Components > Windows PowerShell.",

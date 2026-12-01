@@ -287,6 +287,8 @@ pub struct StatusWords {
     pub was_item: fn(&str) -> String,
     pub removed_item: &'static str,
     pub widened_note: &'static str,
+    /// Added to `widened_note` when automatic checks are on: agreeing turns them off.
+    pub widened_off_note: &'static str,
     pub later: &'static str,
     pub review_and_sign: &'static str,
     /// The gateway's answer to a check, as the last result row shows it.
@@ -781,6 +783,7 @@ pub(crate) mod wording_checks {
             EN.status.new_item,
             EN.status.removed_item,
             EN.status.widened_note,
+            EN.status.widened_off_note,
             EN.status.later,
             EN.status.review_and_sign,
             EN.issue.no_result_yet,
@@ -917,6 +920,7 @@ pub(crate) mod wording_checks {
             (EN.status.new_item, CS.status.new_item),
             (EN.status.removed_item, CS.status.removed_item),
             (EN.status.widened_note, CS.status.widened_note),
+            (EN.status.widened_off_note, CS.status.widened_off_note),
             (EN.status.later, CS.status.later),
             (EN.status.review_and_sign, CS.status.review_and_sign),
             (EN.status.accepted_result, CS.status.accepted_result),
@@ -1744,7 +1748,7 @@ mod tests {
         );
         assert_eq!(
             czech[4],
-            "ve firemní VPN (vpn.example.org na 10.0.0.1:443) kontroluje každých 5 minut, odesílá ihned po připojení, když se výsledek zhorší nebo když pravidlo, které nevyhovovalo, znovu vyhovuje, a nejméně každou hodinu; v jakékoli síti každých 24 hodin, a ihned, když se výsledek zhorší nebo když pravidlo, které nevyhovovalo, znovu vyhovuje."
+            "ve firemní VPN (vpn.example.org na 10.0.0.1:443) kontroluje každých 5 minut a po připojení, odesílá, když se výsledek zhorší nebo když pravidlo, které nevyhovovalo, znovu vyhovuje, a nejméně každou hodinu; v jakékoli síti každých 24 hodin, a ihned, když se výsledek zhorší nebo když pravidlo, které nevyhovovalo, znovu vyhovuje."
         );
         assert!(
             czech[5].contains("kontroluje každou minutu"),
@@ -1801,7 +1805,7 @@ mod tests {
         );
         assert_eq!(
             english[4],
-            "on the company VPN (vpn.example.org at 10.0.0.1:443) it checks every 5 min, sends at once when you connect, when a result gets worse or when a failing rule passes again, and at least every 1 h; on any network every 24 h, and at once when a result gets worse or a failing rule passes again."
+            "on the company VPN (vpn.example.org at 10.0.0.1:443) it checks every 5 min and when you connect, sends when a result gets worse or when a failing rule passes again, and at least every 1 h; on any network every 24 h, and at once when a result gets worse or a failing rule passes again."
         );
         assert!(
             english[5].contains("it checks every 1 min"),
@@ -2059,15 +2063,30 @@ mod tests {
     }
 
     #[test]
-    fn the_unconfirmed_answer_says_it_came_and_keeps_the_record_for_it() {
+    fn the_unconfirmed_answer_does_not_say_it_came_and_keeps_the_record_for_it() {
         let message = "The last claim response is unconfirmed.";
         assert_eq!(
             library_text(&EN, message),
-            "Your company's answer to the last check came, but the app could not confirm it."
+            "An answer may have come, but the app could not confirm it."
+        );
+        assert_eq!(
+            library_text(&CS, message),
+            "Odpověď mohla přijít, ale aplikace to nemohla potvrdit."
         );
         let fix = "Refresh with a new check. Keep the log if the failure repeats.";
         assert!(library_text(&EN, fix).contains("do not delete the record"));
         assert!(library_text(&CS, fix).contains("záznam nemažte"));
+    }
+
+    #[test]
+    fn the_process_audit_hint_keeps_success_failure_and_the_command_line() {
+        let hint = "Enable successful Audit Process Creation and Include command line in process creation events in Group Policy.";
+        let english = library_text(&EN, hint);
+        assert!(english.contains("successful and failed"), "{english}");
+        assert!(english.contains("Group Policy") && english.contains("command line"));
+        let czech = library_text(&CS, hint);
+        assert!(czech.contains("úspěšného i neúspěšného"), "{czech}");
+        assert!(czech.contains("skupinových zásadách") && czech.contains("příkazového řádku"));
     }
 
     /// The library sentence that turns on automatic checks, read from the library source and not
