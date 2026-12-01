@@ -12515,15 +12515,34 @@ grace = "1d"
         answers: &'static str,
         asked: &std::sync::Arc<std::sync::atomic::AtomicUsize>,
     ) -> Host {
+        answering_host(vec![answers], asked)
+    }
+
+    /// A host that counts its questions and gives the first question the first answer, the second
+    /// question the second, and every later question the last.
+    fn answering_host(
+        answers: Vec<&'static str>,
+        asked: &std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) -> Host {
         let asked = asked.clone();
         Host::new(
             move || {
-                asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                Box::new(std::io::Cursor::new(answers))
+                let before = asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Box::new(std::io::Cursor::new(answers[before.min(answers.len() - 1)]))
             },
             true,
             || Box::pin(std::future::pending()),
         )
+    }
+
+    /// The questions that join asks before the list when the process runs as root, as the
+    /// container scenarios do: "Continue as root anyway?".
+    fn root_questions() -> usize {
+        #[cfg(unix)]
+        if unsafe { libc::geteuid() } == 0 {
+            return 1;
+        }
+        0
     }
 
     fn join_options(executable: &Path) -> JoinOptions<'_> {
@@ -12543,15 +12562,25 @@ grace = "1d"
         let asked = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let executable = std::env::current_exe().unwrap();
 
+        // As root, the first question is "Continue as root anyway?": yes, so that the no is for
+        // the list.
+        let answers = if root_questions() == 1 {
+            vec!["y\n", "n\n"]
+        } else {
+            vec!["n\n"]
+        };
         let code = host::with_host(
-            counting_host("n\n", &asked),
+            answering_host(answers, &asked),
             join(&home, &invitation, false, true, join_options(&executable)),
         )
         .await
         .unwrap();
 
         assert_eq!(code, ExitCode::FAILURE);
-        assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(
+            asked.load(std::sync::atomic::Ordering::SeqCst),
+            1 + root_questions()
+        );
         assert_eq!(gateway.posts(), Vec::<String>::new(), "nothing was sent");
         for name in [
             "enrolment.json",
@@ -12587,8 +12616,8 @@ grace = "1d"
         assert_eq!(code, ExitCode::SUCCESS);
         assert_eq!(
             asked.load(std::sync::atomic::Ordering::SeqCst),
-            1,
-            "one question"
+            1 + root_questions(),
+            "one question for the list"
         );
         assert_eq!(
             gateway.posts(),

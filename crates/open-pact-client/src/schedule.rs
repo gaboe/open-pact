@@ -1149,11 +1149,21 @@ fn systemd_dir() -> Result<PathBuf> {
 }
 
 fn systemd_status(timer: &str, query: &str) -> Result<bool> {
-    Ok(std::process::Command::new("systemctl")
+    systemd_status_with("systemctl", timer, query)
+}
+
+/// Asks `program` about `timer`. A host without the program has no systemd, so it has no
+/// timer that is active or enabled: that is an answer, not a failure. Every other error stays
+/// one, because then the state of the timer is unknown.
+fn systemd_status_with(program: &str, timer: &str, query: &str) -> Result<bool> {
+    match std::process::Command::new(program)
         .args(["--user", query, timer])
-        .output()?
-        .status
-        .success())
+        .output()
+    {
+        Ok(output) => Ok(output.status.success()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error.into()),
+    }
 }
 
 fn launch_domain() -> Result<String> {
@@ -4880,6 +4890,25 @@ async fn operate(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_host_without_systemctl_has_no_active_or_enabled_timer() {
+        let missing = "open-pact-no-such-systemctl";
+        for query in ["is-active", "is-enabled"] {
+            assert!(!systemd_status_with(missing, "org.open-pact.report.x.timer", query).unwrap());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_systemctl_that_answers_or_cannot_run_keeps_its_answer_and_its_error() {
+        assert!(systemd_status_with("true", "x.timer", "is-active").unwrap());
+        assert!(!systemd_status_with("false", "x.timer", "is-active").unwrap());
+        // A name that no process can start is an error that is not "not found": the state of the
+        // timer is unknown. The same on every account, root included.
+        systemd_status_with("open-pact\0systemctl", "x.timer", "is-active")
+            .expect_err("a program that cannot start is an unknown state");
+    }
 
     fn powershell_functions(script: &str) -> Vec<String> {
         script
