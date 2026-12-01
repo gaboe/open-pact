@@ -20,14 +20,14 @@ use runner::{
     engine::{self, Engine, Opened, Progress, Reply, owns_progress},
     lang::{self, Lang},
     ownership::{self, OtherCopy},
-    rejection::{requirement_label, result_value},
+    rejection::{Declared, requirement_label, result_value},
     status_text::*,
     text::*,
     update::{self, Platform, UpdateState},
     words::{OpenStep, Words, library_text, policy_text},
 };
 use std::{
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -428,6 +428,9 @@ struct AppView {
     terminal: bool,
     all_controls: bool,
     last_check: Option<ClaimReport>,
+    /// The values that the manifest of this device declares for its controls. The status screen
+    /// reads the requirement of an enumerated item only against them.
+    declared: Declared,
     /// The step events of the call in flight, such as the wait for the scheduled job.
     steps: Vec<JoinStep>,
     /// Command line tools on PATH that this app did not install, and the output of the removal.
@@ -494,6 +497,7 @@ impl AppView {
             terminal: false,
             all_controls: false,
             last_check: None,
+            declared: Declared::none(),
             steps: Vec::new(),
             others: Vec::new(),
             active: None,
@@ -989,6 +993,7 @@ impl AppView {
     }
 
     fn show_status(&mut self, status: Report) {
+        self.declared = declared_values(&self.installed);
         self.system_job = status.schedule.system_job;
         self.system_pending = status.schedule.system_job_pending;
         self.system_route = job_install(&status.schedule) == JobInstall::System;
@@ -1415,8 +1420,13 @@ impl AppView {
                             )
                         });
                 }
-                let fixed =
-                    fixed_count(w, &status, self.last_check.as_ref(), self.clock.as_deref());
+                let fixed = fixed_count(
+                    w,
+                    &status,
+                    self.last_check.as_ref(),
+                    &self.declared,
+                    self.clock.as_deref(),
+                );
                 let head = headline_fixed(&status, w, fixed);
                 let mut view = column().child(verdict(head.tone, head.heading, head.detail));
                 if let Some(cli) = &status.update {
@@ -1457,7 +1467,7 @@ impl AppView {
                     );
                 }
                 if !status.issues.is_empty() {
-                    let device = Device::of(&status, self.last_check.as_ref());
+                    let device = Device::of(&status, self.last_check.as_ref(), &self.declared);
                     view = view.child(div().flex().flex_col().children(
                         status.issues.iter().enumerate().map(|(i, issue)| {
                             let shown = issue_view_local(
@@ -2336,6 +2346,15 @@ async fn preview_of(session: &Session, invitation: &str) -> Result<Outcome, Stri
         .map_err(|e| format!("{e:#}"))
 }
 
+/// What the manifest of this device declares for its controls. A manifest that cannot be read
+/// declares nothing, and the status screen then leaves enumerated items unjudged.
+fn declared_values(installed: &Path) -> Declared {
+    engine::session(installed)
+        .ok()
+        .and_then(|session| std::fs::read_to_string(session.home().join("manifest.toml")).ok())
+        .map_or_else(Declared::none, |text| Declared::read(&text))
+}
+
 async fn status_of(session: &Session) -> Result<Report, String> {
     session.status(true).await.map_err(|e| format!("{e:#}"))
 }
@@ -2875,6 +2894,7 @@ fn snapshots(output: PathBuf) {
                     }
                     if name.starts_with("client-m-current-state") {
                         app.last_check = Some(samples::current_state_check());
+                        app.declared = samples::declared();
                     }
                     if name.starts_with("client-8-denied") {
                         app.last_check = Some(samples::denied_check());

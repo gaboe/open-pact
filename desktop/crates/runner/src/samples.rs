@@ -344,6 +344,43 @@ pub fn current_state_check() -> ClaimReport {
     }
 }
 
+/// The values that the manifest of the current-state sample declares for its controls.
+pub fn declared() -> crate::rejection::Declared {
+    crate::rejection::Declared::read(
+        r#"
+[[control]]
+id = "password_min_length"
+check = "builtin:password_min_length@1"
+output = { integer = { min = 0, max = 2147483647 } }
+
+[[control]]
+id = "antimalware_signature_age_days"
+check = "builtin:antimalware_signature_age_days@1"
+output = { integer = { min = 0, max = 3650 } }
+
+[[control]]
+id = "disk_encryption"
+check = "builtin:disk_encryption@1"
+output = ["full", "partial", "none", "unknown"]
+
+[[control]]
+id = "firewall"
+check = "builtin:firewall@1"
+output = ["on", "off", "unknown"]
+
+[[control]]
+id = "screen_lock"
+check = "builtin:screen_lock@1"
+output = ["le_5min", "le_15min", "gt_15min", "none", "unknown"]
+
+[[control]]
+id = "log_cleared"
+check = "builtin:log_cleared@1"
+output = { timestamp = true, nullable = true }
+"#,
+    )
+}
+
 /// Only the failed VPN probe.
 pub fn report_vpn_only() -> Report {
     let mut report = online();

@@ -303,6 +303,7 @@ pub struct IssueWords {
     pub fix_one: &'static str,
     pub fix_many: fn(i64) -> String,
     pub fix_below: &'static str,
+    pub fix_below_one: &'static str,
     pub connect_vpn: &'static str,
     pub tell_it_now: &'static str,
     pub keep_checkpoint: &'static str,
@@ -354,7 +355,7 @@ pub struct IssueWords {
     pub library: &'static [(&'static str, &'static str)],
 }
 
-/// The reasons of a refused check, the grace times and the names and values of the checks. The names and values tables map the English text to its Czech text.
+/// The reasons of a refused check, the grace times and the names and values of the checks. The names, values and lines tables map the English text to its Czech text.
 pub struct CheckWords {
     /// The words translate what the client library writes in English: the names and values of
     /// the checks, and the requirements of a manifest. The English words keep those texts.
@@ -381,6 +382,8 @@ pub struct CheckWords {
     pub one_of: fn(&str) -> String,
     pub names: &'static [(&'static str, &'static str)],
     pub values: &'static [(&'static str, &'static str)],
+    /// The sentence of each built-in check, as (English, text): what the check asks for.
+    pub lines: &'static [(&'static str, &'static str)],
 }
 
 /// The screens of the client app that are not the status screen: install, join, the administrator note, joining, the removal list and the steps.
@@ -765,6 +768,7 @@ pub(crate) mod wording_checks {
             EN.issue.not_on_vpn,
             EN.issue.fix_one,
             EN.issue.fix_below,
+            EN.issue.fix_below_one,
             EN.issue.connect_vpn,
             EN.issue.tell_it_now,
             EN.issue.keep_checkpoint,
@@ -841,6 +845,7 @@ pub(crate) mod wording_checks {
         texts.extend(EN.issue.control_names.iter().map(|(_, name)| *name));
         texts.extend(CS.check.names.iter().map(|(english, _)| *english));
         texts.extend(CS.check.values.iter().map(|(english, _)| *english));
+        texts.extend(CS.check.lines.iter().map(|(english, _)| *english));
         texts
     }
 
@@ -901,6 +906,7 @@ pub(crate) mod wording_checks {
             (EN.issue.not_on_vpn, CS.issue.not_on_vpn),
             (EN.issue.fix_one, CS.issue.fix_one),
             (EN.issue.fix_below, CS.issue.fix_below),
+            (EN.issue.fix_below_one, CS.issue.fix_below_one),
             (EN.issue.connect_vpn, CS.issue.connect_vpn),
             (EN.issue.tell_it_now, CS.issue.tell_it_now),
             (EN.issue.keep_checkpoint, CS.issue.keep_checkpoint),
@@ -991,10 +997,26 @@ pub(crate) mod wording_checks {
     }
 
     #[test]
+    fn every_builtin_check_sentence_has_a_czech_text() {
+        for known in crate::manifest::BUILTINS.iter() {
+            assert!(
+                CS.check
+                    .lines
+                    .iter()
+                    .any(|(english, _)| *english == known.line),
+                "no Czech sentence for {}: {}",
+                known.id,
+                known.line
+            );
+        }
+    }
+
+    #[test]
     fn every_czech_table_entry_differs_from_its_english_key() {
         let tables = [
             CS.check.names,
             CS.check.values,
+            CS.check.lines,
             CS.issue.control_names,
             CS.issue.measures,
         ];

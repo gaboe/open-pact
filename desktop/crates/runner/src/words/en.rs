@@ -249,6 +249,7 @@ pub const WORDS: Words = Words {
         fix_one: "Fix 1 thing",
         fix_many: |count: i64| format!("Fix {count} things"),
         fix_below: "Fix the items below, then press Check now.",
+        fix_below_one: "Fix the item below, then press Check now.",
         connect_vpn: "Connect the company VPN, so that the next check reaches the company.",
         tell_it_now: "Tell IT now",
         keep_checkpoint: "Keep the last checkpoint and tell IT.",
@@ -374,6 +375,7 @@ pub const WORDS: Words = Words {
         one_of: |list: &str| format!("one of {list}"),
         names: &[],
         values: &[],
+        lines: &[],
     },
     screen: ScreenWords {
         install_title: "Set up open-pact on this computer",

@@ -307,6 +307,7 @@ pub const WORDS: Words = Words {
         fix_one: "Opravte 1 věc",
         fix_many: |count: i64| format!("Opravte {count} {}", plural(count, "věc", "věci", "věcí")),
         fix_below: "Opravte položky níže a potom stiskněte Zkontrolovat nyní.",
+        fix_below_one: "Opravte položku níže a potom stiskněte Zkontrolovat nyní.",
         connect_vpn: "Připojte firemní VPN, aby se další kontrola dostala k firmě.",
         tell_it_now: "Ihned informujte IT",
         keep_checkpoint: "Ponechte poslední kontrolní bod a informujte IT.",
@@ -460,6 +461,7 @@ pub const WORDS: Words = Words {
         values: &[
             ("Locks within 5 min", "Zamkne se do 5 min"),
             ("Locks within 15 min", "Zamkne se do 15 min"),
+            ("Locks after 6 to 15 min", "Zamyká se po 6 až 15 min"),
             (
                 "Locks after more than 15 min",
                 "Zamkne se až po více než 15 min",
@@ -483,6 +485,105 @@ pub const WORDS: Words = Words {
             ("Unknown", "Neznámé"),
             ("Not applicable", "Neuplatní se"),
             ("n/a", "nelze"),
+        ],
+        lines: &[
+            ("The disk is encrypted", "Disk je šifrovaný"),
+            ("The firewall is on", "Firewall je zapnutý"),
+            (
+                "System Integrity Protection is on",
+                "Ochrana integrity systému (SIP) je zapnutá",
+            ),
+            ("Gatekeeper is on", "Gatekeeper je zapnutý"),
+            (
+                "The screen locks after a short idle time",
+                "Obrazovka se zamkne po krátké nečinnosti",
+            ),
+            (
+                "How old the last system update is",
+                "Jak stará je poslední aktualizace systému",
+            ),
+            (
+                "The OS version still gets vendor updates",
+                "Verze systému stále dostává aktualizace od výrobce",
+            ),
+            (
+                "The OS installs updates by itself",
+                "Systém instaluje aktualizace sám",
+            ),
+            (
+                "An antimalware program is installed and on",
+                "Antimalwarový program je nainstalovaný a zapnutý",
+            ),
+            (
+                "The antimalware program scans files as they open",
+                "Antimalwarový program kontroluje soubory při otevření",
+            ),
+            (
+                "How old the antimalware signatures are",
+                "Jak staré jsou signatury antimalwaru",
+            ),
+            (
+                "Days since the last Windows Defender full scan",
+                "Dny od posledního úplného skenu Windows Defenderu",
+            ),
+            (
+                "Days since the last Windows Defender full scan or macOS XProtect Remediator scan (canceled runs do not count)",
+                "Dny od posledního úplného skenu Windows Defenderu nebo skenu macOS XProtect Remediator (zrušená spuštění se nepočítají)",
+            ),
+            (
+                "Threats the antimalware program has not cleaned",
+                "Hrozby, které antimalwarový program neodstranil",
+            ),
+            (
+                "Windows count of active threats; macOS 0 or unknown from XProtect Remediator",
+                "Počet aktivních hrozeb ve Windows; na macOS 0 nebo neznámé z XProtect Remediator",
+            ),
+            (
+                "A secret is needed before the disk unlocks",
+                "Před odemčením disku je potřeba tajemství",
+            ),
+            (
+                "The shortest password the device accepts",
+                "Nejkratší heslo, které zařízení přijme",
+            ),
+            ("The account has a password", "Účet má heslo"),
+            (
+                "The device signs in without a password",
+                "Zařízení se přihlašuje bez hesla",
+            ),
+            (
+                "Only trusted software starts the device",
+                "Zařízení spouští jen důvěryhodný software",
+            ),
+            (
+                "Whether the work account is an administrator",
+                "Zda je pracovní účet správce",
+            ),
+            (
+                "Days since the device last restarted",
+                "Dny od posledního restartu zařízení",
+            ),
+            (
+                "Browser blocks known bad sites",
+                "Prohlížeč blokuje známé škodlivé weby",
+            ),
+            (
+                "How far back the system log reaches",
+                "Jak daleko do minulosti sahá systémový protokol",
+            ),
+            (
+                "When someone last cleared the security log",
+                "Kdy někdo naposledy vymazal bezpečnostní protokol",
+            ),
+            (
+                "Windows logs which programs start",
+                "Windows zaznamenává, které programy se spouštějí",
+            ),
+            (
+                "Can the device be erased from a distance",
+                "Lze zařízení vymazat na dálku",
+            ),
+            ("Scripts are logged", "Skripty se protokolují"),
         ],
     },
     screen: ScreenWords {
