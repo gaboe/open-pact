@@ -336,8 +336,17 @@ pub fn evaluate_under(
         let id = control.id.clone();
         let required = required.clone();
         let since = first_failures.get(&id).copied();
-        let collected = signed.control(&id);
-        let Some(value) = claim.results.get(&control.id) else {
+        // The signed control counts as collected only when the enforced control runs the same check
+        // and reports no output the owner did not sign.
+        let collected = signed.control(&id).filter(|c| {
+            !crate::narrowing::check_changed(c, control)
+                && !crate::narrowing::output_widened(c, control)
+        });
+        let Some(value) = claim
+            .results
+            .get(&control.id)
+            .filter(|_| collected.is_some())
+        else {
             if collected.is_none() {
                 let since = since.unwrap_or(now);
                 next.insert(id.clone(), since);
@@ -1181,6 +1190,90 @@ grace = "1d"
                 "password_min_length is required by a new manifest that waits for your acceptance; \
                  run `open-pact-client accept`, grace 1d ended"
             ]
+        );
+    }
+
+    /// The manifest the owner signed under `screen_lock@1`, enforced as `screen_lock@2`: whole minutes, at most 5.
+    fn screen_lock_at_version_two() -> Manifest {
+        let toml = DEMO.replace(
+            "check = \"builtin:screen_lock@1\"\noutput = [\"le_5min\", \"le_15min\", \"gt_15min\", \"none\", \"unknown\"]\nrequired = { macos = \"le_5min\", windows = \"le_5min\", linux = \"le_5min\" }",
+            "check = \"builtin:screen_lock@2\"\noutput = { integer = { min = 0, max = 1440 } }\nrequired = { macos = { max = 5 }, windows = { max = 5 }, linux = { max = 5 } }",
+        );
+        assert_ne!(toml, DEMO);
+        Manifest::parse(toml.as_bytes()).unwrap()
+    }
+
+    #[test]
+    fn a_control_whose_check_version_changed_is_not_collected_by_the_signed_manifest() {
+        let (old, new) = (manifest(), screen_lock_at_version_two());
+        let c = claim(&PASSING);
+        let first = evaluate_under(&old, &new, &c, now(), &FirstFailures::new());
+        let Decision::Allow { warnings } = &first.decision else {
+            panic!("{:?}", first.decision);
+        };
+        assert_eq!(
+            texts(warnings),
+            [
+                "screen_lock is required by a new manifest that waits for your acceptance; \
+                 run `open-pact-client accept`, access ends in 24h"
+            ]
+        );
+        assert_eq!(
+            first.first_failures,
+            FirstFailures::from([("screen_lock".into(), now())])
+        );
+
+        let later = now() + Duration::hours(25);
+        let mut late = c.clone();
+        late.time = later;
+        let ended = evaluate_under(&old, &new, &late, later, &first.first_failures);
+        assert_eq!(
+            reasons(ended.decision),
+            [
+                "screen_lock is required by a new manifest that waits for your acceptance; \
+                 run `open-pact-client accept`, grace 1d ended"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_control_with_the_same_check_still_fails_its_value_under_the_enforced_manifest() {
+        let old = manifest();
+        let stricter = DEMO.replace(
+            "required = { macos = \"le_5min\", windows = \"le_5min\", linux = \"le_5min\" }",
+            "required = { macos = \"none\", windows = \"none\", linux = \"none\" }",
+        );
+        assert_ne!(stricter, DEMO);
+        let new = Manifest::parse(stricter.as_bytes()).unwrap();
+        let c = claim(&PASSING);
+        let first = evaluate_under(&old, &new, &c, now(), &FirstFailures::new());
+        let Decision::Allow { warnings } = &first.decision else {
+            panic!("{:?}", first.decision);
+        };
+        let warnings = texts(warnings);
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.starts_with("screen_lock = le_5min, ")),
+            "{warnings:?}"
+        );
+        assert!(
+            !warnings
+                .iter()
+                .any(|w| w.contains("waits for your acceptance")),
+            "{warnings:?}"
+        );
+
+        let later = now() + Duration::hours(25);
+        let mut late = c.clone();
+        late.time = later;
+        let ended = evaluate_under(&old, &new, &late, later, &first.first_failures);
+        let reasons = reasons(ended.decision);
+        assert!(
+            reasons
+                .iter()
+                .any(|r| r.starts_with("screen_lock = le_5min, ")),
+            "{reasons:?}"
         );
     }
 

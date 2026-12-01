@@ -1,5 +1,6 @@
 use std::collections::BTreeSet;
 
+use crate::manifest::Control;
 use crate::{Manifest, Metadata, OnConnect, Os, Output, Place, Schedule};
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -46,6 +47,18 @@ fn added<T: Ord + Clone>(old: &BTreeSet<T>, new: &BTreeSet<T>) -> Vec<T> {
     new.difference(old).cloned().collect()
 }
 
+/// Whether the enforced control runs another check than the signed one. The owner must consent to
+/// such a control, so the signed manifest does not collect it.
+pub(crate) fn check_changed(signed: &Control, enforced: &Control) -> bool {
+    signed.check != enforced.check
+}
+
+/// Whether the enforced control reports an output that the signed one does not list. The owner must
+/// consent to such a control, so the signed manifest does not collect it.
+pub(crate) fn output_widened(signed: &Control, enforced: &Control) -> bool {
+    !enforced.output.is_subset_of(&signed.output)
+}
+
 /// True when the new schedule asks more of the owner than the one the owner signed. It counts as
 /// more when a send or check period rises at the VPN or elsewhere, when the VPN interval is shorter
 /// as written, when it probes another address, or when it sends a claim at once on connect where
@@ -88,14 +101,14 @@ pub fn is_narrowing(old: &Manifest, new: &Manifest) -> Result<(), Vec<Violation>
             v.push(Violation::NewControl { id: c.id.clone() });
             continue;
         };
-        if o.check != c.check {
+        if check_changed(o, c) {
             v.push(Violation::CheckChanged {
                 id: c.id.clone(),
                 old: o.check.clone(),
                 new: c.check.clone(),
             });
         }
-        if !c.output.is_subset_of(&o.output) {
+        if output_widened(o, c) {
             match (&c.output, &o.output) {
                 (Output::Enumerated(now), Output::Enumerated(old)) => {
                     v.push(Violation::OutputsAdded {
