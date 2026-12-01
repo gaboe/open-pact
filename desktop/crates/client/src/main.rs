@@ -137,15 +137,13 @@ fn check_line_text(w: &Words, line: &CheckLine) -> (String, bool) {
     }
 }
 
-/// The time of day of the company's answer to the check, the same instant that "Last result" shows.
-/// Without a readable answer time it is the time now.
-fn answered_at(status: &Report) -> String {
-    let answered = status
-        .last_claim
-        .as_ref()
-        .and_then(|claim| open_pact_core::timestamp::parse_rfc3339(&claim.response_at))
+/// The time of day of the check that just ended, from the reply of that check alone: a status that
+/// is read afterwards may already show the claim of a later check. Without a readable time it is
+/// the time now.
+fn answered_at(check: &ClaimReport) -> String {
+    let at = open_pact_core::timestamp::parse_rfc3339(&check.sent_at)
         .unwrap_or_else(time::OffsetDateTime::now_utc);
-    time_of_day(runner::zone::to_local(answered))
+    time_of_day(runner::zone::to_local(at))
 }
 
 /// The time of day of an instant that is already in the shown zone, such as `14:32`.
@@ -690,6 +688,11 @@ impl AppView {
         steps: Arc<Mutex<Vec<JoinStep>>>,
         open_step: Arc<Mutex<Option<OpenStep>>>,
     ) -> Reply<Outcome> {
+        #[cfg(test)]
+        {
+            refuse_outside_temp(&self.installed);
+            refuse_outside_temp(&self.bundled);
+        }
         let words = self.lang.words();
         let engine = self.engine.with_words(words);
         let progress: Progress = Arc::new(move |step| {
@@ -719,7 +722,7 @@ impl AppView {
             }
             Operation::Preview(invitation) => {
                 engine.call("Join preview", Outcome::summary, async move {
-                    preview_of(&engine::session(&installed)?, &invitation).await
+                    preview_of(&session_of(&installed)?, &invitation).await
                 })
             }
             Operation::Join(invitation, manifest_hash, approved) => engine.call(
@@ -730,7 +733,7 @@ impl AppView {
                 },
                 Outcome::summary,
                 async move {
-                    let session = engine::session(&installed)?;
+                    let session = session_of(&installed)?;
                     let choices = JoinChoices {
                         software_key: false,
                         no_wait: false,
@@ -776,10 +779,10 @@ impl AppView {
                 })
             }
             Operation::Status => engine.call("Status", Outcome::summary, async move {
-                read_status(&engine::session(&installed)?).await
+                read_status(&session_of(&installed)?).await
             }),
             Operation::Check => engine.call("Check", Outcome::summary, async move {
-                let session = engine::session(&installed)?;
+                let session = session_of(&installed)?;
                 let check = session
                     .check_with(on_step())
                     .await
@@ -788,7 +791,7 @@ impl AppView {
                 Ok(Outcome::Check(check, status))
             }),
             Operation::Changes => engine.call("Accept preview", Outcome::summary, async move {
-                let session = engine::session(&installed)?;
+                let session = session_of(&installed)?;
                 let preview = session
                     .accept_preview()
                     .await
@@ -799,7 +802,7 @@ impl AppView {
                 Ok(Outcome::Changes(preview, turns_off))
             }),
             Operation::Accept => engine.call("Accept", Outcome::summary, async move {
-                let session = engine::session(&installed)?;
+                let session = session_of(&installed)?;
                 session
                     .accept_with(on_step())
                     .await
@@ -814,7 +817,7 @@ impl AppView {
                 },
                 Outcome::summary,
                 async move {
-                    let session = engine::session(&installed)?;
+                    let session = session_of(&installed)?;
                     if enabled && cfg!(windows) && system_route {
                         let home = session.home().to_path_buf();
                         engine::blocking(move || engine::install_system_job(&runner, &log, &home))
@@ -840,14 +843,14 @@ impl AppView {
                     let call = update::shell_invocation(Platform::current(), &line);
                     let run = runner.clone();
                     engine::blocking(move || update::run(&run, &call)).await?;
-                    status_of(&engine::session(&installed)?)
+                    status_of(&session_of(&installed)?)
                         .await
                         .map(Outcome::Status)
                 },
             ),
             Operation::UninstallPreview => {
                 engine.call("Remove preview", Outcome::summary, async move {
-                    let plan = engine::session(&installed)?
+                    let plan = session_of(&installed)?
                         .uninstall_plan()
                         .map_err(|e| format!("{e:#}"))?;
                     Ok(Outcome::UninstallPreview(plan, app_notes(&runner)))
@@ -855,7 +858,7 @@ impl AppView {
             }
             Operation::Uninstall(view) => {
                 engine.call("Remove open-pact", Outcome::summary, async move {
-                    let session = engine::session(&installed)?;
+                    let session = session_of(&installed)?;
                     let (plan, notes) = (&view.0, &view.1);
                     match remove_everything(&session, plan, notes).await {
                         Ok(outcome) => Ok(outcome),
@@ -980,8 +983,8 @@ impl AppView {
     /// The answer of the operation in flight arrived.
     fn on_reply(&mut self, result: Result<Outcome, String>, cx: &mut Context<Self>) {
         let ended = match &result {
-            Ok(Outcome::Check(check, status)) if self.running_check => {
-                let at = answered_at(status);
+            Ok(Outcome::Check(check, _)) if self.running_check => {
+                let at = answered_at(check);
                 Some(if check.accepted {
                     CheckLine::Accepted(at)
                 } else {
@@ -1147,7 +1150,7 @@ impl AppView {
     /// into the input, into `self.link` and into a preview: only a device that is known not to
     /// have joined takes it. The owner still presses "Sign and join".
     fn take_link(&mut self, opi1: String, window: &mut Window, cx: &mut Context<Self>) -> LinkStep {
-        let enrolment = engine::session(&self.installed)
+        let enrolment = session_of(&self.installed)
             .map(|session| Enrolment::of(session.is_enrolled()))
             .unwrap_or_else(|why| Enrolment::Unknown(Reason::Failed(why)));
         match link_decision(enrolment, &self.screen) {
@@ -2602,10 +2605,42 @@ async fn preview_of(session: &Session, invitation: &str) -> Result<Outcome, Stri
 /// The manifest of this device, read by the core. A manifest that cannot be read is none, and the
 /// status screen then judges no item.
 fn held_manifest_of(installed: &Path) -> Option<Manifest> {
-    engine::session(installed)
+    session_of(installed)
         .ok()
         .and_then(|session| std::fs::read_to_string(session.home().join("manifest.toml")).ok())
         .and_then(|text| held_manifest(&text))
+}
+
+/// The session of this device. A test never reaches the profile of the user or a real tool: its
+/// session lives in a folder of the temp directory beside a tool that does not exist.
+fn session_of(installed: &Path) -> Result<Session, String> {
+    #[cfg(test)]
+    {
+        refuse_outside_temp(installed);
+        let home = installed.with_file_name("home");
+        Session::open(Some(home), installed.to_path_buf()).map_err(|error| format!("{error:#}"))
+    }
+    #[cfg(not(test))]
+    engine::session(installed)
+}
+
+/// The tool that a test gives the app: an absolute path in the temp directory, where no file is.
+#[cfg(test)]
+fn test_tool() -> PathBuf {
+    std::env::temp_dir()
+        .join("open-pact-app-test")
+        .join("open-pact-client")
+}
+
+/// A test starts no command that is not in the temp directory: a real tool and the profile of the
+/// user are out of reach of a test.
+#[cfg(test)]
+fn refuse_outside_temp(path: &Path) {
+    assert!(
+        path.is_absolute() && path.starts_with(std::env::temp_dir()),
+        "a test must not run a command at {}: give the app a tool in the temp directory",
+        path.display()
+    );
 }
 
 async fn status_of(session: &Session) -> Result<Report, String> {
@@ -2619,10 +2654,19 @@ impl Render for AppView {
         // A check just ended on the status screen: the page scrolls to the Check now button and its
         // line, because the focus move alone does not scroll.
         if self.refocus_check && matches!(self.screen, Screen::Status(_)) {
-            self.check_anchor.scroll_to(window, cx);
-            // The scroll moves no pixel until the page is drawn again.
-            let view = cx.entity_id();
-            window.on_next_frame(move |_, cx| cx.notify(view));
+            // The page is shared by every screen: a scroll that waits for the next frame is dropped
+            // when another screen is shown by then.
+            let anchor = self.check_anchor.clone();
+            let entity = cx.entity();
+            window.on_next_frame(move |window, cx| {
+                if !matches!(entity.read(cx).screen, Screen::Status(_)) {
+                    return;
+                }
+                anchor.scroll_to(window, cx);
+                // The scroll moves no pixel until the page is drawn again.
+                let view = entity.entity_id();
+                window.on_next_frame(move |_, cx| cx.notify(view));
+            });
         }
         let content = self.content(cx);
         // The status button took the flag if it was drawn; on another screen it lapses.
@@ -3556,8 +3600,8 @@ mod tests {
                 Screen::Install,
                 Engine::start(&runner::words::EN).expect("the background runtime"),
                 Runner::default(),
-                "open-pact-client".into(),
-                "open-pact-client".into(),
+                crate::test_tool(),
+                crate::test_tool(),
                 window,
                 cx,
             )
@@ -3597,8 +3641,8 @@ mod tests {
                 Screen::Status(std::sync::Arc::new(samples::report_good())),
                 Engine::start(&runner::words::EN).expect("the background runtime"),
                 Runner::default(),
-                "open-pact-client".into(),
-                "open-pact-client".into(),
+                crate::test_tool(),
+                crate::test_tool(),
                 window,
                 cx,
             );
@@ -3637,8 +3681,8 @@ mod tests {
                 Screen::Status(std::sync::Arc::new(samples::report_good())),
                 Engine::start(&runner::words::EN).expect("the background runtime"),
                 Runner::default(),
-                "open-pact-client".into(),
-                "open-pact-client".into(),
+                crate::test_tool(),
+                crate::test_tool(),
                 window,
                 cx,
             );
@@ -3790,8 +3834,8 @@ mod tests {
                 Screen::Status(std::sync::Arc::new(samples::report_good())),
                 Engine::start(&runner::words::EN).expect("the background runtime"),
                 Runner::default(),
-                "open-pact-client".into(),
-                "open-pact-client".into(),
+                crate::test_tool(),
+                crate::test_tool(),
                 window,
                 cx,
             );
@@ -3825,8 +3869,8 @@ mod tests {
                 Screen::Status(std::sync::Arc::new(samples::report_good())),
                 Engine::start(&runner::words::EN).expect("the background runtime"),
                 Runner::default(),
-                "open-pact-client".into(),
-                "open-pact-client".into(),
+                crate::test_tool(),
+                crate::test_tool(),
                 window,
                 cx,
             );
@@ -3869,8 +3913,8 @@ mod tests {
                 Screen::Status(std::sync::Arc::new(samples::report_current_state())),
                 Engine::start(&runner::words::EN).expect("the background runtime"),
                 Runner::default(),
-                "open-pact-client".into(),
-                "open-pact-client".into(),
+                crate::test_tool(),
+                crate::test_tool(),
                 window,
                 cx,
             );
@@ -3909,8 +3953,8 @@ mod tests {
                 Screen::Status(std::sync::Arc::new(samples::report_current_state())),
                 Engine::start(&runner::words::EN).expect("the background runtime"),
                 Runner::default(),
-                "open-pact-client".into(),
-                "open-pact-client".into(),
+                crate::test_tool(),
+                crate::test_tool(),
                 window,
                 cx,
             );
@@ -3953,8 +3997,8 @@ mod tests {
                 Screen::Status(std::sync::Arc::new(report)),
                 Engine::start(&runner::words::EN).expect("the background runtime"),
                 Runner::default(),
-                "open-pact-client".into(),
-                "open-pact-client".into(),
+                crate::test_tool(),
+                crate::test_tool(),
                 window,
                 cx,
             );
@@ -4326,8 +4370,8 @@ mod tests {
                     Screen::Status(std::sync::Arc::new(report)),
                     Engine::start(&runner::words::EN).expect("the background runtime"),
                     Runner::default(),
-                    "open-pact-client".into(),
-                    "open-pact-client".into(),
+                    crate::test_tool(),
+                    crate::test_tool(),
                     window,
                     cx,
                 );
@@ -4367,6 +4411,7 @@ mod tests {
             handles
         }
 
+        #[cfg(debug_assertions)]
         fn row_button(cx: &mut VisualTestContext) -> gpui::Bounds<gpui::Pixels> {
             let row = (0..4)
                 .find(|i| cx.debug_bounds(leak(format!("issue-action-{i}"))).is_some())
@@ -4398,6 +4443,7 @@ mod tests {
         /// A mouse click on the status Check now button focuses a control that Tab reaches (so the
         /// button keeps its focus handle under the id that the library uses), and when a check
         /// ends the focus comes back to it from any other control, so Enter repeats the check.
+        #[cfg(debug_assertions)]
         #[gpui::test]
         fn the_focus_goes_to_the_status_check_button_on_a_click_and_when_a_check_ends(
             cx: &mut TestAppContext,
@@ -4444,6 +4490,7 @@ mod tests {
         }
 
         /// A click that the app refuses (a check runs) leaves the focus where it was.
+        #[cfg(debug_assertions)]
         #[gpui::test]
         fn a_refused_click_leaves_the_focus_where_it_was(cx: &mut TestAppContext) {
             let (view, cx) = window(cx, samples::report_current_state());
@@ -4468,6 +4515,7 @@ mod tests {
 
         /// The check ended from a row button, with the page scrolled to the top and a short
         /// window: the page scrolls to the status button and its line.
+        #[cfg(debug_assertions)]
         #[gpui::test]
         fn the_page_scrolls_to_the_button_and_the_line_when_a_check_ends(cx: &mut TestAppContext) {
             let (view, cx) = window(cx, samples::report_current_state());
@@ -4479,7 +4527,10 @@ mod tests {
                 "the button is below the window at the top of the page"
             );
             answer(&view, cx, current_state_answer());
-            // The first draw asks for the scroll; the next frame does it and draws again.
+            // The first draw asks for the scroll; one frame later the page is asked to scroll, and
+            // the frame after that moves it and draws again.
+            draw(cx);
+            cx.update(|window, cx| window.simulate_next_frame(cx));
             draw(cx);
             cx.update(|window, cx| assert_eq!(window.simulate_next_frame(cx), 2));
             draw(cx);
@@ -4489,8 +4540,28 @@ mod tests {
             assert!(line.bottom() <= px(420.), "the line is in view: {line:?}");
         }
 
+        /// The page is shared by every screen: a scroll that waits for a frame is dropped when
+        /// another screen is shown by then, so that screen keeps its own place.
+        #[cfg(debug_assertions)]
+        #[gpui::test]
+        fn a_pending_scroll_is_dropped_when_another_screen_is_shown(cx: &mut TestAppContext) {
+            let (view, cx) = window(cx, samples::report_current_state());
+            cx.simulate_resize(size(px(420.), px(420.)));
+            draw(cx);
+            answer(&view, cx, current_state_answer());
+            draw(cx);
+            view.update_in(cx, |view, _, _| view.screen = Screen::Install);
+            for _ in 0..3 {
+                cx.update(|window, cx| window.simulate_next_frame(cx));
+            }
+            view.read_with(cx, |view, _| {
+                assert_eq!(view.page_scroll.offset(), gpui::point(px(0.), px(0.)));
+            });
+        }
+
         /// A refresh keeps the line; a new check clears it; the failure line replaces the full
-        /// error in the notice; the time is the time of the company's answer.
+        /// error in the notice; the time is the time of that check, never the one of a later claim
+        /// in the status that came with the reply.
         #[gpui::test]
         fn the_line_follows_the_real_handler_of_replies(cx: &mut TestAppContext) {
             let (view, cx) = window(cx, samples::report_current_state());
@@ -4501,7 +4572,7 @@ mod tests {
                     .last_claim
                     .as_mut()
                     .expect("a last claim")
-                    .response_at = "2026-11-16T14:32:00Z".into();
+                    .response_at = "2026-11-16T14:33:00Z".into();
                 status
             };
             answer(
@@ -4510,7 +4581,7 @@ mod tests {
                 Ok(Outcome::Check(samples::current_state_check(), status())),
             );
             let at = time_of_day(runner::zone::to_local(
-                open_pact_core::timestamp::parse_rfc3339("2026-11-16T14:32:00Z").expect("a time"),
+                open_pact_core::timestamp::parse_rfc3339("2026-11-16T14:30:00Z").expect("a time"),
             ));
             view.update_in(cx, |view, _, _| {
                 assert_eq!(view.check_line, Some(CheckLine::Accepted(at.clone())));
