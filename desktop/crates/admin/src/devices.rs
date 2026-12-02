@@ -137,8 +137,9 @@ impl AppView {
         self.focus_request = Some(FocusRequest::Back("copy-invitation".into()));
     }
 
-    /// Closes the panel of a device that is no longer in the overview.
-    pub(super) fn close_gone_panel(&mut self) {
+    /// Closes the panel of a device that is no longer in the overview, as Escape would: back to the
+    /// screen that opened it, with the focus on its first remaining row.
+    pub(super) fn close_gone_panel(&mut self, cx: &mut Context<Self>) {
         let gone = match (&self.panel, &self.overview) {
             (Some(Panel::Device(key)), Some(overview)) => {
                 listed_device(&overview.devices, key).is_none()
@@ -147,7 +148,7 @@ impl AppView {
             _ => false,
         };
         if gone {
-            self.drop_panel();
+            self.close_panel(cx);
         }
     }
 

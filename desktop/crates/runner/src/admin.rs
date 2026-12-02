@@ -219,8 +219,14 @@ pub fn latest_results(devices: &[Device]) -> Vec<&Device> {
     shown
 }
 
-/// How many of the listed devices have a result. The Results screen lists results, so "Show all"
-/// counts these and not the devices that sent none.
+/// The count of "Show all": the rows the Results screen lists for its default filter, read with
+/// the same command and limit. When the gateway could not tell, the listed devices that have a
+/// result stand in.
+pub fn results_shown(rows: Option<usize>, latest: &[&Device]) -> usize {
+    rows.unwrap_or_else(|| results_count(latest))
+}
+
+/// How many of the listed devices have a result.
 pub fn results_count(latest: &[&Device]) -> usize {
     latest
         .iter()

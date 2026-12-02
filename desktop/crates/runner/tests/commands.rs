@@ -1390,6 +1390,31 @@ mod results {
         }
 
         #[test]
+        fn the_result_rows_of_show_all_come_from_the_default_list_with_its_limit() {
+            let admin = admin("fictional-cluster");
+            let old = self::admin("old-gateway-cluster");
+            // The fixture list holds six results; "Show all" counts them, not registrations.
+            assert_eq!(admin.result_rows(now()), Some(6));
+            let logs = admin.runner.logs();
+            assert_eq!(
+                logs[0].args[8..],
+                ["claims", "list", "--json", "--limit", "200"]
+            );
+            assert_eq!(
+                runner::admin::results_shown(Some(12), &[]),
+                12,
+                "two results for each of six registrations are twelve"
+            );
+            assert_eq!(runner::admin::results_shown(None, &[]), 0);
+            assert_eq!(runner::admin::results_shown(Some(0), &[]), 0);
+            assert_eq!(
+                old.result_rows(now()),
+                None,
+                "an older gateway gives no count"
+            );
+        }
+
+        #[test]
         fn an_unknown_result_shows_the_gateway_error() {
             assert_eq!(
                 admin("fictional-cluster").claim(5).unwrap_err(),

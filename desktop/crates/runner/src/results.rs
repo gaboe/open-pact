@@ -358,6 +358,14 @@ impl Admin {
             .map_err(|error| explain_error(&error))
     }
 
+    /// How many results the Results screen lists for its default filter: the same command and
+    /// limit. A device with two stored results counts twice.
+    pub fn result_rows(&self, now: OffsetDateTime) -> Option<usize> {
+        self.claims(&Filters::default(), now)
+            .ok()
+            .map(|list| list.claims.len())
+    }
+
     pub fn claim(&self, id: u64) -> Result<ClaimDetail, String> {
         let id = id.to_string();
         self.runner

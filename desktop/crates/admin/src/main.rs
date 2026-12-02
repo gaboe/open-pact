@@ -127,6 +127,8 @@ struct Overview {
     gateway: Gateway,
     devices: Vec<Device>,
     deployment: serde_json::Value,
+    /// How many results the Results screen lists for its default filter, when the gateway told.
+    result_rows: Option<usize>,
 }
 
 enum Outcome {
@@ -579,7 +581,7 @@ impl AppView {
         cx.spawn_in(window, async move |this, cx| {
             let result = cx.background_executor().spawn(async move {
                 fn overview(admin: &Admin) -> Result<Overview, String> {
-                    Ok(Overview { gateway: admin.gateway()?, devices: admin.devices()?, deployment: admin.deployment()? })
+                    Ok(Overview { gateway: admin.gateway()?, devices: admin.devices()?, deployment: admin.deployment()?, result_rows: admin.result_rows(runner::results::now()) })
                 }
                 fn applied(admin: &Admin, written: Written) -> Result<Outcome, WriteError> {
                     // The gateway confirmed this write, so a failure from here on is not an unconfirmed write.
@@ -652,7 +654,7 @@ impl AppView {
                                 this.error = Some(format!("The manifest on the gateway changed. Fix {field} or discard your edits, then refresh again."));
                             }
                         }
-                        this.active = active; this.overview = Some(overview); this.close_gone_panel(); this.status = Some("Gateway and active manifest refreshed.".into());
+                        this.active = active; this.overview = Some(overview); this.close_gone_panel(cx); this.status = Some("Gateway and active manifest refreshed.".into());
                     }
                     Ok(Outcome::WriteFailed(error, stored, gateway)) => {
                         this.dialog = None;
@@ -1575,6 +1577,7 @@ interval = \"24h\"
                     devices
                 },
                 deployment: serde_json::json!({"status":{"conditions":[{"type":"Available","status":"True"}]}}),
+                result_rows: None,
             });
             if name == "admin-y-devices-inactive" { app.device_filter = "inactive".into(); }
             if name == "admin-z5-focused-row" {
@@ -1796,6 +1799,7 @@ mod tests {
                     .unwrap(),
                 devices,
                 deployment: serde_json::json!({}),
+                result_rows: None,
             });
             app.panel = panel;
             app
@@ -2003,6 +2007,7 @@ mod tests {
                     .unwrap(),
                 devices: Vec::new(),
                 deployment: serde_json::json!({}),
+                result_rows: None,
             });
             app
         });
@@ -2349,6 +2354,7 @@ mod tests {
                     .unwrap(),
                 devices: fleet_devices(),
                 deployment: serde_json::json!({}),
+                result_rows: None,
             };
             let history = super::History {
                 versions: Vec::new(),
@@ -2550,6 +2556,137 @@ mod tests {
         });
     }
 
+    /// A refresh that removes the device the panel shows closes the panel like Escape: back to the
+    /// screen that opened it, with the focus on its first remaining row.
+    #[cfg(debug_assertions)]
+    #[gpui::test]
+    fn a_refresh_that_removes_the_open_device_returns_to_the_overview(cx: &mut TestAppContext) {
+        cx.update(runner::desktop::init);
+        let devices = fleet_devices();
+        let (opened, first_left) = {
+            let failing = runner::fleet::failing_devices(&devices);
+            (failing[1].clone(), failing[0].clone())
+        };
+        let (view, cx) = devices_window(cx, devices, None);
+        view.update(cx, |view, _| view.screen = Screen::Overview);
+        draw_frames(cx);
+        let row = view.read_with(cx, |view, cx| {
+            view.handle(overview_row_name(&opened), true, cx)
+        });
+        cx.update(|window, cx| window.focus(&row, cx));
+        draw_frames(cx);
+        press_key(cx, "enter");
+        assert!(view.read_with(cx, |view, _| view.panel.is_some()));
+        assert!(view.read_with(cx, |view, _| view.screen == Screen::Devices));
+        // The refresh: the registration of the open device is gone.
+        view.update(cx, |view, cx| {
+            let key = DeviceKey::of(&opened);
+            view.overview
+                .as_mut()
+                .unwrap()
+                .devices
+                .retain(|device| DeviceKey::of(device) != key);
+            view.close_gone_panel(cx);
+        });
+        draw_frames(cx);
+        view.read_with(cx, |view, _| {
+            assert!(view.panel.is_none());
+            assert!(view.panel_back.is_none());
+            assert!(view.screen == Screen::Overview, "back on the Overview");
+        });
+        let first = view.read_with(cx, |view, cx| {
+            view.handle(overview_row_name(&first_left), true, cx)
+        });
+        assert!(
+            cx.update(|window, _| first.is_focused(window)),
+            "the focus is on the first remaining row"
+        );
+    }
+
+    /// The same from the Devices list, and a list that is empty afterwards takes no focus.
+    #[cfg(debug_assertions)]
+    #[gpui::test]
+    fn a_refresh_that_removes_the_open_device_returns_to_the_devices_list(cx: &mut TestAppContext) {
+        cx.update(runner::desktop::init);
+        let (view, cx) = devices_window(cx, fleet_devices(), None);
+        let first_before = view.read_with(cx, |view, _| view.first_row.borrow().clone().unwrap());
+        let opened = view.read_with(cx, |view, _| {
+            let overview = view.overview.as_ref().unwrap();
+            overview
+                .devices
+                .iter()
+                .find(|device| AppView::row_name(&DeviceKey::of(device)) == first_before)
+                .unwrap()
+                .clone()
+        });
+        view.update_in(cx, |view, window, cx| {
+            view.open_device_panel(DeviceKey::of(&opened), None, window, cx)
+        });
+        draw_frames(cx);
+        view.update(cx, |view, cx| {
+            let key = DeviceKey::of(&opened);
+            view.overview
+                .as_mut()
+                .unwrap()
+                .devices
+                .retain(|device| DeviceKey::of(device) != key);
+            view.close_gone_panel(cx);
+        });
+        draw_frames(cx);
+        let first_now = view.read_with(cx, |view, _| view.first_row.borrow().clone().unwrap());
+        assert!(first_now != first_before, "another row is first now");
+        let first = view.read_with(cx, |view, cx| view.handle(first_now, true, cx));
+        view.read_with(cx, |view, _| {
+            assert!(view.panel.is_none());
+            assert!(view.screen == Screen::Devices);
+        });
+        assert!(
+            cx.update(|window, _| first.is_focused(window)),
+            "the focus is on the first remaining row"
+        );
+        // Nothing is left: the panel closes and no row takes the focus.
+        view.update_in(cx, |view, window, cx| {
+            let key = DeviceKey::of(&opened);
+            view.open_device_panel(key, None, window, cx);
+            view.overview.as_mut().unwrap().devices.clear();
+            view.close_gone_panel(cx);
+        });
+        draw_frames(cx);
+        view.read_with(cx, |view, _| assert!(view.panel.is_none()));
+    }
+
+    /// The "Results" button of the latest-results card opens the screen without a filter too.
+    #[cfg(debug_assertions)]
+    #[gpui::test]
+    fn the_results_button_of_the_latest_results_clears_the_filters(cx: &mut TestAppContext) {
+        cx.update(runner::desktop::init);
+        let devices = fleet_devices();
+        let code = devices[0].code.clone();
+        let (view, cx) = devices_window_with(
+            cx,
+            devices,
+            None,
+            Settings {
+                kubectl: "/nonexistent/open-pact-test-kubectl".into(),
+                ..Settings::default()
+            },
+        );
+        view.update(cx, |view, _| {
+            view.screen = Screen::Overview;
+            view.results.state.filters.device = Some(code);
+        });
+        draw_frames(cx);
+        let bounds = cx
+            .debug_bounds("latest-results-button")
+            .expect("the card has a Results button");
+        cx.simulate_click(bounds.center(), gpui::Modifiers::none());
+        draw_frames(cx);
+        view.read_with(cx, |view, _| {
+            assert!(view.screen == Screen::Results);
+            assert!(view.results.state.filters.is_default());
+        });
+    }
+
     /// A newest result that was refused keeps its reason, and the card links to all results when it
     /// lists only some of them.
     #[cfg(debug_assertions)]
@@ -2610,6 +2747,7 @@ mod tests {
                     .unwrap(),
                 devices,
                 deployment: serde_json::json!({}),
+                result_rows: None,
             });
             app
         });
@@ -2690,6 +2828,7 @@ mod tests {
                             .unwrap(),
                             devices: fleet_devices(),
                             deployment: serde_json::json!({}),
+                            result_rows: None,
                         });
                         app
                     })

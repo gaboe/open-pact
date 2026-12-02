@@ -394,16 +394,18 @@ impl AppView {
         let latest = admin::latest_results(&overview.devices);
         let mut card = card().child(
             card_head(IconName::CircleCheck, w.fleet.latest_results, None).child(
-                ghost("all-results", "Results")
-                    .xsmall()
-                    .on_click(cx.listener(|this, _, window, cx| this.open_results(window, cx))),
+                div()
+                    .debug_selector(|| "latest-results-button".into())
+                    .child(ghost("all-results", "Results").xsmall().on_click(
+                        cx.listener(|this, _, window, cx| this.show_all_results(window, cx)),
+                    )),
             ),
         );
         if latest.is_empty() {
             return card.child(note(w.fleet.no_results));
         }
         // The Results screen lists results, so the count leaves out the devices that sent none.
-        let with_results = admin::results_count(&latest);
+        let with_results = admin::results_shown(overview.result_rows, &latest);
         let more = with_results.saturating_sub(SHOWN);
         for (index, device) in latest.into_iter().take(SHOWN).enumerate() {
             let result = result_text(device.last_result.as_ref());
