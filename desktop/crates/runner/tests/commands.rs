@@ -398,6 +398,15 @@ fn the_overview_lists_live_devices_by_newest_result() {
         ]
     );
     assert!(latest_results(&[]).is_empty());
+    // Devices that sent no result are listed but not counted: "Show all" counts results.
+    let listed = latest_results(&devices);
+    let expected = listed.iter().filter(|d| d.last_result.is_some()).count();
+    assert!(
+        expected < listed.len(),
+        "the fixture has devices without a result"
+    );
+    assert_eq!(runner::admin::results_count(&listed), expected);
+    assert_eq!(runner::admin::results_count(&[]), 0);
 }
 
 #[test]

@@ -243,7 +243,8 @@ impl AppView {
                 .map(|failing| control_label(w, &failing.control))
                 .collect::<Vec<_>>()
                 .join(", ");
-            let name: SharedString = format!("overview-failing-{index}").into();
+            // The name follows the device, not the row, so a refresh that reorders the list keeps it.
+            let name: SharedString = format!("overview-{}", Self::row_name(&key)).into();
             let handle = self.handle(name.clone(), true, cx);
             if index == 0 {
                 self.note_first_row(name.clone());
@@ -287,12 +288,9 @@ impl AppView {
                         )
                         .child(standing_pill(w, device))
                         .child(
-                            fix_cell(
-                                w,
-                                fleet::time_to_fix(device, fleet::clock(self.clock.as_deref())),
-                            )
-                            .w(px(170.))
-                            .flex_none(),
+                            fix_cell(w, fleet::time_to_fix(device, self.now()))
+                                .w(px(170.))
+                                .flex_none(),
                         ),
                 ),
             );
@@ -404,7 +402,9 @@ impl AppView {
         if latest.is_empty() {
             return card.child(note(w.fleet.no_results));
         }
-        let more = latest.len().saturating_sub(SHOWN);
+        // The Results screen lists results, so the count leaves out the devices that sent none.
+        let with_results = admin::results_count(&latest);
+        let more = with_results.saturating_sub(SHOWN);
         for (index, device) in latest.into_iter().take(SHOWN).enumerate() {
             let result = result_text(device.last_result.as_ref());
             // A refused result says why, as the first overview did.
@@ -465,18 +465,19 @@ impl AppView {
             );
         }
         if more > 0 {
-            card = card.child(
-                div()
-                    .debug_selector(|| "latest-show-all".into())
-                    .pt(px(6.))
-                    .child(
-                        ghost("all-results-more", (w.fleet.show_all)(more + SHOWN))
-                            .xsmall()
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.open_results(window, cx)),
-                            ),
-                    ),
-            );
+            card =
+                card.child(
+                    div()
+                        .debug_selector(|| "latest-show-all".into())
+                        .pt(px(6.))
+                        .child(
+                            ghost("all-results-more", (w.fleet.show_all)(with_results))
+                                .xsmall()
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.show_all_results(window, cx)
+                                })),
+                        ),
+                );
         }
         card
     }

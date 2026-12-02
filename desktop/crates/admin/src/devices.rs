@@ -7,6 +7,10 @@ use runner::fleet;
 /// The margins of the list on each side of its card, and the width of the card's own padding.
 const LIST_MARGINS: f32 = 56.;
 
+/// The least width that the list needs for its stacked rows: the button reserve, the gap, the
+/// padding of a row and the narrowest name column. A narrower list is hidden while the panel is open.
+const LIST_MIN: f32 = 78. + 14. + 32. + 150.;
+
 /// The device table at three widths. The widths are the columns, the gaps, the padding of a row and
 /// the Approve button, that each tier needs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -150,6 +154,12 @@ impl AppView {
     /// How many columns of the device table fit: the main area less the panel and the margins of
     /// the list. The width is the one of the last frame; before the first it is the default window's.
     pub(super) fn columns(&self, cx: &App) -> Columns {
+        Columns::fit(self.list_width(cx))
+    }
+
+    /// The width of the device table: the main area, which the sidebar has already left, less the
+    /// panel and the margins of the list.
+    fn list_width(&self, cx: &App) -> Pixels {
         let main = self
             .layout
             .read(cx)
@@ -162,7 +172,13 @@ impl AppView {
         } else {
             0.
         };
-        Columns::fit(main - px(panel) - px(LIST_MARGINS))
+        main - px(panel) - px(LIST_MARGINS)
+    }
+
+    /// Whether the list is drawn. A panel that leaves the list less than the stacked rows need
+    /// takes the whole content area; closing the panel draws the list again.
+    pub(super) fn list_shown(&self, cx: &App) -> bool {
+        self.panel.is_none() || self.list_width(cx) >= px(LIST_MIN)
     }
 
     /// The notes and the error of the last operation.
@@ -186,7 +202,7 @@ impl AppView {
             .unwrap_or_default();
         let count = |tab: &str| devices.iter().filter(|d| in_tab(d, tab)).count();
         let columns_shown = self.columns(cx);
-        let now = fleet::clock(self.clock.as_deref());
+        let now = self.now();
         let selected_key = match &self.panel {
             Some(Panel::Device(key)) => Some(key.clone()),
             _ => None,
@@ -221,6 +237,7 @@ impl AppView {
                     format!("{name} {}", count(state)),
                     self.device_filter == state,
                 )
+                .track_focus(&self.handle(format!("filter-{i}"), true, cx))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.device_filter = state.into();
                     cx.notify();
@@ -445,6 +462,12 @@ impl AppView {
             .child(note("Every gateway command runs through kubectl exec."))
             .child(self.notices());
         match &self.panel {
+            Some(panel) if !self.list_shown(cx) => div()
+                .flex()
+                .flex_1()
+                .h_full()
+                .min_w_0()
+                .child(self.panel_view(panel, cx).w_full()),
             Some(panel) => div()
                 .flex()
                 .flex_1()

@@ -67,7 +67,10 @@ pub fn fix_cell_in(w: &Words, fix: Option<Fix>, wrap: bool) -> Div {
             .flex()
             .flex_col()
             .gap(px(5.))
-            .child(text(w.fleet.time_over.to_owned(), pal().bad_ink))
+            .child(
+                text(w.fleet.time_over.to_owned(), pal().bad_ink)
+                    .debug_selector(|| "time-over".into()),
+            )
             .child(bar(1., pal().bad)),
         Some(Fix::Until { deadline, used }) => div()
             .flex()

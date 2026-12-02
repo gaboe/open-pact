@@ -204,6 +204,14 @@ impl AppView {
         self.reload_results(window, cx);
     }
 
+    /// Opens the screen without a filter, as "Show all" of the Overview asks.
+    pub fn show_all_results(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.results.state.filters = Filters::default();
+        self.results.state.selected = None;
+        self.results.state.detail = Fetch::Idle;
+        self.open_results(window, cx);
+    }
+
     /// Opens the screen for one device, as the Overview rows ask.
     pub fn show_device_results(
         &mut self,

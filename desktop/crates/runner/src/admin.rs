@@ -219,6 +219,15 @@ pub fn latest_results(devices: &[Device]) -> Vec<&Device> {
     shown
 }
 
+/// How many of the listed devices have a result. The Results screen lists results, so "Show all"
+/// counts these and not the devices that sent none.
+pub fn results_count(latest: &[&Device]) -> usize {
+    latest
+        .iter()
+        .filter(|device| device.last_result.is_some())
+        .count()
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Gateway {
     pub version: String,

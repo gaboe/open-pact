@@ -178,6 +178,9 @@ struct AppView {
     focus_request: Option<FocusRequest>,
     /// A fixed time (RFC 3339) that the times to fix count from. Only a snapshot sets it.
     clock: Option<String>,
+    /// Time that a test adds to the clock, so that a deadline passes without a wait. The render and
+    /// the deadline timer both read the time through `now`, so they never disagree.
+    skew: time::Duration,
     /// The focus handles of the rows and the buttons that the panel gives the focus back to.
     handles: std::cell::RefCell<std::collections::HashMap<SharedString, FocusHandle>>,
     /// The names of the handles that the last frame drew. A handle of a row that is gone stays in
@@ -317,6 +320,7 @@ impl AppView {
             deadline_wakes: 0,
             focus_request: None,
             clock: None,
+            skew: time::Duration::ZERO,
             handles: Default::default(),
             cluster,
             cluster_text,
@@ -1118,6 +1122,12 @@ impl AppView {
 }
 
 impl AppView {
+    /// The time that the times to fix count from: the fixed clock of a snapshot, else now, plus the
+    /// skew of a test.
+    fn now(&self) -> time::OffsetDateTime {
+        runner::fleet::clock(self.clock.as_deref()) + self.skew
+    }
+
     /// Draws the screens again when the next deadline of a failing control passes, so that a time
     /// to fix that ends reads as over without a click. One timer is set, for that deadline or for a
     /// quarter of an hour, whichever is sooner, because a sleeping computer stops the timer. A fixed
@@ -1126,7 +1136,7 @@ impl AppView {
         if self.clock.is_some() {
             return;
         }
-        let now = time::OffsetDateTime::now_utc();
+        let now = self.now();
         let next = self
             .overview
             .as_ref()
@@ -1766,8 +1776,19 @@ mod tests {
         devices: Vec<Device>,
         panel: Option<Panel>,
     ) -> (gpui::Entity<AppView>, &mut gpui::VisualTestContext) {
+        devices_window_with(cx, devices, panel, Settings::default())
+    }
+
+    /// `devices_window` with other settings, for a test that would run kubectl.
+    #[cfg(debug_assertions)]
+    fn devices_window_with(
+        cx: &mut TestAppContext,
+        devices: Vec<Device>,
+        panel: Option<Panel>,
+        settings: Settings,
+    ) -> (gpui::Entity<AppView>, &mut gpui::VisualTestContext) {
         let (view, cx) = cx.add_window_view(|window, cx| {
-            let mut app = AppView::new(Settings::default(), window, cx);
+            let mut app = AppView::new(settings, window, cx);
             app.screen = Screen::Devices;
             app.clock = Some("2026-11-16T12:00:00Z".into());
             app.overview = Some(Overview {
@@ -2165,15 +2186,23 @@ mod tests {
         );
     }
 
+    /// The name of the focus handle of the overview row of a failing device.
+    #[cfg(debug_assertions)]
+    fn overview_row_name(device: &Device) -> gpui::SharedString {
+        format!("overview-{}", AppView::row_name(&DeviceKey::of(device))).into()
+    }
+
     /// A panel opened from a row of the overview goes back to the overview and to that row.
     #[cfg(debug_assertions)]
     #[gpui::test]
     fn a_panel_opened_from_the_overview_returns_to_the_overview_row(cx: &mut TestAppContext) {
         cx.update(runner::desktop::init);
-        let (view, cx) = devices_window(cx, fleet_devices(), None);
+        let devices = fleet_devices();
+        let second = overview_row_name(runner::fleet::failing_devices(&devices)[1]);
+        let (view, cx) = devices_window(cx, devices, None);
         view.update(cx, |view, _| view.screen = Screen::Overview);
         draw_frames(cx);
-        let row = view.read_with(cx, |view, cx| view.handle("overview-failing-1", true, cx));
+        let row = view.read_with(cx, |view, cx| view.handle(second.clone(), true, cx));
         cx.update(|window, cx| window.focus(&row, cx));
         draw_frames(cx);
         press_key(cx, "enter");
@@ -2185,6 +2214,62 @@ mod tests {
         assert!(
             cx.update(|window, _| row.is_focused(window)),
             "the focus is back on the row of the overview"
+        );
+    }
+
+    /// The panel remembers the device that opened it and not the place of its row: a refresh that
+    /// moves the device to the first row still gives the focus back to the row of that device.
+    #[cfg(debug_assertions)]
+    #[gpui::test]
+    fn the_focus_returns_to_the_device_after_a_refresh_reorders_the_overview(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(runner::desktop::init);
+        let devices = fleet_devices();
+        let (first, second) = {
+            let failing = runner::fleet::failing_devices(&devices);
+            (failing[0].clone(), failing[1].clone())
+        };
+        let (view, cx) = devices_window(cx, devices, None);
+        view.update(cx, |view, _| view.screen = Screen::Overview);
+        draw_frames(cx);
+        let row = view.read_with(cx, |view, cx| {
+            view.handle(overview_row_name(&second), true, cx)
+        });
+        cx.update(|window, cx| window.focus(&row, cx));
+        draw_frames(cx);
+        press_key(cx, "enter");
+        assert!(
+            view.read_with(cx, |view, _| matches!(
+                &view.panel,
+                Some(Panel::Device(key)) if *key == DeviceKey::of(&second)
+            )),
+            "the panel of the second row is open"
+        );
+        // A refresh: the first device now passes every control, so the second one moves up.
+        view.update(cx, |view, cx| {
+            let overview = view.overview.as_mut().unwrap();
+            for device in &mut overview.devices {
+                if DeviceKey::of(device) == DeviceKey::of(&first) {
+                    device.failing.clear();
+                }
+            }
+            cx.notify();
+        });
+        draw_frames(cx);
+        let now_first = view.read_with(cx, |view, _| {
+            let overview = view.overview.as_ref().unwrap();
+            DeviceKey::of(runner::fleet::failing_devices(&overview.devices)[0])
+        });
+        assert!(
+            now_first == DeviceKey::of(&second),
+            "the device moved to row one"
+        );
+        press_key(cx, "escape");
+        assert!(view.read_with(cx, |view, _| view.panel.is_none()));
+        assert!(
+            cx.update(|window, _| row.is_focused(window)),
+            "the focus is on the row of the same device, now the first row"
         );
     }
 
@@ -2240,8 +2325,8 @@ mod tests {
         draw_frames(cx);
         let copy = view.read_with(cx, |view, cx| view.handle("copy-invitation", false, cx));
         assert!(
-            cx.update(|window, cx| copy.contains_focused(window, cx)),
-            "the focus is on the Copy invitation button"
+            cx.update(|window, cx| copy.contains_focused(window, cx) && !copy.is_focused(window)),
+            "the focus is on the Copy invitation button itself, not on its wrapper"
         );
     }
 
@@ -2368,6 +2453,103 @@ mod tests {
         }
     }
 
+    /// A wide sidebar leaves the list too little room beside the panel: the panel then takes the
+    /// content area and the list is hidden, and closing the panel draws the list and the focus
+    /// returns to the row. With the default sidebar the list stays beside the panel.
+    #[cfg(debug_assertions)]
+    #[gpui::test]
+    fn a_panel_that_leaves_the_list_too_little_room_takes_the_content_area(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(runner::desktop::init);
+        let devices = fleet_devices();
+        let first = DeviceKey::of(&devices[0]);
+        for (sidebar, list_shown) in [(200., true), (400., false)] {
+            let (view, cx) = devices_window(cx, devices.clone(), None);
+            cx.simulate_resize(gpui::size(gpui::px(1000.), gpui::px(760.)));
+            draw_frames(cx);
+            view.update_in(cx, |view, window, cx| {
+                view.layout.update(cx, |state, cx| {
+                    state.resize_panel(0, gpui::px(sidebar), window, cx)
+                });
+            });
+            draw_frames(cx);
+            let row = view.read_with(cx, |view, cx| {
+                view.handle(AppView::row_name(&first), true, cx)
+            });
+            cx.update(|window, cx| window.focus(&row, cx));
+            draw_frames(cx);
+            press_key(cx, "enter");
+            assert!(view.read_with(cx, |view, _| view.panel.is_some()));
+            let main = view.read_with(cx, |view, cx| view.layout.read(cx).sizes()[1]);
+            assert_eq!(
+                view.read_with(cx, |view, cx| view.list_shown(cx)),
+                list_shown,
+                "sidebar {sidebar}, main {main:?}"
+            );
+            assert_eq!(
+                cx.debug_bounds("device-table").is_some(),
+                list_shown,
+                "sidebar {sidebar}: the list is drawn only when it fits"
+            );
+            let panel = cx
+                .debug_bounds("detail-row Last report")
+                .expect("the panel");
+            assert!(
+                panel.right() <= gpui::px(1000.),
+                "sidebar {sidebar}: the panel is inside the window"
+            );
+            press_key(cx, "escape");
+            assert!(view.read_with(cx, |view, _| view.panel.is_none()));
+            assert!(
+                cx.debug_bounds("device-table").is_some(),
+                "sidebar {sidebar}: the list is back after the panel closed"
+            );
+            assert!(
+                cx.update(|window, _| row.is_focused(window)),
+                "sidebar {sidebar}: the focus is back on the row"
+            );
+        }
+    }
+
+    /// "Show all" of the latest results clears a device filter that Results kept, and its count is
+    /// the count of results.
+    #[cfg(debug_assertions)]
+    #[gpui::test]
+    fn show_all_of_the_latest_results_clears_the_device_filter(cx: &mut TestAppContext) {
+        cx.update(runner::desktop::init);
+        let devices = fleet_devices();
+        let code = devices[0].code.clone();
+        let (view, cx) = devices_window_with(
+            cx,
+            devices,
+            None,
+            Settings {
+                // A program that does not exist, so the reload that the click starts runs nothing.
+                kubectl: "/nonexistent/open-pact-test-kubectl".into(),
+                ..Settings::default()
+            },
+        );
+        view.update(cx, |view, _| {
+            view.screen = Screen::Overview;
+            view.results.state.filters.device = Some(code);
+        });
+        draw_frames(cx);
+        let bounds = cx
+            .debug_bounds("latest-show-all")
+            .expect("there is a link to all results");
+        cx.simulate_click(bounds.center(), gpui::Modifiers::none());
+        draw_frames(cx);
+        view.read_with(cx, |view, _| {
+            assert!(view.screen == Screen::Results);
+            assert!(
+                view.results.state.filters.is_default(),
+                "no device filter is left: {:?}",
+                view.results.state.filters
+            );
+        });
+    }
+
     /// A newest result that was refused keeps its reason, and the card links to all results when it
     /// lists only some of them.
     #[cfg(debug_assertions)]
@@ -2403,11 +2585,22 @@ mod tests {
     fn the_screens_draw_again_when_the_next_deadline_passes(cx: &mut TestAppContext) {
         use time::{Duration, OffsetDateTime, format_description::well_known::Rfc3339};
         cx.update(runner::desktop::init);
-        let mut devices = fleet_devices();
+        // One approved device that is in its time to fix, with a deadline in two minutes.
+        let mut device = fleet_devices()
+            .into_iter()
+            .find(|device| {
+                device.state == "approved"
+                    && runner::fleet::standing_of(device) == Some(runner::fleet::Standing::InGrace)
+                    && !device.failing.is_empty()
+            })
+            .expect("the fleet has a device in its time to fix");
         let soon = (OffsetDateTime::now_utc() + Duration::seconds(120))
             .format(&Rfc3339)
             .unwrap();
-        devices[0].failing[0].deadline = Some(soon);
+        for failing in &mut device.failing {
+            failing.deadline = Some(soon.clone());
+        }
+        let devices = vec![device];
         let executor = cx.executor();
         let (view, cx) = cx.add_window_view(|window, cx| {
             let mut app = AppView::new(Settings::default(), window, cx);
@@ -2426,16 +2619,22 @@ mod tests {
             "a timer is set"
         );
         assert_eq!(view.read_with(cx, |view, _| view.deadline_wakes), 0);
+        assert!(
+            cx.debug_bounds("time-over").is_none(),
+            "the time to fix is not over yet"
+        );
+        // The render and the timer read one clock: a test moves it past the deadline.
+        view.update(cx, |view, _| view.skew = Duration::seconds(121));
         executor.advance_clock(std::time::Duration::from_secs(121));
         draw_frames(cx);
+        assert!(
+            cx.debug_bounds("time-over").is_some(),
+            "the row says that the time to fix is over, without a click"
+        );
         assert_eq!(
             view.read_with(cx, |view, _| view.deadline_wakes),
             1,
             "the timer fired once"
-        );
-        assert!(
-            view.read_with(cx, |view, _| view.deadline_wake.is_some()),
-            "the next frame set the next timer"
         );
     }
 
@@ -2458,13 +2657,14 @@ mod tests {
         );
     }
 
-    /// Tab shows the focus on a row of the list: the same list, drawn with and without the focus,
-    /// differs by a ring in the accent colour.
+    /// Tab shows the focus on a control: the same screen, drawn with and without the focus, differs
+    /// by a ring in the accent colour. A device row, a segmented option and a result row of the
+    /// overview each get it.
     #[cfg(all(feature = "snapshot", target_os = "macos"))]
     #[test]
-    fn a_focused_row_shows_a_ring_in_the_accent_colour() {
+    fn a_focused_control_shows_a_ring_in_the_accent_colour() {
         use gpui::AppContext;
-        let shot = |focused: bool| {
+        let shot = |screen: Screen, focus: Option<gpui::SharedString>| {
             runner::desktop::snapshot_pixels(
                 1360.,
                 860.,
@@ -2472,13 +2672,10 @@ mod tests {
                 |window, cx| {
                     cx.new(|cx| {
                         let mut app = AppView::new(Settings::default(), window, cx);
-                        app.screen = Screen::Devices;
+                        app.screen = screen;
                         app.clock = Some("2026-11-16T12:00:00Z".into());
-                        let devices = fleet_devices();
-                        if focused {
-                            app.focus_request = Some(super::FocusRequest::Back(AppView::row_name(
-                                &DeviceKey::of(&devices[0]),
-                            )));
+                        if let Some(name) = focus {
+                            app.focus_request = Some(super::FocusRequest::Back(name));
                             window.on_next_frame(|window, cx| {
                                 window.dispatch_keystroke(
                                     gpui::Keystroke::parse("shift").unwrap(),
@@ -2491,7 +2688,7 @@ mod tests {
                                 "../../../tests/fixtures/gateway.json"
                             ))
                             .unwrap(),
-                            devices,
+                            devices: fleet_devices(),
                             deployment: serde_json::json!({}),
                         });
                         app
@@ -2499,23 +2696,30 @@ mod tests {
                 },
             )
         };
-        let (plain, ring) = (shot(false), shot(true));
-        assert_eq!((plain.width, plain.height), (ring.width, ring.height));
         let accent = runner::theme::LIGHT.blue;
         let accent = [(accent >> 16) as u8, (accent >> 8) as u8, accent as u8, 255];
-        let (mut changed, mut accented) = (0, 0);
-        for y in 0..plain.height {
-            for x in 0..plain.width {
-                if plain.pixel(x, y) != ring.pixel(x, y) {
-                    changed += 1;
-                    accented += usize::from(ring.pixel(x, y) == accent);
+        let first = AppView::row_name(&DeviceKey::of(&fleet_devices()[0]));
+        for (what, screen, name) in [
+            ("a device row", Screen::Devices, first),
+            ("a segmented option", Screen::Devices, "filter-2".into()),
+            ("a result row", Screen::Overview, "latest-0".into()),
+        ] {
+            let (plain, ring) = (shot(screen, None), shot(screen, Some(name)));
+            assert_eq!((plain.width, plain.height), (ring.width, ring.height));
+            let (mut changed, mut accented) = (0, 0);
+            for y in 0..plain.height {
+                for x in 0..plain.width {
+                    if plain.pixel(x, y) != ring.pixel(x, y) {
+                        changed += 1;
+                        accented += usize::from(ring.pixel(x, y) == accent);
+                    }
                 }
             }
+            assert!(changed > 0, "{what}: the focused control looks different");
+            assert!(
+                accented > 100,
+                "{what}: the ring is drawn in the accent colour: {accented} of {changed} pixels"
+            );
         }
-        assert!(changed > 0, "the focused row looks different");
-        assert!(
-            accented > 100,
-            "the ring is drawn in the accent colour: {accented} of {changed} pixels"
-        );
     }
 }

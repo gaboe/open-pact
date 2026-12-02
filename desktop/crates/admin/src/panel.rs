@@ -41,6 +41,8 @@ impl AppView {
                     .ghost()
                     .small()
                     .tooltip(words::ADMIN.fleet.close)
+                    // The icon has no text, so a screen reader needs the name.
+                    .accessibility_label("Close panel")
                     .disabled(self.busy)
                     .on_click(cx.listener(|this, _, _, cx| this.close_panel(cx))),
             )
@@ -66,7 +68,7 @@ impl AppView {
                 .child(self.panel_head(div(), cx))
                 .child(note("This device is no longer listed."));
         };
-        let now = fleet::clock(self.clock.as_deref());
+        let now = self.now();
         let fix = fleet::time_to_fix(&device, now);
         let over = matches!(fix, Some(Fix::Over));
         let standing = fleet::standing_of(&device).filter(|_| device.state == "approved");
