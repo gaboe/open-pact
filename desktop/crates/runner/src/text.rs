@@ -1,7 +1,7 @@
 //! Plain-words wording for CLI and gateway JSON. No UI code lives here.
 
 use crate::admin::FailingControl;
-use crate::words::{Words, library_text};
+use crate::words::{Words, library_text, translate};
 use crate::zone;
 use open_pact_core::timestamp::parse_rfc3339;
 use serde_json::Value;
@@ -95,6 +95,18 @@ fn failing_lines_in(
         .collect()
 }
 
+/// The line of one failing control in its card: when it began, how long ago, and its deadline.
+pub fn failing_detail_at(w: &Words, control: &FailingControl, now: OffsetDateTime) -> String {
+    let first = control.first_failed_at.as_str();
+    let since = readable_with_offset(w, first, zone::to_local);
+    let elapsed = failing_for(w, first, now);
+    let deadline = control.deadline.as_deref().map_or_else(
+        || w.failing.no_deadline.to_owned(),
+        |text| readable_with_offset(w, text, zone::to_local),
+    );
+    (w.failing.detail)(&since, elapsed.as_deref(), &deadline)
+}
+
 /// How long a control has failed, as the failing words write it (`2 d 3 h` in English). A start
 /// in the future reads as no time at all.
 fn failing_for(w: &Words, first_failed_at: &str, now: OffsetDateTime) -> Option<String> {
@@ -104,6 +116,14 @@ fn failing_for(w: &Words, first_failed_at: &str, now: OffsetDateTime) -> Option<
         elapsed.whole_days(),
         elapsed.whole_hours() % 24,
     ))
+}
+
+/// The name of a control in the words of the language: the name of the built-in catalog in the
+/// table of the words, else the id made readable.
+pub fn control_label(w: &Words, id: &str) -> String {
+    crate::manifest::builtin(id)
+        .map(|known| translate(w.check.names, known.name))
+        .unwrap_or_else(|| humanize(id))
 }
 
 pub fn humanize(id: &str) -> String {
@@ -301,6 +321,22 @@ mod tests {
             "a miss shows the time of the claim that first missed it and no deadline"
         );
         assert!(failing_lines_in(&EN, &[], now, plus_one).is_empty());
+    }
+
+    /// The card of a failing control says what its line in the list says, without the name.
+    #[test]
+    fn the_card_line_of_a_failing_control_is_its_list_line_without_the_name() {
+        let control = FailingControl {
+            control: "os_patch_age_days".into(),
+            first_failed_at: "2026-11-02T10:00:00Z".into(),
+            deadline: Some("2026-11-09T10:00:00Z".into()),
+        };
+        let now = parse_rfc3339("2026-11-04T13:30:00Z").unwrap();
+        for words in [&EN, &CS] {
+            let line = failing_lines_at(words, std::slice::from_ref(&control), now).remove(0);
+            let detail = failing_detail_at(words, &control, now);
+            assert_eq!(line, format!("os_patch_age_days: {detail}"));
+        }
     }
 
     #[test]

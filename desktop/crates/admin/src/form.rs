@@ -1006,7 +1006,12 @@ impl AppView {
 
     /// Moves between the Form and TOML views. Leaving the Form waits while an input holds text
     /// that is not a value yet, so that text is never dropped.
-    fn switch_view(&mut self, to_form: bool, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn switch_view(
+        &mut self,
+        to_form: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let unread = self.unread_note();
         match view_switch(self.form, to_form, unread.is_some()) {
             ViewSwitch::Stay => {}
@@ -1531,46 +1536,18 @@ impl AppView {
     pub fn manifest_editor(&self, cx: &Context<Self>) -> Div {
         let parse_error = self.draft.parse::<toml_edit::DocumentMut>().err();
         let form_blocked = parse_error.is_some() || self.busy;
-        let top = div()
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap_3()
-            .px(px(28.))
-            .pt(px(22.))
-            .child(title("Manifest").flex_1())
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_1p5()
-                    .text_size(px(13.))
-                    .text_color(rgb(pal().muted))
-                    .child("in force")
-                    .child(hash_chip(&admin::hash(&self.active))),
+        let top = self
+            .manifest_head(
+                if self.form {
+                    history::ManifestView::Form
+                } else {
+                    history::ManifestView::Toml
+                },
+                form_blocked,
+                cx,
             )
-            .child(seg(vec![
-                seg_item("form", "Form", self.form)
-                    .when(form_blocked, |item| item.opacity(0.45))
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        if !this.busy {
-                            this.switch_view(true, window, cx);
-                        }
-                    })),
-                seg_item("toml", "TOML", !self.form)
-                    .when(self.busy, |item| item.opacity(0.45))
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        if !this.busy {
-                            this.switch_view(false, window, cx);
-                        }
-                    })),
-            ]))
-            .child(
-                ghost("history-view", "History").on_click(cx.listener(|this, _, _, cx| {
-                    this.show_history = true;
-                    cx.notify();
-                })),
-            );
+            .px(px(28.))
+            .pt(px(22.));
         let mut notices = column().gap(px(8.)).flex_none().px(px(28.));
         if let Some(status) = &self.status {
             notices = notices.child(note(status.clone()));

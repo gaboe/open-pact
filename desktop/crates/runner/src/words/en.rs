@@ -2,9 +2,9 @@
 
 use super::{CONNECT_WAIT_MINUTES, Clause, Policy, Probe};
 use super::{
-    CheckWords, ChromeWords, EngineWords, FailingWords, IssueWords, LinkWords, MenuWords,
-    NoteWords, OpenStep, RemoveWords, ScheduleWords, ScreenWords, SetupWords, StatusWords,
-    ThemeWords, TimeWords, UpdateWords, Words,
+    CheckWords, ChromeWords, EngineWords, FailingWords, FleetWords, IssueWords, LinkWords,
+    MenuWords, NoteWords, OpenStep, RemoveWords, ScheduleWords, ScreenWords, SetupWords,
+    StatusWords, ThemeWords, TimeWords, UpdateWords, Words,
 };
 use crate::lang::Lang;
 use time::macros::format_description;
@@ -147,6 +147,28 @@ pub const WORDS: Words = Words {
         // The non-breaking spaces keep "(3 d 4 h)" on one line in the detail.
         elapsed: |days: i64, hours: i64| format!("{days}\u{a0}d\u{a0}{hours}\u{a0}h"),
         no_deadline: "–",
+        detail: |since: &str, elapsed: Option<&str>, deadline: &str| {
+            let elapsed = elapsed.map_or_else(String::new, |text| format!(" ({text})"));
+            format!("Failing since {since}{elapsed} · Deadline {deadline}")
+        },
+    },
+    fleet: FleetWords {
+        devices_heading: "Devices",
+        compliant: "Compliant",
+        in_grace: "In grace",
+        non_compliant: "Non-compliant",
+        inactive: "Inactive",
+        waiting: "Waiting",
+        no_waiting: "No device waits for approval.",
+        latest_results: "Latest results",
+        no_results: "No results yet.",
+        no_failing: "No device fails a control.",
+        time_over: "Time to fix is over",
+        deadline: |time: &str| format!("Deadline {time}"),
+        fail: "Fail",
+        grace: "Grace",
+        more: |count: usize| format!("{count} more"),
+        close: "Close",
     },
     remove: RemoveWords {
         button: "Remove open-pact",

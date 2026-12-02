@@ -1,6 +1,7 @@
 //! The Results screen: every check result the gateway stores, the filters above the table, and
 //! the detail panel of one result. It only runs `claims list` and `claims show` through kubectl.
 use super::*;
+use crate::look::th;
 use runner::results::{
     self, Claim, ClaimControl, ClaimDetail, ClaimList, ControlStatus, Filters, OLD_GATEWAY, Period,
     ResultFilter,
@@ -312,8 +313,8 @@ impl AppView {
         let field = |name: &'static str, body: AnyElement| {
             column().gap_1p5().child(label(name)).child(body)
         };
-        let bar = div()
-            .flex()
+        let bar = card()
+            .flex_row()
             .flex_wrap()
             .items_end()
             .gap_4()
@@ -326,24 +327,26 @@ impl AppView {
             ))
             .child(field(
                 "Result",
-                seg(ResultFilter::ALL
-                    .into_iter()
-                    .enumerate()
-                    .map(|(i, result)| {
-                        seg_item(
-                            ("result-filter", i),
-                            result.label(),
-                            state.filters.result == result,
-                        )
-                        .on_click(cx.listener(
-                            move |this, _, window, cx| {
-                                let mut filters = this.results.state.filters.clone();
-                                filters.result = result;
-                                this.apply_filters(filters, window, cx);
-                            },
-                        ))
-                    })
-                    .collect())
+                segmented(
+                    ResultFilter::ALL
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, result)| {
+                            segment(
+                                ("result-filter", i),
+                                result.label(),
+                                state.filters.result == result,
+                            )
+                            .on_click(cx.listener(
+                                move |this, _, window, cx| {
+                                    let mut filters = this.results.state.filters.clone();
+                                    filters.result = result;
+                                    this.apply_filters(filters, window, cx);
+                                },
+                            ))
+                        })
+                        .collect(),
+                )
                 .into_any_element(),
             ))
             .child(field(
@@ -379,6 +382,7 @@ impl AppView {
             .flex_1()
             .h_full()
             .min_w_0()
+            .bg(rgb(pal().card_page))
             .overflow_y_scroll()
             .gap(px(18.))
             .px(px(28.))
@@ -423,17 +427,13 @@ impl AppView {
         let head = div()
             .flex()
             .gap_3()
-            .py(px(10.))
-            .border_b_1()
-            .border_color(rgb(pal().rule_2))
-            .text_size(px(12.))
-            .font_weight(FontWeight::SEMIBOLD)
-            .text_color(rgb(pal().muted))
-            .child(div().w(px(140.)).flex_none().child("Time"))
-            .child(div().flex_1().min_w_0().child("Device"))
-            .child(div().w(px(100.)).flex_none().child("Result"))
-            .child(div().flex_1().min_w_0().child("Failed checks"));
-        let mut table = table().child(head);
+            .px(px(16.))
+            .py(px(9.))
+            .child(th("Time").w(px(150.)).flex_none())
+            .child(th("Device").flex_1().min_w_0())
+            .child(th("Result").w(px(100.)).flex_none())
+            .child(th("Failed checks").flex_1().min_w_0());
+        let mut table = card().p(px(0.)).overflow_hidden().child(head);
         for (index, claim) in list.claims.iter().enumerate() {
             table = table.child(self.result_row(index, claim, cx));
         }
@@ -451,26 +451,23 @@ impl AppView {
             .unwrap_or("No note");
         div()
             .id(("claim", index))
+            .tab_index(0)
             .flex()
             .gap_3()
-            .px(px(10.))
-            .mx(px(-10.))
+            .px(px(16.))
             .py(px(10.))
-            .border_b_1()
+            .border_t_1()
             .border_color(rgb(pal().rule_2))
             .cursor_pointer()
-            .when(selected, |row| {
-                row.bg(rgb(pal().blue_wash))
-                    .rounded(px(8.))
-                    .border_color(rgba(pal().transparent))
-            })
+            .when(selected, |row| row.bg(rgb(pal().blue_wash)))
             .when(!selected, |row| {
                 row.hover(|hover| hover.bg(rgb(pal().row_hover)))
             })
             .child(
                 div()
-                    .w(px(140.))
+                    .w(px(150.))
                     .flex_none()
+                    .text_color(rgb(pal().ink_2))
                     .child(readable_local(&runner::words::EN, &claim.received_at)),
             )
             .child(
@@ -520,7 +517,7 @@ impl AppView {
             .p(px(22.))
             .border_l_1()
             .border_color(rgb(pal().rule))
-            .bg(rgb(pal().panel));
+            .bg(rgb(pal().surface));
         let header = div()
             .flex()
             .items_center()

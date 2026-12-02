@@ -5,6 +5,7 @@ pub mod desktop;
 #[cfg(feature = "client")]
 pub mod engine;
 pub mod file_lock;
+pub mod fleet;
 pub mod lang;
 pub mod link;
 pub mod manifest;

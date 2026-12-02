@@ -43,6 +43,7 @@ pub struct Words {
     pub time: TimeWords,
     pub link: LinkWords,
     pub failing: FailingWords,
+    pub fleet: FleetWords,
     pub remove: RemoveWords,
     pub notes: NoteWords,
     pub setup: SetupWords,
@@ -290,6 +291,36 @@ pub struct FailingWords {
     pub elapsed: fn(i64, i64) -> String,
     /// The deadline when the gateway does not know one.
     pub no_deadline: &'static str,
+    /// The line of one failing control in its card, without the control's name. The arguments are
+    /// when it began to fail, its elapsed time and its deadline.
+    pub detail: fn(&str, Option<&str>, &str) -> String,
+}
+
+/// The standings and the cards of the administrator's overview, device list and device panel.
+pub struct FleetWords {
+    /// The heading of the hero card of the overview.
+    pub devices_heading: &'static str,
+    pub compliant: &'static str,
+    pub in_grace: &'static str,
+    pub non_compliant: &'static str,
+    pub inactive: &'static str,
+    /// The heading of the card of devices that wait for approval.
+    pub waiting: &'static str,
+    pub no_waiting: &'static str,
+    pub latest_results: &'static str,
+    pub no_results: &'static str,
+    pub no_failing: &'static str,
+    /// What a device that failed its control shows in place of a deadline once the time is gone.
+    pub time_over: &'static str,
+    /// "Deadline 16 Nov 2026, 14:00": the argument is the time.
+    pub deadline: fn(&str) -> String,
+    /// The pill of a failing control.
+    pub fail: &'static str,
+    /// The label of the grace a control had, over its length.
+    pub grace: &'static str,
+    /// "2 more": the devices a card leaves out.
+    pub more: fn(usize) -> String,
+    pub close: &'static str,
 }
 
 /// The status screen: its rows, buttons, banners and the sentences of its checks.
@@ -1532,6 +1563,20 @@ mod tests {
             (EN.chrome.working, CS.chrome.working),
             (EN.chrome.waiting_for_job, CS.chrome.waiting_for_job),
             (EN.failing.label, CS.failing.label),
+            (EN.fleet.devices_heading, CS.fleet.devices_heading),
+            (EN.fleet.compliant, CS.fleet.compliant),
+            (EN.fleet.in_grace, CS.fleet.in_grace),
+            (EN.fleet.non_compliant, CS.fleet.non_compliant),
+            (EN.fleet.inactive, CS.fleet.inactive),
+            (EN.fleet.waiting, CS.fleet.waiting),
+            (EN.fleet.no_waiting, CS.fleet.no_waiting),
+            (EN.fleet.latest_results, CS.fleet.latest_results),
+            (EN.fleet.no_results, CS.fleet.no_results),
+            (EN.fleet.no_failing, CS.fleet.no_failing),
+            (EN.fleet.time_over, CS.fleet.time_over),
+            (EN.fleet.fail, CS.fleet.fail),
+            (EN.fleet.grace, CS.fleet.grace),
+            (EN.fleet.close, CS.fleet.close),
             (EN.remove.button, CS.remove.button),
             (EN.remove.title, CS.remove.title),
             (EN.remove.intro, CS.remove.intro),

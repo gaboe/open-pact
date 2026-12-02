@@ -1,6 +1,11 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+mod devices;
 mod form;
+mod history;
+mod look;
+mod overview;
+mod panel;
 mod results;
 mod words;
 
@@ -58,12 +63,27 @@ impl DeviceKey {
 #[derive(Clone)]
 enum Dialog {
     Apply,
-    /// The enrolment that was clicked. The overview is read for it each time the dialog is drawn.
-    Device(DeviceKey),
     Restore(Restore, String),
     Revoke(Device),
     Approve(Device),
+}
+
+/// What the side panel of the Devices screen shows.
+#[derive(Clone)]
+enum Panel {
+    /// The enrolment that was clicked. The overview is read for it each time the panel is drawn.
+    Device(DeviceKey),
     Invitation(Option<Invitation>),
+}
+
+/// The control that gets the keyboard focus at the next draw.
+enum FocusRequest {
+    /// The panel that just opened: its first control.
+    Panel,
+    /// The note of a new invitation.
+    InvitationNote,
+    /// The control that opened the panel, by its name.
+    Back(SharedString),
 }
 
 enum Operation {
@@ -151,6 +171,15 @@ struct AppView {
     admin: Admin,
     screen: Screen,
     dialog: Option<Dialog>,
+    /// The side panel of the Devices screen.
+    panel: Option<Panel>,
+    /// The control that gets the focus when the panel closes.
+    panel_back: Option<SharedString>,
+    focus_request: Option<FocusRequest>,
+    /// A fixed time (RFC 3339) that the times to fix count from. Only a snapshot sets it.
+    clock: Option<String>,
+    /// The focus handles of the rows and the buttons that the panel gives the focus back to.
+    handles: std::cell::RefCell<std::collections::HashMap<SharedString, FocusHandle>>,
     cluster: Choice,
     cluster_text: Entity<InputState>,
     namespace: Choice,
@@ -267,6 +296,11 @@ impl AppView {
             admin: Admin::new(Runner::default(), settings.clone()),
             screen: Screen::Setup,
             dialog: None,
+            panel: None,
+            panel_back: None,
+            focus_request: None,
+            clock: None,
+            handles: Default::default(),
             cluster,
             cluster_text,
             namespace,
@@ -557,7 +591,7 @@ impl AppView {
                     Ok(Outcome::Setup(settings, active, overview, history)) => {
                         this.admin.use_settings(settings); this.active = active.clone(); this.replace_draft(active);
                         this.overview = Some(overview);
-                        this.close_gone_device_dialog();
+                        this.close_gone_panel();
                         this.forget_results_gateway(window, cx);
                         let skipped = history.warnings.len();
                         this.history = Some(history);
@@ -579,7 +613,7 @@ impl AppView {
                                 this.error = Some(format!("The manifest on the gateway changed. Fix {field} or discard your edits, then refresh again."));
                             }
                         }
-                        this.active = active; this.overview = Some(overview); this.close_gone_device_dialog(); this.status = Some("Gateway and active manifest refreshed.".into());
+                        this.active = active; this.overview = Some(overview); this.close_gone_panel(); this.status = Some("Gateway and active manifest refreshed.".into());
                     }
                     Ok(Outcome::WriteFailed(error, stored, gateway)) => {
                         this.dialog = None;
@@ -609,7 +643,7 @@ impl AppView {
                         if let Some(overview) = &mut this.overview { overview.devices = devices; }
                         this.status = Some("Device list refreshed.".into());
                     }
-                    Ok(Outcome::Invitation(invitation)) => { this.dialog = Some(Dialog::Invitation(Some(invitation))); this.status = None; }
+                    Ok(Outcome::Invitation(invitation)) => { this.panel = Some(Panel::Invitation(Some(invitation))); this.status = None; }
                     Err(error) => { this.error = Some(error); this.status = None; }
                 }
                 cx.notify();
@@ -710,430 +744,6 @@ impl AppView {
                 .child(runs("and", "kubectl exec deploy/open-pact-gateway -- open-pact-gateway manifest history --json")))
     }
 
-    fn overview_screen(&self, cx: &Context<Self>) -> Div {
-        let mut view = column().gap(px(18.));
-        let Some(overview) = &self.overview else {
-            return view.child(title("Gateway"));
-        };
-        let ready = admin::ready(&overview.deployment);
-        let hash = overview.gateway.manifest_hash.clone();
-        let copy = hash.clone();
-        let version = overview.gateway.version.clone();
-        let cell = |name: &'static str, value: Div| {
-            div()
-                .px(px(14.))
-                .py(px(12.))
-                .border_r_1()
-                .border_color(rgb(pal().rule))
-                .child(
-                    div()
-                        .text_size(px(12.))
-                        .text_color(rgb(pal().muted))
-                        .child(name),
-                )
-                .child(value.mt(px(2.)))
-        };
-        let fact = |text: String| {
-            div()
-                .text_size(px(15.))
-                .font_weight(FontWeight::SEMIBOLD)
-                .child(text)
-        };
-        view = view
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_3()
-                    .child(title("Gateway").flex_1())
-                    .child(pill(
-                        if ready {
-                            "Running"
-                        } else {
-                            "Gateway is not ready"
-                        },
-                        if ready { Tone::Good } else { Tone::Warn },
-                    )),
-            )
-            .child(
-                div()
-                    .flex()
-                    .overflow_hidden()
-                    .rounded(px(10.))
-                    .border_1()
-                    .border_color(rgb(pal().rule))
-                    .child(
-                        cell(
-                            "Version",
-                            fact(if version.starts_with('v') {
-                                version
-                            } else {
-                                format!("v{version}")
-                            }),
-                        )
-                        .w(px(120.)),
-                    )
-                    .child(
-                        cell(
-                            "Manifest in force",
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_1()
-                                .child(hash_chip(&hash))
-                                .child(
-                                    ghost("copy-hash", "Copy")
-                                        .xsmall()
-                                        .tooltip(hash.clone())
-                                        .on_click(cx.listener(move |_, _, _, cx| {
-                                            cx.write_to_clipboard(ClipboardItem::new_string(
-                                                copy.clone(),
-                                            ))
-                                        })),
-                                ),
-                        )
-                        .w(px(230.)),
-                    )
-                    .child(
-                        cell("Devices", fact(devices_summary(&overview.gateway.devices))).flex_1(),
-                    )
-                    .child(
-                        cell(
-                            "Automatic approval",
-                            fact(if overview.gateway.auto_approve {
-                                "On".into()
-                            } else {
-                                "Off".into()
-                            }),
-                        )
-                        .w(px(160.))
-                        .border_r_0(),
-                    ),
-            )
-            .child(label("Latest results"));
-        let mut results = table().child(result_header());
-        for (index, device) in admin::latest_results(&overview.devices)
-            .into_iter()
-            .enumerate()
-        {
-            let result = result_text(device.last_result.as_ref());
-            let reasons = reasons_text(device.last_reasons.as_ref());
-            let code = device.code.clone();
-            results = results.child(
-                result_row(
-                    device
-                        .last_claim_at
-                        .as_deref()
-                        .map(|text| readable_local(&runner::words::EN, text))
-                        .unwrap_or_else(|| "–".into()),
-                    div().child(device.note.clone()),
-                    &result,
-                    if reasons.is_empty() {
-                        "–".into()
-                    } else {
-                        reasons
-                    },
-                )
-                .id(("latest-result", index))
-                .cursor_pointer()
-                .hover(|row| row.bg(rgb(pal().row_hover)))
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.show_device_results(code.clone(), window, cx);
-                })),
-            );
-        }
-        view.child(results)
-            .child(column().gap_1().child(runs("runs", "kubectl get deploy/open-pact-gateway -o json")).child(runs("and", "kubectl exec deploy/open-pact-gateway -- open-pact-gateway devices list --json")))
-    }
-
-    fn manifest_history(&self, cx: &Context<Self>) -> Div {
-        column()
-            .gap(px(14.))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_3()
-                    .child(title("Manifest").flex_1())
-                    .child(ghost("back-editor", "Back to editor").on_click(cx.listener(
-                        |this, _, _, cx| {
-                            this.show_history = false;
-                            cx.notify();
-                        },
-                    ))),
-            )
-            .child(self.history_screen(cx))
-    }
-
-    fn history_screen(&self, cx: &Context<Self>) -> Div {
-        let mut view =
-            column().gap(px(14.)).child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(title("History").flex_1())
-                    .child(
-                        Button::new("sync")
-                            .label("Sync now")
-                            .small()
-                            .disabled(self.busy)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.run(Operation::Sync, window, cx)
-                            })),
-                    )
-                    .child(
-                        Button::new("open-backups")
-                            .label("Open folder")
-                            .small()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                cx.reveal_path(&this.admin.backup_dir())
-                            })),
-                    ),
-            );
-        let Some(history) = &self.history else {
-            return view.child(note("No history synced yet."));
-        };
-        view = view.child(note(format!(
-            "Last sync {}",
-            readable_local(&runner::words::EN, &history.synced_at)
-        )));
-        for warning in &history.warnings {
-            view = view.child(banner(warning.clone(), pal().bad, pal().bad_wash));
-        }
-        let mut versions = table();
-        for (i, version) in history.versions.iter().enumerate() {
-            let selected = Restore::Server(version.clone());
-            versions = versions.child(row(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        div()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(format!("Version {}", version.version)),
-                    )
-                    .child(note(format!(
-                        "{} · {}",
-                        readable_local(&runner::words::EN, &version.created_at),
-                        version.note
-                    )))
-                    .when(version.active, |line| {
-                        line.child(pill("Active", Tone::Good))
-                    }),
-                Button::new(("server-restore", i))
-                    .label("Restore")
-                    .small()
-                    .disabled(self.busy || version.active)
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.run(Operation::PreviewRestore(selected.clone()), window, cx)
-                    })),
-            ));
-        }
-        view = view.child(versions).child(label("Local backups"));
-        let mut backups = table();
-        for (i, backup) in history.backups.iter().enumerate() {
-            let selected = Restore::Local(backup.clone());
-            backups = backups.child(row(
-                div().font_family(mono()).text_size(px(12.5)).child(
-                    backup
-                        .path
-                        .file_name()
-                        .unwrap_or_default()
-                        .to_string_lossy()
-                        .into_owned(),
-                ),
-                Button::new(("local-restore", i))
-                    .label("Restore")
-                    .small()
-                    .disabled(self.busy)
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.run(Operation::PreviewRestore(selected.clone()), window, cx)
-                    })),
-            ));
-        }
-        view.child(backups)
-    }
-
-    fn devices_screen(&self, cx: &Context<Self>) -> Div {
-        let devices = self
-            .overview
-            .as_ref()
-            .map(|overview| overview.devices.as_slice())
-            .unwrap_or_default();
-        let count = |tab: &str| devices.iter().filter(|d| in_tab(d, tab)).count();
-        let mut view = column()
-            .gap(px(18.))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_3()
-                    .child(title("Devices").flex_1())
-                    .child(
-                        Button::new("invite")
-                            .label("New invitation")
-                            .primary()
-                            .disabled(self.busy)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.dialog = Some(Dialog::Invitation(None));
-                                cx.notify();
-                            })),
-                    ),
-            )
-            .child(tabs(
-                [
-                    ("pending", "Waiting"),
-                    ("approved", "Approved"),
-                    ("inactive", "Inactive"),
-                    ("revoked", "Revoked"),
-                ]
-                .into_iter()
-                .enumerate()
-                .map(|(i, (state, name))| {
-                    tab_item(
-                        ("filter", i),
-                        format!("{name} {}", count(state)),
-                        self.device_filter == state,
-                    )
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.device_filter = state.into();
-                        cx.notify();
-                    }))
-                })
-                .collect(),
-            ));
-        let mut list = div().flex().flex_col().child(device_header());
-        if let Some(overview) = &self.overview {
-            for (i, device) in overview
-                .devices
-                .iter()
-                .filter(|d| in_tab(d, &self.device_filter))
-                .enumerate()
-            {
-                let selected = device.clone();
-                let opened = DeviceKey::of(device);
-                let result = result_text(device.last_result.as_ref());
-                let reasons = reasons_text(device.last_reasons.as_ref());
-                let action = if device.state == "pending" && !overview.gateway.auto_approve {
-                    Some(
-                        Button::new(("approve", i))
-                            .label("Approve")
-                            .primary()
-                            .small()
-                            .disabled(self.busy)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if this.busy || this.dialog.is_some() {
-                                    return;
-                                }
-                                this.dialog = Some(Dialog::Approve(selected.clone()));
-                                cx.notify();
-                            })),
-                    )
-                } else if device.state == "approved" {
-                    Some(
-                        Button::new(("revoke", i))
-                            .label("Revoke")
-                            .danger()
-                            .outline()
-                            .small()
-                            .disabled(self.busy)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if this.busy || this.dialog.is_some() {
-                                    return;
-                                }
-                                this.dialog = Some(Dialog::Revoke(selected.clone()));
-                                cx.notify();
-                            })),
-                    )
-                } else {
-                    None
-                };
-                let info = div()
-                    .id(("device-open", i))
-                    .flex_1()
-                    .flex()
-                    .items_center()
-                    .gap_3()
-                    .cursor_pointer()
-                    .hover(|row| row.bg(rgb(pal().row_hover)))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if this.busy || this.dialog.is_some() {
-                            return;
-                        }
-                        this.dialog = Some(Dialog::Device(opened.clone()));
-                        cx.notify();
-                    }))
-                    .child(
-                        div()
-                            .w(px(140.))
-                            .flex_none()
-                            .whitespace_nowrap()
-                            .font_family(mono())
-                            .child(device.code.clone()),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .flex()
-                            .flex_col()
-                            .child(device.note.clone())
-                            .when(!reasons.is_empty(), |cell| cell.child(note(reasons))),
-                    )
-                    .child(
-                        div().w(px(160.)).child(
-                            device
-                                .last_claim_at
-                                .as_deref()
-                                .map(|text| readable_local(&runner::words::EN, text))
-                                .unwrap_or_else(|| "–".into()),
-                        ),
-                    )
-                    .child(
-                        div()
-                            .w(px(120.))
-                            .text_color(rgb(tone_text(result_tone(&result))))
-                            .child(result),
-                    );
-                list = list.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_3()
-                        .py(px(10.))
-                        .border_b_1()
-                        .border_color(rgb(pal().rule_2))
-                        .child(info)
-                        .child(div().w(px(90.)).flex().justify_end().children(action)),
-                );
-            }
-        }
-        view = view.child(list);
-        view.child(
-            runs(
-                "Revoke runs",
-                "open-pact-gateway devices revoke <pseudonym>",
-            )
-            .child(note("after a confirmation that says it is final.")),
-        )
-        .child(note("Every gateway command runs through kubectl exec."))
-    }
-
-    /// Closes the device dialog when its device is no longer in the overview.
-    fn close_gone_device_dialog(&mut self) {
-        let gone = match (&self.dialog, &self.overview) {
-            (Some(Dialog::Device(key)), Some(overview)) => {
-                listed_device(&overview.devices, key).is_none()
-            }
-            (Some(Dialog::Device(_)), None) => true,
-            _ => false,
-        };
-        if gone {
-            self.dialog = None;
-        }
-    }
-
     fn dialog(&self, dialog: Dialog, cx: &Context<Self>) -> Div {
         let heading = |text: &'static str| {
             div()
@@ -1214,125 +824,6 @@ impl AppView {
                         confirm.primary()
                     }));
             }
-            Dialog::Device(key) => 'device: {
-                let Some(device) = self
-                    .overview
-                    .as_ref()
-                    .and_then(|overview| listed_device(&overview.devices, &key))
-                    .cloned()
-                else {
-                    view = view.child(note("This device is no longer listed."));
-                    break 'device;
-                };
-                let show_code = device.code.clone();
-                let revoke_target = device.clone();
-                view = view.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(code(device.code.clone()))
-                        .child(
-                            div()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child(device.note.clone()),
-                        ),
-                );
-                for (label, lines) in device_detail_rows(&device) {
-                    view = view.child(detail_row(
-                        label,
-                        column()
-                            .gap_1()
-                            .children(lines.into_iter().map(|line| div().child(line))),
-                    ));
-                }
-                let mut buttons = actions().child(
-                    Button::new("device-results")
-                        .label("Show results")
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.dialog = None;
-                            this.show_device_results(show_code.clone(), window, cx);
-                        })),
-                );
-                if device.state == "approved" {
-                    buttons = buttons.child(
-                        Button::new("device-revoke")
-                            .label("Revoke")
-                            .danger()
-                            .disabled(self.busy)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.dialog = Some(Dialog::Revoke(revoke_target.clone()));
-                                cx.notify();
-                            })),
-                    );
-                }
-                view = view.child(buttons.child(close));
-            }
-            Dialog::Invitation(invitation) => {
-                view = view
-                    .child(heading("New invitation"))
-                    .child(
-                        column()
-                            .gap_1p5()
-                            .child(label("Note for you"))
-                            .child(Input::new(&self.invitation_note)),
-                    )
-                    .child(
-                        column().gap_1p5().child(label("Valid for")).child(seg([
-                            ("24h", "24 h"),
-                            ("72h", "72 h"),
-                            ("7d", "7 days"),
-                        ]
-                        .into_iter()
-                        .enumerate()
-                        .map(|(i, (ttl, name))| {
-                            seg_item(("ttl", i), name, self.ttl == ttl).on_click(cx.listener(
-                                move |this, _, _, cx| {
-                                    this.ttl = ttl.into();
-                                    cx.notify();
-                                },
-                            ))
-                        })
-                        .collect())),
-                    );
-                if let Some(invitation) = invitation {
-                    let text = invitation.invitation.clone();
-                    view = view.child(column().gap_1p5().child(label("Send this line to the person"))
-                            .child(div().px(px(12.)).py(px(10.)).rounded(px(8.)).border_1().border_color(rgb(pal().field_border)).font_family(mono()).text_size(px(12.5)).child(invitation.invitation)))
-                        .child(div().flex().flex_wrap().items_center().gap_1p5().text_size(px(13.)).text_color(rgb(pal().muted))
-                            .child(div().min_w_0().child(format!("Expires {}. Tell them the company key fingerprint by another channel if they ask:", readable_local(&runner::words::EN, &invitation.expires_at))))
-                            .child(code(invitation.company_key_fingerprint)))
-                        .child(actions().child(close).child(Button::new("copy").label("Copy invitation").primary().on_click(cx.listener(move |_, _, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(text.clone()))))));
-                } else {
-                    view = view
-                        .child(runs(
-                            "runs",
-                            format!(
-                                "kubectl exec deploy/open-pact-gateway -- open-pact-gateway invite --ttl {} {} --json",
-                                shell_quote(&self.ttl),
-                                shell_quote(&format!("--note={}", self.invitation_note.read(cx).value()))
-                            ),
-                        ))
-                        .child(
-                            actions().child(close).child(
-                                Button::new("create")
-                                    .label("Create invitation")
-                                    .primary()
-                                    .disabled(self.busy)
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.run(
-                                            Operation::Invite(
-                                                this.ttl.clone(),
-                                                this.invitation_note.read(cx).value().to_string(),
-                                            ),
-                                            window,
-                                            cx,
-                                        );
-                                    })),
-                            ),
-                        );
-                }
-            }
         }
         div()
             .w(px(520.))
@@ -1352,55 +843,6 @@ impl AppView {
     }
 }
 
-fn result_header() -> Div {
-    div()
-        .flex()
-        .gap_3()
-        .py(px(10.))
-        .border_b_1()
-        .border_color(rgb(pal().rule_2))
-        .text_size(px(12.))
-        .font_weight(FontWeight::SEMIBOLD)
-        .text_color(rgb(pal().muted))
-        .child(div().w(px(160.)).flex_none().child("Time"))
-        .child(div().w(px(220.)).flex_none().child("Device"))
-        .child(div().w(px(190.)).flex_none().child("Result"))
-        .child(div().flex_1().min_w_0().child("Reason"))
-}
-
-fn result_row(time: String, device: Div, result: &str, reasons: String) -> Div {
-    div()
-        .flex()
-        .gap_3()
-        .py(px(10.))
-        .border_b_1()
-        .border_color(rgb(pal().rule_2))
-        .child(div().w(px(160.)).flex_none().child(time))
-        .child(
-            div()
-                .w(px(220.))
-                .flex_none()
-                .min_w_0()
-                .overflow_hidden()
-                .child(device),
-        )
-        .child(
-            div()
-                .w(px(190.))
-                .flex_none()
-                .text_color(rgb(tone_text(result_tone(result))))
-                .child(result.to_owned()),
-        )
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .text_size(px(13.))
-                .text_color(rgb(pal().muted))
-                .child(reasons),
-        )
-}
-
 /// Whether a device is inactive: approved, and inactive under its manifest's threshold.
 fn is_inactive(device: &Device) -> bool {
     device.state == "approved" && device.standing.as_deref() == Some("inactive")
@@ -1408,13 +850,11 @@ fn is_inactive(device: &Device) -> bool {
 
 /// The standing of a device as the detail names it. The four values are those of `claims list`.
 fn standing_label(standing: Option<&str>) -> &'static str {
-    match standing {
-        Some("compliant") => "Compliant",
-        Some("in_grace") => "In grace",
-        Some("non_compliant") => "Non-compliant",
-        Some("inactive") => "Inactive",
-        _ => "–",
-    }
+    standing
+        .and_then(runner::fleet::Standing::parse)
+        .map_or("–", |standing| {
+            runner::fleet::label(&words::ADMIN, standing)
+        })
 }
 
 /// Whether a device belongs to the tab `tab`: a state, or `inactive`.
@@ -1446,8 +886,8 @@ fn in_tab(device: &Device, tab: &str) -> bool {
 }
 
 /// The rows of the device detail in the order the dialog shows them: a label and the lines of its
-/// value. The dialog draws exactly these rows. "Reasons" and "Failing controls" are rows only when
-/// the device has something to show.
+/// value. The panel draws these rows under the card of each failing control. "Reasons" is a row
+/// only when the device has something to show.
 fn device_detail_rows(device: &runner::admin::Device) -> Vec<(&'static str, Vec<String>)> {
     let reasons: Vec<String> = device
         .last_reasons
@@ -1495,46 +935,7 @@ fn device_detail_rows(device: &runner::admin::Device) -> Vec<(&'static str, Vec<
         "Access until",
         vec![time(device.access_until.as_deref(), "–")],
     ));
-    let failing = runner::text::failing_lines(&runner::words::EN, &device.failing);
-    if !failing.is_empty() {
-        rows.push((runner::words::EN.failing.label, failing));
-    }
     rows
-}
-
-/// One label and its value in the device dialog.
-fn detail_row(label: &'static str, value: impl IntoElement) -> Div {
-    div()
-        .flex()
-        .gap_3()
-        .items_start()
-        .debug_selector(|| format!("detail-row {label}"))
-        .child(
-            div()
-                .w(px(120.))
-                .flex_none()
-                .text_color(rgb(pal().muted))
-                .child(label),
-        )
-        .child(div().flex_1().min_w_0().child(value))
-}
-
-fn device_header() -> Div {
-    div()
-        .flex()
-        .items_center()
-        .gap_3()
-        .py(px(10.))
-        .border_b_1()
-        .border_color(rgb(pal().rule_2))
-        .text_size(px(12.))
-        .font_weight(FontWeight::SEMIBOLD)
-        .text_color(rgb(pal().muted))
-        .child(div().w(px(140.)).flex_none().child("Device code"))
-        .child(div().flex_1().child("Note"))
-        .child(div().w(px(160.)).child("Last result"))
-        .child(div().w(px(120.)).child("Result"))
-        .child(div().w(px(90.)))
 }
 
 fn diff_view(diff: &str) -> Stateful<Div> {
@@ -1569,15 +970,6 @@ fn diff_view(diff: &str) -> Stateful<Div> {
                     line.to_owned()
                 })
         }))
-}
-
-fn tone_text(tone: Tone) -> u32 {
-    match tone {
-        Tone::Good => pal().good,
-        Tone::Warn => pal().warn_text,
-        Tone::Bad => pal().bad,
-        _ => pal().ink_2,
-    }
 }
 
 impl AppView {
@@ -1652,6 +1044,34 @@ impl AppView {
     }
 }
 
+impl AppView {
+    /// Gives the keyboard focus to what the last change asked for. The panel that just opened
+    /// takes the focus as a container, and the next frame moves it to the first control inside.
+    fn give_focus(&mut self, request: FocusRequest, window: &mut Window, cx: &mut Context<Self>) {
+        match request {
+            FocusRequest::Panel => {
+                let panel = self.handle("panel", false, cx);
+                window.focus(&panel, cx);
+                window.on_next_frame(|window, cx| window.focus_next(cx));
+            }
+            FocusRequest::InvitationNote => {
+                let note = self.invitation_note.read(cx).focus_handle(cx);
+                window.focus(&note, cx);
+            }
+            FocusRequest::Back(name) => {
+                let handle = self.handles.borrow().get(&name).cloned();
+                if let Some(handle) = handle {
+                    window.focus(&handle, cx);
+                    // A button sits inside its wrapper: the next control is the button itself.
+                    if name == "invite" {
+                        window.on_next_frame(|window, cx| window.focus_next(cx));
+                    }
+                }
+            }
+        }
+    }
+}
+
 impl Render for AppView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let _ = (
@@ -1668,7 +1088,8 @@ impl Render for AppView {
             Screen::Results => self.results_screen(cx),
         };
         let wide = self.screen == Screen::Results
-            || (self.screen == Screen::Manifest && !self.show_history);
+            || (self.screen == Screen::Manifest && !self.show_history)
+            || (self.screen == Screen::Devices && self.panel.is_some());
         // The title bar call of Windows cannot show its failure without a console.
         if let Some(failure) = runner::desktop::take_frame_failure() {
             self.admin.runner.note("Title bar colour", &failure);
@@ -1749,6 +1170,7 @@ impl Render for AppView {
                 .flex_1()
                 .h_full()
                 .min_w_0()
+                .bg(rgb(pal().card_page))
                 .child(content)
         } else {
             column()
@@ -1756,6 +1178,7 @@ impl Render for AppView {
                 .flex_1()
                 .h_full()
                 .min_w_0()
+                .bg(rgb(pal().card_page))
                 .overflow_y_scroll()
                 .gap(px(18.))
                 .px(px(28.))
@@ -1773,6 +1196,14 @@ impl Render for AppView {
         let mut root = div()
             .relative()
             .size_full()
+            // Escape closes a dialog. The panel closes on Escape in its own shell.
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                if event.keystroke.key == "escape" && this.dialog.is_some() && !this.busy {
+                    this.dialog = None;
+                    cx.notify();
+                    cx.stop_propagation();
+                }
+            }))
             .flex()
             .flex_col()
             .bg(rgb(pal().page))
@@ -1811,6 +1242,9 @@ impl Render for AppView {
                     cx.notify();
                 }),
             ));
+        if let Some(request) = self.focus_request.take() {
+            self.give_focus(request, window, cx);
+        }
         if let Some(dialog) = self.dialog.clone() {
             root = root.child(
                 div()
@@ -1886,28 +1320,9 @@ fn snapshots(output: PathBuf) {
         ("admin-k-update", Screen::Overview, true, None),
         ("admin-l-devices", Screen::Devices, true, None),
         ("admin-y-devices-inactive", Screen::Devices, true, None),
-        (
-            "admin-z-device-detail",
-            Screen::Devices,
-            true,
-            Some(Dialog::Device(DeviceKey::of(
-                &serde_json::from_str::<Vec<Device>>(include_str!(
-                    "../../../tests/fixtures/devices.json"
-                ))
-                .unwrap()[3],
-            ))),
-        ),
-        (
-            "admin-z2-device-failing",
-            Screen::Devices,
-            true,
-            Some(Dialog::Device(DeviceKey::of(
-                &serde_json::from_str::<Vec<Device>>(include_str!(
-                    "../../../tests/fixtures/devices.json"
-                ))
-                .unwrap()[3],
-            ))),
-        ),
+        ("admin-z-device-detail", Screen::Devices, true, None),
+        ("admin-z2-device-failing", Screen::Devices, true, None),
+        ("admin-z3-fleet-panel", Screen::Devices, true, None),
         ("admin-t-results", Screen::Results, true, None),
         ("admin-u-result-detail", Screen::Results, true, None),
         ("admin-v-results-empty", Screen::Results, true, None),
@@ -1923,15 +1338,7 @@ fn snapshots(output: PathBuf) {
         ("admin-q-add-check-scrolled", Screen::Manifest, true, None),
         ("admin-s-check-line", Screen::Manifest, false, None),
         ("admin-d-apply", Screen::Manifest, true, Some(Dialog::Apply)),
-        (
-            "admin-e-invitation",
-            Screen::Devices,
-            true,
-            Some(Dialog::Invitation(Some(
-                serde_json::from_str(include_str!("../../../tests/fixtures/invitation.json"))
-                    .unwrap(),
-            ))),
-        ),
+        ("admin-e-invitation", Screen::Devices, true, None),
         ("admin-f-history", Screen::Manifest, true, None),
         (
             "admin-g-restore",
@@ -1952,6 +1359,16 @@ fn snapshots(output: PathBuf) {
         let (width, height) = if screen == Screen::Results {
             (1440., 880.)
         } else if matches!(name, "admin-p-add-check-all" | "admin-q-add-check-scrolled") {
+            (1360., 860.)
+        } else if matches!(
+            name,
+            "admin-a-overview"
+                | "admin-l-devices"
+                | "admin-e-invitation"
+                | "admin-z-device-detail"
+                | "admin-z2-device-failing"
+                | "admin-z3-fleet-panel"
+        ) {
             (1360., 860.)
         } else if screen == Screen::Manifest {
             (
@@ -1990,6 +1407,15 @@ fn snapshots(output: PathBuf) {
             app.admin.backup_root = "/fictional/backups".into();
             app.theme = theme;
             app.screen = screen; app.form = form; app.dialog = dialog;
+            app.clock = Some("2026-11-16T12:00:00Z".into());
+            let fleet_scene = matches!(name, "admin-a-overview" | "admin-l-devices" | "admin-e-invitation" | "admin-z3-fleet-panel");
+            let scene_devices: Vec<Device> = serde_json::from_str(if fleet_scene { include_str!("../../../tests/fixtures/fleet.json") } else { include_str!("../../../tests/fixtures/devices.json") }).unwrap();
+            app.panel = match name {
+                "admin-z-device-detail" | "admin-z2-device-failing" => Some(Panel::Device(DeviceKey::of(&scene_devices[3]))),
+                "admin-z3-fleet-panel" => Some(Panel::Device(DeviceKey::of(&scene_devices[1]))),
+                "admin-e-invitation" => Some(Panel::Invitation(Some(serde_json::from_str(include_str!("../../../tests/fixtures/invitation.json")).unwrap()))),
+                _ => None,
+            };
             app.show_history = name == "admin-f-history";
             if name == "admin-k-update" { app.update = UpdateState::Available("0.1.1".into()); }
                 app.active = include_str!("../../../tests/fixtures/manifest.toml").into();
@@ -2025,9 +1451,13 @@ interval = \"24h\"
             if matches!(name, "admin-p-add-check-all" | "admin-q-add-check-scrolled") { app.fv.scroll.set_offset(point(px(0.), px(-1000.))); }
             if name == "admin-q-add-check-scrolled" { app.fv.add_scroll.set_offset(point(px(0.), px(-5000.))); }
             app.overview = Some(Overview {
-                gateway: serde_json::from_str(include_str!("../../../tests/fixtures/gateway.json")).unwrap(),
+                gateway: {
+                    let mut gateway: Gateway = serde_json::from_str(include_str!("../../../tests/fixtures/gateway.json")).unwrap();
+                    if fleet_scene { gateway.devices = serde_json::json!({"pending": 1, "approved": 11, "revoked": 0}); }
+                    gateway
+                },
                 devices: {
-                    let mut devices: Vec<Device> = serde_json::from_str(include_str!("../../../tests/fixtures/devices.json")).unwrap();
+                    let mut devices = scene_devices;
                     if name == "admin-z2-device-failing" {
                         devices[3].failing = vec![
                             runner::admin::FailingControl { control: "os_patch_age_days".into(), first_failed_at: "2026-11-27T08:00:00Z".into(), deadline: Some("2026-12-04T08:00:00Z".into()) },
@@ -2119,13 +1549,13 @@ fn snapshot_check(name: &str, draft: &str) -> Vec<runner::admin::CheckError> {
 #[cfg(test)]
 mod tests {
     #[cfg(debug_assertions)]
-    use super::{AppView, Dialog, Overview, Screen};
+    use super::{AppView, Overview, Panel, Screen};
     use super::{
         Device, DeviceKey, Listing, RefreshStep, can_save, device_state_label, in_tab,
         listed_device, refresh_step, standing_label,
     };
     #[cfg(debug_assertions)]
-    use gpui::{AppContext as _, TestAppContext};
+    use gpui::TestAppContext;
     #[cfg(debug_assertions)]
     use runner::admin::Settings;
 
@@ -2206,89 +1636,90 @@ mod tests {
     }
 
     #[test]
-    fn the_detail_has_a_failing_controls_row_only_when_one_fails() {
+    fn the_detail_rows_leave_the_failing_controls_to_their_cards() {
         let mut device = device_fixture().remove(0);
-        let failing_row = |device: &runner::admin::Device| {
-            super::device_detail_rows(device)
-                .into_iter()
-                .find(|(label, _)| *label == "Failing controls")
-        };
-        assert_eq!(failing_row(&device), None, "no row when no control fails");
-        device.failing = vec![
-            runner::admin::FailingControl {
-                control: "os_patch_age_days".into(),
-                first_failed_at: "2026-11-02T10:00:00Z".into(),
-                deadline: None,
-            },
-            runner::admin::FailingControl {
-                control: "firewall".into(),
-                first_failed_at: "2026-11-30T09:15:00Z".into(),
-                deadline: None,
-            },
-        ];
-        let (_, lines) = failing_row(&device).expect("the row when a control fails");
-        assert_eq!(lines.len(), 2);
-        assert!(
-            lines[0].starts_with("os_patch_age_days: Failing since "),
-            "{}",
-            lines[0]
-        );
-        assert!(
-            lines[1].starts_with("firewall: Failing since ") && lines[1].ends_with(" · Deadline –"),
-            "a miss shows its start and no deadline: {}",
-            lines[1]
-        );
-        assert!(!lines[1].contains("unknown"), "{}", lines[1]);
-        device.failing.clear();
-        assert_eq!(
-            failing_row(&device),
-            None,
-            "the row leaves with the failures"
-        );
+        device.failing = vec![runner::admin::FailingControl {
+            control: "firewall".into(),
+            first_failed_at: "2026-11-30T09:15:00Z".into(),
+            deadline: None,
+        }];
+        let labels: Vec<&str> = super::device_detail_rows(&device)
+            .into_iter()
+            .map(|(label, _)| label)
+            .collect();
+        assert!(!labels.contains(&"Failing controls"), "{labels:?}");
+        assert!(labels.contains(&"Last report"), "{labels:?}");
     }
 
-    /// Opens the detail dialog of `device` in a headless window and says whether it draws a row.
-    /// GPUI records the `debug_selector` bounds only when `debug_assertions` are on, so the test
-    /// that reads them does not exist in a release build.
+    /// The fleet of the design: twelve devices, one of them waiting.
     #[cfg(debug_assertions)]
-    fn dialog_draws(cx: &mut TestAppContext, device: Device, row: &'static str) -> bool {
-        let key = DeviceKey::of(&device);
-        let (_, cx) = cx.add_window_view(|window, cx| {
-            let view = cx.new(|cx| {
-                let mut app = AppView::new(Settings::default(), window, cx);
-                app.screen = Screen::Devices;
-                app.overview = Some(Overview {
-                    gateway: serde_json::from_str(include_str!(
-                        "../../../tests/fixtures/gateway.json"
-                    ))
+    fn fleet_devices() -> Vec<Device> {
+        serde_json::from_str(include_str!("../../../tests/fixtures/fleet.json")).unwrap()
+    }
+
+    /// A window with the Devices screen of `devices`, a fixed clock and no panel.
+    #[cfg(debug_assertions)]
+    fn devices_window(
+        cx: &mut TestAppContext,
+        devices: Vec<Device>,
+        panel: Option<Panel>,
+    ) -> (gpui::Entity<AppView>, &mut gpui::VisualTestContext) {
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            let mut app = AppView::new(Settings::default(), window, cx);
+            app.screen = Screen::Devices;
+            app.clock = Some("2026-11-16T12:00:00Z".into());
+            app.overview = Some(Overview {
+                gateway: serde_json::from_str(include_str!("../../../tests/fixtures/gateway.json"))
                     .unwrap(),
-                    devices: vec![device],
-                    deployment: serde_json::json!({}),
-                });
-                app.dialog = Some(Dialog::Device(key));
-                app
+                devices,
+                deployment: serde_json::json!({}),
             });
-            gpui_component::Root::new(view, window, cx)
+            app.panel = panel;
+            app
         });
+        cx.simulate_resize(gpui::size(gpui::px(1360.), gpui::px(860.)));
+        draw_frames(cx);
+        (view, cx)
+    }
+
+    /// Draws three frames, and runs what a frame asks for in the next one.
+    #[cfg(debug_assertions)]
+    fn draw_frames(cx: &mut gpui::VisualTestContext) {
+        for _ in 0..4 {
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                window.draw(cx).clear(cx);
+            });
+            cx.update(|window, cx| window.simulate_next_frame(cx));
+        }
         cx.run_until_parked();
-        cx.debug_bounds(row).is_some()
+    }
+
+    /// Opens the panel of `device` in a headless window and says whether it draws `name`. GPUI
+    /// records the `debug_selector` bounds only when `debug_assertions` are on, so the tests that
+    /// read them do not exist in a release build.
+    #[cfg(debug_assertions)]
+    fn panel_draws(cx: &mut TestAppContext, device: Device, name: &'static str) -> bool {
+        let key = DeviceKey::of(&device);
+        let (_, cx) = devices_window(cx, vec![device], Some(Panel::Device(key)));
+        cx.debug_bounds(name).is_some()
     }
 
     #[cfg(debug_assertions)]
     #[gpui::test]
-    fn the_device_dialog_draws_the_failing_controls_row_only_when_a_control_fails(
+    fn the_device_panel_draws_a_card_for_each_failing_control_and_only_for_those(
         cx: &mut TestAppContext,
     ) {
         cx.update(runner::desktop::init);
         let mut device = device_fixture().remove(3);
         device.failing.clear();
         assert!(
-            dialog_draws(cx, device.clone(), "detail-row Last report"),
-            "the dialog itself is drawn"
+            panel_draws(cx, device.clone(), "detail-row Last report"),
+            "the panel itself is drawn"
         );
         assert!(
-            !dialog_draws(cx, device.clone(), "detail-row Failing controls"),
-            "no row when no control fails"
+            !panel_draws(cx, device.clone(), "failing-card firewall"),
+            "no card when no control fails"
         );
         device.failing = vec![runner::admin::FailingControl {
             control: "firewall".into(),
@@ -2296,8 +1727,107 @@ mod tests {
             deadline: None,
         }];
         assert!(
-            dialog_draws(cx, device, "detail-row Failing controls"),
-            "the row is drawn when a control fails"
+            panel_draws(cx, device, "failing-card firewall"),
+            "a card is drawn when a control fails"
+        );
+    }
+
+    #[cfg(debug_assertions)]
+    #[gpui::test]
+    fn the_overview_counts_each_standing_of_the_fleet(cx: &mut TestAppContext) {
+        cx.update(runner::desktop::init);
+        let (view, cx) = devices_window(cx, fleet_devices(), None);
+        view.update(cx, |view, _| view.screen = Screen::Overview);
+        draw_frames(cx);
+        for name in [
+            "standing-count Compliant",
+            "standing-count InGrace",
+            "standing-count NonCompliant",
+            "standing-count Inactive",
+        ] {
+            assert!(cx.debug_bounds(name).is_some(), "the legend draws {name}");
+        }
+    }
+
+    /// The screen draws with the panel and without it, in the light and in the dark palette.
+    #[cfg(debug_assertions)]
+    #[gpui::test]
+    fn the_devices_screen_draws_with_and_without_the_panel_in_both_themes(cx: &mut TestAppContext) {
+        cx.update(runner::desktop::init);
+        for palette in [&runner::theme::LIGHT, &runner::theme::DARK] {
+            runner::theme::activate(palette);
+            let devices = fleet_devices();
+            let key = DeviceKey::of(&devices[1]);
+            let (_, cx) = devices_window(cx, devices.clone(), None);
+            assert!(
+                cx.debug_bounds("detail-row Last report").is_none(),
+                "no panel"
+            );
+            let (_, cx) = devices_window(cx, devices, Some(Panel::Device(key)));
+            assert!(
+                cx.debug_bounds("detail-row Last report").is_some(),
+                "the panel"
+            );
+            assert!(cx.debug_bounds("failing-card os_patch_age_days").is_some());
+            assert!(
+                cx.debug_bounds("failing-card password_min_length")
+                    .is_some()
+            );
+        }
+        runner::theme::activate(&runner::theme::LIGHT);
+    }
+
+    /// The panel opens by Enter on a row and closes by Escape, and the focus goes to the panel
+    /// when it opens and back to the row when it closes.
+    #[cfg(debug_assertions)]
+    #[gpui::test]
+    fn the_device_panel_opens_and_closes_by_keyboard_and_the_focus_follows(
+        cx: &mut TestAppContext,
+    ) {
+        use gpui::{KeyUpEvent, Keystroke, PlatformInput};
+        cx.update(runner::desktop::init);
+        let devices = fleet_devices();
+        // The list puts the non-compliant device first.
+        let first = DeviceKey::of(&devices[0]);
+        let (view, cx) = devices_window(cx, devices, None);
+        let row = view.read_with(cx, |view, cx| {
+            view.handle(AppView::row_name(&first), true, cx)
+        });
+        cx.update(|window, cx| window.focus(&row, cx));
+        draw_frames(cx);
+        let press = |cx: &mut gpui::VisualTestContext, key: &str| {
+            cx.update(|window, cx| {
+                window.dispatch_keystroke(Keystroke::parse(key).unwrap(), cx);
+                window.dispatch_event(
+                    PlatformInput::KeyUp(KeyUpEvent {
+                        keystroke: Keystroke::parse(key).unwrap(),
+                    }),
+                    cx,
+                );
+            });
+            draw_frames(cx);
+        };
+        press(cx, "enter");
+        assert!(
+            view.read_with(
+                cx,
+                |view, _| matches!(&view.panel, Some(Panel::Device(key)) if *key == first)
+            ),
+            "Enter on the row opens its panel"
+        );
+        let panel = view.read_with(cx, |view, cx| view.handle("panel", false, cx));
+        assert!(
+            cx.update(|window, cx| panel.contains_focused(window, cx)),
+            "the focus is in the panel"
+        );
+        press(cx, "escape");
+        assert!(
+            view.read_with(cx, |view, _| view.panel.is_none()),
+            "Escape closes the panel"
+        );
+        assert!(
+            cx.update(|window, _| row.is_focused(window)),
+            "the focus is back on the row"
         );
     }
 

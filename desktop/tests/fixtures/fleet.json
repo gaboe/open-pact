@@ -1,0 +1,203 @@
+[
+ {
+  "pseudonym": "fictional-03",
+  "code": "5d61aa07e9c2",
+  "state": "approved",
+  "note": "Surface, Example Three",
+  "enrolled_at": "2026-11-02T10:00:00Z",
+  "manifest_hash": "sha256:97e1594a",
+  "last_claim_at": "2026-11-16T08:20:00Z",
+  "last_result": "denied",
+  "last_reasons": [
+   "disk encryption is off",
+   "firewall is off"
+  ],
+  "access_until": null,
+  "standing": "non_compliant",
+  "failing": [
+   {
+    "control": "disk_encryption",
+    "first_failed_at": "2026-11-12T08:20:00Z",
+    "deadline": "2026-11-15T08:20:00Z"
+   },
+   {
+    "control": "firewall",
+    "first_failed_at": "2026-11-12T08:20:00Z",
+    "deadline": "2026-11-15T08:20:00Z"
+   }
+  ]
+ },
+ {
+  "pseudonym": "fictional-0a",
+  "code": "7c09e1f4a2b8",
+  "state": "approved",
+  "note": "MacBook, test A",
+  "enrolled_at": "2026-11-02T10:00:00Z",
+  "manifest_hash": "sha256:97e1594a",
+  "last_claim_at": "2026-11-16T09:53:00Z",
+  "last_result": "2 warnings",
+  "last_reasons": [
+   "password 4, at least 10 needed",
+   "OS update is 40 days old, at most 30"
+  ],
+  "access_until": "2026-11-17T09:53:00Z",
+  "standing": "in_grace",
+  "failing": [
+   {
+    "control": "os_patch_age_days",
+    "first_failed_at": "2026-11-15T13:00:00Z",
+    "deadline": "2026-11-16T13:00:00Z"
+   },
+   {
+    "control": "password_min_length",
+    "first_failed_at": "2026-11-15T09:53:00Z",
+    "deadline": "2026-11-22T09:53:00Z"
+   }
+  ]
+ },
+ {
+  "pseudonym": "fictional-0b",
+  "code": "e42b6a90c1d3",
+  "state": "approved",
+  "note": "ThinkPad, Example Person",
+  "enrolled_at": "2026-11-02T10:00:00Z",
+  "manifest_hash": "sha256:97e1594a",
+  "last_claim_at": "2026-11-16T08:20:00Z",
+  "last_result": "1 warning",
+  "last_reasons": [
+   "screen lock after 20 minutes, at most 5"
+  ],
+  "access_until": "2026-11-17T08:20:00Z",
+  "standing": "in_grace",
+  "failing": [
+   {
+    "control": "screen_lock",
+    "first_failed_at": "2026-11-16T08:20:00Z",
+    "deadline": "2026-11-17T08:20:00Z"
+   }
+  ]
+ },
+ {
+  "pseudonym": "fictional-0c",
+  "code": "3f8a0c5d9e21",
+  "state": "approved",
+  "note": "Tablet, Example Person",
+  "enrolled_at": "2026-11-02T10:00:00Z",
+  "manifest_hash": "sha256:97e1594a",
+  "last_claim_at": "2026-11-10T07:00:00Z",
+  "last_result": "accepted",
+  "last_reasons": [],
+  "access_until": "2026-11-10T08:00:00Z",
+  "standing": "inactive",
+  "failing": []
+ },
+ {
+  "pseudonym": "fictional-10",
+  "code": "0a1b2c3d4e5f",
+  "state": "approved",
+  "note": "MacBook, Example Person",
+  "enrolled_at": "2026-11-02T10:00:00Z",
+  "manifest_hash": "sha256:97e1594a",
+  "last_claim_at": "2026-11-16T10:48:00Z",
+  "last_result": "accepted",
+  "last_reasons": [],
+  "access_until": "2026-11-17T09:00:00Z",
+  "standing": "compliant",
+  "failing": []
+ },
+ {
+  "pseudonym": "fictional-11",
+  "code": "91c4e2b07a5d",
+  "state": "approved",
+  "note": "MacBook Air, Example Two",
+  "enrolled_at": "2026-11-02T10:00:00Z",
+  "manifest_hash": "sha256:97e1594a",
+  "last_claim_at": "2026-11-16T10:02:00Z",
+  "last_result": "accepted",
+  "last_reasons": [],
+  "access_until": "2026-11-17T09:00:00Z",
+  "standing": "compliant",
+  "failing": []
+ },
+ {
+  "pseudonym": "fictional-12",
+  "code": "2be8d14f6a90",
+  "state": "approved",
+  "note": "iMac, Front desk",
+  "enrolled_at": "2026-11-02T10:00:00Z",
+  "manifest_hash": "sha256:97e1594a",
+  "last_claim_at": "2026-11-16T09:40:00Z",
+  "last_result": "accepted",
+  "last_reasons": [],
+  "access_until": "2026-11-17T09:00:00Z",
+  "standing": "compliant",
+  "failing": []
+ },
+ {
+  "pseudonym": "fictional-13",
+  "code": "b7a3c9e1d204",
+  "state": "approved",
+  "note": "Mac mini, Build host",
+  "enrolled_at": "2026-11-02T10:00:00Z",
+  "manifest_hash": "sha256:97e1594a",
+  "last_claim_at": "2026-11-16T08:58:00Z",
+  "last_result": "accepted",
+  "last_reasons": [],
+  "access_until": "2026-11-17T09:00:00Z",
+  "standing": "compliant",
+  "failing": []
+ },
+ {
+  "pseudonym": "fictional-14",
+  "code": "6e0f2a8c3b71",
+  "state": "approved",
+  "note": "ThinkPad, Example Four",
+  "enrolled_at": "2026-11-02T10:00:00Z",
+  "manifest_hash": "sha256:97e1594a",
+  "last_claim_at": "2026-11-16T07:31:00Z",
+  "last_result": "accepted",
+  "last_reasons": [],
+  "access_until": "2026-11-17T09:00:00Z",
+  "standing": "compliant",
+  "failing": []
+ },
+ {
+  "pseudonym": "fictional-15",
+  "code": "c3d9e7a1f052",
+  "state": "approved",
+  "note": "MacBook, Example Five",
+  "enrolled_at": "2026-11-02T10:00:00Z",
+  "manifest_hash": "sha256:97e1594a",
+  "last_claim_at": "2026-11-15T18:12:00Z",
+  "last_result": "accepted",
+  "last_reasons": [],
+  "access_until": "2026-11-17T09:00:00Z",
+  "standing": "compliant",
+  "failing": []
+ },
+ {
+  "pseudonym": "fictional-16",
+  "code": "84f1b6d2e3a9",
+  "state": "approved",
+  "note": "Dell XPS, Example Six",
+  "enrolled_at": "2026-11-02T10:00:00Z",
+  "manifest_hash": "sha256:97e1594a",
+  "last_claim_at": "2026-11-15T16:45:00Z",
+  "last_result": "accepted",
+  "last_reasons": [],
+  "access_until": "2026-11-17T09:00:00Z",
+  "standing": "compliant",
+  "failing": []
+ },
+ {
+  "pseudonym": "fictional-2a",
+  "code": "1a9e5c3b7d20",
+  "state": "pending",
+  "note": "Laptop, New hire",
+  "enrolled_at": "2026-11-02T10:00:00Z",
+  "manifest_hash": "sha256:97e1594a",
+  "access_until": null,
+  "standing": null,
+  "failing": []
+ }
+]

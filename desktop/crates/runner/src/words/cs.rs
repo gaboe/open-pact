@@ -2,9 +2,9 @@
 
 use super::{CONNECT_WAIT_MINUTES, Clause, Policy, Probe};
 use super::{
-    CheckWords, ChromeWords, EngineWords, FailingWords, IssueWords, LinkWords, MenuWords,
-    NoteWords, OpenStep, RemoveWords, ScheduleWords, ScreenWords, SetupWords, StatusWords,
-    ThemeWords, TimeWords, UpdateWords, Words,
+    CheckWords, ChromeWords, EngineWords, FailingWords, FleetWords, IssueWords, LinkWords,
+    MenuWords, NoteWords, OpenStep, RemoveWords, ScheduleWords, ScreenWords, SetupWords,
+    StatusWords, ThemeWords, TimeWords, UpdateWords, Words,
 };
 use crate::lang::Lang;
 use time::macros::format_description;
@@ -165,6 +165,28 @@ pub const WORDS: Words = Words {
             )
         },
         no_deadline: "–",
+        detail: |since: &str, elapsed: Option<&str>, deadline: &str| {
+            let elapsed = elapsed.map_or_else(String::new, |text| format!(" ({text})"));
+            format!("Selhává od {since}{elapsed} · Termín {deadline}")
+        },
+    },
+    fleet: FleetWords {
+        devices_heading: "Zařízení",
+        compliant: "V pořádku",
+        in_grace: "V odkladu",
+        non_compliant: "Nevyhovuje",
+        inactive: "Neaktivní",
+        waiting: "Čekají",
+        no_waiting: "Žádné zařízení nečeká na schválení.",
+        latest_results: "Poslední výsledky",
+        no_results: "Zatím žádné výsledky.",
+        no_failing: "Žádné zařízení nemá selhávající kontrolu.",
+        time_over: "Čas na nápravu vypršel",
+        deadline: |time: &str| format!("Termín {time}"),
+        fail: "Selhává",
+        grace: "Odklad",
+        more: |count: usize| format!("Dalších {count}"),
+        close: "Zavřít",
     },
     remove: RemoveWords {
         button: "Odebrat open-pact",

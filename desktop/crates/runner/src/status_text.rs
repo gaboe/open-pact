@@ -1,6 +1,7 @@
 //! Plain-words wording for the typed reports of the client library. No UI code lives here.
 
 use crate::rejection::{judge, this_os, time_left};
+pub use crate::text::control_label;
 use crate::text::{Headline, Tone, humanize, readable_local};
 use crate::words::{Words, library_text, translate};
 use crate::zone;
@@ -1009,14 +1010,6 @@ pub fn issue_view_local(
         zone::to_local,
         device,
     )
-}
-
-/// The name of a control in the words of the language: the name of the built-in catalog in the
-/// table of the words, else the id made readable.
-pub fn control_label(w: &Words, id: &str) -> String {
-    crate::manifest::builtin(id)
-        .map(|known| translate(w.check.names, known.name))
-        .unwrap_or_else(|| humanize(id))
 }
 
 /// The name of a changed rule: a control by its name, a term of the manifest by its text.

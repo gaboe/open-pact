@@ -592,6 +592,65 @@ pub fn tabs(items: Vec<Stateful<Div>>) -> Div {
         .children(items)
 }
 
+/// A segmented control: a quiet track with the chosen segment raised on it, as in the admin app.
+pub fn segmented(items: Vec<Stateful<Div>>) -> Div {
+    div()
+        .flex()
+        .flex_none()
+        .self_start()
+        .p(px(2.))
+        .gap(px(2.))
+        .rounded(px(8.))
+        .bg(rgb(pal().idle_wash))
+        .children(items)
+}
+
+/// One segment of `segmented`. It is a tab stop, and Enter or Space picks it.
+pub fn segment(
+    id: impl Into<ElementId>,
+    text: impl Into<SharedString>,
+    selected: bool,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .tab_index(0)
+        .px(px(12.))
+        .py(px(4.))
+        .rounded(px(6.))
+        .text_size(px(12.5))
+        .cursor_pointer()
+        .border_1()
+        .when(selected, |item| {
+            item.bg(rgb(pal().surface))
+                .border_color(rgb(pal().rule))
+                .text_color(rgb(pal().ink))
+                .font_weight(FontWeight::SEMIBOLD)
+        })
+        .when(!selected, |item| {
+            item.border_color(rgba(pal().transparent))
+                .text_color(rgb(pal().ink_2))
+                .font_weight(FontWeight::MEDIUM)
+                .hover(|hover| hover.text_color(rgb(pal().ink)))
+        })
+        .child(text.into())
+}
+
+/// A thin bar that is `fraction` full in `color`, on the empty track of a ring.
+pub fn bar(fraction: f32, color: u32) -> Div {
+    div()
+        .w_full()
+        .h(px(4.))
+        .rounded(px(2.))
+        .bg(rgb(pal().ring_track))
+        .child(
+            div()
+                .h_full()
+                .w(relative(fraction.clamp(0., 1.)))
+                .rounded(px(2.))
+                .bg(rgb(color)),
+        )
+}
+
 pub fn nav_item(id: impl Into<ElementId>, text: &'static str, selected: bool) -> Stateful<Div> {
     nav_item_with_icon(id, None, text, selected)
 }
@@ -614,7 +673,9 @@ pub fn nav_item_with_icon(
         .font_weight(FontWeight::MEDIUM)
         .cursor_pointer()
         .when(selected, |item| {
-            item.bg(rgb(pal().side_on)).text_color(rgb(pal().ink))
+            item.bg(rgb(pal().blue_wash))
+                .text_color(rgb(pal().blue_ink))
+                .font_weight(FontWeight::SEMIBOLD)
         })
         .when(!selected, |item| {
             item.text_color(rgb(pal().ink_2))
@@ -810,7 +871,15 @@ pub fn terminal_drawer_with(
 
 gpui_kit_assets::icon_assets!(
     CardIcons,
-    [KeyRound, Lock, ShieldCheck, ShieldAlert, Timer, Wifi]
+    [
+        KeyRound,
+        Lock,
+        ShieldCheck,
+        ShieldAlert,
+        Timer,
+        Wifi,
+        UserPlus
+    ]
 );
 
 /// The icons of the apps: the default Lucide set of the component library, and the few more that
@@ -1054,22 +1123,14 @@ pub fn status_ring(colors: Vec<u32>, centre: impl IntoElement) -> Div {
 /// A thin bar that is `fraction` full. Amber, and red under a tenth.
 pub fn time_bar(fraction: f32) -> Div {
     let fraction = fraction.clamp(0., 1.);
-    div()
-        .w_full()
-        .h(px(4.))
-        .rounded(px(2.))
-        .bg(rgb(pal().ring_track))
-        .child(
-            div()
-                .h_full()
-                .w(relative(fraction))
-                .rounded(px(2.))
-                .bg(rgb(if fraction < 0.1 {
-                    pal().bad
-                } else {
-                    pal().warn
-                })),
-        )
+    bar(
+        fraction,
+        if fraction < 0.1 {
+            pal().bad
+        } else {
+            pal().warn
+        },
+    )
 }
 
 /// A label over a value, the two halves of a column of an item card. `under` is a note under it.
