@@ -233,9 +233,14 @@ pub struct Runner {
 /// read failure, before the call stops waiting.
 const PIPE_GRACE: Duration = Duration::from_secs(1);
 
-/// What the runner keeps of one output stream of a command: all of it, until the call returns.
-/// A frozen capture keeps nothing more: a process that outlives the call may still write to its
-/// pipe.
+/// The most bytes that the runner keeps of one output stream. A stray process that writes without
+/// end (`yes`) adds hundreds of MiB in 2 s, and copying them after the deadline held the call back
+/// for seconds under load. The rest of the stream is read and dropped, so the writer never blocks.
+const CAPTURE_LIMIT: usize = 16 * 1024 * 1024;
+
+/// What the runner keeps of one output stream of a command: its first `CAPTURE_LIMIT` bytes, until
+/// the call returns. A frozen capture keeps nothing more: a process that outlives the call may
+/// still write to its pipe.
 #[derive(Default)]
 struct Capture {
     bytes: Vec<u8>,
@@ -248,7 +253,11 @@ impl Capture {
         if self.frozen || data.is_empty() {
             return false;
         }
-        self.bytes.extend_from_slice(data);
+        let room = CAPTURE_LIMIT.saturating_sub(self.bytes.len());
+        if room == 0 {
+            return false;
+        }
+        self.bytes.extend_from_slice(&data[..data.len().min(room)]);
         true
     }
 

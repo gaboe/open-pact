@@ -1569,9 +1569,9 @@ fn the_output_stops_growing_when_a_process_that_left_the_group_keeps_writing_std
         writer_alive,
         "the writer was not running when the call returned"
     );
-    // Wider upper bound: the call returns up to 3.3 s late when 36 busy processes starve it.
+    // The capture is bounded, so the call returns near the deadline even when busy processes starve it.
     assert!(
-        waited >= timeout && waited < timeout + std::time::Duration::from_secs(5),
+        waited >= timeout && waited < timeout + std::time::Duration::from_secs(3),
         "the call waited {waited:?}"
     );
     let error = result.unwrap_err();
