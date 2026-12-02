@@ -2603,6 +2603,53 @@ mod tests {
         );
     }
 
+    /// A refresh that removes the open device while the Manifest is on screen closes the panel and
+    /// keeps the Manifest and the focus in the Checks search.
+    #[cfg(debug_assertions)]
+    #[gpui::test]
+    fn a_refresh_that_removes_the_open_device_keeps_the_manifest_and_its_focus(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(runner::desktop::init);
+        let devices = fleet_devices();
+        let opened = runner::fleet::failing_devices(&devices)[1].clone();
+        let (view, cx) = devices_window(cx, devices, None);
+        view.update(cx, |view, _| view.screen = Screen::Overview);
+        draw_frames(cx);
+        let row = view.read_with(cx, |view, cx| {
+            view.handle(overview_row_name(&opened), true, cx)
+        });
+        cx.update(|window, cx| window.focus(&row, cx));
+        draw_frames(cx);
+        press_key(cx, "enter");
+        assert!(view.read_with(cx, |view, _| view.panel.is_some()));
+        // The user goes to the Manifest and puts the focus in the Checks search.
+        view.update(cx, |view, _| view.screen = Screen::Manifest);
+        draw_frames(cx);
+        let search = view.read_with(cx, |view, cx| view.fv.search_focus(cx));
+        cx.update(|window, cx| window.focus(&search, cx));
+        draw_frames(cx);
+        // The refresh: the registration of the open device is gone.
+        view.update(cx, |view, cx| {
+            let key = DeviceKey::of(&opened);
+            view.overview
+                .as_mut()
+                .unwrap()
+                .devices
+                .retain(|device| DeviceKey::of(device) != key);
+            view.close_gone_panel(cx);
+        });
+        draw_frames(cx);
+        view.read_with(cx, |view, _| {
+            assert!(view.panel.is_none());
+            assert!(view.screen == Screen::Manifest, "still on the Manifest");
+        });
+        assert!(
+            cx.update(|window, _| search.is_focused(window)),
+            "the focus stays in the Checks search"
+        );
+    }
+
     /// The same from the Devices list, and a list that is empty afterwards takes no focus.
     #[cfg(debug_assertions)]
     #[gpui::test]
@@ -2699,9 +2746,23 @@ mod tests {
             .position(|device| device.last_result.as_ref().is_some_and(|r| r == "denied"))
             .expect("the fleet has a refused result");
         devices[denied].last_claim_at = Some("2026-11-16T11:59:00Z".into());
+        let count = devices.len() + 1;
         let (view, cx) = devices_window(cx, devices, None);
-        view.update(cx, |view, _| view.screen = Screen::Overview);
+        // The gateway counts one more result than there are devices, so the link shows that count.
+        view.update(cx, |view, _| {
+            view.screen = Screen::Overview;
+            view.overview.as_mut().unwrap().result_rows = Some(count);
+        });
         draw_frames(cx);
+        view.read_with(cx, |view, _| {
+            let overview = view.overview.as_ref().unwrap();
+            let latest = runner::admin::latest_results(&overview.devices);
+            assert_eq!(
+                runner::admin::results_shown(overview.result_rows, &latest),
+                count,
+                "the link counts the rows of the gateway"
+            );
+        });
         assert!(
             cx.debug_bounds("latest-reason 0").is_some(),
             "the refusal shows why"

@@ -193,6 +193,12 @@ pub struct FormState {
 }
 
 impl FormState {
+    /// The focus handle of the Checks search, for a test that checks where the focus stays.
+    #[cfg(all(test, debug_assertions))]
+    pub(super) fn search_focus(&self, cx: &App) -> gpui::FocusHandle {
+        self.search.read(cx).focus_handle(cx)
+    }
+
     /// Sets the answer of the checks for `draft`, as a snapshot scene needs it.
     #[cfg(all(feature = "snapshot", target_os = "macos"))]
     pub fn set_check(&mut self, draft: &str, errors: Vec<runner::admin::CheckError>) {
