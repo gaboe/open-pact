@@ -632,6 +632,8 @@ pub fn segment(
                 .font_weight(FontWeight::MEDIUM)
                 .hover(|hover| hover.text_color(rgb(pal().ink)))
         })
+        // Tab shows the focus as a ring in the accent colour, on the chosen segment too.
+        .focus_visible(|item| item.border_color(rgb(pal().blue)))
         .child(text.into())
 }
 
@@ -878,7 +880,8 @@ gpui_kit_assets::icon_assets!(
         ShieldAlert,
         Timer,
         Wifi,
-        UserPlus
+        UserPlus,
+        X
     ]
 );
 
@@ -1336,6 +1339,8 @@ fn style_components(theme: &mut Theme, p: &Palette) {
     theme.primary_foreground = color(p.on_fill);
     theme.radius = px(8.);
     theme.border = color(p.field_border);
+    // The text and the outline of a danger button: the failure text, which reads at AA on its wash.
+    theme.danger = color(p.bad);
     if p.is_dark() {
         theme.background = color(p.surface);
         theme.foreground = color(p.ink);
@@ -1642,6 +1647,29 @@ pub fn launch<V: Render + 'static>(
     });
 }
 
+/// The pixels of a snapshot: RGBA, row by row.
+#[cfg(all(feature = "snapshot", target_os = "macos"))]
+pub struct Shot {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
+#[cfg(all(feature = "snapshot", target_os = "macos"))]
+impl Shot {
+    /// The RGBA of the pixel at `x`, `y`.
+    pub fn pixel(&self, x: u32, y: u32) -> [u8; 4] {
+        let at = ((y * self.width + x) * 4) as usize;
+        [
+            self.rgba[at],
+            self.rgba[at + 1],
+            self.rgba[at + 2],
+            self.rgba[at + 3],
+        ]
+    }
+}
+
+/// Draws the view of `create` in a headless window and saves the picture as `name`.png.
 #[cfg(all(feature = "snapshot", target_os = "macos"))]
 pub fn snapshot<V: Render + 'static>(
     output: &std::path::Path,
@@ -1651,6 +1679,28 @@ pub fn snapshot<V: Render + 'static>(
     theme: ThemeChoice,
     create: impl FnOnce(&mut Window, &mut App) -> Entity<V>,
 ) {
+    shoot(Some((output, name)), width, height, theme, create);
+}
+
+/// Draws the view of `create` in a headless window and returns its pixels.
+#[cfg(all(feature = "snapshot", target_os = "macos"))]
+pub fn snapshot_pixels<V: Render + 'static>(
+    width: f32,
+    height: f32,
+    theme: ThemeChoice,
+    create: impl FnOnce(&mut Window, &mut App) -> Entity<V>,
+) -> Shot {
+    shoot(None, width, height, theme, create)
+}
+
+#[cfg(all(feature = "snapshot", target_os = "macos"))]
+fn shoot<V: Render + 'static>(
+    save: Option<(&std::path::Path, &str)>,
+    width: f32,
+    height: f32,
+    theme: ThemeChoice,
+    create: impl FnOnce(&mut Window, &mut App) -> Entity<V>,
+) -> Shot {
     use std::sync::Arc;
     let mut cx = HeadlessAppContext::with_platform(
         Arc::new(gpui_apple::AppleTextSystem::new()),
@@ -1669,15 +1719,24 @@ pub fn snapshot<V: Render + 'static>(
         cx.update_window(handle.into(), |_, window, cx| {
             window.refresh();
             window.draw(cx).clear(cx);
+            // What a frame asked for in the next one, such as a focus that moves.
+            window.simulate_next_frame(cx);
         })
         .expect("draw");
     }
-    cx.capture_screenshot(handle.into())
-        .expect("screenshot")
-        .save(output.join(format!("{name}.png")))
-        .expect("save screenshot");
+    let image = cx.capture_screenshot(handle.into()).expect("screenshot");
+    if let Some((output, name)) = save {
+        image
+            .save(output.join(format!("{name}.png")))
+            .expect("save screenshot");
+    }
     cx.update_window(handle.into(), |_, window, _| window.remove_window())
         .expect("close snapshot window");
+    Shot {
+        width: image.width(),
+        height: image.height(),
+        rgba: image.into_raw(),
+    }
 }
 
 #[cfg(test)]

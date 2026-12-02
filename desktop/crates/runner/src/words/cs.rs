@@ -186,6 +186,7 @@ pub const WORDS: Words = Words {
         fail: "Selhává",
         grace: "Odklad",
         more: |count: usize| format!("Dalších {count}"),
+        show_all: |count: usize| format!("Zobrazit všech {count}"),
         close: "Zavřít",
     },
     remove: RemoveWords {

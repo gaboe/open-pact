@@ -7,22 +7,16 @@ use runner::fleet::{self, Fix, Standing};
 use runner::text::failing_detail_at;
 
 /// The width of the side panel.
-const PANEL_WIDTH: f32 = 452.;
+pub(super) const PANEL_WIDTH: f32 = 452.;
 
 impl AppView {
-    /// The shell of the panel: a column that scrolls, takes the focus as a container, and closes
-    /// on Escape.
+    /// The shell of the panel: a column that scrolls and takes the focus as a container. Escape
+    /// closes it from the root of the window, after an open dialog has taken its own.
     fn panel_shell(&self, name: &'static str, cx: &Context<Self>) -> Stateful<Div> {
         let handle = self.handle("panel", false, cx);
         div()
             .id(name)
             .track_focus(&handle)
-            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                if event.keystroke.key == "escape" && !this.busy {
-                    this.close_panel(cx);
-                    cx.stop_propagation();
-                }
-            }))
             .flex()
             .flex_col()
             .gap(px(10.))
@@ -241,7 +235,7 @@ impl AppView {
             Button::new("device-results")
                 .label("Show results")
                 .on_click(cx.listener(move |this, _, window, cx| {
-                    this.close_panel(cx);
+                    this.drop_panel();
                     this.show_device_results(show_code.clone(), window, cx);
                 })),
         );
@@ -303,6 +297,7 @@ impl AppView {
             );
         let mut shell = shell.child(self.panel_head(heading, cx)).child(form);
         if let Some(invitation) = invitation {
+            let copy = self.handle("copy-invitation", false, cx);
             let text = invitation.invitation.clone();
             shell = shell
                 .child(
@@ -337,12 +332,16 @@ impl AppView {
                 )
                 .child(
                     actions().mt_auto().child(close).child(
-                        Button::new("copy")
-                            .label("Copy invitation")
-                            .primary()
-                            .on_click(cx.listener(move |_, _, _, cx| {
-                                cx.write_to_clipboard(ClipboardItem::new_string(text.clone()))
-                            })),
+                        // The wrapper takes the focus when the invitation appears; the next
+                        // frame moves it to the button inside.
+                        div().track_focus(&copy).child(
+                            Button::new("copy")
+                                .label("Copy invitation")
+                                .primary()
+                                .on_click(cx.listener(move |_, _, _, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(text.clone()))
+                                })),
+                        ),
                     ),
                 );
         } else {
@@ -385,15 +384,76 @@ fn fleet_one(device: &Device, control: &runner::admin::FailingControl) -> Device
     one
 }
 
-/// The grace a control had: the span from its start to its deadline, as "7 days" or "2 h".
+/// The grace a control had: the span from its start to its deadline, as "7 days", "1 day 12 h" or
+/// "2 h".
 fn grace_text(control: &runner::admin::FailingControl) -> Option<String> {
+    grace_in(&runner::words::EN, control)
+}
+
+fn grace_in(w: &runner::words::Words, control: &runner::admin::FailingControl) -> Option<String> {
     let first = open_pact_core::timestamp::parse_rfc3339(&control.first_failed_at)?;
     let deadline = open_pact_core::timestamp::parse_rfc3339(control.deadline.as_deref()?)?;
     let span = deadline - first;
-    let short = if span.whole_days() >= 1 {
-        format!("{}d", span.whole_days())
+    let (days, hours) = (span.whole_days(), span.whole_hours() % 24);
+    let parts: Vec<String> = [(days, "d"), (hours, "h")]
+        .into_iter()
+        .filter(|(count, _)| *count > 0)
+        .map(|(count, unit)| duration_text(w, &format!("{count}{unit}")))
+        .collect();
+    Some(if parts.is_empty() {
+        duration_text(w, "1h")
     } else {
-        format!("{}h", span.whole_hours().max(1))
-    };
-    Some(duration_text(&runner::words::EN, &short))
+        parts.join(" ")
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::grace_in;
+    use runner::admin::FailingControl;
+    use runner::words::{CS, EN};
+
+    /// A control that began to fail at 2026-11-10 08:00 UTC and has `deadline`.
+    fn grace(deadline: &str) -> FailingControl {
+        FailingControl {
+            control: "firewall".into(),
+            first_failed_at: "2026-11-10T08:00:00Z".into(),
+            deadline: Some(deadline.into()),
+        }
+    }
+
+    #[test]
+    fn the_grace_reads_in_days_and_hours_with_the_right_plural() {
+        for (deadline, text) in [
+            ("2026-11-11T08:00:00Z", "1 day"),
+            ("2026-11-11T20:00:00Z", "1 day 12 h"),
+            ("2026-11-12T08:00:00Z", "2 days"),
+            ("2026-11-17T08:00:00Z", "7 days"),
+            ("2026-11-12T10:00:00Z", "2 days 2 h"),
+            ("2026-11-10T10:00:00Z", "2 h"),
+            ("2026-11-10T08:00:00Z", "1 h"),
+        ] {
+            assert_eq!(
+                grace_in(&EN, &grace(deadline)).as_deref(),
+                Some(text),
+                "{deadline}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_czech_grace_has_the_czech_plural() {
+        for (deadline, text) in [
+            ("2026-11-11T08:00:00Z", "1 den"),
+            ("2026-11-11T20:00:00Z", "1 den 12 h"),
+            ("2026-11-13T08:00:00Z", "3 dny"),
+            ("2026-11-15T08:00:00Z", "5 dní"),
+        ] {
+            assert_eq!(
+                grace_in(&CS, &grace(deadline)).as_deref(),
+                Some(text),
+                "{deadline}"
+            );
+        }
+    }
 }

@@ -402,6 +402,7 @@ mod tests {
         assert_eq!(duration_text(&EN, "55m"), "55 min");
         assert_eq!(duration_text(&EN, "2h"), "2 h");
         assert_eq!(duration_text(&EN, "7d"), "7 days");
+        assert_eq!(duration_text(&EN, "1d"), "1 day");
         assert_eq!(
             duration_text(&EN, "10 characters or more"),
             "10 characters or more"

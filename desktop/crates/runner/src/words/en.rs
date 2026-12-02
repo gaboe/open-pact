@@ -168,6 +168,7 @@ pub const WORDS: Words = Words {
         fail: "Fail",
         grace: "Grace",
         more: |count: usize| format!("{count} more"),
+        show_all: |count: usize| format!("Show all {count}"),
         close: "Close",
     },
     remove: RemoveWords {
@@ -253,6 +254,7 @@ pub const WORDS: Words = Words {
             "s" => Some(format!("{number} s")),
             "m" => Some(format!("{number} min")),
             "h" => Some(format!("{number} h")),
+            "d" if number == "1" => Some("1 day".to_owned()),
             "d" => Some(format!("{number} days")),
             _ => None,
         },

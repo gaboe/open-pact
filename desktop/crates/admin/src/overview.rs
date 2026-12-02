@@ -243,48 +243,58 @@ impl AppView {
                 .map(|failing| control_label(w, &failing.control))
                 .collect::<Vec<_>>()
                 .join(", ");
-            let handle = self.handle(format!("overview-failing-{index}"), true, cx);
+            let name: SharedString = format!("overview-failing-{index}").into();
+            let handle = self.handle(name.clone(), true, cx);
+            if index == 0 {
+                self.note_first_row(name.clone());
+            }
             card = card.child(
-                row_button(("overview-failing", index), &handle)
-                    .flex()
-                    .items_center()
-                    .gap(px(16.))
-                    .py(px(11.))
-                    .border_t_1()
-                    .border_color(rgb(pal().rule_2))
-                    .hover(|row| row.bg(rgb(pal().row_hover)))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.open_device_panel(key.clone(), None, window, cx)
-                    }))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .child(
-                                div()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .whitespace_nowrap()
-                                    .overflow_hidden()
-                                    .text_ellipsis()
-                                    .child(device.note.clone()),
+                div().border_t_1().border_color(rgb(pal().rule_2)).child(
+                    row_button(("overview-failing", index), &handle)
+                        .flex()
+                        .items_center()
+                        .gap(px(16.))
+                        .px(px(4.))
+                        .py(px(9.))
+                        .hover(|row| row.bg(rgb(pal().row_hover)))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.open_device_panel(
+                                key.clone(),
+                                Some((Screen::Overview, name.clone())),
+                                window,
+                                cx,
                             )
-                            .child(
-                                div()
-                                    .mt(px(2.))
-                                    .text_size(px(12.))
-                                    .text_color(rgb(pal().ink_2))
-                                    .child(controls),
-                            ),
-                    )
-                    .child(standing_pill(w, device))
-                    .child(
-                        fix_cell(
-                            w,
-                            fleet::time_to_fix(device, fleet::clock(self.clock.as_deref())),
+                        }))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .whitespace_nowrap()
+                                        .overflow_hidden()
+                                        .text_ellipsis()
+                                        .child(device.note.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .mt(px(2.))
+                                        .text_size(px(12.))
+                                        .text_color(rgb(pal().ink_2))
+                                        .child(controls),
+                                ),
                         )
-                        .w(px(170.))
-                        .flex_none(),
-                    ),
+                        .child(standing_pill(w, device))
+                        .child(
+                            fix_cell(
+                                w,
+                                fleet::time_to_fix(device, fleet::clock(self.clock.as_deref())),
+                            )
+                            .w(px(170.))
+                            .flex_none(),
+                        ),
+                ),
             );
         }
         if devices.len() > SHOWN {
@@ -394,47 +404,78 @@ impl AppView {
         if latest.is_empty() {
             return card.child(note(w.fleet.no_results));
         }
+        let more = latest.len().saturating_sub(SHOWN);
         for (index, device) in latest.into_iter().take(SHOWN).enumerate() {
             let result = result_text(device.last_result.as_ref());
+            // A refused result says why, as the first overview did.
+            let reasons = reasons_text(device.last_reasons.as_ref());
+            let reasons =
+                (result_tone(&result) == Tone::Bad && !reasons.is_empty()).then_some(reasons);
             let code = device.code.clone();
             let handle = self.handle(format!("latest-{index}"), true, cx);
             card = card.child(
-                row_button(("latest-result", index), &handle)
-                    .flex()
-                    .items_center()
-                    .gap(px(12.))
-                    .py(px(9.))
-                    .border_t_1()
-                    .border_color(rgb(pal().rule_2))
-                    .hover(|row| row.bg(rgb(pal().row_hover)))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.show_device_results(code.clone(), window, cx);
-                    }))
+                div().border_t_1().border_color(rgb(pal().rule_2)).child(
+                    row_button(("latest-result", index), &handle)
+                        .flex()
+                        .items_center()
+                        .gap(px(12.))
+                        .px(px(4.))
+                        .py(px(7.))
+                        .hover(|row| row.bg(rgb(pal().row_hover)))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.show_device_results(code.clone(), window, cx);
+                        }))
+                        .child(
+                            div()
+                                .w(px(96.))
+                                .flex_none()
+                                .text_size(px(12.))
+                                .text_color(rgb(pal().muted))
+                                .child(
+                                    device
+                                        .last_claim_at
+                                        .as_deref()
+                                        .map(|text| readable_local(w, text))
+                                        .unwrap_or_else(|| "–".into()),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .whitespace_nowrap()
+                                        .overflow_hidden()
+                                        .text_ellipsis()
+                                        .child(device.note.clone()),
+                                )
+                                .children(reasons.map(|text| {
+                                    div()
+                                        .debug_selector(move || format!("latest-reason {index}"))
+                                        .mt(px(2.))
+                                        .text_size(px(12.))
+                                        .text_color(rgb(pal().ink_2))
+                                        .child(text)
+                                })),
+                        )
+                        .child(pill(result.clone(), result_tone(&result))),
+                ),
+            );
+        }
+        if more > 0 {
+            card = card.child(
+                div()
+                    .debug_selector(|| "latest-show-all".into())
+                    .pt(px(6.))
                     .child(
-                        div()
-                            .w(px(96.))
-                            .flex_none()
-                            .text_size(px(12.))
-                            .text_color(rgb(pal().muted))
-                            .child(
-                                device
-                                    .last_claim_at
-                                    .as_deref()
-                                    .map(|text| readable_local(w, text))
-                                    .unwrap_or_else(|| "–".into()),
+                        ghost("all-results-more", (w.fleet.show_all)(more + SHOWN))
+                            .xsmall()
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.open_results(window, cx)),
                             ),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .font_weight(FontWeight::MEDIUM)
-                            .whitespace_nowrap()
-                            .overflow_hidden()
-                            .text_ellipsis()
-                            .child(device.note.clone()),
-                    )
-                    .child(pill(result.clone(), result_tone(&result))),
+                    ),
             );
         }
         card

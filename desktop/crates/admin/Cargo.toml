@@ -17,6 +17,7 @@ open-pact-core.workspace = true
 runner = { workspace = true, features = ["desktop"] }
 serde_json.workspace = true
 toml_edit.workspace = true
+time = "0.3"
 gpui.workspace = true
 gpui-component.workspace = true
 gpui-platform.workspace = true

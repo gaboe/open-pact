@@ -320,6 +320,9 @@ pub struct FleetWords {
     pub grace: &'static str,
     /// "2 more": the devices a card leaves out.
     pub more: fn(usize) -> String,
+    /// "Show all 8": the link under a card that lists only the newest of them. The argument is how
+    /// many there are.
+    pub show_all: fn(usize) -> String,
     pub close: &'static str,
 }
 

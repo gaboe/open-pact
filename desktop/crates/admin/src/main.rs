@@ -173,13 +173,25 @@ struct AppView {
     dialog: Option<Dialog>,
     /// The side panel of the Devices screen.
     panel: Option<Panel>,
-    /// The control that gets the focus when the panel closes.
-    panel_back: Option<SharedString>,
+    /// The screen and the control that opened the panel. The app goes back to them when it closes.
+    panel_back: Option<(Screen, SharedString)>,
     focus_request: Option<FocusRequest>,
     /// A fixed time (RFC 3339) that the times to fix count from. Only a snapshot sets it.
     clock: Option<String>,
     /// The focus handles of the rows and the buttons that the panel gives the focus back to.
     handles: std::cell::RefCell<std::collections::HashMap<SharedString, FocusHandle>>,
+    /// The names of the handles that the last frame drew. A handle of a row that is gone stays in
+    /// `handles`, so only a drawn one may get the focus back.
+    drawn: std::cell::RefCell<std::collections::HashSet<SharedString>>,
+    /// The first row of the list that the last frame drew, for the focus when the row that opened
+    /// the panel is gone.
+    first_row: std::cell::RefCell<Option<SharedString>>,
+    /// The one timer that draws the screens again when the next deadline passes, and that deadline.
+    deadline_wake: Option<(time::OffsetDateTime, Task<()>)>,
+    /// The timer fired and has not been replaced yet.
+    deadline_due: bool,
+    /// How often a deadline timer fired.
+    deadline_wakes: usize,
     cluster: Choice,
     cluster_text: Entity<InputState>,
     namespace: Choice,
@@ -298,6 +310,11 @@ impl AppView {
             dialog: None,
             panel: None,
             panel_back: None,
+            drawn: Default::default(),
+            first_row: Default::default(),
+            deadline_wake: None,
+            deadline_due: false,
+            deadline_wakes: 0,
             focus_request: None,
             clock: None,
             handles: Default::default(),
@@ -521,6 +538,32 @@ impl AppView {
         }
     }
 
+    /// A saved connection answered: the app now talks to that gateway. Whatever the side panel
+    /// showed, an invitation of the old gateway included, belongs to the old one and closes.
+    fn setup_done(
+        &mut self,
+        settings: Settings,
+        active: String,
+        overview: Overview,
+        history: History,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.admin.use_settings(settings);
+        self.active = active.clone();
+        self.replace_draft(active);
+        self.overview = Some(overview);
+        self.drop_panel();
+        self.forget_results_gateway(window, cx);
+        let skipped = history.warnings.len();
+        self.history = Some(history);
+        self.show_draft(window, cx);
+        self.build_form(window, cx);
+        self.screen = Screen::Overview;
+        self.status = (skipped > 0)
+            .then(|| format!("Skipped {skipped} backup file(s). See Manifest, then History."));
+    }
+
     fn run(&mut self, operation: Operation, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy {
             return;
@@ -589,15 +632,7 @@ impl AppView {
                 this.busy = false;
                 match result {
                     Ok(Outcome::Setup(settings, active, overview, history)) => {
-                        this.admin.use_settings(settings); this.active = active.clone(); this.replace_draft(active);
-                        this.overview = Some(overview);
-                        this.close_gone_panel();
-                        this.forget_results_gateway(window, cx);
-                        let skipped = history.warnings.len();
-                        this.history = Some(history);
-                        this.show_draft(window, cx);
-                        this.build_form(window, cx); this.screen = Screen::Overview;
-                        this.status = (skipped > 0).then(|| format!("Skipped {skipped} backup file(s). See Manifest, then History."));
+                        this.setup_done(settings, active, overview, history, window, cx);
                     }
                     Ok(Outcome::Refresh(overview, active)) => {
                         match refresh_step(this.unread_field(), this.draft == this.active, this.active != active) {
@@ -643,7 +678,7 @@ impl AppView {
                         if let Some(overview) = &mut this.overview { overview.devices = devices; }
                         this.status = Some("Device list refreshed.".into());
                     }
-                    Ok(Outcome::Invitation(invitation)) => { this.panel = Some(Panel::Invitation(Some(invitation))); this.status = None; }
+                    Ok(Outcome::Invitation(invitation)) => this.show_invitation(invitation),
                     Err(error) => { this.error = Some(error); this.status = None; }
                 }
                 cx.notify();
@@ -1059,16 +1094,62 @@ impl AppView {
                 window.focus(&note, cx);
             }
             FocusRequest::Back(name) => {
-                let handle = self.handles.borrow().get(&name).cloned();
-                if let Some(handle) = handle {
+                // The control that opened the panel, when the frame drew it; else the first row of
+                // the list that is on screen.
+                let name = if self.drawn.borrow().contains(&name) {
+                    Some(name)
+                } else {
+                    self.first_row.borrow().clone()
+                };
+                let handle = name.and_then(|name| {
+                    let handle = self.handles.borrow().get(&name).cloned();
+                    handle.map(|handle| (name, handle))
+                });
+                if let Some((name, handle)) = handle {
                     window.focus(&handle, cx);
                     // A button sits inside its wrapper: the next control is the button itself.
-                    if name == "invite" {
+                    if name == "invite" || name == "copy-invitation" {
                         window.on_next_frame(|window, cx| window.focus_next(cx));
                     }
                 }
             }
         }
+    }
+}
+
+impl AppView {
+    /// Draws the screens again when the next deadline of a failing control passes, so that a time
+    /// to fix that ends reads as over without a click. One timer is set, for that deadline or for a
+    /// quarter of an hour, whichever is sooner, because a sleeping computer stops the timer. A fixed
+    /// clock, which only a snapshot sets, has no next deadline.
+    fn wake_at_next_deadline(&mut self, cx: &mut Context<Self>) {
+        if self.clock.is_some() {
+            return;
+        }
+        let now = time::OffsetDateTime::now_utc();
+        let next = self
+            .overview
+            .as_ref()
+            .and_then(|overview| runner::fleet::next_deadline(&overview.devices, now));
+        let due = std::mem::take(&mut self.deadline_due);
+        if !due && self.deadline_wake.as_ref().map(|(at, _)| *at) == next {
+            return;
+        }
+        self.deadline_wake = next.map(|at| {
+            let wait = Duration::try_from(at - now)
+                .unwrap_or_default()
+                .min(Duration::from_secs(15 * 60))
+                + Duration::from_millis(500);
+            let task = cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(wait).await;
+                let _ = this.update(cx, |this, cx| {
+                    this.deadline_due = true;
+                    this.deadline_wakes += 1;
+                    cx.notify();
+                });
+            });
+            (at, task)
+        });
     }
 }
 
@@ -1079,6 +1160,9 @@ impl Render for AppView {
             &self.setup_subscriptions,
             &self.results.subscriptions,
         );
+        self.drawn.borrow_mut().clear();
+        *self.first_row.borrow_mut() = None;
+        self.wake_at_next_deadline(cx);
         let content = match self.screen {
             Screen::Setup => self.setup_screen(cx),
             Screen::Overview => self.overview_screen(cx),
@@ -1196,13 +1280,21 @@ impl Render for AppView {
         let mut root = div()
             .relative()
             .size_full()
-            // Escape closes a dialog. The panel closes on Escape in its own shell.
+            // Escape closes an open dialog first. With none, it closes the side panel of the
+            // Devices screen, wherever the focus is in the window.
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                if event.keystroke.key == "escape" && this.dialog.is_some() && !this.busy {
-                    this.dialog = None;
-                    cx.notify();
-                    cx.stop_propagation();
+                if event.keystroke.key != "escape" || this.busy {
+                    return;
                 }
+                if this.dialog.is_some() {
+                    this.dialog = None;
+                } else if this.screen == Screen::Devices && this.panel.is_some() {
+                    this.close_panel(cx);
+                } else {
+                    return;
+                }
+                cx.notify();
+                cx.stop_propagation();
             }))
             .flex()
             .flex_col()
@@ -1323,6 +1415,8 @@ fn snapshots(output: PathBuf) {
         ("admin-z-device-detail", Screen::Devices, true, None),
         ("admin-z2-device-failing", Screen::Devices, true, None),
         ("admin-z3-fleet-panel", Screen::Devices, true, None),
+        ("admin-z4-narrow-panel", Screen::Devices, true, None),
+        ("admin-z5-focused-row", Screen::Devices, true, None),
         ("admin-t-results", Screen::Results, true, None),
         ("admin-u-result-detail", Screen::Results, true, None),
         ("admin-v-results-empty", Screen::Results, true, None),
@@ -1358,6 +1452,8 @@ fn snapshots(output: PathBuf) {
     ] {
         let (width, height) = if screen == Screen::Results {
             (1440., 880.)
+        } else if name == "admin-z4-narrow-panel" {
+            (1000., 760.)
         } else if matches!(name, "admin-p-add-check-all" | "admin-q-add-check-scrolled") {
             (1360., 860.)
         } else if matches!(
@@ -1368,6 +1464,7 @@ fn snapshots(output: PathBuf) {
                 | "admin-z-device-detail"
                 | "admin-z2-device-failing"
                 | "admin-z3-fleet-panel"
+                | "admin-z5-focused-row"
         ) {
             (1360., 860.)
         } else if screen == Screen::Manifest {
@@ -1408,11 +1505,11 @@ fn snapshots(output: PathBuf) {
             app.theme = theme;
             app.screen = screen; app.form = form; app.dialog = dialog;
             app.clock = Some("2026-11-16T12:00:00Z".into());
-            let fleet_scene = matches!(name, "admin-a-overview" | "admin-l-devices" | "admin-e-invitation" | "admin-z3-fleet-panel");
+            let fleet_scene = matches!(name, "admin-a-overview" | "admin-l-devices" | "admin-e-invitation" | "admin-z3-fleet-panel" | "admin-z4-narrow-panel" | "admin-z5-focused-row");
             let scene_devices: Vec<Device> = serde_json::from_str(if fleet_scene { include_str!("../../../tests/fixtures/fleet.json") } else { include_str!("../../../tests/fixtures/devices.json") }).unwrap();
             app.panel = match name {
                 "admin-z-device-detail" | "admin-z2-device-failing" => Some(Panel::Device(DeviceKey::of(&scene_devices[3]))),
-                "admin-z3-fleet-panel" => Some(Panel::Device(DeviceKey::of(&scene_devices[1]))),
+                "admin-z3-fleet-panel" | "admin-z4-narrow-panel" => Some(Panel::Device(DeviceKey::of(&scene_devices[1]))),
                 "admin-e-invitation" => Some(Panel::Invitation(Some(serde_json::from_str(include_str!("../../../tests/fixtures/invitation.json")).unwrap()))),
                 _ => None,
             };
@@ -1460,9 +1557,9 @@ interval = \"24h\"
                     let mut devices = scene_devices;
                     if name == "admin-z2-device-failing" {
                         devices[3].failing = vec![
-                            runner::admin::FailingControl { control: "os_patch_age_days".into(), first_failed_at: "2026-11-27T08:00:00Z".into(), deadline: Some("2026-12-04T08:00:00Z".into()) },
-                            runner::admin::FailingControl { control: "screen_lock".into(), first_failed_at: "2026-11-29T16:30:00Z".into(), deadline: None },
-                            runner::admin::FailingControl { control: "firewall".into(), first_failed_at: "2026-11-30T09:15:00Z".into(), deadline: None },
+                            runner::admin::FailingControl { control: "os_patch_age_days".into(), first_failed_at: "2026-11-09T08:00:00Z".into(), deadline: Some("2026-11-23T08:00:00Z".into()) },
+                            runner::admin::FailingControl { control: "screen_lock".into(), first_failed_at: "2026-11-13T16:30:00Z".into(), deadline: None },
+                            runner::admin::FailingControl { control: "firewall".into(), first_failed_at: "2026-11-14T09:15:00Z".into(), deadline: None },
                         ];
                     }
                     devices
@@ -1470,6 +1567,11 @@ interval = \"24h\"
                 deployment: serde_json::json!({"status":{"conditions":[{"type":"Available","status":"True"}]}}),
             });
             if name == "admin-y-devices-inactive" { app.device_filter = "inactive".into(); }
+            if name == "admin-z5-focused-row" {
+                // The first row of the list has the focus, as Tab leaves it: the ring shows.
+                app.focus_request = Some(FocusRequest::Back(AppView::row_name(&DeviceKey::of(&app.overview.as_ref().unwrap().devices[0]))));
+                window.on_next_frame(|window, cx| { window.dispatch_keystroke(gpui::Keystroke::parse("shift").unwrap(), cx); });
+            }
             app.history = Some(History { versions: serde_json::from_str(include_str!("../../../tests/fixtures/history.json")).unwrap(), backups: vec![admin::Backup { path: "/fictional/backups/20261116T100000Z-v1-example.toml".into(), manifest_hash: admin::hash(&app.active) }], synced_at: "2026-11-16T12:30:00Z".into(), warnings: if name == "admin-f-history" { vec!["Skipped backup 20261116T101500.000Z-0123456789ab.toml: its content does not match the hash in its name. Move it out of the folder and sync again.".into()] } else { Vec::new() } });
             if screen == Screen::Results {
                 use runner::results::{ClaimDetail, ClaimList, Filters, Period, ResultFilter};
@@ -1972,5 +2074,448 @@ mod tests {
         let shown = listed_device(&devices, &DeviceKey::of(&older)).unwrap();
         assert_eq!(device_state_label(shown), "Waiting");
         assert!(listed_device(&devices[1..], &DeviceKey::of(&older)).is_none());
+    }
+
+    /// Presses `key` and lets go of it, then draws the frames that the press asked for.
+    #[cfg(debug_assertions)]
+    fn press_key(cx: &mut gpui::VisualTestContext, key: &str) {
+        use gpui::{KeyUpEvent, Keystroke, PlatformInput};
+        cx.update(|window, cx| {
+            window.dispatch_keystroke(Keystroke::parse(key).unwrap(), cx);
+            window.dispatch_event(
+                PlatformInput::KeyUp(KeyUpEvent {
+                    keystroke: Keystroke::parse(key).unwrap(),
+                }),
+                cx,
+            );
+        });
+        draw_frames(cx);
+    }
+
+    /// The device of the fleet in `state`, the first one that has such.
+    #[cfg(debug_assertions)]
+    fn fleet_device_in(state: &str) -> Device {
+        fleet_devices()
+            .into_iter()
+            .find(|device| device.state == state)
+            .unwrap()
+    }
+
+    /// An open confirmation takes Escape first, and the panel stays. A second Escape closes the
+    /// panel. With the focus in the list and not in the panel, Escape closes the panel too.
+    #[cfg(debug_assertions)]
+    #[gpui::test]
+    fn escape_closes_a_dialog_first_and_then_the_panel_from_anywhere_in_the_devices_view(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(runner::desktop::init);
+        let devices = fleet_devices();
+        let approved = fleet_device_in("approved");
+        let key = DeviceKey::of(&approved);
+        let (view, cx) = devices_window(cx, devices, None);
+        let row = AppView::row_name(&key);
+        let handle = view.read_with(cx, |view, cx| view.handle(row.clone(), true, cx));
+        cx.update(|window, cx| window.focus(&handle, cx));
+        draw_frames(cx);
+        press_key(cx, "enter");
+        assert!(
+            view.read_with(cx, |view, _| view.panel.is_some()),
+            "the panel opens"
+        );
+        view.update(cx, |view, cx| {
+            view.dialog = Some(super::Dialog::Revoke(approved.clone()));
+            cx.notify();
+        });
+        draw_frames(cx);
+        press_key(cx, "escape");
+        assert!(
+            view.read_with(cx, |view, _| view.dialog.is_none()),
+            "the dialog closes"
+        );
+        assert!(
+            view.read_with(cx, |view, _| view.panel.is_some()),
+            "the panel is still open under the dialog that closed"
+        );
+        press_key(cx, "escape");
+        assert!(
+            view.read_with(cx, |view, _| view.panel.is_none()),
+            "the second Escape closes it"
+        );
+
+        // The panel is open and the focus is in the list.
+        view.update(cx, |view, cx| {
+            view.panel = Some(Panel::Device(key.clone()));
+            view.panel_back = None;
+            cx.notify();
+        });
+        draw_frames(cx);
+        cx.update(|window, cx| window.focus(&handle, cx));
+        draw_frames(cx);
+        assert!(
+            cx.update(|window, cx| !view
+                .read(cx)
+                .handle("panel", false, cx)
+                .contains_focused(window, cx)),
+            "the focus is outside the panel"
+        );
+        press_key(cx, "escape");
+        assert!(
+            view.read_with(cx, |view, _| view.panel.is_none()),
+            "Escape in the list closes the panel"
+        );
+    }
+
+    /// A panel opened from a row of the overview goes back to the overview and to that row.
+    #[cfg(debug_assertions)]
+    #[gpui::test]
+    fn a_panel_opened_from_the_overview_returns_to_the_overview_row(cx: &mut TestAppContext) {
+        cx.update(runner::desktop::init);
+        let (view, cx) = devices_window(cx, fleet_devices(), None);
+        view.update(cx, |view, _| view.screen = Screen::Overview);
+        draw_frames(cx);
+        let row = view.read_with(cx, |view, cx| view.handle("overview-failing-1", true, cx));
+        cx.update(|window, cx| window.focus(&row, cx));
+        draw_frames(cx);
+        press_key(cx, "enter");
+        assert!(view.read_with(cx, |view, _| view.screen == Screen::Devices
+            && view.panel.is_some()));
+        press_key(cx, "escape");
+        assert!(view.read_with(cx, |view, _| view.screen == Screen::Overview
+            && view.panel.is_none()));
+        assert!(
+            cx.update(|window, _| row.is_focused(window)),
+            "the focus is back on the row of the overview"
+        );
+    }
+
+    /// When the row that opened the panel is not in the list any more, the focus goes to the first
+    /// row of the list that is there.
+    #[cfg(debug_assertions)]
+    #[gpui::test]
+    fn a_panel_whose_row_left_the_list_gives_the_focus_to_the_first_row(cx: &mut TestAppContext) {
+        cx.update(runner::desktop::init);
+        let approved = fleet_device_in("approved");
+        let waiting = fleet_device_in("pending");
+        let (view, cx) = devices_window(cx, fleet_devices(), None);
+        view.update(cx, |view, _| view.device_filter = "approved".into());
+        draw_frames(cx);
+        let row = view.read_with(cx, |view, cx| {
+            view.handle(AppView::row_name(&DeviceKey::of(&approved)), true, cx)
+        });
+        cx.update(|window, cx| window.focus(&row, cx));
+        draw_frames(cx);
+        press_key(cx, "enter");
+        assert!(view.read_with(cx, |view, _| view.panel.is_some()));
+        // The operator switches the list to the waiting devices; the row of the panel is gone.
+        view.update(cx, |view, cx| {
+            view.device_filter = "pending".into();
+            cx.notify();
+        });
+        draw_frames(cx);
+        press_key(cx, "escape");
+        let first = view.read_with(cx, |view, cx| {
+            view.handle(AppView::row_name(&DeviceKey::of(&waiting)), true, cx)
+        });
+        assert!(view.read_with(cx, |view, _| view.panel.is_none()));
+        assert!(
+            cx.update(|window, _| first.is_focused(window)),
+            "the first row of the waiting list has the focus"
+        );
+        assert!(!cx.update(|window, _| row.is_focused(window)));
+    }
+
+    /// The Create button is replaced by the invitation, so the focus goes to its Copy button.
+    #[cfg(debug_assertions)]
+    #[gpui::test]
+    fn the_focus_moves_to_copy_invitation_when_the_invitation_appears(cx: &mut TestAppContext) {
+        cx.update(runner::desktop::init);
+        let (view, cx) = devices_window(cx, fleet_devices(), Some(Panel::Invitation(None)));
+        view.update(cx, |view, cx| {
+            view.show_invitation(
+                serde_json::from_str(include_str!("../../../tests/fixtures/invitation.json"))
+                    .unwrap(),
+            );
+            cx.notify();
+        });
+        draw_frames(cx);
+        let copy = view.read_with(cx, |view, cx| view.handle("copy-invitation", false, cx));
+        assert!(
+            cx.update(|window, cx| copy.contains_focused(window, cx)),
+            "the focus is on the Copy invitation button"
+        );
+    }
+
+    /// A new gateway closes the panel, an invitation of the old gateway included.
+    #[cfg(debug_assertions)]
+    #[gpui::test]
+    fn saving_a_new_gateway_closes_the_invitation_of_the_old_one(cx: &mut TestAppContext) {
+        cx.update(runner::desktop::init);
+        let invitation =
+            serde_json::from_str(include_str!("../../../tests/fixtures/invitation.json")).unwrap();
+        let (view, cx) = devices_window(
+            cx,
+            fleet_devices(),
+            Some(Panel::Invitation(Some(invitation))),
+        );
+        view.update_in(cx, |view, window, cx| {
+            view.panel_back = Some((Screen::Devices, "invite".into()));
+            let overview = Overview {
+                gateway: serde_json::from_str(include_str!("../../../tests/fixtures/gateway.json"))
+                    .unwrap(),
+                devices: fleet_devices(),
+                deployment: serde_json::json!({}),
+            };
+            let history = super::History {
+                versions: Vec::new(),
+                backups: Vec::new(),
+                synced_at: "2026-11-16T12:30:00Z".into(),
+                warnings: Vec::new(),
+            };
+            view.setup_done(
+                Settings {
+                    context: "other-cluster".into(),
+                    namespace: "open-pact".into(),
+                    ..Settings::default()
+                },
+                include_str!("../../../tests/fixtures/manifest.toml").into(),
+                overview,
+                history,
+                window,
+                cx,
+            );
+        });
+        draw_frames(cx);
+        view.read_with(cx, |view, _| {
+            assert!(view.panel.is_none(), "no panel after the gateway changed");
+            assert!(view.panel_back.is_none());
+            assert!(view.screen == Screen::Overview);
+        });
+        view.update(cx, |view, _| view.screen = Screen::Devices);
+        draw_frames(cx);
+        assert!(
+            cx.debug_bounds("detail-row Last report").is_none(),
+            "Devices shows no panel"
+        );
+    }
+
+    /// The columns of the device table fit the width of its card: at 1000 px with the panel open
+    /// nothing overlaps, and the time to fix sits under the name.
+    #[cfg(debug_assertions)]
+    #[gpui::test]
+    fn the_device_table_does_not_overlap_in_a_narrow_window_with_the_panel_open(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(runner::desktop::init);
+        let devices = fleet_devices();
+        let key = DeviceKey::of(&devices[1]);
+        for (width, expected) in [
+            (1000., super::devices::Columns::Stacked),
+            (1360., super::devices::Columns::Compact),
+        ] {
+            let (view, cx) = devices_window(cx, devices.clone(), Some(Panel::Device(key.clone())));
+            cx.simulate_resize(gpui::size(gpui::px(width), gpui::px(760.)));
+            draw_frames(cx);
+            assert_eq!(
+                view.read_with(cx, |view, cx| view.columns(cx)),
+                expected,
+                "{width}"
+            );
+            let table = cx.debug_bounds("device-table").expect("the table is drawn");
+            let mut rows = 0;
+            for index in 0..devices.len() {
+                let name = |kind: &str| -> &'static str {
+                    Box::leak(format!("{kind} {index}").into_boxed_str())
+                };
+                let (Some(info), Some(action)) = (
+                    cx.debug_bounds(name("device-info")),
+                    cx.debug_bounds(name("device-action")),
+                ) else {
+                    continue;
+                };
+                rows += 1;
+                if let Some(next) = cx.debug_bounds(Box::leak(
+                    format!("device-info {}", index + 1).into_boxed_str(),
+                )) {
+                    assert!(
+                        info.bottom() <= next.top(),
+                        "{width}: row {index} overlaps the next row"
+                    );
+                }
+                assert!(
+                    info.left() >= table.left(),
+                    "{width}: row {index} starts inside the card"
+                );
+                assert!(
+                    info.right() <= action.left(),
+                    "{width}: row {index} text meets its button"
+                );
+                assert!(
+                    action.right() <= table.right(),
+                    "{width}: row {index} button inside the card"
+                );
+                if let Some(fix) = cx.debug_bounds(name("fix-cell")) {
+                    assert!(
+                        fix.left() >= info.left(),
+                        "{width}: fix starts inside row {index}"
+                    );
+                    assert!(
+                        fix.right() <= info.right(),
+                        "{width}: fix ends inside row {index}: {fix:?} {info:?}"
+                    );
+                }
+            }
+            assert!(rows > 0, "the rows are drawn");
+        }
+    }
+
+    /// A newest result that was refused keeps its reason, and the card links to all results when it
+    /// lists only some of them.
+    #[cfg(debug_assertions)]
+    #[gpui::test]
+    fn the_latest_results_keep_the_reason_of_a_refusal_and_link_to_all(cx: &mut TestAppContext) {
+        cx.update(runner::desktop::init);
+        let mut devices = fleet_devices();
+        let denied = devices
+            .iter()
+            .position(|device| device.last_result.as_ref().is_some_and(|r| r == "denied"))
+            .expect("the fleet has a refused result");
+        devices[denied].last_claim_at = Some("2026-11-16T11:59:00Z".into());
+        let (view, cx) = devices_window(cx, devices, None);
+        view.update(cx, |view, _| view.screen = Screen::Overview);
+        draw_frames(cx);
+        assert!(
+            cx.debug_bounds("latest-reason 0").is_some(),
+            "the refusal shows why"
+        );
+        assert!(
+            cx.debug_bounds("latest-reason 1").is_none(),
+            "an accepted result has no reason"
+        );
+        assert!(
+            cx.debug_bounds("latest-show-all").is_some(),
+            "there is a link to all results"
+        );
+    }
+
+    /// One timer wakes the screens when the next deadline passes.
+    #[cfg(debug_assertions)]
+    #[gpui::test]
+    fn the_screens_draw_again_when_the_next_deadline_passes(cx: &mut TestAppContext) {
+        use time::{Duration, OffsetDateTime, format_description::well_known::Rfc3339};
+        cx.update(runner::desktop::init);
+        let mut devices = fleet_devices();
+        let soon = (OffsetDateTime::now_utc() + Duration::seconds(120))
+            .format(&Rfc3339)
+            .unwrap();
+        devices[0].failing[0].deadline = Some(soon);
+        let executor = cx.executor();
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            let mut app = AppView::new(Settings::default(), window, cx);
+            app.screen = Screen::Devices;
+            app.overview = Some(Overview {
+                gateway: serde_json::from_str(include_str!("../../../tests/fixtures/gateway.json"))
+                    .unwrap(),
+                devices,
+                deployment: serde_json::json!({}),
+            });
+            app
+        });
+        draw_frames(cx);
+        assert!(
+            view.read_with(cx, |view, _| view.deadline_wake.is_some()),
+            "a timer is set"
+        );
+        assert_eq!(view.read_with(cx, |view, _| view.deadline_wakes), 0);
+        executor.advance_clock(std::time::Duration::from_secs(121));
+        draw_frames(cx);
+        assert_eq!(
+            view.read_with(cx, |view, _| view.deadline_wakes),
+            1,
+            "the timer fired once"
+        );
+        assert!(
+            view.read_with(cx, |view, _| view.deadline_wake.is_some()),
+            "the next frame set the next timer"
+        );
+    }
+
+    /// The danger button takes the failure colour of the palette, which reads at AA on its wash.
+    #[cfg(debug_assertions)]
+    #[gpui::test]
+    fn the_danger_buttons_take_the_failure_colour_of_the_palette(cx: &mut TestAppContext) {
+        use gpui_component::ActiveTheme;
+        cx.update(runner::desktop::init);
+        let danger = cx.update(|cx| cx.theme().danger);
+        assert_eq!(
+            danger,
+            gpui::Hsla::from(gpui::rgb(runner::theme::LIGHT.bad))
+        );
+        assert!(
+            runner::theme::contrast(runner::theme::LIGHT.bad, runner::theme::LIGHT.bad_wash) >= 4.5
+        );
+        assert!(
+            runner::theme::contrast(runner::theme::LIGHT.bad, runner::theme::LIGHT.surface) >= 4.5
+        );
+    }
+
+    /// Tab shows the focus on a row of the list: the same list, drawn with and without the focus,
+    /// differs by a ring in the accent colour.
+    #[cfg(all(feature = "snapshot", target_os = "macos"))]
+    #[test]
+    fn a_focused_row_shows_a_ring_in_the_accent_colour() {
+        use gpui::AppContext;
+        let shot = |focused: bool| {
+            runner::desktop::snapshot_pixels(
+                1360.,
+                860.,
+                runner::desktop::ThemeChoice::Light,
+                |window, cx| {
+                    cx.new(|cx| {
+                        let mut app = AppView::new(Settings::default(), window, cx);
+                        app.screen = Screen::Devices;
+                        app.clock = Some("2026-11-16T12:00:00Z".into());
+                        let devices = fleet_devices();
+                        if focused {
+                            app.focus_request = Some(super::FocusRequest::Back(AppView::row_name(
+                                &DeviceKey::of(&devices[0]),
+                            )));
+                            window.on_next_frame(|window, cx| {
+                                window.dispatch_keystroke(
+                                    gpui::Keystroke::parse("shift").unwrap(),
+                                    cx,
+                                );
+                            });
+                        }
+                        app.overview = Some(Overview {
+                            gateway: serde_json::from_str(include_str!(
+                                "../../../tests/fixtures/gateway.json"
+                            ))
+                            .unwrap(),
+                            devices,
+                            deployment: serde_json::json!({}),
+                        });
+                        app
+                    })
+                },
+            )
+        };
+        let (plain, ring) = (shot(false), shot(true));
+        assert_eq!((plain.width, plain.height), (ring.width, ring.height));
+        let accent = runner::theme::LIGHT.blue;
+        let accent = [(accent >> 16) as u8, (accent >> 8) as u8, accent as u8, 255];
+        let (mut changed, mut accented) = (0, 0);
+        for y in 0..plain.height {
+            for x in 0..plain.width {
+                if plain.pixel(x, y) != ring.pixel(x, y) {
+                    changed += 1;
+                    accented += usize::from(ring.pixel(x, y) == accent);
+                }
+            }
+        }
+        assert!(changed > 0, "the focused row looks different");
+        assert!(
+            accented > 100,
+            "the ring is drawn in the accent colour: {accented} of {changed} pixels"
+        );
     }
 }

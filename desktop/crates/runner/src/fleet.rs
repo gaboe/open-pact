@@ -72,11 +72,16 @@ pub fn standing_of(device: &Device) -> Option<Standing> {
     device.standing.as_deref().and_then(Standing::parse)
 }
 
-/// How many approved devices are in each standing, in the order of `Standing::ALL`.
+/// How many approved devices are in each standing, in the order of `Standing::ALL`. A device that
+/// has several approved registrations counts once, as the gateway counts it, so the ring, the
+/// legend and the gateway's own "approved" number agree.
 pub fn counts(devices: &[Device]) -> [usize; 4] {
     let mut counts = [0; 4];
+    let mut seen = std::collections::HashSet::new();
     for device in devices.iter().filter(|device| device.state == "approved") {
-        if let Some(standing) = standing_of(device) {
+        if let Some(standing) = standing_of(device)
+            && seen.insert(device.pseudonym.as_str())
+        {
             counts[Standing::ALL
                 .iter()
                 .position(|s| *s == standing)
@@ -95,19 +100,33 @@ pub fn failing_first(devices: &[Device]) -> Vec<&Device> {
 }
 
 /// The approved devices that fail a control, the ones past their time first, then the soonest
-/// deadline first.
+/// deadline first. A device with no known deadline comes after the ones that have one.
 pub fn failing_devices(devices: &[Device]) -> Vec<&Device> {
     let mut shown: Vec<&Device> = devices
         .iter()
         .filter(|device| device.state == "approved" && !device.failing.is_empty())
         .collect();
     shown.sort_by_key(|device| {
+        let deadline = soonest(&device.failing).and_then(|(_, deadline)| deadline);
         (
             standing_of(device).map_or(4, Standing::rank),
-            soonest(&device.failing).and_then(|(_, deadline)| deadline),
+            deadline.is_none(),
+            deadline,
         )
     });
     shown
+}
+
+/// The first deadline after `now` among the failing controls of the approved devices, when the
+/// screens must draw again for the time to read as over.
+pub fn next_deadline(devices: &[Device], now: OffsetDateTime) -> Option<OffsetDateTime> {
+    devices
+        .iter()
+        .filter(|device| device.state == "approved")
+        .flat_map(|device| device.failing.iter())
+        .filter_map(|control| control.deadline.as_deref().and_then(parse_rfc3339))
+        .filter(|deadline| *deadline > now)
+        .min()
 }
 
 /// How far a device is in its time to fix.
@@ -184,7 +203,7 @@ mod tests {
 
     #[test]
     fn only_approved_devices_with_a_standing_are_counted() {
-        let devices = [
+        let devices = vec![
             device("approved", Some("compliant"), vec![]),
             device("approved", Some("compliant"), vec![]),
             device("approved", Some("in_grace"), vec![]),
@@ -195,7 +214,26 @@ mod tests {
             device("pending", Some("inactive"), vec![]),
             device("revoked", Some("compliant"), vec![]),
         ];
+        let mut devices = devices;
+        for (index, device) in devices.iter_mut().enumerate() {
+            device.pseudonym = format!("p{index}");
+        }
         assert_eq!(counts(&devices), [2, 1, 1, 1]);
+    }
+
+    #[test]
+    fn two_registrations_of_one_pseudonym_count_as_one_device() {
+        let mut devices = vec![
+            device("approved", Some("compliant"), vec![]),
+            device("approved", Some("compliant"), vec![]),
+            device("approved", Some("in_grace"), vec![]),
+        ];
+        for (index, device) in devices.iter_mut().enumerate() {
+            device.pseudonym = if index < 2 { "same" } else { "other" }.into();
+            device.manifest_hash = format!("sha256:{index}");
+        }
+        assert_eq!(counts(&devices), [1, 1, 0, 0]);
+        assert_eq!(counts(&devices).iter().sum::<usize>(), 2);
     }
 
     #[test]
@@ -312,5 +350,58 @@ mod tests {
             .map(|device| device.code.as_str())
             .collect();
         assert_eq!(order, ["2", "1", "0"]);
+    }
+
+    #[test]
+    fn a_failing_device_with_no_deadline_comes_after_the_ones_that_have_one() {
+        let mut devices = vec![
+            device(
+                "approved",
+                Some("in_grace"),
+                vec![("a", "2026-11-15T00:00:00Z", None)],
+            ),
+            device(
+                "approved",
+                Some("in_grace"),
+                vec![("a", "2026-11-15T00:00:00Z", Some("2026-11-20T00:00:00Z"))],
+            ),
+        ];
+        for (index, device) in devices.iter_mut().enumerate() {
+            device.code = index.to_string();
+        }
+        let order: Vec<&str> = failing_devices(&devices)
+            .into_iter()
+            .map(|device| device.code.as_str())
+            .collect();
+        assert_eq!(order, ["1", "0"]);
+    }
+
+    #[test]
+    fn the_next_deadline_is_the_first_one_after_now_of_an_approved_device() {
+        let now = at("2026-11-16T12:00:00Z");
+        let mut late = device(
+            "approved",
+            Some("in_grace"),
+            vec![
+                ("a", "2026-11-15T00:00:00Z", Some("2026-11-16T11:00:00Z")),
+                ("b", "2026-11-15T00:00:00Z", Some("2026-11-18T00:00:00Z")),
+            ],
+        );
+        let soon = device(
+            "approved",
+            Some("in_grace"),
+            vec![("a", "2026-11-15T00:00:00Z", Some("2026-11-17T00:00:00Z"))],
+        );
+        let waiting = device(
+            "pending",
+            Some("in_grace"),
+            vec![("a", "2026-11-15T00:00:00Z", Some("2026-11-16T13:00:00Z"))],
+        );
+        assert_eq!(
+            next_deadline(&[late.clone(), soon, waiting], now),
+            Some(at("2026-11-17T00:00:00Z"))
+        );
+        late.failing.truncate(1);
+        assert_eq!(next_deadline(&[late], now), None);
     }
 }

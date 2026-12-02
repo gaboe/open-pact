@@ -440,7 +440,7 @@ impl AppView {
         table
     }
 
-    fn result_row(&self, index: usize, claim: &Claim, cx: &Context<Self>) -> Stateful<Div> {
+    fn result_row(&self, index: usize, claim: &Claim, cx: &Context<Self>) -> Div {
         let selected = self.results.state.selected == Some(claim.id);
         let id = claim.id;
         let (words, tone) = results::result_tag(claim.result.as_deref());
@@ -449,59 +449,65 @@ impl AppView {
             .as_deref()
             .filter(|text| !text.trim().is_empty())
             .unwrap_or("No note");
-        div()
-            .id(("claim", index))
-            .tab_index(0)
-            .flex()
-            .gap_3()
-            .px(px(16.))
-            .py(px(10.))
-            .border_t_1()
-            .border_color(rgb(pal().rule_2))
-            .cursor_pointer()
-            .when(selected, |row| row.bg(rgb(pal().blue_wash)))
-            .when(!selected, |row| {
-                row.hover(|hover| hover.bg(rgb(pal().row_hover)))
-            })
-            .child(
-                div()
-                    .w(px(150.))
-                    .flex_none()
-                    .text_color(rgb(pal().ink_2))
-                    .child(readable_local(&runner::words::EN, &claim.received_at)),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .child(note_text.to_owned())
-                    .child(
-                        div()
-                            .font_family(mono())
-                            .text_size(px(12.))
-                            .text_color(rgb(pal().muted))
-                            .child(claim.code()),
-                    ),
-            )
-            .child(
-                div()
-                    .w(px(100.))
-                    .flex_none()
-                    .flex()
-                    .items_start()
-                    .child(pill(words, tone)),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .text_size(px(13.))
-                    .text_color(rgb(pal().ink_2))
-                    .child(claim.failed_text()),
-            )
-            .on_click(cx.listener(move |this, _, window, cx| this.open_claim(id, window, cx)))
+        // The separator is the wrapper's, so the ring of the row shows all around it.
+        div().border_t_1().border_color(rgb(pal().rule_2)).child(
+            div()
+                .id(("claim", index))
+                .tab_index(0)
+                .flex()
+                .gap_3()
+                .px(px(14.))
+                .py(px(9.))
+                .m(px(2.))
+                .rounded(px(6.))
+                .border_1()
+                .border_color(rgba(pal().transparent))
+                .focus_visible(|row| row.border_color(rgb(pal().blue)))
+                .cursor_pointer()
+                .when(selected, |row| row.bg(rgb(pal().blue_wash)))
+                .when(!selected, |row| {
+                    row.hover(|hover| hover.bg(rgb(pal().row_hover)))
+                })
+                .child(
+                    div()
+                        .w(px(150.))
+                        .flex_none()
+                        .text_color(rgb(pal().ink_2))
+                        .child(readable_local(&runner::words::EN, &claim.received_at)),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .child(note_text.to_owned())
+                        .child(
+                            div()
+                                .font_family(mono())
+                                .text_size(px(12.))
+                                .text_color(rgb(pal().muted))
+                                .child(claim.code()),
+                        ),
+                )
+                .child(
+                    div()
+                        .w(px(100.))
+                        .flex_none()
+                        .flex()
+                        .items_start()
+                        .child(pill(words, tone)),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(px(13.))
+                        .text_color(rgb(pal().ink_2))
+                        .child(claim.failed_text()),
+                )
+                .on_click(cx.listener(move |this, _, window, cx| this.open_claim(id, window, cx))),
+        )
     }
 
     fn result_panel(&self, cx: &Context<Self>) -> Stateful<Div> {

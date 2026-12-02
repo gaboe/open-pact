@@ -48,11 +48,17 @@ pub fn standing_pill(w: &Words, device: &Device) -> Div {
 /// The time to fix of a device as text over a bar: the deadline over the share of the grace that
 /// has gone, or that the time is over. A dash when there is none.
 pub fn fix_cell(w: &Words, fix: Option<Fix>) -> Div {
+    fix_cell_in(w, fix, false)
+}
+
+/// `fix_cell`, whose text may wrap onto a second line when `wrap` is set, for a cell that is
+/// narrower than the deadline.
+pub fn fix_cell_in(w: &Words, fix: Option<Fix>, wrap: bool) -> Div {
     let text = |text: String, color: u32| {
         div()
             .text_size(px(11.5))
             .text_color(rgb(color))
-            .whitespace_nowrap()
+            .when(!wrap, |text| text.whitespace_nowrap())
             .child(text)
     };
     match fix {
@@ -75,12 +81,16 @@ pub fn fix_cell(w: &Words, fix: Option<Fix>) -> Div {
     }
 }
 
-/// A row that is a tab stop: Enter or Space acts as a click.
+/// A row that is a tab stop: Enter or Space acts as a click. Tab shows the focus as a ring in the
+/// accent colour; the border is there all the time, clear, so the row does not move.
 pub fn row_button(id: impl Into<ElementId>, handle: &FocusHandle) -> Stateful<Div> {
     div()
         .id(id)
         .track_focus(handle)
         .cursor_pointer()
+        .rounded(px(6.))
+        .border_1()
+        .border_color(rgba(pal().transparent))
         .focus_visible(|row| row.border_color(rgb(pal().blue)))
 }
 

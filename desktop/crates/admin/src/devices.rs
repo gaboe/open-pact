@@ -4,19 +4,59 @@ use super::*;
 use crate::look::*;
 use runner::fleet;
 
+/// The margins of the list on each side of its card, and the width of the card's own padding.
+const LIST_MARGINS: f32 = 56.;
+
+/// The device table at three widths. The widths are the columns, the gaps, the padding of a row and
+/// the Approve button, that each tier needs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Columns {
+    /// The device, the standing, the last report, the result and the time to fix.
+    Full,
+    /// The report and the result left out.
+    Compact,
+    /// One column: the standing and the time to fix sit under the name of the device.
+    Stacked,
+}
+
+impl Columns {
+    const FULL: f32 = 862.;
+    const COMPACT: f32 = 594.;
+
+    /// The tier for a table `width` wide.
+    pub(super) fn fit(width: Pixels) -> Columns {
+        if width >= px(Self::FULL) {
+            Columns::Full
+        } else if width >= px(Self::COMPACT) {
+            Columns::Compact
+        } else {
+            Columns::Stacked
+        }
+    }
+}
+
 impl AppView {
-    /// The focus handle kept under `name`. A row is a tab stop; a container is not.
+    /// The focus handle kept under `name`. A row is a tab stop; a container is not. The name is
+    /// also noted as drawn in this frame, so the focus goes back only to a control that exists.
     pub(super) fn handle(
         &self,
         name: impl Into<SharedString>,
         tab_stop: bool,
         cx: &App,
     ) -> FocusHandle {
+        let name = name.into();
+        self.drawn.borrow_mut().insert(name.clone());
         self.handles
             .borrow_mut()
-            .entry(name.into())
+            .entry(name)
             .or_insert_with(|| cx.focus_handle().tab_stop(tab_stop))
             .clone()
+    }
+
+    /// Notes the first row of the list that the frame draws, for the focus to land on when the row
+    /// that opened a panel is gone.
+    pub(super) fn note_first_row(&self, name: SharedString) {
+        self.first_row.borrow_mut().get_or_insert(name);
     }
 
     /// The name of the focus handle of a device row.
@@ -24,11 +64,12 @@ impl AppView {
         format!("row-{}-{}", key.pseudonym, key.manifest_hash).into()
     }
 
-    /// Opens the panel of a device. `back` names the control that gets the focus when it closes.
+    /// Opens the panel of a device. `back` is the screen and the control that opened it, and gets
+    /// the focus when it closes; a click on a row of the list is the default.
     pub(super) fn open_device_panel(
         &mut self,
         key: DeviceKey,
-        back: Option<SharedString>,
+        back: Option<(Screen, SharedString)>,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -52,7 +93,7 @@ impl AppView {
             self.device_filter = tab;
         }
         self.screen = Screen::Devices;
-        self.panel_back = back.or_else(|| Some(Self::row_name(&key)));
+        self.panel_back = back.or_else(|| Some((Screen::Devices, Self::row_name(&key))));
         self.panel = Some(Panel::Device(key));
         self.focus_request = Some(FocusRequest::Panel);
         cx.notify();
@@ -61,17 +102,35 @@ impl AppView {
     /// Opens the panel of a new invitation.
     fn open_invitation_panel(&mut self, cx: &mut Context<Self>) {
         self.panel = Some(Panel::Invitation(None));
-        self.panel_back = Some("invite".into());
+        self.panel_back = Some((Screen::Devices, "invite".into()));
         self.focus_request = Some(FocusRequest::InvitationNote);
         cx.notify();
     }
 
-    /// Closes the panel. The focus goes back to the control that opened it.
+    /// Closes the panel. The app goes back to the screen that opened it, and the focus to the
+    /// control that opened it.
     pub(super) fn close_panel(&mut self, cx: &mut Context<Self>) {
-        if self.panel.take().is_some() {
-            self.focus_request = self.panel_back.take().map(FocusRequest::Back);
+        if self.panel.take().is_some()
+            && let Some((screen, name)) = self.panel_back.take()
+        {
+            self.screen = screen;
+            self.focus_request = Some(FocusRequest::Back(name));
         }
         cx.notify();
+    }
+
+    /// Drops the panel without a focus request, because what it showed has changed under it.
+    pub(super) fn drop_panel(&mut self) {
+        self.panel = None;
+        self.panel_back = None;
+    }
+
+    /// Shows the invitation that the gateway made, and puts the focus on its Copy button: the
+    /// Create button that had it is gone.
+    pub(super) fn show_invitation(&mut self, invitation: Invitation) {
+        self.panel = Some(Panel::Invitation(Some(invitation)));
+        self.status = None;
+        self.focus_request = Some(FocusRequest::Back("copy-invitation".into()));
     }
 
     /// Closes the panel of a device that is no longer in the overview.
@@ -84,9 +143,26 @@ impl AppView {
             _ => false,
         };
         if gone {
-            self.panel = None;
-            self.panel_back = None;
+            self.drop_panel();
         }
+    }
+
+    /// How many columns of the device table fit: the main area less the panel and the margins of
+    /// the list. The width is the one of the last frame; before the first it is the default window's.
+    pub(super) fn columns(&self, cx: &App) -> Columns {
+        let main = self
+            .layout
+            .read(cx)
+            .sizes()
+            .get(1)
+            .copied()
+            .unwrap_or(px(1160.));
+        let panel = if self.panel.is_some() {
+            crate::panel::PANEL_WIDTH
+        } else {
+            0.
+        };
+        Columns::fit(main - px(panel) - px(LIST_MARGINS))
     }
 
     /// The notes and the error of the last operation.
@@ -109,7 +185,7 @@ impl AppView {
             .map(|overview| overview.devices.as_slice())
             .unwrap_or_default();
         let count = |tab: &str| devices.iter().filter(|d| in_tab(d, tab)).count();
-        let narrow = self.panel.is_some();
+        let columns_shown = self.columns(cx);
         let now = fleet::clock(self.clock.as_deref());
         let selected_key = match &self.panel {
             Some(Panel::Device(key)) => Some(key.clone()),
@@ -151,39 +227,63 @@ impl AppView {
                 }))
             })
             .collect(),
-        );
+        )
+        .max_w_full()
+        .flex_wrap();
         let columns = |device: Div, standing: Div, report: Div, result: Div, fix: Div| {
+            if columns_shown == Columns::Stacked {
+                // Too narrow for the columns: the standing and the time to fix go under the name.
+                return div().flex().child(
+                    device.flex_1().min_w(px(150.)).child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .items_start()
+                            .gap(px(5.))
+                            .mt(px(4.))
+                            .child(standing)
+                            .child(fix.max_w_full()),
+                    ),
+                );
+            }
             div()
                 .flex()
                 .items_center()
                 .gap(px(14.))
                 .child(device.flex_1().min_w(px(150.)))
                 .child(standing.w(px(112.)).flex_none())
-                .when(!narrow, |row| {
+                .when(columns_shown == Columns::Full, |row| {
                     row.child(report.w(px(140.)).flex_none())
                         .child(result.w(px(100.)).flex_none())
                 })
                 .child(fix.w(px(180.)).flex_none())
         };
-        let mut table = card().p(px(0.)).overflow_hidden().child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(14.))
-                .px(px(16.))
-                .py(px(9.))
-                .child(
-                    columns(
-                        th("Device"),
-                        th("Standing"),
-                        th("Last report"),
-                        th("Result"),
-                        th("Time to fix"),
-                    )
-                    .flex_1(),
-                )
-                .child(div().w(px(78.)).flex_none()),
-        );
+        let header = if columns_shown == Columns::Stacked {
+            th("Device")
+        } else {
+            columns(
+                th("Device"),
+                th("Standing"),
+                th("Last report"),
+                th("Result"),
+                th("Time to fix"),
+            )
+        };
+        let mut table = card()
+            .flex_none()
+            .debug_selector(|| "device-table".into())
+            .p(px(0.))
+            .overflow_hidden()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(14.))
+                    .px(px(16.))
+                    .py(px(9.))
+                    .child(header.flex_1())
+                    .child(div().w(px(78.)).flex_none()),
+            );
         if let Some(overview) = &self.overview {
             let shown: Vec<&Device> = fleet::failing_first(&overview.devices)
                 .into_iter()
@@ -242,6 +342,9 @@ impl AppView {
                     None
                 };
                 let handle = self.handle(Self::row_name(&opened), true, cx);
+                if i == 0 {
+                    self.note_first_row(Self::row_name(&opened));
+                }
                 let info = columns(
                     div()
                         .min_w_0()
@@ -260,9 +363,10 @@ impl AppView {
                                 .text_color(rgb(pal().muted))
                                 .child(device.code.clone()),
                         )
-                        .when(!reasons.is_empty() && !narrow, |cell| {
-                            cell.child(note(reasons))
-                        }),
+                        .when(
+                            !reasons.is_empty() && columns_shown == Columns::Full,
+                            |cell| cell.child(note(reasons)),
+                        ),
                     div().flex().child(standing_pill(w, device)),
                     div().text_color(rgb(pal().ink_2)).child(
                         device
@@ -274,11 +378,17 @@ impl AppView {
                     div()
                         .flex()
                         .child(pill(result.clone(), result_tone(&result))),
-                    fix_cell(w, fleet::time_to_fix(device, now)),
+                    fix_cell_in(
+                        w,
+                        fleet::time_to_fix(device, now),
+                        columns_shown == Columns::Stacked,
+                    )
+                    .debug_selector(move || format!("fix-cell {i}")),
                 );
                 table = table.child(
                     div()
                         .flex()
+                        .flex_none()
                         .items_center()
                         .gap(px(14.))
                         .px(px(16.))
@@ -299,6 +409,7 @@ impl AppView {
                         })
                         .child(
                             row_button(("device-open", i), &handle)
+                                .debug_selector(move || format!("device-info {i}"))
                                 .flex_1()
                                 .min_w_0()
                                 .py(px(6.))
@@ -309,6 +420,7 @@ impl AppView {
                         )
                         .child(
                             div()
+                                .debug_selector(move || format!("device-action {i}"))
                                 .w(px(78.))
                                 .flex_none()
                                 .flex()
