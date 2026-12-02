@@ -246,8 +246,11 @@ enum SetResult {
     Refused(Notice),
     /// The step is over; the note is set when the app could not confirm the new length. The number
     /// is the length that the read after the step showed, when it showed one.
-    Done(Option<Notice>, Option<i32>),
+    Done(Option<Notice>, Option<Reading>),
 }
+
+/// A length that a read showed, and when the read happened.
+type Reading = (i32, time::OffsetDateTime);
 
 /// Sets the minimum password length of this Mac: read and edit as the user, one administrator
 /// prompt for the write, a read back as the user. Only a Mac has the step.
@@ -283,7 +286,9 @@ fn set_min_length(runner: &Runner, min: i32) -> Result<SetResult, String> {
         Proof::Met(now) => Some(*now),
         Proof::Below(shown) => reading_of(shown),
         Proof::Unreadable => None,
-    };
+    }
+    // The time is the one of the read, not of what follows it.
+    .map(|length| (length, time::OffsetDateTime::now_utc()));
     let note = if unknown {
         // The script did not say what happened: the notice stays whatever the read shows.
         Some(Notice::ResultUnknown)
@@ -306,6 +311,22 @@ fn reading_of(shown: &str) -> Option<i32> {
     match shown {
         "none" => Some(0),
         other => other.parse().ok(),
+    }
+}
+
+/// What the password step gives back when the check after it ran. The note about the policy and the
+/// reading of the step stay visible beside the failure of the check.
+fn after_recheck(
+    rechecked: Result<(ClaimReport, Report), String>,
+    note: Option<Notice>,
+    reading: Option<Reading>,
+) -> Result<Outcome, String> {
+    match (rechecked, note, reading) {
+        (Ok((check, status)), note, reading) => {
+            Ok(Outcome::Rechecked(check, status, note, reading))
+        }
+        (Err(error), None, None) => Err(error),
+        (Err(error), note, reading) => Ok(Outcome::RecheckFailed(note, error, reading)),
     }
 }
 
@@ -355,10 +376,11 @@ enum Outcome {
     Refused(Notice),
     /// The password length changed. The check ran; the note says what the app could not confirm.
     /// The last number is the length that the read after the step showed.
-    Rechecked(ClaimReport, Report, Option<Notice>, Option<i32>),
+    Rechecked(ClaimReport, Report, Option<Notice>, Option<Reading>),
     /// The password length step ended with a note, and the check that follows it failed: both are
-    /// shown, so that the failure of the check does not hide the note.
-    RecheckFailed(Notice, String, Option<i32>),
+    /// shown, so that the failure of the check does not hide the note. Without a note, the
+    /// reading of the step is still kept.
+    RecheckFailed(Option<Notice>, String, Option<Reading>),
     /// The preview, and whether agreeing turns automatic sending on (false when unknown).
     Changes(AcceptPreview, bool),
     /// The accept signed and moved the device. The text is the warning that it printed when
@@ -497,7 +519,8 @@ impl Outcome {
             Self::NotChanged => w.issue.not_changed.into(),
             Self::Refused(notice) => notice.text(w),
             Self::Rechecked(check, _, _, _) if check.accepted => e.accepted.into(),
-            Self::RecheckFailed(note, _, _) => note.text(w),
+            Self::RecheckFailed(Some(note), _, _) => note.text(w),
+            Self::RecheckFailed(None, error, _) => error.clone(),
             Self::Rechecked(check, _, _, _) => (e.denied)(&check.reasons.join("; ")),
             Self::Changes(changes, _) => (e.changes)(changes.changes.len()),
             Self::Accepted(status, _) => verdict_text(w, status.verdict),
@@ -1008,16 +1031,7 @@ impl AppView {
                         Ok::<_, String>((check, status))
                     }
                     .await;
-                    match (rechecked, note) {
-                        (Ok((check, status)), note) => {
-                            Ok(Outcome::Rechecked(check, status, note, reading))
-                        }
-                        // The note about the policy stays visible beside the failure of the check.
-                        (Err(error), Some(note)) => {
-                            Ok(Outcome::RecheckFailed(note, error, reading))
-                        }
-                        (Err(error), None) => Err(error),
-                    }
+                    after_recheck(rechecked, note, reading)
                 },
             ),
             Operation::Changes => engine.call("Accept preview", Outcome::summary, async move {
@@ -1333,7 +1347,10 @@ impl AppView {
             }
             Ok(Outcome::RecheckFailed(note, error, reading)) => {
                 fresh = reading;
-                self.error = Some(Notice::Both(Box::new(note), Box::new(Notice::Text(error))));
+                self.error = Some(match note {
+                    Some(note) => Notice::Both(Box::new(note), Box::new(Notice::Text(error))),
+                    None => Notice::Text(error),
+                });
             }
             Ok(Outcome::Changes(changes, turns_on)) => {
                 self.screen = Screen::Changed(Arc::new((changes, turns_on)))
@@ -1391,7 +1408,7 @@ impl AppView {
 
     /// Reads the password length of this Mac again, as the user, while the status screen shows an
     /// item of it. The button of the item is offered only for what this reading shows.
-    fn refresh_policy_length(&mut self, fresh: Option<i32>, cx: &mut Context<Self>) {
+    fn refresh_policy_length(&mut self, fresh: Option<Reading>, cx: &mut Context<Self>) {
         // The reading is for the minimum that the held manifest requires of this Mac.
         let target = match &self.screen {
             Screen::Status(status)
@@ -1410,9 +1427,7 @@ impl AppView {
         self.policy_started += 1;
         let started = self.policy_started;
         self.policy_length = None;
-        self.policy_read_now = target
-            .and(fresh)
-            .map(|length| (length, time::OffsetDateTime::now_utc()));
+        self.policy_read_now = target.and(fresh);
         let Some(min) = target else {
             return;
         };
@@ -3692,6 +3707,8 @@ mod tests {
     #[cfg(feature = "snapshot")]
     use super::AppView;
     #[cfg(feature = "snapshot")]
+    use super::after_recheck;
+    #[cfg(feature = "snapshot")]
     use super::status_after_read;
     use super::{
         Enrolment, IncomingStep, LinkDecision, LinkNotice, MissingTool, Notice, Outcome, Reason,
@@ -5234,15 +5251,18 @@ mod tests {
             app
         });
         view.update_in(cx, |view, _, cx| {
-            view.finish(
-                Ok(Outcome::RecheckFailed(
-                    Notice::ResultUnknown,
-                    "The gateway did not answer.".into(),
-                    Some(10),
-                )),
-                cx,
-            )
+            // The same path as the step: no note, the check fails, the read after the write showed 10.
+            let result = after_recheck(
+                Err("The gateway did not answer.".into()),
+                None,
+                Some((10, time::OffsetDateTime::now_utc())),
+            );
+            view.finish(result, cx)
         });
+        let text = view
+            .read_with(cx, |view, _| view.error_text())
+            .expect("the failure of the check is shown");
+        assert!(text.contains("The gateway did not answer."), "{text}");
         // The dry run of the re-read policy has not finished: no button yet, but the row shows 10.
         let (button, row) = view.read_with(cx, |view, _| {
             let status = samples::report_current_state();
@@ -5259,6 +5279,55 @@ mod tests {
         if cfg!(target_os = "macos") {
             let row = row.expect("the device value row");
             assert!(row.contains("10") && row.contains("(read now)"), "{row}");
+        }
+    }
+
+    /// The read after the step showed 10 a while ago; a later read shows 4. The row shows 4: the
+    /// reading of the step keeps the time of its read, not the time the check finished.
+    #[cfg(feature = "snapshot")]
+    #[gpui::test]
+    fn a_later_reading_wins_over_the_read_after_the_step(cx: &mut gpui::TestAppContext) {
+        cx.update(runner::desktop::init);
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            let mut app = AppView::new(
+                Screen::Status(std::sync::Arc::new(samples::report_current_state())),
+                Engine::start(&runner::words::EN).expect("the background runtime"),
+                Runner::default(),
+                "open-pact-client".into(),
+                "open-pact-client".into(),
+                window,
+                cx,
+            );
+            app.manifest = Some(samples::manifest());
+            app
+        });
+        let read_at = time::OffsetDateTime::now_utc() - time::Duration::minutes(2);
+        view.update_in(cx, |view, _, cx| {
+            let result = after_recheck(
+                Err("The gateway did not answer.".into()),
+                None,
+                Some((10, read_at)),
+            );
+            view.finish(result, cx);
+            assert_eq!(view.policy_read_now, Some((10, read_at)));
+            let started = view.policy_started;
+            assert!(view.apply_policy_reading(started, Some(4)));
+        });
+        let row = view.read_with(cx, |view, _| {
+            let status = samples::report_current_state();
+            let issue = status
+                .issues
+                .iter()
+                .find(|issue| issue.message.contains("password_min_length"))
+                .expect("the sample has the item");
+            let device = view.device(&status);
+            runner::status_text::issue_view_local(&EN, issue, None, None, &device)
+                .rows
+                .map(|rows| rows.now)
+        });
+        if cfg!(target_os = "macos") {
+            let row = row.expect("the device value row");
+            assert!(row.contains('4') && !row.contains("10"), "{row}");
         }
     }
 
@@ -5282,7 +5351,7 @@ mod tests {
         view.update_in(cx, |view, _, cx| {
             view.finish(
                 Ok(Outcome::RecheckFailed(
-                    Notice::ResultUnknown,
+                    Some(Notice::ResultUnknown),
                     "The gateway did not answer.".into(),
                     None,
                 )),

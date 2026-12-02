@@ -94,7 +94,8 @@ fn atom_len(pattern: &str) -> Option<usize> {
     let bytes = pattern.as_bytes();
     match *bytes.first()? {
         b'.' => Some(1),
-        b'\\' => (bytes.len() > 1).then_some(2),
+        // The escaped character may have several bytes: the atom ends after all of them.
+        b'\\' => pattern[1..].chars().next().map(|c| 1 + c.len_utf8()),
         b'[' => {
             let mut at = 1;
             if bytes.get(at) == Some(&b'^') {
@@ -117,8 +118,39 @@ fn atom_len(pattern: &str) -> Option<usize> {
     }
 }
 
-/// `{a}`, `{a,}` or `{a,b}` with an optional `+`: the upper bound.
+/// Whether the text has a `?` quantifier: one outside a bracket class and not escaped. It caps the
+/// atom before it at one character, as a `{0,1}` does.
+fn has_question_quantifier(content: &str) -> bool {
+    let mut chars = content.chars().peekable();
+    let mut in_class = false;
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => {
+                chars.next();
+            }
+            '[' if !in_class => {
+                in_class = true;
+                if chars.peek() == Some(&'^') {
+                    chars.next();
+                }
+                // A `]` right after the opening is a member of the class.
+                if chars.peek() == Some(&']') {
+                    chars.next();
+                }
+            }
+            ']' => in_class = false,
+            '?' if !in_class => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+/// `?`, `{a}`, `{a,}` or `{a,b}` with an optional `+`: the upper bound.
 fn bound_of(quantifier: &str) -> Option<Option<i64>> {
+    if matches!(quantifier, "?" | "?+") {
+        return Some(Some(1));
+    }
     let inner = quantifier
         .strip_suffix("}+")
         .or_else(|| quantifier.strip_suffix('}'))?
@@ -140,7 +172,8 @@ fn bound_of(quantifier: &str) -> Option<Option<i64>> {
 fn bound(content: &str) -> Bound {
     let has_bound = content
         .match_indices('{')
-        .any(|(at, _)| content[at + 1..].starts_with(|c: char| c.is_ascii_digit()));
+        .any(|(at, _)| content[at + 1..].starts_with(|c: char| c.is_ascii_digit()))
+        || has_question_quantifier(content);
     if !has_bound {
         return Bound::None;
     }
@@ -151,7 +184,7 @@ fn bound(content: &str) -> Bound {
         .unwrap_or(content);
     let pattern = pattern.trim_start_matches('^').trim_end_matches('$');
     atom_len(pattern)
-        .and_then(|len| bound_of(&pattern[len..]))
+        .and_then(|len| bound_of(pattern.get(len..)?))
         .map_or(Bound::Unclear, Bound::Whole)
 }
 
@@ -527,7 +560,7 @@ pub fn compare_step(read: &str, expected_sha256: &str) -> String {
     format!(
         "raw=$({read} 2>/dev/null) || {{ result='{RESULT_FAILED}read'; exit 0; }}\n\
          kept=$(/usr/bin/printf '%s\\n' \"$raw\" | {KEEP_PLIST})\n\
-         case \"$kept\" in '<?xml'*) ;; *) result='{RESULT_FAILED}read'; exit 0;; esac\n\
+         case \"$kept\" in '<?xml'*'<dict'*) ;; *) result='{RESULT_FAILED}read'; exit 0;; esac\n\
          now=$(/usr/bin/printf '%s\\n' \"$kept\" | /usr/bin/shasum -a 256 | /usr/bin/awk '{{print $1}}')\n\
          if /bin/test \"$now\" != '{expected_sha256}'; then\n  result={RESULT_POLICY_CHANGED}\n  exit 0\nfi\n"
     )
@@ -1090,6 +1123,48 @@ mod tests {
             (code, out.as_str()),
             (0, "OPEN_PACT_RESULT=failed:interrupted\n")
         );
+    }
+
+    #[test]
+    fn a_question_mark_quantifier_caps_the_rule_like_a_bound() {
+        let policy = json!({CONTENT_KEY: [
+            {"policyContent": "policyAttributePassword matches '.{4,}+'"},
+            {"policyContent": "policyAttributePassword matches '[A-Z]?[a-z]?[0-9]?[A-Z]?'"}
+        ]});
+        assert!(raise_min_length_json(policy, 10).is_err());
+        // A `?` inside a class or escaped is a character, not a quantifier.
+        let policy = json!({CONTENT_KEY: [
+            {"policyContent": "policyAttributePassword matches '.{4,}+'"},
+            {"policyContent": "policyAttributePassword matches '[?!]+'"},
+            {"policyContent": "policyAttributePassword matches '.*\\?.*'"}
+        ]});
+        assert!(raise_min_length_json(policy, 10).is_ok());
+    }
+
+    #[test]
+    fn a_rule_with_a_multibyte_character_is_judged_without_a_panic() {
+        // macOS accepts `\é`: the atom is two characters of text, three bytes.
+        let policy = json!({CONTENT_KEY: [
+            {"policyContent": "policyAttributePassword matches '.{4,}+'"},
+            {"policyContent": "policyAttributePassword matches '\\é{4,8}'"}
+        ]});
+        assert!(raise_min_length_json(policy, 10).is_err());
+        let ok = json!({CONTENT_KEY: [
+            {"policyContent": "policyAttributePassword matches '.{4,}+'"},
+            {"policyContent": "policyAttributePassword matches '\\é{4,80}'"}
+        ]});
+        assert!(raise_min_length_json(ok, 10).is_ok());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_read_with_xml_but_no_policy_dictionary_is_a_failed_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let fixture = dir.path().join("policy.plist");
+        let text = "<?xml version=\"1.0\"?>\n";
+        std::fs::write(&fixture, text).unwrap();
+        let same = sha256_hex(text.as_bytes());
+        assert_eq!(compare_on(&fixture, &same), (0, "end failed:read\n".into()));
     }
 
     #[test]
