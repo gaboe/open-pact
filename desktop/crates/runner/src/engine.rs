@@ -215,6 +215,22 @@ impl Engine {
         T: Send + 'static,
         F: Future<Output = Result<T, String>> + Send + 'static,
     {
+        self.call_marking(operation, summary, |_| None, work)
+    }
+
+    /// Like `call`, and `failure` can say that a value the call gave back is a failure of the
+    /// operation too: the log then shows that error, not the summary.
+    pub fn call_marking<T, F>(
+        &self,
+        operation: &str,
+        summary: impl Fn(&T, &Words) -> String + Send + 'static,
+        failure: impl Fn(&T) -> Option<String> + Send + 'static,
+        work: F,
+    ) -> Reply<T>
+    where
+        T: Send + 'static,
+        F: Future<Output = Result<T, String>> + Send + 'static,
+    {
         let log = self.log.clone();
         let words = self.words;
         let place = log.begin(operation);
@@ -224,7 +240,10 @@ impl Engine {
             log.finish(
                 place,
                 match &result {
-                    Ok(value) => Ok(Said::of(|w| summary(value, w))),
+                    Ok(value) => match failure(value) {
+                        Some(error) => Err(error),
+                        None => Ok(Said::of(|w| summary(value, w))),
+                    },
                     Err(error) => Err(error.clone()),
                 },
             );
@@ -817,6 +836,35 @@ mod tests {
             removable: false,
         };
         assert_eq!(settled.resume_join(), None);
+    }
+
+    #[test]
+    fn a_value_that_is_a_failure_reaches_the_log_as_an_error() {
+        let engine = Engine::start(&crate::words::EN).expect("the background runtime");
+        drop(engine.call_marking(
+            "Step",
+            |_: &i32, _| "done".to_owned(),
+            |value| (*value == 1).then(|| "The gateway did not answer.".to_owned()),
+            async { Ok(1) },
+        ));
+        drop(engine.call_marking(
+            "Other",
+            |_: &i32, _| "done".to_owned(),
+            |value| (*value == 1).then(|| "no".to_owned()),
+            async { Ok(2) },
+        ));
+        for _ in 0..200 {
+            if engine.log.entries().iter().all(|e| e.result.is_some()) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let entries = engine.log.entries();
+        assert_eq!(
+            entries[0].result,
+            Some(Err("The gateway did not answer.".to_owned()))
+        );
+        assert_eq!(entries[1].result, Some(Ok("done".into())));
     }
 
     #[test]

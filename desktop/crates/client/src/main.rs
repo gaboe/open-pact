@@ -497,6 +497,15 @@ async fn remove_everything(
 
 impl Outcome {
     /// The result column of the operation log, in the words of the language.
+    /// The error of an outcome that the log shows as a failure of its operation, though the
+    /// operation gave a value back: the password step was written and the check after it failed.
+    fn failure(&self) -> Option<String> {
+        match self {
+            Self::RecheckFailed(_, error, _) => Some(error.clone()),
+            _ => None,
+        }
+    }
+
     fn summary(&self, w: &Words) -> String {
         let e = &w.engine;
         let first = |text: &str| text.lines().next().unwrap_or_default().to_owned();
@@ -1008,9 +1017,10 @@ impl AppView {
                 let status = status_of(&session).await?;
                 Ok(Outcome::Check(check, status))
             }),
-            Operation::SetMinLength(min) => engine.call(
+            Operation::SetMinLength(min) => engine.call_marking(
                 "Set minimum password length",
                 Outcome::summary,
+                Outcome::failure,
                 async move {
                     let session = engine::session(&installed)?;
                     // The policy is read, edited and hashed as the user. Root gets one script that
@@ -3830,6 +3840,13 @@ mod tests {
             failed.summary(&CS),
             "selhalo: Aplikace se nerestartovala jako správce: x"
         );
+        // A written step whose check failed is a failure of the operation for the log.
+        let after_write = Outcome::RecheckFailed(None, "The gateway did not answer.".into(), None);
+        assert_eq!(
+            after_write.failure().as_deref(),
+            Some("The gateway did not answer.")
+        );
+        assert_eq!(changes.failure(), None);
     }
 
     /// The old and the new schedule of a change read in the language of the window.

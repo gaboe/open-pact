@@ -428,13 +428,14 @@ impl Prepared {
             .json()
             .await?;
         let (csr_pem, csr_der) = crate::vpn_csr(home)?;
+        // The claim keeps whole seconds. The report keeps the fraction, so that a reader of the
+        // device can order a check against another reading made in the same second.
+        let claimed_at = time::OffsetDateTime::now_utc();
         let claim = self.claim(
             nonce.nonce,
-            time::OffsetDateTime::from_unix_timestamp(
-                time::OffsetDateTime::now_utc().unix_timestamp(),
-            )
-            .ok()
-            .context("clock")?,
+            time::OffsetDateTime::from_unix_timestamp(claimed_at.unix_timestamp())
+                .ok()
+                .context("clock")?,
             CsrHash::of(&csr_der),
             log_checkpoint,
         );
@@ -561,7 +562,7 @@ impl Prepared {
         let accepted = matches!(result, ClaimResult::Accepted);
         if crate::json_out::active() {
             crate::json_out::set_claim(crate::json_out::ClaimReport::new(
-                sent_at.clone(),
+                open_pact_core::timestamp::rfc3339_auto(claimed_at),
                 accepted,
                 warnings,
                 reasons.clone(),

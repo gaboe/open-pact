@@ -118,18 +118,34 @@ fn atom_len(pattern: &str) -> Option<usize> {
     }
 }
 
-/// Whether the text has a `?` quantifier: one outside a bracket class and not escaped. It caps the
-/// atom before it at one character, as a `{0,1}` does.
+/// Whether the text has a `?` quantifier: one that is not escaped, not quoted, not inside a bracket
+/// class and not the lazy or possessive mark of another quantifier (`.*?`). It caps the atom before
+/// it at one character, as a `{0,1}` does.
 fn has_question_quantifier(content: &str) -> bool {
     let mut chars = content.chars().peekable();
     let mut in_class = false;
+    // The last thing read outside a class was a quantifier, so a `?` after it is its mark.
+    let mut after_quantifier = false;
     while let Some(c) = chars.next() {
         match c {
+            '\\' if chars.peek() == Some(&'Q') && !in_class => {
+                chars.next();
+                // Everything up to `\E` is text, whatever it holds.
+                while let Some(quoted) = chars.next() {
+                    if quoted == '\\' && chars.peek() == Some(&'E') {
+                        chars.next();
+                        break;
+                    }
+                }
+                after_quantifier = false;
+            }
             '\\' => {
                 chars.next();
+                after_quantifier = false;
             }
             '[' if !in_class => {
                 in_class = true;
+                after_quantifier = false;
                 if chars.peek() == Some(&'^') {
                     chars.next();
                 }
@@ -138,9 +154,34 @@ fn has_question_quantifier(content: &str) -> bool {
                     chars.next();
                 }
             }
-            ']' => in_class = false,
-            '?' if !in_class => return true,
-            _ => {}
+            // A POSIX class (`[:alpha:]`) or its collating forms inside a class closes with its
+            // own `]`, which does not close the class.
+            '[' if matches!(chars.peek(), Some(':' | '.' | '=')) => {
+                let kind = chars.next().unwrap_or(':');
+                let mut previous = ' ';
+                for inner in chars.by_ref() {
+                    if previous == kind && inner == ']' {
+                        break;
+                    }
+                    previous = inner;
+                }
+            }
+            ']' => {
+                in_class = false;
+                after_quantifier = false;
+            }
+            '?' if !in_class => {
+                if !after_quantifier {
+                    return true;
+                }
+                after_quantifier = false;
+            }
+            '*' | '+' | '}' if !in_class => after_quantifier = true,
+            _ => {
+                if !in_class {
+                    after_quantifier = false;
+                }
+            }
         }
     }
     false
@@ -560,7 +601,7 @@ pub fn compare_step(read: &str, expected_sha256: &str) -> String {
     format!(
         "raw=$({read} 2>/dev/null) || {{ result='{RESULT_FAILED}read'; exit 0; }}\n\
          kept=$(/usr/bin/printf '%s\\n' \"$raw\" | {KEEP_PLIST})\n\
-         case \"$kept\" in '<?xml'*'<dict'*) ;; *) result='{RESULT_FAILED}read'; exit 0;; esac\n\
+         case \"$kept\" in '<?xml'*'<dict/>'*'</plist>'* | '<?xml'*'<dict'*'</dict>'*'</plist>'*) ;; *) result='{RESULT_FAILED}read'; exit 0;; esac\n\
          now=$(/usr/bin/printf '%s\\n' \"$kept\" | /usr/bin/shasum -a 256 | /usr/bin/awk '{{print $1}}')\n\
          if /bin/test \"$now\" != '{expected_sha256}'; then\n  result={RESULT_POLICY_CHANGED}\n  exit 0\nfi\n"
     )
@@ -1165,6 +1206,33 @@ mod tests {
         std::fs::write(&fixture, text).unwrap();
         let same = sha256_hex(text.as_bytes());
         assert_eq!(compare_on(&fixture, &same), (0, "end failed:read\n".into()));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_truncated_plist_is_a_failed_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let fixture = dir.path().join("policy.plist");
+        let text = "<?xml version=\"1.0\"?>\n<plist version=\"1.0\"><dict>";
+        std::fs::write(&fixture, text).unwrap();
+        let same = sha256_hex(text.as_bytes());
+        assert_eq!(compare_on(&fixture, &same), (0, "end failed:read\n".into()));
+    }
+
+    #[test]
+    fn a_lazy_mark_or_a_posix_class_is_no_cap_and_a_quoted_bracket_hides_none() {
+        let with = |rule: &str| {
+            json!({CONTENT_KEY: [
+                {"policyContent": "policyAttributePassword matches '.{4,}+'"},
+                {"policyContent": format!("policyAttributePassword matches '{rule}'")}
+            ]})
+        };
+        for rule in [".*?", "[[:alpha:]?]+"] {
+            assert!(raise_min_length_json(with(rule), 10).is_ok(), "{rule}");
+        }
+        for rule in ["\\Q[abcd\\Ea?b?c?d?", "a?", "[a]?"] {
+            assert!(raise_min_length_json(with(rule), 10).is_err(), "{rule}");
+        }
     }
 
     #[test]

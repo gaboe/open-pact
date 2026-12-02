@@ -2701,6 +2701,28 @@ mod tests {
     }
 
     #[test]
+    fn two_readings_in_one_second_are_ordered_by_their_fractions() {
+        let check = check_of("2026-11-16T12:00:00.800Z", 4, false);
+        let value = |read_at: &str| {
+            Device {
+                last_check: Some(&check),
+                read_now: Some((10, at(read_at))),
+                ..Device::default()
+            }
+            .value("password_min_length")
+            .expect("a value")
+        };
+        // The read at .200 is older than the check at .800: the check wins.
+        let older = value("2026-11-16T12:00:00.200Z");
+        assert_eq!(older.value, ControlValue::Integer(4));
+        assert!(!older.read_now);
+        // A read at .900 is newer: it wins.
+        let newer = value("2026-11-16T12:00:00.900Z");
+        assert_eq!(newer.value, ControlValue::Integer(10));
+        assert!(newer.read_now);
+    }
+
+    #[test]
     fn the_requirement_of_an_age_reads_as_days() {
         let manifest = samples::manifest();
         let status = samples::report_current_state();
