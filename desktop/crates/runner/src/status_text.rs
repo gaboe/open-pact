@@ -2255,6 +2255,8 @@ mod tests {
             manifest,
             lock,
             held: None,
+            fresh_length: None,
+            read_now: None,
         };
         view_on(w, &status.issues[0], &device)
     }
@@ -2333,6 +2335,8 @@ mod tests {
             manifest: Some(&manifest),
             lock: Some(&lock),
             held: None,
+            fresh_length: None,
+            read_now: None,
         };
         let view = view_on(&EN, &other, &device);
         assert_eq!(view.rows.expect("rows").lock_sum, None);
@@ -2625,6 +2629,8 @@ mod tests {
             manifest: None,
             lock: Some(&lock),
             held: None,
+            fresh_length: None,
+            read_now: None,
         };
         assert_eq!(
             view_on(&EN, &status.issues[0], &device)

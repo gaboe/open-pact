@@ -27,14 +27,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::device_config::DeviceConfig;
 
-pub use hints::{fix_hint_for_rule, fix_hint_for_rule_requiring};
+pub use hints::fix_hint_for_rule_requiring;
 #[cfg(target_os = "macos")]
 pub use {
     buckets::Lock,
     macos::{DisplaySources, IdleTrigger, ScreenLockParts, screen_lock_parts},
 };
-#[cfg(target_os = "macos")]
-pub use password_policy::raise_min_length;
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub(crate) struct EventMarkers {

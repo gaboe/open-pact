@@ -28,13 +28,8 @@ const COMPLIANT: &[(&str, &[&str])] = &[
 ];
 
 /// The hint for the control whose rule is `rule` (`builtin:<id>@2`). The rule version sets what
-/// the value measures, so a version-2 text never reaches a version-1 item.
-pub fn fix_hint_for_rule(rule: &str, check: &str, value: &str, os: Os) -> Option<&'static str> {
-    fix_hint_for_rule_requiring(rule, check, value, os, None)
-}
-
-/// `fix_hint_for_rule`, with the requirement of the manifest for the control, when the caller
-/// has it.
+/// the value measures, so a version-2 text never reaches a version-1 item. `required` is the
+/// requirement of the manifest for the control, when the caller has it.
 pub fn fix_hint_for_rule_requiring(
     rule: &str,
     check: &str,
@@ -48,16 +43,6 @@ pub fn fix_hint_for_rule_requiring(
         1
     };
     fix_hint_version(check, value, os, version, required)
-}
-
-/// `fix_hint_for_rule` for a version-1 rule, with the requirement of the manifest for the control.
-pub fn fix_hint_for(
-    check: &str,
-    value: &str,
-    os: Os,
-    required: Option<&Accepted>,
-) -> Option<&'static str> {
-    fix_hint_version(check, value, os, 1, required)
 }
 
 /// The fix text for the Windows password length, picked by the minimum that the manifest requires:
@@ -277,6 +262,21 @@ fn fix_hint_version(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The hint for the control whose rule is `rule` (`builtin:<id>@2`), without a requirement.
+    fn fix_hint_for_rule(rule: &str, check: &str, value: &str, os: Os) -> Option<&'static str> {
+        fix_hint_for_rule_requiring(rule, check, value, os, None)
+    }
+
+    /// The hint of a version-1 rule, with the requirement of the manifest for the control.
+    fn fix_hint_for(
+        check: &str,
+        value: &str,
+        os: Os,
+        required: Option<&Accepted>,
+    ) -> Option<&'static str> {
+        fix_hint_version(check, value, os, 1, required)
+    }
 
     #[test]
     fn compliant_values_need_no_hint() {

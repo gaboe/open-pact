@@ -2071,7 +2071,7 @@ impl AppView {
                                         };
                                     let button = Button::new(("issue-action", i))
                                         .label(if is_check {
-                                            check_now.label
+                                            check_now.label.to_string()
                                         } else {
                                             action.label(w)
                                         })
