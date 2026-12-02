@@ -12,14 +12,8 @@ use time::OffsetDateTime;
 
 /// The icon of an item: the control it is about, else the job or the VPN, else a neutral one.
 fn item_icon(control: Option<&str>, action: Option<IssueAction>) -> IconName {
-    match (control, action) {
-        (Some("password_min_length"), _) => IconName::KeyRound,
-        (Some("screen_lock"), _) => IconName::Lock,
-        (Some("disk_encryption"), _) => IconName::HardDrive,
-        (Some("firewall"), _) => IconName::ShieldCheck,
-        (Some("antimalware_signature_age_days"), _) => IconName::ShieldAlert,
-        (Some("os_patch_age_days"), _) => IconName::RefreshCw,
-        (Some("log_cleared"), _) => IconName::FileText,
+    match (control.and_then(control_icon), action) {
+        (Some(icon), _) => icon,
         (None, Some(IssueAction::InstallJob | IssueAction::TurnOffJob)) => IconName::Timer,
         (None, Some(IssueAction::Retry)) => IconName::Wifi,
         _ => IconName::Info,
@@ -100,53 +94,6 @@ fn ring_shape(
         to_fix = 1;
     }
     (total, to_fix)
-}
-
-/// A label over a value, the two halves of a column of an item card.
-fn column_of(label: &str, value: String, color: u32, under: Option<String>) -> Div {
-    div()
-        .flex()
-        .flex_col()
-        .min_w_0()
-        .gap(px(1.))
-        .child(
-            div()
-                .text_size(px(12.))
-                .text_color(rgb(pal().muted))
-                .child(label.to_owned()),
-        )
-        .child(
-            div()
-                .text_size(px(16.))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(rgb(color))
-                .child(value),
-        )
-        .when_some(under, |column, text| {
-            column.child(
-                div()
-                    .text_size(px(12.))
-                    .text_color(rgb(pal().muted))
-                    .child(text),
-            )
-        })
-}
-
-/// A row of a settings card; the last one has no rule under it.
-fn card_row(key: impl IntoElement, value: impl IntoElement, last: bool, narrow: bool) -> Div {
-    div()
-        .flex()
-        .items_center()
-        .justify_between()
-        .gap_4()
-        .py(px(10.))
-        // A narrow window puts the value under its label.
-        .when(narrow, |row| row.flex_col().items_start().gap_1())
-        .when(!last, |row| {
-            row.border_b_1().border_color(rgb(pal().rule_2))
-        })
-        .child(key)
-        .child(div().min_w_0().text_color(rgb(pal().ink_2)).child(value))
 }
 
 impl AppView {
@@ -796,7 +743,7 @@ impl AppView {
                         .child({
                             // The note under the value. The window test finds it by its text.
                             let note = rows.now_note.clone();
-                            column_of(
+                            labelled_value(
                                 w.issue.now_label,
                                 rows.now_value.clone(),
                                 if rows.fixed { pal().good } else { pal().bad },
@@ -804,7 +751,7 @@ impl AppView {
                             )
                             .debug_selector(move || format!("now-note-{index}:{note}"))
                         })
-                        .child(column_of(
+                        .child(labelled_value(
                             w.issue.required_label,
                             rows.required_value.clone(),
                             pal().ink,

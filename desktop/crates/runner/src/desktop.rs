@@ -951,26 +951,51 @@ pub fn in_view(
         .child(child)
 }
 
-/// A ring of coloured segments with `centre` in the middle: one segment per judged rule.
-pub fn status_ring(colors: Vec<u32>, centre: impl IntoElement) -> Div {
-    // One colour in a ring of one segment fills both halves.
-    let colors: Vec<u32> = if colors.len() == 1 {
-        vec![colors[0]; 2]
-    } else {
-        colors
-    };
-    let arcs = ring_arcs(colors.len());
+/// One arc of a ring: its start and end angle, as `ring_arcs` gives them, and its colour.
+pub type RingArc = ((f32, f32), u32);
+
+/// The arcs of a ring whose segments are as long as their weights: a segment of weight 0 is left
+/// out, one segment is a whole ring, and a gap separates two segments, never wider than half of the
+/// shorter one. Each pair is a weight and a colour.
+pub fn weighted_arcs(parts: &[(usize, u32)]) -> Vec<RingArc> {
+    let parts: Vec<(usize, u32)> = parts
+        .iter()
+        .copied()
+        .filter(|(weight, _)| *weight > 0)
+        .collect();
+    let total: usize = parts.iter().map(|(weight, _)| weight).sum();
+    match parts.as_slice() {
+        [] => Vec::new(),
+        [(_, color)] => ring_arcs(2).into_iter().map(|arc| (arc, *color)).collect(),
+        _ => {
+            let mut at = -90.;
+            parts
+                .iter()
+                .map(|(weight, color)| {
+                    let share = 360. * *weight as f32 / total as f32;
+                    let gap = RING_GAP_DEGREES.min(share / 2.);
+                    let arc = (at + gap / 2., at + share - gap / 2.);
+                    at += share;
+                    (arc, *color)
+                })
+                .collect()
+        }
+    }
+}
+
+/// A ring of `size` px and stroke `width` px with `centre` in the middle.
+pub fn ring(size: f32, width: f32, arcs: Vec<RingArc>, centre: impl IntoElement) -> Div {
     div()
         .relative()
         .flex_none()
-        .w(px(RING_SIZE))
-        .h(px(RING_SIZE))
+        .w(px(size))
+        .h(px(size))
         .child(
             canvas(
                 |_, _, _| (),
                 move |bounds, (), window, _| {
                     let middle = bounds.center();
-                    let radius = RING_SIZE / 2. - RING_WIDTH / 2.;
+                    let radius = size / 2. - width / 2.;
                     let at = |degrees: f32| {
                         let angle = degrees.to_radians();
                         point(
@@ -978,8 +1003,8 @@ pub fn status_ring(colors: Vec<u32>, centre: impl IntoElement) -> Div {
                             middle.y + px(radius * angle.sin()),
                         )
                     };
-                    for ((start, end), color) in arcs.iter().zip(&colors) {
-                        let mut path = PathBuilder::stroke(px(RING_WIDTH));
+                    for ((start, end), color) in &arcs {
+                        let mut path = PathBuilder::stroke(px(width));
                         path.move_to(at(*start));
                         path.arc_to(
                             point(px(radius), px(radius)),
@@ -997,21 +1022,33 @@ pub fn status_ring(colors: Vec<u32>, centre: impl IntoElement) -> Div {
             .absolute()
             .top_0()
             .left_0()
-            .w(px(RING_SIZE))
-            .h(px(RING_SIZE)),
+            .w(px(size))
+            .h(px(size)),
         )
         .child(
             div()
                 .absolute()
                 .top_0()
                 .left_0()
-                .w(px(RING_SIZE))
-                .h(px(RING_SIZE))
+                .w(px(size))
+                .h(px(size))
                 .flex()
                 .items_center()
                 .justify_center()
                 .child(centre),
         )
+}
+
+/// A ring of coloured segments with `centre` in the middle: one segment per judged rule.
+pub fn status_ring(colors: Vec<u32>, centre: impl IntoElement) -> Div {
+    // One colour in a ring of one segment fills both halves.
+    let colors: Vec<u32> = if colors.len() == 1 {
+        vec![colors[0]; 2]
+    } else {
+        colors
+    };
+    let arcs = ring_arcs(colors.len()).into_iter().zip(colors).collect();
+    ring(RING_SIZE, RING_WIDTH, arcs, centre)
 }
 
 /// A thin bar that is `fraction` full. Amber, and red under a tenth.
@@ -1033,6 +1070,68 @@ pub fn time_bar(fraction: f32) -> Div {
                     pal().warn
                 })),
         )
+}
+
+/// A label over a value, the two halves of a column of an item card. `under` is a note under it.
+pub fn labelled_value(label: &str, value: String, color: u32, under: Option<String>) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .min_w_0()
+        .gap(px(1.))
+        .child(
+            div()
+                .text_size(px(12.))
+                .text_color(rgb(pal().muted))
+                .child(label.to_owned()),
+        )
+        .child(
+            div()
+                .text_size(px(16.))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgb(color))
+                .child(value),
+        )
+        .when_some(under, |column, text| {
+            column.child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(rgb(pal().muted))
+                    .child(text),
+            )
+        })
+}
+
+/// A row of a card of rows; the last one has no rule under it.
+pub fn card_row(key: impl IntoElement, value: impl IntoElement, last: bool, narrow: bool) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap_4()
+        .py(px(10.))
+        // A narrow window puts the value under its label.
+        .when(narrow, |row| row.flex_col().items_start().gap_1())
+        .when(!last, |row| {
+            row.border_b_1().border_color(rgb(pal().rule_2))
+        })
+        .child(key)
+        .child(div().min_w_0().text_color(rgb(pal().ink_2)).child(value))
+}
+
+/// The icon of the control an item is about, when it has one.
+pub fn control_icon(control: &str) -> Option<gpui_kit_assets::IconName> {
+    use gpui_kit_assets::IconName;
+    match control {
+        "password_min_length" => Some(IconName::KeyRound),
+        "screen_lock" => Some(IconName::Lock),
+        "disk_encryption" => Some(IconName::HardDrive),
+        "firewall" => Some(IconName::ShieldCheck),
+        "antimalware_signature_age_days" => Some(IconName::ShieldAlert),
+        "os_patch_age_days" => Some(IconName::RefreshCw),
+        "log_cleared" => Some(IconName::FileText),
+        _ => None,
+    }
 }
 
 /// The theme that the windows follow now. An appearance change of the OS resolves it again.
@@ -1523,9 +1622,9 @@ pub fn snapshot<V: Render + 'static>(
 #[cfg(test)]
 mod tests {
     use super::{
-        CheckOutcome, CheckPrompt, SIDEBAR_MIN, SIDEBAR_WIDTH, app_menu, appearance_is_dark,
-        check_outcome, check_prompt, exit_line, may_check_now, record_frame_failure, ring_arcs,
-        sidebar_max_for, take_frame_failure,
+        CheckOutcome, CheckPrompt, RingArc, SIDEBAR_MIN, SIDEBAR_WIDTH, app_menu,
+        appearance_is_dark, check_outcome, check_prompt, exit_line, may_check_now,
+        record_frame_failure, ring_arcs, sidebar_max_for, take_frame_failure, weighted_arcs,
     };
     use crate::update::{CheckError, UpdateState};
     use crate::words::{CS, EN};
@@ -1730,6 +1829,25 @@ mod tests {
         assert_eq!(six.len(), 6);
         assert!(six.windows(2).all(|pair| pair[1].0 - pair[0].1 > 0.));
         assert!(ring_arcs(0).is_empty());
+    }
+
+    #[test]
+    fn a_weighted_ring_gives_each_part_its_share_and_skips_empty_parts() {
+        assert!(weighted_arcs(&[]).is_empty());
+        assert!(weighted_arcs(&[(0, 1), (0, 2)]).is_empty());
+        // One part is a whole ring, as two halves of one colour.
+        let whole = weighted_arcs(&[(0, 1), (5, 2)]);
+        assert_eq!(whole.len(), 2);
+        assert!(whole.iter().all(|(_, color)| *color == 2));
+        // Parts of 3 and 1 take three quarters and one quarter, with a gap between them.
+        let parts = weighted_arcs(&[(3, 1), (1, 2)]);
+        assert_eq!(parts.len(), 2);
+        let length = |((start, end), _): RingArc| end - start;
+        assert!(length(parts[0]) > 3. * length(parts[1]));
+        assert!(parts[1].0.0 - parts[0].0.1 > 0.);
+        // A part that is tiny still draws: its gap never eats it.
+        let tiny = weighted_arcs(&[(500, 1), (1, 2)]);
+        assert!(length(tiny[1]) > 0.);
     }
 
     #[test]
