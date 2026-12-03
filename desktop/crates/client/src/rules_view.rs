@@ -202,9 +202,11 @@ impl AppView {
                     .is_some_and(|(hash, _)| *hash == rules.signed_hash)
                 {
                     self.signed_version = None;
-                    self.version_reading = None;
-                    self.version_load += 1;
                 }
+                // Also when no number is stored yet: a read that was started for the status
+                // screen ends after this history, and its reply must not bring a number back.
+                self.version_reading = None;
+                self.version_load += 1;
             }
         }
         self.open_systems = rules

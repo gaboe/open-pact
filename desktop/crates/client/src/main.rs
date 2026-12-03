@@ -4853,6 +4853,32 @@ mod tests {
         });
     }
 
+    /// A read for the signed rules is running when the Company rules open with a history that names
+    /// no number: the late reply brings no number to the card.
+    #[cfg(feature = "snapshot")]
+    #[gpui::test]
+    fn a_read_in_flight_does_not_bring_back_a_number_that_the_opened_history_lacks(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let signed = samples::manifest_card().hash().clone();
+        let (view, cx) = check_window(cx, samples::report_dashboard());
+        let (gate, starts) = gated_reads(&view, cx);
+        view.update_in(cx, |view, _, cx| {
+            view.on_reply(Ok(Outcome::Status(samples::report_dashboard())), cx);
+            assert_eq!(starts.get(), 1);
+            // No number is stored yet; the detail opens with a history without one.
+            assert_eq!(view.signed_version, None);
+            view.reset_rules_view(&samples::rules_unavailable());
+        });
+        gate.open(Ok(Some((signed, 4))));
+        cx.run_until_parked();
+        assert_eq!(
+            view.read_with(cx, |view, _| view.signed_version.clone()),
+            None
+        );
+        assert!(!card_meta(cx, "version 4"));
+    }
+
     /// The rules card is a button for a screen reader: it has a name and a click action. Its
     /// activation opens the Company rules once the reply arrives.
     #[cfg(feature = "snapshot")]

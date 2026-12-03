@@ -10,7 +10,7 @@ use gpui::{prelude::*, *};
 #[cfg(feature = "snapshot")]
 use gpui_component::ElementExt;
 use gpui_component::{
-    ActiveTheme as _, Icon, Selectable, Side,
+    ActiveTheme as _, Colorize as _, Icon, Selectable, Side,
     menu::{PopupMenu, PopupMenuItem},
     popover::Popover,
 };
@@ -126,8 +126,12 @@ impl<V: Copy + PartialEq + 'static> Choice<V> {
             shown,
             icon,
             stacked: self.stacked,
-            border: cx.theme().border,
-            hover: cx.theme().tokens.secondary_hover.background.opacity(0.2),
+            // The look of an outline Button: the input background and border, and the two
+            // mixes of the input colour for the pointer over it and for the open menu.
+            background: cx.theme().input_background(),
+            border: cx.theme().input,
+            hover: cx.theme().input.mix_oklab(cx.theme().transparent, 0.5),
+            pressed: cx.theme().input.mix_oklab(cx.theme().transparent, 0.7),
             this: cx.entity().downgrade(),
             trigger: self.trigger.clone(),
         }
@@ -150,9 +154,14 @@ impl<V: Copy + PartialEq + 'static> Choice<V> {
         }
         self.open = open;
         if !open {
-            self.menu.borrow_mut().take();
+            let menu = self.menu.borrow_mut().take();
+            // The focus goes back to the button only while it is still in the menu. A click
+            // outside moves it to the element that the user clicked, and that element keeps it,
+            // as in the popover of gpui-base.
+            let in_menu =
+                menu.is_none_or(|menu| menu.focus_handle(cx).contains_focused(window, cx));
             let trigger = self.trigger.borrow().clone();
-            if let Some(trigger) = trigger {
+            if in_menu && let Some(trigger) = trigger {
                 window.focus(&trigger, cx);
             }
         }
@@ -200,8 +209,11 @@ struct ChoiceTrigger<V: Copy + PartialEq + 'static> {
     shown: Option<SharedString>,
     icon: Option<IconName>,
     stacked: bool,
+    background: Hsla,
     border: Hsla,
-    hover: Background,
+    hover: Hsla,
+    /// The background while the menu is open, as the open outline button has it.
+    pressed: Hsla,
     this: WeakEntity<Choice<V>>,
     trigger: Rc<RefCell<Option<FocusHandle>>>,
 }
@@ -229,8 +241,10 @@ impl<V: Copy + PartialEq + 'static> IntoElement for ChoiceTrigger<V> {
             shown,
             icon,
             stacked,
+            background,
             border,
             hover,
+            pressed,
             this,
             trigger,
         } = self;
@@ -252,10 +266,10 @@ impl<V: Copy + PartialEq + 'static> IntoElement for ChoiceTrigger<V> {
             .rounded(px(8.))
             .border_1()
             .border_color(border)
-            .bg(rgba(pal().transparent))
+            .bg(if open { pressed } else { background })
             .text_sm()
             .text_color(rgb(pal().ink))
-            .hover(move |style| style.bg(hover))
+            .hover(move |style| style.bg(if open { pressed } else { hover }))
             .focus_visible(|style| style.border_color(rgb(pal().blue)))
             .cursor_pointer()
             .when(stacked, |row| row.w_full())
@@ -337,6 +351,10 @@ impl<V: Copy + PartialEq + 'static> Render for Choice<V> {
                     .appearance(false)
                     .overlay_closable(false)
                     .open(open)
+                    // The wrapper that the menu anchors to fills the width, as the field does.
+                    .when(stacked, |popover| {
+                        popover.trigger_style(StyleRefinement::default().w_full())
+                    })
                     .on_open_change({
                         let this = this.clone();
                         move |open, window, cx| {
@@ -380,11 +398,12 @@ impl<V: Copy + PartialEq + 'static> Render for Choice<V> {
                             });
                             *menu_slot.borrow_mut() = Some(menu.clone());
                             menu.focus_handle(cx).focus(window, cx);
-                            let slot = menu_slot.clone();
+                            // The listener lives as long as the menu, so it holds only weak
+                            // handles: a strong one to the menu, here or through the slot, would
+                            // keep the menu alive when the window closes while it is open.
                             let this = this.clone();
                             window
                                 .subscribe(&menu, cx, move |_, _: &DismissEvent, window, cx| {
-                                    slot.borrow_mut().take();
                                     this.update(cx, |choice, cx| {
                                         choice.set_open(false, window, cx)
                                     })
@@ -512,6 +531,47 @@ mod tests {
         assert_eq!(cx.update(|window, cx| window.focused(cx)), Some(button));
     }
 
+    /// A click outside the menu moves the focus to the element that the user clicked, and the menu
+    /// closes without taking it back.
+    #[gpui::test]
+    fn a_dismissal_keeps_the_focus_that_already_moved_to_another_element(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::{DismissEvent, Keystroke};
+        cx.update(crate::desktop::init);
+        let (choice, cx) = cx.add_window_view(|_, _| Choice::new(vec![1, 2], |_, _, _| {}));
+        choice.update(cx, |choice, cx| {
+            choice.show(
+                "Number",
+                vec!["One".into(), "Two".into()],
+                vec![IconName::Sun, IconName::Moon],
+                1,
+                cx,
+            )
+        });
+        let draw = |cx: &mut gpui::VisualTestContext| {
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+        };
+        draw(cx);
+        cx.update(|window, cx| window.focus_next(cx));
+        draw(cx);
+        cx.update(|window, cx| {
+            window.dispatch_keystroke(Keystroke::parse("down").unwrap(), cx);
+        });
+        draw(cx);
+        assert!(choice.read_with(cx, |choice, _| choice.is_open()));
+        // The press that dismisses the menu focuses another element first.
+        let other = cx.update(|_, cx| cx.focus_handle());
+        cx.update(|window, cx| window.focus(&other, cx));
+        let menu = choice
+            .read_with(cx, |choice, _| choice.menu.borrow().clone())
+            .expect("the open menu");
+        menu.update(cx, |_, cx| cx.emit(DismissEvent));
+        draw(cx);
+        assert!(!choice.read_with(cx, |choice, _| choice.is_open()));
+        assert_eq!(cx.update(|window, cx| window.focused(cx)), Some(other));
+    }
+
     /// The trigger is a button that says whether its menu is open, as the disclosure headers do.
     #[gpui::test]
     fn the_trigger_is_a_button_that_announces_whether_its_menu_is_open(
@@ -539,6 +599,7 @@ mod tests {
                 let mut node = Node::new(Role::Button);
                 element.write_a11y_info(&mut node);
                 assert_eq!(node.is_expanded(), Some(open));
+                assert!(node.supports_action(gpui::accesskit::Action::Click));
             });
         }
     }
