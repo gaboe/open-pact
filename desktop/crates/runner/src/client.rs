@@ -330,10 +330,102 @@ fn install_file(runner: &Runner, bundled: &Path, destination: &Path) -> Result<(
             return Err(error);
         }
     }
+    // Two installs of one file decide, swap and clean up one after the other: the check below, the
+    // swap, the restore and the cleanup all happen while this lock is held.
+    let _swap = SwapLock::take(destination)?;
     if cfg!(windows) && destination.exists() {
         return replace_aside(&temporary, destination);
     }
     std::fs::rename(temporary, destination).map_err(|e| e.to_string())
+}
+
+/// The name of the lock that serialises the swaps of one file: a Global name scoped to the hash of
+/// the path, which Windows compares without regard to case.
+#[cfg(any(windows, test))]
+fn swap_lock_name(destination: &Path) -> String {
+    use sha2::{Digest, Sha256};
+    let path = destination
+        .to_string_lossy()
+        .replace('/', "\\")
+        .to_lowercase();
+    let digest = Sha256::digest(path.trim_end_matches('\\').as_bytes());
+    let hex: String = digest
+        .iter()
+        .take(16)
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    format!("Global\\open-pact-swap-{hex}")
+}
+
+/// Holds the named mutex of `swap_lock_name` until it is dropped. Only Windows swaps a running
+/// file, so every other OS holds nothing.
+struct SwapLock {
+    #[cfg(windows)]
+    handle: isize,
+}
+
+#[cfg(not(windows))]
+impl SwapLock {
+    fn take(_destination: &Path) -> Result<Self, String> {
+        Ok(Self {})
+    }
+}
+
+#[cfg(windows)]
+impl SwapLock {
+    fn take(destination: &Path) -> Result<Self, String> {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn CreateMutexW(attributes: *const u8, owner: i32, name: *const u16) -> isize;
+            fn WaitForSingleObject(handle: isize, milliseconds: u32) -> u32;
+            fn CloseHandle(handle: isize) -> i32;
+        }
+        const WAIT_OBJECT_0: u32 = 0;
+        const WAIT_ABANDONED: u32 = 0x80;
+        let name: Vec<u16> = swap_lock_name(destination)
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        // SAFETY: `name` is a NUL-terminated UTF-16 string that outlives the call; the null
+        // attributes mean the default security.
+        let handle = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
+        if handle == 0 {
+            return Err(format!(
+                "Cannot lock the install of {}: {}",
+                destination.display(),
+                std::io::Error::last_os_error()
+            ));
+        }
+        // SAFETY: `handle` is the valid mutex handle that was just created.
+        match unsafe { WaitForSingleObject(handle, 60_000) } {
+            // An abandoned mutex belongs to this thread now: its owner ended without a release.
+            WAIT_OBJECT_0 | WAIT_ABANDONED => Ok(Self { handle }),
+            _ => {
+                // SAFETY: `handle` is valid and not used again.
+                unsafe { CloseHandle(handle) };
+                Err(format!(
+                    "Another install of {} is still running. Try again in a minute.",
+                    destination.display()
+                ))
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for SwapLock {
+    fn drop(&mut self) {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn ReleaseMutex(handle: isize) -> i32;
+            fn CloseHandle(handle: isize) -> i32;
+        }
+        // SAFETY: `handle` is the mutex this value owns, released on the thread that took it.
+        unsafe {
+            ReleaseMutex(self.handle);
+            CloseHandle(self.handle);
+        }
+    }
 }
 
 /// Puts `temporary` in place of `destination`, which may be running. Windows refuses to delete or
@@ -351,7 +443,8 @@ fn replace_aside_with(
     destination: &Path,
     rename: &dyn Fn(&Path, &Path) -> std::io::Result<()>,
 ) -> Result<(), String> {
-    sweep_old_copies(destination);
+    // The cleanup deletes only the old copies that existed before this swap began.
+    sweep_old_copies(destination, now_nanos());
     let aside = old_copy_path(destination);
     rename(destination, &aside).map_err(|e| e.to_string())?;
     if let Err(error) = rename(temporary, destination) {
@@ -391,15 +484,33 @@ fn copy_exclusive(from: &Path, to: &Path) -> std::io::Result<()> {
 /// A name for the old copy of `destination`, unique for each install, beside it. A fixed name
 /// would fail while the copy of the install before still runs. It must not contain "install".
 fn old_copy_path(destination: &Path) -> PathBuf {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |elapsed| elapsed.as_nanos());
-    destination.with_extension(format!("{nanos}.old"))
+    destination.with_extension(format!("{}.old", now_nanos()))
 }
 
-/// Deletes the old copies that earlier installs of `destination` left. A copy that still runs
-/// stays, and a failed delete is no error.
-fn sweep_old_copies(destination: &Path) {
+fn now_nanos() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_nanos())
+}
+
+/// Whether the file `name` is an old copy of the file whose old copies start with `prefix`
+/// (`<stem>.`) that an earlier swap left: its name carries the time of the swap that made it, and
+/// only a time before `swap_started` counts. A name without a time is from before the times.
+fn is_older_leftover(name: &str, prefix: &str, swap_started: u128) -> bool {
+    let Some(stamp) = name
+        .strip_prefix(prefix)
+        .and_then(|rest| rest.strip_suffix(".old"))
+    else {
+        return false;
+    };
+    stamp
+        .parse::<u128>()
+        .map_or(true, |nanos| nanos < swap_started)
+}
+
+/// Deletes the old copies that swaps of `destination` before `swap_started` left. A copy that
+/// still runs stays, and a failed delete is no error.
+fn sweep_old_copies(destination: &Path, swap_started: u128) {
     let (Some(folder), Some(stem)) = (destination.parent(), destination.file_stem()) else {
         return;
     };
@@ -410,7 +521,7 @@ fn sweep_old_copies(destination: &Path) {
     for entry in entries.flatten() {
         let name = entry.file_name();
         let name = name.to_string_lossy();
-        if name.starts_with(&prefix) && name.ends_with(".old") {
+        if is_older_leftover(&name, &prefix, swap_started) {
             let _ = std::fs::remove_file(entry.path());
         }
     }
@@ -1365,6 +1476,45 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&job).unwrap(), "job");
         let names = std::fs::read_dir(dir.path()).unwrap().count();
         assert_eq!(names, 3, "the old copy of this install is deleted too");
+    }
+
+    #[test]
+    fn the_cleanup_deletes_only_old_copies_older_than_the_swap() {
+        let prefix = "open-pact-client.";
+        assert!(is_older_leftover("open-pact-client.100.old", prefix, 200));
+        assert!(!is_older_leftover("open-pact-client.200.old", prefix, 200));
+        assert!(!is_older_leftover("open-pact-client.300.old", prefix, 200));
+        assert!(is_older_leftover("open-pact-client.x.old", prefix, 200));
+        assert!(!is_older_leftover(
+            "open-pact-client-job.1.old",
+            prefix,
+            200
+        ));
+        assert!(!is_older_leftover("open-pact-client.100.new", prefix, 200));
+        // A copy that a swap in the same folder made later stays on disk.
+        let dir = tempfile::tempdir().unwrap();
+        let destination = dir.path().join("open-pact-client.exe");
+        let older = dir.path().join("open-pact-client.1.old");
+        let later = dir
+            .path()
+            .join(format!("open-pact-client.{}.old", u128::MAX));
+        std::fs::write(&older, "x").unwrap();
+        std::fs::write(&later, "x").unwrap();
+        sweep_old_copies(&destination, now_nanos());
+        assert!(!older.exists());
+        assert!(later.exists());
+    }
+
+    #[test]
+    fn the_swap_lock_is_named_by_the_path_and_ignores_case() {
+        let lower = swap_lock_name(Path::new("C:\\Users\\fictional\\bin\\open-pact-client.exe"));
+        let upper = swap_lock_name(Path::new("c:\\users\\FICTIONAL\\bin\\OPEN-PACT-CLIENT.EXE"));
+        let other = swap_lock_name(Path::new(
+            "C:\\Users\\fictional\\bin\\open-pact-client-job.exe",
+        ));
+        assert_eq!(lower, upper);
+        assert_ne!(lower, other);
+        assert!(lower.starts_with("Global\\open-pact-swap-"), "{lower}");
     }
 
     #[test]

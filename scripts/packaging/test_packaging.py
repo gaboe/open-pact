@@ -124,6 +124,21 @@ class GeneratorTest(unittest.TestCase):
         )
         self.assertFalse((bucket / "open-pact-desktop.json").exists())
 
+    def test_the_zip_installer_refreshes_the_user_task_hidden_after_the_files_are_in_place(self):
+        script = (HERE.parent.parent / "desktop" / "scripts" / "install-desktop.ps1").read_text()
+        copy = script.index("Copy-Item -LiteralPath $_.FullName")
+        refresh = script.index("@('schedule', 'run')")
+        shortcuts = script.index("CreateShortcut")
+        self.assertLess(copy, refresh)
+        self.assertLess(refresh, shortcuts)
+        line = script[script.rindex("\n", 0, refresh) : script.index("\n", refresh)]
+        self.assertIn("-WindowStyle Hidden", line)
+        self.assertIn("open-pact-client.exe", line)
+        # Only an archive that has the job program refreshes, and a failure is ignored.
+        before = script[copy:refresh]
+        self.assertIn("open-pact-client-job.exe", before)
+        self.assertIn("catch { }", script[refresh:shortcuts])
+
     def test_the_cli_manifest_installs_the_job_program_beside_the_client(self):
         bucket = self.generate(SUMS)
         cli = json.loads((bucket / "open-pact.json").read_text())

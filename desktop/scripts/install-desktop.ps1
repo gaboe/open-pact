@@ -92,6 +92,18 @@ try {
     if ($aside) { Remove-Item -LiteralPath $aside -Force -ErrorAction SilentlyContinue }
   }
 
+  # An existing Task Scheduler task still runs the old console program at its next wake. One run of
+  # the new client does what a wake does: it rewrites the task action to open-pact-client-job.exe,
+  # which has no console. The run is hidden, and a missing task, a missing enrolment or a failure
+  # changes nothing here.
+  $jobProgram = Join-Path $dir 'open-pact-client-job.exe'
+  if (Test-Path -LiteralPath $jobProgram) {
+    try {
+      $refresh = Start-Process -FilePath (Join-Path $dir 'open-pact-client.exe') -ArgumentList @('schedule', 'run') -WindowStyle Hidden -PassThru
+      if (-not $refresh.WaitForExit(120000)) { $refresh.Kill() }
+    } catch { }
+  }
+
   $menu = Join-Path ([Environment]::GetFolderPath('Programs')) 'open-pact'
   New-Item -ItemType Directory -Path $menu -Force | Out-Null
   $shell = New-Object -ComObject WScript.Shell

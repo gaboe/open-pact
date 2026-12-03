@@ -29,6 +29,7 @@ $msiexec = Join-Path ([Environment]::SystemDirectory) 'msiexec.exe'
 $installDir = Join-Path $env:ProgramFiles 'open-pact-client'
 $client = Join-Path $installDir 'open-pact-client.exe'
 $app = Join-Path $installDir 'open-pact.exe'
+$jobProgram = Join-Path $installDir 'open-pact-client-job.exe'
 $shortcut = Join-Path ([Environment]::GetFolderPath('CommonPrograms')) 'open-pact.lnk'
 $jobTaskId = $null
 $fixtures = Join-Path $Work 'fixtures'
@@ -459,6 +460,13 @@ function Expect-Installed {
     $held = (Get-FileHash -LiteralPath $client -Algorithm SHA256).Hash
     $wanted = (Get-FileHash -LiteralPath $Package.Exe -Algorithm SHA256).Hash
     if ($held -ne $wanted) { throw "$client does not hold the $($Package.Name) bytes." }
+    # The package of main (HasApp false) has no job program; every later package installs it.
+    if ($Package.HasApp) {
+        if (-not (Test-Path -LiteralPath $jobProgram -PathType Leaf)) { throw "$jobProgram is missing." }
+        if ((Get-Item -LiteralPath $jobProgram).Length -le 0) { throw "$jobProgram is empty." }
+    } elseif (Test-Path -LiteralPath $jobProgram) {
+        throw "$jobProgram is there before the job program is in the package."
+    }
     if ($Package.HasApp) {
         if ((Get-FileHash -LiteralPath $app -Algorithm SHA256).Hash -ne (Get-FileHash -LiteralPath $Package.AppExe -Algorithm SHA256).Hash) { throw "$app does not hold the $($Package.Name) app bytes." }
         if (-not (Test-Path -LiteralPath $shortcut)) { throw "$shortcut is missing." }
@@ -724,7 +732,8 @@ try {
     Expect-Installed $b2
     Stop-StandIn
 
-    # Step 4: repair from the installed source keeps b2.
+    # Step 4: repair from the installed source keeps b2, and brings back a job program that is gone.
+    Remove-Item -LiteralPath $jobProgram -Force
     Expect-Exit (Invoke-Msiexec -Arguments @('/fa', $b2.Msi) -LogName 'step4-b2-repair') 0 'step 4: b2 repair'
     Expect-Installed $b2
 

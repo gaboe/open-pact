@@ -472,17 +472,24 @@ fn system_profile(profile: Option<PathBuf>) -> Result<PathBuf, String> {
 
 /// Whether the open of the app moves the OS job to the installed copy. A pending SYSTEM choice
 /// counts as a SYSTEM job: the rewrite is a user install, and it would clear the choice.
+///
+/// `job_program` is true where the user job runs a job program beside the installed tool (Windows).
+/// The job then also needs a rewrite while the library reports it outdated: an update that kept the
+/// path of the tool left the task on the console program, and its next wake would open a console.
 fn rewrite_wanted(
     job: Option<&Path>,
     installed: &Path,
     schedule: &open_pact_client::status::ScheduleEvidence,
+    job_program: bool,
 ) -> bool {
-    ownership::job_needs_rewrite(
-        job,
-        installed,
-        schedule.owner_consented == Some(true),
-        schedule.system_job || schedule.system_job_pending,
-    )
+    let consented = schedule.owner_consented == Some(true);
+    let system = schedule.system_job || schedule.system_job_pending;
+    ownership::job_needs_rewrite(job, installed, consented, system)
+        || (job_program
+            && job.is_some()
+            && consented
+            && !system
+            && schedule.job_status == Some(open_pact_client::JobStatus::Outdated))
 }
 
 /// The status of a device, and the two things the app does for the device it owns: it moves the
@@ -501,7 +508,7 @@ pub async fn inspect(
     progress(OpenStep::Gateway);
     let mut status = session.status(true).await.map_err(|e| format!("{e:#}"))?;
     let job = session.job_executable().ok().flatten();
-    if rewrite_wanted(job.as_deref(), &installed, &status.schedule) {
+    if rewrite_wanted(job.as_deref(), &installed, &status.schedule, cfg!(windows)) {
         let was = job
             .as_deref()
             .map(|job| job.display().to_string())
@@ -783,14 +790,42 @@ mod tests {
         schedule.owner_consented = Some(true);
         schedule.system_job = false;
         schedule.system_job_pending = false;
-        assert!(rewrite_wanted(Some(other), installed, &schedule));
+        assert!(rewrite_wanted(Some(other), installed, &schedule, false));
         // The wizard saved a SYSTEM choice that is not installed yet: a rewrite would install a
         // user job and clear the choice.
         schedule.system_job_pending = true;
-        assert!(!rewrite_wanted(Some(other), installed, &schedule));
+        assert!(!rewrite_wanted(Some(other), installed, &schedule, false));
         schedule.system_job_pending = false;
         schedule.system_job = true;
-        assert!(!rewrite_wanted(Some(other), installed, &schedule));
+        assert!(!rewrite_wanted(Some(other), installed, &schedule, false));
+    }
+
+    #[test]
+    fn an_outdated_job_on_the_same_tool_is_rewritten_only_where_a_job_program_exists() {
+        let installed = Path::new("C:/Fictional/open-pact-client.exe");
+        let mut schedule = crate::samples::report_good().schedule;
+        schedule.owner_consented = Some(true);
+        schedule.system_job = false;
+        schedule.system_job_pending = false;
+        schedule.job_status = Some(open_pact_client::JobStatus::Outdated);
+        // The record names the installed path, as before the update: only the program differs.
+        assert!(rewrite_wanted(Some(installed), installed, &schedule, true));
+        assert!(!rewrite_wanted(
+            Some(installed),
+            installed,
+            &schedule,
+            false
+        ));
+        schedule.job_status = Some(open_pact_client::JobStatus::Current);
+        assert!(!rewrite_wanted(Some(installed), installed, &schedule, true));
+        schedule.job_status = Some(open_pact_client::JobStatus::Outdated);
+        schedule.owner_consented = Some(false);
+        assert!(!rewrite_wanted(Some(installed), installed, &schedule, true));
+        schedule.owner_consented = Some(true);
+        schedule.system_job = true;
+        assert!(!rewrite_wanted(Some(installed), installed, &schedule, true));
+        schedule.system_job = false;
+        assert!(!rewrite_wanted(None, installed, &schedule, true));
     }
 
     #[test]

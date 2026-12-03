@@ -2820,6 +2820,18 @@ fn observe(
         crate::current_os()?,
         Path::is_file,
     )?;
+    observe_with_job(home, desired, inspect_protected, &job)
+}
+
+/// `observe` for a job that the caller already selected. A caller that rewrites the job after the
+/// look passes the same job to both, so a file that appears between two reads cannot change what
+/// was compared.
+fn observe_with_job(
+    home: &Home,
+    desired: Option<&Applied>,
+    inspect_protected: bool,
+    job: &Job,
+) -> Result<Observed> {
     // The program the task should run: the machine client, the job program or the console client.
     let program = job.argv[0].clone();
     let leftovers = home_schedule_has_leftovers(home);
@@ -2868,8 +2880,8 @@ fn observe(
             }
         }
         open_pact_core::Os::Windows => {
-            let expected_args = windows_task_arguments(&job);
-            let output = windows_powershell(&windows_observation_script(&job))?;
+            let expected_args = windows_task_arguments(job);
+            let output = windows_powershell(&windows_observation_script(job))?;
             let parsed = parse_windows_task(&output)?;
             let wants_system = desired.is_some_and(|settings| settings.run_as == RunAs::System);
             let runs_expected = parsed.task.as_ref().is_some_and(|task| {
@@ -4641,21 +4653,23 @@ fn refresh_job(home: &Home, executable: &Path) -> Result<bool> {
         executable,
         crate::current_os()?,
         Path::is_file,
-        |desired| observe(home, Some(desired), false, executable),
+        |desired, job| observe_with_job(home, Some(desired), false, job),
         rewrite_job,
     )
 }
 
 /// `refresh_job` with the OS and its files as arguments. The user job of Windows runs the job
-/// program without a console, as `schedule on` installs it: `rewrite` gets that job, and the record
-/// of the check names its program, so a program that appears later (an update that finished) is
-/// checked again.
+/// program without a console, as `schedule on` installs it. The job is selected once: the look
+/// at the task, the rewrite and the record all use it, so a program that appears while the wake
+/// runs cannot make the look and the rewrite disagree. The record of the check names the program
+/// and is written only after the job was seen to match or was rewritten. A look that fails and a
+/// rewrite that fails leave no record, so the next wake tries again.
 fn refresh_job_with(
     home: &Home,
     executable: &Path,
     os: open_pact_core::Os,
     exists: impl Fn(&Path) -> bool,
-    observe_job: impl FnOnce(&Applied) -> Result<Observed>,
+    observe_job: impl FnOnce(&Applied, &Job) -> Result<Observed>,
     rewrite: impl FnOnce(&Job) -> Result<()>,
 ) -> Result<bool> {
     let config = DeviceConfig::load(home)?;
@@ -4689,15 +4703,8 @@ fn refresh_job_with(
         executable: executable.to_path_buf(),
         user_home: None,
     };
-    let checked = observe_job(&desired).and_then(|observed| Ok((observed, read_applied(home)?)));
-    let (observed, applied) = match checked {
-        Ok(read) => read,
-        Err(error) => {
-            // A blocked PowerShell must not retry and log every minute: the caller logs this once.
-            save(home, JOB_REFRESH, &known)?;
-            return Err(error);
-        }
-    };
+    let observed = observe_job(&desired, &job)?;
+    let applied = read_applied(home)?;
     // A SYSTEM task is the machine client's to keep: a user job never rewrites it.
     // A task an administrator turned off stays off: a rewrite would enable it again.
     let disabled = observed
@@ -4708,13 +4715,13 @@ fn refresh_job_with(
         && !observed.system
         && !disabled
         && reconcile(Some(&desired), applied.as_ref(), &observed) == Change::Update;
-    // A failed rewrite is not retried every minute: `status` and `check` keep reporting the job.
-    save(home, JOB_REFRESH, &known)?;
     if !stale {
+        save(home, JOB_REFRESH, &known)?;
         return Ok(false);
     }
     rewrite(&job)?;
     save(home, APPLIED, &desired)?;
+    save(home, JOB_REFRESH, &known)?;
     Ok(true)
 }
 
@@ -7176,7 +7183,7 @@ esac
             Path::new("/opt/open-pact/open-pact-client"),
             open_pact_core::Os::Linux,
             Path::is_file,
-            |_| observed_file(plist, job),
+            |_, _| observed_file(plist, job),
             |job| {
                 macos_rewrite(job, plist, "gui/501", |args| {
                     submitted.borrow_mut().push(args.join(" "));
@@ -7260,20 +7267,24 @@ esac
             Path::new("/opt/open-pact/open-pact-client"),
             open_pact_core::Os::Linux,
             Path::is_file,
-            |_| observed_file(&plist, &job),
+            |_, _| observed_file(&plist, &job),
             |job| macos_rewrite(job, &plist, "gui/501", |_| bail!("launchd refused")),
         );
         assert!(failed.is_err());
         assert_eq!(std::fs::read_to_string(&plist).unwrap(), old);
+        assert!(
+            !home.file(JOB_REFRESH).exists(),
+            "a rewrite that failed is no record"
+        );
         let submitted = std::cell::RefCell::new(Vec::new());
         assert!(
-            !wake(&home, &plist, &job, &submitted).unwrap(),
-            "one attempt for each client version"
+            wake(&home, &plist, &job, &submitted).unwrap(),
+            "the next wake tries again"
         );
     }
 
     #[test]
-    fn a_failed_look_at_the_job_is_not_repeated_every_minute() {
+    fn a_failed_look_at_the_job_leaves_no_record_and_the_next_wake_looks_again() {
         let dir = tempfile::tempdir().unwrap();
         let (home, plist, job) = stale_launch_agent(dir.path());
         let executable = Path::new("/opt/open-pact/open-pact-client");
@@ -7282,27 +7293,152 @@ esac
             executable,
             open_pact_core::Os::Linux,
             Path::is_file,
-            |_| bail!("PowerShell is blocked"),
+            |_, _| bail!("PowerShell is blocked"),
             |_| unreachable!("a job that was not read is not rewritten"),
         );
-        assert!(
-            first.is_err(),
-            "the first failure reaches the caller to log"
-        );
-        let looked = std::cell::Cell::new(false);
+        assert!(first.is_err(), "the failure reaches the caller to log");
+        assert!(!home.file(JOB_REFRESH).exists());
         let second = refresh_job_with(
             &home,
             executable,
             open_pact_core::Os::Linux,
             Path::is_file,
-            |_| {
-                looked.set(true);
-                observed_file(&plist, &job)
-            },
-            |_| unreachable!(),
+            |_, _| observed_file(&plist, &job),
+            |_| Ok(()),
         );
-        assert!(!second.unwrap());
-        assert!(!looked.get(), "one attempt for each client version");
+        assert!(second.unwrap(), "the next wake looked and rewrote");
+        assert!(home.file(JOB_REFRESH).exists());
+    }
+
+    /// A program that appears between two reads of the disk must not split the look from the
+    /// rewrite: the job that the look saw is the job that is rewritten and recorded.
+    #[test]
+    fn the_look_the_rewrite_and_the_record_use_one_selected_job() {
+        let dir = tempfile::tempdir().unwrap();
+        let (home, _plist, _job) = stale_launch_agent(dir.path());
+        let executable = Path::new("C:\\Pact\\open-pact-client.exe");
+        save(
+            &home,
+            APPLIED,
+            &Applied {
+                run_as: RunAs::User,
+                executable: executable.to_path_buf(),
+                user_home: None,
+            },
+        )
+        .unwrap();
+        let reads = std::cell::Cell::new(0);
+        // The job program is missing at the first read and present at every later one.
+        let exists = |_: &Path| {
+            reads.set(reads.get() + 1);
+            reads.get() > 1
+        };
+        let seen = std::cell::RefCell::new(Vec::new());
+        let written = std::cell::RefCell::new(Vec::new());
+        let rewritten = refresh_job_with(
+            &home,
+            executable,
+            open_pact_core::Os::Windows,
+            exists,
+            |_, job| {
+                seen.borrow_mut().push(job.argv[0].clone());
+                // The task still runs the console client.
+                Ok(Observed {
+                    exists: true,
+                    matches: job.argv[0] == "C:\\Pact\\open-pact-client.exe",
+                    windows_task: Some(task_state(&[])),
+                    ..Observed::default()
+                })
+            },
+            |job| {
+                written.borrow_mut().push(job.argv[0].clone());
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(reads.get(), 1, "the job is selected once");
+        assert!(
+            !rewritten,
+            "the job that was seen matched, so nothing was rewritten"
+        );
+        assert_eq!(seen.borrow().len(), 1);
+        assert!(written.borrow().is_empty());
+        let record: String = home.read_json(JOB_REFRESH).unwrap().unwrap();
+        assert!(
+            record.ends_with("C:\\Pact\\open-pact-client.exe"),
+            "{record}"
+        );
+        // The program is there at the next wake: the record names another program, so the task
+        // is looked at again and rewritten.
+        let again = refresh_job_with(
+            &home,
+            executable,
+            open_pact_core::Os::Windows,
+            |_| true,
+            |_, _| {
+                Ok(Observed {
+                    exists: true,
+                    matches: false,
+                    windows_task: Some(task_state(&[])),
+                    ..Observed::default()
+                })
+            },
+            |job| {
+                written.borrow_mut().push(job.argv[0].clone());
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(again);
+        assert_eq!(*written.borrow(), ["C:\\Pact\\open-pact-client-job.exe"]);
+    }
+
+    #[test]
+    fn a_stale_task_is_rewritten_with_the_job_the_look_saw_and_recorded_after_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (home, _plist, _job) = stale_launch_agent(dir.path());
+        let executable = Path::new("C:\\Pact\\open-pact-client.exe");
+        let program = "C:\\Pact\\open-pact-client-job.exe";
+        save(
+            &home,
+            APPLIED,
+            &Applied {
+                run_as: RunAs::User,
+                executable: executable.to_path_buf(),
+                user_home: None,
+            },
+        )
+        .unwrap();
+        let written = std::cell::RefCell::new(Vec::new());
+        let rewritten = refresh_job_with(
+            &home,
+            executable,
+            open_pact_core::Os::Windows,
+            |_| true,
+            |_, job| {
+                assert_eq!(job.argv[0], program);
+                // The task runs the console client, not the program the job names.
+                Ok(Observed {
+                    exists: true,
+                    matches: false,
+                    windows_task: Some(task_state(&[])),
+                    ..Observed::default()
+                })
+            },
+            |job| {
+                assert!(
+                    !home.file(JOB_REFRESH).exists(),
+                    "no record before the rewrite"
+                );
+                written.borrow_mut().push(job.argv[0].clone());
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(rewritten);
+        assert_eq!(*written.borrow(), [program]);
+        let record: String = home.read_json(JOB_REFRESH).unwrap().unwrap();
+        assert!(record.ends_with(program), "{record}");
     }
 
     #[test]
@@ -8191,14 +8327,7 @@ esac
         save(&home, APPLIED, &applied).unwrap();
         // The task that the old client wrote runs the console client. It matches while this client
         // would install the console client too, and it differs once the job program is beside it.
-        let task_runs_console = |desired: &Applied| {
-            let wanted = observed_job(
-                &home,
-                Some(desired),
-                client,
-                open_pact_core::Os::Windows,
-                |_| program_there.get(),
-            )?;
+        let task_runs_console = |_: &Applied, wanted: &Job| {
             Ok(Observed {
                 exists: true,
                 matches: wanted.argv[0] == client.to_string_lossy(),
@@ -10753,7 +10882,7 @@ Write-Output 'refused'
                 Path::new("/opt/open-pact/open-pact-client"),
                 open_pact_core::Os::Linux,
                 Path::is_file,
-                |_| {
+                |_, _| {
                     Ok(Observed {
                         exists: true,
                         matches: false,
