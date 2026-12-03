@@ -4,6 +4,24 @@ use super::*;
 use crate::look::*;
 use runner::fleet;
 
+/// The text of the company sign-in line. A sign-in that is on names the first 8 characters of its
+/// tenant and whether the gateway approves the devices that join through it.
+fn entra_note(sign_in: &runner::admin::EntraSignIn) -> String {
+    let w = &words::ADMIN.entra;
+    match sign_in {
+        runner::admin::EntraSignIn::Unknown => w.unknown.to_owned(),
+        runner::admin::EntraSignIn::Off => w.off.to_owned(),
+        runner::admin::EntraSignIn::On {
+            tenant_id,
+            approves_devices,
+            ..
+        } => {
+            let short: String = tenant_id.chars().take(8).collect();
+            (w.on)(&short, *approves_devices)
+        }
+    }
+}
+
 /// The margins of the list on each side of its card, and the width of the card's own padding.
 const LIST_MARGINS: f32 = 56.;
 
@@ -210,19 +228,15 @@ impl AppView {
             return div();
         };
         let row = div().flex().items_center().gap_3();
+        let text = entra_note(&overview.gateway.entra);
         match &overview.gateway.entra {
-            runner::admin::EntraSignIn::Unknown => row.child(note(w.unknown)),
-            runner::admin::EntraSignIn::Off => row.child(note(w.off)),
-            runner::admin::EntraSignIn::On {
-                join_url,
-                tenant_id,
-                approves_devices,
-                ..
-            } => {
-                let short: String = tenant_id.chars().take(8).collect();
+            runner::admin::EntraSignIn::Unknown | runner::admin::EntraSignIn::Off => {
+                row.child(note(text))
+            }
+            runner::admin::EntraSignIn::On { join_url, .. } => {
                 let join_url = join_url.clone();
                 let copy = self.handle("copy-join-link", false, cx);
-                row.child(note((w.on)(&short, *approves_devices))).child(
+                row.child(note(text)).child(
                     div().track_focus(&copy).child(
                         Button::new("copy-join-link")
                             .label(w.copy_join_link)
@@ -528,5 +542,30 @@ impl AppView {
                 .child(self.panel_view(panel, cx)),
             None => list,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::entra_note;
+    use runner::admin::EntraSignIn;
+
+    #[test]
+    fn the_devices_line_says_the_gateway_approves_the_devices() {
+        let on = |approves_devices| EntraSignIn::On {
+            join_url: "https://pact.example.com/join".into(),
+            tenant_id: "00000000-fictional".into(),
+            client_id: "00000000-fictional-client".into(),
+            auto_approve: false,
+            approves_devices,
+        };
+        let approved = entra_note(&on(true));
+        assert!(approved.ends_with("approved automatically"), "{approved}");
+        let waiting = entra_note(&on(false));
+        assert!(waiting.ends_with("wait for approval"), "{waiting}");
+        assert!(
+            !approved.contains("00000000-fictional-client"),
+            "{approved}"
+        );
     }
 }

@@ -280,6 +280,17 @@ fn base_url(name: &str, value: &str) -> anyhow::Result<reqwest::Url> {
     Ok(url)
 }
 
+/// Whether the authority of a URL, the part between `://` and the first `/`, `?` or `#`, holds an `@`.
+/// A user name or a password comes before that `@`, and an empty one still counts.
+fn authority_has_user_info(value: &str) -> bool {
+    let after_scheme = value.split_once("://").map_or(value, |(_, rest)| rest);
+    let authority = after_scheme
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or_default();
+    authority.contains('@')
+}
+
 fn is_loopback(url: &reqwest::Url) -> bool {
     match url.host_str() {
         Some("localhost") => true,
@@ -355,12 +366,13 @@ impl Entra {
                 "PUBLIC_URL is required when the Entra sign-in is on: it names the redirect URI"
             )
         })?;
-        let public_url = base_url("PUBLIC_URL", public_url.trim())?;
-        if !public_url.username().is_empty() || public_url.password().is_some() {
+        let public_url = public_url.trim();
+        if authority_has_user_info(public_url) {
             anyhow::bail!(
                 "PUBLIC_URL must have no user name and no password: the address goes into the join link"
             );
         }
+        let public_url = base_url("PUBLIC_URL", public_url)?;
         if public_url.path() != "/" {
             anyhow::bail!(
                 "PUBLIC_URL must have no path when the Entra sign-in is on: the routes sit at the root"
@@ -1271,6 +1283,12 @@ mod tests {
         let approved = serde_json::to_value(entra.summary(true)).unwrap();
         assert_eq!(approved["auto_approve"], false);
         assert_eq!(approved["approves_devices"], true);
+        let mut auto = CONFIG.to_vec();
+        auto.push(("ENTRA_AUTO_APPROVE", "true"));
+        let auto = Entra::from_lookup(lookup(&auto)).unwrap().unwrap();
+        let value = serde_json::to_value(auto.summary(false)).unwrap();
+        assert_eq!(value["auto_approve"], true);
+        assert_eq!(value["approves_devices"], true);
     }
 
     #[test]
@@ -1287,6 +1305,8 @@ mod tests {
             ),
             ("PUBLIC_URL", "https://pact.example.com/fictional-path"),
             ("PUBLIC_URL", "https://pact.example.com/?fictional-query=1"),
+            ("PUBLIC_URL", "https://@pact.example.com"),
+            ("PUBLIC_URL", "https://:@pact.example.com"),
             ("PUBLIC_URL", "pact.fictional-host"),
         ];
         for (name, value) in cases {

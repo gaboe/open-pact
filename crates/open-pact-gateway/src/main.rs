@@ -2601,16 +2601,21 @@ async fn main() -> anyhow::Result<()> {
     };
     let json = cli.prints_json();
     match run(cli).await {
-        Err(error) if json => {
-            let _ = writeln!(
-                std::io::stdout(),
-                "{}",
-                json!({ "error": format!("{error:#}") })
-            );
-            std::process::exit(1)
-        }
+        Err(error) => match json_failure(json, &error) {
+            Some((line, code)) => {
+                let _ = writeln!(std::io::stdout(), "{line}");
+                std::process::exit(code)
+            }
+            None => Err(error),
+        },
         result => result,
     }
+}
+
+/// The line a failed command prints, and its exit code, for a command that prints JSON: one error
+/// object and exit 1. A command without JSON output returns none, and `main` returns its error.
+fn json_failure(json: bool, error: &anyhow::Error) -> Option<(String, i32)> {
+    json.then(|| (json!({ "error": format!("{error:#}") }).to_string(), 1))
 }
 
 /// The claims commands only read, so they do not migrate. A schema older than this gateway fails
@@ -8496,6 +8501,33 @@ grace = "1d"
     }
 
     #[tokio::test]
+    async fn a_half_set_sign_in_fails_status_with_one_json_error_and_exit_code_1() {
+        let db = PgPoolOptions::new()
+            .connect_lazy("postgres://fictional:fictional@127.0.0.1:1/fictional")
+            .unwrap();
+        let kek = SealingKey::new(&TEST_KEK);
+        let manifest = Manifest::parse(DEMO.as_bytes()).unwrap();
+        let half = [("ENTRA_TENANT_ID", SIGN_IN_TENANT)];
+
+        let error = status_command(&db, &kek, &manifest, true, settings(&half), &mut Vec::new())
+            .await
+            .expect_err("a half set sign-in is refused before the database is read");
+        let (line, code) = json_failure(true, &error).expect("status prints JSON");
+        assert_eq!(code, 1);
+        let document: Value = serde_json::from_str(&line).unwrap();
+        let object = document.as_object().unwrap();
+        assert_eq!(object.len(), 1, "{line}");
+        assert!(
+            object["error"]
+                .as_str()
+                .unwrap()
+                .contains("ENTRA_CLIENT_SECRET")
+        );
+        assert!(!line.contains(SIGN_IN_TENANT), "{line}");
+        assert!(json_failure(false, &error).is_none());
+    }
+
+    #[tokio::test]
     #[ignore = "needs TEST_DATABASE_URL"]
     async fn status_command_prints_the_sign_in_and_refuses_a_half_set_one() {
         let db = testdb::fresh().await;
@@ -8544,6 +8576,7 @@ grace = "1d"
             .await
             .unwrap();
         let off: Value = serde_json::from_slice(&off).unwrap();
+        assert!(off.as_object().unwrap().contains_key("entra"));
         assert!(off["entra"].is_null());
 
         let half = [("ENTRA_TENANT_ID", SIGN_IN_TENANT)];
