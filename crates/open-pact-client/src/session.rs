@@ -227,6 +227,15 @@ impl Session {
         .await
     }
 
+    /// The signed manifest and the company's stored versions, each checked here. Writes no file.
+    pub async fn company_rules(&self) -> Result<crate::CompanyRules> {
+        json_out::scope(
+            Json::observed(Answers::default(), |_| {}),
+            crate::company_rules(&self.home, self.insecure_dev),
+        )
+        .await
+    }
+
     /// Whether agreeing to this manifest turns automatic sending on, as `accept` decides it: the
     /// manifest has a schedule, sending is off, and the owner did not choose off.
     pub fn agreeing_turns_sending_on(&self, preview: &AcceptPreview) -> bool {

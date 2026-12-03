@@ -59,6 +59,7 @@ mod locallog;
 pub mod machine;
 mod manifest_check;
 pub mod release_verify;
+mod rules;
 mod schedule;
 #[cfg(target_os = "macos")]
 mod secure_enclave;
@@ -87,7 +88,7 @@ pub use device_config::RunAs;
 use device_key::DeviceKey;
 pub use device_key::{KeyStore, NEEDS_ELEVATION_CODE, NeedsElevation};
 use open_pact_core::{
-    AcceptRequest, DeviceAuthPurpose, DeviceStatus, MyEntries, MyEntriesRequest,
+    AcceptRequest, DeviceAuthPurpose, DeviceStatus, ManifestHistory, MyEntries, MyEntriesRequest,
     device_auth_statement,
 };
 use open_pact_core::{
@@ -99,6 +100,7 @@ use open_pact_core::{
 #[cfg(test)]
 use open_pact_core::{Claim, PublicKey};
 use rcgen::{CertificateParams, DistinguishedName, KeyPair};
+pub use rules::{CheckedVersion, CompanyRules, FailReason, History, VersionCheck};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 #[cfg(test)]
@@ -136,6 +138,9 @@ pub fn prints_json(command: &Command) -> bool {
                 | Command::Join { json: true, .. }
                 | Command::Check { json: true, .. }
                 | Command::Accept { preview: true, .. }
+                | Command::Manifest {
+                    command: ManifestCommand::History { json: true }
+                }
                 | Command::Manifest {
                     command: ManifestCommand::Check { json: true }
                 }
@@ -200,6 +205,7 @@ pub enum ManifestCommand {
     Show,
     Check { json: bool },
     Builtins { json: bool },
+    History { json: bool },
 }
 
 #[derive(Clone, Debug)]
@@ -5493,6 +5499,185 @@ async fn accept_preview_json(
     .await
 }
 
+/// `manifest history`: the signed manifest and the company's stored versions, each checked against
+/// the log. Writes no file.
+async fn company_rules(home: &Home, insecure_dev: bool) -> Result<CompanyRules> {
+    let enrolment = home.enrolment()?;
+    check_scheme(&enrolment.gateway, insecure_dev)?;
+    let local = Manifest::parse(&home_fs::read(&home.file("manifest.toml"))?)?;
+    if local.hash() != &enrolment.manifest {
+        bail!("manifest.toml no longer matches the hash you signed");
+    }
+    let current = preview_controls(local.body(), current_os()?);
+    let history = match fetch_history(home, &enrolment, &local).await {
+        Ok(history) => history,
+        Err(error) => History::NotChecked {
+            reason: format!("{error:#}"),
+        },
+    };
+    Ok(CompanyRules {
+        signed_hash: enrolment.manifest.clone(),
+        current,
+        history,
+    })
+}
+
+/// The network part of `company_rules`: one checkpoint, one history fetch, and the grading. A
+/// failed check of the log is an alarm; any other failure returns as an error.
+async fn fetch_history(home: &Home, enrolment: &Enrolment, local: &Manifest) -> Result<History> {
+    let http = http_client()?;
+    let policy = local.body().log.as_ref();
+    let verified =
+        match sync_checkpoint_with(&http, home, &enrolment.gateway, policy, false).await? {
+            Ok(checkpoint) => checkpoint,
+            Err(changed) => return Ok(History::Alarm { reason: changed }),
+        };
+    let body = match history_once(&http, home, enrolment, policy).await? {
+        HistoryReply::Body(body) => body,
+        HistoryReply::Missing => return Ok(History::Unavailable),
+        HistoryReply::Busy(delay) => {
+            tokio::time::sleep(delay).await;
+            match history_once(&http, home, enrolment, policy).await? {
+                HistoryReply::Body(body) => body,
+                HistoryReply::Missing => return Ok(History::Unavailable),
+                HistoryReply::Busy(_) => bail!(
+                    "The gateway could not give a checkpoint your policy accepts (503). Try again shortly."
+                ),
+            }
+        }
+    };
+    let response: ManifestHistory =
+        serde_json::from_slice(&body).context("the history is not readable JSON")?;
+    let pins = Pins::load(home)?;
+    let checkpoint = match verify_checkpoint_unstored(
+        &http,
+        &enrolment.gateway,
+        &pins.log,
+        policy,
+        Some(&verified),
+        &response.checkpoint,
+    )
+    .await?
+    {
+        Ok(checkpoint) => checkpoint,
+        Err(error) => {
+            return Ok(History::Alarm {
+                reason: error.alarm_text(),
+            });
+        }
+    };
+    let commitment_text = commitment(enrolment)?;
+    Ok(rules::verify_history(
+        &response,
+        local,
+        &commitment_text,
+        &checkpoint,
+    ))
+}
+
+/// The largest `/v1/manifest/history` body the client reads.
+const MAX_HISTORY_BYTES: usize = 8 * 1024 * 1024;
+
+/// What one POST to `/v1/manifest/history` answered.
+enum HistoryReply {
+    Body(Vec<u8>),
+    /// 404: a gateway that has no history route.
+    Missing,
+    /// 503: the wait to use before one more try.
+    Busy(Duration),
+}
+
+/// One fetch with a new nonce, as `fetch_my_entries_once` makes it.
+async fn history_once(
+    http: &reqwest::Client,
+    home: &Home,
+    enrolment: &Enrolment,
+    policy: Option<&LogPolicy>,
+) -> Result<HistoryReply> {
+    let device = DeviceKey::load(&home.0)?;
+    let gateway = base(&enrolment.gateway);
+    let nonce: Nonce = http
+        .post(format!("{gateway}/v1/nonce"))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let statement = device_auth_statement(
+        DeviceAuthPurpose::ManifestHistory,
+        &enrolment.device,
+        &nonce.nonce,
+    );
+    let request = MyEntriesRequest {
+        pseudonym: enrolment.device.clone(),
+        nonce: nonce.nonce,
+        device_key: device.public_key(),
+        signature: device.sign(&statement)?,
+    };
+    let response = http
+        .post(format!(
+            "{gateway}/v1/manifest/history{}",
+            policy_query(policy)
+        ))
+        .json(&request)
+        .send()
+        .await?;
+    match response.status() {
+        reqwest::StatusCode::NOT_FOUND => Ok(HistoryReply::Missing),
+        reqwest::StatusCode::SERVICE_UNAVAILABLE => Ok(HistoryReply::Busy(retry_delay(&response))),
+        _ => {
+            let body = response.error_for_status()?.bytes().await?;
+            if body.len() > MAX_HISTORY_BYTES {
+                bail!("the history is larger than 8 MiB");
+            }
+            Ok(HistoryReply::Body(body.to_vec()))
+        }
+    }
+}
+
+/// Runs `manifest history --json` and prints its document, or its error.
+async fn company_rules_json(
+    home: &Home,
+    insecure_dev: bool,
+    json: std::sync::Arc<json_out::Json>,
+) -> ExitCode {
+    json_out::scope(json, async {
+        match company_rules(home, insecure_dev).await {
+            Ok(rules) => {
+                json_out::document(&rules);
+                json_out::settle(ExitCode::SUCCESS)
+            }
+            Err(error) => json_out::settle(json_out::failed(&format!("{error:#}"))),
+        }
+    })
+    .await
+}
+
+/// Runs `manifest history` and prints its text. An alarm is reported as the log check reports
+/// one, and exits 2; a history that could not be checked is an error.
+async fn company_rules_text(home: &Home, insecure_dev: bool) -> Result<ExitCode> {
+    let rules = company_rules(home, insecure_dev).await?;
+    match &rules.history {
+        History::Unavailable => {
+            println!(
+                "The gateway does not keep a history for devices. Ask IT to update the gateway."
+            );
+            Ok(ExitCode::SUCCESS)
+        }
+        History::Alarm { reason } => {
+            report_log(alarm(reason), home);
+            Ok(ExitCode::from(2))
+        }
+        History::NotChecked { reason } => bail!("{reason}"),
+        History::Checked { .. } => {
+            for line in rules::history_lines(&rules) {
+                println!("{line}");
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+    }
+}
+
 #[derive(Debug, Serialize)]
 pub struct PreviewCompany {
     pub name: String,
@@ -5523,6 +5708,19 @@ pub struct JoinPreview {
 }
 
 /// The id of a control in words: `password_min_length` is "Password min length".
+/// The controls of a manifest as the owner reads them. `join --preview` and `manifest history` show them.
+fn preview_controls(body: &open_pact_core::ManifestBody, os: Os) -> Vec<PreviewControl> {
+    body.controls
+        .iter()
+        .map(|control| PreviewControl {
+            id: control.id.clone(),
+            title: control_title(&control.id),
+            requirement: requirement_text(control, os),
+            rationale: control.description.clone(),
+        })
+        .collect()
+}
+
 fn control_title(id: &str) -> String {
     let mut words = id.replace('_', " ");
     if let Some(first) = words.get_mut(..1) {
@@ -5621,16 +5819,7 @@ async fn join_preview(
         },
         gateway: invitation.gateway.clone(),
         manifest_hash: manifest.hash().clone(),
-        controls: body
-            .controls
-            .iter()
-            .map(|control| PreviewControl {
-                id: control.id.clone(),
-                title: control_title(&control.id),
-                requirement: requirement_text(control, os),
-                rationale: control.description.clone(),
-            })
-            .collect(),
+        controls: preview_controls(body, os),
         disclosed_metadata: body
             .disclosed_metadata
             .iter()
@@ -5988,7 +6177,8 @@ pub(crate) fn home_access(command: &Command) -> HomeAccess {
         Command::Manifest { command } => match command {
             ManifestCommand::Show
             | ManifestCommand::Check { .. }
-            | ManifestCommand::Builtins { .. } => HomeAccess::Reads,
+            | ManifestCommand::Builtins { .. }
+            | ManifestCommand::History { .. } => HomeAccess::Reads,
         },
         Command::Schedule { command } => match command {
             schedule::Command::On { dry_run: true, .. }
@@ -6219,6 +6409,17 @@ async fn dispatch(
             print!("{}", manifest_show(home)?);
             Ok(ExitCode::SUCCESS)
         }
+        Command::Manifest {
+            command: ManifestCommand::History { json: true },
+        } => Ok(company_rules_json(
+            home,
+            insecure_dev,
+            json_out::Json::new(std::io::stdout(), json_out::Answers::default()),
+        )
+        .await),
+        Command::Manifest {
+            command: ManifestCommand::History { json: false },
+        } => company_rules_text(home, insecure_dev).await,
         Command::Manifest {
             command: ManifestCommand::Check { .. } | ManifestCommand::Builtins { .. },
         } => unreachable!("handled before the home is read"),
@@ -7115,6 +7316,66 @@ mod tests {
         ));
         assert!(output.contains("Transparency log entry  #12"));
         assert_eq!(home_files(&home), before);
+    }
+
+    #[tokio::test]
+    async fn manifest_history_is_unavailable_on_an_older_gateway_and_writes_nothing() {
+        let company = Company::new();
+        let witness = Witness::new();
+        let toml = witnessed_manifest(&witness);
+        let manifest = Manifest::parse(toml.as_bytes()).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let home = enrolled_home_with(dir.path(), "", &company, &toml);
+        let cp = checkpoint_of(
+            company.log.origin(),
+            &[Entry {
+                index: 0,
+                kind: EntryKind::ManifestPublished,
+                data: json!({"manifest": manifest.hash()}),
+            }],
+            1,
+        );
+        let mut note = company.sign(&cp);
+        witness.cosign(
+            &mut note,
+            u64::try_from(time::OffsetDateTime::now_utc().unix_timestamp()).unwrap(),
+        );
+        let published = Company::published(&toml, &company.key);
+        let log = company.log.vkey();
+        let note = note.to_string();
+        let gateway = FakeGateway::start(move |line, _| match line {
+            "GET /v1/manifest" => (200, published.clone()),
+            "GET /v1/log/key" => (200, log.clone()),
+            "GET /v1/log/checkpoint" => (200, note.clone()),
+            "POST /v1/nonce" => (200, json!({"nonce": "history-nonce"}).to_string()),
+            _ => not_found(),
+        })
+        .await;
+        let mut enrolment = home.enrolment().unwrap();
+        enrolment.gateway = gateway.url.clone();
+        home.write("enrolment.json", &serde_json::to_vec(&enrolment).unwrap())
+            .unwrap();
+        let before = home_files(&home);
+
+        let rules = company_rules(&home, true).await.unwrap();
+
+        assert!(
+            matches!(rules.history, History::Unavailable),
+            "{:?}",
+            rules.history
+        );
+        assert_eq!(rules.signed_hash, enrolment.manifest);
+        assert_eq!(home_files(&home), before);
+    }
+
+    #[test]
+    fn manifest_history_json_prints_json_and_the_text_form_does_not() {
+        assert!(prints_json(&Command::Manifest {
+            command: ManifestCommand::History { json: true }
+        }));
+        assert!(!prints_json(&Command::Manifest {
+            command: ManifestCommand::History { json: false }
+        }));
     }
 
     #[test]

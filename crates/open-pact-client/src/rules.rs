@@ -1,0 +1,625 @@
+//! The company rules and their history: the signed manifest, and each version the gateway stored,
+//! checked against the transparency log. The checks here are pure; the network part is in lib.rs.
+
+use std::collections::BTreeMap;
+
+use open_pact_core::{
+    Checkpoint, EntryKind, Manifest, ManifestHash, ManifestHistory, StoredManifest,
+    timestamp::rfc3339_auto, verify_inclusion,
+};
+use serde::Serialize;
+use serde_json::Value;
+
+use crate::{ManifestChange, PreviewControl, manifest_change_list};
+
+/// What the Company rules screen and `manifest history` show.
+#[derive(Debug, Serialize)]
+pub struct CompanyRules {
+    /// The manifest this device signed: enrolment.json, matched by the local manifest.toml.
+    pub signed_hash: ManifestHash,
+    /// Its controls, built as `join --preview` builds them.
+    pub current: Vec<PreviewControl>,
+    pub history: History,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum History {
+    /// Every check ran. The rows are newest first.
+    Checked {
+        versions: Vec<CheckedVersion>,
+        more: bool,
+    },
+    /// The gateway has no history route (404): an older gateway.
+    Unavailable,
+    /// The checkpoint or an entry proof failed. No version is shown.
+    Alarm { reason: String },
+    /// The history could not be read: network, refused (403), too large, unreadable JSON.
+    NotChecked { reason: String },
+}
+
+#[derive(Debug, Serialize)]
+pub struct CheckedVersion {
+    /// None for a row that only the log or this device knows (NotStored).
+    pub version: Option<i64>,
+    pub manifest_hash: ManifestHash,
+    /// As the gateway reports it (RFC 3339). The log confirms no date.
+    pub created_at: Option<String>,
+    /// The gateway enforces this version now.
+    pub active: bool,
+    pub check: VersionCheck,
+    /// Against the next older row that parsed. None for the oldest parsed row, a NotStored row
+    /// or a row that did not parse.
+    pub changes: Option<Vec<ManifestChange>>,
+}
+
+#[derive(Debug, PartialEq, Serialize)]
+#[serde(tag = "result", rename_all = "snake_case")]
+pub enum VersionCheck {
+    /// The hash is the local signed manifest.toml.
+    SignedHere,
+    /// A proved manifest_accepted entry with this device's commitment names the hash.
+    AcceptedInLog {
+        log_index: u64,
+    },
+    /// A proved manifest_published entry names the hash; this device did not accept it.
+    Published {
+        log_index: u64,
+    },
+    /// The text parses and matches its hash, but the log has no entry for it.
+    NotInLog,
+    /// The log or this device names the hash, but the gateway history does not hold it.
+    NotStored,
+    Failed {
+        reason: FailReason,
+    },
+}
+
+#[derive(Debug, PartialEq, Serialize)]
+#[serde(tag = "reason", rename_all = "snake_case")]
+pub enum FailReason {
+    /// Manifest::parse refused the text.
+    Unreadable { error: String },
+    /// The text hashes to another value than the gateway named.
+    HashMismatch { computed: ManifestHash },
+}
+
+/// Grades every version of the answer. `cp` is the checkpoint already verified against the stored
+/// one; `local` is the parsed local manifest.toml. Pure: no I/O.
+pub(crate) fn verify_history(
+    response: &ManifestHistory,
+    local: &Manifest,
+    commitment: &str,
+    cp: &Checkpoint,
+) -> History {
+    match grade(response, local, commitment, cp) {
+        Ok(history) => history,
+        Err(reason) => History::Alarm { reason },
+    }
+}
+
+fn grade(
+    response: &ManifestHistory,
+    local: &Manifest,
+    commitment: &str,
+    cp: &Checkpoint,
+) -> Result<History, String> {
+    for item in response.published.iter().chain(&response.device) {
+        if item.entry.index >= cp.size {
+            return Err("the gateway returned an entry outside the checkpoint".into());
+        }
+        verify_inclusion(
+            &item.entry.leaf_hash(),
+            item.entry.index,
+            cp.size,
+            &item.proof,
+            &cp.root,
+        )
+        .map_err(|error| error.to_string())?;
+    }
+    if response
+        .published
+        .iter()
+        .any(|item| item.entry.kind != EntryKind::ManifestPublished)
+    {
+        return Err("the gateway returned an entry that is not a published manifest".into());
+    }
+    if response.device.iter().any(|item| {
+        !matches!(
+            item.entry.kind,
+            EntryKind::DeviceEnrolled
+                | EntryKind::DeviceApproved
+                | EntryKind::DeviceRevoked
+                | EntryKind::ManifestAccepted
+        ) || item.entry.data["commitment"] != commitment
+    }) {
+        return Err("the gateway returned another device's entry".into());
+    }
+    let mut accepted = BTreeMap::new();
+    for item in &response.device {
+        if item.entry.kind == EntryKind::ManifestAccepted {
+            remember(
+                &mut accepted,
+                &item.entry.data["manifest"],
+                item.entry.index,
+            );
+        }
+    }
+    let mut published = BTreeMap::new();
+    for item in &response.published {
+        remember(
+            &mut published,
+            &item.entry.data["manifest"],
+            item.entry.index,
+        );
+    }
+
+    let mut rows = Vec::with_capacity(response.versions.len());
+    let mut parsed = Vec::with_capacity(response.versions.len());
+    for stored in &response.versions {
+        let (check, manifest) = check_text(stored, local, &accepted, &published);
+        rows.push(CheckedVersion {
+            version: Some(stored.version),
+            manifest_hash: stored.manifest_hash.clone(),
+            created_at: Some(rfc3339_auto(stored.created_at)),
+            active: stored.active,
+            check,
+            changes: None,
+        });
+        parsed.push(manifest);
+    }
+    // Each parsed row is compared with the next older parsed row of the list.
+    let mut older: Option<&Manifest> = None;
+    for (row, manifest) in rows.iter_mut().zip(&parsed).rev() {
+        if let Some(manifest) = manifest {
+            row.changes = older.map(|old| manifest_change_list(old, manifest));
+            older = Some(manifest);
+        }
+    }
+
+    if !response.more {
+        let listed: Vec<&ManifestHash> =
+            response.versions.iter().map(|v| &v.manifest_hash).collect();
+        let local_hash = local.hash();
+        let mut missing: Vec<(u64, ManifestHash)> = accepted
+            .iter()
+            .filter(|(hash, _)| !listed.contains(hash) && *hash != local_hash)
+            .map(|(hash, index)| (*index, hash.clone()))
+            .collect();
+        missing.sort();
+        let mut hashes: Vec<ManifestHash> = missing.into_iter().map(|(_, hash)| hash).collect();
+        if !listed.contains(&local_hash) {
+            hashes.push(local_hash.clone());
+        }
+        for hash in hashes {
+            rows.push(CheckedVersion {
+                version: None,
+                manifest_hash: hash,
+                created_at: None,
+                active: false,
+                check: VersionCheck::NotStored,
+                changes: None,
+            });
+        }
+    }
+    Ok(History::Checked {
+        versions: rows,
+        more: response.more,
+    })
+}
+
+/// Parses one stored text and grades it against its hash, the local manifest and the log.
+fn check_text(
+    stored: &StoredManifest,
+    local: &Manifest,
+    accepted: &BTreeMap<ManifestHash, u64>,
+    published: &BTreeMap<ManifestHash, u64>,
+) -> (VersionCheck, Option<Manifest>) {
+    let manifest = match Manifest::parse(stored.toml.as_bytes()) {
+        Ok(manifest) => manifest,
+        Err(error) => {
+            let reason = FailReason::Unreadable {
+                error: error.to_string(),
+            };
+            return (VersionCheck::Failed { reason }, None);
+        }
+    };
+    let hash = &stored.manifest_hash;
+    let check = if manifest.hash() != hash {
+        let computed = manifest.hash().clone();
+        VersionCheck::Failed {
+            reason: FailReason::HashMismatch { computed },
+        }
+    } else if hash == local.hash() {
+        VersionCheck::SignedHere
+    } else if let Some(&log_index) = accepted.get(hash) {
+        VersionCheck::AcceptedInLog { log_index }
+    } else if let Some(&log_index) = published.get(hash) {
+        VersionCheck::Published { log_index }
+    } else {
+        VersionCheck::NotInLog
+    };
+    (check, Some(manifest))
+}
+
+/// Records the lowest log index of a manifest hash. A value that is not a hash is left out.
+fn remember(map: &mut BTreeMap<ManifestHash, u64>, value: &Value, index: u64) {
+    let Some(hash) = value
+        .as_str()
+        .and_then(|text| ManifestHash::try_from(text.to_owned()).ok())
+    else {
+        return;
+    };
+    map.entry(hash)
+        .and_modify(|kept| *kept = (*kept).min(index))
+        .or_insert(index);
+}
+
+/// The label of one check, as `manifest history` prints it.
+fn check_label(check: &VersionCheck) -> &'static str {
+    match check {
+        VersionCheck::SignedHere => "you signed this",
+        VersionCheck::AcceptedInLog { .. } => "your agreement is in the log",
+        VersionCheck::Published { .. } => "published by the company, not agreed by you",
+        VersionCheck::NotInLog => "not confirmed: not in the log",
+        VersionCheck::NotStored => "not in the company's history",
+        VersionCheck::Failed {
+            reason: FailReason::Unreadable { .. },
+        } => "check failed: the text cannot be read",
+        VersionCheck::Failed {
+            reason: FailReason::HashMismatch { .. },
+        } => "check failed: the text does not match its fingerprint",
+    }
+}
+
+/// The fixed line under every `manifest history` answer.
+pub(crate) const DATES_NOTE: &str = "Dates and version numbers come from the company's server. The log confirms the text, not the date.";
+
+/// The text `manifest history` prints for a checked answer, one line per string.
+pub(crate) fn history_lines(rules: &CompanyRules) -> Vec<String> {
+    let mut lines = vec![format!("Signed: {}", rules.signed_hash)];
+    if let History::Checked { versions, more } = &rules.history {
+        for row in versions {
+            let version = row
+                .version
+                .map_or_else(|| "v-".to_owned(), |version| format!("v{version}"));
+            let created = row.created_at.as_deref().unwrap_or("-");
+            let in_force = if row.active { "  (in force)" } else { "" };
+            lines.push(format!(
+                "{version}  {created}  {}  {}{in_force}",
+                row.manifest_hash,
+                check_label(&row.check)
+            ));
+            for change in row.changes.iter().flatten() {
+                lines.push(format!("    {}", change.line));
+            }
+        }
+        if *more {
+            lines.push("Older versions are not shown.".into());
+        }
+    }
+    lines.push(DATES_NOTE.into());
+    lines
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fake_gateway::checkpoint_of;
+    use open_pact_core::{Entry, EntryWithProof, LogHash, inclusion_proof};
+    use serde_json::json;
+
+    const MINE: &str = "sha256:1111111111111111111111111111111111111111111111111111111111111111";
+    const OTHER: &str = "sha256:2222222222222222222222222222222222222222222222222222222222222222";
+
+    fn base_text() -> String {
+        include_str!("../../../examples/manifest.toml").to_owned()
+    }
+
+    fn revision(number: u32) -> String {
+        format!("{}\n# FICTIONAL revision {number}\n", base_text())
+    }
+
+    fn parse(text: &str) -> Manifest {
+        Manifest::parse(text.as_bytes()).unwrap()
+    }
+
+    fn stored(version: i64, hash: ManifestHash, toml: String, active: bool) -> StoredManifest {
+        StoredManifest {
+            version,
+            created_at: time::OffsetDateTime::UNIX_EPOCH,
+            active,
+            manifest_hash: hash,
+            toml,
+        }
+    }
+
+    fn entry(index: u64, kind: EntryKind, data: serde_json::Value) -> Entry {
+        Entry { index, kind, data }
+    }
+
+    /// The checkpoint over `entries`, and each entry with its inclusion proof.
+    fn log(entries: &[Entry]) -> (Checkpoint, Vec<EntryWithProof>) {
+        let cp = checkpoint_of("log.example.org/test", entries, entries.len() as u64);
+        let leaves: Vec<LogHash> = entries.iter().map(Entry::leaf_hash).collect();
+        let proven = entries
+            .iter()
+            .map(|entry| EntryWithProof {
+                entry: entry.clone(),
+                proof: inclusion_proof(&leaves, entry.index).unwrap(),
+            })
+            .collect();
+        (cp, proven)
+    }
+
+    fn answer(
+        versions: Vec<StoredManifest>,
+        more: bool,
+        published: Vec<EntryWithProof>,
+        device: Vec<EntryWithProof>,
+    ) -> ManifestHistory {
+        ManifestHistory {
+            checkpoint: String::new(),
+            versions,
+            more,
+            published,
+            device,
+        }
+    }
+
+    fn rows(history: History) -> (Vec<CheckedVersion>, bool) {
+        match history {
+            History::Checked { versions, more } => (versions, more),
+            other => panic!("expected checked rows, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn tampered_toml_fails_with_hash_mismatch() {
+        let signed = parse(&base_text());
+        let (cp, published) = log(&[entry(
+            0,
+            EntryKind::ManifestPublished,
+            json!({"manifest": signed.hash()}),
+        )]);
+        let tampered = format!("{}\n# changed after the gateway stored it\n", base_text());
+        let response = answer(
+            vec![stored(1, signed.hash().clone(), tampered.clone(), true)],
+            false,
+            published,
+            Vec::new(),
+        );
+        let (versions, _) = rows(verify_history(&response, &signed, MINE, &cp));
+        let computed = parse(&tampered).hash().clone();
+        assert_eq!(
+            versions[0].check,
+            VersionCheck::Failed {
+                reason: FailReason::HashMismatch { computed }
+            }
+        );
+        assert!(versions[0].changes.is_none());
+    }
+
+    #[test]
+    fn unreadable_toml_fails() {
+        let signed = parse(&base_text());
+        let (cp, published) = log(&[entry(
+            0,
+            EntryKind::ManifestPublished,
+            json!({"manifest": signed.hash()}),
+        )]);
+        let response = answer(
+            vec![stored(
+                1,
+                signed.hash().clone(),
+                "not a manifest".into(),
+                true,
+            )],
+            false,
+            published,
+            Vec::new(),
+        );
+        let (versions, _) = rows(verify_history(&response, &signed, MINE, &cp));
+        assert!(matches!(
+            versions[0].check,
+            VersionCheck::Failed {
+                reason: FailReason::Unreadable { .. }
+            }
+        ));
+    }
+
+    #[test]
+    fn hash_not_in_log_is_not_in_log() {
+        let older = parse(&revision(1));
+        let local = parse(&base_text());
+        let (cp, published) = log(&[entry(
+            0,
+            EntryKind::ManifestPublished,
+            json!({"manifest": local.hash()}),
+        )]);
+        let response = answer(
+            vec![stored(1, older.hash().clone(), revision(1), false)],
+            true,
+            published,
+            Vec::new(),
+        );
+        let (versions, more) = rows(verify_history(&response, &local, MINE, &cp));
+        assert!(more);
+        assert_eq!(versions[0].check, VersionCheck::NotInLog);
+    }
+
+    #[test]
+    fn accepted_and_published_labels() {
+        let (a, b, c) = (
+            parse(&base_text()),
+            parse(&revision(1)),
+            parse(&revision(2)),
+        );
+        let (cp, proven) = log(&[
+            entry(
+                0,
+                EntryKind::ManifestPublished,
+                json!({"manifest": b.hash()}),
+            ),
+            entry(1, EntryKind::DeviceEnrolled, json!({"commitment": MINE})),
+            entry(
+                2,
+                EntryKind::ManifestAccepted,
+                json!({"commitment": MINE, "manifest": b.hash()}),
+            ),
+            entry(
+                3,
+                EntryKind::ManifestPublished,
+                json!({"manifest": c.hash()}),
+            ),
+        ]);
+        let published = vec![proven[0].clone(), proven[3].clone()];
+        let device = vec![proven[1].clone(), proven[2].clone()];
+        let response = answer(
+            vec![
+                stored(3, c.hash().clone(), revision(2), true),
+                stored(2, b.hash().clone(), revision(1), false),
+            ],
+            false,
+            published,
+            device,
+        );
+        let (versions, _) = rows(verify_history(&response, &a, MINE, &cp));
+        assert_eq!(versions[0].check, VersionCheck::Published { log_index: 3 });
+        assert_eq!(
+            versions[1].check,
+            VersionCheck::AcceptedInLog { log_index: 2 }
+        );
+        assert_eq!(versions[2].version, None);
+        assert_eq!(versions[2].check, VersionCheck::NotStored);
+    }
+
+    #[test]
+    fn another_commitment_is_an_alarm() {
+        let a = parse(&base_text());
+        let (cp, proven) = log(&[
+            entry(
+                0,
+                EntryKind::ManifestPublished,
+                json!({"manifest": a.hash()}),
+            ),
+            entry(1, EntryKind::DeviceEnrolled, json!({"commitment": OTHER})),
+        ]);
+        let response = answer(
+            Vec::new(),
+            false,
+            vec![proven[0].clone()],
+            vec![proven[1].clone()],
+        );
+        let History::Alarm { reason } = verify_history(&response, &a, MINE, &cp) else {
+            panic!("expected an alarm");
+        };
+        assert_eq!(reason, "the gateway returned another device's entry");
+    }
+
+    #[test]
+    fn bad_proof_is_an_alarm() {
+        let a = parse(&base_text());
+        let (cp, mut proven) = log(&[
+            entry(
+                0,
+                EntryKind::ManifestPublished,
+                json!({"manifest": a.hash()}),
+            ),
+            entry(1, EntryKind::ManifestPublished, json!({"manifest": OTHER})),
+        ]);
+        proven[0].proof[0] = LogHash([0; 32]);
+        let response = answer(
+            Vec::new(),
+            false,
+            vec![proven[0].clone(), proven[1].clone()],
+            Vec::new(),
+        );
+        assert!(matches!(
+            verify_history(&response, &a, MINE, &cp),
+            History::Alarm { .. }
+        ));
+    }
+
+    #[test]
+    fn index_outside_checkpoint_is_an_alarm() {
+        let a = parse(&base_text());
+        let (cp, mut proven) = log(&[entry(
+            0,
+            EntryKind::ManifestPublished,
+            json!({"manifest": a.hash()}),
+        )]);
+        proven[0].entry.index = cp.size;
+        let response = answer(Vec::new(), false, proven, Vec::new());
+        let History::Alarm { reason } = verify_history(&response, &a, MINE, &cp) else {
+            panic!("expected an alarm");
+        };
+        assert_eq!(
+            reason,
+            "the gateway returned an entry outside the checkpoint"
+        );
+    }
+
+    #[test]
+    fn current_mismatch_adds_a_row_unless_more_versions_exist() {
+        let local = parse(&base_text());
+        let (cp, _) = log(&[]);
+        let newer = parse(&revision(1));
+        let signed = answer(
+            vec![stored(1, local.hash().clone(), base_text(), true)],
+            false,
+            Vec::new(),
+            Vec::new(),
+        );
+        let (versions, _) = rows(verify_history(&signed, &local, MINE, &cp));
+        assert_eq!(versions[0].check, VersionCheck::SignedHere);
+        assert_eq!(versions.len(), 1);
+
+        let hidden = answer(
+            vec![stored(2, newer.hash().clone(), revision(1), true)],
+            false,
+            Vec::new(),
+            Vec::new(),
+        );
+        let (versions, _) = rows(verify_history(&hidden, &local, MINE, &cp));
+        assert_eq!(versions.len(), 2);
+        assert_eq!(versions[1].version, None);
+        assert_eq!(versions[1].check, VersionCheck::NotStored);
+        assert_eq!(&versions[1].manifest_hash, local.hash());
+
+        let partial = answer(
+            vec![stored(2, newer.hash().clone(), revision(1), true)],
+            true,
+            Vec::new(),
+            Vec::new(),
+        );
+        let (versions, more) = rows(verify_history(&partial, &local, MINE, &cp));
+        assert!(more);
+        assert_eq!(versions.len(), 1);
+    }
+
+    #[test]
+    fn changes_use_the_next_older_parsed_row() {
+        let (a, c) = (parse(&base_text()), parse(&revision(2)));
+        let (cp, _) = log(&[]);
+        let response = answer(
+            vec![
+                stored(3, c.hash().clone(), revision(2), true),
+                stored(
+                    2,
+                    ManifestHash::try_from(OTHER.to_owned()).unwrap(),
+                    "not a manifest".into(),
+                    false,
+                ),
+                stored(1, a.hash().clone(), base_text(), false),
+            ],
+            false,
+            Vec::new(),
+            Vec::new(),
+        );
+        let (versions, _) = rows(verify_history(&response, &a, MINE, &cp));
+        assert_eq!(versions[0].changes, Some(manifest_change_list(&a, &c)));
+        assert!(versions[1].changes.is_none());
+        assert!(versions[2].changes.is_none());
+    }
+}

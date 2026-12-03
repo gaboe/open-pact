@@ -139,6 +139,12 @@ enum Toggle {
 enum ManifestCommand {
     /// Show the signed manifest stored on this device
     Show,
+    /// Show the signed manifest and the company's stored versions, each checked against the log. Writes no file
+    History {
+        /// Print one JSON document
+        #[arg(long)]
+        json: bool,
+    },
     /// Check a manifest draft from stdin with the rules clients and the gateway apply. Needs no home or network
     Check {
         /// Print one JSON document: ok, and the errors with their line and key
@@ -261,6 +267,7 @@ impl From<Command> for client::Command {
             Command::Manifest { command } => client::Command::Manifest {
                 command: match command {
                     ManifestCommand::Show => client::ManifestCommand::Show,
+                    ManifestCommand::History { json } => client::ManifestCommand::History { json },
                     ManifestCommand::Check { json } => client::ManifestCommand::Check { json },
                     ManifestCommand::Builtins { json } => {
                         client::ManifestCommand::Builtins { json }
@@ -504,6 +511,8 @@ mod tests {
         );
         assert!(parse(&["accept", "--preview"]).is_ok());
         assert!(parse(&["accept", "--preview", "--yes"]).is_err());
+        assert!(parse(&["manifest", "history", "--json"]).is_ok());
+        assert!(parse(&["manifest", "history", "--yes"]).is_err());
     }
     #[test]
     fn startup_vpn_recovery_runs_only_for_the_commands_that_hold_the_home_lock() {
