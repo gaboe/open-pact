@@ -44,6 +44,8 @@ pub const WORDS: Words = Words {
         terminal: "DETAILS FOR IT",
         show: "show",
         hide: "hide",
+        copy: "Copy",
+        copied: "Copied",
         no_operations: "Nothing has run yet.",
         running: "running…",
         exit_code: |code| format!("Exit {code}"),

@@ -20,6 +20,7 @@ use gpui_component::{
 };
 use gpui_kit_assets::IconName;
 use results::ResultsView;
+use runner::desktop::{StripCopy, show_copied, terminal_text};
 use runner::{
     Runner,
     admin::{
@@ -229,6 +230,8 @@ struct AppView {
     status: Option<String>,
     busy: bool,
     terminal: bool,
+    /// The Copy button of the Terminal strip says "Copied" for two seconds.
+    copied: bool,
     /// The width the user dragged the left menu to. It lives here, so page switches keep it.
     layout: Entity<ResizableState>,
     device_filter: String,
@@ -351,6 +354,7 @@ impl AppView {
             status: None,
             busy: false,
             terminal: false,
+            copied: false,
             layout: cx.new(|_| ResizableState::default()),
             device_filter: "approved".into(),
             change_note: cx
@@ -1289,63 +1293,71 @@ impl Render for AppView {
                 main = main.child(banner(error.clone(), pal().bad, pal().bad_wash));
             }
         }
-        let mut root = div()
-            .relative()
-            .size_full()
-            // Escape closes an open dialog first. With none, it closes the side panel of the
-            // Devices screen, wherever the focus is in the window.
-            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                if event.keystroke.key != "escape" || this.busy {
-                    return;
-                }
-                if this.dialog.is_some() {
-                    this.dialog = None;
-                } else if this.screen == Screen::Devices && this.panel.is_some() {
-                    this.close_panel(cx);
-                } else {
-                    return;
-                }
-                cx.notify();
-                cx.stop_propagation();
-            }))
-            .flex()
-            .flex_col()
-            .bg(rgb(pal().page))
-            .text_color(rgb(pal().ink))
-            .text_size(px(15.))
-            .children(update_banner(
-                &words::ADMIN,
-                &self.update,
-                cx.listener(|this, _, _, cx| {
-                    let runner = this.admin.runner.clone();
-                    start_update(&mut this.update, cx, runner, &words::ADMIN, |view| {
-                        &mut view.update
-                    });
-                }),
-            ))
-            .child(
-                div().flex().flex_1().min_h_0().child(
-                    h_resizable("admin-layout")
-                        .with_state(&self.layout)
-                        .child(
-                            resizable_panel()
-                                .size(SIDEBAR_WIDTH)
-                                .size_range(SIDEBAR_MIN..sidebar_max(window))
-                                .fixed()
-                                .child(sidebar),
-                        )
-                        .child(resizable_panel().child(main)),
-                ),
-            )
-            .child(terminal_drawer(
-                &words::ADMIN,
-                self.terminal,
-                &self.admin.runner,
-                cx.listener(|this, _, _, cx| {
-                    this.terminal = !this.terminal;
+        let mut root =
+            div()
+                .relative()
+                .size_full()
+                // Escape closes an open dialog first. With none, it closes the side panel of the
+                // Devices screen, wherever the focus is in the window.
+                .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                    if event.keystroke.key != "escape" || this.busy {
+                        return;
+                    }
+                    if this.dialog.is_some() {
+                        this.dialog = None;
+                    } else if this.screen == Screen::Devices && this.panel.is_some() {
+                        this.close_panel(cx);
+                    } else {
+                        return;
+                    }
                     cx.notify();
-                }),
-            ));
+                    cx.stop_propagation();
+                }))
+                .flex()
+                .flex_col()
+                .bg(rgb(pal().page))
+                .text_color(rgb(pal().ink))
+                .text_size(px(15.))
+                .children(update_banner(
+                    &words::ADMIN,
+                    &self.update,
+                    cx.listener(|this, _, _, cx| {
+                        let runner = this.admin.runner.clone();
+                        start_update(&mut this.update, cx, runner, &words::ADMIN, |view| {
+                            &mut view.update
+                        });
+                    }),
+                ))
+                .child(
+                    div().flex().flex_1().min_h_0().child(
+                        h_resizable("admin-layout")
+                            .with_state(&self.layout)
+                            .child(
+                                resizable_panel()
+                                    .size(SIDEBAR_WIDTH)
+                                    .size_range(SIDEBAR_MIN..sidebar_max(window))
+                                    .fixed()
+                                    .child(sidebar),
+                            )
+                            .child(resizable_panel().child(main)),
+                    ),
+                )
+                .child(terminal_drawer(
+                    &words::ADMIN,
+                    self.terminal,
+                    &self.admin.runner,
+                    StripCopy {
+                        text: terminal_text(&words::ADMIN, &self.admin.runner),
+                        copied: self.copied,
+                        on_copy: Box::new(cx.listener(|this, _, _, cx| {
+                            show_copied(this, cx, |view| &mut view.copied)
+                        })),
+                    },
+                    cx.listener(|this, _, _, cx| {
+                        this.terminal = !this.terminal;
+                        cx.notify();
+                    }),
+                ));
         if let Some(request) = self.focus_request.take() {
             self.give_focus(request, window, cx);
         }
@@ -1434,6 +1446,7 @@ fn snapshots(output: PathBuf) {
         ("admin-u-result-detail", Screen::Results, true, None),
         ("admin-v-results-empty", Screen::Results, true, None),
         ("admin-a-overview", Screen::Overview, true, None),
+        ("admin-terminal-copy", Screen::Overview, true, None),
         ("admin-b-form", Screen::Manifest, true, None),
         ("admin-w-sending-both", Screen::Manifest, true, None),
         ("admin-x-description-edit", Screen::Manifest, true, None),
@@ -1529,6 +1542,7 @@ fn snapshots(output: PathBuf) {
             };
             app.show_history = name == "admin-f-history";
             if name == "admin-k-update" { app.update = UpdateState::Available("0.1.1".into()); }
+            if name == "admin-terminal-copy" { app.terminal = true; app.admin.runner.note("Check the gateway", "The gateway did not answer."); }
                 app.active = include_str!("../../../tests/fixtures/manifest.toml").into();
                 app.draft = app.active.clone();
             if matches!(name, "admin-d-apply" | "admin-b-form" | "admin-x-description-edit" | "admin-w-sending-both" | "admin-m-number-check" | "admin-n-add-check" | "admin-o-field-errors" | "admin-p-add-check-all" | "admin-q-add-check-scrolled" | "admin-r-old-cli" | "admin-s-check-line") { app.draft = include_str!("../../../tests/fixtures/manifest-v2.toml").into(); }

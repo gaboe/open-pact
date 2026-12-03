@@ -9,6 +9,8 @@ pub static ADMIN: Words = Words {
         terminal: "TERMINAL",
         show: "show",
         hide: "hide",
+        copy: "Copy",
+        copied: "Copied",
         no_operations: "No commands yet.",
         running: "running…",
         exit_code: |code| format!("Exit {code}"),

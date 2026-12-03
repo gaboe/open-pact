@@ -42,6 +42,8 @@ pub const WORDS: Words = Words {
         terminal: "PODROBNOSTI PRO IT",
         show: "zobrazit",
         hide: "skrýt",
+        copy: "Kopírovat",
+        copied: "Zkopírováno",
         no_operations: "Zatím nic neproběhlo.",
         running: "probíhá…",
         exit_code: |code| format!("Kód ukončení {code}"),

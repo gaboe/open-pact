@@ -738,6 +738,63 @@ pub fn terminal(w: &Words, runner: &crate::Runner) -> Div {
     panel
 }
 
+/// The text of the Terminal panel, line for line as `terminal` shows it. The copy button copies it.
+pub fn terminal_text(w: &Words, runner: &crate::Runner) -> String {
+    let mut lines: Vec<String> = Vec::new();
+    for log in runner.logs() {
+        if let Some(input) = &log.stdin {
+            lines.push(format!("stdin\n{input}"));
+        }
+        lines.push(format!("$ {}", log.display()));
+        push_nonempty(&mut lines, log.stdout.trim_end_matches('\n'));
+        if !log.stderr.is_empty() {
+            lines.push(crate::words::library_text(w, &log.stderr));
+        }
+        push_nonempty(&mut lines, &exit_line(w, &log));
+    }
+    lines.join("\n")
+}
+
+fn push_nonempty(lines: &mut Vec<String>, text: &str) {
+    if !text.is_empty() {
+        lines.push(text.to_owned());
+    }
+}
+
+/// The text of the Operations panel, line for line as `operations` shows it, and of the Terminal
+/// below it when the runner has run something.
+#[cfg(feature = "client")]
+pub fn operations_text(
+    w: &Words,
+    log: &crate::engine::OperationLog,
+    runner: &crate::Runner,
+) -> String {
+    let mut lines: Vec<String> = Vec::new();
+    for entry in log.entries() {
+        lines.push(format!(
+            "{} {}",
+            entry.at,
+            crate::words::translate(w.chrome.operations, &entry.operation)
+        ));
+        lines.push(match &entry.result {
+            None => w.chrome.running.to_owned(),
+            Some(Ok(said)) => said.text(w).to_owned(),
+            Some(Err(text)) => format!(
+                "{} {}",
+                w.chrome.failed,
+                crate::words::library_text(w, text)
+            ),
+        });
+    }
+    let operations = lines.join("\n");
+    let terminal = terminal_text(w, runner);
+    match (operations.is_empty(), terminal.is_empty()) {
+        (_, true) => operations,
+        (true, false) => terminal,
+        (false, false) => format!("{operations}\n\n{terminal}"),
+    }
+}
+
 /// The last line of a command in the Terminal: its exit code. A command with none says why: the
 /// runner stopped it, a signal ended it, or it never started. A command that still runs has no
 /// last line.
@@ -820,18 +877,71 @@ pub fn terminal_drawer(
     w: &Words,
     open: bool,
     runner: &crate::Runner,
+    copy: StripCopy,
     toggle: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Div {
-    terminal_drawer_with(w, open, || terminal(w, runner), toggle)
+    terminal_drawer_with(w, open, || terminal(w, runner), copy, toggle)
 }
 
-/// The same strip around any panel.
+/// The Copy button of a Terminal strip. `text` is what a click copies, `copied` shows its note,
+/// and `on_copy` runs after the copy so that the view can call `show_copied`.
+pub struct StripCopy {
+    pub text: String,
+    pub copied: bool,
+    pub on_copy: OnCopy,
+}
+
+/// What the Copy button calls after it copied the text.
+pub type OnCopy = Box<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
+
+/// How long the Copy button says "Copied" after a copy.
+const COPIED_FOR: Duration = Duration::from_secs(2);
+
+/// Sets the "Copied" note of a view, which `note` gives, and clears it after two seconds.
+pub fn show_copied<V: 'static>(view: &mut V, cx: &mut Context<V>, note: fn(&mut V) -> &mut bool) {
+    *note(view) = true;
+    cx.notify();
+    cx.spawn(async move |this, cx| {
+        cx.background_executor().timer(COPIED_FOR).await;
+        let _ = this.update(cx, |view, cx| {
+            *note(view) = false;
+            cx.notify();
+        });
+    })
+    .detach();
+}
+
+/// The same strip around any panel. The Copy button shows only while the strip is open and the
+/// panel has text; its click does not toggle the strip.
 pub fn terminal_drawer_with(
     w: &Words,
     open: bool,
     panel: impl FnOnce() -> Div,
+    copy: StripCopy,
     toggle: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Div {
+    let StripCopy {
+        text,
+        copied,
+        on_copy,
+    } = copy;
+    let copy_button = (open && !text.is_empty()).then(|| {
+        div()
+            .id("terminal-copy")
+            .px_2()
+            .rounded(px(4.))
+            .hover(|hover| hover.bg(rgb(pal().term_border)))
+            .child(if copied {
+                w.chrome.copied
+            } else {
+                w.chrome.copy
+            })
+            .on_click(move |event, window, cx| {
+                cx.stop_propagation();
+                cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+                on_copy(event, window, cx);
+            })
+    });
     div()
         .flex()
         .flex_col()
@@ -851,7 +961,14 @@ pub fn terminal_drawer_with(
                 .text_color(rgb(pal().term_dim))
                 .on_click(toggle)
                 .child(w.chrome.terminal)
-                .child(if open { w.chrome.hide } else { w.chrome.show }),
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        .when_some(copy_button, |row, button| row.child(button))
+                        .child(if open { w.chrome.hide } else { w.chrome.show }),
+                ),
         )
         .when(open, |drawer| {
             drawer.child(
@@ -1996,5 +2113,93 @@ mod tests {
         assert_eq!(take_frame_failure(), None, "the app takes it once");
         record_frame_failure(-1);
         assert_eq!(take_frame_failure(), None, "later failures add nothing");
+    }
+}
+
+#[cfg(test)]
+mod copy_text_tests {
+    use super::terminal_text;
+    use crate::words::{CS, EN};
+    use crate::{CommandLog, End, Runner};
+
+    fn runner_with(logs: Vec<CommandLog>) -> Runner {
+        let runner = Runner::default();
+        *runner.log.lock().unwrap_or_else(|e| e.into_inner()) = logs;
+        runner
+    }
+
+    fn finished() -> CommandLog {
+        CommandLog {
+            program: "tool".to_owned(),
+            args: vec!["--x".to_owned()],
+            stdout: "a\nb\n".to_owned(),
+            stderr: "boom".to_owned(),
+            exit: Some(2),
+            end: End::Ended,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn terminal_text_has_the_command_its_output_and_its_exit_code() {
+        let runner = runner_with(vec![finished()]);
+        assert_eq!(
+            terminal_text(&EN, &runner),
+            "$ tool --x\na\nb\nboom\nExit 2"
+        );
+        assert_eq!(
+            terminal_text(&CS, &runner),
+            "$ tool --x\na\nb\nboom\nKód ukončení 2"
+        );
+    }
+
+    #[test]
+    fn terminal_text_of_a_running_command_has_no_exit_line() {
+        let running = CommandLog {
+            program: "tool".to_owned(),
+            end: End::Running,
+            ..Default::default()
+        };
+        assert_eq!(terminal_text(&EN, &runner_with(vec![running])), "$ tool");
+    }
+
+    #[test]
+    fn terminal_text_of_an_empty_log_is_empty() {
+        assert_eq!(terminal_text(&EN, &runner_with(vec![])), "");
+    }
+
+    #[cfg(feature = "client")]
+    #[test]
+    fn operations_text_has_each_operation_with_its_result_and_the_terminal_below() {
+        let log = crate::engine::OperationLog::default();
+        assert_eq!(super::operations_text(&EN, &log, &runner_with(vec![])), "");
+        log.record("Check the copy", Ok::<String, String>("done".to_owned()));
+        let at = log.entries()[0].at.clone();
+        assert_eq!(
+            super::operations_text(&EN, &log, &runner_with(vec![])),
+            format!("{at} Check the copy\ndone")
+        );
+        assert_eq!(
+            super::operations_text(&EN, &log, &runner_with(vec![finished()])),
+            format!("{at} Check the copy\ndone\n\n$ tool --x\na\nb\nboom\nExit 2")
+        );
+    }
+
+    #[cfg(feature = "client")]
+    #[test]
+    fn operations_text_words_a_running_and_a_failed_operation_in_the_shown_language() {
+        let log = crate::engine::OperationLog::default();
+        log.begin("Check the copy");
+        log.record(
+            "Check the copy again",
+            Err::<String, String>("timed out".to_owned()),
+        );
+        let runner = runner_with(vec![]);
+        let english = super::operations_text(&EN, &log, &runner);
+        assert!(english.contains("\nrunning…"), "{english}");
+        assert!(english.contains("failed: timed out"), "{english}");
+        let czech = super::operations_text(&CS, &log, &runner);
+        assert!(czech.contains("\nprobíhá…"), "{czech}");
+        assert!(czech.contains("selhalo:"), "{czech}");
     }
 }

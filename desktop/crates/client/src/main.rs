@@ -13,6 +13,7 @@ use open_pact_client::{
     StepState, UninstallPlan, WAITING_FOR_JOB, status::Report,
 };
 use open_pact_core::{DeviceStatus, Manifest, Schedule};
+use runner::desktop::{StripCopy, operations_text, show_copied};
 use runner::{
     Runner,
     client::{self, RemovalNote},
@@ -738,6 +739,8 @@ struct AppView {
     operation: u64,
     error: Option<Notice>,
     terminal: bool,
+    /// The Copy button of the Terminal strip says "Copied" for two seconds.
+    copied: bool,
     all_controls: bool,
     last_check: Option<ClaimReport>,
     /// Operation::Check runs now. Only its button shows the loading state.
@@ -852,6 +855,7 @@ impl AppView {
             operation: 0,
             error: None,
             terminal: false,
+            copied: false,
             all_controls: false,
             last_check: None,
             running_check: false,
@@ -2902,6 +2906,15 @@ impl Render for AppView {
                 w,
                 self.terminal,
                 || operations(w, &self.engine.log, &self.runner),
+                StripCopy {
+                    text: operations_text(w, &self.engine.log, &self.runner),
+                    copied: self.copied,
+                    on_copy: Box::new(
+                        cx.listener(|this, _, _, cx| {
+                            show_copied(this, cx, |view| &mut view.copied)
+                        }),
+                    ),
+                },
                 cx.listener(|this, _, _, cx| {
                     this.terminal = !this.terminal;
                     cx.notify();
