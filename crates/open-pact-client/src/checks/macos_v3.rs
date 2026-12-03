@@ -278,7 +278,7 @@ const NO_NEW_SOFTWARE: &str = "No new software available.";
 /// when the catalog has no XProtect update for this Mac, and the version 1 value otherwise.
 pub fn antimalware_signature_age_days_v2() -> ControlValue {
     let installed = antimalware_signature_age_days();
-    let listing = super::exec::run_status_with_timeout(
+    let listing = super::exec::run_status_strict(
         SOFTWAREUPDATE,
         &["--list", "--include-config-data"],
         SOFTWAREUPDATE_TIMEOUT,
@@ -298,18 +298,27 @@ fn behind_apple(listing: Option<(bool, &str)>, installed: ControlValue) -> Contr
     let Some((true, output)) = listing else {
         return installed;
     };
-    let labels: Vec<&str> = output
-        .lines()
-        .filter_map(|line| line.trim().strip_prefix("* Label:"))
-        .map(str::trim)
-        .collect();
+    let lines: Vec<&str> = output.lines().map(str::trim).collect();
+    let mut labels = Vec::new();
+    for label in lines
+        .iter()
+        .filter_map(|line| line.strip_prefix("* Label:"))
+    {
+        let label = label.trim();
+        // A label with no name is not a catalog answer that this check can read.
+        if label.is_empty() {
+            return installed;
+        }
+        labels.push(label);
+    }
     if labels
         .iter()
         .any(|label| label.to_ascii_lowercase().starts_with("xprotect"))
     {
         return installed;
     }
-    if output.contains(NO_NEW_SOFTWARE) || !labels.is_empty() {
+    // The phrase counts only as a whole line, so an error line that quotes it is not an answer.
+    if lines.contains(&NO_NEW_SOFTWARE) || !labels.is_empty() {
         ControlValue::Integer(0)
     } else {
         installed
@@ -775,6 +784,73 @@ mod tests {
             "unknown"
         );
     }
+    #[test]
+    fn behind_apple_reads_an_unnamed_label_as_no_answer() {
+        let installed = ControlValue::Integer(11);
+        assert_eq!(
+            behind_apple(Some((true, "* Label:   \n")), installed.clone()),
+            ControlValue::Integer(11)
+        );
+        let mixed = "Software Update Tool\n\nFinding available software\n* Label:   \nError: the catalog is unavailable\n";
+        assert_eq!(
+            behind_apple(Some((true, mixed)), installed),
+            ControlValue::Integer(11)
+        );
+    }
+
+    #[test]
+    fn behind_apple_reads_the_no_new_software_phrase_only_as_a_whole_line() {
+        let error = "Software Update Tool\n\nFinding available software\nError: expected No new software available. but the catalog was unavailable\n";
+        assert_eq!(
+            behind_apple(Some((true, error)), ControlValue::Integer(11)),
+            ControlValue::Integer(11)
+        );
+    }
+
+    #[cfg(unix)]
+    fn version_two_of_shell_listing(script: &str) -> ControlValue {
+        let listing = super::super::exec::run_status_strict(
+            "/bin/sh",
+            &["-c", script],
+            Duration::from_millis(1200),
+        );
+        behind_apple(
+            listing.as_ref().map(|ran| (ran.success, ran.text.as_str())),
+            ControlValue::Integer(11),
+        )
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_shell_listing_with_no_update_gives_zero_through_the_strict_run() {
+        let script = "printf 'Software Update Tool\\n\\nFinding available software\\nNo new software available.\\n'";
+        assert_eq!(
+            version_two_of_shell_listing(script),
+            ControlValue::Integer(0)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_listing_with_invalid_utf8_gives_the_version_one_value() {
+        let script = "printf '* Label: macOSUpdate\\n* La\\377bel: XProtectUpdate\\n'";
+        assert_eq!(
+            version_two_of_shell_listing(script),
+            ControlValue::Integer(11)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_listing_that_is_still_open_after_the_exit_gives_the_version_one_value() {
+        // The background subshell keeps stdout open for 0.8 s, past the reader's grace period.
+        let script = "printf '* Label: macOSUpdate\\n'; (/bin/sleep 0.8; printf '* Label: XProtectUpdate\\n') & exit 0";
+        assert_eq!(
+            version_two_of_shell_listing(script),
+            ControlValue::Integer(11)
+        );
+    }
+
     #[test]
     fn registered_xprotect_can_be_idle_but_not_disabled() {
         let service = "system/com.apple.XProtect.daemon.scan = {\n program = /Library/Apple/System/Library/CoreServices/XProtect.app/Contents/MacOS/XProtect\n state = not running\n}";

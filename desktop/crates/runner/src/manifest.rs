@@ -879,7 +879,7 @@ pub const BUILTINS: [Builtin; 31] = [
         id: "antimalware_signature_age_days",
         version: 2,
         name: "Antimalware signatures",
-        line: "How old the antimalware signatures are; on macOS 0 when no XProtect update is waiting",
+        line: "How old the antimalware signatures are; on macOS 0 when softwareupdate --list --include-config-data shows no XProtect update",
         scope: "",
         output: INTEGER_3650,
         max: true,

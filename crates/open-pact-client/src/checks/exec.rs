@@ -52,6 +52,30 @@ pub(super) fn run_status_with_timeout(
     })
 }
 
+/// Like `run_status_with_timeout`, for a caller that reads a verdict from the text. It returns `None`
+/// also when stdout is not valid UTF-8, when either stream did not reach its end, and when the child
+/// exited after the deadline.
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
+pub(super) fn run_status_strict(program: &str, args: &[&str], timeout: Duration) -> Option<Ran> {
+    let limits = Limits {
+        late_exit_is_timeout: true,
+        ..Limits::default()
+    };
+    let output = capture_with(program, args, None, timeout, limits, POLL, &[]).ok()?;
+    if output.timed_out
+        || output.read_failed
+        || output.stdout_invalid_utf8
+        || !output.stdout_complete
+        || !output.stderr_complete
+    {
+        return None;
+    }
+    Some(Ran {
+        success: output.status?.success(),
+        text: output.stdout + &output.stderr,
+    })
+}
+
 /// The most stderr that `run_limited` keeps. A command that prints more is stopped and read as a failure.
 #[cfg(any(target_os = "macos", test))]
 const STDERR_LIMIT: usize = 64 << 10;
@@ -88,6 +112,7 @@ pub(super) fn run_limited(
     let limits = Limits {
         stdout: Some(max_stdout),
         stderr: Some(STDERR_LIMIT),
+        late_exit_is_timeout: false,
     };
     let output = capture_with(program, args, None, timeout, limits, POLL, env).ok()?;
     if output.timed_out || output.stderr_overflowed || !output.stderr_complete || output.read_failed
@@ -145,6 +170,13 @@ pub struct CapturedOutput {
     /// The length of the part of the raw stdout that is valid UTF-8, from its start.
     #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
     pub stdout_valid_len: usize,
+    /// The stdout read ended: the pipe closed, or the reader stopped at the grace period. False when a
+    /// process that the child started keeps stdout open, so that the end of the stream was not seen.
+    #[cfg_attr(
+        not(any(target_os = "macos", target_os = "linux", test)),
+        allow(dead_code)
+    )]
+    pub stdout_complete: bool,
     /// The child printed more than the stderr limit. `stderr` then holds only the bytes before it.
     #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
     pub stderr_overflowed: bool,
@@ -274,6 +306,7 @@ fn capture_limited(
     let limits = Limits {
         stdout: max_stdout,
         stderr: None,
+        late_exit_is_timeout: false,
     };
     capture_with(program, args, None, timeout, limits, poll, &[])
 }
@@ -283,6 +316,9 @@ fn capture_limited(
 struct Limits {
     stdout: Option<usize>,
     stderr: Option<usize>,
+    /// An exit that the loop sees after the deadline counts as a timeout, as it does with a stdout
+    /// limit. Only a caller that needs the whole output sets it; the other callers keep the exit.
+    late_exit_is_timeout: bool,
 }
 
 /// Whether this module killed the child: only a kill ends it with SIGKILL.
@@ -355,7 +391,8 @@ fn capture_with(
             // With a stdout limit, an exit that this loop sees after the deadline is a timeout, as if
             // it had been killed.
             Ok(Some(status)) => {
-                timed_out = limits.stdout.is_some() && Instant::now() >= deadline;
+                timed_out = (limits.stdout.is_some() || limits.late_exit_is_timeout)
+                    && Instant::now() >= deadline;
                 break Some(status);
             }
             Ok(None) if Instant::now() < deadline => thread::sleep(poll),
@@ -374,6 +411,7 @@ fn capture_with(
     let mut streams = [String::new(), String::new()];
     let mut stdout_invalid_utf8 = false;
     let mut stdout_valid_len = 0;
+    let mut stdout_complete = true;
     let mut stderr_complete = true;
     let mut read_failed = false;
     for (index, (stream, reader)) in streams.iter_mut().zip(readers).enumerate() {
@@ -387,6 +425,9 @@ fn capture_with(
         if ended {
             // A finished thread joins at once. Only `Ok(Ok(()))` is a pipe read to its end.
             read_failed |= !matches!(reader.join(), Ok(Ok(())));
+        }
+        if index == 0 {
+            stdout_complete = ended;
         }
         if index == 1 {
             stderr_complete = ended;
@@ -413,6 +454,7 @@ fn capture_with(
         stdout_invalid_utf8,
         stdout_valid_len,
         stderr_overflowed: stderr_overflow.load(Ordering::Relaxed),
+        stdout_complete,
         stderr_complete,
         stopped_on_limit,
         read_failed,
@@ -496,6 +538,7 @@ mod tests {
             stdout_invalid_utf8: false,
             stdout_valid_len: 0,
             stderr_overflowed: false,
+            stdout_complete: true,
             stderr_complete: true,
             stopped_on_limit: false,
             read_failed,
@@ -756,6 +799,32 @@ mod tests {
         assert!(!output.timed_out, "{output:?}");
         assert!(output.status.unwrap().success(), "{output:?}");
         assert_eq!(output.stdout, "late");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn an_exit_seen_after_the_deadline_is_a_timeout_for_a_strict_caller() {
+        // The child exits at about 30 ms, after the 10 ms deadline. The loop looks again at 100 ms,
+        // so it sees the exit late, and only the strict caller counts that as a timeout.
+        let limits = Limits {
+            late_exit_is_timeout: true,
+            ..Limits::default()
+        };
+        let output = capture_with(
+            "sh",
+            &[
+                "-c",
+                "/bin/sleep 0.03; printf 'No new software available.\\n'",
+            ],
+            None,
+            Duration::from_millis(10),
+            limits,
+            Duration::from_millis(100),
+            &[],
+        )
+        .unwrap();
+        assert!(output.timed_out, "{output:?}");
+        assert!(output.status.unwrap().success(), "{output:?}");
     }
 
     #[test]

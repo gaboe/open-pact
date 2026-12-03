@@ -233,9 +233,8 @@ const BUILTIN_ABOUT: &[(&str, u32, &str)] = &[
         2,
         "Old signatures cannot spot new malware, and a Mac that has not taken Apple's latest XProtect \
             update cannot either. On macOS the client reads the Apple software update catalog with \
-            softwareupdate --list. It reports 0 when the catalog has no XProtect update for the Mac. \
-            When an XProtect update is waiting, or the catalog cannot be read, it reports the age of the \
-            installed XProtect version, as version 1 does. On Windows and Linux the result is the same \
+            softwareupdate --list. It reports 0 when `softwareupdate --list --include-config-data` shows no XProtect update for the Mac. \
+            In every other case, including a waiting update or a catalog that cannot be read, it reports the version 1 value, and unknown when version 1 is unknown. On Windows and Linux the result is the same \
             as version 1.",
     ),
     (
