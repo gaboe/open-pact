@@ -232,10 +232,11 @@ const BUILTIN_ABOUT: &[(&str, u32, &str)] = &[
         "antimalware_signature_age_days",
         2,
         "Old signatures cannot spot new malware, and a Mac that has not taken Apple's latest XProtect \
-            update cannot either. On macOS the client reads the Apple software update catalog with \
-            softwareupdate --list. It reports 0 when `softwareupdate --list --include-config-data` shows no XProtect update for the Mac. \
-            In every other case, including a waiting update or a catalog that cannot be read, it reports the version 1 value, and unknown when version 1 is unknown. On Windows and Linux the result is the same \
-            as version 1.",
+            update cannot either. On macOS the client runs `softwareupdate --list --include-config-data`. \
+            It reports 0 only when that output clearly says no XProtect update is pending, and \
+            only when the version 1 value is known. With an XProtect update pending the value is the \
+            install age. An unclear or failed query, or output still open after a short grace, gives \
+            the version 1 value. On Windows and Linux the result is the same as version 1.",
     ),
     (
         "antimalware_full_scan_age_days",

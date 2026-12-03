@@ -274,8 +274,10 @@ const SOFTWAREUPDATE: &str = "/usr/sbin/softwareupdate";
 const SOFTWAREUPDATE_TIMEOUT: Duration = Duration::from_secs(120);
 const NO_NEW_SOFTWARE: &str = "No new software available.";
 
-/// Version 2 counts how far the Mac is behind Apple's catalog, not how old its install is. It is 0
-/// when the catalog has no XProtect update for this Mac, and the version 1 value otherwise.
+/// Version 2 is 0 only when `softwareupdate --list --include-config-data` clearly says that no
+/// XProtect update is pending. With an XProtect update pending it is the version 1 value, the age of
+/// the install. An unclear or failed query, or output still open after the short grace, gives the
+/// version 1 value too. It is unknown when version 1 is unknown.
 pub fn antimalware_signature_age_days_v2() -> ControlValue {
     let installed = antimalware_signature_age_days();
     let listing = super::exec::run_status_strict(
@@ -284,44 +286,56 @@ pub fn antimalware_signature_age_days_v2() -> ControlValue {
         SOFTWAREUPDATE_TIMEOUT,
     );
     behind_apple(
-        listing.as_ref().map(|ran| (ran.success, ran.text.as_str())),
+        listing
+            .as_ref()
+            .map(|ran| (ran.stdout.as_str(), ran.stderr.as_str())),
         installed,
     )
 }
 
-/// The result of version 2. \`listing\` is the exit status and output of \`softwareupdate --list\`, or
-/// None when the run did not finish. \`installed\` is the version 1 value.
-fn behind_apple(listing: Option<(bool, &str)>, installed: ControlValue) -> ControlValue {
+const FOUND_UPDATES: &str = "Software Update found the following new or updated software:";
+
+/// The result of version 2. `streams` is stdout and stderr of a `softwareupdate` run that exited
+/// with status 0 in time and was read whole, or None. `installed` is the version 1 value. Both streams
+/// must hold only the lines that the tool prints; any other line is an unclear answer.
+fn behind_apple(streams: Option<(&str, &str)>, installed: ControlValue) -> ControlValue {
     if !matches!(installed, ControlValue::Integer(_)) {
         return "unknown".into();
     }
-    let Some((true, output)) = listing else {
+    let Some((stdout, stderr)) = streams else {
         return installed;
     };
-    let lines: Vec<&str> = output.lines().map(str::trim).collect();
     let mut labels = Vec::new();
-    for label in lines
-        .iter()
-        .filter_map(|line| line.strip_prefix("* Label:"))
-    {
-        let label = label.trim();
-        // A label with no name is not a catalog answer that this check can read.
-        if label.is_empty() {
-            return installed;
+    for line in stdout.lines().map(str::trim_end) {
+        let known = line.is_empty()
+            || matches!(
+                line,
+                "Software Update Tool" | "Finding available software" | FOUND_UPDATES
+            )
+            || (line.starts_with(['\t', ' ']) && line.trim_start().starts_with("Title:"));
+        if known {
+            continue;
         }
-        labels.push(label);
+        match line.strip_prefix("* Label:").map(str::trim) {
+            Some(name) if !name.is_empty() => labels.push(name),
+            _ => return installed,
+        }
     }
-    if labels
+    let mut no_new = false;
+    for line in stderr.lines().map(str::trim) {
+        match line {
+            NO_NEW_SOFTWARE => no_new = true,
+            "" | FOUND_UPDATES => {}
+            _ => return installed,
+        }
+    }
+    let xprotect = labels
         .iter()
-        .any(|label| label.to_ascii_lowercase().starts_with("xprotect"))
-    {
-        return installed;
-    }
-    // The phrase counts only as a whole line, so an error line that quotes it is not an answer.
-    if lines.contains(&NO_NEW_SOFTWARE) || !labels.is_empty() {
-        ControlValue::Integer(0)
-    } else {
+        .any(|label| label.to_ascii_lowercase().starts_with("xprotect"));
+    if xprotect || (no_new && !labels.is_empty()) || (!no_new && labels.is_empty()) {
         installed
+    } else {
+        ControlValue::Integer(0)
     }
 }
 
@@ -704,75 +718,74 @@ mod tests {
     }
 
     use super::*;
+    const HEAD: &str = "Software Update Tool\n\nFinding available software\n";
+    const NONE: &str = "No new software available.\n";
+
     #[test]
-    fn behind_apple_is_zero_only_when_the_catalog_has_no_pending_xprotect_update() {
-        let nothing =
-            "Software Update Tool\n\nFinding available software\nNo new software available.\n";
-        let other_update = "Software Update Tool\n\nFinding available software\nSoftware Update found the following new or updated software:\n* Label: macOSSonomaUpdate-14.6\n\tTitle: macOS Sonoma 14.6, Version: 14.6, Size: 1234MiB, Recommended: YES, \n";
-        let xprotect = "Software Update Tool\n\nFinding available software\nSoftware Update found the following new or updated software:\n* Label: XProtectPlistConfigData_10_15-5378\n\tTitle: XProtectPlistConfigData, Version: 5378, Size: 1234KiB, Recommended: YES, \n";
-        let lower_xprotect = "* Label: xprotectplistconfigdata_10_15-5378\n";
+    fn behind_apple_is_zero_only_when_the_catalog_clearly_has_no_pending_xprotect_update() {
+        let other = "Software Update found the following new or updated software:\n* Label: macOSSonomaUpdate-14.6\n\tTitle: macOS Sonoma 14.6, Version: 14.6, Size: 1234MiB, Recommended: YES, \n";
+        let xprotect = "Software Update found the following new or updated software:\n* Label: XProtectPlistConfigData_10_15-5378\n\tTitle: XProtectPlistConfigData, Version: 5378, Size: 1234KiB, Recommended: YES, \n";
+        let lower = "* Label: xprotectplistconfigdata_10_15-5378\n";
         let installed = ControlValue::Integer(11);
+        let zero = ControlValue::Integer(0);
+        let same = installed.clone();
+        let run = |out: &str, err: &str| behind_apple(Some((out, err)), installed.clone());
+        assert_eq!(run(HEAD, NONE), zero);
+        assert_eq!(run("", NONE), zero);
+        assert_eq!(run(&format!("{HEAD}{other}"), ""), zero);
+        assert_eq!(run(&format!("{HEAD}{xprotect}"), ""), same);
+        assert_eq!(run(lower, ""), same);
+        assert_eq!(run(lower, NONE), same);
+        assert_eq!(run(&format!("{HEAD}{other}"), NONE), same);
+        assert_eq!(run(HEAD, ""), same);
+        assert_eq!(run("", ""), same);
+    }
+
+    #[test]
+    fn behind_apple_reads_any_unknown_line_on_either_stream_as_no_answer() {
+        let same = ControlValue::Integer(11);
+        let run = |out: &str, err: &str| behind_apple(Some((out, err)), same.clone());
+        assert_eq!(run(&format!("{HEAD}surprise\n"), NONE), same);
+        assert_eq!(run(HEAD, &format!("{NONE}surprise\n")), same);
+        assert_eq!(run("* Label:   \n", NONE), same);
         assert_eq!(
-            behind_apple(Some((true, nothing)), installed.clone()),
-            ControlValue::Integer(0)
+            run(
+                "* Label: macOSUpdate\n",
+                "Error: the catalog is unavailable\n"
+            ),
+            same
         );
         assert_eq!(
-            behind_apple(Some((true, other_update)), installed.clone()),
-            ControlValue::Integer(0)
+            run(
+                HEAD,
+                "Error: expected No new software available. but it failed\n"
+            ),
+            same
         );
-        assert_eq!(
-            behind_apple(Some((true, xprotect)), installed.clone()),
-            ControlValue::Integer(11)
-        );
-        assert_eq!(
-            behind_apple(Some((true, lower_xprotect)), installed),
-            ControlValue::Integer(11)
-        );
+        assert_eq!(run("No new software available.\n", ""), same);
     }
 
     #[test]
     fn behind_apple_keeps_the_version_one_value_when_the_query_fails() {
-        let nothing =
-            "Software Update Tool\n\nFinding available software\nNo new software available.\n";
-        let garbage = "Software Update Tool\n\nFinding available software\nError: the catalog is unavailable\n";
-        let installed = ControlValue::Integer(11);
         assert_eq!(
-            behind_apple(Some((false, nothing)), installed.clone()),
-            ControlValue::Integer(11)
-        );
-        assert_eq!(
-            behind_apple(None, installed.clone()),
-            ControlValue::Integer(11)
-        );
-        assert_eq!(
-            behind_apple(Some((true, garbage)), installed.clone()),
-            ControlValue::Integer(11)
-        );
-        assert_eq!(
-            behind_apple(Some((true, "")), installed),
+            behind_apple(None, ControlValue::Integer(11)),
             ControlValue::Integer(11)
         );
     }
 
     #[test]
     fn behind_apple_is_unknown_whenever_the_installed_age_is_unknown() {
-        let nothing =
-            "Software Update Tool\n\nFinding available software\nNo new software available.\n";
-        let xprotect = "* Label: XProtectPlistConfigData_10_15-5378\n";
         let unknown = ControlValue::Text("unknown".into());
+        assert_eq!(behind_apple(Some((HEAD, NONE)), unknown.clone()), unknown);
         assert_eq!(
-            behind_apple(Some((true, nothing)), unknown.clone()),
+            behind_apple(Some(("* Label: XProtectX\n", "")), unknown.clone()),
             unknown
         );
         assert_eq!(
-            behind_apple(Some((true, xprotect)), unknown.clone()),
+            behind_apple(Some(("* Label: macOSUpdate\n", "")), unknown.clone()),
             unknown
         );
         assert_eq!(behind_apple(None, unknown.clone()), unknown);
-        assert_eq!(
-            behind_apple(Some((false, nothing)), unknown.clone()),
-            unknown
-        );
     }
 
     #[test]
@@ -784,29 +797,6 @@ mod tests {
             "unknown"
         );
     }
-    #[test]
-    fn behind_apple_reads_an_unnamed_label_as_no_answer() {
-        let installed = ControlValue::Integer(11);
-        assert_eq!(
-            behind_apple(Some((true, "* Label:   \n")), installed.clone()),
-            ControlValue::Integer(11)
-        );
-        let mixed = "Software Update Tool\n\nFinding available software\n* Label:   \nError: the catalog is unavailable\n";
-        assert_eq!(
-            behind_apple(Some((true, mixed)), installed),
-            ControlValue::Integer(11)
-        );
-    }
-
-    #[test]
-    fn behind_apple_reads_the_no_new_software_phrase_only_as_a_whole_line() {
-        let error = "Software Update Tool\n\nFinding available software\nError: expected No new software available. but the catalog was unavailable\n";
-        assert_eq!(
-            behind_apple(Some((true, error)), ControlValue::Integer(11)),
-            ControlValue::Integer(11)
-        );
-    }
-
     #[cfg(unix)]
     fn version_two_of_shell_listing(script: &str) -> ControlValue {
         let listing = super::super::exec::run_status_strict(
@@ -815,19 +805,66 @@ mod tests {
             Duration::from_millis(1200),
         );
         behind_apple(
-            listing.as_ref().map(|ran| (ran.success, ran.text.as_str())),
+            listing
+                .as_ref()
+                .map(|ran| (ran.stdout.as_str(), ran.stderr.as_str())),
             ControlValue::Integer(11),
         )
     }
 
     #[cfg(unix)]
     #[test]
-    fn a_shell_listing_with_no_update_gives_zero_through_the_strict_run() {
-        let script = "printf 'Software Update Tool\\n\\nFinding available software\\nNo new software available.\\n'";
-        assert_eq!(
-            version_two_of_shell_listing(script),
-            ControlValue::Integer(0)
-        );
+    fn shell_listings_follow_the_two_stream_grammar() {
+        let head = "printf 'Software Update Tool\\n\\nFinding available software\\n'";
+        let none_err = "printf 'No new software available.\\n' >&2";
+        let cases: &[(String, i32)] = &[
+            // The real output of a Mac with nothing pending.
+            (format!("{head}; {none_err}"), 0),
+            // The phrase only on stderr, no stdout at all.
+            (none_err.to_owned(), 0),
+            ("printf '* Label: macOSUpdate\\n'".into(), 0),
+            (
+                "printf '* Label: macOSUpdate\\n\\tTitle: macOS, Version: 1\\n'".into(),
+                0,
+            ),
+            (
+                "printf '* Label: macOSUpdate\\nError: the catalog is unavailable\\n'".into(),
+                11,
+            ),
+            (
+                "printf 'No new '; printf 'software available.\\n' >&2".into(),
+                11,
+            ),
+            (format!("{none_err}; printf '\\377\\n' >&2"), 11),
+            (
+                "printf 'No new software available.\\n'; printf '\\377\\n' >&2".into(),
+                11,
+            ),
+            ("printf 'No new software available.\\n'".into(), 11),
+            ("printf '* Label: XProtectPlistConfigData\\n'".into(), 11),
+            (
+                format!("printf '* Label: XProtectPlistConfigData\\n'; {none_err}"),
+                11,
+            ),
+            (format!("{head}; printf 'surprise\\n'; {none_err}"), 11),
+            (format!("{head}; printf 'surprise\\n' >&2"), 11),
+            (
+                format!("{head}; printf 'Error: boom\\n' >&2; {none_err}"),
+                11,
+            ),
+            (
+                format!("{head}; {none_err}; printf '* Label: macOSUpdate\\n'"),
+                11,
+            ),
+            (format!("{head}; {none_err}; exit 1"), 11),
+        ];
+        for (script, expected) in cases {
+            assert_eq!(
+                version_two_of_shell_listing(script),
+                ControlValue::Integer(*expected),
+                "{script}"
+            );
+        }
     }
 
     #[cfg(unix)]

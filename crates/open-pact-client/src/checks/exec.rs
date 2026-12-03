@@ -52,11 +52,18 @@ pub(super) fn run_status_with_timeout(
     })
 }
 
-/// Like `run_status_with_timeout`, for a caller that reads a verdict from the text. It returns `None`
-/// also when stdout is not valid UTF-8, when either stream did not reach its end, and when the child
-/// exited after the deadline.
-#[cfg(any(target_os = "macos", target_os = "linux", test))]
-pub(super) fn run_status_strict(program: &str, args: &[&str], timeout: Duration) -> Option<Ran> {
+/// The two streams of a command that exited with status 0 in time, kept apart.
+#[cfg(any(target_os = "macos", test))]
+pub(super) struct Strict {
+    pub stdout: String,
+    pub stderr: String,
+}
+
+/// For a caller that reads a verdict from the text. It returns `None` unless the command exited
+/// with status 0 before the deadline (a late exit counts as a timeout), both streams are valid UTF-8,
+/// and both reached their end.
+#[cfg(any(target_os = "macos", test))]
+pub(super) fn run_status_strict(program: &str, args: &[&str], timeout: Duration) -> Option<Strict> {
     let limits = Limits {
         late_exit_is_timeout: true,
         ..Limits::default()
@@ -65,14 +72,15 @@ pub(super) fn run_status_strict(program: &str, args: &[&str], timeout: Duration)
     if output.timed_out
         || output.read_failed
         || output.stdout_invalid_utf8
+        || output.stderr_invalid_utf8
         || !output.stdout_complete
         || !output.stderr_complete
     {
         return None;
     }
-    Some(Ran {
-        success: output.status?.success(),
-        text: output.stdout + &output.stderr,
+    output.status?.success().then_some(Strict {
+        stdout: output.stdout,
+        stderr: output.stderr,
     })
 }
 
@@ -172,11 +180,11 @@ pub struct CapturedOutput {
     pub stdout_valid_len: usize,
     /// The stdout read ended: the pipe closed, or the reader stopped at the grace period. False when a
     /// process that the child started keeps stdout open, so that the end of the stream was not seen.
-    #[cfg_attr(
-        not(any(target_os = "macos", target_os = "linux", test)),
-        allow(dead_code)
-    )]
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
     pub stdout_complete: bool,
+    /// The child's stderr was not valid UTF-8. `stderr` then has U+FFFD in place of those bytes.
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    pub stderr_invalid_utf8: bool,
     /// The child printed more than the stderr limit. `stderr` then holds only the bytes before it.
     #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
     pub stderr_overflowed: bool,
@@ -410,6 +418,7 @@ fn capture_with(
     let grace = Instant::now() + Duration::from_millis(250);
     let mut streams = [String::new(), String::new()];
     let mut stdout_invalid_utf8 = false;
+    let mut stderr_invalid_utf8 = false;
     let mut stdout_valid_len = 0;
     let mut stdout_complete = true;
     let mut stderr_complete = true;
@@ -444,6 +453,9 @@ fn capture_with(
                 }
             }
         }
+        if index == 1 {
+            stderr_invalid_utf8 = std::str::from_utf8(&bytes).is_err();
+        }
         *stream = String::from_utf8_lossy(&bytes).into_owned();
     }
     let [stdout, stderr] = streams;
@@ -452,6 +464,7 @@ fn capture_with(
         timed_out,
         stdout_overflowed: overflow.load(Ordering::Relaxed),
         stdout_invalid_utf8,
+        stderr_invalid_utf8,
         stdout_valid_len,
         stderr_overflowed: stderr_overflow.load(Ordering::Relaxed),
         stdout_complete,
@@ -536,6 +549,7 @@ mod tests {
             timed_out: false,
             stdout_overflowed: false,
             stdout_invalid_utf8: false,
+            stderr_invalid_utf8: false,
             stdout_valid_len: 0,
             stderr_overflowed: false,
             stdout_complete: true,
