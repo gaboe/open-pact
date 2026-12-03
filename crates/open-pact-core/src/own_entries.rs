@@ -1,11 +1,12 @@
 use serde::{Deserialize, Serialize};
 
-use crate::{Entry, Error, LogHash, Pseudonym, PublicKey, Signature};
+use crate::{Entry, Error, LogHash, ManifestHash, Pseudonym, PublicKey, Signature};
 
 #[derive(Debug, Clone, Copy)]
 pub enum DeviceAuthPurpose {
     LogMine,
     DeviceStatus,
+    ManifestHistory,
 }
 
 pub fn device_auth_statement(
@@ -16,6 +17,7 @@ pub fn device_auth_statement(
     let purpose = match purpose {
         DeviceAuthPurpose::LogMine => "log-mine",
         DeviceAuthPurpose::DeviceStatus => "device-status",
+        DeviceAuthPurpose::ManifestHistory => "manifest-history",
     };
     serde_jcs::to_vec(&serde_json::json!({
         "type": "open-pact-device-auth/v1", "purpose": purpose,
@@ -71,6 +73,35 @@ pub enum DeviceStatus {
     Revoked,
 }
 
+/// The newest manifest versions a history answer holds.
+pub const MANIFEST_HISTORY_LIMIT: i64 = 100;
+
+/// One stored manifest version, as the gateway keeps it. The admin note is not part of it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StoredManifest {
+    pub version: i64,
+    #[serde(with = "crate::timestamp::serde_rfc3339")]
+    pub created_at: time::OffsetDateTime,
+    pub active: bool,
+    pub manifest_hash: ManifestHash,
+    pub toml: String,
+}
+
+/// The answer of POST /v1/manifest/history.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ManifestHistory {
+    /// The checkpoint every proof below is against.
+    pub checkpoint: String,
+    /// Newest first, at most MANIFEST_HISTORY_LIMIT.
+    pub versions: Vec<StoredManifest>,
+    /// The gateway holds older versions than the list.
+    pub more: bool,
+    /// The manifest_published entry of every listed hash that has one, with its proof.
+    pub published: Vec<EntryWithProof>,
+    /// This device's own entries, as POST /v1/log/mine gives them.
+    pub device: Vec<EntryWithProof>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -86,12 +117,24 @@ mod tests {
                 &key,
                 &device_auth_statement(DeviceAuthPurpose::LogMine, &pseudonym, "nonce"),
             ),
-            pseudonym,
+            pseudonym: pseudonym.clone(),
             nonce: "nonce".into(),
             device_key,
         };
         request.verify(DeviceAuthPurpose::LogMine).unwrap();
         assert!(request.verify(DeviceAuthPurpose::DeviceStatus).is_err());
+        assert!(request.verify(DeviceAuthPurpose::ManifestHistory).is_err());
+        request.signature = Signature::sign(
+            &key,
+            &device_auth_statement(DeviceAuthPurpose::ManifestHistory, &pseudonym, "nonce"),
+        );
+        request.verify(DeviceAuthPurpose::ManifestHistory).unwrap();
+        assert!(request.verify(DeviceAuthPurpose::LogMine).is_err());
+        assert!(request.verify(DeviceAuthPurpose::DeviceStatus).is_err());
+        request.signature = Signature::sign(
+            &key,
+            &device_auth_statement(DeviceAuthPurpose::LogMine, &pseudonym, "nonce"),
+        );
         request.nonce.push('x');
         assert!(request.verify(DeviceAuthPurpose::LogMine).is_err());
         request.nonce.pop();

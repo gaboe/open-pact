@@ -45,8 +45,8 @@ pub use manifest::{
 pub use narrowing::{Violation, is_narrowing, schedule_widened};
 pub use note::{Checkpoint, LogKey, Note, NoteSignature, WitnessKey};
 pub use own_entries::{
-    DeviceAuthPurpose, DeviceStatus, EntryWithProof, MyEntries, MyEntriesRequest,
-    device_auth_statement,
+    DeviceAuthPurpose, DeviceStatus, EntryWithProof, MANIFEST_HISTORY_LIMIT, ManifestHistory,
+    MyEntries, MyEntriesRequest, StoredManifest, device_auth_statement,
 };
 pub use p256::ecdsa::SigningKey;
 pub use witness::{
