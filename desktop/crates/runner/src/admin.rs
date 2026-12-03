@@ -245,6 +245,49 @@ pub struct Gateway {
     pub manifest_source: Option<String>,
     #[serde(default)]
     pub manifest_version: Option<u64>,
+    /// The Microsoft Entra ID sign-in. A key that status does not print reads as `Unknown`.
+    #[serde(default, deserialize_with = "entra_sign_in")]
+    pub entra: EntraSignIn,
+}
+
+/// The Microsoft Entra ID sign-in of the gateway, as `status --json` reports it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub enum EntraSignIn {
+    /// The key is missing: the gateway is older than the field.
+    #[default]
+    Unknown,
+    /// The key is `null`: the sign-in is off.
+    Off,
+    On {
+        join_url: String,
+        tenant_id: String,
+        client_id: String,
+        auto_approve: bool,
+    },
+}
+
+#[derive(Deserialize)]
+struct EntraOn {
+    join_url: String,
+    tenant_id: String,
+    client_id: String,
+    auto_approve: bool,
+}
+
+/// Reads a key that is present: `null` is `Off`, an object is `On`. The secret field is not read.
+fn entra_sign_in<'de, D>(deserializer: D) -> Result<EntraSignIn, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(match Option::<EntraOn>::deserialize(deserializer)? {
+        None => EntraSignIn::Off,
+        Some(on) => EntraSignIn::On {
+            join_url: on.join_url,
+            tenant_id: on.tenant_id,
+            client_id: on.client_id,
+            auto_approve: on.auto_approve,
+        },
+    })
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

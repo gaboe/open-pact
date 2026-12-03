@@ -119,10 +119,10 @@ The text form of `devices list` prints one line per device. A device whose stand
 
 ```json
 {"version": "0.6.0", "manifest_hash": "sha256:…", "manifest_source": "database", "manifest_version": 3, "auto_approve": false,
- "devices": {"pending": 1, "approved": 12, "revoked": 0}, "company_key_fingerprint": "sha256:…"}
+ "devices": {"pending": 1, "approved": 12, "revoked": 0}, "company_key_fingerprint": "sha256:…", "entra": null}
 ```
 
-`manifest_source` is `database`, `file` for `MANIFEST_PATH`, or `builtin` for the image's example manifest. `manifest_version` is the active database version, or `null` for either file source. `devices` counts distinct pseudonyms per state. Without `--json`, `status` prints the same facts as text.
+`manifest_source` is `database`, `file` for `MANIFEST_PATH`, or `builtin` for the image's example manifest. `manifest_version` is the active database version, or `null` for either file source. `devices` counts distinct pseudonyms per state. `entra` is `null` when the Microsoft Entra ID sign-in is off. When it is on, it holds `join_url` (the gateway address with `/join`), `tenant_id`, `client_id`, `auto_approve` and `client_secret`, which is always `"set"`: the secret itself is never printed. Without `--json`, `status` prints the same facts as text, with one more line that reads `entra off` or `entra on: tenant …`.
 
 ## Let people join with Microsoft Entra ID
 

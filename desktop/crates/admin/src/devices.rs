@@ -202,6 +202,39 @@ impl AppView {
             )
     }
 
+    /// The company sign-in line under the Devices title: whether the gateway lets people join with
+    /// Microsoft Entra ID. When it is on, a button copies the join link.
+    fn entra_line(&self, cx: &Context<Self>) -> Div {
+        let w = &words::ADMIN.entra;
+        let Some(overview) = self.overview.as_ref() else {
+            return div();
+        };
+        let row = div().flex().items_center().gap_3();
+        match &overview.gateway.entra {
+            runner::admin::EntraSignIn::Unknown => row.child(note(w.unknown)),
+            runner::admin::EntraSignIn::Off => row.child(note(w.off)),
+            runner::admin::EntraSignIn::On {
+                join_url,
+                tenant_id,
+                auto_approve,
+                ..
+            } => {
+                let short: String = tenant_id.chars().take(8).collect();
+                let join_url = join_url.clone();
+                let copy = self.handle("copy-join-link", false, cx);
+                row.child(note((w.on)(&short, *auto_approve))).child(
+                    div().track_focus(&copy).child(
+                        Button::new("copy-join-link")
+                            .label(w.copy_join_link)
+                            .on_click(cx.listener(move |_, _, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(join_url.clone()))
+                            })),
+                    ),
+                )
+            }
+        }
+    }
+
     pub(super) fn devices_screen(&self, cx: &Context<Self>) -> Div {
         let w = &words::ADMIN;
         let devices = self
@@ -459,6 +492,7 @@ impl AppView {
         let list = column()
             .gap(px(14.))
             .child(head)
+            .child(self.entra_line(cx))
             .child(filter)
             .child(table)
             .child(

@@ -2,8 +2,8 @@
 
 use super::{CONNECT_WAIT_MINUTES, Clause, Policy, Probe};
 use super::{
-    CheckWords, ChromeWords, EngineWords, FailingWords, FleetWords, IssueWords, LinkWords,
-    MenuWords, NoteWords, OpenStep, RemoveWords, ScheduleWords, ScreenWords, SetupWords,
+    CheckWords, ChromeWords, EngineWords, EntraWords, FailingWords, FleetWords, IssueWords,
+    LinkWords, MenuWords, NoteWords, OpenStep, RemoveWords, ScheduleWords, ScreenWords, SetupWords,
     StatusWords, ThemeWords, TimeWords, UpdateWords, Words,
 };
 use crate::lang::Lang;
@@ -11,6 +11,19 @@ use time::macros::format_description;
 
 pub const WORDS: Words = Words {
     lang: Lang::Cs,
+    entra: EntraWords {
+        on: |tenant: &str, auto_approve: bool| {
+            let approval = if auto_approve {
+                "zařízení se schvalují automaticky"
+            } else {
+                "zařízení čekají na schválení"
+            };
+            format!("Firemní přihlášení: zapnuto · tenant {tenant}… · {approval}")
+        },
+        off: "Firemní přihlášení: vypnuto",
+        unknown: "Firemní přihlášení: neznámé (brána je starší než 0.10.1)",
+        copy_join_link: "Kopírovat odkaz pro připojení",
+    },
     menu: MenuWords {
         check_updates: "Vyhledat aktualizace…",
         quit: |name: &str| format!("Ukončit {name}"),

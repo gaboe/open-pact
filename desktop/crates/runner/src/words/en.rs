@@ -2,8 +2,8 @@
 
 use super::{CONNECT_WAIT_MINUTES, Clause, Policy, Probe};
 use super::{
-    CheckWords, ChromeWords, EngineWords, FailingWords, FleetWords, IssueWords, LinkWords,
-    MenuWords, NoteWords, OpenStep, RemoveWords, ScheduleWords, ScreenWords, SetupWords,
+    CheckWords, ChromeWords, EngineWords, EntraWords, FailingWords, FleetWords, IssueWords,
+    LinkWords, MenuWords, NoteWords, OpenStep, RemoveWords, ScheduleWords, ScreenWords, SetupWords,
     StatusWords, ThemeWords, TimeWords, UpdateWords, Words,
 };
 use crate::lang::Lang;
@@ -11,6 +11,19 @@ use time::macros::format_description;
 
 pub const WORDS: Words = Words {
     lang: Lang::En,
+    entra: EntraWords {
+        on: |tenant: &str, auto_approve: bool| {
+            let approval = if auto_approve {
+                "devices approved automatically"
+            } else {
+                "devices wait for approval"
+            };
+            format!("Company sign-in: on · tenant {tenant}… · {approval}")
+        },
+        off: "Company sign-in: off",
+        unknown: "Company sign-in: unknown (gateway older than 0.10.1)",
+        copy_join_link: "Copy join link",
+    },
     menu: MenuWords {
         check_updates: "Check for Updates…",
         quit: |name: &str| format!("Quit {name}"),

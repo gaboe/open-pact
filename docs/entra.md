@@ -148,6 +148,8 @@ With `ENTRA_AUTO_APPROVE=true` (Helm `entra.autoApprove`), the gateway approves 
 
 Keep it off when IT must see each device before it gets access, or when your tenant has guest or contractor accounts that must not get access without a review. The sign-in proves who the person is. It does not prove that the device is the person's own or that the person should have access. The manifest checks still decide each claim.
 
+The admin app shows the state on its Devices screen. A line says whether the company sign-in is on, with the first 8 characters of the tenant and whether devices are approved automatically, and a button copies the join link. The admin app reads it from `status --json` (the `entra` field, see [docs/gateway.md](gateway.md)). The client secret is never shown.
+
 ## Check sign-ins
 
 - At Microsoft: Entra admin center > Monitoring & health > Sign-in logs. Filter Application = `open-pact gateway`. Check "User sign-ins (non-interactive)" too if you look for token requests.

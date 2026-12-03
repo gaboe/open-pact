@@ -53,6 +53,18 @@ pub struct Words {
     pub screen: ScreenWords,
     pub engine: EngineWords,
     pub schedule: ScheduleWords,
+    pub entra: EntraWords,
+}
+
+/// The company sign-in line of the administrator app's Devices screen.
+pub struct EntraWords {
+    /// The first argument is the first 8 characters of the tenant ID; the second is whether devices
+    /// are approved automatically.
+    pub on: fn(&str, bool) -> String,
+    pub off: &'static str,
+    /// The gateway is older than the field that reports the sign-in.
+    pub unknown: &'static str,
+    pub copy_join_link: &'static str,
 }
 
 /// How the words say the schedule sentence of a signed manifest.

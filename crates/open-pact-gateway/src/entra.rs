@@ -62,6 +62,26 @@ pub struct Entra {
     keys: tokio::sync::Mutex<Option<Jwks>>,
 }
 
+/// The sign-in as `status` reports it. It holds no secret: `client_secret` only says that one is set.
+#[derive(serde::Serialize)]
+pub struct Summary {
+    join_url: String,
+    tenant_id: String,
+    client_id: String,
+    auto_approve: bool,
+    client_secret: &'static str,
+}
+
+impl Summary {
+    /// The line of `status` without `--json`.
+    pub fn line(&self) -> String {
+        format!(
+            "entra on: tenant {}, auto approve {}, join {}",
+            self.tenant_id, self.auto_approve, self.join_url
+        )
+    }
+}
+
 struct Jwks {
     keys: Arc<HashMap<String, RsaKey>>,
     fetched: Instant,
@@ -386,6 +406,17 @@ impl Entra {
             self.tenant,
             self.auto_approve
         )
+    }
+
+    /// What `status` reports about the sign-in. The client secret never leaves this module.
+    pub fn summary(&self) -> Summary {
+        Summary {
+            join_url: format!("{}/join", self.public_base()),
+            tenant_id: self.tenant.clone(),
+            client_id: self.client_id.clone(),
+            auto_approve: self.auto_approve,
+            client_secret: "set",
+        }
     }
 
     /// The address of the gateway without a trailing slash, as the invitation holds it.
@@ -1210,6 +1241,23 @@ mod tests {
         ("ENTRA_CLIENT_SECRET", "fictional-client-secret"),
         ("PUBLIC_URL", "https://pact.example.com/"),
     ];
+
+    #[test]
+    fn the_status_summary_names_the_sign_in_and_never_the_secret() {
+        let entra = Entra::from_lookup(lookup(&CONFIG)).unwrap().unwrap();
+        let value = serde_json::to_value(entra.summary()).unwrap();
+        assert_eq!(
+            value,
+            serde_json::json!({
+                "join_url": "https://pact.example.com/join",
+                "tenant_id": TENANT,
+                "client_id": CLIENT_ID,
+                "auto_approve": false,
+                "client_secret": "set",
+            })
+        );
+        assert!(!value.to_string().contains("fictional-client-secret"));
+    }
 
     #[test]
     fn the_settings_make_the_feature_or_refuse() {

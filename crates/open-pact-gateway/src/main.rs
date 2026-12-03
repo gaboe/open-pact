@@ -2125,6 +2125,8 @@ struct StatusDocument {
     company_key_fingerprint: String,
     manifest_source: &'static str,
     manifest_version: Option<i64>,
+    /// The Microsoft Entra ID sign-in, or `null` when it is off.
+    entra: Option<entra::Summary>,
 }
 
 async fn status(
@@ -2132,10 +2134,12 @@ async fn status(
     kek: &SealingKey,
     manifest: &Manifest,
     auto_approve: bool,
+    entra: Option<entra::Summary>,
 ) -> anyhow::Result<StatusDocument> {
     let keys = Keys::load_or_create(db, kek).await?;
     let active = manifests::active(db).await?;
     Ok(StatusDocument {
+        entra,
         version: env!("CARGO_PKG_VERSION"),
         manifest_hash: active
             .as_ref()
@@ -2657,25 +2661,31 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
         Command::Status { json } => {
             let active = manifests::active(&db).await?;
             let manifest = select_manifest(active.as_ref(), &manifest_path())?.2;
+            let entra = entra::Entra::from_env()?.map(|sign_in| sign_in.summary());
             let document = status(
                 &db,
                 &SealingKey::kek_from_env()?,
                 &manifest,
                 env_flag("AUTO_APPROVE")?,
+                entra,
             )
             .await?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&document)?);
             } else {
                 println!(
-                    "version {}\nmanifest {}\ncompany key {}\nauto approve {}\ndevices: {} pending, {} approved, {} revoked",
+                    "version {}\nmanifest {}\ncompany key {}\nauto approve {}\ndevices: {} pending, {} approved, {} revoked\n{}",
                     document.version,
                     document.manifest_hash,
                     document.company_key_fingerprint,
                     document.auto_approve,
                     document.devices.pending,
                     document.devices.approved,
-                    document.devices.revoked
+                    document.devices.revoked,
+                    document
+                        .entra
+                        .as_ref()
+                        .map_or_else(|| "entra off".to_owned(), |sign_in| sign_in.line())
                 );
             }
             Ok(())
@@ -5986,7 +5996,9 @@ mod tests {
             body.to_string().contains("open-pact-client accept"),
             "{body}"
         );
-        let status = status(&db, &app.kek, &app.manifest, false).await.unwrap();
+        let status = status(&db, &app.kek, &app.manifest, false, None)
+            .await
+            .unwrap();
         assert_eq!(status.manifest_source, "database");
         assert_eq!(status.manifest_version, Some(1));
         assert_eq!(
@@ -8377,7 +8389,7 @@ grace = "1d"
                 .unwrap();
         }
 
-        let document = status(&db, &kek, &manifest, true).await.unwrap();
+        let document = status(&db, &kek, &manifest, true, None).await.unwrap();
 
         let keys = Keys::load_or_create(&db, &kek).await.unwrap();
         assert_eq!(
@@ -8390,6 +8402,7 @@ grace = "1d"
                 "auto_approve": true,
                 "devices": {"pending": 1, "approved": 2, "revoked": 0},
                 "company_key_fingerprint": PublicKey::from(&keys.manifest).fingerprint(),
+                "entra": null,
             })
         );
     }
@@ -8402,7 +8415,7 @@ grace = "1d"
         db.close().await;
         let manifest = Manifest::parse(DEMO.as_bytes()).unwrap();
 
-        let error = status(&db, &SealingKey::new(&TEST_KEK), &manifest, false)
+        let error = status(&db, &SealingKey::new(&TEST_KEK), &manifest, false, None)
             .await
             .err()
             .expect("a closed pool is an error");

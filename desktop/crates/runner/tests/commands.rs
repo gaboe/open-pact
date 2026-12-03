@@ -55,6 +55,43 @@ fn form(text: &str) -> Form {
     Form::parse(text).unwrap()
 }
 
+/// A `status --json` reply of a gateway. `entra` is the text of the key, with its comma, or empty.
+fn gateway_status(entra: &str) -> String {
+    format!(
+        r#"{{"version":"0.10.1","manifest_hash":"sha256:fictional","auto_approve":false,"devices":{{}},"company_key_fingerprint":"sha256:fictional"{entra}}}"#
+    )
+}
+
+#[test]
+fn a_gateway_status_without_the_entra_key_reads_as_unknown() {
+    let gateway: runner::admin::Gateway = serde_json::from_str(&gateway_status("")).unwrap();
+    assert_eq!(gateway.entra, runner::admin::EntraSignIn::Unknown);
+}
+
+#[test]
+fn a_gateway_status_with_the_sign_in_off_reads_as_off() {
+    let gateway: runner::admin::Gateway =
+        serde_json::from_str(&gateway_status(r#","entra":null"#)).unwrap();
+    assert_eq!(gateway.entra, runner::admin::EntraSignIn::Off);
+}
+
+#[test]
+fn a_gateway_status_with_the_sign_in_on_reads_its_fields_and_no_secret() {
+    let text = gateway_status(
+        r#","entra":{"join_url":"https://pact.example.com/join","tenant_id":"00000000-0000-4000-8000-000000000001","client_id":"00000000-0000-4000-8000-000000000002","auto_approve":true,"client_secret":"set"}"#,
+    );
+    let gateway: runner::admin::Gateway = serde_json::from_str(&text).unwrap();
+    assert_eq!(
+        gateway.entra,
+        runner::admin::EntraSignIn::On {
+            join_url: "https://pact.example.com/join".into(),
+            tenant_id: "00000000-0000-4000-8000-000000000001".into(),
+            client_id: "00000000-0000-4000-8000-000000000002".into(),
+            auto_approve: true,
+        }
+    );
+}
+
 #[test]
 fn durations_round_trip_exactly() {
     for text in ["24h", "1mo", "7d", "55m", "0d", "2w", "90m"] {
