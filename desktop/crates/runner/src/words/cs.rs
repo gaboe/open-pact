@@ -44,6 +44,7 @@ pub const WORDS: Words = Words {
         hide: "skrýt",
         copy: "Kopírovat",
         copied: "Zkopírováno",
+        copy_failed: "Kopírování selhalo",
         no_operations: "Zatím nic neproběhlo.",
         running: "probíhá…",
         exit_code: |code| format!("Kód ukončení {code}"),

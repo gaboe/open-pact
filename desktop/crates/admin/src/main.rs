@@ -20,7 +20,7 @@ use gpui_component::{
 };
 use gpui_kit_assets::IconName;
 use results::ResultsView;
-use runner::desktop::{StripCopy, show_copied, terminal_text};
+use runner::desktop::{CopyNote, StripCopy, copy_text};
 use runner::{
     Runner,
     admin::{
@@ -230,8 +230,8 @@ struct AppView {
     status: Option<String>,
     busy: bool,
     terminal: bool,
-    /// The Copy button of the Terminal strip says "Copied" for two seconds.
-    copied: bool,
+    /// What the Copy button of the Terminal strip says after a click.
+    copy_note: CopyNote,
     /// The width the user dragged the left menu to. It lives here, so page switches keep it.
     layout: Entity<ResizableState>,
     device_filter: String,
@@ -354,7 +354,7 @@ impl AppView {
             status: None,
             busy: false,
             terminal: false,
-            copied: false,
+            copy_note: CopyNote::default(),
             layout: cx.new(|_| ResizableState::default()),
             device_filter: "approved".into(),
             change_note: cx
@@ -1293,71 +1293,74 @@ impl Render for AppView {
                 main = main.child(banner(error.clone(), pal().bad, pal().bad_wash));
             }
         }
-        let mut root =
-            div()
-                .relative()
-                .size_full()
-                // Escape closes an open dialog first. With none, it closes the side panel of the
-                // Devices screen, wherever the focus is in the window.
-                .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                    if event.keystroke.key != "escape" || this.busy {
-                        return;
-                    }
-                    if this.dialog.is_some() {
-                        this.dialog = None;
-                    } else if this.screen == Screen::Devices && this.panel.is_some() {
-                        this.close_panel(cx);
-                    } else {
-                        return;
-                    }
+        let mut root = div()
+            .relative()
+            .size_full()
+            // Escape closes an open dialog first. With none, it closes the side panel of the
+            // Devices screen, wherever the focus is in the window.
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                if event.keystroke.key != "escape" || this.busy {
+                    return;
+                }
+                if this.dialog.is_some() {
+                    this.dialog = None;
+                } else if this.screen == Screen::Devices && this.panel.is_some() {
+                    this.close_panel(cx);
+                } else {
+                    return;
+                }
+                cx.notify();
+                cx.stop_propagation();
+            }))
+            .flex()
+            .flex_col()
+            .bg(rgb(pal().page))
+            .text_color(rgb(pal().ink))
+            .text_size(px(15.))
+            .children(update_banner(
+                &words::ADMIN,
+                &self.update,
+                cx.listener(|this, _, _, cx| {
+                    let runner = this.admin.runner.clone();
+                    start_update(&mut this.update, cx, runner, &words::ADMIN, |view| {
+                        &mut view.update
+                    });
+                }),
+            ))
+            .child(
+                div().flex().flex_1().min_h_0().child(
+                    h_resizable("admin-layout")
+                        .with_state(&self.layout)
+                        .child(
+                            resizable_panel()
+                                .size(SIDEBAR_WIDTH)
+                                .size_range(SIDEBAR_MIN..sidebar_max(window))
+                                .fixed()
+                                .child(sidebar),
+                        )
+                        .child(resizable_panel().child(main)),
+                ),
+            )
+            .child(terminal_drawer(
+                &words::ADMIN,
+                self.terminal,
+                &self.admin.runner,
+                StripCopy {
+                    note: self.copy_note.outcome(),
+                    on_copy: Box::new({
+                        let view = cx.weak_entity();
+                        move |text, _, cx| {
+                            let _ = view.update(cx, |this, cx| {
+                                copy_text(this, cx, text, |view| &mut view.copy_note)
+                            });
+                        }
+                    }),
+                },
+                cx.listener(|this, _, _, cx| {
+                    this.terminal = !this.terminal;
                     cx.notify();
-                    cx.stop_propagation();
-                }))
-                .flex()
-                .flex_col()
-                .bg(rgb(pal().page))
-                .text_color(rgb(pal().ink))
-                .text_size(px(15.))
-                .children(update_banner(
-                    &words::ADMIN,
-                    &self.update,
-                    cx.listener(|this, _, _, cx| {
-                        let runner = this.admin.runner.clone();
-                        start_update(&mut this.update, cx, runner, &words::ADMIN, |view| {
-                            &mut view.update
-                        });
-                    }),
-                ))
-                .child(
-                    div().flex().flex_1().min_h_0().child(
-                        h_resizable("admin-layout")
-                            .with_state(&self.layout)
-                            .child(
-                                resizable_panel()
-                                    .size(SIDEBAR_WIDTH)
-                                    .size_range(SIDEBAR_MIN..sidebar_max(window))
-                                    .fixed()
-                                    .child(sidebar),
-                            )
-                            .child(resizable_panel().child(main)),
-                    ),
-                )
-                .child(terminal_drawer(
-                    &words::ADMIN,
-                    self.terminal,
-                    &self.admin.runner,
-                    StripCopy {
-                        text: terminal_text(&words::ADMIN, &self.admin.runner),
-                        copied: self.copied,
-                        on_copy: Box::new(cx.listener(|this, _, _, cx| {
-                            show_copied(this, cx, |view| &mut view.copied)
-                        })),
-                    },
-                    cx.listener(|this, _, _, cx| {
-                        this.terminal = !this.terminal;
-                        cx.notify();
-                    }),
-                ));
+                }),
+            ));
         if let Some(request) = self.focus_request.take() {
             self.give_focus(request, window, cx);
         }
@@ -1680,16 +1683,119 @@ fn snapshot_check(name: &str, draft: &str) -> Vec<runner::admin::CheckError> {
 
 #[cfg(test)]
 mod tests {
+    use super::words;
     #[cfg(debug_assertions)]
     use super::{AppView, Overview, Panel, Screen};
     use super::{
         Device, DeviceKey, Listing, RefreshStep, can_save, device_state_label, in_tab,
         listed_device, refresh_step, standing_label,
     };
-    #[cfg(debug_assertions)]
     use gpui::TestAppContext;
+    use runner::Runner;
     #[cfg(debug_assertions)]
     use runner::admin::Settings;
+
+    /// The Terminal strip of the admin app alone, with one command in its log.
+    struct CopyProbe {
+        runner: Runner,
+        note: runner::desktop::CopyNote,
+    }
+
+    impl gpui::Render for CopyProbe {
+        fn render(
+            &mut self,
+            _: &mut gpui::Window,
+            cx: &mut gpui::Context<Self>,
+        ) -> impl gpui::IntoElement {
+            let view = cx.weak_entity();
+            runner::desktop::terminal_drawer(
+                &words::ADMIN,
+                true,
+                &self.runner,
+                runner::desktop::StripCopy {
+                    note: self.note.outcome(),
+                    on_copy: Box::new(move |text, _, cx| {
+                        let _ = view.update(cx, |this, cx| {
+                            runner::desktop::copy_text(this, cx, text, |view| &mut view.note)
+                        });
+                    }),
+                },
+                |_, _, _| {},
+            )
+        }
+    }
+
+    fn copy_probe(
+        cx: &mut TestAppContext,
+    ) -> (gpui::Entity<CopyProbe>, &mut gpui::VisualTestContext) {
+        let runner = Runner::default();
+        runner.note("Check the gateway", "The gateway did not answer.");
+        cx.add_window_view(|_, _| CopyProbe {
+            runner,
+            note: Default::default(),
+        })
+    }
+
+    #[gpui::test]
+    fn the_copy_button_is_reached_with_tab_and_pressed_with_enter(cx: &mut TestAppContext) {
+        use runner::desktop::CopyOutcome;
+        let (probe, cx) = copy_probe(cx);
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        // The Copy button is the only tab stop of the strip.
+        cx.update(|window, cx| window.focus_next(cx));
+        cx.simulate_keystrokes("enter");
+        cx.simulate_event(gpui::KeyUpEvent {
+            keystroke: gpui::Keystroke::parse("enter").unwrap(),
+        });
+        assert_eq!(
+            probe.read_with(cx, |view, _| view.note.outcome()),
+            Some(CopyOutcome::Copied)
+        );
+        let copied = cx.read_from_clipboard().and_then(|item| item.text());
+        assert_eq!(
+            copied.as_deref(),
+            Some("$ 'Check the gateway'\nThe gateway did not answer.\nExit 1")
+        );
+    }
+
+    #[gpui::test]
+    fn only_the_timer_of_the_last_copy_clears_the_copied_note(cx: &mut TestAppContext) {
+        use runner::desktop::{CopyOutcome, copy_text};
+        use std::time::Duration;
+        let (probe, cx) = copy_probe(cx);
+        let copy = |text: &str, cx: &mut gpui::VisualTestContext| {
+            probe.update(cx, |view, cx| {
+                copy_text(view, cx, text.to_owned(), |view| &mut view.note)
+            });
+        };
+        let outcome =
+            |cx: &mut gpui::VisualTestContext| probe.read_with(cx, |v, _| v.note.outcome());
+        copy("first", cx);
+        assert_eq!(outcome(cx), Some(CopyOutcome::Copied));
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|item| item.text()),
+            Some("first".to_owned())
+        );
+        cx.executor().advance_clock(Duration::from_millis(1800));
+        cx.run_until_parked();
+        copy("second", cx);
+        // The timer of the first copy ends here, 0.2 s after the second click.
+        cx.executor().advance_clock(Duration::from_millis(400));
+        cx.run_until_parked();
+        assert_eq!(
+            outcome(cx),
+            Some(CopyOutcome::Copied),
+            "the first timer must not clear it"
+        );
+        cx.executor().advance_clock(Duration::from_millis(1700));
+        cx.run_until_parked();
+        assert_eq!(outcome(cx), None, "the timer of the second copy clears it");
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|item| item.text()),
+            Some("second".to_owned())
+        );
+    }
 
     #[test]
     fn a_refresh_keeps_unread_input_and_says_when_the_gateway_changed() {

@@ -46,6 +46,7 @@ pub const WORDS: Words = Words {
         hide: "hide",
         copy: "Copy",
         copied: "Copied",
+        copy_failed: "Copy failed",
         no_operations: "Nothing has run yet.",
         running: "running…",
         exit_code: |code| format!("Exit {code}"),

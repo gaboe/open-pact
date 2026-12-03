@@ -11,6 +11,7 @@ pub static ADMIN: Words = Words {
         hide: "hide",
         copy: "Copy",
         copied: "Copied",
+        copy_failed: "Copy failed",
         no_operations: "No commands yet.",
         running: "running…",
         exit_code: |code| format!("Exit {code}"),

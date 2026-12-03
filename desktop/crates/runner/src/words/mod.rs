@@ -116,6 +116,8 @@ pub struct ChromeWords {
     /// The button that copies the text of the Terminal strip, and its note after a copy.
     pub copy: &'static str,
     pub copied: &'static str,
+    /// ...when the clipboard does not hold the text after the copy.
+    pub copy_failed: &'static str,
     pub no_operations: &'static str,
     pub running: &'static str,
     /// The last line of a command in the Terminal: its exit code.
@@ -1581,6 +1583,7 @@ mod tests {
             (EN.chrome.hide, CS.chrome.hide),
             (EN.chrome.copy, CS.chrome.copy),
             (EN.chrome.copied, CS.chrome.copied),
+            (EN.chrome.copy_failed, CS.chrome.copy_failed),
             (EN.chrome.no_operations, CS.chrome.no_operations),
             (EN.chrome.running, CS.chrome.running),
             (EN.chrome.exit_killed, CS.chrome.exit_killed),

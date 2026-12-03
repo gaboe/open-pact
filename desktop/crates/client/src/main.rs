@@ -13,7 +13,7 @@ use open_pact_client::{
     StepState, UninstallPlan, WAITING_FOR_JOB, status::Report,
 };
 use open_pact_core::{DeviceStatus, Manifest, Schedule};
-use runner::desktop::{StripCopy, operations_text, show_copied};
+use runner::desktop::{CopyNote, Details, StripCopy, copy_text};
 use runner::{
     Runner,
     client::{self, RemovalNote},
@@ -739,8 +739,8 @@ struct AppView {
     operation: u64,
     error: Option<Notice>,
     terminal: bool,
-    /// The Copy button of the Terminal strip says "Copied" for two seconds.
-    copied: bool,
+    /// What the Copy button of the Terminal strip says after a click.
+    copy_note: CopyNote,
     all_controls: bool,
     last_check: Option<ClaimReport>,
     /// Operation::Check runs now. Only its button shows the loading state.
@@ -855,7 +855,7 @@ impl AppView {
             operation: 0,
             error: None,
             terminal: false,
-            copied: false,
+            copy_note: CopyNote::default(),
             all_controls: false,
             last_check: None,
             running_check: false,
@@ -2905,15 +2905,17 @@ impl Render for AppView {
             .child(terminal_drawer_with(
                 w,
                 self.terminal,
-                || operations(w, &self.engine.log, &self.runner),
+                || Details::operations(w, &self.engine.log, &self.runner),
                 StripCopy {
-                    text: operations_text(w, &self.engine.log, &self.runner),
-                    copied: self.copied,
-                    on_copy: Box::new(
-                        cx.listener(|this, _, _, cx| {
-                            show_copied(this, cx, |view| &mut view.copied)
-                        }),
-                    ),
+                    note: self.copy_note.outcome(),
+                    on_copy: Box::new({
+                        let view = cx.weak_entity();
+                        move |text, _, cx| {
+                            let _ = view.update(cx, |this, cx| {
+                                copy_text(this, cx, text, |view| &mut view.copy_note)
+                            });
+                        }
+                    }),
                 },
                 cx.listener(|this, _, _, cx| {
                     this.terminal = !this.terminal;

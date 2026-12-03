@@ -685,113 +685,209 @@ pub fn nav_item_with_icon(
         .child(text)
 }
 
-pub fn terminal(w: &Words, runner: &crate::Runner) -> Div {
-    let logs = runner.logs();
-    let mut panel = div()
-        .flex()
-        .flex_col()
-        .gap_1()
-        .text_size(px(12.5))
-        .font_family(mono())
-        .text_color(rgb(pal().term_ink));
-    if logs.is_empty() {
-        panel = panel.child(
-            div()
-                .text_color(rgb(pal().term_dim))
-                .child(w.chrome.no_operations),
-        );
+/// One block of the Terminal strip: what the drawer draws as one element, and what Copy copies as
+/// the same text. The words are already in the shown language.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Block {
+    /// A dim line, such as "Nothing has run yet.".
+    Note(String),
+    /// An operation of the client app: its time, its name and its result.
+    #[cfg(feature = "client")]
+    Operation {
+        at: String,
+        name: String,
+        outcome: String,
+        failed: bool,
+    },
+    /// A blank line between the operations and the commands.
+    #[cfg(feature = "client")]
+    Gap,
+    Stdin(String),
+    Command(String),
+    Stdout(String),
+    Stderr(String),
+    Exit(String),
+}
+
+impl Block {
+    fn text(&self) -> String {
+        match self {
+            Block::Note(text)
+            | Block::Stdin(text)
+            | Block::Stdout(text)
+            | Block::Stderr(text)
+            | Block::Exit(text) => text.clone(),
+            #[cfg(feature = "client")]
+            Block::Operation {
+                at, name, outcome, ..
+            } => format!("{at} {name}\n{outcome}"),
+            #[cfg(feature = "client")]
+            Block::Gap => String::new(),
+            Block::Command(command) => format!("$ {command}"),
+        }
     }
+
+    fn draw(&self) -> Div {
+        match self {
+            Block::Note(text) => div().text_color(rgb(pal().term_dim)).child(text.clone()),
+            #[cfg(feature = "client")]
+            Block::Operation {
+                at,
+                name,
+                outcome,
+                failed,
+            } => div()
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .flex()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex_none()
+                                .text_color(rgb(pal().term_dim))
+                                .child(at.clone()),
+                        )
+                        .child(
+                            div()
+                                .min_w_0()
+                                .text_color(rgb(pal().term_prompt))
+                                .child(name.clone()),
+                        ),
+                )
+                .child(
+                    div()
+                        .pl_6()
+                        .text_color(rgb(if *failed {
+                            pal().term_amber
+                        } else {
+                            pal().term_dim
+                        }))
+                        .child(outcome.clone()),
+                ),
+            #[cfg(feature = "client")]
+            Block::Gap => div().h(px(8.)),
+            Block::Stdin(text) | Block::Stdout(text) | Block::Exit(text) => {
+                div().text_color(rgb(pal().term_dim)).child(text.clone())
+            }
+            Block::Command(command) => div()
+                .flex()
+                .gap_2()
+                .child(div().text_color(rgb(pal().term_prompt)).child("$"))
+                .child(command.clone()),
+            Block::Stderr(text) => div().text_color(rgb(pal().term_amber)).child(text.clone()),
+        }
+    }
+}
+
+/// What the Terminal strip shows, read once. The drawer draws its blocks and Copy copies their
+/// text, so the two cannot differ.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Details(Vec<Block>);
+
+impl Details {
+    /// The commands that the runner ran, newest last. The note says so when there are none.
+    pub fn terminal(w: &Words, runner: &crate::Runner) -> Self {
+        let logs = runner.logs();
+        let mut blocks = Vec::new();
+        if logs.is_empty() {
+            blocks.push(Block::Note(w.chrome.no_operations.to_owned()));
+        }
+        command_blocks(w, &logs, &mut blocks);
+        Self(blocks)
+    }
+
+    /// What the client app asked its library to do: one block per operation with its time and
+    /// result. The commands that the app still runs as processes (the update check, the removal
+    /// of another copy) follow, because they leave evidence too.
+    #[cfg(feature = "client")]
+    pub fn operations(
+        w: &Words,
+        log: &crate::engine::OperationLog,
+        runner: &crate::Runner,
+    ) -> Self {
+        let entries = log.entries();
+        let logs = runner.logs();
+        let mut blocks = Vec::new();
+        if entries.is_empty() {
+            blocks.push(Block::Note(w.chrome.no_operations.to_owned()));
+        }
+        for entry in entries {
+            // A result is worded when it is shown, so that a language switch changes it.
+            let (failed, outcome) = match &entry.result {
+                None => (false, w.chrome.running.to_owned()),
+                Some(Ok(said)) => (false, said.text(w).to_owned()),
+                Some(Err(text)) => (
+                    true,
+                    format!(
+                        "{} {}",
+                        w.chrome.failed,
+                        crate::words::library_text(w, text)
+                    ),
+                ),
+            };
+            blocks.push(Block::Operation {
+                at: entry.at,
+                name: crate::words::translate(w.chrome.operations, &entry.operation).to_owned(),
+                outcome,
+                failed,
+            });
+        }
+        if !logs.is_empty() {
+            blocks.push(Block::Gap);
+        }
+        command_blocks(w, &logs, &mut blocks);
+        Self(blocks)
+    }
+
+    /// The text of every drawn block, one block after the other. Copy copies this.
+    pub fn text(&self) -> String {
+        self.0
+            .iter()
+            .map(Block::text)
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// Whether the strip shows more than its note that nothing has run.
+    fn has_content(&self) -> bool {
+        self.0.iter().any(|block| !matches!(block, Block::Note(_)))
+    }
+
+    fn panel(&self) -> Div {
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .text_size(px(12.5))
+            .font_family(mono())
+            .text_color(rgb(pal().term_ink))
+            .children(self.0.iter().map(Block::draw))
+    }
+}
+
+/// The blocks of each command: its input, the command, its output, its error text and its last
+/// line. A block with no text is not drawn and not copied. A command's output stays as the
+/// command wrote it, with its trailing newlines.
+fn command_blocks(w: &Words, logs: &[crate::CommandLog], blocks: &mut Vec<Block>) {
     for log in logs {
         if let Some(input) = &log.stdin {
-            panel = panel.child(
-                div()
-                    .text_color(rgb(pal().term_dim))
-                    .child(format!("stdin\n{input}")),
-            );
+            blocks.push(Block::Stdin(format!("stdin\n{input}")));
         }
-        panel = panel
-            .child(
-                div()
-                    .flex()
-                    .gap_2()
-                    .child(div().text_color(rgb(pal().term_prompt)).child("$"))
-                    .child(log.display()),
-            )
-            .child(
-                div()
-                    .text_color(rgb(pal().term_dim))
-                    .child(log.stdout.clone()),
-            )
+        blocks.push(Block::Command(log.display()));
+        if !log.stdout.is_empty() {
+            blocks.push(Block::Stdout(log.stdout.clone()));
+        }
+        if !log.stderr.is_empty() {
             // The text that the runner itself made (a timeout, a missing command) is English, and
             // the words of the shown language say it.
-            .child(
-                div()
-                    .text_color(rgb(pal().term_amber))
-                    .child(crate::words::library_text(w, &log.stderr)),
-            )
-            .child(
-                div()
-                    .text_color(rgb(pal().term_dim))
-                    .child(exit_line(w, &log)),
-            );
-    }
-    panel
-}
-
-/// The text of the Terminal panel, line for line as `terminal` shows it. The copy button copies it.
-pub fn terminal_text(w: &Words, runner: &crate::Runner) -> String {
-    let mut lines: Vec<String> = Vec::new();
-    for log in runner.logs() {
-        if let Some(input) = &log.stdin {
-            lines.push(format!("stdin\n{input}"));
+            blocks.push(Block::Stderr(crate::words::library_text(w, &log.stderr)));
         }
-        lines.push(format!("$ {}", log.display()));
-        push_nonempty(&mut lines, log.stdout.trim_end_matches('\n'));
-        if !log.stderr.is_empty() {
-            lines.push(crate::words::library_text(w, &log.stderr));
+        let exit = exit_line(w, log);
+        if !exit.is_empty() {
+            blocks.push(Block::Exit(exit));
         }
-        push_nonempty(&mut lines, &exit_line(w, &log));
-    }
-    lines.join("\n")
-}
-
-fn push_nonempty(lines: &mut Vec<String>, text: &str) {
-    if !text.is_empty() {
-        lines.push(text.to_owned());
-    }
-}
-
-/// The text of the Operations panel, line for line as `operations` shows it, and of the Terminal
-/// below it when the runner has run something.
-#[cfg(feature = "client")]
-pub fn operations_text(
-    w: &Words,
-    log: &crate::engine::OperationLog,
-    runner: &crate::Runner,
-) -> String {
-    let mut lines: Vec<String> = Vec::new();
-    for entry in log.entries() {
-        lines.push(format!(
-            "{} {}",
-            entry.at,
-            crate::words::translate(w.chrome.operations, &entry.operation)
-        ));
-        lines.push(match &entry.result {
-            None => w.chrome.running.to_owned(),
-            Some(Ok(said)) => said.text(w).to_owned(),
-            Some(Err(text)) => format!(
-                "{} {}",
-                w.chrome.failed,
-                crate::words::library_text(w, text)
-            ),
-        });
-    }
-    let operations = lines.join("\n");
-    let terminal = terminal_text(w, runner);
-    match (operations.is_empty(), terminal.is_empty()) {
-        (_, true) => operations,
-        (true, false) => terminal,
-        (false, false) => format!("{operations}\n\n{terminal}"),
     }
 }
 
@@ -810,68 +906,6 @@ fn exit_line(w: &Words, log: &crate::CommandLog) -> String {
     }
 }
 
-/// What the client app asked its library to do: one line per operation with its time and result.
-/// The commands that the app still runs as processes (the update check, the removal of another
-/// copy) follow, because they leave evidence too.
-#[cfg(feature = "client")]
-pub fn operations(w: &Words, log: &crate::engine::OperationLog, runner: &crate::Runner) -> Div {
-    let entries = log.entries();
-    let mut panel = div()
-        .flex()
-        .flex_col()
-        .gap_1()
-        .text_size(px(12.5))
-        .font_family(mono())
-        .text_color(rgb(pal().term_ink));
-    if entries.is_empty() {
-        panel = panel.child(
-            div()
-                .text_color(rgb(pal().term_dim))
-                .child(w.chrome.no_operations),
-        );
-    }
-    for entry in entries {
-        // A result is worded when it is shown, so that a language switch changes it.
-        let (color, text) = match &entry.result {
-            None => (pal().term_dim, w.chrome.running.to_owned()),
-            Some(Ok(said)) => (pal().term_dim, said.text(w).to_owned()),
-            Some(Err(text)) => (
-                pal().term_amber,
-                format!(
-                    "{} {}",
-                    w.chrome.failed,
-                    crate::words::library_text(w, text)
-                ),
-            ),
-        };
-        panel = panel.child(
-            div()
-                .flex()
-                .flex_col()
-                .child(
-                    div()
-                        .flex()
-                        .gap_2()
-                        .child(
-                            div()
-                                .flex_none()
-                                .text_color(rgb(pal().term_dim))
-                                .child(entry.at),
-                        )
-                        .child(div().min_w_0().text_color(rgb(pal().term_prompt)).child(
-                            crate::words::translate(w.chrome.operations, &entry.operation),
-                        )),
-                )
-                .child(div().pl_6().text_color(rgb(color)).child(text)),
-        );
-    }
-    if runner.logs().is_empty() {
-        panel
-    } else {
-        panel.child(div().h(px(8.))).child(terminal(w, runner))
-    }
-}
-
 /// A quiet dark strip at the bottom of the window. Its header opens and closes the command log.
 pub fn terminal_drawer(
     w: &Words,
@@ -880,68 +914,119 @@ pub fn terminal_drawer(
     copy: StripCopy,
     toggle: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Div {
-    terminal_drawer_with(w, open, || terminal(w, runner), copy, toggle)
+    terminal_drawer_with(w, open, || Details::terminal(w, runner), copy, toggle)
 }
 
-/// The Copy button of a Terminal strip. `text` is what a click copies, `copied` shows its note,
-/// and `on_copy` runs after the copy so that the view can call `show_copied`.
+/// The Copy button of a Terminal strip. `note` is what the button says after a click, and
+/// `on_copy` gets the text of the drawn blocks, so that the view can call `copy_text` with it.
 pub struct StripCopy {
-    pub text: String,
-    pub copied: bool,
+    pub note: Option<CopyOutcome>,
     pub on_copy: OnCopy,
 }
 
-/// What the Copy button calls after it copied the text.
-pub type OnCopy = Box<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
+/// What the Copy button calls with the text that it shows.
+pub type OnCopy = Box<dyn Fn(String, &mut Window, &mut App)>;
 
-/// How long the Copy button says "Copied" after a copy.
+/// How a copy ended: the clipboard holds the text, or it does not.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CopyOutcome {
+    Copied,
+    Failed,
+}
+
+/// The note of a Copy button, which a view keeps. Each copy gets a number, so that only the timer
+/// of the last copy clears the note.
+#[derive(Debug, Default)]
+pub struct CopyNote {
+    outcome: Option<CopyOutcome>,
+    copies: u64,
+}
+
+impl CopyNote {
+    pub fn outcome(&self) -> Option<CopyOutcome> {
+        self.outcome
+    }
+}
+
+/// How long the Copy button keeps its note after a copy.
 const COPIED_FOR: Duration = Duration::from_secs(2);
 
-/// Sets the "Copied" note of a view, which `note` gives, and clears it after two seconds.
-pub fn show_copied<V: 'static>(view: &mut V, cx: &mut Context<V>, note: fn(&mut V) -> &mut bool) {
-    *note(view) = true;
+/// Puts `text` on the clipboard and reads it back. The note of the view, which `field` gives, says
+/// "Copied" only when the clipboard holds the text, and goes after two seconds, unless another
+/// copy came first.
+pub fn copy_text<V: 'static>(
+    view: &mut V,
+    cx: &mut Context<V>,
+    text: String,
+    field: fn(&mut V) -> &mut CopyNote,
+) {
+    // The clipboard of Windows ends a text at a NUL, so GPUI writes a space there.
+    let text = text.replace('\0', " ");
+    cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+    let kept = cx
+        .read_from_clipboard()
+        .and_then(|item| item.text())
+        .is_some_and(|held| held == text);
+    let note = field(view);
+    note.copies += 1;
+    let copy = note.copies;
+    note.outcome = Some(if kept {
+        CopyOutcome::Copied
+    } else {
+        CopyOutcome::Failed
+    });
     cx.notify();
     cx.spawn(async move |this, cx| {
         cx.background_executor().timer(COPIED_FOR).await;
         let _ = this.update(cx, |view, cx| {
-            *note(view) = false;
-            cx.notify();
+            let note = field(view);
+            if note.copies == copy {
+                note.outcome = None;
+                cx.notify();
+            }
         });
     })
     .detach();
 }
 
-/// The same strip around any panel. The Copy button shows only while the strip is open and the
-/// panel has text; its click does not toggle the strip.
+/// The same strip around any details. `details` runs only when the strip is open, once, and the
+/// panel and the Copy button both come from what it read. The Copy button shows only when there
+/// is more than the note that nothing has run; its click does not toggle the strip. It is a tab
+/// stop, and Enter or Space presses it.
 pub fn terminal_drawer_with(
     w: &Words,
     open: bool,
-    panel: impl FnOnce() -> Div,
+    details: impl FnOnce() -> Details,
     copy: StripCopy,
     toggle: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Div {
-    let StripCopy {
-        text,
-        copied,
-        on_copy,
-    } = copy;
-    let copy_button = (open && !text.is_empty()).then(|| {
-        div()
-            .id("terminal-copy")
-            .px_2()
-            .rounded(px(4.))
-            .hover(|hover| hover.bg(rgb(pal().term_border)))
-            .child(if copied {
-                w.chrome.copied
-            } else {
-                w.chrome.copy
-            })
-            .on_click(move |event, window, cx| {
-                cx.stop_propagation();
-                cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
-                on_copy(event, window, cx);
-            })
-    });
+    let details = open.then(details);
+    let StripCopy { note, on_copy } = copy;
+    let copy_button = details
+        .as_ref()
+        .filter(|details| details.has_content())
+        .map(|details| {
+            let text = details.text();
+            div()
+                .id("terminal-copy")
+                .tab_index(0)
+                .px_2()
+                .rounded(px(4.))
+                .border_1()
+                .border_color(rgba(pal().transparent))
+                .hover(|hover| hover.bg(rgb(pal().term_border)))
+                // Tab shows the focus as a ring in the accent colour.
+                .focus_visible(|button| button.border_color(rgb(pal().blue)))
+                .child(match note {
+                    None => w.chrome.copy,
+                    Some(CopyOutcome::Copied) => w.chrome.copied,
+                    Some(CopyOutcome::Failed) => w.chrome.copy_failed,
+                })
+                .on_click(move |_, window, cx| {
+                    cx.stop_propagation();
+                    on_copy(text.clone(), window, cx);
+                })
+        });
     div()
         .flex()
         .flex_col()
@@ -970,7 +1055,7 @@ pub fn terminal_drawer_with(
                         .child(if open { w.chrome.hide } else { w.chrome.show }),
                 ),
         )
-        .when(open, |drawer| {
+        .when_some(details, |drawer, details| {
             drawer.child(
                 div()
                     .id("terminal-log")
@@ -978,7 +1063,7 @@ pub fn terminal_drawer_with(
                     .overflow_y_scroll()
                     .px_4()
                     .pb_3()
-                    .child(panel()),
+                    .child(details.panel()),
             )
         })
 }
@@ -2118,7 +2203,7 @@ mod tests {
 
 #[cfg(test)]
 mod copy_text_tests {
-    use super::terminal_text;
+    use super::{Block, Details};
     use crate::words::{CS, EN};
     use crate::{CommandLog, End, Runner};
 
@@ -2144,12 +2229,12 @@ mod copy_text_tests {
     fn terminal_text_has_the_command_its_output_and_its_exit_code() {
         let runner = runner_with(vec![finished()]);
         assert_eq!(
-            terminal_text(&EN, &runner),
-            "$ tool --x\na\nb\nboom\nExit 2"
+            Details::terminal(&EN, &runner).text(),
+            "$ tool --x\na\nb\n\nboom\nExit 2"
         );
         assert_eq!(
-            terminal_text(&CS, &runner),
-            "$ tool --x\na\nb\nboom\nKód ukončení 2"
+            Details::terminal(&CS, &runner).text(),
+            "$ tool --x\na\nb\n\nboom\nKód ukončení 2"
         );
     }
 
@@ -2160,28 +2245,91 @@ mod copy_text_tests {
             end: End::Running,
             ..Default::default()
         };
-        assert_eq!(terminal_text(&EN, &runner_with(vec![running])), "$ tool");
+        let details = Details::terminal(&EN, &runner_with(vec![running]));
+        assert_eq!(details.0, vec![Block::Command("tool".to_owned())]);
+        assert_eq!(details.text(), "$ tool");
     }
 
     #[test]
-    fn terminal_text_of_an_empty_log_is_empty() {
-        assert_eq!(terminal_text(&EN, &runner_with(vec![])), "");
+    fn an_empty_terminal_shows_its_note_and_has_nothing_to_copy() {
+        let details = Details::terminal(&EN, &runner_with(vec![]));
+        assert_eq!(
+            details.0,
+            vec![Block::Note(EN.chrome.no_operations.to_owned())]
+        );
+        assert_eq!(details.text(), EN.chrome.no_operations);
+        assert!(!details.has_content());
+    }
+
+    #[test]
+    fn the_output_of_a_command_is_drawn_and_copied_as_the_command_wrote_it() {
+        let log = CommandLog {
+            program: "tool".to_owned(),
+            stdout: "a\n\n".to_owned(),
+            exit: Some(0),
+            end: End::Ended,
+            ..Default::default()
+        };
+        let details = Details::terminal(&EN, &runner_with(vec![log]));
+        assert_eq!(
+            details.0,
+            vec![
+                Block::Command("tool".to_owned()),
+                Block::Stdout("a\n\n".to_owned()),
+                Block::Exit("Exit 0".to_owned()),
+            ]
+        );
+        assert_eq!(details.text(), "$ tool\na\n\n\nExit 0");
     }
 
     #[cfg(feature = "client")]
     #[test]
     fn operations_text_has_each_operation_with_its_result_and_the_terminal_below() {
         let log = crate::engine::OperationLog::default();
-        assert_eq!(super::operations_text(&EN, &log, &runner_with(vec![])), "");
+        let empty = Details::operations(&EN, &log, &runner_with(vec![]));
+        assert_eq!(empty.text(), EN.chrome.no_operations);
+        assert!(!empty.has_content());
         log.record("Check the copy", Ok::<String, String>("done".to_owned()));
         let at = log.entries()[0].at.clone();
         assert_eq!(
-            super::operations_text(&EN, &log, &runner_with(vec![])),
+            Details::operations(&EN, &log, &runner_with(vec![])).text(),
             format!("{at} Check the copy\ndone")
         );
         assert_eq!(
-            super::operations_text(&EN, &log, &runner_with(vec![finished()])),
-            format!("{at} Check the copy\ndone\n\n$ tool --x\na\nb\nboom\nExit 2")
+            Details::operations(&EN, &log, &runner_with(vec![finished()])).text(),
+            format!("{at} Check the copy\ndone\n\n$ tool --x\na\nb\n\nboom\nExit 2")
+        );
+    }
+
+    #[cfg(feature = "client")]
+    #[test]
+    fn operations_text_shows_its_note_above_the_commands_when_no_operation_ran() {
+        let log = crate::engine::OperationLog::default();
+        let details = Details::operations(&EN, &log, &runner_with(vec![finished()]));
+        assert_eq!(
+            details.0,
+            vec![
+                Block::Note(EN.chrome.no_operations.to_owned()),
+                Block::Gap,
+                Block::Command("tool --x".to_owned()),
+                Block::Stdout("a\nb\n".to_owned()),
+                Block::Stderr("boom".to_owned()),
+                Block::Exit("Exit 2".to_owned()),
+            ]
+        );
+        assert_eq!(
+            details.text(),
+            format!(
+                "{}\n\n$ tool --x\na\nb\n\nboom\nExit 2",
+                EN.chrome.no_operations
+            )
+        );
+        assert!(details.has_content());
+        let czech = Details::operations(&CS, &log, &runner_with(vec![finished()]));
+        assert!(
+            czech.text().starts_with(CS.chrome.no_operations),
+            "{}",
+            czech.text()
         );
     }
 
@@ -2195,10 +2343,10 @@ mod copy_text_tests {
             Err::<String, String>("timed out".to_owned()),
         );
         let runner = runner_with(vec![]);
-        let english = super::operations_text(&EN, &log, &runner);
+        let english = Details::operations(&EN, &log, &runner).text();
         assert!(english.contains("\nrunning…"), "{english}");
         assert!(english.contains("failed: timed out"), "{english}");
-        let czech = super::operations_text(&CS, &log, &runner);
+        let czech = Details::operations(&CS, &log, &runner).text();
         assert!(czech.contains("\nprobíhá…"), "{czech}");
         assert!(czech.contains("selhalo:"), "{czech}");
     }
