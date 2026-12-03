@@ -270,6 +270,52 @@ pub fn antimalware_signature_age_days() -> ControlValue {
     parse_signature_age(&history, version.trim(), OffsetDateTime::now_utc())
 }
 
+const SOFTWAREUPDATE: &str = "/usr/sbin/softwareupdate";
+const SOFTWAREUPDATE_TIMEOUT: Duration = Duration::from_secs(120);
+const NO_NEW_SOFTWARE: &str = "No new software available.";
+
+/// Version 2 counts how far the Mac is behind Apple's catalog, not how old its install is. It is 0
+/// when the catalog has no XProtect update for this Mac, and the version 1 value otherwise.
+pub fn antimalware_signature_age_days_v2() -> ControlValue {
+    let installed = antimalware_signature_age_days();
+    let listing = super::exec::run_status_with_timeout(
+        SOFTWAREUPDATE,
+        &["--list", "--include-config-data"],
+        SOFTWAREUPDATE_TIMEOUT,
+    );
+    behind_apple(
+        listing.as_ref().map(|ran| (ran.success, ran.text.as_str())),
+        installed,
+    )
+}
+
+/// The result of version 2. \`listing\` is the exit status and output of \`softwareupdate --list\`, or
+/// None when the run did not finish. \`installed\` is the version 1 value.
+fn behind_apple(listing: Option<(bool, &str)>, installed: ControlValue) -> ControlValue {
+    if !matches!(installed, ControlValue::Integer(_)) {
+        return "unknown".into();
+    }
+    let Some((true, output)) = listing else {
+        return installed;
+    };
+    let labels: Vec<&str> = output
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("* Label:"))
+        .map(str::trim)
+        .collect();
+    if labels
+        .iter()
+        .any(|label| label.to_ascii_lowercase().starts_with("xprotect"))
+    {
+        return installed;
+    }
+    if output.contains(NO_NEW_SOFTWARE) || !labels.is_empty() {
+        ControlValue::Integer(0)
+    } else {
+        installed
+    }
+}
+
 fn parse_signature_age(
     history: &str,
     installed_version: &str,
@@ -649,6 +695,77 @@ mod tests {
     }
 
     use super::*;
+    #[test]
+    fn behind_apple_is_zero_only_when_the_catalog_has_no_pending_xprotect_update() {
+        let nothing =
+            "Software Update Tool\n\nFinding available software\nNo new software available.\n";
+        let other_update = "Software Update Tool\n\nFinding available software\nSoftware Update found the following new or updated software:\n* Label: macOSSonomaUpdate-14.6\n\tTitle: macOS Sonoma 14.6, Version: 14.6, Size: 1234MiB, Recommended: YES, \n";
+        let xprotect = "Software Update Tool\n\nFinding available software\nSoftware Update found the following new or updated software:\n* Label: XProtectPlistConfigData_10_15-5378\n\tTitle: XProtectPlistConfigData, Version: 5378, Size: 1234KiB, Recommended: YES, \n";
+        let lower_xprotect = "* Label: xprotectplistconfigdata_10_15-5378\n";
+        let installed = ControlValue::Integer(11);
+        assert_eq!(
+            behind_apple(Some((true, nothing)), installed.clone()),
+            ControlValue::Integer(0)
+        );
+        assert_eq!(
+            behind_apple(Some((true, other_update)), installed.clone()),
+            ControlValue::Integer(0)
+        );
+        assert_eq!(
+            behind_apple(Some((true, xprotect)), installed.clone()),
+            ControlValue::Integer(11)
+        );
+        assert_eq!(
+            behind_apple(Some((true, lower_xprotect)), installed),
+            ControlValue::Integer(11)
+        );
+    }
+
+    #[test]
+    fn behind_apple_keeps_the_version_one_value_when_the_query_fails() {
+        let nothing =
+            "Software Update Tool\n\nFinding available software\nNo new software available.\n";
+        let garbage = "Software Update Tool\n\nFinding available software\nError: the catalog is unavailable\n";
+        let installed = ControlValue::Integer(11);
+        assert_eq!(
+            behind_apple(Some((false, nothing)), installed.clone()),
+            ControlValue::Integer(11)
+        );
+        assert_eq!(
+            behind_apple(None, installed.clone()),
+            ControlValue::Integer(11)
+        );
+        assert_eq!(
+            behind_apple(Some((true, garbage)), installed.clone()),
+            ControlValue::Integer(11)
+        );
+        assert_eq!(
+            behind_apple(Some((true, "")), installed),
+            ControlValue::Integer(11)
+        );
+    }
+
+    #[test]
+    fn behind_apple_is_unknown_whenever_the_installed_age_is_unknown() {
+        let nothing =
+            "Software Update Tool\n\nFinding available software\nNo new software available.\n";
+        let xprotect = "* Label: XProtectPlistConfigData_10_15-5378\n";
+        let unknown = ControlValue::Text("unknown".into());
+        assert_eq!(
+            behind_apple(Some((true, nothing)), unknown.clone()),
+            unknown
+        );
+        assert_eq!(
+            behind_apple(Some((true, xprotect)), unknown.clone()),
+            unknown
+        );
+        assert_eq!(behind_apple(None, unknown.clone()), unknown);
+        assert_eq!(
+            behind_apple(Some((false, nothing)), unknown.clone()),
+            unknown
+        );
+    }
+
     #[test]
     fn filevault_preboot() {
         assert_eq!(parse_preboot("FileVault is On.\n"), "user_secret");

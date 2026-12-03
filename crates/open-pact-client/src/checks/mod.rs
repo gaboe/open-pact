@@ -155,7 +155,10 @@ const MACOS: Registry = &[
     ("preboot_auth", ignore_input!(macos_v3::preboot_auth)),
     (
         "antimalware_signature_age_days",
-        ignore_input!(macos_v3::antimalware_signature_age_days),
+        |input| match check_version(input, "antimalware_signature_age_days") {
+            2 => macos_v3::antimalware_signature_age_days_v2(),
+            _ => macos_v3::antimalware_signature_age_days(),
+        },
     ),
     (
         "antimalware_full_scan_age_days",

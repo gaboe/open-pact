@@ -742,7 +742,7 @@ const INTEGER_MAX: &str = "{ integer = { min = 0, max = 2147483647 } }";
 /// minutes that fits an i32.
 const LOCK_MINUTES: &str = r#"{ integer = { min = 0, max = 2147483647 }, values = ["none"] }"#;
 
-pub const BUILTINS: [Builtin; 30] = [
+pub const BUILTINS: [Builtin; 31] = [
     Builtin {
         id: "disk_encryption",
         version: 1,
@@ -869,6 +869,17 @@ pub const BUILTINS: [Builtin; 30] = [
         version: 1,
         name: "Antimalware signatures",
         line: "How old the antimalware signatures are",
+        scope: "",
+        output: INTEGER_3650,
+        max: true,
+        noun: "signature age",
+        group: Group::MalwareAndNetwork,
+    },
+    Builtin {
+        id: "antimalware_signature_age_days",
+        version: 2,
+        name: "Antimalware signatures",
+        line: "How old the antimalware signatures are; on macOS 0 when no XProtect update is waiting",
         scope: "",
         output: INTEGER_3650,
         max: true,
