@@ -386,9 +386,14 @@ enum Outcome {
     RecheckFailed(Option<Notice>, String, Option<Reading>),
     /// The preview, and whether agreeing turns automatic sending on (false when unknown).
     Changes(AcceptPreview, bool),
-    /// The accept signed and moved the device. The text is the warning that it printed when
-    /// automatic sending did not turn on (the failure and the command to retry).
-    Accepted(Report, Option<String>),
+    /// The accept signed and moved the device, and the check ran at once. `warning`: automatic
+    /// sending did not turn on (the failure and the command to retry). `check`: the claim of the
+    /// check, or why the check failed.
+    Accepted {
+        status: Report,
+        warning: Option<String>,
+        check: Result<ClaimReport, String>,
+    },
     /// The accept signed nothing: the company published another manifest than the one shown.
     /// The text says so; the preview is read again.
     AcceptRefused(String),
@@ -535,7 +540,7 @@ impl Outcome {
             Self::RecheckFailed(None, error, _) => error.clone(),
             Self::Rechecked(check, _, _, _) => (e.denied)(&check.reasons.join("; ")),
             Self::Changes(changes, _) => (e.changes)(changes.changes.len()),
-            Self::Accepted(status, _) => verdict_text(w, status.verdict),
+            Self::Accepted { status, .. } => verdict_text(w, status.verdict),
             Self::AcceptRefused(_) => e.manifest_changed.into(),
             Self::Removed(output, _) => library_text(w, &first(output)),
             Self::UninstallPreview(plan, notes) => (e.steps_notes)(plan.steps.len(), notes.len()),
@@ -1144,9 +1149,17 @@ impl AppView {
                     }
                     Err(error) => return Err(format!("{error:#}")),
                 };
-                status_of(&session)
+                // The check runs at once, so that the screen shows the result under the new manifest.
+                let check = session
+                    .check_with(on_step())
                     .await
-                    .map(|status| Outcome::Accepted(status, warning))
+                    .map_err(|e| format!("{e:#}"));
+                let status = status_of(&session).await?;
+                Ok(Outcome::Accepted {
+                    status,
+                    warning,
+                    check,
+                })
             }),
             Operation::Schedule(enabled) => engine.call(
                 if enabled {
@@ -1447,9 +1460,30 @@ impl AppView {
             Ok(Outcome::Changes(changes, turns_on)) => {
                 self.screen = Screen::Changed(Arc::new((changes, turns_on)))
             }
-            Ok(Outcome::Accepted(status, warning)) => {
+            Ok(Outcome::Accepted {
+                status,
+                warning,
+                check,
+            }) => {
                 self.show_status(status);
-                self.error = warning.map(Notice::SendingNotOn);
+                let sending = warning.map(Notice::SendingNotOn);
+                let failed = match check {
+                    Ok(check) => {
+                        // A denied claim is a result, not a failure: show which checks failed.
+                        if !check.accepted {
+                            self.all_controls = true;
+                        }
+                        self.last_check = Some(check);
+                        None
+                    }
+                    Err(error) => Some(Notice::Text(error)),
+                };
+                self.error = match (sending, failed) {
+                    (Some(sending), Some(failed)) => {
+                        Some(Notice::Both(Box::new(sending), Box::new(failed)))
+                    }
+                    (sending, failed) => sending.or(failed),
+                };
             }
             // Nothing was signed: read the manifest that the company publishes now.
             Ok(Outcome::AcceptRefused(text)) => {
@@ -4911,6 +4945,79 @@ mod tests {
             cx.update(|window, cx| window.focus(&other, cx));
             draw(cx);
             cx.update(|window, cx| assert_eq!(window.focused(cx), Some(other.clone())));
+        }
+
+        /// An accept that signed the manifest shows the claim of the check that ran at once.
+        #[cfg(debug_assertions)]
+        #[gpui::test]
+        fn an_accept_shows_the_claim_of_the_check_that_ran_at_once(cx: &mut TestAppContext) {
+            let (view, cx) = window(cx, samples::report_good());
+            draw(cx);
+            answer(
+                &view,
+                cx,
+                Ok(Outcome::Accepted {
+                    status: samples::report_good(),
+                    warning: None,
+                    check: Ok(samples::denied_check()),
+                }),
+            );
+            draw(cx);
+            view.read_with(cx, |view, _| {
+                assert!(view.all_controls, "a denied claim shows every control");
+                assert_eq!(view.last_check.as_ref().map(|c| c.accepted), Some(false));
+                assert_eq!(view.error, None);
+            });
+        }
+
+        /// When the accept signed but the check failed, the screen shows both notes.
+        #[cfg(debug_assertions)]
+        #[gpui::test]
+        fn an_accept_with_a_warning_and_a_failed_check_shows_both(cx: &mut TestAppContext) {
+            let (view, cx) = window(cx, samples::report_good());
+            draw(cx);
+            answer(
+                &view,
+                cx,
+                Ok(Outcome::Accepted {
+                    status: samples::report_good(),
+                    warning: Some("sending is off".into()),
+                    check: Err("check failed".into()),
+                }),
+            );
+            draw(cx);
+            view.read_with(cx, |view, _| {
+                assert_eq!(
+                    view.error,
+                    Some(Notice::Both(
+                        Box::new(Notice::SendingNotOn("sending is off".into())),
+                        Box::new(Notice::Text("check failed".into())),
+                    ))
+                );
+            });
+        }
+
+        /// An accept with an accepted claim and no warning shows no error.
+        #[cfg(debug_assertions)]
+        #[gpui::test]
+        fn an_accept_with_an_accepted_claim_and_no_warning_shows_no_error(cx: &mut TestAppContext) {
+            let (view, cx) = window(cx, samples::report_good());
+            draw(cx);
+            answer(
+                &view,
+                cx,
+                Ok(Outcome::Accepted {
+                    status: samples::report_good(),
+                    warning: None,
+                    check: Ok(samples::current_state_check()),
+                }),
+            );
+            draw(cx);
+            view.read_with(cx, |view, _| {
+                assert_eq!(view.error, None);
+                assert_eq!(view.last_check.as_ref().map(|c| c.accepted), Some(true));
+                assert!(!view.all_controls);
+            });
         }
 
         /// A click that the app refuses (a check runs) leaves the focus where it was.
