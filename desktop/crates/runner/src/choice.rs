@@ -3,16 +3,14 @@
 //! the same way: the button is in the Tab order, Enter, Space or an arrow opens the menu, the arrows
 //! move and Enter picks. The menu marks the current choice. The name of the choice is the accessible
 //! label of the button; it is not drawn. The button has a click action for assistive technology, and
-//! the focus comes back to it when the menu closes. (The Button of GPUI Kit 0.8.0 has no setter for
-//! the expanded state, so the button cannot announce whether its menu is open.)
+//! the focus comes back to it when the menu closes.
 
 use crate::desktop::pal;
 use gpui::{prelude::*, *};
 #[cfg(feature = "snapshot")]
 use gpui_component::ElementExt;
 use gpui_component::{
-    Side, Sizable,
-    button::Button,
+    ActiveTheme as _, Icon, Selectable, Side,
     menu::{PopupMenu, PopupMenuItem},
     popover::Popover,
 };
@@ -103,6 +101,38 @@ impl<V: Copy + PartialEq + 'static> Choice<V> {
         self.current
     }
 
+    /// The trigger of the drop-down, with the value that it shows and whether its menu is open.
+    /// `focus` is the focus handle that the trigger keeps across draws.
+    fn trigger(
+        &self,
+        id: ElementId,
+        focus: FocusHandle,
+        cx: &mut Context<Self>,
+    ) -> ChoiceTrigger<V> {
+        let index = self
+            .current
+            .and_then(|current| self.values.iter().position(|value| *value == current));
+        let shown = index.and_then(|index| self.labels.get(index).cloned());
+        let icon = index.and_then(|index| self.icons.get(index).cloned());
+        let name = match &shown {
+            Some(shown) => format!("{}: {}", self.label, shown),
+            None => self.label.to_string(),
+        };
+        ChoiceTrigger {
+            open: self.open,
+            id,
+            focus,
+            name: name.into(),
+            shown,
+            icon,
+            stacked: self.stacked,
+            border: cx.theme().border,
+            hover: cx.theme().tokens.secondary_hover.background.opacity(0.2),
+            this: cx.entity().downgrade(),
+            trigger: self.trigger.clone(),
+        }
+    }
+
     /// Picks the value at `index` of the list, as a click on its menu line does.
     fn pick_at(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(value) = self.values.get(index).copied() else {
@@ -159,42 +189,86 @@ impl<V: Copy + PartialEq + 'static> Choice<V> {
     }
 }
 
-impl<V: Copy + PartialEq + 'static> Render for Choice<V> {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        #[cfg(feature = "snapshot")]
-        let bounds = self.bounds.clone();
-        let index = self
-            .current
-            .and_then(|current| self.values.iter().position(|value| *value == current));
-        let shown = index.and_then(|index| self.labels.get(index).cloned());
-        let icon = index.and_then(|index| self.icons.get(index).cloned());
-        let name = match &shown {
-            Some(shown) => format!("{}: {}", self.label, shown),
-            None => self.label.to_string(),
-        };
-        let this = cx.entity().downgrade();
-        let items: Vec<(SharedString, Option<IconName>)> = self
-            .labels
-            .iter()
-            .cloned()
-            .enumerate()
-            .map(|(at, label)| (label, self.icons.get(at).cloned()))
-            .collect();
-        let id = ElementId::from(("choice", cx.entity_id()));
-        let stacked = self.stacked;
-        let open = self.open;
-        let menu_slot = self.menu.clone();
-        let trigger_slot = self.trigger.clone();
-        let button = Button::new(id.clone())
-            .outline()
-            .small()
+/// The trigger of a drop-down: a focusable element that announces its name, its role and whether its
+/// menu is open. The gpui-component Button has no expanded state, so the trigger is built here, with
+/// the look of its outline small button.
+struct ChoiceTrigger<V: Copy + PartialEq + 'static> {
+    open: bool,
+    id: ElementId,
+    focus: FocusHandle,
+    name: SharedString,
+    shown: Option<SharedString>,
+    icon: Option<IconName>,
+    stacked: bool,
+    border: Hsla,
+    hover: Background,
+    this: WeakEntity<Choice<V>>,
+    trigger: Rc<RefCell<Option<FocusHandle>>>,
+}
+
+impl<V: Copy + PartialEq + 'static> Selectable for ChoiceTrigger<V> {
+    fn selected(mut self, selected: bool) -> Self {
+        self.open = selected;
+        self
+    }
+
+    fn is_selected(&self) -> bool {
+        self.open
+    }
+}
+
+impl<V: Copy + PartialEq + 'static> IntoElement for ChoiceTrigger<V> {
+    type Element = Stateful<Div>;
+
+    fn into_element(self) -> Self::Element {
+        let ChoiceTrigger {
+            open,
+            id,
+            focus,
+            name,
+            shown,
+            icon,
+            stacked,
+            border,
+            hover,
+            this,
+            trigger,
+        } = self;
+        let focus = focus.tab_stop(true);
+        div()
+            .id(id)
+            .track_focus(&focus)
+            .tab_index(0)
+            .tab_stop(true)
+            .role(Role::Button)
+            .aria_label(name)
+            .aria_expanded(open)
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap_1p5()
+            .h_6()
+            .px_2()
             .rounded(px(8.))
-            .when_some(icon, |button, icon| button.icon(icon))
-            .when_some(shown, |button, shown| button.label(shown))
-            .dropdown_caret(true)
-            .accessibility_label(name)
+            .border_1()
+            .border_color(border)
+            .bg(rgba(pal().transparent))
+            .text_sm()
             .text_color(rgb(pal().ink))
-            .when(stacked, |button| button.w_full())
+            .hover(move |style| style.bg(hover))
+            .focus_visible(|style| style.border_color(rgb(pal().blue)))
+            .cursor_pointer()
+            .when(stacked, |row| row.w_full())
+            .when_some(icon, |row, icon| {
+                row.child(Icon::new(icon).size(px(14.)).flex_none())
+            })
+            .when_some(shown, |row, shown| row.child(shown))
+            .child(
+                Icon::new(IconName::ChevronDown)
+                    .size(px(12.))
+                    .flex_none()
+                    .text_color(rgb(pal().muted)),
+            )
             // A press of the pointer opens the menu through the popover. The click action is for
             // the keyboard and for assistive technology that sends no press: it opens the menu.
             .on_click({
@@ -210,7 +284,7 @@ impl<V: Copy + PartialEq + 'static> Render for Choice<V> {
             // An arrow opens the closed menu, as the arrows of a select do.
             .on_key_down({
                 let this = this.clone();
-                let trigger = trigger_slot.clone();
+                let trigger = trigger.clone();
                 move |event, window, cx| {
                     *trigger.borrow_mut() = window.focused(cx);
                     let key = event.keystroke.key.as_str();
@@ -220,7 +294,35 @@ impl<V: Copy + PartialEq + 'static> Render for Choice<V> {
                         cx.stop_propagation();
                     }
                 }
-            });
+            })
+    }
+}
+
+impl<V: Copy + PartialEq + 'static> Render for Choice<V> {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(feature = "snapshot")]
+        let bounds = self.bounds.clone();
+        let index = self
+            .current
+            .and_then(|current| self.values.iter().position(|value| *value == current));
+        let this = cx.entity().downgrade();
+        let items: Vec<(SharedString, Option<IconName>)> = self
+            .labels
+            .iter()
+            .cloned()
+            .enumerate()
+            .map(|(at, label)| (label, self.icons.get(at).cloned()))
+            .collect();
+        let id = ElementId::from(("choice", cx.entity_id()));
+        let focus = window
+            .use_keyed_state(id.clone(), cx, |_, cx| cx.focus_handle())
+            .read(cx)
+            .clone();
+        let trigger = self.trigger(id, focus, cx);
+        let open = self.open;
+        let menu_slot = self.menu.clone();
+        let trigger_slot = self.trigger.clone();
+        let stacked = self.stacked;
         div()
             .flex()
             .flex_none()
@@ -242,7 +344,7 @@ impl<V: Copy + PartialEq + 'static> Render for Choice<V> {
                                 .ok();
                         }
                     })
-                    .trigger(button)
+                    .trigger(trigger)
                     .content({
                         let this = this.clone();
                         move |_, window, cx| {
@@ -408,5 +510,36 @@ mod tests {
         press(cx, "escape");
         assert!(!choice.read_with(cx, |choice, _| choice.is_open()));
         assert_eq!(cx.update(|window, cx| window.focused(cx)), Some(button));
+    }
+
+    /// The trigger is a button that says whether its menu is open, as the disclosure headers do.
+    #[gpui::test]
+    fn the_trigger_is_a_button_that_announces_whether_its_menu_is_open(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::{Role, accesskit::Node, prelude::*};
+        cx.update(crate::desktop::init);
+        let (choice, cx) = cx.add_window_view(|_, _| Choice::new(vec![1, 2], |_, _, _| {}));
+        choice.update(cx, |choice, cx| {
+            choice.show(
+                "Number",
+                vec!["One".into(), "Two".into()],
+                vec![IconName::Sun, IconName::Moon],
+                1,
+                cx,
+            )
+        });
+        for open in [true, false] {
+            choice.update_in(cx, |choice, _, cx| {
+                choice.open = open;
+                let id = gpui::ElementId::from("choice-test");
+                let focus = cx.focus_handle();
+                let element = choice.trigger(id, focus, cx).into_element();
+                assert_eq!(element.a11y_role(), Some(Role::Button));
+                let mut node = Node::new(Role::Button);
+                element.write_a11y_info(&mut node);
+                assert_eq!(node.is_expanded(), Some(open));
+            });
+        }
     }
 }
