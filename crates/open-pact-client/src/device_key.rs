@@ -167,6 +167,33 @@ fn tpm_failure_makes_file(planned: Option<KeyStore>) -> bool {
     planned != Some(KeyStore::Tpm)
 }
 
+/// What stops a join whose approved plan puts the device key in the TPM and the TPM does not make it.
+const TPM_PLAN_FAILED: &str = "the approved plan puts the device key in the TPM, and the TPM did not make it; nothing was registered, start join again";
+
+/// A fixed key store for a test home, so that a test can set what a plan says and change it later.
+#[cfg(test)]
+pub(crate) mod seam {
+    use super::KeyStore;
+    use std::path::{Path, PathBuf};
+    use std::sync::Mutex;
+
+    static STORES: Mutex<Vec<(PathBuf, KeyStore)>> = Mutex::new(Vec::new());
+
+    pub(crate) fn set_store(home: &Path, store: KeyStore) {
+        let mut stores = STORES.lock().unwrap_or_else(|e| e.into_inner());
+        stores.retain(|(path, _)| path != home);
+        stores.push((home.to_path_buf(), store));
+    }
+
+    pub(super) fn store_of(home: &Path) -> Option<KeyStore> {
+        let stores = STORES.lock().unwrap_or_else(|e| e.into_inner());
+        stores
+            .iter()
+            .find(|(path, _)| path == home)
+            .map(|(_, store)| *store)
+    }
+}
+
 /// Whether `home` already holds a device key of any kind.
 #[cfg(any(windows, test))]
 fn holds_key(home: &Path) -> bool {
@@ -320,6 +347,10 @@ impl DeviceKey {
         if Self::existing_store(home).is_some() {
             return None;
         }
+        #[cfg(test)]
+        if let Some(store) = seam::store_of(home) {
+            return Some(store);
+        }
         Some(match os {
             Os::Macos if !software => KeyStore::SecureEnclave,
             Os::Windows if !software && elevated && tpm_open => KeyStore::Tpm,
@@ -329,7 +360,11 @@ impl DeviceKey {
 
     /// Whether the platform TPM provider opens on this PC. It opens nothing else: no key is read or
     /// made. Off Windows it is false, and no join reads it there.
-    pub(crate) fn tpm_provider_opens() -> bool {
+    pub(crate) fn tpm_provider_opens(home: &Path, software: bool) -> bool {
+        // A join that makes no new key, or no TPM key, never asks the TPM.
+        if software || Self::existing_store(home).is_some() {
+            return false;
+        }
         #[cfg(windows)]
         {
             windows_key::provider_opens()
@@ -404,15 +439,9 @@ impl DeviceKey {
                         return Ok(Self::Tpm(key));
                     }
                 } else {
-                    let key = windows_key::WindowsKey::create(home).map_err(|error| {
-                        if error.is::<ProviderUnavailable>() {
-                            error.context(
-                                "the approved plan puts the device key in the TPM, and the TPM did not make it; nothing was registered, start join again",
-                            )
-                        } else {
-                            error
-                        }
-                    })?;
+                    // Whatever stops the TPM key carries the retry hint and keeps its own text.
+                    let key = windows_key::WindowsKey::create(home)
+                        .map_err(|error| error.context(TPM_PLAN_FAILED))?;
                     return Ok(Self::Tpm(key));
                 }
             } else if planned == Some(KeyStore::Tpm) {
@@ -423,10 +452,13 @@ impl DeviceKey {
                 eprintln!("TPM protection requires an elevated join; using a software device key.");
             }
         }
+        // Only Windows has a TPM: an approved TPM plan stops here and never becomes a key file.
         #[cfg(not(windows))]
-        let _ = planned;
+        if planned == Some(KeyStore::Tpm) && !pem.exists() {
+            bail!("{TPM_PLAN_FAILED}: this system has no TPM key store");
+        }
         #[cfg(target_os = "macos")]
-        if !software && !pem.exists() {
+        if !software && !pem.exists() && planned != Some(KeyStore::File) {
             match SecureEnclaveKey::create() {
                 Ok((key, blob)) => {
                     dev_key::write_new(&home.join(SECURE_ENCLAVE_FILE), &blob)?;

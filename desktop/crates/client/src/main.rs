@@ -229,6 +229,9 @@ enum Operation {
         String,
         Option<open_pact_core::ManifestHash>,
         Option<ApprovedSetup>,
+        // The key store that the preview showed and the owner approved. The join makes its new key
+        // there and probes nothing.
+        Option<open_pact_client::KeyStore>,
     ),
     /// Starts this app again through the UAC prompt, then quits this instance. The join link, when
     /// the join started from one, goes to the new process.
@@ -413,7 +416,8 @@ enum Outcome {
     /// the reason, and the failure of a join that came before it.
     Unreadable(Unreadable),
     /// The join failed. The report is the saved state after the failure, and the text is why.
-    JoinFailed(Report, String),
+    /// The status, the error, and why the device key is a file when the join said so before it failed.
+    JoinFailed(Report, String, Option<String>),
     UninstallPreview(UninstallPlan, Vec<RemovalNote>),
     /// What the removal did, by its real result.
     Uninstalled(Removed),
@@ -574,7 +578,7 @@ impl Outcome {
             Self::Unreadable(unreadable) => {
                 (e.unknown)(unreadable.text(w).lines().last().unwrap_or_default())
             }
-            Self::JoinFailed(_, why) => (e.failed)(&library_text(w, &first(why))),
+            Self::JoinFailed(_, why, _) => (e.failed)(&library_text(w, &first(why))),
         }
     }
 }
@@ -1140,7 +1144,7 @@ impl AppView {
                     preview_of(&session_of(&installed)?, &invitation).await
                 })
             }
-            Operation::Join(invitation, manifest_hash, approved) => engine.call(
+            Operation::Join(invitation, manifest_hash, approved, key_store) => engine.call(
                 if invitation.is_empty() {
                     "Resume join"
                 } else {
@@ -1162,6 +1166,8 @@ impl AppView {
                         // A join that holds no saved list asks for approval first. The command does
                         // the list that was shown only while it is still that list.
                         approved,
+                        // The store of the list the owner approved: the join keeps to it.
+                        key_store,
                     };
                     let cancel = std::future::pending::<()>();
                     let joined = if invitation.is_empty() {
@@ -1178,7 +1184,11 @@ impl AppView {
                             }
                             // The screen shows the saved state, not what the join hoped for. It
                             // comes from one read, which also gives the reason when it is unknown.
-                            return failed_join(failure, read_status(&session).await);
+                            // The step 3 reason, when the join got that far, stays on the card.
+                            let reason = crate::key_reason_of(
+                                &steps_after.lock().unwrap_or_else(|e| e.into_inner()),
+                            );
+                            return failed_join(failure, read_status(&session).await, reason);
                         }
                     };
                     let status = status_of(&session).await?;
@@ -1525,7 +1535,7 @@ impl AppView {
                 let warning = opened.warning.clone();
                 self.adopt(opened);
                 if resume.is_some() {
-                    self.run(Operation::Join(String::new(), None, None), cx);
+                    self.run(Operation::Join(String::new(), None, None, None), cx);
                     // Starting an operation clears the error; the warning of the open stays.
                     self.error = self.error.take().or(warning.map(Notice::Text));
                 }
@@ -1655,7 +1665,11 @@ impl AppView {
                 self.screen = Screen::Unreadable;
                 self.error = Some(Notice::Unreadable(unreadable));
             }
-            Ok(Outcome::JoinFailed(status, why)) => {
+            Ok(Outcome::JoinFailed(status, why, reason)) => {
+                // A join that failed after step 3 has its key: the card still says why it is a file.
+                if reason.is_some() {
+                    self.key_reason = reason;
+                }
                 self.show_status(status);
                 self.error = Some(Notice::Text(why));
             }
@@ -1884,7 +1898,7 @@ impl AppView {
             self.version_key = key;
         }
         self.version_wanted = true;
-        self.key_file = key_file_of(&self.installed, cfg!(windows));
+        self.key_file = key_file_of(&self.installed, names_key_file());
         if self.key_file.is_none() {
             self.key_reason = None;
         }
@@ -2196,6 +2210,7 @@ impl AppView {
                 ))),
             Screen::Review(preview, reviewed) => {
                 let matches = preview.company.matches_invitation;
+                let (signing, signing_invitation) = (preview.clone(), reviewed.clone());
                 let key_color = rgb(if matches { pal().good } else { pal().bad });
                 let shown = if self.all_controls { usize::MAX } else { 5 };
                 let mut checks = table();
@@ -2276,7 +2291,6 @@ impl AppView {
                     .iter()
                     .map(|action| library_text(w, &action.to_string()))
                     .collect();
-                let manifest = preview.manifest_hash.clone();
                 view.child(plan_list(w.setup.plan_heading, lines))
                     .child(note(match &preview.schedule {
                         Some(schedule) => (w.setup.schedule_note)(&schedule_text(w, schedule)),
@@ -2297,13 +2311,7 @@ impl AppView {
                                 self.action(
                                     "join",
                                     w.screen.sign_and_join,
-                                    move |_, _| {
-                                        Operation::Join(
-                                            reviewed.clone(),
-                                            Some(manifest.clone()),
-                                            None,
-                                        )
-                                    },
+                                    move |_, _| join_operation(&signing, &signing_invitation),
                                     cx,
                                 )
                                 .disabled(!matches),
@@ -2486,7 +2494,7 @@ impl AppView {
                             "approve-rest",
                             w.setup.approve_run,
                             move |_, _| {
-                                Operation::Join(String::new(), None, Some(approved.clone()))
+                                Operation::Join(String::new(), None, Some(approved.clone()), None)
                             },
                             cx,
                         )),
@@ -2847,15 +2855,27 @@ fn status_after_read(first: &Enrolment, report: Report) -> Outcome {
 /// The outcome of a failed join, given the status read after it. A known state decides the screen.
 /// An unknown one leaves the Joining screen for one that says so: the text of the failure and the
 /// read error, and a way to read again.
+/// The join that the owner starts from the review: the manifest they read and the key store of the
+/// plan they saw, so that the join makes its key there and does not decide again.
+fn join_operation(preview: &open_pact_client::JoinPreview, invitation: &str) -> Operation {
+    Operation::Join(
+        invitation.to_owned(),
+        Some(preview.manifest_hash.clone()),
+        None,
+        preview.key_store(),
+    )
+}
+
 fn failed_join(
     failure: Result<Outcome, String>,
     saved: Result<Outcome, String>,
+    reason: Option<String>,
 ) -> Result<Outcome, String> {
     let Err(why) = failure else {
         return failure;
     };
     Ok(match saved {
-        Ok(Outcome::Status(status)) => Outcome::JoinFailed(status, why),
+        Ok(Outcome::Status(status)) => Outcome::JoinFailed(status, why, reason),
         Ok(Outcome::Unreadable(unreadable)) => Outcome::Unreadable(Unreadable {
             join_failure: Some(why),
             ..unreadable
@@ -2939,8 +2959,12 @@ fn held_manifest_of(installed: &Path) -> Option<Manifest> {
         .and_then(|text| held_manifest(&text))
 }
 
-/// The session of this device. A test never reaches the profile of the user or a real tool: its
-/// session lives in a folder of the temp directory beside a tool that does not exist.
+/// Whether the app names the key file of the device key: only on Windows. A test names it on every
+/// system, so that it can read what the card does when it opens.
+fn names_key_file() -> bool {
+    cfg!(windows) || cfg!(test)
+}
+
 /// The key file that the device key is, on Windows. Another OS keeps a file only as a fallback that
 /// the owner did not choose, and the screen names none.
 fn key_file_of(installed: &Path, windows: bool) -> Option<PathBuf> {
@@ -2961,6 +2985,8 @@ fn key_reason_of(steps: &[JoinStep]) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// The session of this device. A test never reaches the profile of the user or a real tool: its
+/// session lives in a folder of the temp directory beside a tool that does not exist.
 fn session_of(installed: &Path) -> Result<Session, String> {
     #[cfg(test)]
     {
@@ -4295,7 +4321,7 @@ mod tests {
         let unknown = Ok(Outcome::Unreadable(Unreadable::read(Reason::Failed(
             "denied".into(),
         ))));
-        match failed_join(Err("the gateway said no".into()), unknown) {
+        match failed_join(Err("the gateway said no".into()), unknown, None) {
             Ok(Outcome::Unreadable(unreadable)) => {
                 let text = unreadable.text(&EN);
                 assert!(text.contains("the gateway said no"), "{text}");
@@ -4304,7 +4330,11 @@ mod tests {
             _ => panic!("an unknown state must leave the Joining screen"),
         }
         // A status that failed to load is unknown too.
-        let lost = failed_join(Err("the gateway said no".into()), Err("no home".into()));
+        let lost = failed_join(
+            Err("the gateway said no".into()),
+            Err("no home".into()),
+            None,
+        );
         match lost {
             Ok(Outcome::Unreadable(unreadable)) => {
                 let text = unreadable.text(&EN);
@@ -4314,7 +4344,7 @@ mod tests {
             _ => panic!("a status that failed to load must leave the Joining screen"),
         }
         // A refusal for lack of elevation is not a failed join: it passes through.
-        let elevation = failed_join(Ok(Outcome::NeedsElevation), Err("ignored".into()));
+        let elevation = failed_join(Ok(Outcome::NeedsElevation), Err("ignored".into()), None);
         assert!(matches!(elevation, Ok(Outcome::NeedsElevation)));
     }
 
@@ -5263,6 +5293,82 @@ mod tests {
         );
     }
 
+    /// A folder of the temp directory that holds a tool path and a home with this key file name.
+    fn app_with_key_file(name: &str, key: bool) -> PathBuf {
+        let root =
+            std::env::temp_dir().join(format!("open-pact-key-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("home")).unwrap();
+        if key {
+            std::fs::write(root.join("home").join("device-dev.pem"), b"key").unwrap();
+        }
+        root.join("open-pact-client")
+    }
+
+    #[test]
+    fn the_key_file_is_read_from_the_home_of_the_session() {
+        let with = app_with_key_file("read-with", true);
+        let without = app_with_key_file("read-without", false);
+        assert_eq!(
+            crate::key_file_of(&with, true),
+            Some(with.with_file_name("home").join("device-dev.pem"))
+        );
+        assert_eq!(crate::key_file_of(&without, true), None);
+        assert_eq!(
+            crate::key_file_of(&with, false),
+            None,
+            "only Windows names it"
+        );
+        let _ = std::fs::remove_dir_all(with.parent().unwrap());
+        let _ = std::fs::remove_dir_all(without.parent().unwrap());
+    }
+
+    #[cfg(feature = "snapshot")]
+    #[gpui::test]
+    fn the_status_card_reads_the_key_file_from_the_home_when_it_opens(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let installed = app_with_key_file("open", true);
+        let file = installed.with_file_name("home").join("device-dev.pem");
+        let (view, cx) = check_window(cx, samples::report_card_good());
+        view.update_in(cx, |view, _, cx| {
+            view.installed = installed.clone();
+            assert_eq!(view.key_file, None);
+            view.show_status(samples::report_card_good());
+            cx.notify();
+        });
+        draw(cx);
+        view.read_with(cx, |view, _| assert_eq!(view.key_file, Some(file)));
+        assert!(
+            cx.debug_bounds("key-file").is_some(),
+            "the card names the file"
+        );
+        let _ = std::fs::remove_dir_all(installed.parent().unwrap());
+    }
+
+    #[cfg(feature = "snapshot")]
+    #[test]
+    fn the_review_starts_the_join_with_the_key_store_that_it_showed() {
+        let mut preview = samples::preview();
+        preview.plan = vec![open_pact_client::JoinAction::CreateDeviceKey {
+            store: open_pact_client::KeyStore::Tpm,
+            path: PathBuf::from("device-tpm.key"),
+        }];
+        match crate::join_operation(&preview, "opi1:fictional") {
+            crate::Operation::Join(invitation, Some(hash), None, store) => {
+                assert_eq!(invitation, "opi1:fictional");
+                assert_eq!(hash, preview.manifest_hash);
+                assert_eq!(store, Some(open_pact_client::KeyStore::Tpm));
+            }
+            _ => panic!("the review starts a join of its invitation"),
+        }
+        preview.plan.clear();
+        assert!(matches!(
+            crate::join_operation(&preview, "opi1:fictional"),
+            crate::Operation::Join(_, _, _, None)
+        ));
+    }
+
     #[test]
     fn the_key_file_is_named_on_windows_only_and_the_reason_comes_from_step_three() {
         assert_eq!(crate::key_file_of(&crate::test_tool(), false), None);
@@ -5900,8 +6006,13 @@ mod tests {
         let outcome = failed_join(
             Err("the gateway said no".into()),
             Ok(Outcome::Status(joined)),
+            Some("no_usable_tpm".into()),
         );
-        assert!(matches!(outcome, Ok(Outcome::JoinFailed(_, why)) if why == "the gateway said no"));
+        assert!(matches!(
+            outcome,
+            Ok(Outcome::JoinFailed(_, why, Some(reason)))
+                if why == "the gateway said no" && reason == "no_usable_tpm"
+        ));
     }
 
     #[cfg(feature = "snapshot")]

@@ -38,6 +38,11 @@ pub struct JoinChoices {
     /// to show. Pass that list back here: the join does it only while it is still the list that
     /// the device would do now, and else ends with [`crate::PlanChanged`] and the new list.
     pub approved: Option<crate::ApprovedSetup>,
+    /// The device key store of the plan that the owner approved in the preview
+    /// ([`JoinPreview::key_store`]). A new key is made there and nowhere else: when that store is the
+    /// TPM and the TPM does not make the key, the join ends with an error and the owner starts it
+    /// again. `None` plans the store when the join runs.
+    pub key_store: Option<crate::KeyStore>,
 }
 
 /// The error of a call that its caller's cancel future ended.
@@ -169,12 +174,14 @@ impl Session {
             auto_send,
             manifest_hash,
             approved,
+            key_store,
         } = choices;
         let answers = Answers {
             auto_send,
             manifest: manifest_hash,
             approved: approved.map_or(json_out::Approval::No, json_out::Approval::Shown),
             first_send: None,
+            key_store,
         };
         let json = Json::observed(answers, on_step);
         let options = JoinOptions {

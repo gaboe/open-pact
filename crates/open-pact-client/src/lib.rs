@@ -3956,6 +3956,11 @@ fn wizard_enabled(no_wait: bool) -> bool {
     !no_wait && (json_out::active() || host::interactive())
 }
 
+/// Whether a join names the key file of the device key. Only Windows does: another system keeps a
+/// file only as a fallback that the owner did not choose. A test names it on every system, so that it
+/// can read what the join says.
+const NAMES_KEY_FILE: bool = cfg!(windows) || cfg!(test);
+
 /// The step 3 detail: what the join says about the device key, so an app shows the store and the
 /// path of a key file.
 fn key_detail(
@@ -3965,7 +3970,9 @@ fn key_detail(
     reason: crate::device_key::KeyFileReason,
 ) -> serde_json::Value {
     detail["key_store"] = serde_json::json!(store);
-    detail["key_file"] = serde_json::json!(key_file);
+    // A path that is not UTF-8 shows with replacement characters: it never ends the command.
+    detail["key_file"] =
+        serde_json::json!(key_file.map(|path| path.to_string_lossy().into_owned()));
     detail["key_file_reason"] = serde_json::json!(key_file.map(|_| reason));
     detail
 }
@@ -3973,7 +3980,7 @@ fn key_detail(
 fn key_file_line(path: &Path, reason: crate::device_key::KeyFileReason) -> String {
     format!(
         "  Device key   file: {}, {}.",
-        path.display(),
+        path.to_string_lossy(),
         reason.words()
     )
 }
@@ -3981,7 +3988,7 @@ fn key_file_line(path: &Path, reason: crate::device_key::KeyFileReason) -> Strin
 /// A join that finds its enrolment skips steps 1 to 3. It still says where the device key is: the
 /// key file of this home is the one it reuses.
 fn report_saved_key(home: &Home) {
-    let (detail, line) = saved_key(&home.0, cfg!(windows));
+    let (detail, line) = saved_key(&home.0, NAMES_KEY_FILE);
     json_out::steps_skipped(&[1, 2]);
     json_out::step_skipped(3, Some(detail));
     if let Some(line) = line {
@@ -4001,6 +4008,22 @@ fn saved_key(home: &Path, windows: bool) -> (serde_json::Value, Option<String>) 
         reason,
     );
     (detail, key_file.map(|path| key_file_line(&path, reason)))
+}
+
+/// A resume without an invitation names the key file only when it is the key of the saved
+/// enrolment: a replaced or damaged file with the same name is an error, not a reused key.
+fn check_saved_key(home: &Home, enrolment: &Enrolment) -> Result<()> {
+    if DeviceKey::existing_store(&home.0) != Some(KeyStore::File) {
+        return Ok(());
+    }
+    let device = DeviceKey::load(&home.0)?;
+    if Pseudonym::of(&device.public_key()) != enrolment.device {
+        bail!(
+            "This home has an enrolment for a different device key. Run open-pact-client join with a new invitation after removing the old enrolment. Recovery command: `{}` delete-device-key",
+            client_command(&home.0)
+        );
+    }
+    Ok(())
 }
 
 async fn continue_saved_join(
@@ -4063,6 +4086,7 @@ async fn resume_join(
         print_claim_log_status(home, None, Some("the log checkpoint did not verify"));
         return Ok(ExitCode::from(2));
     }
+    check_saved_key(home, &enrolment)?;
     report_saved_key(home);
     continue_saved_join(
         &http,
@@ -4367,14 +4391,21 @@ async fn join(
     );
     // The device key store of the plan that the owner approves. The key of step 3 follows this
     // value, so the owner never gets another store than the one in the list.
-    let tpm_open = DeviceKey::tpm_provider_opens();
-    let planned = DeviceKey::planned_store(
-        &home.0,
-        software_key,
-        os,
-        DeviceKey::process_is_elevated(),
-        tpm_open,
-    );
+    // A caller that showed the plan names the store it showed (an app, through `key_store`): the
+    // join then asks the TPM nothing and plans nothing. Else the plan of this run is the one shown.
+    let approved_store = json_out::answers()
+        .and_then(|answers| answers.key_store)
+        .filter(|_| DeviceKey::existing_store(&home.0).is_none());
+    let tpm_open = approved_store.is_none() && DeviceKey::tpm_provider_opens(&home.0, software_key);
+    let planned = approved_store.or_else(|| {
+        DeviceKey::planned_store(
+            &home.0,
+            software_key,
+            os,
+            DeviceKey::process_is_elevated(),
+            tpm_open,
+        )
+    });
     let approval = if json_out::active() {
         let current = device_config::DeviceConfig::load_or_migrate(home, false)?;
         answered_join_approval(
@@ -4475,7 +4506,7 @@ async fn join(
     let client_home = std::path::absolute(&home.0).unwrap_or_else(|_| home.0.clone());
     println!("  Signed       {}  (the manifest above)", manifest.hash());
     println!("  Enrolled as  {}", enrolment.device);
-    let key_file = DeviceKey::key_file(&home.0).filter(|_| cfg!(windows));
+    let key_file = DeviceKey::key_file(&home.0).filter(|_| NAMES_KEY_FILE);
     json_out::step_done(
         3,
         Some(key_detail(
@@ -5836,6 +5867,18 @@ pub struct JoinPreview {
     pub plan: Vec<JoinAction>,
 }
 
+impl JoinPreview {
+    /// The store of the new device key that the plan shows, or `None` when the home holds a key
+    /// already. A join that gets it in `JoinChoices::key_store` makes the key there.
+    #[must_use]
+    pub fn key_store(&self) -> Option<KeyStore> {
+        self.plan.iter().find_map(|action| match action {
+            JoinAction::CreateDeviceKey { store, .. } => Some(*store),
+            _ => None,
+        })
+    }
+}
+
 /// The id of a control in words: `password_min_length` is "Password min length".
 /// The controls of a manifest as the owner reads them. `join --preview` and `manifest history` show them.
 fn preview_controls(body: &open_pact_core::ManifestBody, os: Os) -> Vec<PreviewControl> {
@@ -5934,7 +5977,7 @@ async fn join_preview(
         os,
         elevated: DeviceKey::process_is_elevated(),
         software_key: choices.software_key,
-        tpm_open: DeviceKey::tpm_provider_opens(),
+        tpm_open: DeviceKey::tpm_provider_opens(&home.0, choices.software_key),
         auto_send: choices.auto_send,
         current: &current,
         stop,
@@ -6611,6 +6654,22 @@ pub async fn catch_panic(future: impl Future<Output = Result<ExitCode>>) -> Resu
 mod tests {
     use super::*;
     use crate::device_config::DeviceConfig;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_key_file_path_that_is_not_utf8_never_stops_the_command() {
+        use std::os::unix::ffi::OsStrExt;
+        let path = Path::new(std::ffi::OsStr::from_bytes(b"/home/\xff/device-dev.pem"));
+        let detail = key_detail(
+            serde_json::json!({}),
+            Some(KeyStore::File),
+            Some(path),
+            crate::device_key::KeyFileReason::NoUsableTpm,
+        );
+        assert_eq!(detail["key_file"], "/home/\u{fffd}/device-dev.pem");
+        let line = key_file_line(path, crate::device_key::KeyFileReason::NoUsableTpm);
+        assert!(line.contains("/home/\u{fffd}/device-dev.pem"), "{line}");
+    }
 
     #[test]
     fn a_resumed_join_names_the_key_file_it_reuses() {
@@ -16260,6 +16319,131 @@ grace = "1d"
 
     fn session_of(home: &Home) -> Session {
         Session::open(Some(home.0.clone()), std::env::current_exe().unwrap()).unwrap()
+    }
+
+    fn key_step(steps: &std::sync::Mutex<Vec<JoinStep>>) -> JoinStep {
+        steps
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|step| step.step == 3 && step.detail.is_some())
+            .cloned()
+            .expect("a step 3 event with a detail")
+    }
+
+    #[tokio::test]
+    async fn the_join_keeps_the_key_store_that_the_preview_showed() {
+        let (gateway, invitation) = witnessed_join_fixture().await;
+        let dir = tempfile::tempdir().unwrap();
+        let session = session_of(&Home(dir.path().to_path_buf()));
+        // The preview says TPM. A later probe would say file.
+        device_key::seam::set_store(dir.path(), KeyStore::Tpm);
+        let preview = session.join_preview(&invitation).await.unwrap();
+        assert_eq!(preview.key_store(), Some(KeyStore::Tpm));
+        device_key::seam::set_store(dir.path(), KeyStore::File);
+
+        let error = session
+            .join(
+                &invitation,
+                JoinChoices {
+                    no_wait: true,
+                    key_store: preview.key_store(),
+                    ..JoinChoices::default()
+                },
+                std::future::pending(),
+                |_| {},
+            )
+            .await
+            .unwrap_err();
+
+        let text = format!("{error:#}");
+        assert!(text.contains("start join again"), "{text}");
+        assert_eq!(
+            DeviceKey::key_file(dir.path()),
+            None,
+            "no key file was made"
+        );
+        assert!(gateway.posts().is_empty(), "nothing was registered");
+    }
+
+    #[tokio::test]
+    async fn a_file_store_that_the_preview_showed_makes_a_key_file_whatever_a_later_probe_says() {
+        let (gateway, invitation) = witnessed_join_fixture().await;
+        let dir = tempfile::tempdir().unwrap();
+        let session = session_of(&Home(dir.path().to_path_buf()));
+        device_key::seam::set_store(dir.path(), KeyStore::File);
+        let preview = session.join_preview(&invitation).await.unwrap();
+        assert_eq!(preview.key_store(), Some(KeyStore::File));
+        device_key::seam::set_store(dir.path(), KeyStore::Tpm);
+        let (steps, on_step) = step_log();
+
+        session
+            .join(
+                &invitation,
+                JoinChoices {
+                    no_wait: true,
+                    key_store: preview.key_store(),
+                    ..JoinChoices::default()
+                },
+                std::future::pending(),
+                on_step,
+            )
+            .await
+            .unwrap();
+
+        let file = DeviceKey::key_file_path(dir.path());
+        assert!(file.exists());
+        assert_eq!(gateway.posts(), vec!["POST /v1/enroll"]);
+        let detail = key_step(&steps).detail.unwrap();
+        assert_eq!(detail["key_store"], "file");
+        assert_eq!(detail["key_file"], file.to_string_lossy().into_owned());
+        assert_eq!(detail["key_file_reason"], "no_usable_tpm");
+    }
+
+    #[tokio::test]
+    async fn a_resume_without_an_invitation_names_its_key_file_and_refuses_another_one() {
+        let (_gateway, invitation) = witnessed_join_fixture().await;
+        let dir = tempfile::tempdir().unwrap();
+        let session = session_of(&Home(dir.path().to_path_buf()));
+        let choices = || JoinChoices {
+            software_key: true,
+            no_wait: true,
+            ..JoinChoices::default()
+        };
+        session
+            .join(&invitation, choices(), std::future::pending(), |_| {})
+            .await
+            .unwrap();
+        let file = DeviceKey::key_file_path(dir.path());
+
+        let (steps, on_step) = step_log();
+        session
+            .resume_join(choices(), std::future::pending(), on_step)
+            .await
+            .unwrap();
+        let step = key_step(&steps);
+        assert_eq!(step.state, StepState::Skipped);
+        let detail = step.detail.unwrap();
+        assert_eq!(detail["key_file"], file.to_string_lossy().into_owned());
+        assert_eq!(detail["key_file_reason"], "existing_file");
+
+        // Another key file with the same name is not the key of this enrolment.
+        let other = tempfile::tempdir().unwrap();
+        DeviceKey::load_or_create(other.path(), true).unwrap();
+        std::fs::copy(DeviceKey::key_file_path(other.path()), &file).unwrap();
+        let (steps, on_step) = step_log();
+        let error = session
+            .resume_join(choices(), std::future::pending(), on_step)
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("different device key"),
+            "{error:#}"
+        );
+        assert!(
+            !steps.lock().unwrap().iter().any(|step| step.step == 3),
+            "the resume names no key file that it refuses"
+        );
     }
 
     fn step_log() -> (

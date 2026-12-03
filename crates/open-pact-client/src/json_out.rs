@@ -35,6 +35,9 @@ pub(crate) struct Answers {
     /// `join` that stopped with `ApprovalNeeded` for it. The send goes on only while this is the
     /// manifest the device has signed now.
     pub(crate) first_send: Option<open_pact_core::ManifestHash>,
+    /// The device key store of the plan that the caller showed and the owner approved. The join
+    /// makes a new key there and asks the TPM nothing.
+    pub(crate) key_store: Option<crate::KeyStore>,
 }
 
 /// How a caller of a resumed join approved the steps that come after the enrolment.

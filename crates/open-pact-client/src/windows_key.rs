@@ -52,21 +52,21 @@ fn provider(name: &str) -> Result<Handle> {
     Ok(Handle(handle))
 }
 
-/// Whether the platform TPM provider opens and makes an ECDSA P-256 key. The probe makes a key with
-/// a unique name and deletes it again, so no key stays. Any failure answers false, so the join
-/// makes a key file.
+/// Whether the platform TPM provider opens and makes an ECDSA P-256 key. The probe makes an
+/// ephemeral key (a null key name: Windows stores nothing) and frees its handle, so no named key
+/// exists at any moment and nothing needs a delete. Any failure answers false, so the join makes a
+/// key file.
 pub(super) fn provider_opens() -> bool {
     let Ok(provider) = provider(PLATFORM) else {
         return false;
     };
-    let name = format!("open-pact-probe-{}", uuid::Uuid::new_v4());
     let mut raw = 0;
     let created = unsafe {
         NCryptCreatePersistedKey(
             provider.0,
             &mut raw,
             BCRYPT_ECDSA_P256_ALGORITHM,
-            wide(&name).as_ptr(),
+            ptr::null(),
             0,
             FLAGS,
         )
@@ -74,14 +74,10 @@ pub(super) fn provider_opens() -> bool {
     if created != 0 {
         return false;
     }
+    // The handle frees the key when it drops, finalized or not.
     let key = Handle(raw);
-    let finalized = unsafe { NCryptFinalizeKey(key.0, NCRYPT_SILENT_FLAG) } == 0;
-    let deleted = unsafe { NCryptDeleteKey(key.0, NCRYPT_SILENT_FLAG) } == 0;
-    if deleted {
-        // NCryptDeleteKey freed the handle, so the destructor must not free it again.
-        std::mem::forget(key);
-    }
-    finalized && deleted
+    let finalized = unsafe { NCryptFinalizeKey(key.0, NCRYPT_SILENT_FLAG) };
+    finalized == 0
 }
 
 fn file_owner_sid(path: &Path) -> Result<String> {
