@@ -414,6 +414,8 @@ pub const WORDS: Words = Words {
         rules_waiting_title: "Čeká nová verze pravidel",
         rules_waiting_body: "Přečtěte si, co se mění, a odsouhlaste to.",
         rules_header_version: |number: i64| format!("Pravidla verze {number}"),
+        rules_verified: "Ověřeno",
+        rules_card_version: |number: i64| format!("verze {number}"),
         rules_checks_heading: "Co firma kontroluje",
         rules_col_rule: "Pravidlo",
         rules_col_requires: "Firma vyžaduje",

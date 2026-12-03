@@ -390,6 +390,8 @@ pub const WORDS: Words = Words {
         rules_waiting_title: "A new version of the rules is waiting",
         rules_waiting_body: "Read what changes, then agree to it.",
         rules_header_version: |number: i64| format!("Rules version {number}"),
+        rules_verified: "Verified",
+        rules_card_version: |number: i64| format!("version {number}"),
         rules_checks_heading: "What the company checks",
         rules_col_rule: "Rule",
         rules_col_requires: "Company requires",

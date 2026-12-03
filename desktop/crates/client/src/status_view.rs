@@ -1,6 +1,6 @@
-//! The status screen as cards: a hero card with a ring, the time to fix, one card per item to fix,
-//! the settings, and the footer. Only layout lives here; every text and every state comes from the
-//! same functions as before.
+//! The status screen as cards: the check result card (the ring, the settings rows and the check
+//! buttons), one card per item to fix, the automatic checks, the company rules and the app management.
+//! Only layout lives here; every text and every state comes from the same functions as before.
 
 use super::*;
 use gpui_component::Icon;
@@ -194,6 +194,21 @@ impl AppView {
                 });
         }
         let device = self.device(status);
+        // The company and the badge come from the manifest this device holds; the version number
+        // comes from the company history that the rules screen loaded, for the same signed hash.
+        let company = device
+            .held
+            .or(device.manifest)
+            .map(|manifest| manifest.body().issuer.clone());
+        let verified = device
+            .held
+            .zip(status.manifest.as_ref())
+            .is_some_and(|(held, evidence)| held.hash() == &evidence.signed);
+        let version = self
+            .signed_version
+            .as_ref()
+            .filter(|(hash, _)| status.manifest.as_ref().is_some_and(|m| &m.signed == hash))
+            .map(|(_, number)| *number);
         let fixed = self.fixed_items(status);
         let head = headline_fixed(status, w, fixed);
         let sent_at = status
@@ -279,10 +294,10 @@ impl AppView {
                     ))
                     .into_any_element()
             };
-        // A waiting manifest comes first: it is the one thing that needs the owner.
-        let waiting = review_pending(status).then(|| self.waiting_banner(w, cx));
-        let mut view = column().gap(px(10.)).children(waiting).child(
-            card()
+        // The check result card: the headline and the ring, then the settings rows and the footer.
+        let mut result = card().p_0().child(
+            div()
+                .flex()
                 .flex_row()
                 .items_center()
                 .gap(px(16.))
@@ -327,68 +342,17 @@ impl AppView {
                 (grace > 0.).then(|| ((deadline - now).as_seconds_f64() / grace) as f32)
             });
             if let Some(text) = item.note.clone() {
-                view = view.child(
+                result = result.child(
                     div()
                         .flex()
                         .flex_col()
                         .gap(px(6.))
-                        .px(px(4.))
-                        .py(px(2.))
+                        .px(px(18.))
+                        .pb(px(12.))
                         .child(note(text))
                         .when_some(fraction, |time, fraction| time.child(time_bar(fraction))),
                 );
             }
-        }
-
-        if let Some(cli) = &status.update {
-            let (text, command) = update::cli_notice(w, &cli.latest, cli.command);
-            let command = command.map(str::to_owned);
-            view = view.child(
-                card()
-                    .flex_row()
-                    .items_start()
-                    .gap_4()
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .flex_1()
-                            .min_w_0()
-                            .gap_1()
-                            .child(div().font_weight(FontWeight::SEMIBOLD).child(text))
-                            .when_some(command.clone(), |item, command| {
-                                item.child(runs(w.status.runs, command))
-                            }),
-                    )
-                    .when_some(command, |row, command| {
-                        row.child(
-                            self.in_view(
-                                "cli-update",
-                                Button::new("cli-update")
-                                    .label(w.update.update_button)
-                                    .small()
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.run(Operation::UpdateCli(command.clone()), cx)
-                                    })),
-                                cx,
-                            ),
-                        )
-                    }),
-            );
-        }
-
-        // One card per item to fix.
-        for (i, item) in shown.iter().enumerate() {
-            // The note of the item that ends first stands under the hero; a note of the same words in
-            // another card would say it twice.
-            let hide_note = soonest.is_some_and(|first| {
-                first == i || (item.deadline.is_some() && item.note == shown[first].note)
-            });
-            view = view.child(self.item_card(status, i, item, hide_note, cx));
-        }
-
-        if let Some(check) = last_check.filter(|check| !check.accepted) {
-            view = view.child(rejection_panel(w, check));
         }
 
         // The settings.
@@ -418,46 +382,6 @@ impl AppView {
             .collect::<Vec<_>>()
             .join(" · ")
         });
-        let signed = status.manifest.as_ref().map(|m| m.signed.to_string());
-        let agreement = status
-            .manifest
-            .as_ref()
-            .and_then(|m| agreement_text(w, &m.agreement));
-        view = view.child(
-            card()
-                .gap(px(6.))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            Icon::new(IconName::Timer)
-                                .flex_none()
-                                .size_4()
-                                .text_color(rgb(pal().ink_2)),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child(w.status.send_results_automatically),
-                        )
-                        .child(
-                            self.in_view(
-                                "schedule",
-                                Switch::new("schedule")
-                                    .checked(consented)
-                                    .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                                        this.run(Operation::Schedule(*checked), cx)
-                                    })),
-                                cx,
-                            ),
-                        ),
-                )
-                .child(note(policy_text(w, &status.schedule.policy))),
-        );
         let mut rows: Vec<(AnyElement, AnyElement)> = vec![(
             w.status.last_result.into_any_element(),
             last_result.clone().into_any_element(),
@@ -512,29 +436,13 @@ impl AppView {
                 library_text(w, text).into_any_element(),
             ));
         }
-        rows.push((
-            w.status.what_is_checked.into_any_element(),
-            div()
-                .flex()
-                .flex_col()
-                .when(!self.narrow, |column| column.items_end())
-                .gap_1()
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(w.status.signed_by_you)
-                        .when_some(signed, |line, hash| line.child(hash_chip(&hash))),
-                )
-                .when_some(agreement, |col, text| col.child(note(text)))
-                .into_any_element(),
-        ));
         let count = rows.len();
-        view =
-            view.child(card().py(px(4.)).children(rows.into_iter().enumerate().map(
-                |(index, (key, value))| card_row(key, value, index + 1 == count, self.narrow),
-            )));
+        result =
+            result.child(div().flex().flex_col().px(px(18.)).py(px(4.)).children(
+                rows.into_iter().enumerate().map(|(index, (key, value))| {
+                    card_row(key, value, index + 1 == count, self.narrow)
+                }),
+            ));
 
         // The footer: when the device was last checked, and the two buttons.
         let checked = last_check
@@ -549,15 +457,15 @@ impl AppView {
             .check_line
             .as_ref()
             .map(|line| check_line_text(w, line));
-        view = view.child(
+        result = result.child(
             div()
                 .id("footer")
                 .flex()
-                .flex_wrap()
-                .items_center()
-                .justify_between()
-                .gap_3()
-                .px(px(4.))
+                .flex_col()
+                .items_start()
+                .gap_2()
+                .px(px(18.))
+                .pb(px(18.))
                 .child(
                     div()
                         .min_w_0()
@@ -625,8 +533,96 @@ impl AppView {
                         }),
                 ),
         );
+        let mut view = column().gap(px(10.)).child(result);
+        if let Some(cli) = &status.update {
+            let (text, command) = update::cli_notice(w, &cli.latest, cli.command);
+            let command = command.map(str::to_owned);
+            view = view.child(
+                card()
+                    .flex_row()
+                    .items_start()
+                    .gap_4()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_1()
+                            .child(div().font_weight(FontWeight::SEMIBOLD).child(text))
+                            .when_some(command.clone(), |item, command| {
+                                item.child(runs(w.status.runs, command))
+                            }),
+                    )
+                    .when_some(command, |row, command| {
+                        row.child(
+                            self.in_view(
+                                "cli-update",
+                                Button::new("cli-update")
+                                    .label(w.update.update_button)
+                                    .small()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.run(Operation::UpdateCli(command.clone()), cx)
+                                    })),
+                                cx,
+                            ),
+                        )
+                    }),
+            );
+        }
+
+        // One card per item to fix.
+        for (i, item) in shown.iter().enumerate() {
+            // The note of the item that ends first stands under the hero; a note of the same words in
+            // another card would say it twice.
+            let hide_note = soonest.is_some_and(|first| {
+                first == i || (item.deadline.is_some() && item.note == shown[first].note)
+            });
+            view = view.child(self.item_card(status, i, item, hide_note, cx));
+        }
+
+        if let Some(check) = last_check.filter(|check| !check.accepted) {
+            view = view.child(rejection_panel(w, check));
+        }
+
+        view = view.child(
+            card()
+                .gap(px(6.))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            Icon::new(IconName::Timer)
+                                .flex_none()
+                                .size_4()
+                                .text_color(rgb(pal().ink_2)),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(w.status.send_results_automatically),
+                        )
+                        .child(
+                            self.in_view(
+                                "schedule",
+                                Switch::new("schedule")
+                                    .checked(consented)
+                                    .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                        this.run(Operation::Schedule(*checked), cx)
+                                    })),
+                                cx,
+                            ),
+                        ),
+                )
+                .child(note(policy_text(w, &status.schedule.policy))),
+        );
+        view =
+            view.child(self.rules_card(w, cx, company, version, verified, review_pending(status)));
         if self.all_controls {
-            view = view.child(label(w.status.every_check));
             let mut every = table();
             if let Some(check) = last_check {
                 for control in &check.controls {
@@ -646,15 +642,21 @@ impl AppView {
                     ));
                 }
             }
-            view = view.child(every);
+            let mut every_card = card()
+                .gap(px(10.))
+                .child(label(w.status.every_check))
+                .child(every);
             for limitation in &status.limitations {
-                view = view.child(note(library_text(w, limitation)));
+                every_card = every_card.child(note(library_text(w, limitation)));
             }
+            view = view.child(every_card);
         }
         view.child(
-            div()
-                .flex()
-                .gap_1()
+            card()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
                 .child(
                     self.in_view(
                         "refresh",
@@ -665,22 +667,7 @@ impl AppView {
                             false,
                             cx,
                         )
-                        .ghost()
-                        .small(),
-                        cx,
-                    ),
-                )
-                .child(
-                    self.in_view(
-                        "rules",
-                        self.button(
-                            "rules",
-                            w.status.company_rules,
-                            |_, _| Operation::Rules,
-                            false,
-                            cx,
-                        )
-                        .ghost()
+                        .outline()
                         .small(),
                         cx,
                     ),
@@ -715,12 +702,82 @@ impl AppView {
                             false,
                             cx,
                         )
-                        .ghost()
+                        .outline()
+                        .danger()
                         .small(),
                         cx,
                     ),
                 ),
         )
+    }
+
+    /// The company rules card: the company and its version, the badge when this computer holds the
+    /// version it signed, and the waiting strip. A click on the top row opens the Company rules.
+    fn rules_card(
+        &self,
+        w: &Words,
+        cx: &mut Context<Self>,
+        company: Option<String>,
+        version: Option<i64>,
+        verified: bool,
+        waiting: bool,
+    ) -> Div {
+        let meta = company
+            .into_iter()
+            .chain(version.map(|number| (w.status.rules_card_version)(number)))
+            .collect::<Vec<_>>()
+            .join(" · ");
+        let top = div()
+            .id("rules-card")
+            .flex()
+            .items_center()
+            .gap_3()
+            .cursor_pointer()
+            .on_click(cx.listener(|this, _, _, cx| this.run(Operation::Rules, cx)))
+            .child(
+                div()
+                    .flex_none()
+                    .size(px(40.))
+                    .rounded(px(10.))
+                    .bg(rgb(pal().card_page))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        Icon::new(IconName::Building2)
+                            .size(px(20.))
+                            .text_color(rgb(pal().ink_2)),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w_0()
+                    .gap(px(2.))
+                    .child(
+                        div()
+                            .text_size(px(16.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(pal().ink))
+                            .child(w.status.company_rules),
+                    )
+                    .when(!meta.is_empty(), |text| text.child(note(meta))),
+            )
+            .when(verified, |row| {
+                row.child(pill(w.status.rules_verified, Tone::Good).flex_none())
+            })
+            .child(
+                Icon::new(IconName::ChevronRight)
+                    .flex_none()
+                    .size(px(18.))
+                    .text_color(rgb(pal().ink_2)),
+            );
+        card()
+            .gap(px(12.))
+            .child(top)
+            .when(waiting, |column| column.child(self.waiting_banner(w, cx)))
     }
 
     /// One item to fix: its icon and name, the pill, the two columns, the fix hint and the button.

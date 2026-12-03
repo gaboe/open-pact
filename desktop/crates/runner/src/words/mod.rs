@@ -446,6 +446,10 @@ pub struct StatusWords {
     pub rules_waiting_body: &'static str,
     /// "Rules version 4", the header line: the argument is the number the company gave.
     pub rules_header_version: fn(i64) -> String,
+    /// The badge of the company rules card: this computer holds the version it signed.
+    pub rules_verified: &'static str,
+    /// The version of the company rules on the company rules card, as in "verze 4".
+    pub rules_card_version: fn(i64) -> String,
     pub rules_checks_heading: &'static str,
     pub rules_col_rule: &'static str,
     pub rules_col_requires: &'static str,
@@ -1031,6 +1035,7 @@ pub(crate) mod wording_checks {
             EN.status.rules_dates,
             EN.status.rules_state_in_force,
             EN.status.rules_state_waiting,
+            EN.status.rules_verified,
             EN.status.rules_waiting_title,
             EN.status.rules_waiting_body,
             EN.status.rules_checks_heading,
@@ -1227,6 +1232,7 @@ pub(crate) mod wording_checks {
                 CS.status.rules_state_in_force,
             ),
             (EN.status.rules_state_waiting, CS.status.rules_state_waiting),
+            (EN.status.rules_verified, CS.status.rules_verified),
             (EN.status.rules_waiting_title, CS.status.rules_waiting_title),
             (EN.status.rules_waiting_body, CS.status.rules_waiting_body),
             (

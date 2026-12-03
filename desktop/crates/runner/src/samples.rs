@@ -639,6 +639,18 @@ pub fn report_card_good() -> Report {
     report
 }
 
+/// The status of the dashboard pictures: everything in order, and the device holds the manifest that it
+/// signed, so the company card shows the badge.
+pub fn report_dashboard() -> Report {
+    let mut report = report_card_good();
+    let signed = manifest_card().hash().clone();
+    if let Some(evidence) = report.manifest.as_mut() {
+        evidence.signed = signed.clone();
+        evidence.enforced = Some(signed);
+    }
+    report
+}
+
 /// Only the failed VPN probe.
 pub fn report_vpn_only() -> Report {
     let mut report = online();

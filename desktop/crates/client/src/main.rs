@@ -832,6 +832,9 @@ struct AppView {
     agreement: status_view::Agreement,
     /// The focus handles of the section headers of the Company rules screen, by name.
     rules_handles: std::cell::RefCell<std::collections::HashMap<SharedString, FocusHandle>>,
+    /// The version that this device signed, with its hash, as the company history last showed it.
+    /// The status screen names the version only while its hash is the one the status reports.
+    signed_version: Option<(open_pact_core::ManifestHash, i64)>,
     /// The systems and the versions of the Company rules screen that are open, by their place in
     /// the list.
     open_systems: std::collections::BTreeSet<usize>,
@@ -914,6 +917,7 @@ impl AppView {
             lock: LockSlot::default(),
             agreement: Default::default(),
             rules_handles: Default::default(),
+            signed_version: None,
             open_systems: Default::default(),
             open_versions: Default::default(),
             language_choice: {
@@ -3186,6 +3190,8 @@ fn snapshots(output: PathBuf) {
         ("client-b-good-cs", Screen::Status(Arc::new(samples::report_card_good()))),
         ("client-b-good-420", Screen::Status(Arc::new(samples::report_card_good()))),
         ("client-b-good-420-cs", Screen::Status(Arc::new(samples::report_card_good()))),
+        ("client-b-dashboard", Screen::Status(Arc::new(samples::report_dashboard()))),
+        ("client-b-dashboard-cs", Screen::Status(Arc::new(samples::report_dashboard()))),
         ("client-n-lost-response", Screen::Status(Arc::new(samples::report_lost_response()))),
         ("client-m-current-state", Screen::Status(Arc::new(samples::report_current_state()))),
         ("client-m-current-state-cs", Screen::Status(Arc::new(samples::report_current_state()))),
@@ -3508,6 +3514,8 @@ fn snapshots(output: PathBuf) {
             "client-m-current-state" | "client-m-current-state-cs" => (1100., 900.),
             "client-p-password-length" | "client-p-password-length-cs" => (1100., 900.),
             "client-b-fix" | "client-b-fix-cs" => (520., 1500.),
+            "client-b-dashboard" | "client-b-dashboard-cs" => (520., 1300.),
+            "client-b-waiting" | "client-b-waiting-cs" => (520., 1300.),
             _ => (520., 740.),
         };
         for theme in [ThemeChoice::Light, ThemeChoice::Dark] {
@@ -3584,6 +3592,12 @@ fn snapshots(output: PathBuf) {
                     }
                     if name.starts_with("client-b-fix") || name.starts_with("client-b-good") {
                         app.manifest = Some(samples::manifest_card());
+                    }
+                    if name.starts_with("client-b-dashboard") {
+                        // The device holds the manifest it signed, and the rules screen showed its version 4.
+                        let signed = samples::manifest_card().hash().clone();
+                        app.manifest = Some(samples::manifest_card());
+                        app.signed_version = Some((signed, 4));
                     }
                     if name.starts_with("client-n-lost-response") {
                         app.manifest = Some(samples::manifest());

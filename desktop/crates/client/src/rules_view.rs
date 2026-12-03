@@ -169,10 +169,24 @@ pub(super) fn header_state(agreement: &Agreement, rules: &CompanyRules) -> Heade
     }
 }
 
+/// The version that this device signed, with its hash, when the company history showed its number.
+/// The status screen names the version of the same hash.
+pub(super) fn signed_version(rules: &CompanyRules) -> Option<(open_pact_core::ManifestHash, i64)> {
+    let number = match &rules.history {
+        History::Checked { versions, .. } => versions
+            .iter()
+            .find(|version| version.check == VersionCheck::SignedHere)
+            .and_then(|version| version.version),
+        _ => None,
+    }?;
+    Some((rules.signed_hash.clone(), number))
+}
+
 impl AppView {
     /// Opens the version that this device signed, and the system of this computer, as the page
     /// first shows them. A new screen of the rules starts from here.
     pub(super) fn reset_rules_view(&mut self, rules: &CompanyRules) {
+        self.signed_version = signed_version(rules);
         self.open_systems = rules
             .terms
             .systems
