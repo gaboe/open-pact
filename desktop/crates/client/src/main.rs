@@ -843,6 +843,9 @@ struct AppView {
     version_reading: Option<open_pact_core::ManifestHash>,
     /// A status was accepted and the screen may start the read of its number.
     version_wanted: bool,
+    /// The status came from a refresh: its read replaces the stored number, also when the hashes
+    /// did not change, because two versions can hold the same manifest.
+    version_refresh: bool,
     /// The operation that started last, for a test to read.
     #[cfg(test)]
     last_started: Option<std::mem::Discriminant<Operation>>,
@@ -938,6 +941,7 @@ impl AppView {
             version_key: None,
             version_reading: None,
             version_wanted: false,
+            version_refresh: false,
             #[cfg(test)]
             last_started: None,
             // A test never reads the company: it gives the app a fake where it needs one.
@@ -1514,7 +1518,10 @@ impl AppView {
             Ok(Outcome::Preview(preview, invitation)) => {
                 self.screen = Screen::Review(Arc::new(preview), invitation);
             }
-            Ok(Outcome::Status(status)) => self.show_status(status),
+            Ok(Outcome::Status(status)) => {
+                self.show_status(status);
+                self.version_refresh = true;
+            }
             Ok(Outcome::Scheduled(status, active)) => {
                 self.active = active;
                 self.show_status(status);
@@ -1655,6 +1662,7 @@ impl AppView {
         if !std::mem::take(&mut self.version_wanted) {
             return;
         }
+        let refresh = std::mem::take(&mut self.version_refresh);
         let Screen::Status(status) = &self.screen else {
             return;
         };
@@ -1668,11 +1676,13 @@ impl AppView {
             return;
         }
         let hash = evidence.signed.clone();
-        // The number of this very manifest is known already, or its read is running.
-        if self
-            .signed_version
-            .as_ref()
-            .is_some_and(|(known, _)| *known == hash)
+        // The number of this very manifest is known already, or its read is running. A refresh
+        // reads again: the same hash can belong to another version now.
+        if (!refresh
+            && self
+                .signed_version
+                .as_ref()
+                .is_some_and(|(known, _)| *known == hash))
             || self.version_reading.as_ref() == Some(&hash)
         {
             return;
@@ -4790,6 +4800,96 @@ mod tests {
                 "a status of other rules starts no read"
             );
         }
+    }
+
+    /// The refresh button reads the history again for the card, also when the signed and the
+    /// enforced hash did not change: two versions can hold one manifest.
+    #[cfg(feature = "snapshot")]
+    #[gpui::test]
+    fn a_refresh_with_the_same_hashes_replaces_the_stored_number(cx: &mut gpui::TestAppContext) {
+        let signed = samples::manifest_card().hash().clone();
+        let (view, cx) = check_window(cx, samples::report_dashboard());
+        let (gate, starts) = gated_reads(&view, cx);
+        view.update_in(cx, |view, _, cx| {
+            view.on_reply(Ok(Outcome::Status(samples::report_dashboard())), cx);
+        });
+        gate.open(Ok(Some((signed.clone(), 2))));
+        cx.run_until_parked();
+        assert!(card_meta(cx, "version 2"));
+        assert_eq!(starts.get(), 1);
+        let (gate, starts) = gated_reads(&view, cx);
+        view.update_in(cx, |view, _, cx| {
+            view.on_reply(Ok(Outcome::Status(samples::report_dashboard())), cx);
+        });
+        assert_eq!(starts.get(), 1, "the refresh reads the history again");
+        gate.open(Ok(Some((signed, 1))));
+        cx.run_until_parked();
+        assert!(card_meta(cx, "version 1"));
+        assert!(!card_meta(cx, "version 2"));
+    }
+
+    /// A card read is held while the detail stores its number: the held answer does not overwrite it.
+    #[cfg(feature = "snapshot")]
+    #[gpui::test]
+    fn a_number_from_the_detail_is_not_overwritten_by_an_older_card_read(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let mut rules = samples::rules_checked();
+        let signed = samples::manifest_card().hash().clone();
+        rules.signed_hash = signed.clone();
+        if let open_pact_client::History::Checked {
+            enforced,
+            enforced_version,
+            ..
+        } = &mut rules.history
+        {
+            *enforced = signed.clone();
+            *enforced_version = Some(1);
+        }
+        let (view, cx) = check_window(cx, samples::report_dashboard());
+        let (gate, _) = gated_reads(&view, cx);
+        view.update_in(cx, |view, _, cx| {
+            view.on_reply(Ok(Outcome::Status(samples::report_dashboard())), cx);
+            view.reset_rules_view(&rules);
+            assert_eq!(view.signed_version, Some((signed.clone(), 1)));
+        });
+        gate.open(Ok(Some((signed.clone(), 2))));
+        cx.run_until_parked();
+        assert_eq!(
+            view.read_with(cx, |view, _| view.signed_version.clone()),
+            Some((signed, 1))
+        );
+    }
+
+    /// A history cut at its limit can hide a second row: an older gateway gives no number then.
+    #[cfg(feature = "snapshot")]
+    #[test]
+    fn an_incomplete_history_without_a_number_from_the_gateway_names_no_version() {
+        let mut rules = samples::rules_checked();
+        let signed = rules.signed_hash.clone();
+        if let open_pact_client::History::Checked {
+            versions,
+            more,
+            enforced_version,
+            ..
+        } = &mut rules.history
+        {
+            *enforced_version = None;
+            *more = false;
+            let held = versions
+                .iter()
+                .filter(|row| {
+                    row.manifest_hash == signed
+                        && row.check == open_pact_client::VersionCheck::SignedHere
+                })
+                .count();
+            assert_eq!(held, 1, "the sample has one row for the signed hash");
+        }
+        assert!(rules_view::signed_version(&rules).is_some());
+        if let open_pact_client::History::Checked { more, .. } = &mut rules.history {
+            *more = true;
+        }
+        assert_eq!(rules_view::signed_version(&rules), None);
     }
 
     /// One read runs for one status: the same status again, a failed other operation and a revoked

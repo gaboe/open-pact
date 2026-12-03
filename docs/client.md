@@ -328,7 +328,7 @@ Dates, version numbers and the version in force come from the company's server. 
 
 Each version shows its changes against the next older version whose text matched its hash, and it names that version. A version that failed its check is never compared and never the base of a comparison. "First version" appears only when no older version is listed and the gateway holds no more. Otherwise a version without an older verified one says "No earlier verified version shown".
 
-Several rows can hold one hash, because a save always adds a row. The card names a version number only from `enforced_version`. A gateway that sends none gives a number only when exactly one verified row holds the enforced hash. A version is "in force" when its hash is the manifest that this gateway instance enforces now. The gateway sends that hash from its memory in the `enforced` field of its answer. The log does not prove it. A new version is stored as active at once, but the gateway loads it up to about 10 seconds later. In that time the database flag (`stored_active` in the JSON) already names the new version, and `enforced` still names the old one. The header of the screen says "In force" only when the last status confirmed the agreement with the company's server for the same version that this device has signed now; the status result carries the hash of the version it checked. Otherwise it says that the state is unknown, and why.
+Several rows can hold one hash, because a save always adds a row. The card names a version number only from `enforced_version`. A gateway that sends none gives a number only when the history is complete (`more` is false) and exactly one verified row holds the enforced hash. A version is "in force" when its hash is the manifest that this gateway instance enforces now. The gateway sends that hash from its memory in the `enforced` field of its answer. The log does not prove it. A new version is stored as active at once, but the gateway loads it up to about 10 seconds later. In that time the database flag (`stored_active` in the JSON) already names the new version, and `enforced` still names the old one. The header of the screen says "In force" only when the last status confirmed the agreement with the company's server for the same version that this device has signed now; the status result carries the hash of the version it checked. Otherwise it says that the state is unknown, and why.
 
 When the signed manifest sets `allow_split_views = true`, no witness has to cosign the log. The screen and the command then add a fixed note: the proofs cannot show that other devices see the same history.
 
@@ -795,7 +795,7 @@ On a failure the last line is `{"error": "..."}`. A failure that an app can act 
     ],
     "more": false,
     "enforced": "sha256:…",
-    "enforced_version": 2
+    "enforced_version": 3
   },
   "split_views_allowed": false
 }

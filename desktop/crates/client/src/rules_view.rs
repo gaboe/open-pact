@@ -177,10 +177,12 @@ pub(super) fn signed_version(rules: &CompanyRules) -> Option<(open_pact_core::Ma
             versions,
             enforced,
             enforced_version,
-            ..
+            more,
         } if *enforced == rules.signed_hash => match enforced_version {
             Some(number) => Some(*number),
             // An older gateway sends no number: a hash held by two rows names no version.
+            // A history cut at its limit can hide the second row, so it names none either.
+            None if *more => None,
             None => {
                 let mut same = versions.iter().filter(|version| {
                     version.manifest_hash == *enforced && version.check == VersionCheck::SignedHere
@@ -203,6 +205,9 @@ impl AppView {
         match signed_version(rules) {
             Some((hash, number)) if self.number_applies(&hash) => {
                 self.signed_version = Some((hash, number));
+                // A card read that started earlier must not overwrite this number.
+                self.version_reading = None;
+                self.version_load += 1;
             }
             Some(_) => {}
             // The history names no number for the rules that were signed: the status screen
