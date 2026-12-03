@@ -244,7 +244,8 @@ fn spawn(
     env: &[(&str, &str)],
     piped_stdin: bool,
 ) -> std::io::Result<std::process::Child> {
-    Command::new(program)
+    // The job program has no console: a console child gets a window of its own without this.
+    crate::child_window::hide(&mut Command::new(program))
         .args(args)
         .env("LC_ALL", "C")
         .envs(env.iter().copied())

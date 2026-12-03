@@ -308,6 +308,19 @@ pub fn refresh_installed(
     bundled: &Path,
     installed: &Path,
 ) -> Result<Installed, String> {
+    refresh_installed_with(runner, log, bundled, installed, cfg!(windows))
+}
+
+/// `refresh_installed`, with `with_job` saying whether the job program belongs to the install
+/// (Windows). Both files must match the bundle: a start after an install that stopped between them
+/// puts the missing or old one in place.
+fn refresh_installed_with(
+    runner: &Runner,
+    log: &OperationLog,
+    bundled: &Path,
+    installed: &Path,
+    with_job: bool,
+) -> Result<Installed, String> {
     // A version check that hangs must not keep the app from ever showing its first screen.
     let runner = &runner.with_timeout(STARTUP_TIMEOUT);
     if !installed.is_file() {
@@ -319,11 +332,13 @@ pub fn refresh_installed(
         return Ok(Installed::Missing);
     }
     let wanted = client::version(runner, bundled)?;
-    if client::version(runner, installed).is_ok_and(|found| found == wanted) {
+    if client::version(runner, installed).is_ok_and(|found| found == wanted)
+        && client::job_current(runner, bundled, installed, with_job)
+    {
         return Ok(Installed::Current);
     }
     let place = log.begin("Replace the installed command line tool");
-    let result = client::install(runner, bundled, installed);
+    let result = client::install_with(runner, bundled, installed, with_job);
     log.finish(
         place,
         result.clone().map(|()| {
@@ -964,6 +979,60 @@ mod tests {
         let package = Runner::default();
         refresh_installed(&package, &OperationLog::default(), &installed, &installed).unwrap();
         assert!(package.logs().is_empty());
+    }
+
+    /// An install that stopped between the two Windows files leaves the new tool beside an old or
+    /// missing job program. The next start looks at both and puts the pair right.
+    #[cfg(unix)]
+    #[test]
+    fn the_start_repairs_a_pair_with_a_missing_or_old_job_program() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let script = |path: &Path, version: &str| {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(
+                path,
+                format!("#!/bin/sh\necho 'open-pact-client {version}'\n"),
+            )
+            .unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        let bundled = temp.path().join("bundle/open-pact-client");
+        let bundled_job = temp.path().join("bundle/open-pact-client-job.exe");
+        script(&bundled, "2.0.0");
+        script(&bundled_job, "2.0.0");
+        let installed = temp.path().join("bin/open-pact-client");
+        let installed_job = temp.path().join("bin/open-pact-client-job.exe");
+        let start = |with_job| {
+            refresh_installed_with(
+                &Runner::default(),
+                &OperationLog::default(),
+                &bundled,
+                &installed,
+                with_job,
+            )
+            .unwrap()
+        };
+        let version_of = |path: &Path| client::version(&Runner::default(), path).unwrap();
+        // The tool is new and the job program is missing.
+        script(&installed, "2.0.0");
+        assert_eq!(
+            start(false),
+            Installed::Current,
+            "no job program on this OS"
+        );
+        assert_eq!(start(true), Installed::Replaced);
+        assert_eq!(version_of(&installed_job), "open-pact-client 2.0.0");
+        assert_eq!(start(true), Installed::Current);
+        // The job program is old.
+        script(&installed_job, "1.0.0");
+        assert_eq!(start(true), Installed::Replaced);
+        assert_eq!(version_of(&installed_job), "open-pact-client 2.0.0");
+        assert_eq!(start(true), Installed::Current);
+        // A bundle of an older release has no job program: nothing to keep in step.
+        std::fs::remove_file(&bundled_job).unwrap();
+        std::fs::remove_file(&installed_job).unwrap();
+        assert_eq!(start(true), Installed::Current);
     }
 
     #[test]

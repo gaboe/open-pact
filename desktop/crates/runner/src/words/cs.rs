@@ -243,7 +243,7 @@ pub const WORDS: Words = Words {
         windows_installer: "Aplikaci odeberete v Nastavení Windows > Aplikace > Nainstalované aplikace: odinstalujte open-pact client. Windows požádá o správce. Nejdřív to řekněte IT: IT musí před odinstalací odebrat úlohu pro celý počítač (docs/windows-machine-install.md, část Remove the package).",
         windows_folder: |folder: &str| {
             format!(
-                "Aplikaci odeberete tak, že ji ukončíte a ze složky {folder} smažete soubory open-pact.exe, open-pact-admin.exe a open-pact-client.exe. Ostatní soubory ve složce nemažte."
+                "Aplikaci odeberete tak, že ji ukončíte a ze složky {folder} smažete soubory open-pact.exe, open-pact-admin.exe, open-pact-client.exe a open-pact-client-job.exe. Ostatní soubory ve složce nemažte."
             )
         },
         mac_bundle: |app: &str| {

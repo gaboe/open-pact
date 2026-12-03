@@ -223,7 +223,7 @@ pub const WORDS: Words = Words {
         windows_installer: "To remove the app, open Windows Settings > Apps > Installed apps and uninstall open-pact client. Windows asks for an administrator. Tell IT first: IT must remove the computer-wide background task before the uninstall (docs/windows-machine-install.md, section Remove the package).",
         windows_folder: |folder: &str| {
             format!(
-                "To remove the app, quit it and delete these files from {folder}: open-pact.exe, open-pact-admin.exe and open-pact-client.exe. Do not delete other files in that folder."
+                "To remove the app, quit it and delete these files from {folder}: open-pact.exe, open-pact-admin.exe, open-pact-client.exe and open-pact-client-job.exe. Do not delete other files in that folder."
             )
         },
         mac_bundle: |app: &str| format!("To remove the app, quit it and move {app} to the Trash."),

@@ -303,11 +303,7 @@ pub(crate) fn read_machine_client() -> MachineClient {
     machine_client_from(probe, || {
         let mut command = std::process::Command::new(&machine);
         command.arg("--version");
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            command.creation_flags(0x0800_0000);
-        }
+        crate::child_window::hide(&mut command);
         let output = command.output()?;
         if !output.status.success() {
             bail!("`--version` failed with code {:?}", output.status.code());

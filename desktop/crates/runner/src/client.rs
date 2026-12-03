@@ -265,14 +265,48 @@ pub const JOB_PROGRAM: &str = "open-pact-client-job.exe";
 /// Installs the bundled command line tool at `destination`. On Windows it installs the job program
 /// beside it too, when the bundle has one.
 pub fn install(runner: &Runner, bundled: &Path, destination: &Path) -> Result<(), String> {
+    install_with(runner, bundled, destination, cfg!(windows))
+}
+
+/// `install`, with `with_job` saying whether the job program belongs to the install (Windows).
+pub(crate) fn install_with(
+    runner: &Runner,
+    bundled: &Path,
+    destination: &Path,
+    with_job: bool,
+) -> Result<(), String> {
     install_file(runner, bundled, destination)?;
-    if cfg!(windows) {
-        let job = bundled.with_file_name(JOB_PROGRAM);
-        if job.is_file() {
-            install_file(runner, &job, &destination.with_file_name(JOB_PROGRAM))?;
-        }
+    if let Some((job, installed)) = job_pair(bundled, destination, with_job) {
+        install_file(runner, &job, &installed)?;
     }
     Ok(())
+}
+
+/// The bundled job program and the place of its installed copy, when the job program belongs to the
+/// install and the bundle has one. A bundle of an older release has none.
+fn job_pair(bundled: &Path, destination: &Path, with_job: bool) -> Option<(PathBuf, PathBuf)> {
+    let job = bundled.with_file_name(JOB_PROGRAM);
+    (with_job && job.is_file()).then(|| (job, destination.with_file_name(JOB_PROGRAM)))
+}
+
+/// Whether the installed job program is the bundled one: it exists and prints the bundled version.
+/// An install that stopped between the two files leaves a new tool and an old or missing job
+/// program, and the task would keep running that one. `true` when no job program belongs to the
+/// install. The next start repairs a pair for which this is `false`.
+pub(crate) fn job_current(
+    runner: &Runner,
+    bundled: &Path,
+    installed: &Path,
+    with_job: bool,
+) -> bool {
+    let Some((job, copy)) = job_pair(bundled, installed, with_job) else {
+        return true;
+    };
+    copy.is_file()
+        && match (version(runner, &job), version(runner, &copy)) {
+            (Ok(wanted), Ok(found)) => wanted == found,
+            _ => false,
+        }
 }
 
 fn install_file(runner: &Runner, bundled: &Path, destination: &Path) -> Result<(), String> {
@@ -280,10 +314,21 @@ fn install_file(runner: &Runner, bundled: &Path, destination: &Path) -> Result<(
     let parent = destination.parent().ok_or("Invalid install destination")?;
     std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     let temporary = temporary_path(destination);
-    std::fs::copy(bundled, &temporary).map_err(|e| e.to_string())?;
-    if version(runner, &temporary)? != wanted {
+    if let Err(error) = copy_exclusive(bundled, &temporary) {
         let _ = std::fs::remove_file(&temporary);
-        return Err("Installed CLI version does not match the bundled CLI".into());
+        return Err(error.to_string());
+    }
+    // A check that fails leaves no staging file behind.
+    match version(runner, &temporary) {
+        Ok(found) if found == wanted => {}
+        Ok(_) => {
+            let _ = std::fs::remove_file(&temporary);
+            return Err("Installed CLI version does not match the bundled CLI".into());
+        }
+        Err(error) => {
+            let _ = std::fs::remove_file(&temporary);
+            return Err(error);
+        }
     }
     if cfg!(windows) && destination.exists() {
         return replace_aside(&temporary, destination);
@@ -295,16 +340,52 @@ fn install_file(runner: &Runner, bundled: &Path, destination: &Path) -> Result<(
 /// overwrite a running exe (os error 5: the OS job runs this file every minute), but it renames
 /// one. So the old file moves aside to a name of its own first, and the next install deletes it.
 fn replace_aside(temporary: &Path, destination: &Path) -> Result<(), String> {
+    replace_aside_with(temporary, destination, &|from, to| {
+        std::fs::rename(from, to)
+    })
+}
+
+/// `replace_aside` with the rename as an argument, so a test can make one step fail.
+fn replace_aside_with(
+    temporary: &Path,
+    destination: &Path,
+    rename: &dyn Fn(&Path, &Path) -> std::io::Result<()>,
+) -> Result<(), String> {
     sweep_old_copies(destination);
     let aside = old_copy_path(destination);
-    std::fs::rename(destination, &aside).map_err(|e| e.to_string())?;
-    if let Err(error) = std::fs::rename(temporary, destination) {
-        let _ = std::fs::rename(&aside, destination);
-        return Err(error.to_string());
+    rename(destination, &aside).map_err(|e| e.to_string())?;
+    if let Err(error) = rename(temporary, destination) {
+        // The old copy goes back. When that fails too, the person must see where it is: the tool is
+        // missing from its place until they move it.
+        return Err(match rename(&aside, destination) {
+            Ok(()) => {
+                let _ = std::fs::remove_file(temporary);
+                error.to_string()
+            }
+            Err(restore) => format!(
+                "{error}; the old copy could not be put back ({restore}). It is at {}, and the new copy is at {}.",
+                aside.display(),
+                temporary.display()
+            ),
+        });
     }
     // Fails while a process still runs the old file; the next install deletes it.
     let _ = std::fs::remove_file(&aside);
     Ok(())
+}
+
+/// Copies `from` to `to`, which must not exist: two installs at once never write one file. The
+/// copy keeps the permissions of `from`.
+fn copy_exclusive(from: &Path, to: &Path) -> std::io::Result<()> {
+    let mut source = std::fs::File::open(from)?;
+    let mut target = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(to)?;
+    std::io::copy(&mut source, &mut target)?;
+    target.sync_all()?;
+    drop(target);
+    std::fs::set_permissions(to, source.metadata()?.permissions())
 }
 
 /// A name for the old copy of `destination`, unique for each install, beside it. A fixed name
@@ -337,8 +418,14 @@ fn sweep_old_copies(destination: &Path) {
 
 /// The staging name for a copy that will replace `destination`. It must not contain "install":
 /// Windows Installer Detection treats such an unmanifested exe as a setup program and asks for elevation.
+/// The name is unique for each call, so two installs at once (two apps, two clicks) never share it.
 fn temporary_path(destination: &Path) -> PathBuf {
-    destination.with_extension("new")
+    static COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_nanos());
+    let count = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    destination.with_extension(format!("{}.{nanos}.{count}.new", std::process::id()))
 }
 
 /// The line that puts `directory` first on the PATH of a login shell.
@@ -601,6 +688,11 @@ pub fn removal_notes(
 pub fn cli_copy_notes(installed: &Path, profiles: &[PathBuf], windows: bool) -> Vec<RemovalNote> {
     let mut notes = vec![RemovalNote::CliCopy(installed.to_path_buf())];
     if windows {
+        // The job program that the install put beside the tool stays too.
+        let job = installed.with_file_name(JOB_PROGRAM);
+        if job.is_file() {
+            notes.push(RemovalNote::CliCopy(job));
+        }
         if let Some(directory) = installed.parent() {
             notes.push(RemovalNote::PathWindows(directory.to_path_buf()));
         }
@@ -1093,7 +1185,7 @@ mod tests {
                 "D:/tools/open-pact/open-pact.exe",
                 true,
                 InstallKind::Direct,
-                "delete these files from D:/tools/open-pact: open-pact.exe, open-pact-admin.exe and open-pact-client.exe",
+                "delete these files from D:/tools/open-pact: open-pact.exe, open-pact-admin.exe, open-pact-client.exe and open-pact-client-job.exe",
             ),
             (
                 "/Users/ana/Applications/open-pact.app/Contents/MacOS/open-pact",
@@ -1195,6 +1287,37 @@ mod tests {
     }
 
     #[test]
+    fn the_windows_notes_name_the_job_program_that_the_install_left_beside_the_tool() {
+        let dir = tempfile::tempdir().unwrap();
+        let installed = dir.path().join("open-pact-client.exe");
+        std::fs::write(&installed, b"tool").unwrap();
+        let alone = cli_copy_notes(&installed, &[], true);
+        assert_eq!(alone.len(), 2, "the tool and its PATH entry: {alone:?}");
+        let job = dir.path().join(JOB_PROGRAM);
+        std::fs::write(&job, b"job").unwrap();
+        let notes = cli_copy_notes(&installed, &[], true);
+        assert_eq!(notes.len(), 3, "{notes:?}");
+        for w in [&EN, &CS] {
+            assert!(
+                notes[1].text(w).contains(JOB_PROGRAM),
+                "{}",
+                notes[1].text(w)
+            );
+        }
+        for w in [&EN, &CS] {
+            assert!(
+                (w.notes.windows_folder)("D:/fictional").contains(JOB_PROGRAM),
+                "the folder note lists the job program"
+            );
+        }
+        assert_eq!(
+            cli_copy_notes(&installed, &[], false).len(),
+            1,
+            "no job program off Windows"
+        );
+    }
+
+    #[test]
     fn a_kept_folder_is_worded_in_each_language() {
         let kept = RemovalNote::Kept(PathBuf::from("/fictional/home"));
         assert_eq!(
@@ -1242,6 +1365,101 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&job).unwrap(), "job");
         let names = std::fs::read_dir(dir.path()).unwrap().count();
         assert_eq!(names, 3, "the old copy of this install is deleted too");
+    }
+
+    #[test]
+    fn two_installs_never_share_a_staging_file() {
+        let destination = Path::new("/fictional/bin/open-pact-client.exe");
+        assert_ne!(temporary_path(destination), temporary_path(destination));
+        let dir = tempfile::tempdir().unwrap();
+        let from = dir.path().join("from");
+        let to = dir.path().join("to");
+        std::fs::write(&from, "new").unwrap();
+        copy_exclusive(&from, &to).unwrap();
+        assert_eq!(std::fs::read_to_string(&to).unwrap(), "new");
+        let taken = copy_exclusive(&from, &to).unwrap_err();
+        assert_eq!(taken.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read_to_string(&to).unwrap(), "new");
+    }
+
+    #[test]
+    fn a_swap_that_cannot_put_the_old_copy_back_says_where_it_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let destination = dir.path().join("open-pact-client.exe");
+        let temporary = temporary_path(&destination);
+        std::fs::write(&destination, "old").unwrap();
+        std::fs::write(&temporary, "new").unwrap();
+        // The first rename moves the old copy aside. Then the new copy does not go in, and a
+        // parallel action took the place of the old one, so it cannot go back either.
+        let step = std::cell::Cell::new(0);
+        let error = replace_aside_with(&temporary, &destination, &|from, to| {
+            step.set(step.get() + 1);
+            match step.get() {
+                1 => std::fs::rename(from, to),
+                2 => Err(std::io::Error::other("the new copy is locked")),
+                _ => Err(std::io::Error::other("the place is taken")),
+            }
+        })
+        .unwrap_err();
+        assert!(error.contains("the new copy is locked"), "{error}");
+        assert!(error.contains("the place is taken"), "{error}");
+        assert!(error.contains(".old"), "{error}");
+        assert!(error.contains(&temporary.display().to_string()), "{error}");
+        assert!(temporary.is_file(), "the new copy stays for the person");
+        // Put back: the plain error comes back and the old copy is in place.
+        let dir = tempfile::tempdir().unwrap();
+        let destination = dir.path().join("open-pact-client.exe");
+        let temporary = temporary_path(&destination);
+        std::fs::write(&destination, "old").unwrap();
+        std::fs::write(&temporary, "new").unwrap();
+        let step = std::cell::Cell::new(0);
+        let error = replace_aside_with(&temporary, &destination, &|from, to| {
+            step.set(step.get() + 1);
+            if step.get() == 2 {
+                Err(std::io::Error::other("the new copy is locked"))
+            } else {
+                std::fs::rename(from, to)
+            }
+        })
+        .unwrap_err();
+        assert_eq!(error, "the new copy is locked");
+        assert_eq!(std::fs::read_to_string(&destination).unwrap(), "old");
+        assert!(!temporary.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_job_program_is_current_only_when_it_prints_the_bundled_version() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let script = |name: &str, version: &str| {
+            let path = dir.path().join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(
+                &path,
+                format!("#!/bin/sh\necho 'open-pact-client {version}'\n"),
+            )
+            .unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            path
+        };
+        let bundled = script("bundle/open-pact-client", "2.0.0");
+        let runner = Runner::default();
+        let installed = dir.path().join("bin/open-pact-client");
+        assert!(
+            job_current(&runner, &bundled, &installed, true),
+            "an older bundle has no job program"
+        );
+        script("bundle/open-pact-client-job.exe", "2.0.0");
+        assert!(!job_current(&runner, &bundled, &installed, true), "missing");
+        assert!(
+            job_current(&runner, &bundled, &installed, false),
+            "not this OS"
+        );
+        script("bin/open-pact-client-job.exe", "1.0.0");
+        assert!(!job_current(&runner, &bundled, &installed, true), "old");
+        script("bin/open-pact-client-job.exe", "2.0.0");
+        assert!(job_current(&runner, &bundled, &installed, true));
     }
 
     #[test]

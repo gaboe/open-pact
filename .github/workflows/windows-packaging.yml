@@ -107,7 +107,12 @@ jobs:
             # Scoop keeps the job program beside the client, where the per-user job looks for it.
             $installed = Join-Path (scoop prefix open-pact) 'open-pact-client-job.exe'
             if (-not (Test-Path -LiteralPath $installed)) { throw "Scoop did not install $installed." }
-            if ((& $installed --version) -notmatch '^open-pact-client-job ') { throw 'The job program does not print its version.' }
+            # A GUI program has no console, so PowerShell does not wait for it or read its output when
+            # the call is one command. Start-Process waits and writes its output to a file.
+            $versionFile = Join-Path $env:RUNNER_TEMP 'job-version.txt'
+            $started = Start-Process -FilePath $installed -ArgumentList '--version' -Wait -PassThru -RedirectStandardOutput $versionFile
+            if ($started.ExitCode -ne 0) { throw "The job program exited with code $($started.ExitCode)." }
+            if ((Get-Content -Raw -LiteralPath $versionFile) -notmatch '^open-pact-client-job ') { throw 'The job program does not print its version.' }
           } finally {
             Stop-Process -Id $server.Id -Force -ErrorAction SilentlyContinue
           }

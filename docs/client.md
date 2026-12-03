@@ -144,7 +144,12 @@ For Windows x86-64, run this copy for your own user. The SYSTEM job does not use
 ```powershell
 New-Item -ItemType Directory -Force "$env:USERPROFILE\bin" | Out-Null
 Copy-Item "$verifiedDir\open-pact-client-x86_64-pc-windows-msvc.exe" "$env:USERPROFILE\bin\open-pact-client.exe"
+if (Test-Path "$verifiedDir\open-pact-client-job-x86_64-pc-windows-msvc.exe") {
+  Copy-Item "$verifiedDir\open-pact-client-job-x86_64-pc-windows-msvc.exe" "$env:USERPROFILE\bin\open-pact-client-job.exe"
+}
 ```
+
+The second file is the job program. `schedule on` makes the per-user task run it, so the task opens no console window. It must sit beside `open-pact-client.exe` under the name `open-pact-client-job.exe`. A release before the job program has no such file, and its task runs `open-pact-client.exe`.
 
 The script needs GitHub CLI, Cosign, and `sha256sum` or `shasum`. Set `GH_REPO` when you verify a release from a fork.
 

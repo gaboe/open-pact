@@ -53,7 +53,9 @@ try {
 
   $staged = Join-Path $work 'app'
   Expand-Archive -Path $zip -DestinationPath $staged
-  foreach ($file in @('open-pact.exe', 'open-pact-admin.exe', 'open-pact-client.exe', 'open-pact-client-job.exe')) {
+  # open-pact-client-job.exe is in every archive since the job program exists. An older release
+  # has none, and its install needs none: the job then runs open-pact-client.exe.
+  foreach ($file in @('open-pact.exe', 'open-pact-admin.exe', 'open-pact-client.exe')) {
     if (-not (Test-Path (Join-Path $staged $file))) { Fail "the archive has no $file." }
   }
 
@@ -68,8 +70,26 @@ try {
   }
 
   New-Item -ItemType Directory -Path $dir -Force | Out-Null
+  # The Task Scheduler job runs open-pact-client-job.exe from this folder every minute, and Windows
+  # refuses to overwrite or delete an exe that runs (os error 5). It renames one. So each file in the
+  # way moves aside to a name of its own, the new file goes in, and the old file is deleted. A file
+  # that still runs stays as *.old and is deleted the next time.
   Get-ChildItem -Path $staged -File | ForEach-Object {
-    Copy-Item -Path $_.FullName -Destination (Join-Path $dir $_.Name) -Force
+    $name = $_.Name
+    Get-ChildItem -Path $dir -File -Filter "$name.*.old" -ErrorAction SilentlyContinue |
+      ForEach-Object { Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue }
+    $destination = Join-Path $dir $name
+    $aside = $null
+    if (Test-Path -LiteralPath $destination) {
+      $aside = "$destination.$([Guid]::NewGuid().ToString('N')).old"
+      Move-Item -LiteralPath $destination -Destination $aside -Force
+    }
+    try { Copy-Item -LiteralPath $_.FullName -Destination $destination -Force }
+    catch {
+      if ($aside) { Move-Item -LiteralPath $aside -Destination $destination -Force }
+      throw
+    }
+    if ($aside) { Remove-Item -LiteralPath $aside -Force -ErrorAction SilentlyContinue }
   }
 
   $menu = Join-Path ([Environment]::GetFolderPath('Programs')) 'open-pact'

@@ -34,11 +34,14 @@ assets=(
   open-pact-client-x86_64-apple-darwin
   open-pact-client-x86_64-unknown-linux-musl
   open-pact-client-x86_64-pc-windows-msvc.exe
-  open-pact-client-job-x86_64-pc-windows-msvc.exe
-  NOTICE
-  SHA256SUMS
 )
 release_assets=$(gh release view "$tag" --repo "$repo" --json assets --jq '.assets[].name')
+# A release before the job program has no such asset. A release that has it must have it signed too.
+job_asset=open-pact-client-job-x86_64-pc-windows-msvc.exe
+if grep -Fxq "$job_asset" <<< "$release_assets"; then
+  assets+=("$job_asset")
+fi
+assets+=(NOTICE SHA256SUMS)
 while IFS= read -r asset; do
   case "$asset" in
     open-pact-client_*.deb|open-pact-client-*.rpm) assets+=("$asset") ;;

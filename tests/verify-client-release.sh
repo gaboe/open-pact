@@ -31,6 +31,15 @@ if [ "${MOCK_GH_FAIL:-}" = 1 ]; then
 fi
 [ "$1" = release ] || exit 90
 shift
+# A release of an older tag has no job program.
+without_job() {
+  local kept=() asset
+  for asset in "$@"; do
+    [ "${MOCK_NO_JOB:-}" = 1 ] && [ "$asset" = open-pact-client-job-x86_64-pc-windows-msvc.exe ] && continue
+    kept+=("$asset")
+  done
+  assets=("${kept[@]}")
+}
 case "$1" in
   view)
     shift
@@ -50,6 +59,7 @@ case "$1" in
       NOTICE
       SHA256SUMS
     )
+    without_job "${assets[@]}"
     if [ "${MOCK_PACKAGE_ASSETS:-}" = 1 ]; then
       if [ "${MOCK_PRERELEASE:-}" = 1 ]; then
         assets+=(open-pact-client_0.3.1-rc.1_amd64.deb open-pact-client-0.3.1-rc.1-1.x86_64.rpm)
@@ -92,6 +102,7 @@ assets=(
   NOTICE
   SHA256SUMS
 )
+without_job "${assets[@]}"
 if [ "${MOCK_PACKAGE_ASSETS:-}" = 1 ]; then
   if [ "${MOCK_PRERELEASE:-}" = 1 ]; then
     assets+=(open-pact-client_0.3.1-rc.1_amd64.deb open-pact-client-0.3.1-rc.1-1.x86_64.rpm)
@@ -172,7 +183,9 @@ run_success() {
   local include_desktop=0
   local prerelease=0
   local release_tag=v1.2.3
+  local no_job=0
   for setting in "$@"; do
+    [ "$setting" = MOCK_NO_JOB=1 ] && no_job=1
     [ "$setting" = MOCK_PACKAGE_ASSETS=1 ] && include_packages=1
     [ "$setting" = MOCK_DESKTOP_ASSETS=1 ] && include_desktop=1
     [ "$setting" = MOCK_PRERELEASE=1 ] && prerelease=1
@@ -183,7 +196,7 @@ run_success() {
   local out
   env -u MOCK_GH_FAIL -u MOCK_MISSING -u MOCK_MISSING_BUNDLE \
     -u MOCK_BAD_CHECKSUM -u MOCK_COSIGN_FAIL -u MOCK_PACKAGE_ASSETS -u MOCK_DESKTOP_ASSETS \
-    -u MOCK_PRERELEASE -u MOCK_RELEASE_TAG \
+    -u MOCK_PRERELEASE -u MOCK_RELEASE_TAG -u MOCK_NO_JOB \
     "$@" "MOCK_WORK_PATH_FILE=$marker" "$script" "$release_tag" > "$output"
   out=$(sed -n '$s/^verified files: //p' "$output")
   [ -n "$out" ] || fail "$name did not print its verified directory last"
@@ -209,6 +222,10 @@ open-pact-client-x86_64-pc-windows-msvc.exe.sigstore.json
 open-pact-client-x86_64-unknown-linux-musl
 open-pact-client-x86_64-unknown-linux-musl.sigstore.json
 EXPECTED
+  if [ "$no_job" = 1 ]; then
+    grep -v 'open-pact-client-job-' "$tmp/$name.expected" > "$tmp/$name.expected.tmp"
+    mv "$tmp/$name.expected.tmp" "$tmp/$name.expected"
+  fi
   if [ "$include_packages" = 1 ]; then
     if [ "$prerelease" = 1 ]; then
       cat >> "$tmp/$name.expected" <<'EXPECTED'
@@ -283,6 +300,7 @@ run_missing_asset() {
 }
 
 run_success successful-download
+run_success release-without-the-job-program MOCK_NO_JOB=1
 run_success package-download MOCK_PACKAGE_ASSETS=1
 run_success prerelease-package-download MOCK_PACKAGE_ASSETS=1 MOCK_PRERELEASE=1 MOCK_RELEASE_TAG=v0.3.1-rc.1
 run_success desktop-download MOCK_PACKAGE_ASSETS=1 MOCK_DESKTOP_ASSETS=1

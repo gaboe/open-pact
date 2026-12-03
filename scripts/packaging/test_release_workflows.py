@@ -571,6 +571,17 @@ class MachinePackageWorkflowTest(unittest.TestCase):
         self.assertIn("name: machine-package-fixtures", job)
 
 
+class ScoopJobProgramCheckTest(unittest.TestCase):
+    def test_the_check_reads_the_version_of_the_gui_program_through_a_waited_process(self):
+        job = jobs("windows-packaging.yml")["scoop-local-manifest"]
+        # A GUI program that is the one command of a PowerShell line runs in the background and
+        # prints nothing to the caller. Start-Process waits for it and writes its output to a file.
+        self.assertNotIn("(& $installed --version)", job)
+        self.assertIn("Start-Process -FilePath $installed", job)
+        self.assertIn("-Wait", job)
+        self.assertIn("-RedirectStandardOutput", job)
+
+
 class WixInstallerPinTest(unittest.TestCase):
     def test_the_wix_package_is_pinned_by_hash_and_read_from_an_isolated_feed(self):
         text = (HERE / "install-wix.ps1").read_text()
@@ -619,6 +630,17 @@ class VerifyClientReleaseTest(unittest.TestCase):
         result, verified = self.run_verify(CORE_ASSETS, CORE_ASSETS)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertNotIn(MSI, verified)
+
+    def test_an_older_release_without_the_job_program_still_verifies(self):
+        older = [name for name in CORE_ASSETS if "-job-" not in name]
+        result, verified = self.run_verify(older, older)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse([name for name in verified if "-job-" in name])
+
+    def test_a_listed_job_program_that_was_not_downloaded_fails(self):
+        older = [name for name in CORE_ASSETS if "-job-" not in name]
+        result, _ = self.run_verify(older, CORE_ASSETS)
+        self.assertNotEqual(result.returncode, 0)
 
     def test_a_listed_msi_that_was_not_downloaded_fails(self):
         result, _ = self.run_verify(CORE_ASSETS, [*CORE_ASSETS, MSI])

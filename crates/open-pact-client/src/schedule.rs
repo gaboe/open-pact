@@ -597,7 +597,8 @@ fn plan(schedule: &Schedule, state: &State, place: Place, now: i64, check_floor:
 }
 
 async fn probe_process(command: &mut tokio::process::Command, limit: Duration) -> bool {
-    command
+    // The job program has no console: a console child would open a window at every wake.
+    crate::child_window::hide_async(command)
         .kill_on_drop(true)
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
@@ -971,13 +972,20 @@ impl Job {
         self
     }
 
-    /// `with_windows_user_program` on Windows with the real files; the job of any other OS as it is.
-    fn for_user_os(self, os: open_pact_core::Os) -> Self {
+    /// `with_windows_user_program` on Windows, with `exists` for the files; the job of any other OS
+    /// as it is. Every place that builds the per-user job calls this one, so the install, the
+    /// observation and the refresh all name the same program.
+    fn with_user_os(self, os: open_pact_core::Os, exists: impl Fn(&Path) -> bool) -> Self {
         if os == open_pact_core::Os::Windows {
-            self.with_windows_user_program(Path::is_file)
+            self.with_windows_user_program(exists)
         } else {
             self
         }
+    }
+
+    /// `with_user_os` with the real files.
+    fn for_user_os(self, os: open_pact_core::Os) -> Self {
+        self.with_user_os(os, Path::is_file)
     }
 
     /// The job runs as SYSTEM, so `~` paths come from `user_home`, not from the
@@ -1078,7 +1086,7 @@ impl Job {
 }
 
 fn execute(program: &str, args: &[&str]) -> Result<()> {
-    let output = std::process::Command::new(program)
+    let output = crate::child_window::hide(&mut std::process::Command::new(program))
         .args(args)
         .output()
         .with_context(|| format!("start {program}"))?;
@@ -1429,11 +1437,7 @@ fn windows_powershell_real(script: &str) -> Result<String> {
         &script,
     ]);
     // A GUI caller has no console: without this flag each probe flashes a PowerShell window.
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(0x0800_0000);
-    }
+    crate::child_window::hide(&mut command);
     let output = command.output().context("start Windows scheduler helper")?;
     if !output.status.success() {
         bail!(
@@ -2778,24 +2782,44 @@ Write-Output ($observation | ConvertTo-Json -Compress -Depth 4)
     )
 }
 
+/// The job that `observe` compares the OS task with. A per-user job on Windows names the job
+/// program when `exists` finds it beside the console client; a SYSTEM job names the machine client.
+fn observed_job(
+    home: &Home,
+    desired: Option<&Applied>,
+    current_executable: &Path,
+    os: open_pact_core::Os,
+    exists: impl Fn(&Path) -> bool,
+) -> Result<Job> {
+    let executable = desired
+        .map(|settings| settings.executable.clone())
+        .unwrap_or_else(|| current_executable.to_path_buf());
+    let job = Job::new(&executable, &home.0)?;
+    if let Some(settings) = desired
+        && settings.run_as == RunAs::System
+        && let Some(user_home) = settings.user_home.as_deref()
+    {
+        return job.for_system(user_home);
+    }
+    if desired.is_some_and(|settings| settings.run_as == RunAs::System) {
+        return Ok(job);
+    }
+    Ok(job.with_user_os(os, exists))
+}
+
 fn observe(
     home: &Home,
     desired: Option<&Applied>,
     inspect_protected: bool,
     current_executable: &Path,
 ) -> Result<Observed> {
-    let executable = desired
-        .map(|settings| settings.executable.clone())
-        .unwrap_or_else(|| current_executable.to_path_buf());
-    let mut job = Job::new(&executable, &home.0)?;
-    if let Some(settings) = desired
-        && settings.run_as == RunAs::System
-        && let Some(user_home) = settings.user_home.as_deref()
-    {
-        job = job.for_system(user_home)?;
-    } else if !desired.is_some_and(|settings| settings.run_as == RunAs::System) {
-        job = job.for_user_os(crate::current_os()?);
-    }
+    let job = observed_job(
+        home,
+        desired,
+        current_executable,
+        crate::current_os()?,
+        Path::is_file,
+    )?;
     // The program the task should run: the machine client, the job program or the console client.
     let program = job.argv[0].clone();
     let leftovers = home_schedule_has_leftovers(home);
@@ -4615,15 +4639,22 @@ fn refresh_job(home: &Home, executable: &Path) -> Result<bool> {
     refresh_job_with(
         home,
         executable,
+        crate::current_os()?,
+        Path::is_file,
         |desired| observe(home, Some(desired), false, executable),
-        // The user job of Windows runs the program without a console, as `schedule on` installs it.
-        |job| rewrite_job(&job.clone().for_user_os(crate::current_os()?)),
+        rewrite_job,
     )
 }
 
+/// `refresh_job` with the OS and its files as arguments. The user job of Windows runs the job
+/// program without a console, as `schedule on` installs it: `rewrite` gets that job, and the record
+/// of the check names its program, so a program that appears later (an update that finished) is
+/// checked again.
 fn refresh_job_with(
     home: &Home,
     executable: &Path,
+    os: open_pact_core::Os,
+    exists: impl Fn(&Path) -> bool,
     observe_job: impl FnOnce(&Applied) -> Result<Observed>,
     rewrite: impl FnOnce(&Job) -> Result<()>,
 ) -> Result<bool> {
@@ -4637,7 +4668,13 @@ fn refresh_job_with(
     {
         return Ok(false);
     }
-    let known = format!("{} {}", env!("CARGO_PKG_VERSION"), executable.display());
+    let job = Job::new(executable, &home.0)?.with_user_os(os, exists);
+    let known = format!(
+        "{} {} {}",
+        env!("CARGO_PKG_VERSION"),
+        executable.display(),
+        job.argv[0]
+    );
     if home
         .read_json::<String>(JOB_REFRESH)
         .ok()
@@ -4676,7 +4713,7 @@ fn refresh_job_with(
     if !stale {
         return Ok(false);
     }
-    rewrite(&Job::new(executable, &home.0)?)?;
+    rewrite(&job)?;
     save(home, APPLIED, &desired)?;
     Ok(true)
 }
@@ -7137,6 +7174,8 @@ esac
         refresh_job_with(
             home,
             Path::new("/opt/open-pact/open-pact-client"),
+            open_pact_core::Os::Linux,
+            Path::is_file,
             |_| observed_file(plist, job),
             |job| {
                 macos_rewrite(job, plist, "gui/501", |args| {
@@ -7219,6 +7258,8 @@ esac
         let failed = refresh_job_with(
             &home,
             Path::new("/opt/open-pact/open-pact-client"),
+            open_pact_core::Os::Linux,
+            Path::is_file,
             |_| observed_file(&plist, &job),
             |job| macos_rewrite(job, &plist, "gui/501", |_| bail!("launchd refused")),
         );
@@ -7239,6 +7280,8 @@ esac
         let first = refresh_job_with(
             &home,
             executable,
+            open_pact_core::Os::Linux,
+            Path::is_file,
             |_| bail!("PowerShell is blocked"),
             |_| unreachable!("a job that was not read is not rewritten"),
         );
@@ -7250,6 +7293,8 @@ esac
         let second = refresh_job_with(
             &home,
             executable,
+            open_pact_core::Os::Linux,
+            Path::is_file,
             |_| {
                 looked.set(true);
                 observed_file(&plist, &job)
@@ -8131,42 +8176,126 @@ esac
 
     #[test]
     fn a_wake_after_the_update_moves_a_console_task_to_the_job_program_once() {
+        use std::cell::{Cell, RefCell};
         let dir = tempfile::tempdir().unwrap();
         let home = enrolled_home_with_schedule(dir.path(), Some(&vpn_table("127.0.0.1:1")));
         agree(&home);
         let client = Path::new(r"C:\Example App\open-pact-client.exe");
-        let rewritten = std::cell::RefCell::new(Vec::new());
-        let moved = refresh_job_with(
-            &home,
-            client,
-            // The task runs the console client, so it does not match what this client installs.
-            |_| {
-                Ok(Observed {
-                    exists: true,
-                    matches: false,
-                    ..Observed::default()
-                })
-            },
-            |job| {
-                let job = job.clone().with_windows_user_program(|_| true);
-                rewritten.borrow_mut().push(job.argv[0].clone());
-                Ok(())
-            },
-        )
-        .unwrap();
-        assert!(moved);
+        let job_program = r"C:\Example App\open-pact-client-job.exe";
+        let program_there = Cell::new(false);
+        let applied = Applied {
+            run_as: RunAs::User,
+            executable: client.to_path_buf(),
+            user_home: None,
+        };
+        save(&home, APPLIED, &applied).unwrap();
+        // The task that the old client wrote runs the console client. It matches while this client
+        // would install the console client too, and it differs once the job program is beside it.
+        let task_runs_console = |desired: &Applied| {
+            let wanted = observed_job(
+                &home,
+                Some(desired),
+                client,
+                open_pact_core::Os::Windows,
+                |_| program_there.get(),
+            )?;
+            Ok(Observed {
+                exists: true,
+                matches: wanted.argv[0] == client.to_string_lossy(),
+                ..Observed::default()
+            })
+        };
+        let rewritten = RefCell::new(Vec::new());
+        let wake = || {
+            refresh_job_with(
+                &home,
+                client,
+                open_pact_core::Os::Windows,
+                |_| program_there.get(),
+                task_runs_console,
+                |job| {
+                    rewritten.borrow_mut().push(job.argv[0].clone());
+                    Ok(())
+                },
+            )
+            .unwrap()
+        };
+        // The wake that comes while the update has not put the job program in place yet.
+        assert!(!wake(), "nothing to move: the job program is not there");
+        let known: String = home.read_json(JOB_REFRESH).unwrap().unwrap();
+        assert!(known.ends_with(r"open-pact-client.exe"), "{known}");
+        assert!(!known.contains("client-job"), "{known}");
+        assert!(!wake(), "one look for each client version and program");
+        // The job program arrives: the record names another program, so the task is looked at again.
+        program_there.set(true);
+        assert!(wake(), "the console task moves to the job program");
+        assert_eq!(*rewritten.borrow(), [job_program]);
+        let known: String = home.read_json(JOB_REFRESH).unwrap().unwrap();
+        assert!(known.ends_with(job_program), "{known}");
+        assert!(!wake(), "and only once");
+        assert_eq!(rewritten.borrow().len(), 1);
+    }
+
+    #[test]
+    fn the_observed_job_names_the_program_the_task_should_run() {
+        let home = Path::new(r"C:\Example User\pact");
+        let home = Home(home.to_path_buf());
+        let client = Path::new(r"C:\Example App\open-pact-client.exe");
+        let user = Applied {
+            run_as: RunAs::User,
+            executable: client.to_path_buf(),
+            user_home: None,
+        };
+        let system = Applied {
+            run_as: RunAs::System,
+            executable: Path::new(MACHINE_CLIENT_FIXTURE).to_path_buf(),
+            user_home: Some(PathBuf::from(r"C:\Users\example user")),
+        };
+        let observed = |desired: Option<&Applied>, os, there: bool| {
+            observed_job(&home, desired, client, os, |_| there)
+                .unwrap()
+                .argv[0]
+                .clone()
+        };
+        let windows = open_pact_core::Os::Windows;
         assert_eq!(
-            *rewritten.borrow(),
-            [r"C:\Example App\open-pact-client-job.exe"]
+            observed(Some(&user), windows, true),
+            r"C:\Example App\open-pact-client-job.exe"
         );
-        let again = refresh_job_with(
-            &home,
-            client,
-            |_| unreachable!("one look for each client version"),
-            |_| unreachable!(),
-        )
-        .unwrap();
-        assert!(!again);
+        assert_eq!(
+            observed(None, windows, true),
+            r"C:\Example App\open-pact-client-job.exe"
+        );
+        assert_eq!(
+            observed(Some(&user), windows, false),
+            client.to_string_lossy()
+        );
+        assert_eq!(
+            observed(Some(&system), windows, true),
+            MACHINE_CLIENT_FIXTURE
+        );
+        assert_eq!(
+            observed(Some(&user), open_pact_core::Os::Linux, true),
+            client.to_string_lossy()
+        );
+    }
+
+    #[test]
+    fn a_scoop_client_with_its_release_name_has_the_job_program_beside_it() {
+        let scoop = Path::new(
+            r"C:\Users\example\scoop\apps\open-pact\current\open-pact-client-x86_64-pc-windows-msvc.exe",
+        );
+        let beside = |path: &Path| {
+            path == Path::new(
+                r"C:\Users\example\scoop\apps\open-pact\current\open-pact-client-job.exe",
+            )
+        };
+        assert_eq!(
+            windows_user_program(scoop, beside),
+            PathBuf::from(
+                r"C:\Users\example\scoop\apps\open-pact\current\open-pact-client-job.exe"
+            )
+        );
     }
 
     #[test]
@@ -10622,6 +10751,8 @@ Write-Output 'refused'
             let result = refresh_job_with(
                 &home,
                 Path::new("/opt/open-pact/open-pact-client"),
+                open_pact_core::Os::Linux,
+                Path::is_file,
                 |_| {
                     Ok(Observed {
                         exists: true,

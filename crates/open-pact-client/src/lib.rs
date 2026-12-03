@@ -46,6 +46,7 @@ macro_rules! print {
 }
 
 mod checks;
+mod child_window;
 mod claim;
 mod device_config;
 mod device_key;

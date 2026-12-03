@@ -14,8 +14,12 @@ use std::process::ExitCode;
 
 use open_pact_client as client;
 
-/// The name of the console client, which this program stands in for.
-const CLIENT: &str = "open-pact-client.exe";
+/// The names of the console client, which this program stands in for: its own name, and the name of
+/// the release file, which a Scoop install keeps as it is.
+const CLIENTS: [&str; 2] = [
+    "open-pact-client.exe",
+    "open-pact-client-x86_64-pc-windows-msvc.exe",
+];
 
 /// The home from `--home <path> schedule run`, and nothing from any other command line.
 fn parse(args: &[OsString]) -> Option<PathBuf> {
@@ -29,10 +33,16 @@ fn parse(args: &[OsString]) -> Option<PathBuf> {
     }
 }
 
-/// The console client beside this program. The job counts it as its executable, so the receipt
-/// and the refresh of the task name one client, whichever binary the task starts.
-fn client_beside(current: &Path) -> PathBuf {
-    current.with_file_name(CLIENT)
+/// The console client beside this program, under the first of its names that `exists`. The job
+/// counts it as its executable, so the receipt, the refresh of the task and the probe of a VPN name
+/// (which starts the client) name a client that runs, whichever binary the task starts. With none
+/// found, it is the first name.
+fn client_beside(current: &Path, exists: impl Fn(&Path) -> bool) -> PathBuf {
+    CLIENTS
+        .iter()
+        .map(|name| current.with_file_name(name))
+        .find(|path| exists(path))
+        .unwrap_or_else(|| current.with_file_name(CLIENTS[0]))
 }
 
 fn main() -> ExitCode {
@@ -45,7 +55,7 @@ fn main() -> ExitCode {
     let Some(home) = parse(&args) else {
         return ExitCode::from(2);
     };
-    let executable = client_beside(&std::env::current_exe().unwrap_or_default());
+    let executable = client_beside(&std::env::current_exe().unwrap_or_default(), Path::is_file);
     // The same stack as the console client: Windows gives the main thread 1 MiB.
     std::thread::Builder::new()
         .name("open-pact-client-job".into())
@@ -114,9 +124,23 @@ mod tests {
 
     #[test]
     fn the_job_counts_the_console_client_beside_it_as_its_executable() {
+        let job = Path::new("/opt/pact/open-pact-client-job.exe");
+        let both = |_: &Path| true;
         assert_eq!(
-            client_beside(Path::new("/opt/pact/open-pact-client-job.exe")),
+            client_beside(job, both),
             PathBuf::from("/opt/pact/open-pact-client.exe")
         );
+        assert_eq!(
+            client_beside(job, |_| false),
+            PathBuf::from("/opt/pact/open-pact-client.exe"),
+            "with no client found the job keeps the usual name"
+        );
+    }
+
+    #[test]
+    fn a_scoop_install_passes_the_client_under_its_release_name() {
+        let job = Path::new("/scoop/open-pact-client-job.exe");
+        let release = Path::new("/scoop/open-pact-client-x86_64-pc-windows-msvc.exe");
+        assert_eq!(client_beside(job, |path| path == release), release);
     }
 }
