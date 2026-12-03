@@ -10,6 +10,7 @@ use open_pact_client::{
     KeyStore, ManifestChange, Notice, PreviewCompany, PreviewControl, RunAs, UninstallPlan,
     UninstallStep,
 };
+use open_pact_client::{CheckedVersion, CompanyRules, FailReason, History, VersionCheck};
 use open_pact_core::{ControlValue, DeviceStatus, ManifestHash, Schedule};
 use std::collections::BTreeMap;
 
@@ -813,6 +814,104 @@ pub fn changes() -> AcceptPreview {
         // No schedule line changed here, so the core counts no widening.
         schedule_widened: false,
         schedule_defined: true,
+    }
+}
+
+/// The company rules with one row of each check, newest first, and the changes between the rows.
+pub fn rules_checked() -> CompanyRules {
+    let entry = |version: Option<i64>,
+                 digits: &str,
+                 check: VersionCheck,
+                 changes: Option<Vec<ManifestChange>>| CheckedVersion {
+        version,
+        manifest_hash: hash(digits),
+        created_at: version.map(|_| "2026-11-20T09:00:00Z".to_owned()),
+        active: version == Some(6),
+        check,
+        changes,
+    };
+    let rows = vec![
+        entry(
+            Some(6),
+            "a1",
+            VersionCheck::SignedHere,
+            Some(changes().changes),
+        ),
+        entry(
+            Some(5),
+            "b2",
+            VersionCheck::AcceptedInLog { log_index: 9 },
+            Some(vec![ManifestChange::new(
+                "claim_max_age",
+                Some("24h".into()),
+                Some("12h".into()),
+            )]),
+        ),
+        entry(
+            Some(4),
+            "c3",
+            VersionCheck::Published { log_index: 6 },
+            Some(Vec::new()),
+        ),
+        entry(
+            Some(3),
+            "d4",
+            VersionCheck::NotInLog,
+            Some(vec![ManifestChange::new(
+                "disclosed_metadata",
+                Some("manifest_hash, nonce, time".into()),
+                Some("manifest_hash, nonce, time, os".into()),
+            )]),
+        ),
+        entry(
+            Some(2),
+            "e5",
+            VersionCheck::Failed {
+                reason: FailReason::HashMismatch {
+                    computed: hash("f6"),
+                },
+            },
+            None,
+        ),
+        entry(
+            Some(1),
+            "f6",
+            VersionCheck::Failed {
+                reason: FailReason::Unreadable {
+                    error: "missing key".into(),
+                },
+            },
+            None,
+        ),
+        entry(None, "07", VersionCheck::NotStored, None),
+    ];
+    CompanyRules {
+        signed_hash: hash("a1"),
+        current: preview().controls,
+        history: History::Checked {
+            versions: rows,
+            more: false,
+        },
+    }
+}
+
+/// The company rules when the gateway has no history route.
+pub fn rules_unavailable() -> CompanyRules {
+    CompanyRules {
+        signed_hash: hash("a1"),
+        current: preview().controls,
+        history: History::Unavailable,
+    }
+}
+
+/// The company rules when the history failed the log check.
+pub fn rules_alarm() -> CompanyRules {
+    CompanyRules {
+        signed_hash: hash("a1"),
+        current: preview().controls,
+        history: History::Alarm {
+            reason: "the gateway returned an entry outside the checkpoint".into(),
+        },
     }
 }
 

@@ -11,6 +11,14 @@ use runner::status_text::is_unmapped_rejection;
 use time::OffsetDateTime;
 
 /// The icon of an item: the control it is about, else the job or the VPN, else a neutral one.
+/// The gateway enforces a manifest this device has not signed, or the local one cannot be read.
+fn review_pending(status: &Report) -> bool {
+    status
+        .issues
+        .iter()
+        .any(|issue| runner::status_text::issue_action(issue) == Some(IssueAction::Review))
+}
+
 fn item_icon(control: Option<&str>, action: Option<IssueAction>) -> IconName {
     match (control.and_then(control_icon), action) {
         (Some(icon), _) => icon,
@@ -615,11 +623,11 @@ impl AppView {
                 )
                 .child(
                     self.in_view(
-                        "changes",
+                        "rules",
                         self.button(
-                            "changes",
-                            w.issue.review_changes,
-                            |_, _| Operation::Changes,
+                            "rules",
+                            w.status.company_rules,
+                            |_, _| Operation::Rules,
                             false,
                             cx,
                         )
@@ -628,6 +636,23 @@ impl AppView {
                         cx,
                     ),
                 )
+                .when(review_pending(status), |row| {
+                    row.child(
+                        self.in_view(
+                            "changes",
+                            self.button(
+                                "changes",
+                                w.issue.review_changes,
+                                |_, _| Operation::Changes,
+                                false,
+                                cx,
+                            )
+                            .ghost()
+                            .small(),
+                            cx,
+                        ),
+                    )
+                })
                 .child(
                     self.in_view(
                         "uninstall",
@@ -810,13 +835,30 @@ impl AppView {
 #[cfg(test)]
 mod tests {
     // Named imports: a glob would bring in the `#[gpui::test]` macro in place of `#[test]`.
-    use super::{Centre, centre_of, is_unmapped_rejection, pal, ring_colors, ring_shape};
+    use super::{
+        Centre, centre_of, is_unmapped_rejection, pal, review_pending, ring_colors, ring_shape,
+    };
     use open_pact_client::status::{Issue, Urgency};
     use runner::lang::Lang;
     #[cfg(feature = "snapshot")]
     use runner::status_text::headline_fixed;
     use runner::status_text::{Device, IssueView, issue_view_local};
     use runner::text::Tone;
+
+    #[test]
+    fn the_review_button_shows_only_for_a_manifest_the_device_has_not_signed() {
+        assert!(!review_pending(&runner::samples::report_good()));
+        let mut report = runner::samples::report_good();
+        report.issues.push(Issue {
+            urgency: Urgency::Action,
+            message: "The gateway enforces a manifest you have not signed.".into(),
+            fix: None,
+            command: Some("open-pact-client accept".into()),
+            stop_job_command: None,
+            deadline: String::new(),
+        });
+        assert!(review_pending(&report));
+    }
 
     fn view(message: &str) -> IssueView {
         let issue = Issue {

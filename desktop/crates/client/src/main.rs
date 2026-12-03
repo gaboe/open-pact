@@ -62,6 +62,9 @@ enum Screen {
     Unreadable,
     Status(Arc<Report>),
     Changed(Arc<(AcceptPreview, bool)>),
+    /// The company rules: the signed manifest, its controls, and each stored version checked against
+    /// the log.
+    Rules(Arc<open_pact_client::CompanyRules>),
     /// The list of what removing open-pact does: the client library's steps, and the notes of the
     /// app: how the owner removes the app and the command line tool copy by hand.
     Uninstall(Arc<(UninstallPlan, Vec<RemovalNote>)>),
@@ -232,6 +235,8 @@ enum Operation {
     /// Sets the minimum password length of this Mac through the administrator prompt, then checks.
     SetMinLength(i32),
     Changes,
+    /// The company rules and their history. Reads only; writes no file.
+    Rules,
     /// The manifest the owner read in the preview: only that one is signed.
     Accept(open_pact_core::ManifestHash),
     Schedule(bool),
@@ -386,6 +391,8 @@ enum Outcome {
     RecheckFailed(Option<Notice>, String, Option<Reading>),
     /// The preview, and whether agreeing turns automatic sending on (false when unknown).
     Changes(AcceptPreview, bool),
+    /// The company rules, read without a write.
+    Rules(open_pact_client::CompanyRules),
     /// The accept signed and moved the device, and the check ran at once. `warning`: automatic
     /// sending did not turn on (the failure and the command to retry). `check`: the claim of the
     /// check, or why the check failed.
@@ -540,6 +547,7 @@ impl Outcome {
             Self::RecheckFailed(None, error, _) => error.clone(),
             Self::Rechecked(check, _, _, _) => (e.denied)(&check.reasons.join("; ")),
             Self::Changes(changes, _) => (e.changes)(changes.changes.len()),
+            Self::Rules(_) => w.status.company_rules.into(),
             Self::Accepted { status, check, .. } => match check {
                 Ok(_) => verdict_text(w, status.verdict),
                 Err(error) => format!(
@@ -1147,6 +1155,14 @@ impl AppView {
                 let turns_on = session.agreeing_turns_sending_on(&preview);
                 Ok(Outcome::Changes(preview, turns_on))
             }),
+            Operation::Rules => engine.call("Company rules", Outcome::summary, async move {
+                let session = session_of(&installed)?;
+                let rules = session
+                    .company_rules()
+                    .await
+                    .map_err(|e| format!("{e:#}"))?;
+                Ok(Outcome::Rules(rules))
+            }),
             Operation::Accept(shown) => engine.call("Accept", Outcome::summary, async move {
                 let session = session_of(&installed)?;
                 // The check runs at once under the same lock, so that the screen shows the result
@@ -1467,6 +1483,7 @@ impl AppView {
             Ok(Outcome::Changes(changes, turns_on)) => {
                 self.screen = Screen::Changed(Arc::new((changes, turns_on)))
             }
+            Ok(Outcome::Rules(rules)) => self.screen = Screen::Rules(Arc::new(rules)),
             Ok(Outcome::Accepted {
                 status,
                 warning,
@@ -1788,6 +1805,125 @@ impl AppView {
         cx: &Context<Self>,
     ) -> Button {
         self.button(id, text, operation, true, cx)
+    }
+
+    /// The changed controls of a manifest, one row each: the new value, and the old one under it.
+    fn change_rows(&self, w: &Words, changes: &[open_pact_client::ManifestChange]) -> Div {
+        let mut list = table();
+        for change in changes {
+            let (now, was) = match (change.after.as_deref(), change.before.as_deref()) {
+                (Some(after), Some(before)) if !before.is_empty() => {
+                    let (now, old) = change_values(w, &change.id, before, after);
+                    (now, (w.status.was_item)(&old))
+                }
+                (after, before) => (
+                    after.map_or_else(
+                        || w.status.removed_item.to_owned(),
+                        |after| change_value(w, &change.id, after),
+                    ),
+                    match before {
+                        None | Some("") => w.status.new_item.to_owned(),
+                        Some(before) => (w.status.was_item)(&change_value(w, &change.id, before)),
+                    },
+                ),
+            };
+            // Every part may shrink and wrap, so a long schedule never leaves the window.
+            // Below the narrow width the old value stacks under the new one, and both
+            // stack under the id, as the rows of the status screen do.
+            list = list.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_4()
+                    .py(px(9.))
+                    .border_b_1()
+                    .border_color(rgb(pal().rule_2))
+                    .when(self.narrow, |row| row.flex_col().items_stretch().gap_1())
+                    // The name keeps room for its words, and a long one wraps inside that room.
+                    .child(
+                        div()
+                            .flex_none()
+                            .max_w(px(200.))
+                            .child(change_name(w, &change.id)),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex()
+                            .gap_2()
+                            .when(self.narrow, |value| value.flex_col().gap_1())
+                            .child(div().min_w_0().text_color(rgb(pal().ink_2)).child(now))
+                            .child(div().min_w_0().text_color(rgb(pal().muted)).child(was)),
+                    ),
+            );
+        }
+        list
+    }
+
+    /// One stored version of the company rules: its number, its date, what the check found, and the
+    /// changes against the next older version that could be read.
+    fn rule_version(&self, w: &Words, version: &open_pact_client::CheckedVersion) -> Div {
+        use open_pact_client::{FailReason, VersionCheck};
+        let (label, color) = match &version.check {
+            VersionCheck::SignedHere => (w.status.rules_signed_here, pal().good),
+            VersionCheck::AcceptedInLog { .. } => (w.status.rules_accepted_in_log, pal().good),
+            VersionCheck::Published { .. } => (w.status.rules_published, pal().ink_2),
+            VersionCheck::NotInLog => (w.status.rules_not_in_log, pal().muted),
+            VersionCheck::NotStored => (w.status.rules_not_stored, pal().muted),
+            VersionCheck::Failed {
+                reason: FailReason::Unreadable { .. },
+            } => (w.status.rules_failed_unreadable, pal().bad),
+            VersionCheck::Failed {
+                reason: FailReason::HashMismatch { .. },
+            } => (w.status.rules_failed_hash, pal().bad),
+        };
+        let number = version
+            .version
+            .map_or_else(|| "-".to_owned(), |number| format!("v{number}"));
+        let created = version
+            .created_at
+            .as_deref()
+            .map(|at| runner::text::readable_local(w, at))
+            .unwrap_or_default();
+        let fingerprint: String = version
+            .manifest_hash
+            .as_str()
+            .trim_start_matches("sha256:")
+            .chars()
+            .take(12)
+            .collect();
+        let mut block = column()
+            .gap(px(4.))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(div().child(format!("{number}  {created}")))
+                    .child(div().text_color(rgb(color)).child(label))
+                    .when(version.active, |line| {
+                        line.child(
+                            div()
+                                .text_color(rgb(pal().muted))
+                                .child(w.status.rules_in_force),
+                        )
+                    }),
+            )
+            .child(div().text_color(rgb(pal().muted)).child(fingerprint));
+        match &version.changes {
+            Some(changes) if changes.is_empty() => {
+                block = block.child(note(w.status.rules_no_change));
+            }
+            Some(changes) => block = block.child(self.change_rows(w, changes)),
+            None if version.version.is_some()
+                && !matches!(version.check, VersionCheck::Failed { .. }) =>
+            {
+                block = block.child(note(w.status.rules_first_version));
+            }
+            None => {}
+        }
+        block
     }
 
     fn content(&mut self, cx: &mut Context<Self>) -> Div {
@@ -2225,60 +2361,75 @@ impl AppView {
                             cx,
                         )),
                 ),
+            Screen::Rules(rules) => {
+                let shown = if self.all_controls { usize::MAX } else { 5 };
+                let mut checks = table();
+                for control in rules.current.iter().take(shown) {
+                    let (name, requirement) = if w.check.translated {
+                        (
+                            control_label(w, &control.id),
+                            requirement_label(w, &control.id, &control.requirement),
+                        )
+                    } else {
+                        (control.title.clone(), control.requirement.clone())
+                    };
+                    checks = checks.child(row(name, requirement));
+                }
+                if rules.current.len() > 5 && !self.all_controls {
+                    checks = checks.child(row(
+                        note((w.screen.and_more)(rules.current.len() - 5)),
+                        ghost("show-all", w.screen.show_all).on_click(cx.listener(
+                            |this, _, _, cx| {
+                                this.all_controls = true;
+                                cx.notify();
+                            },
+                        )),
+                    ));
+                }
+                let mut history = column().gap(px(10.));
+                match &rules.history {
+                    open_pact_client::History::Checked { versions, more } => {
+                        for version in versions {
+                            history = history.child(self.rule_version(w, version));
+                        }
+                        if *more {
+                            history = history.child(note(w.status.rules_more));
+                        }
+                    }
+                    open_pact_client::History::Unavailable => {
+                        history = history.child(note(w.status.rules_unavailable));
+                    }
+                    open_pact_client::History::Alarm { reason } => {
+                        history = history.child(verdict(
+                            Tone::Bad,
+                            w.status.rules_alarm_title,
+                            reason.as_str(),
+                        ));
+                    }
+                    open_pact_client::History::NotChecked { reason } => {
+                        history = history.child(note((w.status.rules_not_checked)(reason)));
+                    }
+                }
+                column()
+                    .gap(px(14.))
+                    .child(title(w.status.rules_title))
+                    .child(note(w.status.rules_current))
+                    .child(checks)
+                    .child(note(w.status.rules_history))
+                    .child(history)
+                    .child(note(w.status.rules_dates))
+                    .child(actions().child(self.button(
+                        "back",
+                        w.status.back_to_status,
+                        |_, _| Operation::Status,
+                        false,
+                        cx,
+                    )))
+            }
             Screen::Changed(preview) => {
                 let (changes, turns_on) = (&preview.0, preview.1);
                 let shown = changes.published_hash.clone();
-                let mut list = table();
-                for change in &changes.changes {
-                    let (now, was) = match (change.after.as_deref(), change.before.as_deref()) {
-                        (Some(after), Some(before)) if !before.is_empty() => {
-                            let (now, old) = change_values(w, &change.id, before, after);
-                            (now, (w.status.was_item)(&old))
-                        }
-                        (after, before) => (
-                            after.map_or_else(
-                                || w.status.removed_item.to_owned(),
-                                |after| change_value(w, &change.id, after),
-                            ),
-                            match before {
-                                None | Some("") => w.status.new_item.to_owned(),
-                                Some(before) => {
-                                    (w.status.was_item)(&change_value(w, &change.id, before))
-                                }
-                            },
-                        ),
-                    };
-                    // Every part may shrink and wrap, so a long schedule never leaves the window.
-                    // Below the narrow width the old value stacks under the new one, and both
-                    // stack under the id, as the rows of the status screen do.
-                    list = list.child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap_4()
-                            .py(px(9.))
-                            .border_b_1()
-                            .border_color(rgb(pal().rule_2))
-                            .when(self.narrow, |row| row.flex_col().items_stretch().gap_1())
-                            // The name keeps room for its words, and a long one wraps inside that room.
-                            .child(
-                                div()
-                                    .flex_none()
-                                    .max_w(px(200.))
-                                    .child(change_name(w, &change.id)),
-                            )
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .flex()
-                                    .gap_2()
-                                    .when(self.narrow, |value| value.flex_col().gap_1())
-                                    .child(div().min_w_0().text_color(rgb(pal().ink_2)).child(now))
-                                    .child(div().min_w_0().text_color(rgb(pal().muted)).child(was)),
-                            ),
-                    );
-                }
+                let list = self.change_rows(w, &changes.changes);
                 column()
                     .child(verdict(
                         Tone::Info,
@@ -3196,6 +3347,26 @@ fn snapshots(output: PathBuf) {
         (
             "client-5-good",
             Screen::Status(Arc::new(samples::report_good())),
+        ),
+        (
+            "client-r-rules",
+            Screen::Rules(Arc::new(samples::rules_checked())),
+        ),
+        (
+            "client-r-rules-cs",
+            Screen::Rules(Arc::new(samples::rules_checked())),
+        ),
+        (
+            "client-r-rules-420",
+            Screen::Rules(Arc::new(samples::rules_checked())),
+        ),
+        (
+            "client-r-rules-unavailable",
+            Screen::Rules(Arc::new(samples::rules_unavailable())),
+        ),
+        (
+            "client-r-rules-alarm",
+            Screen::Rules(Arc::new(samples::rules_alarm())),
         ),
         (
             "client-6-changed",
