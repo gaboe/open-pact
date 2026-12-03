@@ -8,6 +8,7 @@ use gpui_component::{
     input::{Input, InputState},
     switch::Switch,
 };
+use gpui_kit_assets::IconName;
 use open_pact_client::{
     AcceptPreview, ApprovedSetup, ClaimReport, JoinChoices, JoinPreview, JoinStep, Session,
     StepState, UninstallPlan, WAITING_FOR_JOB, status::Report,
@@ -835,6 +836,11 @@ struct AppView {
     /// The version that this device signed, with its hash, as the company history last showed it.
     /// The status screen names the version only while its hash is the one the status reports.
     signed_version: Option<(open_pact_core::ManifestHash, i64)>,
+    /// Reads the version of the signed rules from the company history. The status screen starts it
+    /// when a status arrives; a test gives it a fake.
+    version_source: VersionSource,
+    /// The newest read of the version that was started. The answer of an older one is dropped.
+    version_load: u64,
     /// The systems and the versions of the Company rules screen that are open, by their place in
     /// the list.
     open_systems: std::collections::BTreeSet<usize>,
@@ -918,32 +924,28 @@ impl AppView {
             agreement: Default::default(),
             rules_handles: Default::default(),
             signed_version: None,
+            // A test never reads the company: it gives the app a fake where it needs one.
+            #[cfg(test)]
+            version_source: std::rc::Rc::new(|_, _| Box::pin(std::future::ready(Ok(None)))),
+            #[cfg(not(test))]
+            version_source: std::rc::Rc::new(read_rules_version),
+            version_load: 0,
             open_systems: Default::default(),
             open_versions: Default::default(),
             language_choice: {
                 let entity = cx.entity();
-                cx.new(|cx| {
-                    runner::choice::Choice::new(
-                        vec![Lang::Cs, Lang::En],
-                        px(112.),
-                        move |lang, _, cx| {
-                            entity.update(cx, |view, cx| view.set_language(lang, cx))
-                        },
-                        window,
-                        cx,
-                    )
+                cx.new(|_| {
+                    runner::choice::Choice::new(vec![Lang::Cs, Lang::En], move |lang, _, cx| {
+                        entity.update(cx, |view, cx| view.set_language(lang, cx))
+                    })
                 })
             },
             theme_choice: {
                 let entity = cx.entity();
-                cx.new(|cx| {
-                    runner::choice::Choice::new(
-                        ThemeChoice::ALL.to_vec(),
-                        px(124.),
-                        move |theme, _, cx| entity.update(cx, |view, cx| view.set_theme(theme, cx)),
-                        window,
-                        cx,
-                    )
+                cx.new(|_| {
+                    runner::choice::Choice::new(ThemeChoice::ALL.to_vec(), move |theme, _, cx| {
+                        entity.update(cx, |view, cx| view.set_theme(theme, cx))
+                    })
                 })
             },
         }
@@ -1610,7 +1612,43 @@ impl AppView {
             }
             Err(error) => self.error = Some(Notice::Text(error)),
         }
+        self.load_rules_version(cx);
         self.refresh_policy_length(fresh, cx);
+    }
+
+    /// Reads the version number of the signed rules from the company history on the background,
+    /// once a status screen shows. The company rules card shows the number when it arrives. A read
+    /// that fails changes nothing: the card stays without a number and the dashboard says nothing.
+    fn load_rules_version(&mut self, cx: &mut Context<Self>) {
+        let Screen::Status(status) = &self.screen else {
+            return;
+        };
+        let Some(evidence) = status.manifest.as_ref() else {
+            return;
+        };
+        // The number of this very manifest is known already.
+        if self
+            .signed_version
+            .as_ref()
+            .is_some_and(|(hash, _)| *hash == evidence.signed)
+        {
+            return;
+        }
+        self.version_load += 1;
+        let started = self.version_load;
+        let read = (self.version_source)(&self.engine, &self.installed);
+        cx.spawn(async move |this, cx| {
+            let Ok(Some(version)) = read.await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                if this.version_load == started {
+                    this.signed_version = Some(version);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     /// Reads the password length of this Mac again, as the user, while the status screen shows an
@@ -2752,6 +2790,38 @@ async fn preview_of(session: &Session, invitation: &str) -> Result<Outcome, Stri
 
 /// The manifest of this device, read by the core. A manifest that cannot be read is none, and the
 /// status screen then judges no item.
+/// The reading of the version number of the signed rules: the hash that the company history names
+/// as signed here, and its number.
+type VersionRead = std::pin::Pin<
+    Box<
+        dyn std::future::Future<
+                Output = Result<Option<(open_pact_core::ManifestHash, i64)>, String>,
+            >,
+    >,
+>;
+type VersionSource = std::rc::Rc<dyn Fn(&Engine, &Path) -> VersionRead>;
+
+/// Reads the company history on the runtime and gives the version that this device signed.
+#[cfg_attr(test, allow(dead_code))]
+fn read_rules_version(engine: &Engine, installed: &Path) -> VersionRead {
+    let installed = installed.to_path_buf();
+    Box::pin(engine.call(
+        "Company rules version",
+        |version: &Option<(open_pact_core::ManifestHash, i64)>, _| match version {
+            Some((_, number)) => format!("version {number}"),
+            None => "no version".to_owned(),
+        },
+        async move {
+            let session = session_of(&installed)?;
+            let rules = session
+                .company_rules()
+                .await
+                .map_err(|e| format!("{e:#}"))?;
+            Ok(rules_view::signed_version(&rules))
+        },
+    ))
+}
+
 fn held_manifest_of(installed: &Path) -> Option<Manifest> {
     session_of(installed)
         .ok()
@@ -2861,8 +2931,8 @@ impl Render for AppView {
             choice.show(
                 w.chrome.language_label,
                 vec!["Čeština".into(), "English".into()],
+                vec![IconName::Globe, IconName::Globe],
                 lang,
-                window,
                 cx,
             )
         });
@@ -2874,8 +2944,8 @@ impl Render for AppView {
                     w.theme.dark.into(),
                     w.theme.system.into(),
                 ],
+                runner::desktop::theme_icons(),
                 theme,
-                window,
                 cx,
             )
         });
@@ -3192,6 +3262,14 @@ fn snapshots(output: PathBuf) {
         ("client-b-good-420-cs", Screen::Status(Arc::new(samples::report_card_good()))),
         ("client-b-dashboard", Screen::Status(Arc::new(samples::report_dashboard()))),
         ("client-b-dashboard-cs", Screen::Status(Arc::new(samples::report_dashboard()))),
+        // The company history has not arrived: the rules card has no number.
+        ("client-b-dashboard-loading", Screen::Status(Arc::new(samples::report_dashboard()))),
+        ("client-b-dashboard-loading-cs", Screen::Status(Arc::new(samples::report_dashboard()))),
+        // The narrowest window that the app opens in.
+        ("client-b-dashboard-420", Screen::Status(Arc::new(samples::report_dashboard()))),
+        ("client-b-dashboard-420-cs", Screen::Status(Arc::new(samples::report_dashboard()))),
+        ("client-b-dashboard-loading-420", Screen::Status(Arc::new(samples::report_dashboard()))),
+        ("client-b-dashboard-loading-420-cs", Screen::Status(Arc::new(samples::report_dashboard()))),
         ("client-n-lost-response", Screen::Status(Arc::new(samples::report_lost_response()))),
         ("client-m-current-state", Screen::Status(Arc::new(samples::report_current_state()))),
         ("client-m-current-state-cs", Screen::Status(Arc::new(samples::report_current_state()))),
@@ -3514,7 +3592,9 @@ fn snapshots(output: PathBuf) {
             "client-m-current-state" | "client-m-current-state-cs" => (1100., 900.),
             "client-p-password-length" | "client-p-password-length-cs" => (1100., 900.),
             "client-b-fix" | "client-b-fix-cs" => (520., 1500.),
-            "client-b-dashboard" | "client-b-dashboard-cs" => (520., 1300.),
+            dashboard if dashboard.starts_with("client-b-dashboard") => {
+                (if dashboard.contains("-420") { 420. } else { 520. }, 1300.)
+            }
             "client-b-waiting" | "client-b-waiting-cs" => (520., 1300.),
             _ => (520., 740.),
         };
@@ -3594,10 +3674,13 @@ fn snapshots(output: PathBuf) {
                         app.manifest = Some(samples::manifest_card());
                     }
                     if name.starts_with("client-b-dashboard") {
-                        // The device holds the manifest it signed, and the rules screen showed its version 4.
+                        // The device holds the manifest it signed. The company history named its
+                        // version 4, unless the frame shows the history still loading.
                         let signed = samples::manifest_card().hash().clone();
                         app.manifest = Some(samples::manifest_card());
-                        app.signed_version = Some((signed, 4));
+                        if !name.contains("-loading") {
+                            app.signed_version = Some((signed, 4));
+                        }
                     }
                     if name.starts_with("client-n-lost-response") {
                         app.manifest = Some(samples::manifest());
@@ -4453,6 +4536,77 @@ mod tests {
             draw(cx);
             assert_eq!(cx.debug_bounds("changes").is_some(), changes);
             assert_eq!(cx.debug_bounds("rules").is_some(), rules);
+        }
+    }
+
+    /// The status screen starts the read of the company history, and the card names the version
+    /// when it arrives. A read that fails leaves the card without a number and the page without an
+    /// error.
+    #[cfg(feature = "snapshot")]
+    #[gpui::test]
+    fn the_rules_card_gets_its_version_after_the_history_loads_and_none_when_it_fails(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let signed = samples::manifest_card().hash().clone();
+        for (answer, number) in [
+            (Ok(Some((signed.clone(), 4))), Some(4)),
+            (Ok(None), None),
+            (Err("the company is not reachable".to_owned()), None),
+        ] {
+            let report = samples::report_dashboard();
+            let (view, cx) = check_window(cx, samples::report_dashboard());
+            view.update_in(cx, |view, _, _| {
+                let answer = answer.clone();
+                view.version_source =
+                    std::rc::Rc::new(move |_, _| Box::pin(std::future::ready(answer.clone())));
+            });
+            // Until the history arrives the card has no number.
+            view.update_in(cx, |view, _, cx| {
+                view.busy = true;
+                view.on_reply(Ok(Outcome::Status(samples::report_dashboard())), cx);
+                assert_eq!(view.card_version(&report), None);
+            });
+            cx.run_until_parked();
+            view.read_with(cx, |view, _| {
+                assert_eq!(view.card_version(&report), number);
+                assert!(view.error.is_none(), "the dashboard shows no error");
+            });
+        }
+    }
+
+    /// The company rules card is a tab stop, and Enter and Space open the rules.
+    #[cfg(feature = "snapshot")]
+    #[gpui::test]
+    fn the_rules_card_is_a_tab_stop_and_enter_and_space_open_the_rules(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::{KeyUpEvent, Keystroke, PlatformInput};
+        for key in ["enter", "space"] {
+            let (view, cx) = check_window(cx, samples::report_dashboard());
+            draw(cx);
+            let card = view
+                .read_with(cx, |view, _| {
+                    view.rules_handles.borrow().get("rules-card").cloned()
+                })
+                .expect("the card keeps a focus handle");
+            assert!(tab_stops(cx).contains(&card), "Tab reaches the card");
+            cx.update(|window, cx| window.focus(&card, cx));
+            draw(cx);
+            assert!(view.read_with(cx, |view, _| !view.busy));
+            cx.update(|window, cx| {
+                window.dispatch_keystroke(Keystroke::parse(key).unwrap(), cx);
+                window.dispatch_event(
+                    PlatformInput::KeyUp(KeyUpEvent {
+                        keystroke: Keystroke::parse(key).unwrap(),
+                    }),
+                    cx,
+                );
+            });
+            draw(cx);
+            assert!(
+                view.read_with(cx, |view, _| view.busy),
+                "{key} opens the Company rules"
+            );
         }
     }
 

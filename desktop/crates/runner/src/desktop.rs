@@ -1156,6 +1156,13 @@ impl AssetSource for AppAssets {
     }
 }
 
+/// The icons of the appearance choices, in the order of `ThemeChoice::ALL`: a sun for light, a moon
+/// for dark, and for System the one of the appearance that the OS gives now.
+pub fn theme_icons() -> Vec<gpui_kit_assets::IconName> {
+    use gpui_kit_assets::IconName::{Moon, Sun};
+    vec![Sun, Moon, if pal().is_dark() { Moon } else { Sun }]
+}
+
 /// A card of the status screen: white on the page, a thin rule, rounded.
 pub fn card() -> Div {
     div()

@@ -444,8 +444,11 @@ pub struct StatusWords {
     /// is `review_and_sign`.
     pub rules_waiting_title: &'static str,
     pub rules_waiting_body: &'static str,
-    /// "Rules version 4", the header line: the argument is the number the company gave.
-    pub rules_header_version: fn(i64) -> String,
+    /// "You agreed to version 4", the agreement line of the header: the number the company gave to
+    /// the version that this device signed.
+    pub rules_agreed: fn(i64) -> String,
+    /// The agreement line when the state is unknown or the number is not known.
+    pub rules_agreed_unknown: &'static str,
     /// The badge of the company rules card: this computer holds the version it signed.
     pub rules_verified: &'static str,
     /// The version of the company rules on the company rules card, as in "verze 4".
@@ -1049,6 +1052,7 @@ pub(crate) mod wording_checks {
             EN.status.rules_sent_keep,
             EN.status.rules_history_heading,
             EN.status.rules_version_unknown,
+            EN.status.rules_agreed_unknown,
             EN.status.rules_added,
             EN.status.rules_changed,
             EN.status.rules_removed,
@@ -1254,6 +1258,10 @@ pub(crate) mod wording_checks {
             (
                 EN.status.rules_version_unknown,
                 CS.status.rules_version_unknown,
+            ),
+            (
+                EN.status.rules_agreed_unknown,
+                CS.status.rules_agreed_unknown,
             ),
             (EN.status.rules_added, CS.status.rules_added),
             (EN.status.rules_changed, CS.status.rules_changed),

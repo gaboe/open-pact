@@ -169,11 +169,13 @@ pub(super) fn header_state(agreement: &Agreement, rules: &CompanyRules) -> Heade
     }
 }
 
-/// The version that this device signed, with its hash, when the company history showed its number.
-/// The status screen names the version of the same hash.
+/// The version that this device signed, with its hash, when the company history showed its number
+/// and names the same hash as the one in force. The status screen names the version of that hash.
 pub(super) fn signed_version(rules: &CompanyRules) -> Option<(open_pact_core::ManifestHash, i64)> {
     let number = match &rules.history {
-        History::Checked { versions, .. } => versions
+        History::Checked {
+            versions, enforced, ..
+        } if *enforced == rules.signed_hash => versions
             .iter()
             .find(|version| version.check == VersionCheck::SignedHere)
             .and_then(|version| version.version),
@@ -186,7 +188,10 @@ impl AppView {
     /// Opens the version that this device signed, and the system of this computer, as the page
     /// first shows them. A new screen of the rules starts from here.
     pub(super) fn reset_rules_view(&mut self, rules: &CompanyRules) {
-        self.signed_version = signed_version(rules);
+        // A read that found no number leaves the one that the status screen has.
+        if let Some(version) = signed_version(rules) {
+            self.signed_version = Some(version);
+        }
         self.open_systems = rules
             .terms
             .systems
@@ -293,16 +298,16 @@ impl AppView {
     /// The company, the version that this device signed, its short fingerprint and its state. The
     /// right side is a column, so a switch can sit under the badge later.
     fn rules_header(&self, w: &Words, rules: &CompanyRules) -> Div {
-        let version = match &rules.history {
-            History::Checked { versions, .. } => versions
-                .iter()
-                .find(|version| version.check == VersionCheck::SignedHere)
-                .and_then(|version| version.version),
-            _ => None,
-        };
         let host = runner::link::gateway_host(&rules.terms.gateway)
             .unwrap_or_else(|| w.link.unreadable_address.to_owned());
-        let (state, tone, why) = match header_state(&self.agreement, rules) {
+        let state_of_header = header_state(&self.agreement, rules);
+        // The agreement line follows the header: it names the version only when the header does
+        // not call the state unknown, and the version is the one that the history enforces.
+        let agreed = match (&state_of_header, signed_version(rules)) {
+            (HeaderState::Unknown(_), _) | (_, None) => w.status.rules_agreed_unknown.to_owned(),
+            (_, Some((_, number))) => (w.status.rules_agreed)(number),
+        };
+        let (state, tone, why) = match state_of_header {
             HeaderState::Waiting => (w.status.rules_state_waiting, Tone::Warn, None),
             HeaderState::InForce => (w.status.rules_state_in_force, Tone::Good, None),
             HeaderState::Unknown(Why::StatusUnconfirmed) => (
@@ -361,9 +366,7 @@ impl AppView {
                             .gap_x_2()
                             .text_size(px(13.))
                             .text_color(rgb(pal().muted))
-                            .when_some(version, |line, number| {
-                                line.child((w.status.rules_header_version)(number))
-                            })
+                            .child(agreed)
                             .child(hash_chip(rules.signed_hash.as_str()))
                             .child(host),
                     )
@@ -638,7 +641,7 @@ impl AppView {
     }
 
     /// The focus handle of a header of the page, kept under `name`. A header is a tab stop.
-    fn rules_handle(&self, name: &SharedString, cx: &App) -> FocusHandle {
+    pub(super) fn rules_handle(&self, name: &SharedString, cx: &App) -> FocusHandle {
         self.rules_handles
             .borrow_mut()
             .entry(name.clone())

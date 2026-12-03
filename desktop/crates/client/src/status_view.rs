@@ -204,11 +204,7 @@ impl AppView {
             .held
             .zip(status.manifest.as_ref())
             .is_some_and(|(held, evidence)| held.hash() == &evidence.signed);
-        let version = self
-            .signed_version
-            .as_ref()
-            .filter(|(hash, _)| status.manifest.as_ref().is_some_and(|m| &m.signed == hash))
-            .map(|(_, number)| *number);
+        let version = self.card_version(status);
         let fixed = self.fixed_items(status);
         let head = headline_fixed(status, w, fixed);
         let sent_at = status
@@ -711,6 +707,15 @@ impl AppView {
         )
     }
 
+    /// The number of the version in force that this device signed: known once the company history
+    /// was read, and only for the hash that the status reports as signed.
+    pub(super) fn card_version(&self, status: &Report) -> Option<i64> {
+        self.signed_version
+            .as_ref()
+            .filter(|(hash, _)| status.manifest.as_ref().is_some_and(|m| &m.signed == hash))
+            .map(|(_, number)| *number)
+    }
+
     /// The company rules card: the company and its version, the badge when this computer holds the
     /// version it signed, and the waiting strip. A click on the top row opens the Company rules.
     fn rules_card(
@@ -727,11 +732,22 @@ impl AppView {
             .chain(version.map(|number| (w.status.rules_card_version)(number)))
             .collect::<Vec<_>>()
             .join(" · ");
+        // The row is a tab stop with a visible focus: Tab reaches it, Enter and Space open the
+        // rules (GPUI turns them into a click for a focused element), and the page scrolls to it
+        // when the focus lands.
+        let handle = self.rules_handle(&SharedString::from("rules-card"), cx);
         let top = div()
             .id("rules-card")
+            .debug_selector(|| "rules".to_owned())
+            .track_focus(&handle)
             .flex()
             .items_center()
             .gap_3()
+            .p(px(4.))
+            .rounded(px(10.))
+            .border_1()
+            .border_color(rgba(pal().transparent))
+            .focus_visible(|row| row.border_color(rgb(pal().blue)))
             .cursor_pointer()
             .on_click(cx.listener(|this, _, _, cx| this.run(Operation::Rules, cx)))
             .child(
@@ -776,7 +792,7 @@ impl AppView {
             );
         card()
             .gap(px(12.))
-            .child(top)
+            .child(self.in_view("rules-card", top, cx))
             .when(waiting, |column| column.child(self.waiting_banner(w, cx)))
     }
 

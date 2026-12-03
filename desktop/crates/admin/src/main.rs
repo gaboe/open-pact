@@ -353,16 +353,10 @@ impl AppView {
             theme_saves: Default::default(),
             theme_choice: {
                 let entity = cx.entity();
-                cx.new(|cx| {
-                    runner::choice::Choice::new(
-                        ThemeChoice::ALL.to_vec(),
-                        px(150.),
-                        move |choice, _, cx| {
-                            entity.update(cx, |view, cx| view.set_theme(choice, cx))
-                        },
-                        window,
-                        cx,
-                    )
+                cx.new(|_| {
+                    runner::choice::Choice::new(ThemeChoice::ALL.to_vec(), move |choice, _, cx| {
+                        entity.update(cx, |view, cx| view.set_theme(choice, cx))
+                    })
                     .stacked()
                 })
             },
@@ -1267,8 +1261,8 @@ impl Render for AppView {
                                     w.theme.dark.into(),
                                     w.theme.system.into(),
                                 ],
+                                runner::desktop::theme_icons(),
                                 theme,
-                                window,
                                 cx,
                             )
                         });
