@@ -49,15 +49,16 @@ pub fn fix_hint_for_rule_requiring(
 
 /// The fix text for the Windows password length, picked by the minimum that the manifest requires:
 /// a limit that `net accounts` takes, a limit that only Local Security Policy takes, or one that
-/// Windows does not allow. Without a required minimum, it gives no steps.
+/// Windows does not allow. A minimum of zero or less names 1: Windows reads a zero limit as none,
+/// and any set minimum passes. Without a required minimum, it gives no steps.
 fn windows_length_hint(required: Option<&Accepted>) -> Cow<'static, str> {
     match required {
         Some(Accepted::Min(limit)) if limit.min <= 14 => Cow::Owned(format!(
             "This is a rule of this computer, not your password. Run net accounts /minpwlen:{} in an administrator terminal, or ask whoever manages this computer.",
-            limit.min
+            limit.min.max(1)
         )),
         Some(Accepted::Min(limit)) if limit.min <= 128 => Cow::Owned(format!(
-            "This is a rule of this computer, not your password. Open Local Security Policy > Account Policies > Password Policy > Minimum password length, set it to {}, with 'Relax minimum password length limits' enabled, or ask whoever manages this computer.",
+            "This is a rule of this computer, not your password. Open Local Security Policy > Account Policies > Password Policy > Minimum password length, set it to {}, with 'Relax minimum password length limits' enabled (needs Windows 10 version 2004 or later), or ask whoever manages this computer.",
             limit.min
         )),
         Some(Accepted::Min(_)) => Cow::Borrowed(
@@ -394,6 +395,24 @@ mod tests {
     }
 
     #[test]
+    fn a_zero_or_negative_minimum_names_the_one_character_that_passes() {
+        for min in [0, -5] {
+            let text = fix_hint_for(
+                "password_min_length",
+                "none",
+                Os::Windows,
+                Some(&minimum(min)),
+            )
+            .unwrap();
+            assert!(text.contains("net accounts /minpwlen:1 "), "{min}: {text}");
+            assert!(
+                !text.contains("/minpwlen:0") && !text.contains("/minpwlen:-"),
+                "{min}: {text}"
+            );
+        }
+    }
+
+    #[test]
     fn the_windows_length_hint_is_one_instruction_picked_by_the_minimum() {
         let hint = |min: Option<i32>| {
             let required = min.map(minimum);
@@ -407,6 +426,7 @@ mod tests {
             );
             assert!(!hint(Some(min)).contains("<N>"), "{min}");
             assert!(!hint(Some(min)).contains("Local Security Policy"), "{min}");
+            assert!(!hint(Some(min)).contains("2004"), "{min}");
         }
         for min in [15, 16, 128] {
             let text = hint(Some(min));
@@ -417,6 +437,7 @@ mod tests {
                 "{min}"
             );
             assert!(!text.contains("net accounts"), "{min}");
+            assert!(text.contains("Windows 10 version 2004 or later"), "{min}");
         }
         for min in [129, 200, 1000] {
             let text = hint(Some(min));

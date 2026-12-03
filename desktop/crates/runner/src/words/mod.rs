@@ -2569,21 +2569,23 @@ mod tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "client"))]
 mod windows_length_text_tests {
     use super::*;
+    use open_pact_core::{Accepted, Minimum, Os};
 
-    /// The English text of the Windows length hint for a minimum, as the client library writes it.
+    /// The English text of the Windows length hint for a minimum, from the client library itself.
     fn english_hint(min: i32) -> String {
-        if min <= 14 {
-            format!(
-                "This is a rule of this computer, not your password. Run net accounts /minpwlen:{min} in an administrator terminal, or ask whoever manages this computer."
-            )
-        } else {
-            format!(
-                "This is a rule of this computer, not your password. Open Local Security Policy > Account Policies > Password Policy > Minimum password length, set it to {min}, with 'Relax minimum password length limits' enabled, or ask whoever manages this computer."
-            )
-        }
+        let required = Accepted::Min(Minimum { min });
+        open_pact_client::fix_hint_for_rule_requiring(
+            "builtin:password_min_length@1",
+            "password_min_length",
+            "none",
+            Os::Windows,
+            Some(&required),
+        )
+        .expect("the library gives a hint for a failing minimum")
+        .into_owned()
     }
 
     #[test]
@@ -2591,12 +2593,43 @@ mod windows_length_text_tests {
         for min in [1, 10, 14, 15, 128] {
             let czech = library_text(&CS, &english_hint(min));
             assert!(!czech.contains("<N>") && !czech.contains("{}"), "{czech}");
-            assert!(czech.contains(&min.to_string()), "{czech}");
             assert!(
                 czech.starts_with("Toto je pravidlo tohoto počítače"),
                 "{czech}"
             );
         }
-        assert!(library_text(&CS, &english_hint(10)).contains("/minpwlen:10"));
+    }
+
+    #[test]
+    fn the_czech_length_hint_names_the_exact_command_or_setting() {
+        for min in [1, 10, 14] {
+            let czech = library_text(&CS, &english_hint(min));
+            assert!(
+                czech.contains(&format!("net accounts /minpwlen:{min},")),
+                "{czech}"
+            );
+        }
+        for min in [15, 128] {
+            let czech = library_text(&CS, &english_hint(min));
+            assert!(
+                czech.contains(&format!("nastavte na {min} se zapnutou")),
+                "{czech}"
+            );
+            assert!(
+                czech.contains("Relax minimum password length limits"),
+                "{czech}"
+            );
+            assert!(czech.contains("verze 2004 nebo novější"), "{czech}");
+        }
+        // A zero or negative minimum names the one character that passes.
+        for min in [0, -5] {
+            let czech = library_text(&CS, &english_hint(min));
+            assert!(
+                czech.contains("net accounts /minpwlen:1,"),
+                "{min}: {czech}"
+            );
+        }
+        let czech = library_text(&CS, &english_hint(129));
+        assert!(czech.contains("nejvýše 128 znaků"), "{czech}");
     }
 }

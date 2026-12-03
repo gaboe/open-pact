@@ -110,6 +110,7 @@ use serde_json::Value;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
+pub use checks::fix_hint_for_rule_requiring;
 pub use host::{Host, InputSource, InterruptFuture, Interrupted, with_host};
 pub use json_out::{ClaimReport, ControlReport, JoinStep, StepState, WAITING_FOR_JOB};
 pub use schedule::CONNECT_REUSE_SECS;

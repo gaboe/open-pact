@@ -2263,8 +2263,18 @@ mod copy_text_tests {
     #[test]
     fn the_strip_header_names_the_running_version() {
         let label = crate::desktop::version_label();
-        assert!(label.starts_with("open-pact "));
-        assert!(label.ends_with(env!("CARGO_PKG_VERSION")));
+        assert_eq!(label, format!("open-pact {}", env!("CARGO_PKG_VERSION")));
+        // The header draws this label, so a header without it fails here, not only in a picture.
+        let source = include_str!("desktop.rs");
+        let body = source
+            .split("fn terminal_drawer_with(")
+            .nth(1)
+            .and_then(|rest| rest.split("\n}\n").next())
+            .unwrap_or_default();
+        assert!(
+            body.contains(".child(version_label())"),
+            "the strip header no longer draws the version"
+        );
     }
 
     #[test]
