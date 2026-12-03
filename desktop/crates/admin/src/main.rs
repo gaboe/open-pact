@@ -1748,6 +1748,10 @@ mod tests {
         cx.simulate_event(gpui::KeyUpEvent {
             keystroke: gpui::Keystroke::parse("enter").unwrap(),
         });
+        // The clipboard is read back after a short wait.
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(200));
+        cx.run_until_parked();
         assert_eq!(
             probe.read_with(cx, |view, _| view.note.outcome()),
             Some(CopyOutcome::Copied)
@@ -1772,15 +1776,18 @@ mod tests {
         let outcome =
             |cx: &mut gpui::VisualTestContext| probe.read_with(cx, |v, _| v.note.outcome());
         copy("first", cx);
+        cx.executor().advance_clock(Duration::from_millis(200));
+        cx.run_until_parked();
         assert_eq!(outcome(cx), Some(CopyOutcome::Copied));
         assert_eq!(
             cx.read_from_clipboard().and_then(|item| item.text()),
             Some("first".to_owned())
         );
+        // The timer of the first copy ends at 2.2 s, and the second copy starts at 2.0 s.
         cx.executor().advance_clock(Duration::from_millis(1800));
         cx.run_until_parked();
         copy("second", cx);
-        // The timer of the first copy ends here, 0.2 s after the second click.
+        // The timer of the first copy ends here, after the second copy was verified at 2.2 s.
         cx.executor().advance_clock(Duration::from_millis(400));
         cx.run_until_parked();
         assert_eq!(
@@ -1788,7 +1795,7 @@ mod tests {
             Some(CopyOutcome::Copied),
             "the first timer must not clear it"
         );
-        cx.executor().advance_clock(Duration::from_millis(1700));
+        cx.executor().advance_clock(Duration::from_millis(2000));
         cx.run_until_parked();
         assert_eq!(outcome(cx), None, "the timer of the second copy clears it");
         assert_eq!(

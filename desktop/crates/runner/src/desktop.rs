@@ -951,32 +951,63 @@ impl CopyNote {
 /// How long the Copy button keeps its note after a copy.
 const COPIED_FOR: Duration = Duration::from_secs(2);
 
-/// Puts `text` on the clipboard and reads it back. The note of the view, which `field` gives, says
-/// "Copied" only when the clipboard holds the text, and goes after two seconds, unless another
-/// copy came first.
+/// How long after a copy the clipboard is read back. On Wayland the clipboard shows the new text
+/// only after the event loop handles the selection event, so an earlier read returns the old one.
+const READ_BACK_AFTER: Duration = Duration::from_millis(100);
+
+/// The most text that one X11 request carries. GPUI sends a copied text in one request, and the
+/// server refuses a longer one. A read back returns GPUI's own copy, so it cannot show that refusal.
+const X11_MAX_TEXT_BYTES: usize = 256 * 1024 - 1024;
+
+/// Whether the clipboard can take `text` in full. Only X11 has a size limit that GPUI does not
+/// report.
+fn fits_clipboard(text: &str) -> bool {
+    !cfg!(target_os = "linux") || text.len() <= X11_MAX_TEXT_BYTES
+}
+
+/// Whether the clipboard holds exactly the text that was shown. A NUL is part of that text, so a
+/// clipboard that replaces it with a space does not hold it.
+fn holds(shown: &str, held: Option<String>) -> bool {
+    held.as_deref() == Some(shown)
+}
+
+/// Puts `text` on the clipboard, reads it back after a short wait, and sets the note of the view,
+/// which `field` gives. The note says "Copied" only when the clipboard holds exactly `text`, and
+/// "Failed" otherwise. It goes after two seconds, unless another copy came first.
 pub fn copy_text<V: 'static>(
     view: &mut V,
     cx: &mut Context<V>,
     text: String,
     field: fn(&mut V) -> &mut CopyNote,
 ) {
-    // The clipboard of Windows ends a text at a NUL, so GPUI writes a space there.
-    let text = text.replace('\0', " ");
-    cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
-    let kept = cx
-        .read_from_clipboard()
-        .and_then(|item| item.text())
-        .is_some_and(|held| held == text);
-    let note = field(view);
-    note.copies += 1;
-    let copy = note.copies;
-    note.outcome = Some(if kept {
-        CopyOutcome::Copied
-    } else {
-        CopyOutcome::Failed
-    });
+    let copy = {
+        let note = field(view);
+        note.copies += 1;
+        note.outcome = None;
+        note.copies
+    };
     cx.notify();
+    let fits = fits_clipboard(&text);
+    if fits {
+        cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+    }
     cx.spawn(async move |this, cx| {
+        if fits {
+            cx.background_executor().timer(READ_BACK_AFTER).await;
+        }
+        let _ = this.update(cx, |view, cx| {
+            let held = cx.read_from_clipboard().and_then(|item| item.text());
+            let kept = fits && holds(&text, held);
+            let note = field(view);
+            if note.copies == copy {
+                note.outcome = Some(if kept {
+                    CopyOutcome::Copied
+                } else {
+                    CopyOutcome::Failed
+                });
+                cx.notify();
+            }
+        });
         cx.background_executor().timer(COPIED_FOR).await;
         let _ = this.update(cx, |view, cx| {
             let note = field(view);
@@ -2236,6 +2267,20 @@ mod copy_text_tests {
             Details::terminal(&CS, &runner).text(),
             "$ tool --x\na\nb\n\nboom\nKód ukončení 2"
         );
+    }
+
+    #[test]
+    fn a_nul_counts_as_held_only_when_the_clipboard_keeps_it() {
+        assert!(super::holds("a\0b", Some("a\0b".to_owned())));
+        assert!(!super::holds("a\0b", Some("a b".to_owned())));
+        assert!(!super::holds("a\0b", None));
+    }
+
+    #[test]
+    fn a_text_over_the_x11_request_limit_is_not_claimed_on_linux() {
+        let long = "x".repeat(super::X11_MAX_TEXT_BYTES + 1);
+        assert_eq!(super::fits_clipboard(&long), !cfg!(target_os = "linux"));
+        assert!(super::fits_clipboard("short"));
     }
 
     #[test]
