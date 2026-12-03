@@ -4021,6 +4021,12 @@ fn saved_key(home: &Path, windows: bool) -> (serde_json::Value, Option<String>) 
 /// A resume without an invitation names the key file only when it is the key of the saved
 /// enrolment: a replaced or damaged file with the same name is an error, not a reused key.
 fn check_saved_key(home: &Home, enrolment: &Enrolment) -> Result<()> {
+    if DeviceKey::existing_store(&home.0).is_none() {
+        bail!(
+            "This home has an enrolment but no device key. Run open-pact-client join with a new invitation after removing the old enrolment. Recovery command: `{}` delete-device-key",
+            client_command(&home.0)
+        );
+    }
     if DeviceKey::existing_store(&home.0) != Some(KeyStore::File) {
         return Ok(());
     }
@@ -4245,6 +4251,17 @@ async fn join(
     let invitation = Invitation::decode(invitation)?;
     let gateway = invitation.gateway.as_str();
     check_scheme(gateway, insecure_dev)?;
+    // The home lock is held here. Before any key is made or loaded, and before the elevation check
+    // and the saved enrolment, the key state of the home must still be the one that the approved
+    // plan showed.
+    if let Some(answers) = json_out::answers() {
+        let holds_key = DeviceKey::existing_store(&home.0).is_some();
+        if (answers.key_store.is_some() && holds_key) || (answers.key_reuse && !holds_key) {
+            bail!(
+                "the device key of this home changed after you reviewed the join, so the plan you approved no longer holds: nothing was registered, review the join again"
+            );
+        }
+    }
     // A new device on Windows needs the TPM key and the SYSTEM job: both need an elevated process.
     // Stop before any request, so that the refusal leaves nothing on the gateway.
     #[cfg(windows)]
@@ -4403,14 +4420,6 @@ async fn join(
     // join then asks the TPM nothing and plans nothing. Else the plan of this run is the one shown.
     // The home lock is held here. Before any key is made or loaded, the key state of the home must
     // still be the one that the approved plan showed.
-    if let Some(answers) = json_out::answers() {
-        let holds_key = DeviceKey::existing_store(&home.0).is_some();
-        if (answers.key_store.is_some() && holds_key) || (answers.key_reuse && !holds_key) {
-            bail!(
-                "the device key of this home changed after you reviewed the join, so the plan you approved no longer holds: nothing was registered, review the join again"
-            );
-        }
-    }
     let approved_store = json_out::answers()
         .and_then(|answers| answers.key_store)
         .filter(|_| DeviceKey::existing_store(&home.0).is_none());
@@ -16458,6 +16467,78 @@ grace = "1d"
         assert!(text.contains("review the join again"), "{text}");
         assert!(gateway.posts().is_empty(), "no enrol request");
         assert_eq!(DeviceKey::key_file(dir.path()), None, "no key was made");
+    }
+
+    #[tokio::test]
+    async fn an_enrolment_that_appears_after_a_review_stops_the_join_before_the_saved_branch() {
+        let (gateway, invitation) = witnessed_join_fixture().await;
+        let dir = tempfile::tempdir().unwrap();
+        let session = session_of(&Home(dir.path().to_path_buf()));
+        device_key::seam::set_store(dir.path(), KeyStore::File);
+        let preview = session.join_preview(&invitation).await.unwrap();
+        assert_eq!(preview.key_store(), Some(KeyStore::File));
+        // Another join enrols the device with a key file before the owner confirms.
+        session
+            .join(
+                &invitation,
+                JoinChoices {
+                    software_key: true,
+                    no_wait: true,
+                    ..JoinChoices::default()
+                },
+                std::future::pending(),
+                |_| {},
+            )
+            .await
+            .unwrap();
+        let posts = gateway.posts();
+        let (steps, on_step) = step_log();
+
+        let error = session
+            .join(
+                &invitation,
+                JoinChoices {
+                    no_wait: true,
+                    key_store: preview.key_store(),
+                    ..JoinChoices::default()
+                },
+                std::future::pending(),
+                on_step,
+            )
+            .await
+            .unwrap_err();
+
+        let text = format!("{error:#}");
+        assert!(text.contains("review the join again"), "{text}");
+        assert_eq!(gateway.posts(), posts, "nothing more was sent");
+        assert!(
+            steps.lock().unwrap().is_empty(),
+            "the saved branch did not run"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_resume_with_no_wait_fails_when_the_key_of_the_enrolment_is_gone() {
+        let (_gateway, invitation) = witnessed_join_fixture().await;
+        let dir = tempfile::tempdir().unwrap();
+        let session = session_of(&Home(dir.path().to_path_buf()));
+        let choices = || JoinChoices {
+            software_key: true,
+            no_wait: true,
+            ..JoinChoices::default()
+        };
+        session
+            .join(&invitation, choices(), std::future::pending(), |_| {})
+            .await
+            .unwrap();
+        std::fs::remove_file(DeviceKey::key_file_path(dir.path())).unwrap();
+
+        let error = session
+            .resume_join(choices(), std::future::pending(), |_| {})
+            .await
+            .unwrap_err();
+
+        assert!(format!("{error:#}").contains("no device key"), "{error:#}");
     }
 
     #[tokio::test]

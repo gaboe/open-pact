@@ -376,6 +376,11 @@ impl DeviceKey {
         if software || Self::existing_store(home).is_some() {
             return false;
         }
+        // A test reads its fixed store before the real provider: the preview never calls it.
+        #[cfg(test)]
+        if let Some(store) = seam::store_of(home) {
+            return store == KeyStore::Tpm;
+        }
         #[cfg(windows)]
         {
             windows_key::provider_opens()

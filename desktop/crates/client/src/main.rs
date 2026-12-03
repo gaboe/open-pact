@@ -433,7 +433,8 @@ enum Outcome {
     ManifestChanged(String, String),
     /// The steps after the enrolment need the owner's approval first: the list to show, with the
     /// settings it was made from. A list that changed after it was shown comes back the same way.
-    ApprovalNeeded(ApprovedSetup),
+    /// The reason of step 3 rides along, so that the card keeps why the key is a file.
+    ApprovalNeeded(ApprovedSetup, Option<String>),
 }
 
 /// Does the list the owner approved: the client library's steps, which remove only what this
@@ -576,7 +577,7 @@ impl Outcome {
                 (e.failed)(&library_text(w, &first(error)))
             }
             Self::ManifestChanged(..) => e.manifest_changed.into(),
-            Self::ApprovalNeeded(approved) => (e.waits_for_approval)(approved.steps.len()),
+            Self::ApprovalNeeded(approved, _) => (e.waits_for_approval)(approved.steps.len()),
             Self::Unreadable(unreadable) => {
                 (e.unknown)(unreadable.text(w).lines().last().unwrap_or_default())
             }
@@ -1186,15 +1187,19 @@ impl AppView {
                             Ok(joined) => joined,
                             Err(error) => {
                                 let failure = join_failure(&error, &invitation);
-                                if failure.is_ok() {
-                                    return failure;
-                                }
-                                // The screen shows the saved state, not what the join hoped for. It
-                                // comes from one read, which also gives the reason when it is unknown.
                                 // The step 3 reason, when the join got that far, stays on the card.
                                 let reason = crate::key_reason_of(
                                     &steps_after.lock().unwrap_or_else(|e| e.into_inner()),
                                 );
+                                match failure {
+                                    Ok(Outcome::ApprovalNeeded(approved, _)) => {
+                                        return Ok(Outcome::ApprovalNeeded(approved, reason));
+                                    }
+                                    Ok(_) => return failure,
+                                    Err(_) => {}
+                                }
+                                // The screen shows the saved state, not what the join hoped for. It
+                                // comes from one read, which also gives the reason when it is unknown.
                                 return failed_join(failure, read_status(&session).await, reason);
                             }
                         };
@@ -1563,7 +1568,10 @@ impl AppView {
             Ok(Outcome::Joined(status, claim, reason)) => {
                 // The status screen names the key file for as long as the device key is one. The
                 // join knows why, so the reason shows until the app closes.
-                self.key_reason = reason;
+                // A resume skips step 3 and says `existing_file`: it keeps the reason the card has.
+                if !(reason.as_deref() == Some("existing_file") && self.key_reason.is_some()) {
+                    self.key_reason = reason;
+                }
                 // A denied first claim is a result, not a failure: show which checks failed.
                 if let Some(claim) = claim {
                     self.all_controls |= !claim.accepted;
@@ -1667,7 +1675,12 @@ impl AppView {
                 self.run(Operation::Preview(invitation), cx);
                 self.error = Some(Notice::Text(text));
             }
-            Ok(Outcome::ApprovalNeeded(approved)) => self.screen = Screen::Approve(approved),
+            Ok(Outcome::ApprovalNeeded(approved, reason)) => {
+                if reason.is_some() {
+                    self.key_reason = reason;
+                }
+                self.screen = Screen::Approve(approved);
+            }
             Ok(Outcome::Unreadable(unreadable)) => {
                 // A join that failed after step 3 has its key: the card keeps why it is a file.
                 if unreadable.key_reason.is_some() {
@@ -2754,10 +2767,10 @@ fn join_failure(error: &anyhow::Error, invitation: &str) -> Result<Outcome, Stri
     if error.is::<open_pact_client::NeedsElevation>() {
         Ok(Outcome::NeedsElevation)
     } else if let Some(needed) = error.downcast_ref::<open_pact_client::ApprovalNeeded>() {
-        Ok(Outcome::ApprovalNeeded(needed.approved()))
+        Ok(Outcome::ApprovalNeeded(needed.approved(), None))
     } else if let Some(changed) = error.downcast_ref::<open_pact_client::PlanChanged>() {
         // The device would do something else now than the list that was shown: show the new list.
-        Ok(Outcome::ApprovalNeeded(changed.approved()))
+        Ok(Outcome::ApprovalNeeded(changed.approved(), None))
     } else if error.is::<open_pact_client::ManifestChanged>() {
         Ok(Outcome::ManifestChanged(
             format!("{error:#}"),
@@ -6093,7 +6106,7 @@ mod tests {
         })
         .context("join");
         match join_failure(&needed, "opi1:fictional") {
-            Ok(Outcome::ApprovalNeeded(approved)) => {
+            Ok(Outcome::ApprovalNeeded(approved, _)) => {
                 assert_eq!(approved.steps, ["Turn on automatic sending"]);
                 assert!(approved.auto_send);
                 // The confirmation carries what the steps are for: the button sends it back whole.
@@ -6108,7 +6121,7 @@ mod tests {
             identity,
         });
         match join_failure(&changed, "opi1:fictional") {
-            Ok(Outcome::ApprovalNeeded(approved)) => {
+            Ok(Outcome::ApprovalNeeded(approved, _)) => {
                 assert_eq!(approved.steps, ["Stop the job that runs now"]);
                 assert!(!approved.auto_send);
             }
