@@ -4119,7 +4119,9 @@ pub(crate) fn inspect_job(
             Change::None if desired.is_some() => JobStatus::Current,
             Change::None => JobStatus::Absent,
             Change::Install => JobStatus::Missing,
-            Change::Update => JobStatus::Outdated,
+            Change::Update => update_status(applied.as_ref(), executable, |recorded| {
+                observe(&home, Some(recorded), false, &recorded.executable)
+            }),
             Change::Remove => JobStatus::Leftover,
         }
         .into(),
@@ -4283,19 +4285,21 @@ fn on_text_for(home: &Path, machine_client: &MachineClient, profile: Option<&Pat
     }
 }
 
-/// The job is current except that it runs another copy of the client (the desktop app's CLI copy
-/// and a Homebrew one, for example). `schedule on` from this copy would only swap the path, and
-/// the other copy is the one that keeps the job, so `check` stays silent.
-fn is_current_in_another_copy(home: &Home, executable: &Path) -> bool {
-    let Ok(schedule_home) = schedule_home(&home.0, true).map(Home) else {
-        return false;
-    };
-    let Ok(Some(applied)) = read_applied(&schedule_home) else {
-        return false;
-    };
-    runs_another_current_copy(executable, &applied, |recorded| {
-        observe(&schedule_home, Some(recorded), false, &recorded.executable)
-    })
+/// The status of a job that reconciles as outdated. The job is current when it is a user job that
+/// another copy of the client keeps current (the desktop app's CLI copy and a Homebrew one, for
+/// example): `schedule on` from this copy would only swap the path, and the other copy is the one
+/// that keeps the job. `status` and `check` both read this answer.
+fn update_status(
+    applied: Option<&Applied>,
+    executable: &Path,
+    observe_recorded: impl FnOnce(&Applied) -> Result<Observed>,
+) -> JobStatus {
+    match applied {
+        Some(applied) if runs_another_current_copy(executable, applied, observe_recorded) => {
+            JobStatus::Current
+        }
+        _ => JobStatus::Outdated,
+    }
 }
 
 fn runs_another_current_copy(
@@ -4322,12 +4326,6 @@ pub(crate) fn outdated_job_notice(
         return None;
     }
     let inspection = inspect_job(home, config, executable).ok()?;
-    if inspection.job == JobStatus::Outdated
-        && config.run_as == RunAs::User
-        && is_current_in_another_copy(home, executable)
-    {
-        return None;
-    }
     let task = matches!(inspection.job, JobStatus::Outdated | JobStatus::NotOurs)
         .then(|| inspection.task_fix(&home.0, false))
         .flatten();
@@ -7143,6 +7141,45 @@ esac
             &other,
             current
         ));
+    }
+
+    #[test]
+    fn status_reports_a_job_that_another_current_copy_keeps_as_current() {
+        let applied = Applied {
+            run_as: RunAs::User,
+            executable: PathBuf::from("/Users/fictional/.local/bin/open-pact-client"),
+            user_home: None,
+        };
+        let here = Path::new("/Applications/Open Pact.app/Contents/Helpers/open-pact-client");
+        let current = |_: &Applied| {
+            Ok(Observed {
+                exists: true,
+                matches: true,
+                ..Observed::default()
+            })
+        };
+        assert_eq!(
+            update_status(Some(&applied), here, current),
+            JobStatus::Current
+        );
+        // The other copy's job is out of date: it is outdated, as before.
+        let stale = |_: &Applied| {
+            Ok(Observed {
+                exists: true,
+                matches: false,
+                ..Observed::default()
+            })
+        };
+        assert_eq!(
+            update_status(Some(&applied), here, stale),
+            JobStatus::Outdated
+        );
+        // The recorded copy itself, and no recorded job, stay outdated.
+        assert_eq!(
+            update_status(Some(&applied), &applied.executable, current),
+            JobStatus::Outdated
+        );
+        assert_eq!(update_status(None, here, current), JobStatus::Outdated);
     }
 
     #[test]
