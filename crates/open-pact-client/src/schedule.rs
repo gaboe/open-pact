@@ -5259,6 +5259,96 @@ esac
         }
     }
 
+    /// `schedule status` and `status --online` run from another copy of the client: the job that
+    /// copy A installed reads as current while A exists, and as out of date once A is deleted. Both
+    /// copies are real files in the temporary folder, and the scheduler is the same launchctl stub
+    /// as above. The gateway is closed and the update check is off, so no request leaves the test.
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "requires a built OPEN_PACT_CLIENT_BIN; all scheduler commands use a fixture mock"]
+    fn schedule_status_from_another_copy_follows_the_copy_that_keeps_the_job() {
+        use std::os::unix::fs::PermissionsExt;
+        let binary = PathBuf::from(
+            std::env::var_os("OPEN_PACT_CLIENT_BIN")
+                .expect("build the client and set OPEN_PACT_CLIENT_BIN"),
+        );
+        let root = tempfile::Builder::new()
+            .prefix("open-pact-example-")
+            .tempdir()
+            .unwrap();
+        let user = root.path().join("home");
+        let path = user.join(".config/open-pact");
+        let mock = root.path().join("bin");
+        let copy_a = root.path().join("copy-a").join("open-pact-client");
+        std::fs::create_dir_all(&path).unwrap();
+        std::fs::create_dir(&mock).unwrap();
+        std::fs::create_dir(copy_a.parent().unwrap()).unwrap();
+        std::fs::copy(&binary, &copy_a).unwrap();
+        std::fs::set_permissions(&copy_a, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let home = enrolled_home(&path);
+        let mut enrollment: crate::Enrolment = home.enrolment().unwrap();
+        enrollment.gateway = "http://127.0.0.1:1".into();
+        home.write("enrolment.json", &serde_json::to_vec(&enrollment).unwrap())
+            .unwrap();
+        let launchctl = mock.join("launchctl");
+        std::fs::write(
+            &launchctl,
+            r#"#!/bin/sh
+case "$1" in
+  print) test -f "$OPEN_PACT_MOCK/loaded" ;;
+  bootstrap) touch "$OPEN_PACT_MOCK/loaded" ;;
+  bootout) rm -f "$OPEN_PACT_MOCK/loaded" ;;
+  submit|remove) ;;
+  *) exit 99 ;;
+esac
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&launchctl, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let run = |exe: &Path, args: &[&str], expected: &str| -> String {
+            let output = std::process::Command::new(exe)
+                .args(args)
+                .env("HOME", &user)
+                .env("OPEN_PACT_NO_UPDATE_CHECK", "1")
+                .env("OPEN_PACT_MOCK", root.path())
+                .env(
+                    "PATH",
+                    format!("{}:{}", mock.display(), std::env::var("PATH").unwrap()),
+                )
+                .env_remove("HTTP_PROXY")
+                .env_remove("HTTPS_PROXY")
+                .env_remove("ALL_PROXY")
+                .output()
+                .unwrap();
+            let text = format!(
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(text.contains(expected), "{text}");
+            text
+        };
+        run(&copy_a, &["schedule", "on"], "schedule: install");
+        let current = run(
+            &binary,
+            &["schedule", "status"],
+            "The job is installed and current.",
+        );
+        assert!(!current.contains("schedule on"), "{current}");
+        let online = run(
+            &binary,
+            &["status", "--online"],
+            "Job: installed and current",
+        );
+        assert!(!online.contains("needs installation or update"), "{online}");
+        assert!(!online.contains("schedule on"), "{online}");
+        std::fs::remove_file(&copy_a).unwrap();
+        let gone = run(&binary, &["schedule", "status"], "schedule on");
+        assert!(!gone.contains("installed and current"), "{gone}");
+        let online = run(&binary, &["status", "--online"], "Job: out of date");
+        assert!(online.contains("schedule on"), "{online}");
+    }
+
     const T: i64 = 1_000_000;
 
     /// Controls of the example manifest: `disk_encryption` has no grace, `firewall` one day,
