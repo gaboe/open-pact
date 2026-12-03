@@ -445,6 +445,19 @@ pub(crate) fn history_lines(rules: &CompanyRules) -> Vec<String> {
     lines
 }
 
+/// The text `manifest history` prints when the gateway keeps no history for this device. The
+/// split-views line stays when the signed manifest allows split views, as it does for a checked
+/// history.
+pub(crate) fn unavailable_lines(split_views_allowed: bool) -> Vec<String> {
+    let mut lines = vec![
+        "The gateway does not keep a history for devices. Ask IT to update the gateway.".to_owned(),
+    ];
+    if split_views_allowed {
+        lines.push(SPLIT_VIEWS_NOTE.into());
+    }
+    lines
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -971,6 +984,12 @@ mod tests {
             split_views_allowed: true,
         };
         assert!(history_lines(&rules).contains(&SPLIT_VIEWS_NOTE.to_string()));
+    }
+
+    #[test]
+    fn an_unavailable_history_keeps_the_split_views_line_when_the_manifest_allows_it() {
+        assert!(unavailable_lines(true).contains(&SPLIT_VIEWS_NOTE.to_string()));
+        assert!(!unavailable_lines(false).contains(&SPLIT_VIEWS_NOTE.to_string()));
     }
 
     #[test]

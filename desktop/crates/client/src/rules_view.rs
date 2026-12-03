@@ -138,8 +138,13 @@ pub(super) enum Why {
 }
 
 /// A new version waits only while the status saw a waiting version that this device has not
-/// signed since. A status that named no hash keeps the wait.
+/// signed since, and the history, when it was read, does not enforce this device's version. A
+/// status that named no hash keeps the wait.
 pub(super) fn waiting_for_acceptance(agreement: &Agreement, rules: &CompanyRules) -> bool {
+    if matches!(&rules.history, History::Checked { enforced, .. } if *enforced == rules.signed_hash)
+    {
+        return false;
+    }
     matches!(agreement, Agreement::Waiting(hash) if hash.as_ref() != Some(&rules.signed_hash))
 }
 

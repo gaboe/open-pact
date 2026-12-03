@@ -5698,9 +5698,9 @@ async fn company_rules_text(home: &Home, insecure_dev: bool) -> Result<ExitCode>
     let rules = company_rules(home, insecure_dev).await?;
     match &rules.history {
         History::Unavailable => {
-            println!(
-                "The gateway does not keep a history for devices. Ask IT to update the gateway."
-            );
+            for line in rules::unavailable_lines(rules.split_views_allowed) {
+                println!("{line}");
+            }
             Ok(ExitCode::SUCCESS)
         }
         History::Alarm { reason } => {

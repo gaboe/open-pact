@@ -4163,6 +4163,17 @@ mod tests {
         }
     }
 
+    /// The checked history of the sample, but the gateway enforces another version than the one
+    /// this device signed.
+    #[cfg(feature = "snapshot")]
+    fn rules_enforcing_another() -> open_pact_client::CompanyRules {
+        let mut rules = samples::rules_checked();
+        if let open_pact_client::History::Checked { enforced, .. } = &mut rules.history {
+            *enforced = samples::hash("99");
+        }
+        rules
+    }
+
     #[cfg(feature = "snapshot")]
     #[test]
     fn the_header_says_in_force_only_when_the_status_confirmed_it() {
@@ -4179,7 +4190,7 @@ mod tests {
         assert_eq!(
             rules_view::header_state(
                 &status_view::Agreement::Waiting(Some(samples::hash("b2"))),
-                &rules
+                &rules_enforcing_another()
             ),
             rules_view::HeaderState::Waiting
         );
@@ -4221,9 +4232,32 @@ mod tests {
             rules_view::header_state(&waiting_b, &rules),
             rules_view::HeaderState::Unknown(rules_view::Why::SignedSinceStatus)
         );
-        // A waiting version that is not the signed one is still offered.
+        // A waiting version that is not the signed one is still offered, while the gateway
+        // enforces another version.
         let waiting_c = status_view::Agreement::Waiting(Some(samples::hash("c3")));
-        assert!(rules_view::waiting_for_acceptance(&waiting_c, &rules));
+        assert!(rules_view::waiting_for_acceptance(
+            &waiting_c,
+            &rules_enforcing_another()
+        ));
+    }
+
+    /// The status saw B waiting. The owner then signed C, and the checked history enforces C: the
+    /// screen shows no strip and no "New version waiting", whatever the older status holds.
+    #[cfg(feature = "snapshot")]
+    #[test]
+    fn a_checked_history_that_enforces_the_signed_version_drops_the_waiting_prompt() {
+        let mut rules = samples::rules_checked();
+        let signed = samples::hash("c3");
+        rules.signed_hash = signed.clone();
+        if let open_pact_client::History::Checked { enforced, .. } = &mut rules.history {
+            *enforced = signed;
+        }
+        let waiting_b = status_view::Agreement::Waiting(Some(samples::hash("b2")));
+        assert!(!rules_view::waiting_for_acceptance(&waiting_b, &rules));
+        assert_eq!(
+            rules_view::header_state(&waiting_b, &rules),
+            rules_view::HeaderState::Unknown(rules_view::Why::SignedSinceStatus)
+        );
     }
 
     #[cfg(feature = "snapshot")]
