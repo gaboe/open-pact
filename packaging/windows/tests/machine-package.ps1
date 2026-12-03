@@ -18,8 +18,8 @@ $root = (Resolve-Path (Join-Path $PSScriptRoot '..' '..' '..')).Path
 . (Join-Path $root 'scripts' 'packaging' 'msi-tools.ps1')
 
 $buildMsi = Join-Path $root 'scripts' 'packaging' 'build-msi.ps1'
-# The job program that the same cargo build makes beside the client. The package holds it too.
-$jobExe = Join-Path $root 'target' 'x86_64-pc-windows-msvc' 'debug' 'open-pact-client-job.exe'
+# Each version has its own copy of the job program, made by the same cargo build as its console
+# client copy (see Build-Client): the package and the SHA-256 checks of a version use only that copy.
 $clientOnlyWxs = Join-Path $PSScriptRoot 'client-only.wxs'
 $buildFailLate = Join-Path $PSScriptRoot 'build-fail-late.ps1'
 $versionScript = Join-Path $root 'scripts' 'packaging' 'check-release-version.py'
@@ -68,11 +68,15 @@ function Set-WorkspaceVersion {
 function Build-Client {
     param([Parameter(Mandatory)][string]$Version, [Parameter(Mandatory)][string]$Name)
     Set-WorkspaceVersion -Version $Version
-    & cargo build --package open-pact-client --target x86_64-pc-windows-msvc
+    & cargo build --package open-pact-client --target x86_64-pc-windows-msvc | Out-Host
     if ($LASTEXITCODE -ne 0) { throw "cargo build for $Name exits with $LASTEXITCODE." }
+    $built = Join-Path $root 'target' 'x86_64-pc-windows-msvc' 'debug'
     $copy = Join-Path $exes "$Name.exe"
-    Copy-Item -LiteralPath (Join-Path $root 'target' 'x86_64-pc-windows-msvc' 'debug' 'open-pact-client.exe') -Destination $copy -Force
-    return $copy
+    # The job program carries the version too, so it is copied per version, next to the console copy.
+    $jobCopy = Join-Path $exes "job-$Version.exe"
+    Copy-Item -LiteralPath (Join-Path $built 'open-pact-client.exe') -Destination $copy -Force
+    Copy-Item -LiteralPath (Join-Path $built 'open-pact-client-job.exe') -Destination $jobCopy -Force
+    return [pscustomobject]@{ Exe = $copy; Job = $jobCopy }
 }
 
 function Build-App {
@@ -465,7 +469,7 @@ function Expect-Installed {
         if (-not (Test-Path -LiteralPath $jobProgram -PathType Leaf)) { throw "$jobProgram is missing." }
         if ((Get-Item -LiteralPath $jobProgram).Length -le 0) { throw "$jobProgram is empty." }
         # After an upgrade and after a repair the installed job program is the packaged file, not any file.
-        if ((Get-FileHash -LiteralPath $jobProgram -Algorithm SHA256).Hash -ne (Get-FileHash -LiteralPath $jobExe -Algorithm SHA256).Hash) { throw "$jobProgram does not hold the packaged job program bytes." }
+        if ((Get-FileHash -LiteralPath $jobProgram -Algorithm SHA256).Hash -ne (Get-FileHash -LiteralPath $Package.Job -Algorithm SHA256).Hash) { throw "$jobProgram does not hold the packaged job program bytes." }
     } elseif (Test-Path -LiteralPath $jobProgram) {
         throw "$jobProgram is there before the job program is in the package."
     }
@@ -510,15 +514,16 @@ try {
     $jobHome = $null
 
     foreach ($spec in $specs) {
-        $exe = Build-Client -Version $spec.Client -Name $spec.Name
+        $built = Build-Client -Version $spec.Client -Name $spec.Name
+        $exe = $built.Exe
         $appExe = Build-App -Version $spec.Client -Name $spec.Name
         $msi = Join-Path $fixtures "$($spec.Name).msi"
         if ($spec.Name -eq 'fixture-fail-late') {
-            & $buildFailLate -Exe $exe -Job $jobExe -App $appExe -Version $spec.Client -OutDir $fixtures
+            & $buildFailLate -Exe $exe -Job $built.Job -App $appExe -Version $spec.Client -OutDir $fixtures
         } elseif ($spec.Name -eq 'a1') {
             Build-MainClientMsi -Exe $exe -Version $spec.Client -Out $msi
         } else {
-            & $buildMsi -Exe $exe -Job $jobExe -App $appExe -Version $spec.Client -Out $msi
+            & $buildMsi -Exe $exe -Job $built.Job -App $appExe -Version $spec.Client -Out $msi
         }
         if ((Get-MsiProperty -Path $msi -Name 'ProductVersion') -ne $spec.Product) {
             throw "$msi has the wrong ProductVersion for $($spec.Client)."
@@ -528,6 +533,7 @@ try {
             Client = $spec.Client
             Product = $spec.Product
             Exe = $exe
+            Job = $built.Job
             AppExe = $appExe
             HasApp = ($spec.Name -ne 'a1')
             Msi = $msi
@@ -538,7 +544,7 @@ try {
     # The same b2 client in a second package: same ProductCode, new PackageCode.
     $b2 = $packages['b2']
     $rebuilt = Join-Path $Work 'b2-rebuilt.msi'
-    & $buildMsi -Exe $b2.Exe -Job $jobExe -App $b2.AppExe -Version $b2.Client -Out $rebuilt
+    & $buildMsi -Exe $b2.Exe -Job $b2.Job -App $b2.AppExe -Version $b2.Client -Out $rebuilt
     if ((Get-MsiPackageCode -Path $rebuilt) -eq (Get-MsiPackageCode -Path $b2.Msi)) {
         throw 'The rebuilt b2 has the same PackageCode, so step 6 cannot show 1638.'
     }

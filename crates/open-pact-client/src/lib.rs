@@ -122,6 +122,7 @@ pub use json_out::{ClaimReport, ControlReport, JoinStep, StepState, WAITING_FOR_
 pub use schedule::CONNECT_REUSE_SECS;
 pub use schedule::Command as ScheduleCommand;
 pub use schedule::JobStatus;
+pub use schedule::Retarget;
 pub use session::{Cancelled, JoinChoices, Session};
 pub use status::{EnrolmentChanged, Options as StatusOptions};
 pub use uninstall::{Enrolled, Plan as UninstallPlan, Run as UninstallRun, Step as UninstallStep};
@@ -6393,9 +6394,7 @@ pub(crate) fn home_access(command: &Command) -> HomeAccess {
             | schedule::Command::Off { dry_run: true } => HomeAccess::Reads,
             schedule::Command::On { dry_run: false, .. }
             | schedule::Command::Off { dry_run: false } => HomeAccess::Writes,
-            schedule::Command::Status
-            | schedule::Command::Probe { .. }
-            | schedule::Command::FixActions { .. } => HomeAccess::Reads,
+            schedule::Command::Status | schedule::Command::Probe { .. } => HomeAccess::Reads,
             schedule::Command::Run { system: true, .. } => HomeAccess::Own,
             schedule::Command::Run { system: false, .. } => HomeAccess::Tick,
         },
@@ -6417,14 +6416,6 @@ pub async fn run(cli: Invocation, executable: &Path) -> Result<ExitCode> {
     } = &cli.command
     {
         schedule::probe_command(address, name.as_deref()).await?;
-        return Ok(ExitCode::SUCCESS);
-    }
-    // It touches no client home: the update runs it for every task of the user.
-    if let Command::Schedule {
-        command: schedule::Command::FixActions { dir },
-    } = &cli.command
-    {
-        schedule::fix_actions_command(dir)?;
         return Ok(ExitCode::SUCCESS);
     }
     if let Command::Manifest {

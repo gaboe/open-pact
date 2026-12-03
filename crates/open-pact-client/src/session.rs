@@ -362,6 +362,14 @@ impl Session {
         .await
     }
 
+    /// Windows: moves the per-user task of this home from the console client to the job program
+    /// beside it, when the task exists, is enabled and runs the console client. It changes the
+    /// action only: it creates and enables no task and keeps the state and the consent as they are.
+    /// The app calls it at start, right after it put the client pair in place.
+    pub fn retarget_user_job(&self) -> Result<crate::Retarget> {
+        crate::schedule::retarget_user_job(&self.home)
+    }
+
     /// The executable that the recorded OS job runs, or `None` when no job is recorded. An app
     /// compares it with the installed client, which `schedule(true)` writes into the job.
     pub fn job_executable(&self) -> Result<Option<PathBuf>> {

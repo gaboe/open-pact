@@ -101,20 +101,6 @@ try {
       }
       if ($aside) { $asides.Add($aside) }
     }
-
-    # An existing Task Scheduler task still runs the old console program at its next wake. This step
-    # changes only the action of each task that runs open-pact-client.exe from this folder to
-    # open-pact-client-job.exe, which has no console. The arguments of the task, its triggers and its
-    # enabled state stay. It runs hidden and to its end: it makes no check and sends no report, and
-    # a failure is logged and does not stop the install.
-    if (Test-Path -LiteralPath (Join-Path $dir 'open-pact-client-job.exe')) {
-      try {
-        $fix = Start-Process -FilePath (Join-Path $dir 'open-pact-client.exe') -ArgumentList @('schedule', 'fix-actions', '--dir', "`"$target`"") -WindowStyle Hidden -PassThru
-        $null = $fix.Handle
-        $fix.WaitForExit()
-        if ($fix.ExitCode -ne 0) { Write-Warning "open-pact: 'schedule fix-actions' ended with code $($fix.ExitCode). A scheduled task keeps its old action until the next update." }
-      } catch { Write-Warning "open-pact: 'schedule fix-actions' did not run: $($_.Exception.Message)" }
-    }
   } finally {
     foreach ($old in $asides) { Remove-Item -LiteralPath $old -Force -ErrorAction SilentlyContinue }
     if ($locked) { $lock.ReleaseMutex() }

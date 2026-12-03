@@ -13,13 +13,6 @@ use crate::device_config::{self, DeviceConfig, RunAs};
 use crate::machine::{MachineClient, MachineState, same_windows_path};
 use crate::{Home, checks};
 
-mod fix_actions;
-
-/// `schedule fix-actions --dir <dir>`, which needs no home.
-pub(crate) fn fix_actions_command(dir: &Path) -> Result<()> {
-    fix_actions::run(dir)
-}
-
 const STATE: &str = "report-state.json";
 /// What the job tells the owner: manifest changes, denials, log alarms and errors. The OS also
 /// sends the job's output here where it can.
@@ -76,11 +69,6 @@ pub enum Command {
     Probe {
         address: String,
         name: Option<String>,
-    },
-    /// Windows: moves the action of every user task of open-pact that runs the console client of
-    /// `dir` to the job program of the same folder. It changes nothing else.
-    FixActions {
-        dir: PathBuf,
     },
 }
 
@@ -4606,7 +4594,6 @@ pub(crate) async fn run(home: &Home, command: Command, executable: &Path) -> Res
             .await
         }
         Command::Probe { address, name } => probe_command(&address, name.as_deref()).await,
-        Command::FixActions { dir } => fix_actions::run(&dir),
     }
 }
 
@@ -4762,8 +4749,82 @@ fn refresh_job_with(
     }
     rewrite(&job)?;
     save(home, APPLIED, &desired)?;
-    save(home, JOB_REFRESH, &known)?;
+    // `/Change /TR` fixes the action only. A trigger that is not the one this client installs
+    // stays, so the wake that comes next looks at the task again.
+    if observed
+        .windows_task
+        .as_ref()
+        .is_none_or(WindowsTaskState::shape_matches)
+    {
+        save(home, JOB_REFRESH, &known)?;
+    }
     Ok(true)
+}
+
+/// What `retarget_user_job` did to the per-user task of a home.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Retarget {
+    /// The task now runs the job program.
+    Changed,
+    NotWindows,
+    NoTask,
+    Disabled,
+    SystemTask,
+    /// The task runs something else than the console client (the job program, a test, a copy).
+    NotConsoleClient,
+    /// The job program is not beside the console client that the task runs.
+    NoJobProgram,
+}
+
+/// Moves the per-user task of `home` from the console client to the job program beside it, and
+/// does nothing else: it never creates or enables a task and never touches the state or the
+/// consent. The app calls it at start, right after it put the client pair in place.
+pub(crate) fn retarget_user_job(home: &Home) -> Result<Retarget> {
+    retarget_user_job_with(
+        home,
+        crate::current_os()?,
+        Path::is_file,
+        |job| observe_with_job(home, None, false, job),
+        rewrite_job,
+    )
+}
+
+/// `retarget_user_job` with the OS, the files and the two `schtasks` steps as arguments. The new
+/// action is built from `home` by `Job`, as `schedule on` builds it, never from the old one.
+fn retarget_user_job_with(
+    home: &Home,
+    os: open_pact_core::Os,
+    exists: impl Fn(&Path) -> bool,
+    observe_job: impl FnOnce(&Job) -> Result<Observed>,
+    change: impl FnOnce(&Job) -> Result<()>,
+) -> Result<Retarget> {
+    if os != open_pact_core::Os::Windows {
+        return Ok(Retarget::NotWindows);
+    }
+    // The look needs the id of the task only.
+    let observed = observe_job(&Job::new(Path::new(WINDOWS_CLIENT), &home.0)?)?;
+    let Some(task) = observed.windows_task.as_ref().filter(|_| observed.exists) else {
+        return Ok(Retarget::NoTask);
+    };
+    if observed.system {
+        return Ok(Retarget::SystemTask);
+    }
+    if !task.enabled {
+        return Ok(Retarget::Disabled);
+    }
+    let [action] = task.actions.as_slice() else {
+        return Ok(Retarget::NotConsoleClient);
+    };
+    let running = unquote(&action.path);
+    let program = windows_user_program(Path::new(running), |_| true);
+    if program.as_os_str() == running {
+        return Ok(Retarget::NotConsoleClient);
+    }
+    if !exists(&program) {
+        return Ok(Retarget::NoJobProgram);
+    }
+    change(&Job::new(&program, &home.0)?)?;
+    Ok(Retarget::Changed)
 }
 
 /// A package upgrade replaces the machine client in place, so the SYSTEM task runs the new file
@@ -8385,6 +8446,133 @@ esac
         assert!(!wake(), "and only once");
         assert_eq!(rewritten.borrow().len(), 1);
         assert_eq!(looks.get(), 1);
+    }
+
+    /// One look and, when it decides to, one `/Change` of `retarget_user_job_with`, with the task
+    /// `observed` and whether the job program is there. The arguments of the change come back.
+    fn retarget_of(
+        home: &Home,
+        observed: Observed,
+        program_there: bool,
+    ) -> (Retarget, Vec<Vec<String>>) {
+        let changed = std::cell::RefCell::new(Vec::new());
+        let done = retarget_user_job_with(
+            home,
+            open_pact_core::Os::Windows,
+            |_| program_there,
+            |_| Ok(observed),
+            |job| {
+                changed.borrow_mut().push(job.schtasks_change());
+                Ok(())
+            },
+        )
+        .unwrap();
+        (done, changed.into_inner())
+    }
+
+    #[test]
+    fn the_app_start_moves_only_an_enabled_console_task_to_the_job_program() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home(dir.path().join("pact"));
+        let console = r#""C:\Example App\open-pact-client.exe""#;
+        let seen = |task: WindowsTaskState, system: bool| Observed {
+            exists: true,
+            system,
+            windows_task: Some(task),
+            ..Observed::default()
+        };
+        // An enabled user task that runs the console client: one `/Change /TR`, built from the home.
+        let (done, changed) =
+            retarget_of(&home, seen(task_state(&[(console, "old")]), false), true);
+        assert_eq!(done, Retarget::Changed);
+        let id = task_id(&home.0).unwrap();
+        assert_eq!(changed.len(), 1);
+        let args = &changed[0];
+        assert_eq!(
+            args[..4],
+            ["/Change".to_owned(), "/TN".into(), id, "/TR".into()]
+        );
+        assert_eq!(
+            args[4],
+            format!(
+                r#""C:\Example App\open-pact-client-job.exe" "--home" "{}" "schedule" "run""#,
+                home.0.display()
+            ),
+            "the old arguments (`old`) are never read"
+        );
+        assert_eq!(args.len(), 5, "no create, enable or trigger argument");
+        let untouched = |observed, program_there, expected| {
+            let (done, changed) = retarget_of(&home, observed, program_there);
+            assert_eq!(done, expected);
+            assert!(changed.is_empty(), "{expected:?} changed {changed:?}");
+        };
+        // Disabled.
+        let disabled = WindowsTaskState {
+            enabled: false,
+            ..task_state(&[(console, "old")])
+        };
+        untouched(seen(disabled, false), true, Retarget::Disabled);
+        // SYSTEM's.
+        untouched(
+            seen(task_state(&[(console, "old")]), true),
+            true,
+            Retarget::SystemTask,
+        );
+        // Already the job program.
+        let job = r#""C:\Example App\open-pact-client-job.exe""#;
+        untouched(
+            seen(task_state(&[(job, "old")]), false),
+            true,
+            Retarget::NotConsoleClient,
+        );
+        // The job program is not beside the client.
+        untouched(
+            seen(task_state(&[(console, "old")]), false),
+            false,
+            Retarget::NoJobProgram,
+        );
+        // No task: it is never created.
+        untouched(Observed::default(), true, Retarget::NoTask);
+        // Not Windows: no look at all.
+        let looked = std::cell::Cell::new(false);
+        let done = retarget_user_job_with(
+            &home,
+            open_pact_core::Os::Linux,
+            |_| true,
+            |_| {
+                looked.set(true);
+                Ok(Observed::default())
+            },
+            |_| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(done, Retarget::NotWindows);
+        assert!(!looked.get());
+        // The call touches no file of the home: the state and the consent stay as they are.
+        assert!(!home.0.exists());
+    }
+
+    #[test]
+    fn a_wake_that_leaves_a_wrong_trigger_writes_no_record_after_the_change() {
+        let rewritten = std::cell::Cell::new(0);
+        let wrong_trigger = WindowsTaskState {
+            repetition: Some("PT5M".into()),
+            ..task_state(&[])
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let home = windows_home(dir.path());
+        let observed = Observed {
+            exists: true,
+            matches: false,
+            windows_task: Some(wrong_trigger),
+            ..Observed::default()
+        };
+        assert!(windows_wake(&home, observed, &rewritten).unwrap());
+        assert_eq!(rewritten.get(), 1);
+        assert!(
+            !home.file(JOB_REFRESH).exists(),
+            "the trigger was not fixed, so the next wake looks again"
+        );
     }
 
     /// One wake of Windows with the task `observed` says it is in, a job program beside the client.

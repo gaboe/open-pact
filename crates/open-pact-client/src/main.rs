@@ -221,13 +221,6 @@ enum ScheduleCommand {
         #[arg(long)]
         name: Option<String>,
     },
-    /// Windows: move the action of the user tasks that run the client of --dir to its job program
-    #[command(hide = true)]
-    FixActions {
-        /// The install folder of the client
-        #[arg(long)]
-        dir: PathBuf,
-    },
 }
 
 impl From<Command> for client::Command {
@@ -301,9 +294,6 @@ impl From<Command> for client::Command {
                     }
                     ScheduleCommand::Probe { address, name } => {
                         client::ScheduleCommand::Probe { address, name }
-                    }
-                    ScheduleCommand::FixActions { dir } => {
-                        client::ScheduleCommand::FixActions { dir }
                     }
                 },
             },

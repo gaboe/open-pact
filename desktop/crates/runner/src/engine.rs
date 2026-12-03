@@ -349,6 +349,26 @@ fn refresh_installed_with(
     result.map(|()| Installed::Replaced)
 }
 
+/// `refresh_installed_with`, then `retarget` once the client pair is in place or verified: the task
+/// of the job runs the copy that the app has just put there, so this is where it moves from the
+/// console client to the job program (Windows). A copy that is not there leaves the task alone. A
+/// failure is logged and never stops the start.
+fn refresh_and_retarget(
+    runner: &Runner,
+    log: &OperationLog,
+    bundled: &Path,
+    installed: &Path,
+    with_job: bool,
+    retarget: impl FnOnce() -> Result<open_pact_client::Retarget, String>,
+) -> Result<Installed, String> {
+    let state = refresh_installed_with(runner, log, bundled, installed, with_job)?;
+    if with_job && state != Installed::Missing {
+        let place = log.begin("Move the scheduled task to the job program");
+        log.finish(place, retarget().map(|done| format!("{done:?}")));
+    }
+    Ok(state)
+}
+
 /// The version that the bundled tool printed in this run. A check that failed, or that printed
 /// nothing, leaves it unknown.
 pub fn bundled_version(logs: &[crate::CommandLog]) -> Option<String> {
@@ -560,9 +580,16 @@ pub async fn open(
         bundled.clone(),
         installed.clone(),
     );
-    let state = tokio::task::spawn_blocking(move || refresh_installed(&r, &l, &b, &i))
-        .await
-        .map_err(|e| e.to_string())??;
+    let state = tokio::task::spawn_blocking(move || {
+        refresh_and_retarget(&r, &l, &b, &i, cfg!(windows), || {
+            let session = session(&i)?;
+            session
+                .retarget_user_job()
+                .map_err(|error| format!("{error:#}"))
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())??;
     if state == Installed::Missing {
         return Ok(None);
     }
@@ -1033,6 +1060,57 @@ mod tests {
         std::fs::remove_file(&bundled_job).unwrap();
         std::fs::remove_file(&installed_job).unwrap();
         assert_eq!(start(true), Installed::Current);
+    }
+
+    /// The task moves only after the install step: the job program is in place when the call comes,
+    /// and a start with no installed copy never calls it.
+    #[cfg(unix)]
+    #[test]
+    fn the_start_moves_the_task_after_the_client_pair_is_in_place() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let script = |path: &Path| {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "#!/bin/sh\necho 'open-pact-client 2.0.0'\n").unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        let bundled = temp.path().join("bundle/open-pact-client");
+        let installed = temp.path().join("bin/open-pact-client");
+        let installed_job = temp.path().join("bin/open-pact-client-job.exe");
+        script(&bundled);
+        script(&temp.path().join("bundle/open-pact-client-job.exe"));
+        let calls = std::cell::RefCell::new(Vec::new());
+        let start = |with_job| {
+            refresh_and_retarget(
+                &Runner::default(),
+                &OperationLog::default(),
+                &bundled,
+                &installed,
+                with_job,
+                || {
+                    calls.borrow_mut().push(installed_job.is_file());
+                    Ok(open_pact_client::Retarget::Changed)
+                },
+            )
+            .unwrap()
+        };
+        assert_eq!(start(true), Installed::Missing);
+        assert!(calls.borrow().is_empty(), "no installed copy, no call");
+        script(&installed);
+        assert_eq!(start(true), Installed::Replaced);
+        assert_eq!(
+            *calls.borrow(),
+            [true],
+            "called after the pair was put in place"
+        );
+        assert_eq!(start(true), Installed::Current);
+        assert_eq!(
+            calls.borrow().len(),
+            2,
+            "also when the pair was already current"
+        );
+        assert_eq!(start(false), Installed::Current);
+        assert_eq!(calls.borrow().len(), 2, "no job program on this OS");
     }
 
     #[test]

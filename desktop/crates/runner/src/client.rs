@@ -454,7 +454,11 @@ fn replace_aside_with(
     rename: &dyn Fn(&Path, &Path) -> std::io::Result<()>,
 ) -> Result<PathBuf, String> {
     let aside = old_copy_path(destination);
-    rename(destination, &aside).map_err(|e| e.to_string())?;
+    if let Err(error) = rename(destination, &aside) {
+        // Nothing moved, and the staged copy has no other use.
+        let _ = std::fs::remove_file(temporary);
+        return Err(error.to_string());
+    }
     if let Err(error) = rename(temporary, destination) {
         // The old copy goes back. When that fails too, the person must see where it is: the tool is
         // missing from its place until they move it.
@@ -1522,6 +1526,22 @@ mod tests {
         assert_eq!(error, "the new copy is locked");
         assert_eq!(std::fs::read_to_string(&destination).unwrap(), "old");
         assert!(!temporary.exists());
+    }
+
+    #[test]
+    fn a_swap_whose_first_rename_fails_removes_the_staged_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let destination = dir.path().join("open-pact-client.exe");
+        let temporary = temporary_path(&destination);
+        std::fs::write(&destination, "old").unwrap();
+        std::fs::write(&temporary, "new").unwrap();
+        let error = replace_aside_with(&temporary, &destination, &|_, _| {
+            Err(std::io::Error::other("the old copy is locked"))
+        })
+        .unwrap_err();
+        assert_eq!(error, "the old copy is locked");
+        assert_eq!(std::fs::read_to_string(&destination).unwrap(), "old");
+        assert!(!temporary.exists(), "no .new file stays behind");
     }
 
     #[cfg(unix)]
