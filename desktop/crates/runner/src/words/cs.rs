@@ -404,7 +404,7 @@ pub const WORDS: Words = Words {
         rules_state_unknown: "Stav neznámý",
         rules_unknown_status: "Poslední kontrola stavu u serveru firmy nepotvrdila, že tato pravidla platí.",
         rules_unknown_differs: "Server firmy nyní hlásí jako platnou jinou verzi. Obnovte stav.",
-        rules_unknown_signed_since: "Po poslední kontrole stavu jste podepsali jinou verzi. Obnovte stav.",
+        rules_unknown_other_version: "Poslední kontrola se týkala jiné verze pravidel. Pro potvrzení spusťte kontrolu znovu.",
         rules_split_views: "Nastavení logu vaší firmy dovoluje rozdělené pohledy: log nemusí podepsat nezávislý svědek, takže tato historie nemůže dokázat, že ostatní zařízení vidí totéž.",
         rules_no_earlier: "Dřívější ověřená verze se nezobrazuje",
         rules_fingerprint: "Otisk",

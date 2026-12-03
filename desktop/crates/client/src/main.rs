@@ -3299,11 +3299,11 @@ fn snapshots(output: PathBuf) {
         ),
         (
             "client-r-rules-waiting",
-            Screen::Rules(Arc::new(samples::rules_checked())),
+            Screen::Rules(Arc::new(samples::rules_waiting())),
         ),
         (
             "client-r-rules-waiting-cs",
-            Screen::Rules(Arc::new(samples::rules_checked())),
+            Screen::Rules(Arc::new(samples::rules_waiting())),
         ),
         (
             "client-b-waiting",
@@ -4218,20 +4218,20 @@ mod tests {
         let confirmed_a = status_view::Agreement::Confirmed(samples::hash("a0"));
         assert_eq!(
             rules_view::header_state(&confirmed_a, &rules),
-            rules_view::HeaderState::Unknown(rules_view::Why::SignedSinceStatus)
+            rules_view::HeaderState::Unknown(rules_view::Why::StatusForOtherVersion)
         );
         // The same with a history that could not be read.
         assert_eq!(
             rules_view::header_state(&confirmed_a, &samples::rules_unavailable()),
-            rules_view::HeaderState::Unknown(rules_view::Why::SignedSinceStatus)
+            rules_view::HeaderState::Unknown(rules_view::Why::StatusForOtherVersion)
         );
-        // The status saw B waiting and the owner has signed B since: no strip, no "waiting".
-        let waiting_b = status_view::Agreement::Waiting(Some(rules.signed_hash.clone()));
-        assert!(!rules_view::waiting_for_acceptance(&waiting_b, &rules));
-        assert_eq!(
-            rules_view::header_state(&waiting_b, &rules),
-            rules_view::HeaderState::Unknown(rules_view::Why::SignedSinceStatus)
-        );
+        // The status saw the signed version waiting while the gateway enforces another one: the
+        // comparison with the signed version alone decides, so no strip.
+        let waiting_signed = status_view::Agreement::Waiting(Some(rules.signed_hash.clone()));
+        assert!(!rules_view::waiting_for_acceptance(
+            &waiting_signed,
+            &rules_enforcing_another()
+        ));
         // A waiting version that is not the signed one is still offered, while the gateway
         // enforces another version.
         let waiting_c = status_view::Agreement::Waiting(Some(samples::hash("c3")));
@@ -4239,6 +4239,20 @@ mod tests {
             &waiting_c,
             &rules_enforcing_another()
         ));
+    }
+
+    /// The status saw B waiting. The owner restored the signed version A with the command line, and
+    /// the checked history enforces A again: no strip, and the header names the other version.
+    #[cfg(feature = "snapshot")]
+    #[test]
+    fn a_restored_signed_version_drops_the_waiting_prompt() {
+        let rules = samples::rules_checked();
+        let waiting_b = status_view::Agreement::Waiting(Some(samples::hash("b2")));
+        assert!(!rules_view::waiting_for_acceptance(&waiting_b, &rules));
+        assert_eq!(
+            rules_view::header_state(&waiting_b, &rules),
+            rules_view::HeaderState::Unknown(rules_view::Why::StatusForOtherVersion)
+        );
     }
 
     /// The status saw B waiting. The owner then signed C, and the checked history enforces C: the
@@ -4256,7 +4270,7 @@ mod tests {
         assert!(!rules_view::waiting_for_acceptance(&waiting_b, &rules));
         assert_eq!(
             rules_view::header_state(&waiting_b, &rules),
-            rules_view::HeaderState::Unknown(rules_view::Why::SignedSinceStatus)
+            rules_view::HeaderState::Unknown(rules_view::Why::StatusForOtherVersion)
         );
     }
 

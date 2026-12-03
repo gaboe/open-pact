@@ -1048,6 +1048,16 @@ pub fn rules_split_views() -> CompanyRules {
     }
 }
 
+/// The company rules while a new version waits: the gateway enforces the waiting version "b2", and
+/// this device still has the version it signed.
+pub fn rules_waiting() -> CompanyRules {
+    let mut rules = rules_checked();
+    if let History::Checked { enforced, .. } = &mut rules.history {
+        *enforced = hash("b2");
+    }
+    rules
+}
+
 /// The company rules when the gateway has no history route.
 pub fn rules_unavailable() -> CompanyRules {
     CompanyRules {

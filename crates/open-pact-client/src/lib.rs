@@ -5707,7 +5707,12 @@ async fn company_rules_text(home: &Home, insecure_dev: bool) -> Result<ExitCode>
             report_log(alarm(reason), home);
             Ok(ExitCode::from(2))
         }
-        History::NotChecked { reason } => bail!("{reason}"),
+        History::NotChecked { reason } => {
+            for line in rules::not_checked_lines(rules.split_views_allowed) {
+                println!("{line}");
+            }
+            bail!("{reason}")
+        }
         History::Checked { .. } => {
             for line in rules::history_lines(&rules) {
                 println!("{line}");

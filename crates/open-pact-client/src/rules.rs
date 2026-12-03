@@ -458,6 +458,16 @@ pub(crate) fn unavailable_lines(split_views_allowed: bool) -> Vec<String> {
     lines
 }
 
+/// The text `manifest history` prints when the history could not be read after the checkpoint
+/// passed. The split-views line stays when the signed manifest allows split views.
+pub(crate) fn not_checked_lines(split_views_allowed: bool) -> Vec<String> {
+    if split_views_allowed {
+        vec![SPLIT_VIEWS_NOTE.into()]
+    } else {
+        Vec::new()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -984,6 +994,12 @@ mod tests {
             split_views_allowed: true,
         };
         assert!(history_lines(&rules).contains(&SPLIT_VIEWS_NOTE.to_string()));
+    }
+
+    #[test]
+    fn a_history_that_could_not_be_read_keeps_the_split_views_line_when_the_manifest_allows_it() {
+        assert_eq!(not_checked_lines(true), vec![SPLIT_VIEWS_NOTE.to_string()]);
+        assert!(not_checked_lines(false).is_empty());
     }
 
     #[test]

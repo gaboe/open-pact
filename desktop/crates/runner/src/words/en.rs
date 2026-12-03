@@ -380,7 +380,7 @@ pub const WORDS: Words = Words {
         rules_state_unknown: "State unknown",
         rules_unknown_status: "The last status check did not confirm with the company's server that these rules are in force.",
         rules_unknown_differs: "The company's server now reports another version in force. Refresh the status.",
-        rules_unknown_signed_since: "You signed another version after the last status check. Refresh the status.",
+        rules_unknown_other_version: "The last check was for another version of the rules. Run the check again to confirm.",
         rules_split_views: "Your company's log settings allow split views: no independent witness has to sign the log, so this history cannot prove that other devices see the same one.",
         rules_no_earlier: "No earlier verified version shown",
         rules_fingerprint: "Fingerprint",

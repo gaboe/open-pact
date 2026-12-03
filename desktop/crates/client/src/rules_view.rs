@@ -132,9 +132,8 @@ pub(super) enum Why {
     StatusUnconfirmed,
     /// The status confirmed it, but the history names another version in force now.
     ServerNamesAnother,
-    /// The status checked another version than the one this device signs now: the owner signed
-    /// after the status was read.
-    SignedSinceStatus,
+    /// The status checked another version than the one this device signs now.
+    StatusForOtherVersion,
 }
 
 /// A new version waits only while the status saw a waiting version that this device has not
@@ -156,9 +155,9 @@ pub(super) fn header_state(agreement: &Agreement, rules: &CompanyRules) -> Heade
         (Agreement::Waiting(_), _) if waiting_for_acceptance(agreement, rules) => {
             HeaderState::Waiting
         }
-        (Agreement::Waiting(_), _) => HeaderState::Unknown(Why::SignedSinceStatus),
+        (Agreement::Waiting(_), _) => HeaderState::Unknown(Why::StatusForOtherVersion),
         (Agreement::Confirmed(checked), _) if *checked != rules.signed_hash => {
-            HeaderState::Unknown(Why::SignedSinceStatus)
+            HeaderState::Unknown(Why::StatusForOtherVersion)
         }
         (Agreement::Confirmed(_), History::Checked { enforced, .. })
             if *enforced != rules.signed_hash =>
@@ -302,10 +301,10 @@ impl AppView {
                 Tone::Warn,
                 Some(w.status.rules_unknown_differs),
             ),
-            HeaderState::Unknown(Why::SignedSinceStatus) => (
+            HeaderState::Unknown(Why::StatusForOtherVersion) => (
                 w.status.rules_state_unknown,
                 Tone::Warn,
-                Some(w.status.rules_unknown_signed_since),
+                Some(w.status.rules_unknown_other_version),
             ),
         };
         card()
