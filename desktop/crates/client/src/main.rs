@@ -846,6 +846,8 @@ struct AppView {
     /// The status came from a refresh: its read replaces the stored number, also when the hashes
     /// did not change, because two versions can hold the same manifest.
     version_refresh: bool,
+    /// The Company rules screen stored the number in this visit.
+    detail_number: bool,
     /// The operation that started last, for a test to read.
     #[cfg(test)]
     last_started: Option<std::mem::Discriminant<Operation>>,
@@ -942,6 +944,7 @@ impl AppView {
             version_reading: None,
             version_wanted: false,
             version_refresh: false,
+            detail_number: false,
             #[cfg(test)]
             last_started: None,
             // A test never reads the company: it gives the app a fake where it needs one.
@@ -1519,8 +1522,10 @@ impl AppView {
                 self.screen = Screen::Review(Arc::new(preview), invitation);
             }
             Ok(Outcome::Status(status)) => {
+                // The detail stored the number in this visit: the way back needs no new read.
+                let from_detail = std::mem::take(&mut self.detail_number);
                 self.show_status(status);
-                self.version_refresh = true;
+                self.version_refresh = !from_detail;
             }
             Ok(Outcome::Scheduled(status, active)) => {
                 self.active = active;
@@ -1677,13 +1682,14 @@ impl AppView {
         }
         let hash = evidence.signed.clone();
         // The number of this very manifest is known already, or its read is running. A refresh
-        // reads again: the same hash can belong to another version now.
+        // reads again and does not use a read that runs: the same hash can belong to another
+        // version now, and the older answer must not store its number.
         if (!refresh
             && self
                 .signed_version
                 .as_ref()
                 .is_some_and(|(known, _)| *known == hash))
-            || self.version_reading.as_ref() == Some(&hash)
+            || (!refresh && self.version_reading.as_ref() == Some(&hash))
         {
             return;
         }
@@ -1696,10 +1702,13 @@ impl AppView {
             let _ = this.update(cx, |this, cx| {
                 if this.version_load == started {
                     this.version_reading = None;
-                    if let Ok(Some((hash, number))) = version
-                        && this.number_applies(&hash)
-                    {
-                        this.signed_version = Some((hash, number));
+                    match version {
+                        Ok(Some((hash, number))) if this.number_applies(&hash) => {
+                            this.signed_version = Some((hash, number));
+                        }
+                        // The history names no number: the card shows none, as the detail does.
+                        Ok(None) => this.signed_version = None,
+                        _ => {}
                     }
                 }
                 // The Details for IT show the end of the read, also when it gave no number.
@@ -4828,6 +4837,87 @@ mod tests {
         assert!(!card_meta(cx, "version 2"));
     }
 
+    /// A refresh does not reuse a card read that runs: the held older answer stores no number.
+    #[cfg(feature = "snapshot")]
+    #[gpui::test]
+    fn a_refresh_starts_a_new_read_and_the_held_older_answer_is_dropped(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let signed = samples::manifest_card().hash().clone();
+        let (view, cx) = check_window(cx, samples::report_dashboard());
+        let (held, _) = gated_reads(&view, cx);
+        view.update_in(cx, |view, _, cx| {
+            view.on_reply(Ok(Outcome::Status(samples::report_dashboard())), cx);
+        });
+        let (fresh, starts) = gated_reads(&view, cx);
+        view.update_in(cx, |view, _, cx| {
+            view.on_reply(Ok(Outcome::Status(samples::report_dashboard())), cx);
+        });
+        assert_eq!(starts.get(), 1, "the refresh starts a new read");
+        fresh.open(Ok(Some((signed.clone(), 1))));
+        cx.run_until_parked();
+        held.open(Ok(Some((signed, 2))));
+        cx.run_until_parked();
+        assert!(card_meta(cx, "version 1"));
+        assert!(!card_meta(cx, "version 2"));
+    }
+
+    /// A card read that succeeds with no number clears the stored number.
+    #[cfg(feature = "snapshot")]
+    #[gpui::test]
+    fn a_card_read_without_a_number_clears_the_stored_number(cx: &mut gpui::TestAppContext) {
+        let signed = samples::manifest_card().hash().clone();
+        let (view, cx) = check_window(cx, samples::report_dashboard());
+        let (gate, _) = gated_reads(&view, cx);
+        view.update_in(cx, |view, _, cx| {
+            view.on_reply(Ok(Outcome::Status(samples::report_dashboard())), cx);
+        });
+        gate.open(Ok(Some((signed, 1))));
+        cx.run_until_parked();
+        assert!(card_meta(cx, "version 1"));
+        let (gate, _) = gated_reads(&view, cx);
+        view.update_in(cx, |view, _, cx| {
+            view.on_reply(Ok(Outcome::Status(samples::report_dashboard())), cx);
+        });
+        gate.open(Ok(None));
+        cx.run_until_parked();
+        assert!(!card_meta(cx, "version 1"));
+    }
+
+    /// The way back from the detail that stored the number starts no new history read.
+    #[cfg(feature = "snapshot")]
+    #[gpui::test]
+    fn the_way_back_from_a_detail_that_stored_the_number_reads_no_history(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let mut rules = samples::rules_checked();
+        let signed = samples::manifest_card().hash().clone();
+        rules.signed_hash = signed.clone();
+        if let open_pact_client::History::Checked {
+            enforced,
+            enforced_version,
+            ..
+        } = &mut rules.history
+        {
+            *enforced = signed.clone();
+            *enforced_version = Some(1);
+        }
+        let (view, cx) = check_window(cx, samples::report_dashboard());
+        let (gate, starts) = gated_reads(&view, cx);
+        view.update_in(cx, |view, _, cx| {
+            view.on_reply(Ok(Outcome::Status(samples::report_dashboard())), cx);
+        });
+        gate.open(Ok(Some((signed.clone(), 1))));
+        cx.run_until_parked();
+        assert_eq!(starts.get(), 1);
+        view.update_in(cx, |view, _, cx| {
+            view.reset_rules_view(&rules);
+            view.on_reply(Ok(Outcome::Status(samples::report_dashboard())), cx);
+        });
+        assert_eq!(starts.get(), 1, "no new history read");
+        assert!(card_meta(cx, "version 1"));
+    }
+
     /// A card read is held while the detail stores its number: the held answer does not overwrite it.
     #[cfg(feature = "snapshot")]
     #[gpui::test]
@@ -4902,8 +4992,12 @@ mod tests {
         view.update_in(cx, |view, _, cx| {
             view.on_reply(Ok(Outcome::Status(samples::report_dashboard())), cx);
             assert_eq!(starts.get(), 1);
-            // The same status again while the read runs uses that read.
-            view.on_reply(Ok(Outcome::Status(samples::report_dashboard())), cx);
+            // The same status again, not from a refresh, while the read runs uses that read.
+            let active = view.active.clone();
+            view.on_reply(
+                Ok(Outcome::Scheduled(samples::report_dashboard(), active)),
+                cx,
+            );
             assert_eq!(starts.get(), 1);
             // Another operation failed: nothing new was accepted.
             view.on_reply(Err("the step failed".to_owned()), cx);

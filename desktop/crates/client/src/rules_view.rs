@@ -205,6 +205,7 @@ impl AppView {
         match signed_version(rules) {
             Some((hash, number)) if self.number_applies(&hash) => {
                 self.signed_version = Some((hash, number));
+                self.detail_number = true;
                 // A card read that started earlier must not overwrite this number.
                 self.version_reading = None;
                 self.version_load += 1;
