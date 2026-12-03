@@ -454,39 +454,27 @@ fn version_three_needs_an_integer_output() {
 }
 
 #[test]
-fn n_a_is_accepted_only_for_an_os_whose_adapter_reports_it() {
-    let at = |version: u32, os: &str, required: &str| {
-        since_install_manifest_with(
-            r#"["n/a"]"#,
-            "{ min = 90 }",
-            &format!(", {os} = {required}"),
-        )
-        .replace("@3", &format!("@{version}"))
-    };
-    // Version 1 reports n/a on macOS only; versions 2 and 3 report it nowhere.
-    assert!(Manifest::parse(at(1, "macos", r#""n/a""#).as_bytes()).is_ok());
-    for (version, os) in [
-        (1, "linux"),
-        (2, "macos"),
-        (2, "linux"),
-        (3, "macos"),
-        (3, "linux"),
-    ] {
-        let error = Manifest::parse(at(version, os, r#""n/a""#).as_bytes()).unwrap_err();
-        assert!(
-            error.to_string().contains("never reports"),
-            "@{version} {os}: {error}"
-        );
-    }
-    for (version, text) in [
-        (1, "{ min = 90, values = [\"n/a\"] }"),
-        (3, "{ min = 90, values = [\"n/a\", \"since_install\"] }"),
-    ] {
-        let manifest = since_install_manifest(r#"["n/a", "since_install"]"#, text)
+fn n_a_requirements_stay_valid_for_every_os_and_version() {
+    // An active manifest that a gateway already holds must keep loading, so a requirement of
+    // `n/a` is accepted exactly as before, whatever the OS and the version.
+    for version in [1, 2, 3] {
+        for os in ["macos", "linux"] {
+            let manifest = since_install_manifest_with(
+                r#"["n/a"]"#,
+                "{ min = 90 }",
+                &format!(", {os} = \"n/a\""),
+            )
+            .replace("@3", &format!("@{version}"));
+            assert!(
+                Manifest::parse(manifest.as_bytes()).is_ok(),
+                "@{version} {os}"
+            );
+        }
+        let output_only = since_install_manifest(r#"["n/a"]"#, "{ min = 90, values = [\"n/a\"] }")
             .replace("@3", &format!("@{version}"));
         assert!(
-            Manifest::parse(manifest.as_bytes()).is_err(),
-            "@{version} windows"
+            Manifest::parse(output_only.as_bytes()).is_ok(),
+            "@{version}"
         );
     }
 }

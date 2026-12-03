@@ -2493,7 +2493,7 @@ impl AppView {
                 }));
         let heading = match (&control.output, control.builtin()) {
             (Output::Integer { .. }, Some(known)) if !known.noun.is_empty() => {
-                let direction = match (control.mixed_limits(), control.limit_is_max()) {
+                let direction = match (control.mixed_limits(), control.shown_limit_is_max()) {
                     (true, _) => "",
                     (false, true) => " at most",
                     (false, false) => " at least",

@@ -1448,11 +1448,12 @@ impl ManifestBody {
                         c.id
                     ));
                 }
-                if let Some(text) = crate::builtins::reported_text(&c.check, *os)
-                    && let Some(never) = asked.into_iter().find(|v| !text.contains(&v.as_str()))
+                if *os == Os::Windows
+                    && asked.iter().any(|v| v.as_str() == SINCE_INSTALL)
+                    && !crate::builtins::reports_since_install(&c.check, *os)
                 {
                     return Err(format!(
-                        "{}: required.{os} accepts {never:?}, which {} never reports",
+                        "{}: required.{os} accepts {SINCE_INSTALL:?}, which {} never reports",
                         c.id, c.check
                     ));
                 }

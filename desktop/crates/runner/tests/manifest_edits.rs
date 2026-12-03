@@ -364,6 +364,27 @@ fn a_windows_minimum_is_never_a_maximum_from_another_os() {
 }
 
 #[test]
+fn the_heading_follows_the_requirement_that_exists() {
+    let (added, index) =
+        manifest::add_control("manifest_version = 1\n", "log_oldest_record_days").unwrap();
+    // Without a bound, the heading shows the direction of a new bound: a minimum.
+    assert!(!form(&added).controls[index].shown_limit_is_max());
+    let linux = manifest::set_requirement(&added, index, Os::Linux, &Requirement::Max(90)).unwrap();
+    let control = form(&linux).controls[index].clone();
+    // A new bound stays a minimum, and the heading of the existing maximum shows "at most".
+    assert!(!control.limit_is_max());
+    assert!(control.shown_limit_is_max());
+    let windows = manifest::set_requirement(
+        &added,
+        index,
+        Os::Windows,
+        &form(&added).controls[index].limit(Os::Windows, 90),
+    )
+    .unwrap();
+    assert!(!form(&windows).controls[index].shown_limit_is_max());
+}
+
+#[test]
 fn a_new_windows_minimum_accepts_the_value_that_the_output_lists() {
     let (text, index) =
         manifest::add_control("manifest_version = 1\n", "log_oldest_record_days").unwrap();

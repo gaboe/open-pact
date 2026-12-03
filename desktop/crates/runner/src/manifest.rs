@@ -336,6 +336,20 @@ impl Control {
         builtin(self.builtin_id()).is_none_or(|known| known.max)
     }
 
+    /// Whether the heading of a control shows a maximum. An existing requirement decides it, as
+    /// its row does; only a control without a bound uses `limit_is_max`, which is the direction
+    /// of a new bound.
+    pub fn shown_limit_is_max(&self) -> bool {
+        for requirement in &self.required {
+            match requirement {
+                Requirement::Max(_) => return true,
+                Requirement::Min(..) => return false,
+                _ => (),
+            }
+        }
+        self.limit_is_max()
+    }
+
     /// "≤" or "≥" for the number of one OS. An OS without a bound gets the control's default.
     pub fn limit_symbol(&self, os: Os) -> &'static str {
         let max = match self.requirement(os) {

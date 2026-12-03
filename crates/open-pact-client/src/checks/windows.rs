@@ -68,8 +68,8 @@ fn parse_metric(text: &str, allowed: &[&str]) -> ControlValue {
 }
 /// `log_clear_events`: `none`, or entries joined by `;`. `1102:<epoch>` is the newest clear event of
 /// the Security log. `104:<epoch>:<Channel>` is a System event 104, which Windows also writes when
-/// another log, such as Application, is cleared. A 104 counts only when its event data names the
-/// System log. The result is the time of the newest event that counts, `null` when none does, and
+/// another log, such as Application, is cleared. A 104 counts when its event data names the System
+/// log, and when it names no log (an empty or unreadable name): the cleared log is then unknown. The result is the time of the newest event that counts, `null` when none does, and
 /// `unknown` for a malformed entry.
 fn parse_clear_events(text: &str) -> ControlValue {
     if text == "none" {
@@ -80,7 +80,10 @@ fn parse_clear_events(text: &str) -> ControlValue {
         let parts: Vec<&str> = entry.split(':').collect();
         let (epoch, counts) = match parts.as_slice() {
             ["1102", epoch] => (*epoch, true),
-            ["104", epoch, channel] => (*epoch, channel.eq_ignore_ascii_case("System")),
+            ["104", epoch, channel] => (
+                *epoch,
+                channel.is_empty() || channel.eq_ignore_ascii_case("System"),
+            ),
             _ => return "unknown".into(),
         };
         if epoch.is_empty() || !epoch.bytes().all(|c| c.is_ascii_digit()) {
@@ -1177,6 +1180,7 @@ mod tests {
         for events in [
             format!("1102:{cleared_at}"),
             format!("104:{cleared_at}:System"),
+            format!("104:{cleared_at}:"),
             "unknown".to_owned(),
             String::new(),
         ] {
@@ -1214,7 +1218,7 @@ mod tests {
         let body = &POWERSHELL[start..];
         let end = body.find("\n}").expect("the function ends") + 2;
         let script = format!(
-            "{}\n[Console]::Out.Write((ClearedLogName $env:PACT_EVENT_XML))",
+            "{}\n$name = ClearedLogName $env:PACT_EVENT_XML; if ($null -eq $name) { $name = '<skip>' }; [Console]::Out.Write($name)",
             &body[..end]
         );
         let output = std::process::Command::new(crate::machine::system_powershell())
@@ -1254,9 +1258,12 @@ mod tests {
             "Application"
         );
         assert_eq!(cleared_log_name(&event("System", "System")), "System");
-        // Another provider, or no user data, names no log.
+        // Another provider is not a clear event at all.
         let other = event("System", "System").replace("Microsoft-Windows-Eventlog", "Other");
-        assert_eq!(cleared_log_name(&other), "");
+        assert_eq!(cleared_log_name(&other), "<skip>");
+        // No user data, an empty name, or unreadable XML names no log: the client counts a clear.
+        assert_eq!(cleared_log_name(&event("System", "")), "");
+        assert_eq!(cleared_log_name("<Event"), "");
         let bare = "<Event xmlns='http://schemas.microsoft.com/win/2004/08/events/event'><System><Provider Name='Microsoft-Windows-Eventlog'/><Channel>System</Channel></System></Event>";
         assert_eq!(cleared_log_name(bare), "");
     }
@@ -1277,10 +1284,14 @@ mod tests {
             parse_clear_events("104:1792500000:system"),
             "2026-10-20T12:40:00Z"
         );
-        // Clearing Application, or a channel that is not named, is not a clear of these logs.
+        // An event 104 with no cleared-log name may have cleared the System log: it counts.
+        assert_eq!(
+            parse_clear_events("104:1792500000:"),
+            "2026-10-20T12:40:00Z"
+        );
+        // Clearing another log is not a clear of these logs.
         for text in [
             "104:1792500000:Application",
-            "104:1792500000:",
             "104:1792500000:Microsoft-Windows-PowerShell/Operational",
         ] {
             assert_eq!(parse_clear_events(text), ControlValue::Null, "{text}");

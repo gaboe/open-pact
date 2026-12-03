@@ -364,32 +364,11 @@ pub fn builtin_about(check: &str) -> Option<&'static str> {
         .map(|(_, _, about)| *about)
 }
 
-/// The strings, other than a number, that the adapter of an OS reports for a builtin version, and
-/// a manifest can then require, as (id, version, OS, strings). A builtin that has no row here is
-/// not checked: a requirement of a string or a minimum with listed values is accepted for it as
-/// before. An OS that never reports `n/a` for a version has an empty list.
-const REPORTED_TEXT: &[(&str, u32, Os, &[&str])] = &[
-    ("log_oldest_record_days", 1, Os::Macos, &["n/a"]),
-    ("log_oldest_record_days", 1, Os::Windows, &[]),
-    ("log_oldest_record_days", 1, Os::Linux, &[]),
-    ("log_oldest_record_days", 2, Os::Macos, &[]),
-    ("log_oldest_record_days", 2, Os::Windows, &[]),
-    ("log_oldest_record_days", 2, Os::Linux, &[]),
-    ("log_oldest_record_days", 3, Os::Macos, &[]),
-    ("log_oldest_record_days", 3, Os::Windows, &["since_install"]),
-    ("log_oldest_record_days", 3, Os::Linux, &[]),
-];
-
-/// The strings that the adapter of `os` can report for the builtin named by `check`, such as
-/// `builtin:log_oldest_record_days@3`, and a requirement can accept. `None` when the builtin is
-/// not listed.
-pub fn reported_text(check: &str, os: Os) -> Option<&'static [&'static str]> {
-    REPORTED_TEXT
-        .iter()
-        .find(|(id, version, row_os, _)| {
-            *row_os == os && check == format!("builtin:{id}@{version}")
-        })
-        .map(|(_, _, _, text)| *text)
+/// Whether the adapter of `os` can report `since_install` for the builtin named by `check`. Only
+/// `log_oldest_record_days@3` on Windows does. The rule is about this one string: a requirement
+/// of any other string, such as `n/a`, is accepted as before.
+pub fn reports_since_install(check: &str, os: Os) -> bool {
+    os == Os::Windows && check == "builtin:log_oldest_record_days@3"
 }
 
 /// Whether the builtin named by `check` reports a number or a text beside it, so its output must
