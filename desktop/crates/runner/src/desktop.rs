@@ -541,7 +541,6 @@ pub fn seg_item(id: impl Into<ElementId>, text: &'static str, selected: bool) ->
         .py(px(6.))
         .text_size(px(13.))
         .font_weight(FontWeight::SEMIBOLD)
-        .cursor_pointer()
         .when(selected, |item| {
             item.bg(rgb(pal().selected_bg))
                 .text_color(rgb(pal().selected_text))
@@ -571,7 +570,6 @@ pub fn tab_item(id: impl Into<ElementId>, text: String, selected: bool) -> State
         .py(px(8.))
         .mb(px(-1.))
         .font_weight(FontWeight::SEMIBOLD)
-        .cursor_pointer()
         .border_b_2()
         .when(selected, |tab| {
             tab.text_color(rgb(pal().ink)).border_color(rgb(pal().ink))
@@ -618,7 +616,6 @@ pub fn segment(
         .py(px(4.))
         .rounded(px(6.))
         .text_size(px(12.5))
-        .cursor_pointer()
         .border_1()
         .when(selected, |item| {
             item.bg(rgb(pal().surface))
@@ -673,7 +670,6 @@ pub fn nav_item_with_icon(
         .py(px(8.))
         .rounded(px(7.))
         .font_weight(FontWeight::MEDIUM)
-        .cursor_pointer()
         .when(selected, |item| {
             item.bg(rgb(pal().blue_wash))
                 .text_color(rgb(pal().blue_ink))
@@ -850,7 +846,6 @@ pub fn terminal_drawer_with(
                 .justify_between()
                 .px_4()
                 .py(px(7.))
-                .cursor_pointer()
                 .text_size(px(11.))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(rgb(pal().term_dim))

@@ -471,7 +471,6 @@ impl AppView {
                 .border_1()
                 .border_color(rgba(pal().transparent))
                 .focus_visible(|row| row.border_color(rgb(pal().blue)))
-                .cursor_pointer()
                 .when(selected, |row| row.bg(rgb(pal().blue_wash)))
                 .when(!selected, |row| {
                     row.hover(|hover| hover.bg(rgb(pal().row_hover)))

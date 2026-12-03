@@ -90,7 +90,6 @@ pub fn row_button(id: impl Into<ElementId>, handle: &FocusHandle) -> Stateful<Di
     div()
         .id(id)
         .track_focus(handle)
-        .cursor_pointer()
         .rounded(px(6.))
         .border_1()
         .border_color(rgba(pal().transparent))

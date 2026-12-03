@@ -395,7 +395,6 @@ fn seg2_item(id: impl Into<ElementId>, text: impl Into<SharedString>, on: bool) 
         .text_size(px(13.))
         .font_weight(FontWeight::SEMIBOLD)
         .whitespace_nowrap()
-        .cursor_pointer()
         .border_r_1()
         .border_color(rgb(pal().rule_3))
         .when(on, |item| {
@@ -430,7 +429,6 @@ fn check_box(id: impl Into<ElementId>, on: bool) -> Stateful<Div> {
         .size(px(18.))
         .rounded(px(5.))
         .border_2()
-        .cursor_pointer()
         .text_size(px(12.))
         .font_weight(FontWeight::BOLD)
         .when(on, |square| {
@@ -1671,6 +1669,7 @@ impl AppView {
                     .id(("jump", i))
                     .text_size(px(13.))
                     .font_weight(FontWeight::MEDIUM)
+                    // Text links show the hand; every other control shows the arrow, as native macOS and Windows controls do.
                     .cursor_pointer()
                     .text_color(rgb(if self.fv.jump == i {
                         pal().ink
@@ -1759,7 +1758,6 @@ impl AppView {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .cursor_pointer()
                             .text_color(rgb(pal().muted))
                             .hover(|hover| hover.bg(rgb(pal().chip_hover)))
                             .child("×")
@@ -1788,7 +1786,6 @@ impl AppView {
                     .gap(px(6.))
                     .px(px(6.))
                     .py(px(4.))
-                    .cursor_pointer()
                     .text_size(px(13.))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb(pal().blue_ink))
@@ -2181,7 +2178,6 @@ impl AppView {
                 .text_size(px(14.))
                 .border_b_1()
                 .border_color(rgb(pal().rule_2))
-                .cursor_pointer()
                 .when(selected, |row| {
                     row.bg(rgb(pal().blue_wash))
                         .rounded(px(8.))
@@ -2364,7 +2360,6 @@ impl AppView {
                     .px(px(10.))
                     .py(px(7.))
                     .rounded(px(7.))
-                    .cursor_pointer()
                     .when(Some(known.id) == first, |option| {
                         option.bg(rgb(pal().blue_wash))
                     })
@@ -2460,7 +2455,6 @@ impl AppView {
                 div()
                     .id("close-panel")
                     .px(px(8.))
-                    .cursor_pointer()
                     .text_size(px(20.))
                     .text_color(rgb(pal().blue_ink))
                     .child("×")
@@ -2720,7 +2714,6 @@ impl AppView {
             .child(
                 div()
                     .id("remove-check")
-                    .cursor_pointer()
                     .text_size(px(13.))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb(pal().bad))
