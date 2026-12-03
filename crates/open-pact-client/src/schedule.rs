@@ -4114,18 +4114,15 @@ pub(crate) fn inspect_job(
     let home = Home(schedule_home(&home.0, true)?);
     let observed = observe(&home, desired.as_ref(), false, executable)?;
     let applied = read_applied(&home)?;
-    Ok(
-        match reconcile(desired.as_ref(), applied.as_ref(), &observed) {
-            Change::None if desired.is_some() => JobStatus::Current,
-            Change::None => JobStatus::Absent,
-            Change::Install => JobStatus::Missing,
-            Change::Update => update_status(applied.as_ref(), executable, |recorded| {
-                observe(&home, Some(recorded), false, &recorded.executable)
-            }),
-            Change::Remove => JobStatus::Leftover,
-        }
-        .into(),
+    Ok(status_of_change(
+        reconcile(desired.as_ref(), applied.as_ref(), &observed),
+        desired.is_some(),
+        applied.as_ref(),
+        executable,
+        |path| path.is_file(),
+        |recorded| observe(&home, Some(recorded), false, &recorded.executable),
     )
+    .into())
 }
 
 /// The SYSTEM job: the machine client and the task, each on its own. A standard user cannot read
@@ -4289,26 +4286,50 @@ fn on_text_for(home: &Path, machine_client: &MachineClient, profile: Option<&Pat
 /// another copy of the client keeps current (the desktop app's CLI copy and a Homebrew one, for
 /// example): `schedule on` from this copy would only swap the path, and the other copy is the one
 /// that keeps the job. `status` and `check` both read this answer.
+fn status_of_change(
+    change: Change,
+    desired: bool,
+    applied: Option<&Applied>,
+    executable: &Path,
+    exists: impl FnOnce(&Path) -> bool,
+    observe_recorded: impl FnOnce(&Applied) -> Result<Observed>,
+) -> JobStatus {
+    match change {
+        Change::None if desired => JobStatus::Current,
+        Change::None => JobStatus::Absent,
+        Change::Install => JobStatus::Missing,
+        Change::Update => update_status(applied, executable, exists, observe_recorded),
+        Change::Remove => JobStatus::Leftover,
+    }
+}
+
 fn update_status(
     applied: Option<&Applied>,
     executable: &Path,
+    exists: impl FnOnce(&Path) -> bool,
     observe_recorded: impl FnOnce(&Applied) -> Result<Observed>,
 ) -> JobStatus {
     match applied {
-        Some(applied) if runs_another_current_copy(executable, applied, observe_recorded) => {
+        Some(applied)
+            if runs_another_current_copy(executable, applied, exists, observe_recorded) =>
+        {
             JobStatus::Current
         }
         _ => JobStatus::Outdated,
     }
 }
 
+/// Whether the recorded copy is another copy whose file still exists and whose job reads current.
+/// A missing file, or a broken symlink to it, means no copy runs the job.
 fn runs_another_current_copy(
     executable: &Path,
     applied: &Applied,
+    exists: impl FnOnce(&Path) -> bool,
     observe_recorded: impl FnOnce(&Applied) -> Result<Observed>,
 ) -> bool {
     applied.run_as == RunAs::User
         && applied.executable != executable
+        && exists(&applied.executable)
         && observe_recorded(applied).is_ok_and(|observed| {
             reconcile(Some(applied), Some(applied), &observed) == Change::None
         })
@@ -4417,7 +4438,15 @@ async fn status(home: &Home, executable: &Path) -> Result<()> {
             Change::None if desired.is_some() => "The job is installed and current.".to_owned(),
             Change::None => "The job is not installed.".to_owned(),
             Change::Install => format!("The job is not installed. Run `{command} schedule on`."),
-            Change::Update => format!("The job is out of date. Run `{command} schedule on`."),
+            Change::Update => match update_status(
+                applied.as_ref(),
+                executable,
+                |path| path.is_file(),
+                |recorded| observe(&schedule_home, Some(recorded), false, &recorded.executable),
+            ) {
+                JobStatus::Current => "The job is installed and current.".to_owned(),
+                _ => format!("The job is out of date. Run `{command} schedule on`."),
+            },
             Change::Remove if observed.exists && signed_schedule => format!(
                 "The job is installed, but it sends nothing while automatic sending is off. Run `{command} schedule on` to agree to the signed schedule, or `{command} schedule off` to remove the job."
             ),
@@ -7127,18 +7156,58 @@ esac
                 ..Observed::default()
             })
         };
-        assert!(runs_another_current_copy(here, &other, current));
+        assert!(runs_another_current_copy(here, &other, |_| true, current));
         // The other copy's own job is stale or unreadable: say nothing different from `status`.
-        assert!(!runs_another_current_copy(here, &other, |_| Ok(Observed {
-            exists: true,
-            matches: false,
-            ..Observed::default()
-        })));
-        assert!(!runs_another_current_copy(here, &other, |_| bail!("no")));
+        assert!(!runs_another_current_copy(
+            here,
+            &other,
+            |_| true,
+            |_| Ok(Observed {
+                exists: true,
+                matches: false,
+                ..Observed::default()
+            })
+        ));
+        assert!(!runs_another_current_copy(
+            here,
+            &other,
+            |_| true,
+            |_| bail!("no")
+        ));
         // The recorded copy is this one: nothing is "another copy".
         assert!(!runs_another_current_copy(
             &other.executable,
             &other,
+            |_| true,
+            current
+        ));
+        // The other copy's file is gone: its job runs nothing, so the job is not current.
+        assert!(!runs_another_current_copy(here, &other, |_| false, current));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_broken_symlink_to_the_other_copy_is_not_a_running_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let link = dir.path().join("open-pact-client");
+        std::os::unix::fs::symlink(dir.path().join("gone"), &link).unwrap();
+        let other = Applied {
+            run_as: RunAs::User,
+            executable: link,
+            user_home: None,
+        };
+        let current = |_: &Applied| {
+            Ok(Observed {
+                exists: true,
+                matches: true,
+                ..Observed::default()
+            })
+        };
+        let here = Path::new("/Applications/Open Pact.app/open-pact-client");
+        assert!(!runs_another_current_copy(
+            here,
+            &other,
+            |path| path.is_file(),
             current
         ));
     }
@@ -7159,8 +7228,13 @@ esac
             })
         };
         assert_eq!(
-            update_status(Some(&applied), here, current),
+            update_status(Some(&applied), here, |_| true, current),
             JobStatus::Current
+        );
+        // The other copy's file is gone: the job is outdated.
+        assert_eq!(
+            update_status(Some(&applied), here, |_| false, current),
+            JobStatus::Outdated
         );
         // The other copy's job is out of date: it is outdated, as before.
         let stale = |_: &Applied| {
@@ -7171,15 +7245,83 @@ esac
             })
         };
         assert_eq!(
-            update_status(Some(&applied), here, stale),
+            update_status(Some(&applied), here, |_| true, stale),
             JobStatus::Outdated
         );
         // The recorded copy itself, and no recorded job, stay outdated.
         assert_eq!(
-            update_status(Some(&applied), &applied.executable, current),
+            update_status(Some(&applied), &applied.executable, |_| true, current),
             JobStatus::Outdated
         );
-        assert_eq!(update_status(None, here, current), JobStatus::Outdated);
+        assert_eq!(
+            update_status(None, here, |_| true, current),
+            JobStatus::Outdated
+        );
+    }
+
+    #[test]
+    fn an_update_change_is_current_only_while_another_copy_keeps_the_job() {
+        let applied = Applied {
+            run_as: RunAs::User,
+            executable: PathBuf::from("/Users/fictional/.local/bin/open-pact-client"),
+            user_home: None,
+        };
+        let here = Path::new("/Applications/Open Pact.app/Contents/Helpers/open-pact-client");
+        let current = |_: &Applied| {
+            Ok(Observed {
+                exists: true,
+                matches: true,
+                ..Observed::default()
+            })
+        };
+        let stale = |_: &Applied| {
+            Ok(Observed {
+                exists: true,
+                matches: false,
+                ..Observed::default()
+            })
+        };
+        assert_eq!(
+            status_of_change(
+                Change::Update,
+                true,
+                Some(&applied),
+                here,
+                |_| true,
+                current
+            ),
+            JobStatus::Current
+        );
+        assert_eq!(
+            status_of_change(
+                Change::Update,
+                true,
+                Some(&applied),
+                here,
+                |_| false,
+                current
+            ),
+            JobStatus::Outdated
+        );
+        assert_eq!(
+            status_of_change(Change::Update, true, Some(&applied), here, |_| true, stale),
+            JobStatus::Outdated
+        );
+        assert_eq!(
+            status_of_change(Change::Update, true, None, here, |_| true, current),
+            JobStatus::Outdated
+        );
+        assert_eq!(
+            status_of_change(
+                Change::Install,
+                true,
+                Some(&applied),
+                here,
+                |_| true,
+                current
+            ),
+            JobStatus::Missing
+        );
     }
 
     #[test]
