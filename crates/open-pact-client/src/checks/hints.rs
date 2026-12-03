@@ -58,7 +58,7 @@ fn windows_length_hint(required: Option<&Accepted>) -> Cow<'static, str> {
             limit.min.max(1)
         )),
         Some(Accepted::Min(limit)) if limit.min <= 128 => Cow::Owned(format!(
-            "This is a rule of this computer, not your password. Open Local Security Policy > Account Policies > Password Policy > Minimum password length, set it to {}, with 'Relax minimum password length limits' enabled (needs Windows 10 version 2004 or later), or ask whoever manages this computer.",
+            "This is a rule of this computer, not your password. Open Local Security Policy (on Windows Pro, Enterprise or Education, not Home) > Account Policies > Password Policy > Minimum password length, set it to {}, with 'Relax minimum password length limits' enabled (needs Windows 10 version 2004 or later), or ask whoever manages this computer.",
             limit.min
         )),
         Some(Accepted::Min(_)) => Cow::Borrowed(

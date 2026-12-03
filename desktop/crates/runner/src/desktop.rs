@@ -1092,7 +1092,7 @@ pub fn terminal_drawer_with(
                             div()
                                 .font_weight(FontWeight::NORMAL)
                                 .text_size(px(10.5))
-                                .child(version_label()),
+                                .child(gpui::text!(version_label())),
                         ),
                 )
                 .child(
@@ -2258,23 +2258,6 @@ mod copy_text_tests {
             end: End::Ended,
             ..Default::default()
         }
-    }
-
-    #[test]
-    fn the_strip_header_names_the_running_version() {
-        let label = crate::desktop::version_label();
-        assert_eq!(label, format!("open-pact {}", env!("CARGO_PKG_VERSION")));
-        // The header draws this label, so a header without it fails here, not only in a picture.
-        let source = include_str!("desktop.rs");
-        let body = source
-            .split("fn terminal_drawer_with(")
-            .nth(1)
-            .and_then(|rest| rest.split("\n}\n").next())
-            .unwrap_or_default();
-        assert!(
-            body.contains(".child(version_label())"),
-            "the strip header no longer draws the version"
-        );
     }
 
     #[test]

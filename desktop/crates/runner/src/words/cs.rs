@@ -1367,8 +1367,8 @@ const LIBRARY: &[(&str, &str)] = &[
         "Toto je pravidlo tohoto počítače, ne vaše heslo. Spusťte v terminálu správce net accounts /minpwlen:{}, nebo požádejte toho, kdo počítač spravuje.",
     ),
     (
-        "This is a rule of this computer, not your password. Open Local Security Policy > Account Policies > Password Policy > Minimum password length, set it to {}, with 'Relax minimum password length limits' enabled (needs Windows 10 version 2004 or later), or ask whoever manages this computer.",
-        "Toto je pravidlo tohoto počítače, ne vaše heslo. Otevřete Místní zásady zabezpečení > Zásady účtu > Zásady hesla > Minimální délka hesla, nastavte na {} se zapnutou možností „Relax minimum password length limits“ (vyžaduje Windows 10 verze 2004 nebo novější), nebo požádejte toho, kdo počítač spravuje.",
+        "This is a rule of this computer, not your password. Open Local Security Policy (on Windows Pro, Enterprise or Education, not Home) > Account Policies > Password Policy > Minimum password length, set it to {}, with 'Relax minimum password length limits' enabled (needs Windows 10 version 2004 or later), or ask whoever manages this computer.",
+        "Toto je pravidlo tohoto počítače, ne vaše heslo. Otevřete Místní zásady zabezpečení (ve Windows Pro, Enterprise nebo Education, ne v Home) > Zásady účtu > Zásady hesla > Minimální délka hesla, nastavte na {} se zapnutou možností „Relax minimum password length limits“ (vyžaduje Windows 10 verze 2004 nebo novější), nebo požádejte toho, kdo počítač spravuje.",
     ),
     (
         "Windows allows at most 128 characters for this rule. Ask the company to lower this requirement.",

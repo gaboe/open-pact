@@ -1717,10 +1717,12 @@ mod tests {
         Device, DeviceKey, Listing, RefreshStep, can_save, device_state_label, in_tab,
         listed_device, refresh_step, standing_label,
     };
-    use gpui::TestAppContext;
+    use gpui::{TestAppContext, TestDispatcher};
     use runner::Runner;
     #[cfg(debug_assertions)]
     use runner::admin::Settings;
+    use std::borrow::Cow;
+    use std::sync::{Arc, Mutex};
 
     /// The Terminal strip of the admin app alone, with one command in its log.
     struct CopyProbe {
@@ -1761,6 +1763,141 @@ mod tests {
             runner,
             note: Default::default(),
         })
+    }
+
+    /// Lines of text that the platform laid out, kept so that a test can read what was drawn.
+    struct DrawnText {
+        lines: Mutex<Vec<String>>,
+        inner: gpui::NoopTextSystem,
+    }
+
+    impl Default for DrawnText {
+        fn default() -> Self {
+            Self {
+                lines: Mutex::new(Vec::new()),
+                inner: gpui::NoopTextSystem::new(),
+            }
+        }
+    }
+
+    impl gpui::PlatformTextSystem for DrawnText {
+        fn add_fonts(&self, fonts: Vec<Cow<'static, [u8]>>) -> gpui::Result<()> {
+            self.inner.add_fonts(fonts)
+        }
+
+        fn all_font_names(&self) -> Vec<String> {
+            self.inner.all_font_names()
+        }
+
+        fn font_id(&self, descriptor: &gpui::Font) -> gpui::Result<gpui::FontId> {
+            self.inner.font_id(descriptor)
+        }
+
+        fn font_metrics(&self, font_id: gpui::FontId) -> gpui::FontMetrics {
+            self.inner.font_metrics(font_id)
+        }
+
+        fn typographic_bounds(
+            &self,
+            font_id: gpui::FontId,
+            glyph_id: gpui::GlyphId,
+        ) -> gpui::Result<gpui::Bounds<f32>> {
+            self.inner.typographic_bounds(font_id, glyph_id)
+        }
+
+        fn advance(
+            &self,
+            font_id: gpui::FontId,
+            glyph_id: gpui::GlyphId,
+        ) -> gpui::Result<gpui::Size<f32>> {
+            self.inner.advance(font_id, glyph_id)
+        }
+
+        fn glyph_for_char(&self, font_id: gpui::FontId, ch: char) -> Option<gpui::GlyphId> {
+            self.inner.glyph_for_char(font_id, ch)
+        }
+
+        fn glyph_raster_bounds(
+            &self,
+            params: &gpui::RenderGlyphParams,
+        ) -> gpui::Result<gpui::Bounds<gpui::DevicePixels>> {
+            self.inner.glyph_raster_bounds(params)
+        }
+
+        fn rasterize_glyph(
+            &self,
+            params: &gpui::RenderGlyphParams,
+            raster_bounds: gpui::Bounds<gpui::DevicePixels>,
+        ) -> gpui::Result<(gpui::Size<gpui::DevicePixels>, Vec<u8>)> {
+            self.inner.rasterize_glyph(params, raster_bounds)
+        }
+
+        fn layout_line(
+            &self,
+            text: &str,
+            font_size: gpui::Pixels,
+            runs: &[gpui::FontRun],
+        ) -> gpui::LineLayout {
+            self.lines
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(text.to_owned());
+            self.inner.layout_line(text, font_size, runs)
+        }
+
+        fn recommended_rendering_mode(
+            &self,
+            font_id: gpui::FontId,
+            font_size: gpui::Pixels,
+        ) -> gpui::TextRenderingMode {
+            self.inner.recommended_rendering_mode(font_id, font_size)
+        }
+    }
+
+    /// The Terminal strip alone, open or closed, with no command in its log.
+    struct StripProbe {
+        runner: Runner,
+        open: bool,
+    }
+
+    impl gpui::Render for StripProbe {
+        fn render(
+            &mut self,
+            _: &mut gpui::Window,
+            _: &mut gpui::Context<Self>,
+        ) -> impl gpui::IntoElement {
+            runner::desktop::terminal_drawer(
+                &words::ADMIN,
+                self.open,
+                &self.runner,
+                runner::desktop::StripCopy {
+                    note: None,
+                    on_copy: Box::new(|_, _, _| {}),
+                },
+                |_, _, _| {},
+            )
+        }
+    }
+
+    #[test]
+    fn the_strip_draws_the_running_version_open_and_closed() {
+        let expected = format!("open-pact {}", env!("CARGO_PKG_VERSION"));
+        for open in [false, true] {
+            let text = Arc::new(DrawnText::default());
+            let mut cx =
+                TestAppContext::build_with_text_system(TestDispatcher::new(0), None, text.clone());
+            let (_, cx) = cx.add_window_view(|_, _| StripProbe {
+                runner: Runner::default(),
+                open,
+            });
+            cx.run_until_parked();
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            let lines = text.lines.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            assert!(
+                lines.contains(&expected),
+                "open={open}: the strip drew {lines:?}, not {expected:?}"
+            );
+        }
     }
 
     #[gpui::test]
