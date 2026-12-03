@@ -53,7 +53,7 @@ try {
 
   $staged = Join-Path $work 'app'
   Expand-Archive -Path $zip -DestinationPath $staged
-  foreach ($file in @('open-pact.exe', 'open-pact-admin.exe', 'open-pact-client.exe')) {
+  foreach ($file in @('open-pact.exe', 'open-pact-admin.exe', 'open-pact-client.exe', 'open-pact-client-job.exe')) {
     if (-not (Test-Path (Join-Path $staged $file))) { Fail "the archive has no $file." }
   }
 

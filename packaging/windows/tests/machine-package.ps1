@@ -18,6 +18,8 @@ $root = (Resolve-Path (Join-Path $PSScriptRoot '..' '..' '..')).Path
 . (Join-Path $root 'scripts' 'packaging' 'msi-tools.ps1')
 
 $buildMsi = Join-Path $root 'scripts' 'packaging' 'build-msi.ps1'
+# The job program that the same cargo build makes beside the client. The package holds it too.
+$jobExe = Join-Path $root 'target' 'x86_64-pc-windows-msvc' 'debug' 'open-pact-client-job.exe'
 $clientOnlyWxs = Join-Path $PSScriptRoot 'client-only.wxs'
 $buildFailLate = Join-Path $PSScriptRoot 'build-fail-late.ps1'
 $versionScript = Join-Path $root 'scripts' 'packaging' 'check-release-version.py'
@@ -502,11 +504,11 @@ try {
         $appExe = Build-App -Version $spec.Client -Name $spec.Name
         $msi = Join-Path $fixtures "$($spec.Name).msi"
         if ($spec.Name -eq 'fixture-fail-late') {
-            & $buildFailLate -Exe $exe -App $appExe -Version $spec.Client -OutDir $fixtures
+            & $buildFailLate -Exe $exe -Job $jobExe -App $appExe -Version $spec.Client -OutDir $fixtures
         } elseif ($spec.Name -eq 'a1') {
             Build-MainClientMsi -Exe $exe -Version $spec.Client -Out $msi
         } else {
-            & $buildMsi -Exe $exe -App $appExe -Version $spec.Client -Out $msi
+            & $buildMsi -Exe $exe -Job $jobExe -App $appExe -Version $spec.Client -Out $msi
         }
         if ((Get-MsiProperty -Path $msi -Name 'ProductVersion') -ne $spec.Product) {
             throw "$msi has the wrong ProductVersion for $($spec.Client)."
@@ -526,7 +528,7 @@ try {
     # The same b2 client in a second package: same ProductCode, new PackageCode.
     $b2 = $packages['b2']
     $rebuilt = Join-Path $Work 'b2-rebuilt.msi'
-    & $buildMsi -Exe $b2.Exe -App $b2.AppExe -Version $b2.Client -Out $rebuilt
+    & $buildMsi -Exe $b2.Exe -Job $jobExe -App $b2.AppExe -Version $b2.Client -Out $rebuilt
     if ((Get-MsiPackageCode -Path $rebuilt) -eq (Get-MsiPackageCode -Path $b2.Msi)) {
         throw 'The rebuilt b2 has the same PackageCode, so step 6 cannot show 1638.'
     }

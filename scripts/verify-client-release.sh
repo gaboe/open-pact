@@ -34,6 +34,7 @@ assets=(
   open-pact-client-x86_64-apple-darwin
   open-pact-client-x86_64-unknown-linux-musl
   open-pact-client-x86_64-pc-windows-msvc.exe
+  open-pact-client-job-x86_64-pc-windows-msvc.exe
   NOTICE
   SHA256SUMS
 )

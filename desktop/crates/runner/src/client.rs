@@ -258,7 +258,24 @@ pub(crate) fn version_key(text: &str) -> Option<(Vec<u64>, bool)> {
     Some((numbers, !prerelease))
 }
 
+/// The program that the per-user Windows job runs: the same `schedule run` as the command line
+/// tool, with no console window. The tool and this program are installed together.
+pub const JOB_PROGRAM: &str = "open-pact-client-job.exe";
+
+/// Installs the bundled command line tool at `destination`. On Windows it installs the job program
+/// beside it too, when the bundle has one.
 pub fn install(runner: &Runner, bundled: &Path, destination: &Path) -> Result<(), String> {
+    install_file(runner, bundled, destination)?;
+    if cfg!(windows) {
+        let job = bundled.with_file_name(JOB_PROGRAM);
+        if job.is_file() {
+            install_file(runner, &job, &destination.with_file_name(JOB_PROGRAM))?;
+        }
+    }
+    Ok(())
+}
+
+fn install_file(runner: &Runner, bundled: &Path, destination: &Path) -> Result<(), String> {
     let wanted = version(runner, bundled)?;
     let parent = destination.parent().ok_or("Invalid install destination")?;
     std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
@@ -269,9 +286,53 @@ pub fn install(runner: &Runner, bundled: &Path, destination: &Path) -> Result<()
         return Err("Installed CLI version does not match the bundled CLI".into());
     }
     if cfg!(windows) && destination.exists() {
-        std::fs::remove_file(destination).map_err(|e| e.to_string())?;
+        return replace_aside(&temporary, destination);
     }
     std::fs::rename(temporary, destination).map_err(|e| e.to_string())
+}
+
+/// Puts `temporary` in place of `destination`, which may be running. Windows refuses to delete or
+/// overwrite a running exe (os error 5: the OS job runs this file every minute), but it renames
+/// one. So the old file moves aside to a name of its own first, and the next install deletes it.
+fn replace_aside(temporary: &Path, destination: &Path) -> Result<(), String> {
+    sweep_old_copies(destination);
+    let aside = old_copy_path(destination);
+    std::fs::rename(destination, &aside).map_err(|e| e.to_string())?;
+    if let Err(error) = std::fs::rename(temporary, destination) {
+        let _ = std::fs::rename(&aside, destination);
+        return Err(error.to_string());
+    }
+    // Fails while a process still runs the old file; the next install deletes it.
+    let _ = std::fs::remove_file(&aside);
+    Ok(())
+}
+
+/// A name for the old copy of `destination`, unique for each install, beside it. A fixed name
+/// would fail while the copy of the install before still runs. It must not contain "install".
+fn old_copy_path(destination: &Path) -> PathBuf {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_nanos());
+    destination.with_extension(format!("{nanos}.old"))
+}
+
+/// Deletes the old copies that earlier installs of `destination` left. A copy that still runs
+/// stays, and a failed delete is no error.
+fn sweep_old_copies(destination: &Path) {
+    let (Some(folder), Some(stem)) = (destination.parent(), destination.file_stem()) else {
+        return;
+    };
+    let prefix = format!("{}.", stem.to_string_lossy());
+    let Ok(entries) = std::fs::read_dir(folder) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with(&prefix) && name.ends_with(".old") {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
 }
 
 /// The staging name for a copy that will replace `destination`. It must not contain "install":
@@ -1157,5 +1218,76 @@ mod tests {
                 "staging name {name} contains install"
             );
         }
+    }
+
+    #[test]
+    fn a_new_copy_replaces_the_old_one_and_the_next_install_sweeps_the_leftovers() {
+        let dir = tempfile::tempdir().unwrap();
+        let destination = dir.path().join("open-pact-client.exe");
+        let job = dir.path().join("open-pact-client-job.exe");
+        std::fs::write(&destination, "old").unwrap();
+        std::fs::write(&job, "job").unwrap();
+        // A leftover of an earlier install, and the file of another program that must stay.
+        let leftover = dir.path().join("open-pact-client.1.old");
+        let other = dir.path().join("open-pact-client-job.2.old");
+        std::fs::write(&leftover, "x").unwrap();
+        std::fs::write(&other, "x").unwrap();
+        let temporary = temporary_path(&destination);
+        std::fs::write(&temporary, "new").unwrap();
+        replace_aside(&temporary, &destination).unwrap();
+        assert_eq!(std::fs::read_to_string(&destination).unwrap(), "new");
+        assert!(!temporary.exists());
+        assert!(!leftover.exists(), "the sweep deletes the leftover");
+        assert!(other.exists(), "the job program has its own old copies");
+        assert_eq!(std::fs::read_to_string(&job).unwrap(), "job");
+        let names = std::fs::read_dir(dir.path()).unwrap().count();
+        assert_eq!(names, 3, "the old copy of this install is deleted too");
+    }
+
+    #[test]
+    fn a_failed_swap_puts_the_old_copy_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let destination = dir.path().join("open-pact-client.exe");
+        std::fs::write(&destination, "old").unwrap();
+        let missing = dir.path().join("open-pact-client.new");
+        assert!(replace_aside(&missing, &destination).is_err());
+        assert_eq!(std::fs::read_to_string(&destination).unwrap(), "old");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    /// The cause of "os error 5": Windows refuses to delete or overwrite an exe that runs, and the
+    /// OS job runs the installed copy every minute. Only a Windows runner can show it.
+    #[cfg(windows)]
+    #[test]
+    fn a_running_copy_is_replaced_without_os_error_5() {
+        let dir = tempfile::tempdir().unwrap();
+        let destination = dir.path().join("open-pact-client.exe");
+        let system = std::env::var_os("SystemRoot")
+            .map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from);
+        std::fs::copy(system.join("System32").join("PING.EXE"), &destination).unwrap();
+        let mut running = std::process::Command::new(&destination)
+            .args(["-n", "30", "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        assert!(
+            std::fs::remove_file(&destination).is_err(),
+            "Windows refuses to delete a running exe"
+        );
+        let temporary = temporary_path(&destination);
+        std::fs::write(&temporary, "new").unwrap();
+        let swapped = replace_aside(&temporary, &destination);
+        let still_running = running.try_wait().unwrap().is_none();
+        let _ = running.kill();
+        let _ = running.wait();
+        swapped.unwrap();
+        assert!(still_running, "the old copy kept running");
+        assert_eq!(std::fs::read_to_string(&destination).unwrap(), "new");
+        // The next install deletes the old copy that could not go while it ran.
+        let temporary = temporary_path(&destination);
+        std::fs::write(&temporary, "newer").unwrap();
+        replace_aside(&temporary, &destination).unwrap();
+        assert_eq!(std::fs::read_to_string(&destination).unwrap(), "newer");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 }

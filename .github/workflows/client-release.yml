@@ -62,14 +62,31 @@ jobs:
         run: cargo build --locked --release --package open-pact-client --target ${{ matrix.target }}
       - name: Check the Windows client imports no Visual C++ runtime
         if: matrix.target == 'x86_64-pc-windows-msvc'
-        run: python scripts/packaging/check-windows-imports.py "target/${{ matrix.target }}/release/open-pact-client.exe"
+        run: python scripts/packaging/check-windows-imports.py "target/${{ matrix.target }}/release/open-pact-client.exe" --subsystem console
+      - name: Check the Windows job program has no console and imports no Visual C++ runtime
+        if: matrix.target == 'x86_64-pc-windows-msvc'
+        run: python scripts/packaging/check-windows-imports.py "target/${{ matrix.target }}/release/open-pact-client-job.exe" --subsystem gui
       - name: Name release binary
         shell: bash
         run: cp "target/${{ matrix.target }}/release/open-pact-client${{ matrix.target == 'x86_64-pc-windows-msvc' && '.exe' || '' }}" "${{ matrix.binary }}"
+      - name: Name the Windows job program
+        if: matrix.target == 'x86_64-pc-windows-msvc'
+        shell: bash
+        run: cp "target/${{ matrix.target }}/release/open-pact-client-job.exe" open-pact-client-job-x86_64-pc-windows-msvc.exe
       - uses: actions/upload-artifact@v4
+        if: matrix.target != 'x86_64-pc-windows-msvc'
         with:
           name: ${{ matrix.artifact }}
           path: ${{ matrix.binary }}
+          if-no-files-found: error
+          retention-days: 1
+      - uses: actions/upload-artifact@v4
+        if: matrix.target == 'x86_64-pc-windows-msvc'
+        with:
+          name: ${{ matrix.artifact }}
+          path: |
+            ${{ matrix.binary }}
+            open-pact-client-job-x86_64-pc-windows-msvc.exe
           if-no-files-found: error
           retention-days: 1
 
@@ -185,11 +202,12 @@ jobs:
         with:
           name: windows-client-unsigned
           path: ${{ github.workspace }}/cli
-      - name: Stage the three executables with the command line tool of this run
+      - name: Stage the four executables with the command line tool and the job program of this run
         run: |
           mkdir stage
           cp target/release/open-pact.exe target/release/open-pact-admin.exe stage/
           cp "$GITHUB_WORKSPACE/cli/open-pact-client-x86_64-pc-windows-msvc.exe" stage/open-pact-client.exe
+          cp "$GITHUB_WORKSPACE/cli/open-pact-client-job-x86_64-pc-windows-msvc.exe" stage/open-pact-client-job.exe
       # The msi job zips them after the optional Authenticode job, so the zip holds the signed files.
       - uses: actions/upload-artifact@v4
         with:
@@ -213,6 +231,7 @@ jobs:
         open-pact.exe
         open-pact-admin.exe
         open-pact-client.exe
+        open-pact-client-job.exe
 
   msi:
     name: Build the Windows machine package and the desktop zip
@@ -245,13 +264,16 @@ jobs:
           $out = Join-Path $env:GITHUB_WORKSPACE 'msi' 'open-pact-client-x86_64-pc-windows-msvc.msi'
           New-Item -ItemType Directory -Force -Path (Split-Path -Parent $out) | Out-Null
           $exe = Join-Path $env:RUNNER_TEMP 'exes' 'open-pact-client.exe'
+          $job = Join-Path $env:RUNNER_TEMP 'exes' 'open-pact-client-job.exe'
           $app = Join-Path $env:RUNNER_TEMP 'exes' 'open-pact.exe'
           $wanted = ($env:TAG).Substring(1)
           $found = (Get-Item -LiteralPath $app).VersionInfo.ProductVersion
           if ($found -ne $wanted) { throw "open-pact.exe has ProductVersion '$found', expected $wanted." }
           python scripts/packaging/check-windows-imports.py $app
           if ($LASTEXITCODE -ne 0) { throw 'open-pact.exe imports the Visual C++ runtime.' }
-          ./scripts/packaging/build-msi.ps1 -Exe $exe -App $app -Version $wanted -Out $out
+          python scripts/packaging/check-windows-imports.py $job --subsystem gui
+          if ($LASTEXITCODE -ne 0) { throw 'open-pact-client-job.exe is not a GUI program, or it imports the Visual C++ runtime.' }
+          ./scripts/packaging/build-msi.ps1 -Exe $exe -Job $job -App $app -Version $wanted -Out $out
       - uses: actions/upload-artifact@v4
         with:
           name: client-msi
@@ -269,6 +291,7 @@ jobs:
           New-Item -ItemType Directory -Force -Path $out, $client | Out-Null
           Compress-Archive -Path (Join-Path $exes '*') -DestinationPath (Join-Path $out "open-pact-desktop-$($env:TAG.Substring(1))-windows-x64.zip")
           Copy-Item (Join-Path $exes 'open-pact-client.exe') (Join-Path $client 'open-pact-client-x86_64-pc-windows-msvc.exe')
+          Copy-Item (Join-Path $exes 'open-pact-client-job.exe') (Join-Path $client 'open-pact-client-job-x86_64-pc-windows-msvc.exe')
       - uses: actions/upload-artifact@v4
         with:
           name: desktop-windows
@@ -434,11 +457,12 @@ jobs:
         run: |
           python3 scripts/packaging/generate-release-metadata.py "${GITHUB_REF_NAME#v}" dist/SHA256SUMS \
             --homebrew-dir dist/Formula --scoop-dir dist/bucket --desktop --winget-dir dist/winget
-      - name: Check the machine package and the macOS packages are in the release set
+      - name: Check the machine package, the job program and the macOS packages are in the release set
         run: |
           # Each is named exactly, so a missing one stops the release before it publishes.
           version="${GITHUB_REF_NAME#v}"
           for name in open-pact-client-x86_64-pc-windows-msvc.msi open-pact-client-x86_64-pc-windows-msvc.msi.sigstore.json \
+            open-pact-client-job-x86_64-pc-windows-msvc.exe open-pact-client-job-x86_64-pc-windows-msvc.exe.sigstore.json \
             "open-pact-desktop-$version-macos.pkg" "open-pact-desktop-$version-macos.pkg.sigstore.json" \
             "open-pact-desktop-admin-$version-macos.pkg" "open-pact-desktop-admin-$version-macos.pkg.sigstore.json"; do
             [ -f "dist/$name" ] || { echo "release asset is missing from dist: $name" >&2; exit 1; }

@@ -15,7 +15,11 @@ RELEASE_FILES = {
     "mac_arm64": "open-pact-client-aarch64-apple-darwin",
     "mac_x86_64": "open-pact-client-x86_64-apple-darwin",
     "windows_x86_64": "open-pact-client-x86_64-pc-windows-msvc.exe",
+    # The per-user scheduled task runs it: the same job as the client, with no console window.
+    "windows_job_x86_64": "open-pact-client-job-x86_64-pc-windows-msvc.exe",
 }
+# Scoop saves the job program under this name beside the client, where the client looks for it.
+SCOOP_JOB_NAME = "open-pact-client-job.exe"
 
 MSI_FILE = "open-pact-client-x86_64-pc-windows-msvc.msi"
 WINGET_ID = "gaboe.open-pact"
@@ -107,7 +111,9 @@ end
 '''
 
 
-def scoop_manifest(version: str, digest: str, placeholder: bool, url: str | None) -> str:
+def scoop_manifest(
+    version: str, digest: str, job_digest: str, placeholder: bool, url: str | None
+) -> str:
     note = (
         "PLACEHOLDER HASH: replace with the published SHA256SUMS value."
         if placeholder
@@ -117,6 +123,10 @@ def scoop_manifest(version: str, digest: str, placeholder: bool, url: str | None
         f"{RELEASE_URL}/v{version}/"
         f"{RELEASE_FILES['windows_x86_64']}"
     )
+    job_file = RELEASE_FILES["windows_job_x86_64"]
+    job_url = (
+        f"{url.rsplit('/', 1)[0]}/{job_file}" if url else f"{RELEASE_URL}/v{version}/{job_file}"
+    )
     return f'''{{
   "version": "{version}",
   "description": "{note}",
@@ -124,8 +134,14 @@ def scoop_manifest(version: str, digest: str, placeholder: bool, url: str | None
   "license": "MIT",
   "architecture": {{
     "64bit": {{
-      "url": "{download_url}",
-      "hash": "{digest}"
+      "url": [
+        "{download_url}",
+        "{job_url}#/{SCOOP_JOB_NAME}"
+      ],
+      "hash": [
+        "{digest}",
+        "{job_digest}"
+      ]
     }}
   }},
   "bin": [["{RELEASE_FILES['windows_x86_64']}", "open-pact-client"]],
@@ -135,13 +151,22 @@ def scoop_manifest(version: str, digest: str, placeholder: bool, url: str | None
   "autoupdate": {{
     "architecture": {{
       "64bit": {{
-        "url": "{RELEASE_URL}/v$version/{RELEASE_FILES['windows_x86_64']}"
+        "url": [
+          "{RELEASE_URL}/v$version/{RELEASE_FILES['windows_x86_64']}",
+          "{RELEASE_URL}/v$version/{job_file}#/{SCOOP_JOB_NAME}"
+        ]
       }}
     }},
-    "hash": {{
-      "url": "{RELEASE_URL}/v$version/SHA256SUMS",
-      "regex": "(?m)^(?<sha256>[0-9a-f]{{64}})  {RELEASE_FILES['windows_x86_64'].replace('.', '[.]')}$"
-    }}
+    "hash": [
+      {{
+        "url": "{RELEASE_URL}/v$version/SHA256SUMS",
+        "regex": "(?m)^(?<sha256>[0-9a-f]{{64}})  {RELEASE_FILES['windows_x86_64'].replace('.', '[.]')}$"
+      }},
+      {{
+        "url": "{RELEASE_URL}/v$version/SHA256SUMS",
+        "regex": "(?m)^(?<sha256>[0-9a-f]{{64}})  {job_file.replace('.', '[.]')}$"
+      }}
+    ]
   }}
 }}
 '''
@@ -300,7 +325,9 @@ def main() -> None:
         required_files = {MSI_FILE}
     else:
         required_files = (
-            {RELEASE_FILES["windows_x86_64"]} if args.scoop_only else set(RELEASE_FILES.values())
+            {RELEASE_FILES["windows_x86_64"], RELEASE_FILES["windows_job_x86_64"]}
+            if args.scoop_only
+            else set(RELEASE_FILES.values())
         )
     if args.desktop:
         required_files.add(desktop_zip(args.version))
@@ -331,6 +358,9 @@ def main() -> None:
             "PLACEHOLDER"
             if args.placeholder_hashes
             else checksums[RELEASE_FILES["windows_x86_64"]],
+            "PLACEHOLDER"
+            if args.placeholder_hashes
+            else checksums[RELEASE_FILES["windows_job_x86_64"]],
             args.placeholder_hashes,
             args.scoop_url,
         ),

@@ -62,7 +62,9 @@ jobs:
       - name: Build client
         run: cargo build --locked --release --package open-pact-client --target x86_64-pc-windows-msvc
       - name: Check the Windows client imports no Visual C++ runtime
-        run: python scripts/packaging/check-windows-imports.py target/x86_64-pc-windows-msvc/release/open-pact-client.exe
+        run: |
+          python scripts/packaging/check-windows-imports.py target/x86_64-pc-windows-msvc/release/open-pact-client.exe --subsystem console
+          python scripts/packaging/check-windows-imports.py target/x86_64-pc-windows-msvc/release/open-pact-client-job.exe --subsystem gui
       - name: Install Scoop from a local manifest
         shell: pwsh
         run: |
@@ -75,9 +77,13 @@ jobs:
           $binaryName = 'open-pact-client-x86_64-pc-windows-msvc.exe'
           Copy-Item 'target/x86_64-pc-windows-msvc/release/open-pact-client.exe' (Join-Path $binaryDir $binaryName)
           $binaryPath = Join-Path $binaryDir $binaryName
+          $jobName = 'open-pact-client-job-x86_64-pc-windows-msvc.exe'
+          $jobPath = Join-Path $binaryDir $jobName
+          Copy-Item 'target/x86_64-pc-windows-msvc/release/open-pact-client-job.exe' $jobPath
           $checksumPath = Join-Path $env:RUNNER_TEMP 'SHA256SUMS'
           $binaryHash = (Get-FileHash $binaryPath -Algorithm SHA256).Hash.ToLowerInvariant()
-          "$binaryHash  $binaryName" | Set-Content -Encoding ascii $checksumPath
+          $jobHash = (Get-FileHash $jobPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          @("$binaryHash  $binaryName", "$jobHash  $jobName") | Set-Content -Encoding ascii $checksumPath
           $manifestDir = Join-Path $env:RUNNER_TEMP 'manifest'
           python scripts/packaging/generate-release-metadata.py 0.0.0-ci $checksumPath `
             --scoop-only --scoop-dir $manifestDir --scoop-url "http://127.0.0.1:8765/$binaryName"
@@ -98,6 +104,10 @@ jobs:
             if (-not $ready) { throw 'Local binary server did not start.' }
             scoop install $manifestPath
             open-pact-client --version
+            # Scoop keeps the job program beside the client, where the per-user job looks for it.
+            $installed = Join-Path (scoop prefix open-pact) 'open-pact-client-job.exe'
+            if (-not (Test-Path -LiteralPath $installed)) { throw "Scoop did not install $installed." }
+            if ((& $installed --version) -notmatch '^open-pact-client-job ') { throw 'The job program does not print its version.' }
           } finally {
             Stop-Process -Id $server.Id -Force -ErrorAction SilentlyContinue
           }

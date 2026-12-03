@@ -29,7 +29,7 @@ SECTION_RVA = 0x1000
 SECTION_AT = 0x200
 
 
-def pe_image(dlls=(), delayed=()) -> bytes:
+def pe_image(dlls=(), delayed=(), subsystem=3) -> bytes:
     """A PE32+ image whose one section holds the import and delay-load tables."""
     import_size = 20 * (len(dlls) + 1)
     delay_size = 32 * (len(delayed) + 1)
@@ -58,6 +58,7 @@ def pe_image(dlls=(), delayed=()) -> bytes:
     struct.pack_into("<HHIIIHH", header, 0x44, 0x8664, 1, 0, 0, 0, 240, 0x22)
     optional = 0x58
     struct.pack_into("<H", header, optional, 0x20B)
+    struct.pack_into("<H", header, optional + 68, subsystem)
     struct.pack_into("<I", header, optional + 108, 16)
     directories = optional + 112
     struct.pack_into("<II", header, directories + 8 * 1, SECTION_RVA, import_size)
@@ -114,6 +115,28 @@ class MainTest(unittest.TestCase):
 
     def test_a_delayed_visual_cpp_import_fails(self):
         self.assertEqual(self.check(pe_image(dlls=["KERNEL32.dll"], delayed=["MSVCP140.dll"]))[0], 1)
+
+    def test_the_job_program_must_be_a_gui_program(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "open-pact-client-job.exe"
+            for subsystem, wanted, code in [(2, "gui", 0), (3, "gui", 1), (3, "console", 0), (2, "console", 1)]:
+                with self.subTest(subsystem=subsystem, wanted=wanted):
+                    path.write_bytes(pe_image(dlls=["KERNEL32.dll"], subsystem=subsystem))
+                    with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                        self.assertEqual(imports.main(["check", str(path), "--subsystem", wanted]), code)
+
+    def test_a_wrong_subsystem_names_the_value_it_found(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "open-pact-client-job.exe"
+            path.write_bytes(pe_image(subsystem=3))
+            err = io.StringIO()
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+                imports.main(["check", str(path), "--subsystem", "gui"])
+            self.assertIn("Subsystem 3", err.getvalue())
+
+    def test_an_unknown_subsystem_name_is_a_usage_error(self):
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(imports.main(["check", "x.exe", "--subsystem", "windows"]), 2)
 
     def test_a_missing_path_is_a_usage_error(self):
         with contextlib.redirect_stderr(io.StringIO()):

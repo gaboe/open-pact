@@ -50,6 +50,7 @@ SUMS = {
     "open-pact-client-x86_64-apple-darwin": "b" * 64,
     "open-pact-client-x86_64-unknown-linux-musl": "c" * 64,
     "open-pact-client-x86_64-pc-windows-msvc.exe": "d" * 64,
+    "open-pact-client-job-x86_64-pc-windows-msvc.exe": "1" * 64,
     "open-pact-desktop-1.2.3-macos.zip": "e" * 64,
     "open-pact-desktop-1.2.3-windows-x64.zip": "f" * 64,
     "NOTICE": "0" * 64,
@@ -122,6 +123,56 @@ class GeneratorTest(unittest.TestCase):
             cli["bin"], [["open-pact-client-x86_64-pc-windows-msvc.exe", "open-pact-client"]]
         )
         self.assertFalse((bucket / "open-pact-desktop.json").exists())
+
+    def test_the_cli_manifest_installs_the_job_program_beside_the_client(self):
+        bucket = self.generate(SUMS)
+        cli = json.loads((bucket / "open-pact.json").read_text())
+        base = "https://github.com/gaboe/open-pact/releases/download/v1.2.3/"
+        self.assertEqual(
+            cli["architecture"]["64bit"],
+            {
+                "url": [
+                    base + "open-pact-client-x86_64-pc-windows-msvc.exe",
+                    base + "open-pact-client-job-x86_64-pc-windows-msvc.exe#/open-pact-client-job.exe",
+                ],
+                "hash": ["d" * 64, "1" * 64],
+            },
+        )
+        update = cli["autoupdate"]
+        self.assertEqual(len(update["architecture"]["64bit"]["url"]), 2)
+        self.assertTrue(update["architecture"]["64bit"]["url"][1].endswith("#/open-pact-client-job.exe"))
+        self.assertEqual(len(update["hash"]), 2)
+        self.assertIn("open-pact-client-job-x86_64-pc-windows-msvc[.]exe", update["hash"][1]["regex"])
+
+    def test_a_release_without_the_job_program_checksum_is_refused(self):
+        sums = {k: v for k, v in SUMS.items() if "client-job" not in k}
+        checksums = write_sums(self.dir, sums)
+        with self.assertRaisesRegex(ValueError, "open-pact-client-job-x86_64-pc-windows-msvc.exe"):
+            run_generator(
+                VERSION,
+                str(checksums),
+                "--homebrew-dir",
+                str(self.dir / "Formula"),
+                "--scoop-dir",
+                str(self.dir / "bucket"),
+            )
+
+    def test_a_local_scoop_url_names_the_job_program_in_the_same_folder(self):
+        checksums = write_sums(self.dir, SUMS)
+        run_generator(
+            VERSION,
+            str(checksums),
+            "--scoop-only",
+            "--scoop-dir",
+            str(self.dir / "bucket"),
+            "--scoop-url",
+            "http://127.0.0.1:8765/open-pact-client-x86_64-pc-windows-msvc.exe",
+        )
+        cli = json.loads((self.dir / "bucket" / "open-pact.json").read_text())
+        self.assertEqual(
+            cli["architecture"]["64bit"]["url"][1],
+            "http://127.0.0.1:8765/open-pact-client-job-x86_64-pc-windows-msvc.exe#/open-pact-client-job.exe",
+        )
 
     def test_the_desktop_flag_needs_the_windows_zip_checksum(self):
         sums = {k: v for k, v in SUMS.items() if "windows-x64" not in k}
@@ -413,9 +464,10 @@ class WixSourceTest(unittest.TestCase):
         self.assertEqual(len(codes), 1)
         self.assertRegex(codes.pop(), r"^\{[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}\}$")
 
-    def test_the_release_source_has_the_client_and_the_app_and_no_custom_action(self):
+    def test_the_release_source_has_the_client_the_job_program_and_the_app_and_no_custom_action(self):
         text = (self.WIX / "open-pact-client.wxs").read_text()
-        self.assertEqual(text.count("<File "), 2)
+        self.assertEqual(text.count("<File "), 3)
+        self.assertIn('Name="open-pact-client-job.exe"', text)
         self.assertEqual(text.count("<Shortcut "), 1)
         self.assertIn('Advertise="no"', text)
         self.assertIn('Name="open-pact-client.exe"', text)

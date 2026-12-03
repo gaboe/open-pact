@@ -165,7 +165,7 @@ The Windows binaries in a release of this repository are not Authenticode-signed
 
 ### Sign releases with Azure Artifact Signing
 
-An organization can run the release workflow in its own fork and get Authenticode-signed Windows files. The workflow signs the three executables and the machine package `.msi` with [Azure Artifact Signing](https://learn.microsoft.com/azure/artifact-signing/overview). The executables inside the desktop zip are signed; the zip itself is not. Signing is off until the repository sets the variables below. Without them, the release stays unsigned, with the same assets as before.
+An organization can run the release workflow in its own fork and get Authenticode-signed Windows files. The workflow signs the four executables (`open-pact.exe`, `open-pact-admin.exe`, `open-pact-client.exe` and `open-pact-client-job.exe`) and the machine package `.msi` with [Azure Artifact Signing](https://learn.microsoft.com/azure/artifact-signing/overview). The executables inside the desktop zip are signed; the zip itself is not. Signing is off until the repository sets the variables below. Without them, the release stays unsigned, with the same assets as before.
 
 You need:
 
@@ -184,7 +184,7 @@ Set these repository variables (Settings, Secrets and variables, Actions, Variab
 | `ARTIFACT_SIGNING_ACCOUNT` | Name of the signing account. The workflow signs only when this is set. |
 | `ARTIFACT_SIGNING_PROFILE` | Name of the certificate profile |
 
-Then push a version tag, as in the release steps of `CLAUDE.md`. The workflow signs in this order: it signs the three executables, builds the MSI from the signed client and app and the desktop zip from the signed executables, and then signs the MSI. It checks that every signed file has a valid signature and a timestamp, and stops the release when one does not. It then makes `SHA256SUMS` and the Cosign signature over the signed files. The Cosign signature is still made by the `sign` job of `client-release.yml` only. The signing job is a separate workflow, `authenticode.yml`, so its identity token cannot stand in for the release signature.
+Then push a version tag, as in the release steps of `CLAUDE.md`. The workflow signs in this order: it signs the four executables, builds the MSI from the signed client and app and the desktop zip from the signed executables, and then signs the MSI. It checks that every signed file has a valid signature and a timestamp, and stops the release when one does not. It then makes `SHA256SUMS` and the Cosign signature over the signed files. The Cosign signature is still made by the `sign` job of `client-release.yml` only. The signing job is a separate workflow, `authenticode.yml`, so its identity token cannot stand in for the release signature.
 
 Verify a fork's release with the repository name of the fork:
 
@@ -413,7 +413,7 @@ On Windows, a new Security event 1102 or Defender detection also triggers an ext
 
 The job cannot ask you anything. When only you can fix a problem, it writes a dated line to `schedule.log` in the client home (a Windows SYSTEM job writes it to its protected state directory below `C:\ProgramData\open-pact\system`, which an elevated prompt can read, and `status` reads there too: from a prompt that is not elevated it prints one line with the log path and says that reading it needs an elevated prompt, and `--json` gives that line as `last_job_log_note`): a changed manifest (run `accept`), a gateway denial and its reasons, a device that waits for approval or that IT revoked, a transparency log alarm, or an error. The log keeps one old copy: the job moves `schedule.log` to `schedule.log.1` at the start of a run when the file has reached 256 KiB. The OS appends the job's output to the same file. Run `check` to see the full result. `claims.jsonl` keeps every claim and response, as for `check`.
 
-macOS uses a launchd LaunchAgent. Linux uses a systemd user timer and needs a running user manager. Windows uses a limited Task Scheduler task when the job runs as you.
+macOS uses a launchd LaunchAgent. Linux uses a systemd user timer and needs a running user manager. Windows uses a limited Task Scheduler task when the job runs as you. The action of that task is `open-pact-client-job.exe --home <home> schedule run`, not `open-pact-client.exe`. The job program is the same `schedule run` built for the Windows GUI subsystem, so the task opens no console window every minute. It sits beside `open-pact-client.exe` in the release zip, the MSI, the Scoop package and the copy that the desktop app installs in `%LOCALAPPDATA%\open-pact`. A client that finds no job program beside it keeps `open-pact-client.exe` as the action. The first wake after an update rewrites an older task to the job program. The SYSTEM task still runs the machine client `open-pact-client.exe`, in session 0, which has no desktop. When the desktop app or a package replaces a program that a job is running, it moves the old file aside to a `*.old` name first and deletes it at the next install, so the replace does not fail with "os error 5".
 
 A `[report]` table in an old `open-pact.toml` has no effect. The client sends no separate report to a collector.
 

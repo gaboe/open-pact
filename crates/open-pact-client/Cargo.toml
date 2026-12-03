@@ -13,6 +13,11 @@ path = "src/lib.rs"
 name = "open-pact-client"
 path = "src/main.rs"
 
+# The per-user Windows task runs this one: the same `schedule run`, with no console window.
+[[bin]]
+name = "open-pact-client-job"
+path = "src/bin/job.rs"
+
 [dependencies]
 open-pact-core.workspace = true
 serde.workspace = true

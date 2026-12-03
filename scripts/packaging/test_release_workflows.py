@@ -467,6 +467,7 @@ CORE_ASSETS = [
     "open-pact-client-x86_64-apple-darwin",
     "open-pact-client-x86_64-unknown-linux-musl",
     "open-pact-client-x86_64-pc-windows-msvc.exe",
+    "open-pact-client-job-x86_64-pc-windows-msvc.exe",
     "NOTICE",
 ]
 STUB_GH = f"""#!{sys.executable}
@@ -542,6 +543,19 @@ class ClientReleaseMsiTest(unittest.TestCase):
         release = self.client["release"]
         self.assertIn(MSI + ".sigstore.json", release)
         self.assertLess(release.index(MSI), release.index("gh release upload"))
+
+    def test_the_job_program_is_checked_as_a_gui_program_and_ships_with_the_client(self):
+        job = "open-pact-client-job"
+        self.assertIn("open-pact-client-job.exe\" --subsystem gui", self.client["build"])
+        self.assertIn("open-pact-client.exe\" --subsystem console", self.client["build"])
+        self.assertIn("stage/open-pact-client-job.exe", self.client["desktop-windows"])
+        self.assertIn(job + ".exe", self.client["authenticode-exes"])
+        self.assertIn("$job --subsystem gui", self.client["msi"])
+        self.assertIn("-Job $job", self.client["msi"])
+        self.assertIn(job + "-x86_64-pc-windows-msvc.exe", self.client["msi"])
+        release = self.client["release"]
+        self.assertIn(job + "-x86_64-pc-windows-msvc.exe.sigstore.json", release)
+        self.assertLess(release.index(job), release.index("gh release upload"))
 
     def test_only_the_sign_job_still_runs_cosign(self):
         self.assertEqual(self.text.count("cosign sign-blob"), 2)

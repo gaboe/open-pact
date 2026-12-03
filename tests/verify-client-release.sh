@@ -46,6 +46,7 @@ case "$1" in
       open-pact-client-x86_64-apple-darwin
       open-pact-client-x86_64-unknown-linux-musl
       open-pact-client-x86_64-pc-windows-msvc.exe
+      open-pact-client-job-x86_64-pc-windows-msvc.exe
       NOTICE
       SHA256SUMS
     )
@@ -87,6 +88,7 @@ assets=(
   open-pact-client-x86_64-apple-darwin
   open-pact-client-x86_64-unknown-linux-musl
   open-pact-client-x86_64-pc-windows-msvc.exe
+  open-pact-client-job-x86_64-pc-windows-msvc.exe
   NOTICE
   SHA256SUMS
 )
@@ -198,6 +200,8 @@ SHA256SUMS
 SHA256SUMS.sigstore.json
 open-pact-client-aarch64-apple-darwin
 open-pact-client-aarch64-apple-darwin.sigstore.json
+open-pact-client-job-x86_64-pc-windows-msvc.exe
+open-pact-client-job-x86_64-pc-windows-msvc.exe.sigstore.json
 open-pact-client-x86_64-apple-darwin
 open-pact-client-x86_64-apple-darwin.sigstore.json
 open-pact-client-x86_64-pc-windows-msvc.exe
@@ -291,6 +295,7 @@ for file in \
   open-pact-client-x86_64-apple-darwin \
   open-pact-client-x86_64-unknown-linux-musl \
   open-pact-client-x86_64-pc-windows-msvc.exe \
+  open-pact-client-job-x86_64-pc-windows-msvc.exe \
   NOTICE \
   SHA256SUMS; do
   run_missing_asset "$file"

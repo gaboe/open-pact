@@ -885,6 +885,34 @@ fn windows_arg(raw: &str) -> String {
     out
 }
 
+/// The console client of Windows and the program of its per-user task, which has no console.
+const WINDOWS_CLIENT: &str = "open-pact-client.exe";
+/// The name of the release file, which a Scoop install keeps as it is.
+const WINDOWS_RELEASE_CLIENT: &str = "open-pact-client-x86_64-pc-windows-msvc.exe";
+const WINDOWS_JOB_PROGRAM: &str = "open-pact-client-job.exe";
+
+/// The program that the per-user Windows task runs for the client `executable`: the job program in
+/// the same folder when `exists` finds it, else `executable`. Only the console client is
+/// replaced, so a path that names anything else (a test, a renamed copy) stays as it is. The path
+/// is read as a Windows path whatever the host is.
+fn windows_user_program(executable: &Path, exists: impl Fn(&Path) -> bool) -> PathBuf {
+    let path = executable.to_string_lossy();
+    let split = path.rfind(['\\', '/']).map_or(0, |index| index + 1);
+    let (folder, name) = path.split_at(split);
+    if !name.eq_ignore_ascii_case(WINDOWS_CLIENT)
+        && !name.eq_ignore_ascii_case(WINDOWS_RELEASE_CLIENT)
+    {
+        return executable.to_path_buf();
+    }
+    let program = PathBuf::from(format!("{folder}{WINDOWS_JOB_PROGRAM}"));
+    if exists(&program) {
+        program
+    } else {
+        executable.to_path_buf()
+    }
+}
+
+#[derive(Clone)]
 struct Job {
     id: String,
     argv: Vec<String>,
@@ -932,6 +960,24 @@ impl Job {
             ],
             log: text(&home.join(JOB_LOG))?.into(),
         })
+    }
+
+    /// The per-user task of Windows runs `open-pact-client-job.exe`, which has no console, when it
+    /// sits beside the console client. Else the job keeps the console client. A SYSTEM job never
+    /// calls this: it runs the machine client in session 0.
+    fn with_windows_user_program(mut self, exists: impl Fn(&Path) -> bool) -> Self {
+        let program = windows_user_program(Path::new(&self.argv[0]), exists);
+        self.argv[0] = program.to_string_lossy().into_owned();
+        self
+    }
+
+    /// `with_windows_user_program` on Windows with the real files; the job of any other OS as it is.
+    fn for_user_os(self, os: open_pact_core::Os) -> Self {
+        if os == open_pact_core::Os::Windows {
+            self.with_windows_user_program(Path::is_file)
+        } else {
+            self
+        }
     }
 
     /// The job runs as SYSTEM, so `~` paths come from `user_home`, not from the
@@ -2747,7 +2793,11 @@ fn observe(
         && let Some(user_home) = settings.user_home.as_deref()
     {
         job = job.for_system(user_home)?;
+    } else if !desired.is_some_and(|settings| settings.run_as == RunAs::System) {
+        job = job.for_user_os(crate::current_os()?);
     }
+    // The program the task should run: the machine client, the job program or the console client.
+    let program = job.argv[0].clone();
     let leftovers = home_schedule_has_leftovers(home);
     Ok(match crate::current_os()? {
         open_pact_core::Os::Macos => {
@@ -2801,11 +2851,7 @@ fn observe(
             let runs_expected = parsed.task.as_ref().is_some_and(|task| {
                 task.shape_matches()
                     && task.actions.len() == 1
-                    && observed_action_matches(
-                        &task.actions[0],
-                        &executable.to_string_lossy(),
-                        &expected_args,
-                    )
+                    && observed_action_matches(&task.actions[0], &program, &expected_args)
             });
             let matches = if wants_system {
                 parsed.system
@@ -4570,7 +4616,8 @@ fn refresh_job(home: &Home, executable: &Path) -> Result<bool> {
         home,
         executable,
         |desired| observe(home, Some(desired), false, executable),
-        rewrite_job,
+        // The user job of Windows runs the program without a console, as `schedule on` installs it.
+        |job| rewrite_job(&job.clone().for_user_os(crate::current_os()?)),
     )
 }
 
@@ -4925,6 +4972,8 @@ async fn operate(
                         .context("a SYSTEM install needs the user home")?,
                 )?;
                 job.log = text(&install_state.file(JOB_LOG))?.into();
+            } else {
+                job = job.for_user_os(os);
             }
             // A SYSTEM update keeps the state of the running job. A new install, or a state that
             // does not read, starts empty.
@@ -8015,6 +8064,109 @@ esac
         // One JSON object, never lines of text.
         assert!(script.contains("ConvertTo-Json -Compress"));
         assert!(!script.contains("action_path=") && !script.contains("Write-Output 'system'"));
+    }
+
+    #[test]
+    fn the_user_task_of_windows_runs_the_job_program_when_it_sits_beside_the_client() {
+        let beside = |path: &Path| path == Path::new(r"C:\Example App\open-pact-client-job.exe");
+        let client = Path::new(r"C:\Example App\open-pact-client.exe");
+        assert_eq!(
+            windows_user_program(client, beside),
+            PathBuf::from(r"C:\Example App\open-pact-client-job.exe")
+        );
+        assert_eq!(
+            windows_user_program(Path::new(r"C:\Example App\OPEN-PACT-CLIENT.EXE"), beside),
+            PathBuf::from(r"C:\Example App\open-pact-client-job.exe"),
+            "a Windows file name ignores case"
+        );
+        assert_eq!(
+            windows_user_program(client, |_| false),
+            client,
+            "an old install without the job program keeps the console client"
+        );
+        let other = Path::new(r"C:\Example App\renamed.exe");
+        assert_eq!(windows_user_program(other, |_| true), other);
+        assert_eq!(
+            windows_user_program(Path::new("open-pact-client.exe"), |_| true),
+            PathBuf::from("open-pact-client-job.exe"),
+            "a bare file name has no folder"
+        );
+    }
+
+    #[test]
+    fn only_the_user_job_changes_its_program_and_the_arguments_stay() {
+        let home = Path::new(r"C:\Example User\pact");
+        let client = Path::new(r"C:\Example App\open-pact-client.exe");
+        let console = Job::new(client, home).unwrap();
+        let user = console.clone().with_windows_user_program(|_| true);
+        assert_eq!(user.argv[0], r"C:\Example App\open-pact-client-job.exe");
+        assert_eq!(user.argv[1..], console.argv[1..]);
+        assert_eq!(
+            windows_task_arguments(&user),
+            windows_task_arguments(&console)
+        );
+        let command = user.schtasks_install(TaskRunAs::CurrentUser);
+        let at = command.iter().position(|arg| arg == "/TR").unwrap();
+        assert_eq!(
+            command[at + 1],
+            r#""C:\Example App\open-pact-client-job.exe" "--home" "C:\Example User\pact" "schedule" "run""#
+        );
+        // The SYSTEM job is built without this step: it keeps the machine client.
+        let system = Job::new(Path::new(MACHINE_CLIENT_FIXTURE), home)
+            .unwrap()
+            .for_system(Path::new(r"C:\Users\example user"))
+            .unwrap();
+        assert_eq!(system.argv[0], MACHINE_CLIENT_FIXTURE);
+        // On another OS the job keeps its program.
+        let kept = Job::new(
+            Path::new("/opt/o/open-pact-client.exe"),
+            Path::new("/tmp/h"),
+        )
+        .unwrap()
+        .for_user_os(open_pact_core::Os::Linux);
+        assert_eq!(kept.argv[0], "/opt/o/open-pact-client.exe");
+    }
+
+    const MACHINE_CLIENT_FIXTURE: &str = r"C:\Program Files\open-pact-client\open-pact-client.exe";
+
+    #[test]
+    fn a_wake_after_the_update_moves_a_console_task_to_the_job_program_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = enrolled_home_with_schedule(dir.path(), Some(&vpn_table("127.0.0.1:1")));
+        agree(&home);
+        let client = Path::new(r"C:\Example App\open-pact-client.exe");
+        let rewritten = std::cell::RefCell::new(Vec::new());
+        let moved = refresh_job_with(
+            &home,
+            client,
+            // The task runs the console client, so it does not match what this client installs.
+            |_| {
+                Ok(Observed {
+                    exists: true,
+                    matches: false,
+                    ..Observed::default()
+                })
+            },
+            |job| {
+                let job = job.clone().with_windows_user_program(|_| true);
+                rewritten.borrow_mut().push(job.argv[0].clone());
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(moved);
+        assert_eq!(
+            *rewritten.borrow(),
+            [r"C:\Example App\open-pact-client-job.exe"]
+        );
+        let again = refresh_job_with(
+            &home,
+            client,
+            |_| unreachable!("one look for each client version"),
+            |_| unreachable!(),
+        )
+        .unwrap();
+        assert!(!again);
     }
 
     #[test]

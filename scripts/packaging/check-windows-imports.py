@@ -6,6 +6,11 @@ machine without the Visual C++ redistributable. A VCRUNTIME, MSVCP or VCOMP
 import means the static link flag is missing.
 
     python scripts/packaging/check-windows-imports.py open-pact-client.exe
+    python scripts/packaging/check-windows-imports.py open-pact-client-job.exe --subsystem gui
+
+With --subsystem, it also fails when the PE Subsystem field is not the wanted one. The per-user
+scheduled task runs open-pact-client-job.exe, which must be a GUI program (Subsystem 2) so that
+Windows opens no console window for it. The console client must stay a console program (3).
 """
 
 from __future__ import annotations
@@ -18,6 +23,7 @@ from pathlib import Path
 FORBIDDEN = re.compile(r"VCRUNTIME|MSVCP|VCOMP", re.IGNORECASE)
 IMPORT_DIRECTORY = 1
 DELAY_IMPORT_DIRECTORY = 13
+SUBSYSTEMS = {"gui": 2, "console": 3}
 
 
 def imported_dlls(image: bytes) -> list[str]:
@@ -62,12 +68,35 @@ def imported_dlls(image: bytes) -> list[str]:
     return names
 
 
+def subsystem(image: bytes) -> int:
+    """The Subsystem field of the optional header of a PE32+ image: 2 is GUI and 3 is console."""
+    pe = struct.unpack_from("<I", image, 0x3C)[0]
+    if image[pe : pe + 4] != b"PE\0\0":
+        raise ValueError("not a PE image")
+    optional = pe + 24
+    if struct.unpack_from("<H", image, optional)[0] != 0x20B:
+        raise ValueError("only PE32+ images are checked")
+    return struct.unpack_from("<H", image, optional + 68)[0]
+
+
 def main(argv: list[str]) -> int:
-    if len(argv) != 2:
-        print("usage: check-windows-imports.py <image.exe>", file=sys.stderr)
+    usage = "usage: check-windows-imports.py <image.exe> [--subsystem gui|console]"
+    if len(argv) not in (2, 4) or (len(argv) == 4 and (argv[2] != "--subsystem" or argv[3] not in SUBSYSTEMS)):
+        print(usage, file=sys.stderr)
         return 2
     path = Path(argv[1])
-    found = imported_dlls(path.read_bytes())
+    image = path.read_bytes()
+    if len(argv) == 4:
+        wanted = SUBSYSTEMS[argv[3]]
+        found_subsystem = subsystem(image)
+        if found_subsystem != wanted:
+            print(
+                f"{path}: has PE Subsystem {found_subsystem}, expected {wanted} ({argv[3]})",
+                file=sys.stderr,
+            )
+            return 1
+        print(f"{path}: PE Subsystem {found_subsystem} ({argv[3]})")
+    found = imported_dlls(image)
     forbidden = [dll for dll in found if FORBIDDEN.search(dll)]
     if forbidden:
         print(f"{path}: imports {', '.join(forbidden)}; link the C runtime statically", file=sys.stderr)

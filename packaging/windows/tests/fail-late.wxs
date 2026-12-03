@@ -1,9 +1,11 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!--
-  The per-machine open-pact package: the client app open-pact.exe and the client
-  open-pact-client.exe in one folder. The SYSTEM job runs the client file this
-  package installs, so the folder is one that no released client names. Build it
-  with scripts/packaging/build-msi.ps1, which passes the five defines.
+  The per-machine open-pact package: the client app open-pact.exe, the client
+  open-pact-client.exe and the job program open-pact-client-job.exe in one folder.
+  The SYSTEM job runs the client file this package installs, so the folder is one
+  that no released client names. The job program has no console window: the app
+  copies it beside its own copy of the client for the per-user job. Build it
+  with scripts/packaging/build-msi.ps1, which passes the six defines.
 -->
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
   <Package Name="open-pact client" Manufacturer="open-pact"
@@ -19,6 +21,7 @@
       <Directory Id="InstallFolder" Name="open-pact-client">
         <Component Id="Client" Bitness="always64">
           <File Id="ClientExe" Source="$(var.Exe)" Name="open-pact-client.exe" KeyPath="yes" />
+          <File Id="ClientJobExe" Source="$(var.Job)" Name="open-pact-client-job.exe" />
           <Environment Id="Path" Name="PATH" Value="[InstallFolder]" Part="last"
                        Action="set" System="yes" Permanent="no" />
         </Component>
