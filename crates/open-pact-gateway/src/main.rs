@@ -1533,6 +1533,8 @@ async fn manifest_history(
         // The manifest this instance enforces, not the database flag: a new version that the
         // reload has not picked up yet is stored as active but not enforced.
         enforced: app.manifest.hash().clone(),
+        // The number of the row that the reload loaded: the file manifest of a start has none.
+        enforced_version: app.version,
         versions,
         more,
         published,
@@ -6974,6 +6976,64 @@ mod tests {
             assert_eq!(history.versions[0].manifest_hash, new_hash);
             assert!(history.versions[0].active);
         }
+    }
+
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL and LOG_ORIGIN"]
+    async fn manifest_history_names_the_version_of_the_row_it_loaded_when_rows_share_a_hash() {
+        let db = testdb::fresh().await;
+        let kek = SealingKey::new(&TEST_KEK);
+        let keys = Keys::load_or_create(&db, &kek).await.unwrap();
+        // A manifest that needs no witness, so the answer waits for none.
+        let witnesses = DEMO
+            .lines()
+            .filter(|line| line.starts_with("witness"))
+            .collect::<Vec<_>>();
+        let mut text = DEMO.to_owned();
+        for line in witnesses {
+            text = text.replace(line, "");
+        }
+        let text = text.replace(
+            "[log]",
+            "[log]\nallow_split_views = true\nwitnesses = []\nwitness_quorum = 0",
+        );
+        let enforced = Arc::new(manifests::enforced(&text, &keys, None).unwrap());
+        let current = Arc::new(RwLock::new(enforced.clone()));
+        let read_db = testdb::read_pool(&db, 2);
+        let app = App {
+            owners: owners_for(&current, &db, &read_db, vec![], None),
+            wait: Duration::from_secs(3),
+            db: db.clone(),
+            read_db,
+            enforced,
+            current,
+            keys: Arc::new(keys),
+            auto_approve: false,
+            limiter: Arc::new(Limiter::new(100, Duration::from_secs(60), 100)),
+            nonce_limiter: Arc::new(Limiter::new(100, Duration::from_secs(60), 100)),
+            max_nonces: 10000,
+            kek: Arc::new(kek),
+            observe: None,
+            entra: None,
+            inactive_after: None,
+        };
+        let router = router(app.clone());
+        let (key, _) = enrolled_claim(&router, &db, &text).await;
+        // The same manifest is saved as versions 1 and 2, then version 1 is active again.
+        manifests::set_for_test(&db, &app.keys, &text).await;
+        manifests::set_for_test(&db, &app.keys, &text).await;
+        manifests::activate_for_test(&db, &app.keys, 1).await;
+        reload_manifest(&app).await.unwrap();
+        let request = auth_request(&router, &key, DeviceAuthPurpose::ManifestHistory).await;
+        let (status, body) = post_json(&router, "/v1/manifest/history", &request).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let history: ManifestHistory = serde_json::from_value(body).unwrap();
+        assert_eq!(
+            history.versions[0].manifest_hash,
+            history.versions[1].manifest_hash
+        );
+        assert_eq!(&history.enforced, &history.versions[0].manifest_hash);
+        assert_eq!(history.enforced_version, Some(1));
     }
 
     #[tokio::test]

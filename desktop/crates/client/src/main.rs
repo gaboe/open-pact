@@ -949,18 +949,20 @@ impl AppView {
             open_systems: Default::default(),
             open_versions: Default::default(),
             language_choice: {
-                let entity = cx.entity();
+                let entity = cx.entity().downgrade();
                 cx.new(|_| {
                     runner::choice::Choice::new(vec![Lang::Cs, Lang::En], move |lang, _, cx| {
-                        entity.update(cx, |view, cx| view.set_language(lang, cx))
+                        entity
+                            .update(cx, |view, cx| view.set_language(lang, cx))
+                            .ok();
                     })
                 })
             },
             theme_choice: {
-                let entity = cx.entity();
+                let entity = cx.entity().downgrade();
                 cx.new(|_| {
                     runner::choice::Choice::new(ThemeChoice::ALL.to_vec(), move |theme, _, cx| {
-                        entity.update(cx, |view, cx| view.set_theme(theme, cx))
+                        entity.update(cx, |view, cx| view.set_theme(theme, cx)).ok();
                     })
                 })
             },
@@ -4454,6 +4456,31 @@ mod tests {
             rules_view::header_state(&waiting_b, &rules),
             rules_view::HeaderState::Unknown(rules_view::Why::StatusForOtherVersion)
         );
+    }
+
+    /// Two verified rows hold the enforced hash. An older gateway names no row, so the card shows
+    /// no number; a gateway that names the row it loaded gives the number.
+    #[cfg(feature = "snapshot")]
+    #[test]
+    fn a_hash_held_by_two_rows_names_a_number_only_when_the_gateway_names_the_row() {
+        let mut rules = samples::rules_checked();
+        let signed = rules.signed_hash.clone();
+        if let open_pact_client::History::Checked { versions, .. } = &mut rules.history {
+            let other = versions
+                .iter_mut()
+                .find(|row| row.check != open_pact_client::VersionCheck::SignedHere)
+                .expect("a row that this device did not sign");
+            other.manifest_hash = signed.clone();
+            other.check = open_pact_client::VersionCheck::SignedHere;
+        }
+        assert_eq!(rules_view::signed_version(&rules), None);
+        if let open_pact_client::History::Checked {
+            enforced_version, ..
+        } = &mut rules.history
+        {
+            *enforced_version = Some(1);
+        }
+        assert_eq!(rules_view::signed_version(&rules), Some((signed, 1)));
     }
 
     #[cfg(feature = "snapshot")]

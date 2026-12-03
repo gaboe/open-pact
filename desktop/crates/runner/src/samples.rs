@@ -1047,6 +1047,7 @@ pub fn rules_checked() -> CompanyRules {
             versions: rows,
             more: false,
             enforced: hash("a1"),
+            enforced_version: None,
         },
         split_views_allowed: false,
     }

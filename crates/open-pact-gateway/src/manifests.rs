@@ -203,6 +203,11 @@ pub async fn set_for_test(db: &PgPool, keys: &Keys, toml: &str) {
 }
 
 #[cfg(test)]
+pub async fn activate_for_test(db: &PgPool, keys: &Keys, version: i64) {
+    change(db, keys, None, Some(version)).await.unwrap();
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

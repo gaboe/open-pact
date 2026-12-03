@@ -174,11 +174,23 @@ pub(super) fn header_state(agreement: &Agreement, rules: &CompanyRules) -> Heade
 pub(super) fn signed_version(rules: &CompanyRules) -> Option<(open_pact_core::ManifestHash, i64)> {
     let number = match &rules.history {
         History::Checked {
-            versions, enforced, ..
-        } if *enforced == rules.signed_hash => versions
-            .iter()
-            .find(|version| version.check == VersionCheck::SignedHere)
-            .and_then(|version| version.version),
+            versions,
+            enforced,
+            enforced_version,
+            ..
+        } if *enforced == rules.signed_hash => match enforced_version {
+            Some(number) => Some(*number),
+            // An older gateway sends no number: a hash held by two rows names no version.
+            None => {
+                let mut same = versions.iter().filter(|version| {
+                    version.manifest_hash == *enforced && version.check == VersionCheck::SignedHere
+                });
+                match (same.next(), same.next()) {
+                    (Some(only), None) => only.version,
+                    _ => None,
+                }
+            }
+        },
         _ => None,
     }?;
     Some((rules.signed_hash.clone(), number))

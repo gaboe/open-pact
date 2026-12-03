@@ -98,6 +98,11 @@ pub struct ManifestHistory {
     /// The hash of the manifest this gateway instance enforces now, from its memory. It is not
     /// part of the log, so the client shows it as the gateway's statement.
     pub enforced: ManifestHash,
+    /// The version number of the stored row that this gateway instance loaded as the manifest it
+    /// enforces. Several rows can hold one hash, so the hash alone does not name it. Left out
+    /// when unknown, and by a gateway that does not send it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enforced_version: Option<i64>,
     /// Newest first, at most MANIFEST_HISTORY_LIMIT.
     pub versions: Vec<StoredManifest>,
     /// The gateway holds older versions than the list.

@@ -113,6 +113,10 @@ pub enum History {
         more: bool,
         /// The manifest the gateway says it enforces now. The log does not prove this.
         enforced: ManifestHash,
+        /// The version number of the row the gateway loaded as that manifest. None when an older
+        /// gateway sends no number, or the gateway does not know it.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        enforced_version: Option<i64>,
     },
     /// The gateway has no history route (404): an older gateway.
     Unavailable,
@@ -322,6 +326,7 @@ fn grade(
         versions: rows,
         more: response.more,
         enforced: response.enforced.clone(),
+        enforced_version: response.enforced_version,
     })
 }
 
@@ -528,6 +533,7 @@ mod tests {
         ManifestHistory {
             checkpoint: String::new(),
             enforced: ManifestHash::try_from(OTHER.to_owned()).unwrap(),
+            enforced_version: None,
             versions,
             more,
             published,
