@@ -275,9 +275,29 @@ pub(crate) fn install_with(
     destination: &Path,
     with_job: bool,
 ) -> Result<(), String> {
-    install_file(runner, bundled, destination)?;
+    // One lock for the whole replacement of client files, the same lock that the PowerShell
+    // installer takes: two installs never replace files of one folder at once.
+    let _lock = InstallLock::take()?;
+    let mut asides = Vec::new();
+    let result = install_files(runner, bundled, destination, with_job, &mut asides);
+    // The cleanup deletes only the old copies that this run moved aside. A copy that still runs
+    // stays, and a failed delete is no error.
+    for aside in &asides {
+        let _ = std::fs::remove_file(aside);
+    }
+    result
+}
+
+fn install_files(
+    runner: &Runner,
+    bundled: &Path,
+    destination: &Path,
+    with_job: bool,
+    asides: &mut Vec<PathBuf>,
+) -> Result<(), String> {
+    install_file(runner, bundled, destination, asides)?;
     if let Some((job, installed)) = job_pair(bundled, destination, with_job) {
-        install_file(runner, &job, &installed)?;
+        install_file(runner, &job, &installed, asides)?;
     }
     Ok(())
 }
@@ -309,7 +329,14 @@ pub(crate) fn job_current(
         }
 }
 
-fn install_file(runner: &Runner, bundled: &Path, destination: &Path) -> Result<(), String> {
+/// Installs one file. The caller holds the install lock. The old copy that moved aside is added to
+/// `asides`, for the caller to delete.
+fn install_file(
+    runner: &Runner,
+    bundled: &Path,
+    destination: &Path,
+    asides: &mut Vec<PathBuf>,
+) -> Result<(), String> {
     let wanted = version(runner, bundled)?;
     let parent = destination.parent().ok_or("Invalid install destination")?;
     std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
@@ -330,50 +357,36 @@ fn install_file(runner: &Runner, bundled: &Path, destination: &Path) -> Result<(
             return Err(error);
         }
     }
-    // Two installs of one file decide, swap and clean up one after the other: the check below, the
-    // swap, the restore and the cleanup all happen while this lock is held.
-    let _swap = SwapLock::take(destination)?;
     if cfg!(windows) && destination.exists() {
-        return replace_aside(&temporary, destination);
+        asides.push(replace_aside(&temporary, destination)?);
+        return Ok(());
     }
     std::fs::rename(temporary, destination).map_err(|e| e.to_string())
 }
 
-/// The name of the lock that serialises the swaps of one file: a Global name scoped to the hash of
-/// the path, which Windows compares without regard to case.
+/// The name of the one lock for every replacement of client files. The PowerShell installer holds
+/// the same name. It is a Local name: a Global one is made with the security of its creator, and the
+/// install of another session could not open it.
 #[cfg(any(windows, test))]
-fn swap_lock_name(destination: &Path) -> String {
-    use sha2::{Digest, Sha256};
-    let path = destination
-        .to_string_lossy()
-        .replace('/', "\\")
-        .to_lowercase();
-    let digest = Sha256::digest(path.trim_end_matches('\\').as_bytes());
-    let hex: String = digest
-        .iter()
-        .take(16)
-        .map(|byte| format!("{byte:02x}"))
-        .collect();
-    format!("Global\\open-pact-swap-{hex}")
-}
+const INSTALL_LOCK_NAME: &str = "Local\\open-pact-install";
 
-/// Holds the named mutex of `swap_lock_name` until it is dropped. Only Windows swaps a running
+/// Holds the named mutex `INSTALL_LOCK_NAME` until it is dropped. Only Windows swaps a running
 /// file, so every other OS holds nothing.
-struct SwapLock {
+struct InstallLock {
     #[cfg(windows)]
     handle: isize,
 }
 
 #[cfg(not(windows))]
-impl SwapLock {
-    fn take(_destination: &Path) -> Result<Self, String> {
+impl InstallLock {
+    fn take() -> Result<Self, String> {
         Ok(Self {})
     }
 }
 
 #[cfg(windows)]
-impl SwapLock {
-    fn take(destination: &Path) -> Result<Self, String> {
+impl InstallLock {
+    fn take() -> Result<Self, String> {
         #[link(name = "kernel32")]
         unsafe extern "system" {
             fn CreateMutexW(attributes: *const u8, owner: i32, name: *const u16) -> isize;
@@ -382,7 +395,7 @@ impl SwapLock {
         }
         const WAIT_OBJECT_0: u32 = 0;
         const WAIT_ABANDONED: u32 = 0x80;
-        let name: Vec<u16> = swap_lock_name(destination)
+        let name: Vec<u16> = INSTALL_LOCK_NAME
             .encode_utf16()
             .chain(std::iter::once(0))
             .collect();
@@ -391,8 +404,7 @@ impl SwapLock {
         let handle = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
         if handle == 0 {
             return Err(format!(
-                "Cannot lock the install of {}: {}",
-                destination.display(),
+                "Cannot lock the install: {}",
                 std::io::Error::last_os_error()
             ));
         }
@@ -403,17 +415,14 @@ impl SwapLock {
             _ => {
                 // SAFETY: `handle` is valid and not used again.
                 unsafe { CloseHandle(handle) };
-                Err(format!(
-                    "Another install of {} is still running. Try again in a minute.",
-                    destination.display()
-                ))
+                Err("Another install of open-pact is still running. Try again in a minute.".into())
             }
         }
     }
 }
 
 #[cfg(windows)]
-impl Drop for SwapLock {
+impl Drop for InstallLock {
     fn drop(&mut self) {
         #[link(name = "kernel32")]
         unsafe extern "system" {
@@ -430,8 +439,9 @@ impl Drop for SwapLock {
 
 /// Puts `temporary` in place of `destination`, which may be running. Windows refuses to delete or
 /// overwrite a running exe (os error 5: the OS job runs this file every minute), but it renames
-/// one. So the old file moves aside to a name of its own first, and the next install deletes it.
-fn replace_aside(temporary: &Path, destination: &Path) -> Result<(), String> {
+/// one. So the old file moves aside to a name of its own first. The path of that old copy comes
+/// back, and the caller deletes it when the install ends.
+fn replace_aside(temporary: &Path, destination: &Path) -> Result<PathBuf, String> {
     replace_aside_with(temporary, destination, &|from, to| {
         std::fs::rename(from, to)
     })
@@ -442,9 +452,7 @@ fn replace_aside_with(
     temporary: &Path,
     destination: &Path,
     rename: &dyn Fn(&Path, &Path) -> std::io::Result<()>,
-) -> Result<(), String> {
-    // The cleanup deletes only the old copies that existed before this swap began.
-    sweep_old_copies(destination, now_nanos());
+) -> Result<PathBuf, String> {
     let aside = old_copy_path(destination);
     rename(destination, &aside).map_err(|e| e.to_string())?;
     if let Err(error) = rename(temporary, destination) {
@@ -462,9 +470,7 @@ fn replace_aside_with(
             ),
         });
     }
-    // Fails while a process still runs the old file; the next install deletes it.
-    let _ = std::fs::remove_file(&aside);
-    Ok(())
+    Ok(aside)
 }
 
 /// Copies `from` to `to`, which must not exist: two installs at once never write one file. The
@@ -482,7 +488,7 @@ fn copy_exclusive(from: &Path, to: &Path) -> std::io::Result<()> {
 }
 
 /// A name for the old copy of `destination`, unique for each install, beside it. A fixed name
-/// would fail while the copy of the install before still runs. It must not contain "install".
+/// would fail while the copy of an earlier install still runs. It must not contain "install".
 fn old_copy_path(destination: &Path) -> PathBuf {
     destination.with_extension(format!("{}.old", now_nanos()))
 }
@@ -491,40 +497,6 @@ fn now_nanos() -> u128 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_nanos())
-}
-
-/// Whether the file `name` is an old copy of the file whose old copies start with `prefix`
-/// (`<stem>.`) that an earlier swap left: its name carries the time of the swap that made it, and
-/// only a time before `swap_started` counts. A name without a time is from before the times.
-fn is_older_leftover(name: &str, prefix: &str, swap_started: u128) -> bool {
-    let Some(stamp) = name
-        .strip_prefix(prefix)
-        .and_then(|rest| rest.strip_suffix(".old"))
-    else {
-        return false;
-    };
-    stamp
-        .parse::<u128>()
-        .map_or(true, |nanos| nanos < swap_started)
-}
-
-/// Deletes the old copies that swaps of `destination` before `swap_started` left. A copy that
-/// still runs stays, and a failed delete is no error.
-fn sweep_old_copies(destination: &Path, swap_started: u128) {
-    let (Some(folder), Some(stem)) = (destination.parent(), destination.file_stem()) else {
-        return;
-    };
-    let prefix = format!("{}.", stem.to_string_lossy());
-    let Ok(entries) = std::fs::read_dir(folder) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        if is_older_leftover(&name, &prefix, swap_started) {
-            let _ = std::fs::remove_file(entry.path());
-        }
-    }
 }
 
 /// The staging name for a copy that will replace `destination`. It must not contain "install":
@@ -1455,66 +1427,41 @@ mod tests {
     }
 
     #[test]
-    fn a_new_copy_replaces_the_old_one_and_the_next_install_sweeps_the_leftovers() {
+    fn a_new_copy_replaces_the_old_one_and_the_cleanup_deletes_only_its_own_old_copy() {
         let dir = tempfile::tempdir().unwrap();
         let destination = dir.path().join("open-pact-client.exe");
         let job = dir.path().join("open-pact-client-job.exe");
         std::fs::write(&destination, "old").unwrap();
         std::fs::write(&job, "job").unwrap();
-        // A leftover of an earlier install, and the file of another program that must stay.
-        let leftover = dir.path().join("open-pact-client.1.old");
+        // The old copies of other installs: one of the same file and one of the job program. They
+        // may belong to an install that runs now, so none of them is ours to delete.
+        let earlier = dir.path().join("open-pact-client.1.old");
+        let guid = dir.path().join("open-pact-client.exe.0123456789abcdef.old");
         let other = dir.path().join("open-pact-client-job.2.old");
-        std::fs::write(&leftover, "x").unwrap();
-        std::fs::write(&other, "x").unwrap();
+        for path in [&earlier, &guid, &other] {
+            std::fs::write(path, "x").unwrap();
+        }
         let temporary = temporary_path(&destination);
         std::fs::write(&temporary, "new").unwrap();
-        replace_aside(&temporary, &destination).unwrap();
+        let aside = replace_aside(&temporary, &destination).unwrap();
         assert_eq!(std::fs::read_to_string(&destination).unwrap(), "new");
         assert!(!temporary.exists());
-        assert!(!leftover.exists(), "the sweep deletes the leftover");
-        assert!(other.exists(), "the job program has its own old copies");
+        assert_eq!(std::fs::read_to_string(&aside).unwrap(), "old");
+        assert!(aside.extension().is_some_and(|ext| ext == "old"));
         assert_eq!(std::fs::read_to_string(&job).unwrap(), "job");
-        let names = std::fs::read_dir(dir.path()).unwrap().count();
-        assert_eq!(names, 3, "the old copy of this install is deleted too");
+        // What the install does at its end, with the names it recorded.
+        std::fs::remove_file(&aside).unwrap();
+        for path in [&earlier, &guid, &other] {
+            assert!(path.exists(), "{} is not ours", path.display());
+        }
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 5);
     }
 
     #[test]
-    fn the_cleanup_deletes_only_old_copies_older_than_the_swap() {
-        let prefix = "open-pact-client.";
-        assert!(is_older_leftover("open-pact-client.100.old", prefix, 200));
-        assert!(!is_older_leftover("open-pact-client.200.old", prefix, 200));
-        assert!(!is_older_leftover("open-pact-client.300.old", prefix, 200));
-        assert!(is_older_leftover("open-pact-client.x.old", prefix, 200));
-        assert!(!is_older_leftover(
-            "open-pact-client-job.1.old",
-            prefix,
-            200
-        ));
-        assert!(!is_older_leftover("open-pact-client.100.new", prefix, 200));
-        // A copy that a swap in the same folder made later stays on disk.
-        let dir = tempfile::tempdir().unwrap();
-        let destination = dir.path().join("open-pact-client.exe");
-        let older = dir.path().join("open-pact-client.1.old");
-        let later = dir
-            .path()
-            .join(format!("open-pact-client.{}.old", u128::MAX));
-        std::fs::write(&older, "x").unwrap();
-        std::fs::write(&later, "x").unwrap();
-        sweep_old_copies(&destination, now_nanos());
-        assert!(!older.exists());
-        assert!(later.exists());
-    }
-
-    #[test]
-    fn the_swap_lock_is_named_by_the_path_and_ignores_case() {
-        let lower = swap_lock_name(Path::new("C:\\Users\\fictional\\bin\\open-pact-client.exe"));
-        let upper = swap_lock_name(Path::new("c:\\users\\FICTIONAL\\bin\\OPEN-PACT-CLIENT.EXE"));
-        let other = swap_lock_name(Path::new(
-            "C:\\Users\\fictional\\bin\\open-pact-client-job.exe",
-        ));
-        assert_eq!(lower, upper);
-        assert_ne!(lower, other);
-        assert!(lower.starts_with("Global\\open-pact-swap-"), "{lower}");
+    fn the_install_lock_is_one_name_for_every_replacement_of_client_files() {
+        // The PowerShell installer holds the same name (the packaging test reads both files).
+        assert_eq!(INSTALL_LOCK_NAME, "Local\\open-pact-install");
+        let _first = InstallLock::take().unwrap();
     }
 
     #[test]
@@ -1646,16 +1593,15 @@ mod tests {
         std::fs::write(&temporary, "new").unwrap();
         let swapped = replace_aside(&temporary, &destination);
         let still_running = running.try_wait().unwrap().is_none();
+        // The old copy cannot be deleted while it runs: the install keeps its name.
+        let aside = swapped.unwrap();
+        assert!(std::fs::remove_file(&aside).is_err());
         let _ = running.kill();
         let _ = running.wait();
-        swapped.unwrap();
         assert!(still_running, "the old copy kept running");
         assert_eq!(std::fs::read_to_string(&destination).unwrap(), "new");
-        // The next install deletes the old copy that could not go while it ran.
-        let temporary = temporary_path(&destination);
-        std::fs::write(&temporary, "newer").unwrap();
-        replace_aside(&temporary, &destination).unwrap();
-        assert_eq!(std::fs::read_to_string(&destination).unwrap(), "newer");
+        // The cleanup of that install deletes it once the process ends.
+        std::fs::remove_file(&aside).unwrap();
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 }

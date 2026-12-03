@@ -464,6 +464,8 @@ function Expect-Installed {
     if ($Package.HasApp) {
         if (-not (Test-Path -LiteralPath $jobProgram -PathType Leaf)) { throw "$jobProgram is missing." }
         if ((Get-Item -LiteralPath $jobProgram).Length -le 0) { throw "$jobProgram is empty." }
+        # After an upgrade and after a repair the installed job program is the packaged file, not any file.
+        if ((Get-FileHash -LiteralPath $jobProgram -Algorithm SHA256).Hash -ne (Get-FileHash -LiteralPath $jobExe -Algorithm SHA256).Hash) { throw "$jobProgram does not hold the packaged job program bytes." }
     } elseif (Test-Path -LiteralPath $jobProgram) {
         throw "$jobProgram is there before the job program is in the package."
     }

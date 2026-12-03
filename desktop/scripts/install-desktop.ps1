@@ -60,48 +60,65 @@ try {
   }
 
   $target = [IO.Path]::GetFullPath($dir).TrimEnd('\')
-  foreach ($app in $apps) {
-    $running = Get-Process -Name $app -ErrorAction SilentlyContinue | Where-Object { $_.Path -and ([IO.Path]::GetDirectoryName($_.Path).TrimEnd('\') -ieq $target) }
-    if ($running) {
-      Write-Host "Closing the running $app"
-      $running | Stop-Process -Force
-      $running | Wait-Process -Timeout 10 -ErrorAction SilentlyContinue
-    }
-  }
+  # One lock for every replacement of client files: the desktop app takes the same mutex when it
+  # updates the client, so two installs never swap files of one folder at the same time. A Local name
+  # is the same for every process of this session and has no Global security that another session
+  # could not open.
+  $lock = New-Object Threading.Mutex($false, 'Local\open-pact-install')
+  $locked = $false
+  # The old copies that this run moved aside. Only these are deleted at the end.
+  $asides = New-Object Collections.Generic.List[string]
+  try {
+    try { $locked = $lock.WaitOne(60000) } catch [Threading.AbandonedMutexException] { $locked = $true }
+    if (-not $locked) { Fail 'another install of open-pact is still running. Try again in a minute. Nothing was installed.' }
 
-  New-Item -ItemType Directory -Path $dir -Force | Out-Null
-  # The Task Scheduler job runs open-pact-client-job.exe from this folder every minute, and Windows
-  # refuses to overwrite or delete an exe that runs (os error 5). It renames one. So each file in the
-  # way moves aside to a name of its own, the new file goes in, and the old file is deleted. A file
-  # that still runs stays as *.old and is deleted the next time.
-  Get-ChildItem -Path $staged -File | ForEach-Object {
-    $name = $_.Name
-    Get-ChildItem -Path $dir -File -Filter "$name.*.old" -ErrorAction SilentlyContinue |
-      ForEach-Object { Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue }
-    $destination = Join-Path $dir $name
-    $aside = $null
-    if (Test-Path -LiteralPath $destination) {
-      $aside = "$destination.$([Guid]::NewGuid().ToString('N')).old"
-      Move-Item -LiteralPath $destination -Destination $aside -Force
+    foreach ($app in $apps) {
+      $running = Get-Process -Name $app -ErrorAction SilentlyContinue | Where-Object { $_.Path -and ([IO.Path]::GetDirectoryName($_.Path).TrimEnd('\') -ieq $target) }
+      if ($running) {
+        Write-Host "Closing the running $app"
+        $running | Stop-Process -Force
+        $running | Wait-Process -Timeout 10 -ErrorAction SilentlyContinue
+      }
     }
-    try { Copy-Item -LiteralPath $_.FullName -Destination $destination -Force }
-    catch {
-      if ($aside) { Move-Item -LiteralPath $aside -Destination $destination -Force }
-      throw
-    }
-    if ($aside) { Remove-Item -LiteralPath $aside -Force -ErrorAction SilentlyContinue }
-  }
 
-  # An existing Task Scheduler task still runs the old console program at its next wake. One run of
-  # the new client does what a wake does: it rewrites the task action to open-pact-client-job.exe,
-  # which has no console. The run is hidden, and a missing task, a missing enrolment or a failure
-  # changes nothing here.
-  $jobProgram = Join-Path $dir 'open-pact-client-job.exe'
-  if (Test-Path -LiteralPath $jobProgram) {
-    try {
-      $refresh = Start-Process -FilePath (Join-Path $dir 'open-pact-client.exe') -ArgumentList @('schedule', 'run') -WindowStyle Hidden -PassThru
-      if (-not $refresh.WaitForExit(120000)) { $refresh.Kill() }
-    } catch { }
+    New-Item -ItemType Directory -Path $dir -Force | Out-Null
+    # The Task Scheduler job runs open-pact-client-job.exe from this folder every minute, and Windows
+    # refuses to overwrite or delete an exe that runs (os error 5). It renames one. So each file in the
+    # way moves aside to a name of its own, the new file goes in, and the old file is deleted at the
+    # end. A file that still runs stays as *.old. Only the *.old files of this run are deleted: another
+    # run may still need its own.
+    Get-ChildItem -Path $staged -File | ForEach-Object {
+      $destination = Join-Path $dir $_.Name
+      $aside = $null
+      if (Test-Path -LiteralPath $destination) {
+        $aside = "$destination.$([Guid]::NewGuid().ToString('N')).old"
+        Move-Item -LiteralPath $destination -Destination $aside -Force
+      }
+      try { Copy-Item -LiteralPath $_.FullName -Destination $destination -Force }
+      catch {
+        if ($aside) { Move-Item -LiteralPath $aside -Destination $destination -Force }
+        throw
+      }
+      if ($aside) { $asides.Add($aside) }
+    }
+
+    # An existing Task Scheduler task still runs the old console program at its next wake. This step
+    # changes only the action of each task that runs open-pact-client.exe from this folder to
+    # open-pact-client-job.exe, which has no console. The arguments of the task, its triggers and its
+    # enabled state stay. It runs hidden and to its end: it makes no check and sends no report, and
+    # a failure is logged and does not stop the install.
+    if (Test-Path -LiteralPath (Join-Path $dir 'open-pact-client-job.exe')) {
+      try {
+        $fix = Start-Process -FilePath (Join-Path $dir 'open-pact-client.exe') -ArgumentList @('schedule', 'fix-actions', '--dir', "`"$target`"") -WindowStyle Hidden -PassThru
+        $null = $fix.Handle
+        $fix.WaitForExit()
+        if ($fix.ExitCode -ne 0) { Write-Warning "open-pact: 'schedule fix-actions' ended with code $($fix.ExitCode). A scheduled task keeps its old action until the next update." }
+      } catch { Write-Warning "open-pact: 'schedule fix-actions' did not run: $($_.Exception.Message)" }
+    }
+  } finally {
+    foreach ($old in $asides) { Remove-Item -LiteralPath $old -Force -ErrorAction SilentlyContinue }
+    if ($locked) { $lock.ReleaseMutex() }
+    $lock.Dispose()
   }
 
   $menu = Join-Path ([Environment]::GetFolderPath('Programs')) 'open-pact'

@@ -124,20 +124,37 @@ class GeneratorTest(unittest.TestCase):
         )
         self.assertFalse((bucket / "open-pact-desktop.json").exists())
 
-    def test_the_zip_installer_refreshes_the_user_task_hidden_after_the_files_are_in_place(self):
+    def test_the_zip_installer_fixes_the_task_actions_hidden_and_to_the_end_under_one_lock(self):
         script = (HERE.parent.parent / "desktop" / "scripts" / "install-desktop.ps1").read_text()
+        lock = script.index("Local\\open-pact-install")
         copy = script.index("Copy-Item -LiteralPath $_.FullName")
-        refresh = script.index("@('schedule', 'run')")
+        fix = script.index("'schedule', 'fix-actions', '--dir'")
+        release = script.index("$lock.ReleaseMutex()")
         shortcuts = script.index("CreateShortcut")
-        self.assertLess(copy, refresh)
-        self.assertLess(refresh, shortcuts)
-        line = script[script.rindex("\n", 0, refresh) : script.index("\n", refresh)]
+        # The lock covers the swap and the fix; the shortcuts come after it.
+        self.assertLess(lock, copy)
+        self.assertLess(copy, fix)
+        self.assertLess(fix, release)
+        self.assertLess(release, shortcuts)
+        line = script[script.rindex("\n", 0, fix) : script.index("\n", fix)]
         self.assertIn("-WindowStyle Hidden", line)
         self.assertIn("open-pact-client.exe", line)
-        # Only an archive that has the job program refreshes, and a failure is ignored.
-        before = script[copy:refresh]
-        self.assertIn("open-pact-client-job.exe", before)
-        self.assertIn("catch { }", script[refresh:shortcuts])
+        self.assertIn("-PassThru", line)
+        # It waits for the exit and never kills; a non-zero code is logged and the install goes on.
+        step = script[fix:release]
+        self.assertIn("WaitForExit()", step)
+        self.assertNotIn("Kill", step)
+        self.assertNotIn("WaitForExit(1", step)
+        self.assertIn("ExitCode -ne 0", step)
+        self.assertIn("Write-Warning", step)
+        # The step never runs a check: only the one subcommand.
+        self.assertNotIn("'schedule', 'run'", script)
+        # The lock is the one the desktop app takes, and the cleanup deletes only its own old copies.
+        client = (HERE.parent.parent / "desktop" / "crates" / "runner" / "src" / "client.rs").read_text()
+        self.assertIn('"Local\\\\open-pact-install"', client)
+        self.assertIn("$asides.Add($aside)", script)
+        self.assertNotIn('-Filter "$name.*.old"', script)
+        self.assertIn("$locked = $true", script)
 
     def test_the_cli_manifest_installs_the_job_program_beside_the_client(self):
         bucket = self.generate(SUMS)
