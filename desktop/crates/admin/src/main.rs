@@ -1423,6 +1423,7 @@ fn snapshots(output: PathBuf) {
         ("admin-j-setup-no-contexts", Screen::Setup, true, None),
         ("admin-k-update", Screen::Overview, true, None),
         ("admin-l-devices", Screen::Devices, true, None),
+        ("admin-l2-devices-entra", Screen::Devices, true, None),
         ("admin-y-devices-inactive", Screen::Devices, true, None),
         ("admin-z-device-detail", Screen::Devices, true, None),
         ("admin-z2-device-failing", Screen::Devices, true, None),
@@ -1466,17 +1467,18 @@ fn snapshots(output: PathBuf) {
             (1440., 880.)
         } else if name == "admin-z4-narrow-panel" {
             (1000., 760.)
-        } else if matches!(name, "admin-p-add-check-all" | "admin-q-add-check-scrolled") {
-            (1360., 860.)
         } else if matches!(
             name,
             "admin-a-overview"
                 | "admin-l-devices"
+                | "admin-l2-devices-entra"
                 | "admin-e-invitation"
                 | "admin-z-device-detail"
                 | "admin-z2-device-failing"
                 | "admin-z3-fleet-panel"
                 | "admin-z5-focused-row"
+                | "admin-p-add-check-all"
+                | "admin-q-add-check-scrolled"
         ) {
             (1360., 860.)
         } else if screen == Screen::Manifest {
@@ -1517,7 +1519,7 @@ fn snapshots(output: PathBuf) {
             app.theme = theme;
             app.screen = screen; app.form = form; app.dialog = dialog;
             app.clock = Some("2026-11-16T12:00:00Z".into());
-            let fleet_scene = matches!(name, "admin-a-overview" | "admin-l-devices" | "admin-e-invitation" | "admin-z3-fleet-panel" | "admin-z4-narrow-panel" | "admin-z5-focused-row");
+            let fleet_scene = matches!(name, "admin-a-overview" | "admin-l-devices" | "admin-l2-devices-entra" | "admin-e-invitation" | "admin-z3-fleet-panel" | "admin-z4-narrow-panel" | "admin-z5-focused-row");
             let scene_devices: Vec<Device> = serde_json::from_str(if fleet_scene { include_str!("../../../tests/fixtures/fleet.json") } else { include_str!("../../../tests/fixtures/devices.json") }).unwrap();
             app.panel = match name {
                 "admin-z-device-detail" | "admin-z2-device-failing" => Some(Panel::Device(DeviceKey::of(&scene_devices[3]))),
@@ -1563,6 +1565,7 @@ interval = \"24h\"
                 gateway: {
                     let mut gateway: Gateway = serde_json::from_str(include_str!("../../../tests/fixtures/gateway.json")).unwrap();
                     if fleet_scene { gateway.devices = serde_json::json!({"pending": 1, "approved": 11, "revoked": 0}); }
+                    if name == "admin-l2-devices-entra" { gateway.entra = runner::admin::EntraSignIn::On { join_url: "https://pact.example.com/join".into(), tenant_id: "00000000-0000-4000-8000-000000000001".into(), client_id: "00000000-0000-4000-8000-000000000002".into(), auto_approve: false, approves_devices: false }; }
                     gateway
                 },
                 devices: {
