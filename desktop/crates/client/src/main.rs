@@ -3662,14 +3662,22 @@ fn snapshots(output: PathBuf) {
                         app.busy = true;
                         app.steps = vec![step(0, WAITING_FOR_JOB, StepState::Waiting)];
                     }
+                    let signed = match &app.screen {
+                        Screen::Rules(rules) => Some(rules.signed_hash.clone()),
+                        _ => None,
+                    };
                     if name.contains("-waiting") && name.starts_with("client-r-rules")
                         || name.starts_with("client-b-waiting")
                     {
-                        app.agreement = status_view::Agreement::Waiting;
+                        // The waiting version is another one than the signed version.
+                        app.agreement = status_view::Agreement::Waiting(Some(samples::hash("b2")));
                     } else if name.starts_with("client-r-rules") && !name.contains("-unknown") {
                         // The pictures show a status that confirmed the agreement, unless a
                         // name says it did not.
-                        app.agreement = status_view::Agreement::Confirmed;
+                        app.agreement = signed.map_or(
+                            status_view::Agreement::Unknown,
+                            status_view::Agreement::Confirmed,
+                        );
                     }
                     if let Screen::Rules(rules) = &app.screen {
                         let rules = rules.clone();
@@ -4122,8 +4130,8 @@ mod tests {
         ] {
             for agreement in [
                 status_view::Agreement::Unknown,
-                status_view::Agreement::Confirmed,
-                status_view::Agreement::Waiting,
+                status_view::Agreement::Confirmed(rules.signed_hash.clone()),
+                status_view::Agreement::Waiting(Some(samples::hash("b2"))),
             ] {
                 let screen = Screen::Rules(std::sync::Arc::new(rules_copy(&rules)));
                 let (view, cx) = cx.add_window_view(|window, cx| {
@@ -4159,41 +4167,75 @@ mod tests {
     #[test]
     fn the_header_says_in_force_only_when_the_status_confirmed_it() {
         let rules = samples::rules_checked();
+        let signed = rules.signed_hash.clone();
         assert_eq!(
-            rules_view::header_state(status_view::Agreement::Confirmed, &rules),
+            rules_view::header_state(&status_view::Agreement::Confirmed(signed.clone()), &rules),
             rules_view::HeaderState::InForce
         );
         assert_eq!(
-            rules_view::header_state(status_view::Agreement::Unknown, &rules),
+            rules_view::header_state(&status_view::Agreement::Unknown, &rules),
             rules_view::HeaderState::Unknown(rules_view::Why::StatusUnconfirmed)
         );
         assert_eq!(
-            rules_view::header_state(status_view::Agreement::Waiting, &rules),
+            rules_view::header_state(
+                &status_view::Agreement::Waiting(Some(samples::hash("b2"))),
+                &rules
+            ),
             rules_view::HeaderState::Waiting
         );
         // A history that could not be read says nothing against a confirmed status.
         assert_eq!(
             rules_view::header_state(
-                status_view::Agreement::Confirmed,
+                &status_view::Agreement::Confirmed(signed),
                 &samples::rules_unavailable()
             ),
             rules_view::HeaderState::InForce
         );
         assert_eq!(
-            rules_view::header_state(status_view::Agreement::Unknown, &samples::rules_alarm()),
+            rules_view::header_state(&status_view::Agreement::Unknown, &samples::rules_alarm()),
             rules_view::HeaderState::Unknown(rules_view::Why::StatusUnconfirmed)
         );
+    }
+
+    /// The status checked version A. The owner then signed B with the command line and opened the
+    /// rules: the screen shows B, and no result of the status may be put on it.
+    #[cfg(feature = "snapshot")]
+    #[test]
+    fn a_status_for_another_version_does_not_put_in_force_on_the_signed_one() {
+        let rules = samples::rules_checked();
+        assert_ne!(rules.signed_hash, samples::hash("a0"));
+        let confirmed_a = status_view::Agreement::Confirmed(samples::hash("a0"));
+        assert_eq!(
+            rules_view::header_state(&confirmed_a, &rules),
+            rules_view::HeaderState::Unknown(rules_view::Why::SignedSinceStatus)
+        );
+        // The same with a history that could not be read.
+        assert_eq!(
+            rules_view::header_state(&confirmed_a, &samples::rules_unavailable()),
+            rules_view::HeaderState::Unknown(rules_view::Why::SignedSinceStatus)
+        );
+        // The status saw B waiting and the owner has signed B since: no strip, no "waiting".
+        let waiting_b = status_view::Agreement::Waiting(Some(rules.signed_hash.clone()));
+        assert!(!rules_view::waiting_for_acceptance(&waiting_b, &rules));
+        assert_eq!(
+            rules_view::header_state(&waiting_b, &rules),
+            rules_view::HeaderState::Unknown(rules_view::Why::SignedSinceStatus)
+        );
+        // A waiting version that is not the signed one is still offered.
+        let waiting_c = status_view::Agreement::Waiting(Some(samples::hash("c3")));
+        assert!(rules_view::waiting_for_acceptance(&waiting_c, &rules));
     }
 
     #[cfg(feature = "snapshot")]
     #[test]
     fn a_confirmed_status_does_not_hide_that_the_server_now_names_another_version() {
         let mut rules = samples::rules_checked();
+        let signed = rules.signed_hash.clone();
         if let open_pact_client::History::Checked { enforced, .. } = &mut rules.history {
             *enforced = samples::hash("99");
         }
         assert_eq!(
-            rules_view::header_state(status_view::Agreement::Confirmed, &rules),
+            rules_view::header_state(&status_view::Agreement::Confirmed(signed), &rules),
             rules_view::HeaderState::Unknown(rules_view::Why::ServerNamesAnother)
         );
     }
@@ -4234,7 +4276,7 @@ mod tests {
         let (view, cx) = rules_window(
             cx,
             samples::rules_checked(),
-            status_view::Agreement::Confirmed,
+            status_view::Agreement::Confirmed(samples::rules_checked().signed_hash),
         );
         let headers: std::collections::BTreeMap<String, gpui::FocusHandle> =
             view.read_with(cx, |view, _| {
@@ -4282,6 +4324,38 @@ mod tests {
                 systems.contains(&0)
             };
             assert_eq!(open, opens, "{key} on {name}");
+        }
+    }
+
+    /// A header of the page is a button for a screen reader, and it says whether its section is
+    /// open, as the accordion of GPUI Kit does.
+    #[cfg(feature = "snapshot")]
+    #[gpui::test]
+    fn the_rules_headers_expose_the_button_role_and_the_expanded_state(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::{Element as _, ParentElement as _};
+        let (view, cx) = rules_window(
+            cx,
+            samples::rules_checked(),
+            status_view::Agreement::Confirmed(samples::rules_checked().signed_hash),
+        );
+        // The test platform never turns the accessibility tree on, so the test reads what the
+        // header writes into its node, as the tree builder does.
+        for open in [true, false] {
+            let header = view.update_in(cx, |view, _, cx| {
+                view.disclosure_header(
+                    &"rules-version-test".into(),
+                    open,
+                    gpui::div().child("Version"),
+                    |_| {},
+                    cx,
+                )
+            });
+            assert_eq!(header.a11y_role(), Some(gpui::Role::Button));
+            let mut node = gpui::accesskit::Node::new(gpui::Role::Button);
+            header.write_a11y_info(&mut node);
+            assert_eq!(node.is_expanded(), Some(open));
         }
     }
 

@@ -388,7 +388,7 @@ fn check_label(check: &VersionCheck) -> &'static str {
             "published by the company; this device's agreement is not shown in the log"
         }
         VersionCheck::NotInLog => "the gateway's answer carries no log proof for this version",
-        VersionCheck::NotStored => "not in the company's history",
+        VersionCheck::NotStored => "not shown by the gateway",
         VersionCheck::Failed {
             reason: FailReason::Unreadable { .. },
         } => "check failed: the text cannot be read",

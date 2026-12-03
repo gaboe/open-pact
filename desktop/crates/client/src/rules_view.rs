@@ -132,19 +132,35 @@ pub(super) enum Why {
     StatusUnconfirmed,
     /// The status confirmed it, but the history names another version in force now.
     ServerNamesAnother,
+    /// The status checked another version than the one this device signs now: the owner signed
+    /// after the status was read.
+    SignedSinceStatus,
 }
 
-/// "In force" only when the last status confirmed the agreement, and the history, when it was read,
-/// does not name another version. Without that the header says the state is unknown, and why.
-pub(super) fn header_state(agreement: Agreement, rules: &CompanyRules) -> HeaderState {
+/// A new version waits only while the status saw a waiting version that this device has not
+/// signed since. A status that named no hash keeps the wait.
+pub(super) fn waiting_for_acceptance(agreement: &Agreement, rules: &CompanyRules) -> bool {
+    matches!(agreement, Agreement::Waiting(hash) if hash.as_ref() != Some(&rules.signed_hash))
+}
+
+/// "In force" only when the last status confirmed the version this screen shows, and the history,
+/// when it was read, does not name another version. Without that the header says the state is
+/// unknown, and why.
+pub(super) fn header_state(agreement: &Agreement, rules: &CompanyRules) -> HeaderState {
     match (agreement, &rules.history) {
-        (Agreement::Waiting, _) => HeaderState::Waiting,
-        (Agreement::Confirmed, History::Checked { enforced, .. })
+        (Agreement::Waiting(_), _) if waiting_for_acceptance(agreement, rules) => {
+            HeaderState::Waiting
+        }
+        (Agreement::Waiting(_), _) => HeaderState::Unknown(Why::SignedSinceStatus),
+        (Agreement::Confirmed(checked), _) if *checked != rules.signed_hash => {
+            HeaderState::Unknown(Why::SignedSinceStatus)
+        }
+        (Agreement::Confirmed(_), History::Checked { enforced, .. })
             if *enforced != rules.signed_hash =>
         {
             HeaderState::Unknown(Why::ServerNamesAnother)
         }
-        (Agreement::Confirmed, _) => HeaderState::InForce,
+        (Agreement::Confirmed(_), _) => HeaderState::InForce,
         (Agreement::Unknown, _) => HeaderState::Unknown(Why::StatusUnconfirmed),
     }
 }
@@ -246,7 +262,7 @@ impl AppView {
                 ),
             )
             .child(title(w.status.rules_title));
-        if self.agreement == Agreement::Waiting {
+        if waiting_for_acceptance(&self.agreement, rules) {
             page = page.child(self.waiting_banner(w, cx));
         }
         page.child(self.rules_header(w, rules))
@@ -268,7 +284,7 @@ impl AppView {
         };
         let host = runner::link::gateway_host(&rules.terms.gateway)
             .unwrap_or_else(|| w.link.unreadable_address.to_owned());
-        let (state, tone, why) = match header_state(self.agreement, rules) {
+        let (state, tone, why) = match header_state(&self.agreement, rules) {
             HeaderState::Waiting => (w.status.rules_state_waiting, Tone::Warn, None),
             HeaderState::InForce => (w.status.rules_state_in_force, Tone::Good, None),
             HeaderState::Unknown(Why::StatusUnconfirmed) => (
@@ -280,6 +296,11 @@ impl AppView {
                 w.status.rules_state_unknown,
                 Tone::Warn,
                 Some(w.status.rules_unknown_differs),
+            ),
+            HeaderState::Unknown(Why::SignedSinceStatus) => (
+                w.status.rules_state_unknown,
+                Tone::Warn,
+                Some(w.status.rules_unknown_signed_since),
             ),
         };
         card()
@@ -620,10 +641,32 @@ impl AppView {
         cx: &mut Context<Self>,
     ) -> Div {
         let key = SharedString::from(key);
-        let handle = self.rules_handle(&key, cx);
-        let header = div()
+        let header = self.disclosure_header(&key, open, title, toggle, cx);
+        column()
+            .gap_0()
+            .border_b_1()
+            .border_color(rgb(pal().rule_2))
+            .child(self.in_view(key.to_string(), header, cx))
+            .when(open, |item| item.child(body.px(px(4.)).pb(px(8.))))
+    }
+
+    /// The header of a section. For a screen reader it is a button that says whether its section is
+    /// open, as the accordion trigger of GPUI Kit does: without a role the focused header has no
+    /// node in the accessibility tree.
+    pub(super) fn disclosure_header(
+        &self,
+        key: &SharedString,
+        open: bool,
+        title: Div,
+        toggle: impl Fn(&mut AppView) + 'static,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let handle = self.rules_handle(key, cx);
+        div()
             .id(key.clone())
             .track_focus(&handle)
+            .role(Role::Button)
+            .aria_expanded(open)
             .flex()
             .items_center()
             .gap_2()
@@ -648,13 +691,7 @@ impl AppView {
                 .flex_none()
                 .text_color(rgb(pal().muted)),
             )
-            .child(title.flex_1().min_w_0());
-        column()
-            .gap_0()
-            .border_b_1()
-            .border_color(rgb(pal().rule_2))
-            .child(self.in_view(key.to_string(), header, cx))
-            .when(open, |item| item.child(body.px(px(4.)).pb(px(8.))))
+            .child(title.flex_1().min_w_0())
     }
 
     /// One version: the header that stays visible (name, date, state, check) and the content that

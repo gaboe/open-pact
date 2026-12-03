@@ -429,6 +429,7 @@ pub struct StatusWords {
     pub rules_state_unknown: &'static str,
     pub rules_unknown_status: &'static str,
     pub rules_unknown_differs: &'static str,
+    pub rules_unknown_signed_since: &'static str,
     /// The fixed note under the history when the log policy allows split views.
     pub rules_split_views: &'static str,
     /// Under a version that no older verified version could be compared with.
@@ -1013,6 +1014,7 @@ pub(crate) mod wording_checks {
             EN.status.rules_published,
             EN.status.rules_not_in_log,
             EN.status.rules_not_stored,
+            EN.status.rules_unknown_signed_since,
             EN.status.rules_failed_unreadable,
             EN.status.rules_failed_hash,
             EN.status.rules_in_force,
@@ -1199,6 +1201,10 @@ pub(crate) mod wording_checks {
             (EN.status.rules_published, CS.status.rules_published),
             (EN.status.rules_not_in_log, CS.status.rules_not_in_log),
             (EN.status.rules_not_stored, CS.status.rules_not_stored),
+            (
+                EN.status.rules_unknown_signed_since,
+                CS.status.rules_unknown_signed_since,
+            ),
             (
                 EN.status.rules_failed_unreadable,
                 CS.status.rules_failed_unreadable,

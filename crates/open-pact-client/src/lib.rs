@@ -2750,8 +2750,30 @@ async fn sync_checkpoint(
     sync_checkpoint_with(http, home, gateway, policy, true).await
 }
 
-/// `sync_checkpoint`, which with `store` false verifies the checkpoint and keeps nothing.
+/// `sync_checkpoint`, which with `store` false verifies the checkpoint and keeps nothing. It
+/// warns on stderr when the policy allows split views.
 async fn sync_checkpoint_with(
+    http: &reqwest::Client,
+    home: &Home,
+    gateway: &str,
+    policy: Option<&LogPolicy>,
+    store: bool,
+) -> Result<Result<Checkpoint, String>> {
+    let checked = sync_checkpoint_quiet(http, home, gateway, policy, store).await?;
+    if checked.is_ok() && rules::split_views_allowed(policy) {
+        eprintln!(
+            "\n!!! WARNING: SPLIT VIEWS ALLOWED !!!\n\
+             The signed manifest sets allow_split_views = true and lists no witnesses. The gateway \
+             could show this device another log history than other devices (a split view) and \
+             nothing here would notice.\n"
+        );
+    }
+    Ok(checked)
+}
+
+/// `sync_checkpoint_with` without the split-views warning, for a caller that says it in its own
+/// output: the rules history adds its note to the text it prints.
+async fn sync_checkpoint_quiet(
     http: &reqwest::Client,
     home: &Home,
     gateway: &str,
@@ -2769,19 +2791,10 @@ async fn sync_checkpoint_with(
     } else {
         verify_checkpoint_unstored(http, gateway, &pins.log, policy, prev.as_ref(), &text).await?
     };
-    let new = match checked {
-        Ok(new) => new,
-        Err(e) => return Ok(Err(e.alarm_text())),
-    };
-    if rules::split_views_allowed(policy) {
-        eprintln!(
-            "\n!!! WARNING: SPLIT VIEWS ALLOWED !!!\n\
-             The signed manifest sets allow_split_views = true and lists no witnesses. The gateway \
-             could show this device another log history than other devices (a split view) and \
-             nothing here would notice.\n"
-        );
-    }
-    Ok(Ok(new))
+    Ok(match checked {
+        Ok(new) => Ok(new),
+        Err(e) => Err(e.alarm_text()),
+    })
 }
 
 /// Verifies a checkpoint note from the gateway: the pinned log key, the manifest's witness policy,
@@ -5537,7 +5550,7 @@ async fn fetch_history(home: &Home, enrolment: &Enrolment, local: &Manifest) -> 
     let http = http_client()?;
     let policy = local.body().log.as_ref();
     let verified =
-        match sync_checkpoint_with(&http, home, &enrolment.gateway, policy, false).await? {
+        match sync_checkpoint_quiet(&http, home, &enrolment.gateway, policy, false).await? {
             Ok(checkpoint) => checkpoint,
             Err(changed) => return Ok(History::Alarm { reason: changed }),
         };

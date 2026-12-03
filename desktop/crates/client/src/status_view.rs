@@ -23,28 +23,30 @@ fn is_waiting_manifest(issue: &open_pact_client::status::Issue) -> bool {
         && !runner::status_text::is_local_manifest_unavailable(issue)
 }
 
-/// What the last status said about the company's rules.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// What the last status said about the company's rules, with the fingerprint of the version it
+/// checked. A rules screen compares that fingerprint with the version this device signs now.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) enum Agreement {
     /// The status did not confirm with the company's server which manifest it enforces: the
     /// call failed, or no status has been read.
     #[default]
     Unknown,
     /// The company's server enforces the manifest this device signed, confirmed by the status.
-    Confirmed,
-    /// A new manifest waits for the owner.
-    Waiting,
+    /// It holds the fingerprint of that manifest.
+    Confirmed(open_pact_core::ManifestHash),
+    /// A new manifest waits for the owner. It holds the fingerprint of the waiting manifest when
+    /// the status saw it.
+    Waiting(Option<open_pact_core::ManifestHash>),
 }
 
 pub(super) fn agreement_of(status: &Report) -> Agreement {
+    let manifest = status.manifest.as_ref();
     if review_pending(status) {
-        Agreement::Waiting
-    } else if status
-        .manifest
-        .as_ref()
-        .is_some_and(|manifest| manifest.enforced.as_ref() == Some(&manifest.signed))
+        Agreement::Waiting(manifest.and_then(|manifest| manifest.enforced.clone()))
+    } else if let Some(manifest) = manifest
+        && manifest.enforced.as_ref() == Some(&manifest.signed)
     {
-        Agreement::Confirmed
+        Agreement::Confirmed(manifest.signed.clone())
     } else {
         Agreement::Unknown
     }
@@ -926,7 +928,27 @@ mod tests {
             deadline: String::new(),
         });
         assert!(!review_pending(&report));
-        assert_ne!(super::agreement_of(&report), super::Agreement::Waiting);
+        assert!(!matches!(
+            super::agreement_of(&report),
+            super::Agreement::Waiting(_)
+        ));
+    }
+
+    #[test]
+    fn the_agreement_carries_the_hash_of_the_version_the_status_checked() {
+        let good = runner::samples::report_card_good();
+        let manifest = good.manifest.as_ref().expect("a manifest");
+        assert_eq!(
+            super::agreement_of(&good),
+            super::Agreement::Confirmed(manifest.signed.clone())
+        );
+        let waiting = runner::samples::report_card_waiting();
+        let manifest = waiting.manifest.as_ref().expect("a manifest");
+        assert_eq!(
+            super::agreement_of(&waiting),
+            super::Agreement::Waiting(manifest.enforced.clone())
+        );
+        assert!(manifest.enforced.is_some());
     }
 
     fn view(message: &str) -> IssueView {

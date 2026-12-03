@@ -1691,6 +1691,10 @@ fn shoot<V: Render + 'static>(
     }
     // A list that opened, or a panel that unfolded, finishes its motion before the picture.
     cx.advance_clock(Duration::from_millis(600));
+    // The motion of a list reads the wall clock, not the test clock, so the time has to pass for
+    // real. Without it the picture shows a list that is still see-through, with the text of the
+    // page behind it.
+    std::thread::sleep(Duration::from_millis(600));
     for _ in 0..3 {
         cx.run_until_parked();
         cx.update_window(handle.into(), |_, window, cx| {
