@@ -17,3 +17,14 @@ One annotated tag publishes the CLI, the gateway image, and both desktop apps fr
 5. A prerelease tag, such as `v0.3.2-rc.1`, publishes assets only. Skip step 4 for it. Set the prerelease version in both `Cargo.toml` files before you tag.
 
 When a hosted runner never acquires a macOS job, GitHub cancels it, and `rerun-no-runner.yml` reruns the failed jobs of a `desktop`, `control-contracts` or `client-release` run, up to attempt 3. It reruns only when that is the only failure. The rule is in `scripts/packaging/rerun_no_runner.py`.
+
+## Update a dependency younger than 7 days
+
+`.cargo/config.toml` sets `global-min-publish-age = "7 days"`, so cargo does not select a crate version that is younger than 7 days. Keep this rule. Cargo has no per-crate exception, so when a necessary update needs a younger version, update only that crate once:
+
+1. Use this procedure only when the crate version in the lock file is yanked or has a security advisory, and the fix is younger than 7 days. A routine update waits for the 7 days.
+2. Run the update in each workspace whose lock file has the crate: `CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE=allow cargo update -p <crate> --precise <version>`, in the repository root and in `desktop/`. Set the variable for this one command only; never put it in a config file, a script, or CI.
+3. Check that the lock file diff changes only that crate, and that `cargo metadata --format-version 1 --locked` and `cargo deny check` pass in each workspace without the variable. Cargo applies the rule only when it selects new versions, so the locked version builds without it.
+4. In the commit message, give the reason (the yank or the advisory) and the publish date of the new version.
+
+Do not add a `cargo deny` ignore for a yanked crate instead.
