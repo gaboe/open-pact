@@ -370,15 +370,20 @@ pub(crate) fn step_done(step: u8, detail: Option<Value>) {
 
 /// These steps do not run, for example because the device is enrolled already.
 pub(crate) fn steps_skipped(steps: &[u8]) {
+    for &step in steps {
+        step_skipped(step, None);
+    }
+}
+
+/// Step `step` does not run, and `detail` says what it would have told.
+pub(crate) fn step_skipped(step: u8, detail: Option<Value>) {
     with(|json| {
-        for &step in steps {
-            json.step_event(
-                step,
-                TITLES[usize::from(step) - 1],
-                StepState::Skipped,
-                None,
-            );
-        }
+        json.step_event(
+            step,
+            TITLES[usize::from(step) - 1],
+            StepState::Skipped,
+            detail,
+        );
     });
 }
 

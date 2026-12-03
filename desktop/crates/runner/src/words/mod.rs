@@ -683,8 +683,10 @@ pub struct ScreenWords {
 pub struct EngineWords {
     /// The arguments are the path and the version.
     pub tool_replaced: fn(&str, &str) -> String,
-    /// The argument is the path of the key file that a join on Windows made, because no TPM was usable.
-    pub device_key_file: fn(&str) -> String,
+    /// The status screen line for a device key that is a file on Windows. The arguments are the
+    /// path of the key file and why it is a file, when the join said: `no_usable_tpm`,
+    /// `software_key_asked` or `existing_file`.
+    pub device_key_file: fn(&str, Option<&str>) -> String,
     pub system_job_finished: &'static str,
     /// The verdicts of a status as (English, text). See `status_text::verdict_word`.
     pub verdicts: &'static [(&'static str, &'static str)],
@@ -1697,10 +1699,26 @@ pub(crate) mod wording_checks {
             (CS.engine.tool_replaced)("/x", "y"),
             "EngineWords::tool_replaced"
         );
+        for reason in [
+            None,
+            Some("no_usable_tpm"),
+            Some("software_key_asked"),
+            Some("existing_file"),
+        ] {
+            assert_ne!(
+                (EN.engine.device_key_file)("/x", reason),
+                (CS.engine.device_key_file)("/x", reason),
+                "EngineWords::device_key_file {reason:?}"
+            );
+        }
+        assert!(
+            (EN.engine.device_key_file)("/x", Some("no_usable_tpm"))
+                .contains((EN.engine.device_key_file)("/x", None).as_str()),
+            "the reason follows the line that names the file"
+        );
         assert_ne!(
-            (EN.engine.device_key_file)("/x"),
-            (CS.engine.device_key_file)("/x"),
-            "EngineWords::device_key_file"
+            (EN.engine.device_key_file)("/x", None),
+            (EN.engine.device_key_file)("/x", Some("no_usable_tpm")),
         );
         assert_ne!(
             (EN.engine.opened)("x", 2),

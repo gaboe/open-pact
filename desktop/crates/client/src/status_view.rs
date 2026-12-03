@@ -436,12 +436,30 @@ impl AppView {
             ));
         }
         let count = rows.len();
-        result =
-            result.child(div().flex().flex_col().px(px(18.)).py(px(4.)).children(
-                rows.into_iter().enumerate().map(|(index, (key, value))| {
-                    card_row(key, value, index + 1 == count, self.narrow)
-                }),
-            ));
+        // The device key is a file: the card says where, in plain info style, not as an error.
+        let key_line = self.key_file.as_ref().map(|path| {
+            (w.engine.device_key_file)(&path.display().to_string(), self.key_reason.as_deref())
+        });
+        result = result.child(div().flex().flex_col().px(px(18.)).py(px(4.)).children(
+            rows.into_iter().enumerate().map(|(index, (key, value))| {
+                card_row(
+                    key,
+                    value,
+                    index + 1 == count && key_line.is_none(),
+                    self.narrow,
+                )
+            }),
+        ));
+        if let Some(text) = key_line {
+            result = result.child(
+                div()
+                    .id("key-file")
+                    .debug_selector(|| "key-file".to_owned())
+                    .px(px(18.))
+                    .py(px(10.))
+                    .child(note(text)),
+            );
+        }
 
         // The footer: when the device was last checked, and the two buttons.
         let checked = last_check

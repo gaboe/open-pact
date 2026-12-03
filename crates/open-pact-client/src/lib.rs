@@ -3956,6 +3956,53 @@ fn wizard_enabled(no_wait: bool) -> bool {
     !no_wait && (json_out::active() || host::interactive())
 }
 
+/// The step 3 detail: what the join says about the device key, so an app shows the store and the
+/// path of a key file.
+fn key_detail(
+    mut detail: serde_json::Value,
+    store: Option<KeyStore>,
+    key_file: Option<&Path>,
+    reason: crate::device_key::KeyFileReason,
+) -> serde_json::Value {
+    detail["key_store"] = serde_json::json!(store);
+    detail["key_file"] = serde_json::json!(key_file);
+    detail["key_file_reason"] = serde_json::json!(key_file.map(|_| reason));
+    detail
+}
+
+fn key_file_line(path: &Path, reason: crate::device_key::KeyFileReason) -> String {
+    format!(
+        "  Device key   file: {}, {}.",
+        path.display(),
+        reason.words()
+    )
+}
+
+/// A join that finds its enrolment skips steps 1 to 3. It still says where the device key is: the
+/// key file of this home is the one it reuses.
+fn report_saved_key(home: &Home) {
+    let (detail, line) = saved_key(&home.0, cfg!(windows));
+    json_out::steps_skipped(&[1, 2]);
+    json_out::step_skipped(3, Some(detail));
+    if let Some(line) = line {
+        println!("{line}");
+    }
+}
+
+/// The step 3 detail and the CLI line for the key that `home` already holds. Only Windows names a
+/// key file.
+fn saved_key(home: &Path, windows: bool) -> (serde_json::Value, Option<String>) {
+    let key_file = DeviceKey::key_file(home).filter(|_| windows);
+    let reason = crate::device_key::KeyFileReason::ExistingFile;
+    let detail = key_detail(
+        serde_json::json!({}),
+        DeviceKey::existing_store(home),
+        key_file.as_deref(),
+        reason,
+    );
+    (detail, key_file.map(|path| key_file_line(&path, reason)))
+}
+
 async fn continue_saved_join(
     http: &reqwest::Client,
     home: &Home,
@@ -4016,7 +4063,7 @@ async fn resume_join(
         print_claim_log_status(home, None, Some("the log checkpoint did not verify"));
         return Ok(ExitCode::from(2));
     }
-    json_out::steps_skipped(&[1, 2, 3]);
+    report_saved_key(home);
     continue_saved_join(
         &http,
         home,
@@ -4102,8 +4149,8 @@ async fn print_join_plan(
     gateway: &str,
     os: Os,
     software_key: bool,
-    waits: bool,
-    finishes: bool,
+    tpm_open: bool,
+    no_wait: bool,
 ) -> Result<device_config::JoinApproval> {
     let current = device_config::DeviceConfig::load_or_migrate(home, false)?;
     let answers = interactive_answers();
@@ -4116,12 +4163,12 @@ async fn print_join_plan(
         os,
         elevated,
         software_key,
-        tpm_open: DeviceKey::tpm_provider_opens(),
+        tpm_open,
         auto_send: answers.auto_send,
         current: &current,
         stop: stop.clone(),
-        waits,
-        finishes,
+        waits: !no_wait,
+        finishes: wizard_enabled(no_wait),
     })?;
     println!("Joining does all of this:");
     for (at, action) in plan.iter().enumerate() {
@@ -4282,7 +4329,7 @@ async fn join(
     {
         match DeviceKey::load(&home.0) {
             Ok(device) if Pseudonym::of(&device.public_key()) == existing.device => {
-                json_out::steps_skipped(&[1, 2, 3]);
+                report_saved_key(home);
                 return continue_saved_join(
                     &http,
                     home,
@@ -4318,6 +4365,16 @@ async fn join(
         "  Read the whole manifest before you sign: {}\n",
         reading.0.display()
     );
+    // The device key store of the plan that the owner approves. The key of step 3 follows this
+    // value, so the owner never gets another store than the one in the list.
+    let tpm_open = DeviceKey::tpm_provider_opens();
+    let planned = DeviceKey::planned_store(
+        &home.0,
+        software_key,
+        os,
+        DeviceKey::process_is_elevated(),
+        tpm_open,
+    );
     let approval = if json_out::active() {
         let current = device_config::DeviceConfig::load_or_migrate(home, false)?;
         answered_join_approval(
@@ -4334,8 +4391,8 @@ async fn join(
             gateway,
             os,
             software_key,
-            !no_wait,
-            wizard_enabled(no_wait),
+            tpm_open,
+            no_wait,
         )
         .await?
     };
@@ -4352,7 +4409,15 @@ async fn join(
     );
     wizard_step(3, "Enrol this device");
     let owner = dev_key::load_or_create(&home.file("owner-dev.pem"))?;
-    let device = DeviceKey::load_or_create(&home.0, software_key)?;
+    // The key file names its own reason: an existing file, the flag, or no usable TPM.
+    let key_file_reason = if DeviceKey::existing_store(&home.0) == Some(KeyStore::File) {
+        crate::device_key::KeyFileReason::ExistingFile
+    } else if software_key {
+        crate::device_key::KeyFileReason::SoftwareKeyAsked
+    } else {
+        crate::device_key::KeyFileReason::NoUsableTpm
+    };
+    let device = DeviceKey::load_or_create_planned(&home.0, software_key, planned)?;
     let signed = SignedManifest {
         toml: published.toml.clone(),
         company: published.company,
@@ -4410,20 +4475,23 @@ async fn join(
     let client_home = std::path::absolute(&home.0).unwrap_or_else(|_| home.0.clone());
     println!("  Signed       {}  (the manifest above)", manifest.hash());
     println!("  Enrolled as  {}", enrolment.device);
+    let key_file = DeviceKey::key_file(&home.0).filter(|_| cfg!(windows));
     json_out::step_done(
         3,
-        Some(serde_json::json!({ "device": enrolment.device, "state": body["state"] })),
+        Some(key_detail(
+            serde_json::json!({ "device": enrolment.device, "state": body["state"] }),
+            Some(device.store()),
+            key_file.as_deref(),
+            key_file_reason,
+        )),
     );
     println!(
         "  Device key   {}, trust level {:?} (asserted by this client; without attestation the gateway counts it as L0)",
         device.describe(),
         device.trust_level()
     );
-    if let Some(path) = DeviceKey::key_file(&home.0).filter(|_| cfg!(windows)) {
-        println!(
-            "  Device key   file: {}, because no usable TPM was found.",
-            path.display()
-        );
+    if let Some(path) = &key_file {
+        println!("{}", key_file_line(path, key_file_reason));
     }
     if let Some(index) = body["log_index"].as_u64() {
         println!(
@@ -6543,6 +6611,28 @@ pub async fn catch_panic(future: impl Future<Output = Result<ExitCode>>) -> Resu
 mod tests {
     use super::*;
     use crate::device_config::DeviceConfig;
+
+    #[test]
+    fn a_resumed_join_names_the_key_file_it_reuses() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = DeviceKey::key_file_path(dir.path());
+        std::fs::write(&file, b"key").unwrap();
+        let (detail, line) = saved_key(dir.path(), true);
+        assert_eq!(detail["key_store"], "file");
+        assert_eq!(detail["key_file"], file.display().to_string());
+        assert_eq!(detail["key_file_reason"], "existing_file");
+        assert_eq!(
+            line.unwrap(),
+            format!(
+                "  Device key   file: {}, because this home already had this key file.",
+                file.display()
+            )
+        );
+        let (detail, line) = saved_key(dir.path(), false);
+        assert_eq!(detail["key_store"], "file");
+        assert!(detail["key_file"].is_null(), "only Windows names the file");
+        assert_eq!(line, None);
+    }
 
     #[test]
     fn the_check_hint_of_a_macos_screen_lock_follows_the_rule_version() {

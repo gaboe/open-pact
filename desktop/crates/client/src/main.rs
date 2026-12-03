@@ -375,7 +375,8 @@ enum Outcome {
     Status(Report),
     /// A schedule change: the status, and the executable that the user job records now.
     Scheduled(Report, Option<PathBuf>),
-    Joined(Report, Option<ClaimReport>, Option<PathBuf>),
+    /// The status, the first claim, and why the device key is a file when the join said so.
+    Joined(Report, Option<ClaimReport>, Option<String>),
     /// The join stopped before it sent anything: it needs an elevated process.
     NeedsElevation,
     /// The administrator copy of the app started.
@@ -770,6 +771,11 @@ struct AppView {
     /// The app's latest own reading of that length and when it was made. The status row shows it
     /// when it is newer than the last check result.
     policy_read_now: Option<(i32, time::OffsetDateTime)>,
+    /// The key file of the device key, when the key is a file on Windows. The status screen names
+    /// it for as long as it is the key.
+    key_file: Option<PathBuf>,
+    /// Why the key is a file, as the join said (`key_file_reason` of step 3), when this app ran it.
+    key_reason: Option<String>,
     /// The number of the latest reading that was started. Only the result of that reading is
     /// applied: any other result is stale.
     policy_started: u64,
@@ -913,6 +919,8 @@ impl AppView {
             policy_length: None,
             policy_started: 0,
             policy_read_now: None,
+            key_file: None,
+            key_reason: None,
             manifest: None,
             steps: Vec::new(),
             others: Vec::new(),
@@ -1108,6 +1116,7 @@ impl AppView {
         let bundled = self.bundled.clone();
         let installed = self.installed.clone();
         let log = engine.log.clone();
+        let steps_after = steps.clone();
         let on_step = move || {
             let steps = steps.clone();
             move |step: JoinStep| steps.lock().unwrap_or_else(|e| e.into_inner()).push(step)
@@ -1173,8 +1182,10 @@ impl AppView {
                         }
                     };
                     let status = status_of(&session).await?;
-                    let key_file = open_pact_client::device_key_file(session.home());
-                    Ok(Outcome::Joined(status, joined.claim, key_file))
+                    let reason = crate::key_reason_of(
+                        &steps_after.lock().unwrap_or_else(|e| e.into_inner()),
+                    );
+                    Ok(Outcome::Joined(status, joined.claim, reason))
                 },
             ),
             Operation::Restart(link) => {
@@ -1532,15 +1543,10 @@ impl AppView {
                 self.active = active;
                 self.show_status(status);
             }
-            Ok(Outcome::Joined(status, claim, key_file)) => {
-                // A join that made a key file on Windows says so once, in the Details for IT.
-                if let Some(path) = key_file.filter(|_| cfg!(windows)) {
-                    let place = self.engine.log.begin("Device key");
-                    let said = engine::Said::of(|w| {
-                        (w.engine.device_key_file)(&path.display().to_string())
-                    });
-                    self.engine.log.finish(place, Ok(said));
-                }
+            Ok(Outcome::Joined(status, claim, reason)) => {
+                // The status screen names the key file for as long as the device key is one. The
+                // join knows why, so the reason shows until the app closes.
+                self.key_reason = reason;
                 // A denied first claim is a result, not a failure: show which checks failed.
                 if let Some(claim) = claim {
                     self.all_controls |= !claim.accepted;
@@ -1878,6 +1884,10 @@ impl AppView {
             self.version_key = key;
         }
         self.version_wanted = true;
+        self.key_file = key_file_of(&self.installed, cfg!(windows));
+        if self.key_file.is_none() {
+            self.key_reason = None;
+        }
         self.manifest = held_manifest_of(&self.installed);
         self.agreement = status_view::agreement_of(&status);
         self.system_job = status.schedule.system_job;
@@ -2931,6 +2941,26 @@ fn held_manifest_of(installed: &Path) -> Option<Manifest> {
 
 /// The session of this device. A test never reaches the profile of the user or a real tool: its
 /// session lives in a folder of the temp directory beside a tool that does not exist.
+/// The key file that the device key is, on Windows. Another OS keeps a file only as a fallback that
+/// the owner did not choose, and the screen names none.
+fn key_file_of(installed: &Path, windows: bool) -> Option<PathBuf> {
+    if !windows {
+        return None;
+    }
+    let session = session_of(installed).ok()?;
+    open_pact_client::device_key_file(session.home())
+}
+
+/// Why the device key is a file: the `key_file_reason` of the step that enrols the device, whether
+/// that step ran or was skipped because the join resumed.
+fn key_reason_of(steps: &[JoinStep]) -> Option<String> {
+    steps
+        .iter()
+        .filter(|step| step.step == 3)
+        .find_map(|step| step.detail.as_ref()?.get("key_file_reason")?.as_str())
+        .map(str::to_owned)
+}
+
 fn session_of(installed: &Path) -> Result<Session, String> {
     #[cfg(test)]
     {
@@ -3317,7 +3347,7 @@ fn with_app_note(app: client::AppInstall) -> (UninstallPlan, Vec<RemovalNote>) {
 #[cfg(all(feature = "snapshot", target_os = "macos"))]
 fn snapshots(output: PathBuf) {
     use runner::samples;
-    let step = |step: u8, title: &str, state: StepState| JoinStep {
+    let step = |step: u8, title: &str, state: StepState| open_pact_client::JoinStep {
         step,
         title: title.into(),
         state,
@@ -3950,7 +3980,7 @@ mod tests {
     #[test]
     fn the_waiting_note_shows_only_while_the_last_wait_lasts() {
         use open_pact_client::{JoinStep, StepState, WAITING_FOR_JOB};
-        let wait = |state| JoinStep {
+        let wait = |state| open_pact_client::JoinStep {
             step: 0,
             title: WAITING_FOR_JOB.to_owned(),
             state,
@@ -5191,6 +5221,76 @@ mod tests {
                 "{key} opens the Company rules"
             );
         }
+    }
+
+    /// A device key that is a file on Windows is named on the status screen, in each language, and
+    /// stays named after a redraw. A key in the TPM leaves the card as it was.
+    #[cfg(feature = "snapshot")]
+    #[gpui::test]
+    fn the_status_names_the_key_file_while_the_device_key_is_one(cx: &mut gpui::TestAppContext) {
+        let path = PathBuf::from(r"C:\ProgramData\open-pact\device-key.pem");
+        let (view, cx) = check_window(cx, samples::report_card_good());
+        draw(cx);
+        assert!(
+            cx.debug_bounds("key-file").is_none(),
+            "no key file, no line"
+        );
+        view.update_in(cx, |view, _, cx| {
+            view.key_file = Some(path.clone());
+            view.key_reason = Some("no_usable_tpm".to_owned());
+            cx.notify();
+        });
+        draw(cx);
+        assert!(cx.debug_bounds("key-file").is_some());
+        draw(cx);
+        assert!(cx.debug_bounds("key-file").is_some(), "the line stays");
+        let shown = path.display().to_string();
+        assert_eq!(
+            (EN.engine.device_key_file)(&shown, Some("no_usable_tpm")),
+            format!(
+                "The device key is stored in the file {shown}. The reason: no usable TPM was found."
+            )
+        );
+        assert_eq!(
+            (CS.engine.device_key_file)(&shown, Some("no_usable_tpm")),
+            format!(
+                "Klíč počítače je uložený v souboru {shown}. Důvod: nebyl nalezen použitelný TPM."
+            )
+        );
+        assert_eq!(
+            (CS.engine.device_key_file)(&shown, None),
+            format!("Klíč počítače je uložený v souboru {shown}.")
+        );
+    }
+
+    #[test]
+    fn the_key_file_is_named_on_windows_only_and_the_reason_comes_from_step_three() {
+        assert_eq!(crate::key_file_of(&crate::test_tool(), false), None);
+        let step = |step: u8, detail: Option<serde_json::Value>| open_pact_client::JoinStep {
+            step,
+            title: String::new(),
+            state: open_pact_client::StepState::Done,
+            detail,
+        };
+        let steps = [
+            step(2, Some(serde_json::json!({ "key_file_reason": "other" }))),
+            step(
+                3,
+                Some(
+                    serde_json::json!({ "key_file": "k", "key_file_reason": "software_key_asked" }),
+                ),
+            ),
+        ];
+        assert_eq!(
+            crate::key_reason_of(&steps).as_deref(),
+            Some("software_key_asked")
+        );
+        let tpm = [step(
+            3,
+            Some(serde_json::json!({ "key_file_reason": null })),
+        )];
+        assert_eq!(crate::key_reason_of(&tpm), None);
+        assert_eq!(crate::key_reason_of(&[step(3, None)]), None);
     }
 
     /// A revoked device reads no more, but it can still open the rules that it holds.

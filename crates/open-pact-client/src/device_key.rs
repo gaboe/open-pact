@@ -44,6 +44,29 @@ impl KeyStore {
     }
 }
 
+/// Why a device key is a key file. The join says it, so the owner sees what to change.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KeyFileReason {
+    /// The owner asked for `--software-key`.
+    SoftwareKeyAsked,
+    /// The home held this key file before the join.
+    ExistingFile,
+    /// The TPM did not open or did not make the key.
+    NoUsableTpm,
+}
+
+impl KeyFileReason {
+    /// The English words of the CLI for the reason.
+    pub fn words(self) -> &'static str {
+        match self {
+            Self::SoftwareKeyAsked => "because you asked for --software-key",
+            Self::ExistingFile => "because this home already had this key file",
+            Self::NoUsableTpm => "because no usable TPM was found",
+        }
+    }
+}
+
 impl std::fmt::Display for KeyStore {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
@@ -128,6 +151,20 @@ pub(super) fn tpm_key_belongs_to(name: &str, home_path: &std::ffi::OsStr) -> boo
 #[cfg(any(windows, test))]
 fn windows_join_needs_elevation(elevated: bool, software_key: bool, has_key: bool) -> bool {
     !elevated && !software_key && !has_key
+}
+
+/// Whether a new device key on Windows asks the TPM. A key file that the approved plan names, or a
+/// home that holds a key file already, never does.
+#[cfg(any(windows, test))]
+fn tries_tpm(software: bool, planned: Option<KeyStore>, has_file: bool) -> bool {
+    !software && !has_file && planned != Some(KeyStore::File)
+}
+
+/// Whether a TPM that cannot make the key falls back to a key file. An approved TPM plan does not
+/// fall back: the join stops instead.
+#[cfg(any(windows, test))]
+fn tpm_failure_makes_file(planned: Option<KeyStore>) -> bool {
+    planned != Some(KeyStore::Tpm)
 }
 
 /// Whether `home` already holds a device key of any kind.
@@ -303,6 +340,23 @@ impl DeviceKey {
         }
     }
 
+    /// The store of this key.
+    pub fn store(&self) -> KeyStore {
+        match self {
+            Self::Software(_) => KeyStore::File,
+            #[cfg(windows)]
+            Self::Tpm(_) => KeyStore::Tpm,
+            #[cfg(target_os = "macos")]
+            Self::SecureEnclave(_) => KeyStore::SecureEnclave,
+        }
+    }
+
+    /// Where the key file of `home` is or would be.
+    #[cfg(test)]
+    pub(crate) fn key_file_path(home: &Path) -> std::path::PathBuf {
+        home.join(KeyStore::File.marker())
+    }
+
     /// The key file that `home` holds, when the device key is a file. The join and the app name it,
     /// so the owner sees where the key is.
     pub fn key_file(home: &Path) -> Option<std::path::PathBuf> {
@@ -311,7 +365,18 @@ impl DeviceKey {
     }
 
     /// Reuses the existing key. Tries platform hardware for a new key unless `software`.
+    #[cfg(test)]
     pub fn load_or_create(home: &Path, software: bool) -> Result<Self> {
+        Self::load_or_create_planned(home, software, None)
+    }
+
+    /// Reuses the key of `home`, or makes the new key that `planned` names (`None`: no plan, so the
+    /// first usable hardware). A planned TPM key never turns into a key file.
+    pub fn load_or_create_planned(
+        home: &Path,
+        software: bool,
+        planned: Option<KeyStore>,
+    ) -> Result<Self> {
         let _lock = key_lock(home)?;
         if home.join(TPM_FILE).exists() {
             if software {
@@ -332,15 +397,34 @@ impl DeviceKey {
         }
         let pem = home.join(SOFTWARE_FILE);
         #[cfg(windows)]
-        if !software && !pem.exists() {
+        if tries_tpm(software, planned, pem.exists()) {
             if windows_key::is_elevated()? {
-                if let Some(key) = hardware_result(windows_key::WindowsKey::create(home))? {
+                if tpm_failure_makes_file(planned) {
+                    if let Some(key) = hardware_result(windows_key::WindowsKey::create(home))? {
+                        return Ok(Self::Tpm(key));
+                    }
+                } else {
+                    let key = windows_key::WindowsKey::create(home).map_err(|error| {
+                        if error.is::<ProviderUnavailable>() {
+                            error.context(
+                                "the approved plan puts the device key in the TPM, and the TPM did not make it; nothing was registered, start join again",
+                            )
+                        } else {
+                            error
+                        }
+                    })?;
                     return Ok(Self::Tpm(key));
                 }
+            } else if planned == Some(KeyStore::Tpm) {
+                bail!(
+                    "the approved plan puts the device key in the TPM, which needs an elevated join; nothing was registered, start join again from an elevated PowerShell"
+                );
             } else {
                 eprintln!("TPM protection requires an elevated join; using a software device key.");
             }
         }
+        #[cfg(not(windows))]
+        let _ = planned;
         #[cfg(target_os = "macos")]
         if !software && !pem.exists() {
             match SecureEnclaveKey::create() {
@@ -797,6 +881,18 @@ mod tests {
             DeviceKey::planned_store(dir.path(), false, Os::Windows, true, true),
             Some(KeyStore::Tpm)
         );
+    }
+
+    #[test]
+    fn a_tpm_plan_never_falls_back_to_a_key_file_and_a_file_plan_never_asks_the_tpm() {
+        assert!(!tpm_failure_makes_file(Some(KeyStore::Tpm)));
+        assert!(tpm_failure_makes_file(Some(KeyStore::File)));
+        assert!(tpm_failure_makes_file(None));
+        assert!(tries_tpm(false, Some(KeyStore::Tpm), false));
+        assert!(tries_tpm(false, None, false));
+        assert!(!tries_tpm(false, Some(KeyStore::File), false));
+        assert!(!tries_tpm(false, None, true));
+        assert!(!tries_tpm(true, Some(KeyStore::Tpm), false));
     }
 
     #[test]

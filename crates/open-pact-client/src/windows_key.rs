@@ -6,7 +6,10 @@ use open_pact_core::{PublicKey, Signature};
 use sha2::{Digest, Sha256};
 use std::{os::windows::ffi::OsStrExt, path::Path, ptr};
 use windows_sys::Win32::{
-    Foundation::{CloseHandle, LocalFree, NTE_BAD_KEYSET, NTE_NOT_FOUND, NTE_PERM},
+    Foundation::{
+        CloseHandle, LocalFree, NTE_BAD_ALGID, NTE_BAD_KEYSET, NTE_NOT_FOUND, NTE_NOT_SUPPORTED,
+        NTE_PERM,
+    },
     Security::{
         Authorization::{
             ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
@@ -49,9 +52,36 @@ fn provider(name: &str) -> Result<Handle> {
     Ok(Handle(handle))
 }
 
-/// Whether the platform TPM provider opens. It opens the provider only: no key is read or made.
+/// Whether the platform TPM provider opens and makes an ECDSA P-256 key. The probe makes a key with
+/// a unique name and deletes it again, so no key stays. Any failure answers false, so the join
+/// makes a key file.
 pub(super) fn provider_opens() -> bool {
-    provider(PLATFORM).is_ok()
+    let Ok(provider) = provider(PLATFORM) else {
+        return false;
+    };
+    let name = format!("open-pact-probe-{}", uuid::Uuid::new_v4());
+    let mut raw = 0;
+    let created = unsafe {
+        NCryptCreatePersistedKey(
+            provider.0,
+            &mut raw,
+            BCRYPT_ECDSA_P256_ALGORITHM,
+            wide(&name).as_ptr(),
+            0,
+            FLAGS,
+        )
+    };
+    if created != 0 {
+        return false;
+    }
+    let key = Handle(raw);
+    let finalized = unsafe { NCryptFinalizeKey(key.0, NCRYPT_SILENT_FLAG) } == 0;
+    let deleted = unsafe { NCryptDeleteKey(key.0, NCRYPT_SILENT_FLAG) } == 0;
+    if deleted {
+        // NCryptDeleteKey freed the handle, so the destructor must not free it again.
+        std::mem::forget(key);
+    }
+    finalized && deleted
 }
 
 fn file_owner_sid(path: &Path) -> Result<String> {
@@ -235,7 +265,7 @@ impl WindowsKey {
         let home_name = std::fs::canonicalize(home)?;
         let id = super::tpm_key_name(home_name.as_os_str(), &uuid::Uuid::new_v4());
         let mut raw = 0;
-        check(unsafe {
+        let status = unsafe {
             NCryptCreatePersistedKey(
                 provider.0,
                 &mut raw,
@@ -244,8 +274,17 @@ impl WindowsKey {
                 0,
                 FLAGS,
             )
-        })
-        .context("create machine-scope CNG key")?;
+        };
+        // A TPM 1.2 has no ECDSA P-256 key: the provider opens, but it refuses the algorithm.
+        if status == NTE_NOT_SUPPORTED || status == NTE_BAD_ALGID {
+            return Err(
+                anyhow::Error::from(super::ProviderUnavailable).context(format!(
+                    "create machine-scope CNG key (status 0x{:08x})",
+                    status as u32
+                )),
+            );
+        }
+        check(status).context("create machine-scope CNG key")?;
         let key = Handle(raw);
         let mut marker_created = false;
         let result: Result<PublicKey> = (|| {

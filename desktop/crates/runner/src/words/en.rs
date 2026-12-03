@@ -725,8 +725,16 @@ pub const WORDS: Words = Words {
     },
     engine: EngineWords {
         tool_replaced: |path: &str, version: &str| format!("{path} is now {version}"),
-        device_key_file: |path: &str| {
-            format!("The device key is a file: {path}, because no usable TPM was found.")
+        device_key_file: |path: &str, reason: Option<&str>| {
+            let why = match reason {
+                Some("no_usable_tpm") => " The reason: no usable TPM was found.",
+                Some("software_key_asked") => {
+                    " The reason: you asked for a key file (--software-key)."
+                }
+                Some("existing_file") => " The reason: this computer already had this key file.",
+                _ => "",
+            };
+            format!("The device key is stored in the file {path}.{why}")
         },
         system_job_finished: "The administrator step finished. The main screen shows if the computer-wide task is working.",
         verdicts: &[("alarm", "serious problem")],

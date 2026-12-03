@@ -882,8 +882,16 @@ pub const WORDS: Words = Words {
     },
     engine: EngineWords {
         tool_replaced: |path: &str, version: &str| format!("{path} je nyní {version}"),
-        device_key_file: |path: &str| {
-            format!("Klíč počítače je uložený v souboru {path}, protože TPM není dostupný.")
+        device_key_file: |path: &str, reason: Option<&str>| {
+            let why = match reason {
+                Some("no_usable_tpm") => " Důvod: nebyl nalezen použitelný TPM.",
+                Some("software_key_asked") => {
+                    " Důvod: požádali jste o klíč v souboru (--software-key)."
+                }
+                Some("existing_file") => " Důvod: tento počítač už měl tento soubor s klíčem.",
+                _ => "",
+            };
+            format!("Klíč počítače je uložený v souboru {path}.{why}")
         },
         system_job_finished: "Krok správce skončil. Hlavní obrazovka ukáže, zda úloha pro celý počítač funguje.",
         verdicts: &[
