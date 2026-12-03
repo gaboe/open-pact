@@ -232,6 +232,8 @@ enum Operation {
         // The key store that the preview showed and the owner approved. The join makes its new key
         // there and probes nothing.
         Option<open_pact_client::KeyStore>,
+        // The plan showed no new key, because the home held one: the join stops when it is gone.
+        bool,
     ),
     /// Starts this app again through the UAC prompt, then quits this instance. The join link, when
     /// the join started from one, goes to the new process.
@@ -616,6 +618,8 @@ struct Unreadable {
     /// The error of a join that failed before the read. It is English text of the library.
     join_failure: Option<String>,
     state: Option<ReadState>,
+    /// Why the device key is a file, when the join got to step 3 before it failed.
+    key_reason: Option<String>,
 }
 
 impl Unreadable {
@@ -623,6 +627,7 @@ impl Unreadable {
         Self {
             join_failure: None,
             state: Some(ReadState::Read(reason)),
+            key_reason: None,
         }
     }
 
@@ -1144,60 +1149,62 @@ impl AppView {
                     preview_of(&session_of(&installed)?, &invitation).await
                 })
             }
-            Operation::Join(invitation, manifest_hash, approved, key_store) => engine.call(
-                if invitation.is_empty() {
-                    "Resume join"
-                } else {
-                    "Join"
-                },
-                Outcome::summary,
-                async move {
-                    let session = session_of(&installed)?;
-                    let choices = JoinChoices {
-                        software_key: false,
-                        no_wait: false,
-                        // The owner approved the list, with its job, when they signed. A list that
-                        // was approved on the Approve screen carries its own choice.
-                        // The app has no checkbox here: the raw choice is on. The approved list carries its own
-                        // sending line, and the client never reads `false` out of a manifest without [schedule].
-                        auto_send: true,
-                        // The join signs the manifest the owner read, or nothing.
-                        manifest_hash,
-                        // A join that holds no saved list asks for approval first. The command does
-                        // the list that was shown only while it is still that list.
-                        approved,
-                        // The store of the list the owner approved: the join keeps to it.
-                        key_store,
-                    };
-                    let cancel = std::future::pending::<()>();
-                    let joined = if invitation.is_empty() {
-                        session.resume_join(choices, cancel, on_step()).await
+            Operation::Join(invitation, manifest_hash, approved, key_store, key_reuse) => engine
+                .call(
+                    if invitation.is_empty() {
+                        "Resume join"
                     } else {
-                        session.join(&invitation, choices, cancel, on_step()).await
-                    };
-                    let joined = match joined {
-                        Ok(joined) => joined,
-                        Err(error) => {
-                            let failure = join_failure(&error, &invitation);
-                            if failure.is_ok() {
-                                return failure;
+                        "Join"
+                    },
+                    Outcome::summary,
+                    async move {
+                        let session = session_of(&installed)?;
+                        let choices = JoinChoices {
+                            software_key: false,
+                            no_wait: false,
+                            // The owner approved the list, with its job, when they signed. A list that
+                            // was approved on the Approve screen carries its own choice.
+                            // The app has no checkbox here: the raw choice is on. The approved list carries its own
+                            // sending line, and the client never reads `false` out of a manifest without [schedule].
+                            auto_send: true,
+                            // The join signs the manifest the owner read, or nothing.
+                            manifest_hash,
+                            // A join that holds no saved list asks for approval first. The command does
+                            // the list that was shown only while it is still that list.
+                            approved,
+                            // The store of the list the owner approved: the join keeps to it.
+                            key_store,
+                            key_reuse,
+                        };
+                        let cancel = std::future::pending::<()>();
+                        let joined = if invitation.is_empty() {
+                            session.resume_join(choices, cancel, on_step()).await
+                        } else {
+                            session.join(&invitation, choices, cancel, on_step()).await
+                        };
+                        let joined = match joined {
+                            Ok(joined) => joined,
+                            Err(error) => {
+                                let failure = join_failure(&error, &invitation);
+                                if failure.is_ok() {
+                                    return failure;
+                                }
+                                // The screen shows the saved state, not what the join hoped for. It
+                                // comes from one read, which also gives the reason when it is unknown.
+                                // The step 3 reason, when the join got that far, stays on the card.
+                                let reason = crate::key_reason_of(
+                                    &steps_after.lock().unwrap_or_else(|e| e.into_inner()),
+                                );
+                                return failed_join(failure, read_status(&session).await, reason);
                             }
-                            // The screen shows the saved state, not what the join hoped for. It
-                            // comes from one read, which also gives the reason when it is unknown.
-                            // The step 3 reason, when the join got that far, stays on the card.
-                            let reason = crate::key_reason_of(
-                                &steps_after.lock().unwrap_or_else(|e| e.into_inner()),
-                            );
-                            return failed_join(failure, read_status(&session).await, reason);
-                        }
-                    };
-                    let status = status_of(&session).await?;
-                    let reason = crate::key_reason_of(
-                        &steps_after.lock().unwrap_or_else(|e| e.into_inner()),
-                    );
-                    Ok(Outcome::Joined(status, joined.claim, reason))
-                },
-            ),
+                        };
+                        let status = status_of(&session).await?;
+                        let reason = crate::key_reason_of(
+                            &steps_after.lock().unwrap_or_else(|e| e.into_inner()),
+                        );
+                        Ok(Outcome::Joined(status, joined.claim, reason))
+                    },
+                ),
             Operation::Restart(link) => {
                 engine.call("Restart as administrator", Outcome::summary, async move {
                     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
@@ -1535,7 +1542,7 @@ impl AppView {
                 let warning = opened.warning.clone();
                 self.adopt(opened);
                 if resume.is_some() {
-                    self.run(Operation::Join(String::new(), None, None, None), cx);
+                    self.run(Operation::Join(String::new(), None, None, None, false), cx);
                     // Starting an operation clears the error; the warning of the open stays.
                     self.error = self.error.take().or(warning.map(Notice::Text));
                 }
@@ -1662,6 +1669,10 @@ impl AppView {
             }
             Ok(Outcome::ApprovalNeeded(approved)) => self.screen = Screen::Approve(approved),
             Ok(Outcome::Unreadable(unreadable)) => {
+                // A join that failed after step 3 has its key: the card keeps why it is a file.
+                if unreadable.key_reason.is_some() {
+                    self.key_reason = unreadable.key_reason.clone();
+                }
                 self.screen = Screen::Unreadable;
                 self.error = Some(Notice::Unreadable(unreadable));
             }
@@ -2494,7 +2505,13 @@ impl AppView {
                             "approve-rest",
                             w.setup.approve_run,
                             move |_, _| {
-                                Operation::Join(String::new(), None, Some(approved.clone()), None)
+                                Operation::Join(
+                                    String::new(),
+                                    None,
+                                    Some(approved.clone()),
+                                    None,
+                                    false,
+                                )
                             },
                             cx,
                         )),
@@ -2863,6 +2880,7 @@ fn join_operation(preview: &open_pact_client::JoinPreview, invitation: &str) -> 
         Some(preview.manifest_hash.clone()),
         None,
         preview.key_store(),
+        preview.key_reuse(),
     )
 }
 
@@ -2878,15 +2896,18 @@ fn failed_join(
         Ok(Outcome::Status(status)) => Outcome::JoinFailed(status, why, reason),
         Ok(Outcome::Unreadable(unreadable)) => Outcome::Unreadable(Unreadable {
             join_failure: Some(why),
+            key_reason: reason,
             ..unreadable
         }),
         Err(unread) => Outcome::Unreadable(Unreadable {
             join_failure: Some(why),
             state: Some(ReadState::Status(unread)),
+            key_reason: reason,
         }),
         Ok(_) => Outcome::Unreadable(Unreadable {
             join_failure: Some(why),
             state: None,
+            key_reason: reason,
         }),
     })
 }
@@ -4321,8 +4342,13 @@ mod tests {
         let unknown = Ok(Outcome::Unreadable(Unreadable::read(Reason::Failed(
             "denied".into(),
         ))));
-        match failed_join(Err("the gateway said no".into()), unknown, None) {
+        match failed_join(
+            Err("the gateway said no".into()),
+            unknown,
+            Some("no_usable_tpm".into()),
+        ) {
             Ok(Outcome::Unreadable(unreadable)) => {
+                assert_eq!(unreadable.key_reason.as_deref(), Some("no_usable_tpm"));
                 let text = unreadable.text(&EN);
                 assert!(text.contains("the gateway said no"), "{text}");
                 assert!(text.contains("denied"), "{text}");
@@ -4333,10 +4359,11 @@ mod tests {
         let lost = failed_join(
             Err("the gateway said no".into()),
             Err("no home".into()),
-            None,
+            Some("software_key_asked".into()),
         );
         match lost {
             Ok(Outcome::Unreadable(unreadable)) => {
+                assert_eq!(unreadable.key_reason.as_deref(), Some("software_key_asked"));
                 let text = unreadable.text(&EN);
                 assert!(text.contains("no home"), "{text}");
                 assert!(text.contains("the gateway said no"), "{text}");
@@ -5355,17 +5382,18 @@ mod tests {
             path: PathBuf::from("device-tpm.key"),
         }];
         match crate::join_operation(&preview, "opi1:fictional") {
-            crate::Operation::Join(invitation, Some(hash), None, store) => {
+            crate::Operation::Join(invitation, Some(hash), None, store, reuse) => {
                 assert_eq!(invitation, "opi1:fictional");
                 assert_eq!(hash, preview.manifest_hash);
                 assert_eq!(store, Some(open_pact_client::KeyStore::Tpm));
+                assert!(!reuse);
             }
             _ => panic!("the review starts a join of its invitation"),
         }
         preview.plan.clear();
         assert!(matches!(
             crate::join_operation(&preview, "opi1:fictional"),
-            crate::Operation::Join(_, _, _, None)
+            crate::Operation::Join(_, _, _, None, true)
         ));
     }
 

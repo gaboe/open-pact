@@ -194,6 +194,17 @@ pub(crate) mod seam {
     }
 }
 
+/// Whether a test made this home's TPM a fake that never makes a key.
+#[cfg(all(windows, test))]
+fn fake_tpm(home: &Path) -> bool {
+    seam::store_of(home).is_some()
+}
+
+#[cfg(all(windows, not(test)))]
+fn fake_tpm(_home: &Path) -> bool {
+    false
+}
+
 /// Whether `home` already holds a device key of any kind.
 #[cfg(any(windows, test))]
 fn holds_key(home: &Path) -> bool {
@@ -432,7 +443,14 @@ impl DeviceKey {
         }
         let pem = home.join(SOFTWARE_FILE);
         #[cfg(windows)]
-        if tries_tpm(software, planned, pem.exists()) {
+        if tries_tpm(software, planned, pem.exists()) && fake_tpm(home) {
+            // A test never touches a real TPM: the fake refuses the key.
+            if !tpm_failure_makes_file(planned) {
+                return Err(
+                    anyhow::anyhow!("the fictional TPM refused the key").context(TPM_PLAN_FAILED)
+                );
+            }
+        } else if tries_tpm(software, planned, pem.exists()) {
             if windows_key::is_elevated()? {
                 if tpm_failure_makes_file(planned) {
                     if let Some(key) = hardware_result(windows_key::WindowsKey::create(home))? {

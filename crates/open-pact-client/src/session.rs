@@ -8,7 +8,7 @@
 use std::future::Future;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Result, anyhow};
+use anyhow::{Result, anyhow, bail};
 
 use crate::device_key::DeviceKey;
 use crate::json_out::{self, Answers, Json};
@@ -43,6 +43,10 @@ pub struct JoinChoices {
     /// TPM and the TPM does not make the key, the join ends with an error and the owner starts it
     /// again. `None` plans the store when the join runs.
     pub key_store: Option<crate::KeyStore>,
+    /// The plan that the owner approved had no new key, because the home held one
+    /// ([`JoinPreview::key_reuse`]). The join ends with an error when that key is gone. It cannot
+    /// go with `key_store`.
+    pub key_reuse: bool,
 }
 
 /// The error of a call that its caller's cancel future ended.
@@ -175,13 +179,26 @@ impl Session {
             manifest_hash,
             approved,
             key_store,
+            key_reuse,
         } = choices;
+        // Two answers about one key that cannot both hold: no work starts.
+        if key_reuse && key_store.is_some() {
+            bail!(
+                "the join choices name a new key store and also reuse of the key: review the join again"
+            );
+        }
+        if software_key && key_store == Some(crate::KeyStore::Tpm) {
+            bail!(
+                "the join choices put the key in the TPM and also ask for a key file: review the join again"
+            );
+        }
         let answers = Answers {
             auto_send,
             manifest: manifest_hash,
             approved: approved.map_or(json_out::Approval::No, json_out::Approval::Shown),
             first_send: None,
             key_store,
+            key_reuse,
         };
         let json = Json::observed(answers, on_step);
         let options = JoinOptions {

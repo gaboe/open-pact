@@ -38,6 +38,8 @@ pub(crate) struct Answers {
     /// The device key store of the plan that the caller showed and the owner approved. The join
     /// makes a new key there and asks the TPM nothing.
     pub(crate) key_store: Option<crate::KeyStore>,
+    /// The caller showed a plan without a new key, because the home held one.
+    pub(crate) key_reuse: bool,
 }
 
 /// How a caller of a resumed join approved the steps that come after the enrolment.

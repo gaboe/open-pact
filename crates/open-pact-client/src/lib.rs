@@ -1580,17 +1580,25 @@ struct SetupContext {
     stop_error: Option<String>,
 }
 
+/// A path in the preview is text for the owner: a name that is not UTF-8 shows with replacement
+/// characters instead of failing the whole document.
+fn lossy_path<S: serde::Serializer>(path: &Path, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.serialize_str(&path.to_string_lossy())
+}
+
 /// One thing that joining does, in the order it does it. The owner reads the whole list and
 /// approves it once; nothing outside it happens.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
 pub enum JoinAction {
     SignManifest {
+        #[serde(serialize_with = "lossy_path")]
         owner_key: PathBuf,
         manifest_hash: ManifestHash,
     },
     CreateDeviceKey {
         store: KeyStore,
+        #[serde(serialize_with = "lossy_path")]
         path: PathBuf,
     },
     Enrol {
@@ -4393,6 +4401,16 @@ async fn join(
     // value, so the owner never gets another store than the one in the list.
     // A caller that showed the plan names the store it showed (an app, through `key_store`): the
     // join then asks the TPM nothing and plans nothing. Else the plan of this run is the one shown.
+    // The home lock is held here. Before any key is made or loaded, the key state of the home must
+    // still be the one that the approved plan showed.
+    if let Some(answers) = json_out::answers() {
+        let holds_key = DeviceKey::existing_store(&home.0).is_some();
+        if (answers.key_store.is_some() && holds_key) || (answers.key_reuse && !holds_key) {
+            bail!(
+                "the device key of this home changed after you reviewed the join, so the plan you approved no longer holds: nothing was registered, review the join again"
+            );
+        }
+    }
     let approved_store = json_out::answers()
         .and_then(|answers| answers.key_store)
         .filter(|_| DeviceKey::existing_store(&home.0).is_none());
@@ -5868,6 +5886,13 @@ pub struct JoinPreview {
 }
 
 impl JoinPreview {
+    /// Whether the plan shows no new device key, because the home holds one already. A join that
+    /// gets it in `JoinChoices::key_reuse` stops when that key is gone.
+    #[must_use]
+    pub fn key_reuse(&self) -> bool {
+        self.key_store().is_none()
+    }
+
     /// The store of the new device key that the plan shows, or `None` when the home holds a key
     /// already. A join that gets it in `JoinChoices::key_store` makes the key there.
     #[must_use]
@@ -16364,6 +16389,123 @@ grace = "1d"
             "no key file was made"
         );
         assert!(gateway.posts().is_empty(), "nothing was registered");
+    }
+
+    #[tokio::test]
+    async fn a_key_file_that_appears_after_a_tpm_review_stops_the_join_before_it_sends_anything() {
+        let (gateway, invitation) = witnessed_join_fixture().await;
+        let dir = tempfile::tempdir().unwrap();
+        let session = session_of(&Home(dir.path().to_path_buf()));
+        device_key::seam::set_store(dir.path(), KeyStore::Tpm);
+        let preview = session.join_preview(&invitation).await.unwrap();
+        assert_eq!(preview.key_store(), Some(KeyStore::Tpm));
+        // Another join leaves a key file before the owner confirms.
+        let file = DeviceKey::key_file_path(dir.path());
+        dev_key::load_or_create(&file).unwrap();
+        let before = std::fs::read(&file).unwrap();
+
+        let error = session
+            .join(
+                &invitation,
+                JoinChoices {
+                    no_wait: true,
+                    key_store: preview.key_store(),
+                    ..JoinChoices::default()
+                },
+                std::future::pending(),
+                |_| {},
+            )
+            .await
+            .unwrap_err();
+
+        let text = format!("{error:#}");
+        assert!(text.contains("review the join again"), "{text}");
+        assert!(gateway.posts().is_empty(), "no enrol request");
+        assert_eq!(
+            std::fs::read(&file).unwrap(),
+            before,
+            "the key file is untouched"
+        );
+        assert!(!dir.path().join("enrolment.json").exists());
+    }
+
+    #[tokio::test]
+    async fn a_key_that_is_gone_after_a_reuse_review_stops_the_join_before_it_makes_another() {
+        let (gateway, invitation) = witnessed_join_fixture().await;
+        let dir = tempfile::tempdir().unwrap();
+        let session = session_of(&Home(dir.path().to_path_buf()));
+        let file = DeviceKey::key_file_path(dir.path());
+        dev_key::load_or_create(&file).unwrap();
+        let preview = session.join_preview(&invitation).await.unwrap();
+        assert!(preview.key_reuse());
+        std::fs::remove_file(&file).unwrap();
+
+        let error = session
+            .join(
+                &invitation,
+                JoinChoices {
+                    no_wait: true,
+                    key_reuse: preview.key_reuse(),
+                    ..JoinChoices::default()
+                },
+                std::future::pending(),
+                |_| {},
+            )
+            .await
+            .unwrap_err();
+
+        let text = format!("{error:#}");
+        assert!(text.contains("review the join again"), "{text}");
+        assert!(gateway.posts().is_empty(), "no enrol request");
+        assert_eq!(DeviceKey::key_file(dir.path()), None, "no key was made");
+    }
+
+    #[tokio::test]
+    async fn contradicting_join_choices_end_with_an_error_before_any_work() {
+        let (gateway, invitation) = witnessed_join_fixture().await;
+        let dir = tempfile::tempdir().unwrap();
+        let session = session_of(&Home(dir.path().to_path_buf()));
+        for choices in [
+            JoinChoices {
+                software_key: true,
+                key_store: Some(KeyStore::Tpm),
+                ..JoinChoices::default()
+            },
+            JoinChoices {
+                key_reuse: true,
+                key_store: Some(KeyStore::File),
+                ..JoinChoices::default()
+            },
+        ] {
+            let error = session
+                .join(&invitation, choices, std::future::pending(), |_| {})
+                .await
+                .unwrap_err();
+            let text = format!("{error:#}");
+            assert!(text.contains("review the join again"), "{text}");
+        }
+        assert!(gateway.posts().is_empty(), "nothing was sent");
+        assert_eq!(DeviceKey::key_file(dir.path()), None, "no key was made");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_preview_path_that_is_not_utf8_serialises_with_replacement_characters() {
+        use std::os::unix::ffi::OsStrExt;
+        let path = PathBuf::from(std::ffi::OsStr::from_bytes(b"/home/\xff/device-dev.pem"));
+        let plan = vec![
+            JoinAction::SignManifest {
+                owner_key: path.clone(),
+                manifest_hash: ManifestHash::of(b"fictional"),
+            },
+            JoinAction::CreateDeviceKey {
+                store: KeyStore::File,
+                path,
+            },
+        ];
+        let json = serde_json::to_value(&plan).expect("the plan serialises");
+        assert_eq!(json[0]["owner_key"], "/home/\u{fffd}/device-dev.pem");
+        assert_eq!(json[1]["path"], "/home/\u{fffd}/device-dev.pem");
     }
 
     #[tokio::test]
