@@ -21,9 +21,11 @@
       <Directory Id="InstallFolder" Name="open-pact-client">
         <Component Id="Client" Bitness="always64">
           <File Id="ClientExe" Source="$(var.Exe)" Name="open-pact-client.exe" KeyPath="yes" />
-          <File Id="ClientJobExe" Source="$(var.Job)" Name="open-pact-client-job.exe" />
           <Environment Id="Path" Name="PATH" Value="[InstallFolder]" Part="last"
                        Action="set" System="yes" Permanent="no" />
+        </Component>
+        <Component Id="ClientJob" Guid="*" Bitness="always64">
+          <File Id="ClientJobExe" Source="$(var.Job)" Name="open-pact-client-job.exe" KeyPath="yes" />
         </Component>
         <Component Id="App" Bitness="always64">
           <File Id="AppExe" Source="$(var.App)" Name="open-pact.exe" KeyPath="yes">
@@ -51,6 +53,7 @@
     </InstallExecuteSequence>
     <Feature Id="Main">
       <ComponentRef Id="Client" />
+      <ComponentRef Id="ClientJob" />
       <ComponentRef Id="App" />
     </Feature>
   </Package>
