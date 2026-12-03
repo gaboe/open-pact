@@ -58,6 +58,7 @@ pub const WORDS: Words = Words {
                 "An older copy of open-pact is at {path}. Quit it and move it to the Trash. If you open it again, the automatic checks stop getting updates."
             )
         },
+        language_label: "Language",
         save_failed: |error: &str| format!("The app could not save your language choice: {error}"),
         load_failed: |error: &str| {
             format!("The app could not read your saved language choice: {error}")

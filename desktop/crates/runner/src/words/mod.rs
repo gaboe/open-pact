@@ -121,6 +121,8 @@ pub struct ChromeWords {
     pub exit_killed: &'static str,
     pub exit_signal: &'static str,
     pub not_started: &'static str,
+    /// The label of the language choice, beside the appearance choice.
+    pub language_label: &'static str,
     /// The label before the text of a failed operation.
     pub failed: &'static str,
     pub working: &'static str,

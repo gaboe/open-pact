@@ -3,7 +3,7 @@ use crate::text::{Tone, short_hash};
 use crate::theme::{self, Palette, activate, resolve};
 pub use crate::theme::{ThemeChoice, pal};
 use crate::update::{self, CheckError, Platform, UpdateState};
-use crate::words::{MenuWords, ThemeWords, Words};
+use crate::words::{MenuWords, Words};
 use gpui::{prelude::*, *};
 use gpui_component::{
     Disableable, Icon, Root, Sizable, Theme, ThemeMode,
@@ -1454,83 +1454,12 @@ pub fn toml_highlight_theme(
     std::sync::Arc::new(serde_json::from_value(json).expect("highlight theme from JSON"))
 }
 
-/// The three buttons of the theme choice: "Light", "Dark" and "System", the current one filled,
-/// as the language switch shows its choices. `pick` runs with the choice that the user picks.
-pub fn theme_choices(
-    current: ThemeChoice,
-    w: &ThemeWords,
-    pick: impl Fn(ThemeChoice, &mut Window, &mut App) + 'static,
-) -> Div {
-    let pick = Rc::new(pick);
-    let choice = |value: ThemeChoice, id: &'static str, label: &'static str| {
-        let pick = pick.clone();
-        let button = Button::new(id).label(label).small();
-        let button = if value == current {
-            button.primary()
-        } else {
-            button.ghost()
-        };
-        button.on_click(move |_, window, cx| pick(value, window, cx))
-    };
-    div()
-        .flex()
-        .flex_wrap()
-        .items_center()
-        .gap_1()
-        .child(choice(ThemeChoice::Light, "theme-light", w.light))
-        .child(choice(ThemeChoice::Dark, "theme-dark", w.dark))
-        .child(choice(ThemeChoice::System, "theme-system", w.system))
-}
-
-/// The theme choice with its label, for the top right of a screen beside the language switch.
-pub fn theme_switch(
-    current: ThemeChoice,
-    w: &ThemeWords,
-    pick: impl Fn(ThemeChoice, &mut Window, &mut App) + 'static,
-) -> Div {
-    div()
-        .flex()
-        .flex_wrap()
-        .items_center()
-        .gap_2()
-        .child(
-            div()
-                .text_size(px(13.))
-                .text_color(rgb(pal().muted))
-                .child(w.label),
-        )
-        .child(theme_choices(current, w, pick))
-}
-
 /// Both apps hold no background work (the scheduled job is a separate OS task), so closing the
 /// last window ends the app. On macOS GPUI would otherwise keep it running with no window, and
 /// the Dock icon would not bring one back.
 pub const QUIT_MODE: QuitMode = QuitMode::LastWindowClosed;
 
 actions!(open_pact, [Quit, CloseWindow, Minimize, CheckForUpdates]);
-
-/// The language switch at the top right of a screen: "CS" and "EN", with the current one filled.
-/// `pick` runs with the language that the user picks.
-pub fn language_switch(current: Lang, pick: impl Fn(Lang, &mut Window, &mut App) + 'static) -> Div {
-    let pick = Rc::new(pick);
-    let choice = |lang: Lang, label: &'static str| {
-        let pick = pick.clone();
-        let button = Button::new(label).label(label).small();
-        let button = if lang == current {
-            button.primary()
-        } else {
-            button.ghost()
-        };
-        button.on_click(move |_, window, cx| pick(lang, window, cx))
-    };
-    div()
-        .flex()
-        .justify_end()
-        .items_center()
-        .gap_1()
-        .child(choice(Lang::Cs, "CS"))
-        .child(choice(Lang::En, "EN"))
-}
 
 /// Cmd+W, Cmd+M and Cmd+Q, with the actions that they run.
 fn window_keys(cx: &mut App) {

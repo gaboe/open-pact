@@ -1,4 +1,6 @@
 pub mod admin;
+#[cfg(feature = "desktop")]
+pub mod choice;
 pub mod client;
 #[cfg(feature = "desktop")]
 pub mod desktop;

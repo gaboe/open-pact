@@ -56,6 +56,7 @@ pub const WORDS: Words = Words {
                 "Starší kopie open-pact je v {path}. Ukončete ji a přesuňte ji do Koše. Když ji znovu otevřete, automatické kontroly přestanou dostávat aktualizace."
             )
         },
+        language_label: "Jazyk",
         save_failed: |error: &str| format!("Aplikace nemohla uložit volbu jazyka: {error}"),
         load_failed: |error: &str| {
             format!("Aplikace nemohla načíst uloženou volbu jazyka: {error}")

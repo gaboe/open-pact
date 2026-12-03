@@ -239,6 +239,8 @@ struct AppView {
     results: ResultsView,
     /// Light, Dark or System, as the user chose it.
     theme: ThemeChoice,
+    /// The appearance drop-down at the foot of the menu.
+    theme_choice: Entity<runner::choice::Choice<ThemeChoice>>,
 }
 
 impl AppView {
@@ -346,6 +348,21 @@ impl AppView {
             error: None,
             theme_error: None,
             theme_saves: Default::default(),
+            theme_choice: {
+                let entity = cx.entity();
+                cx.new(|cx| {
+                    runner::choice::Choice::new(
+                        ThemeChoice::ALL.to_vec(),
+                        px(150.),
+                        move |choice, _, cx| {
+                            entity.update(cx, |view, cx| view.set_theme(choice, cx))
+                        },
+                        window,
+                        cx,
+                    )
+                    .stacked()
+                })
+            },
             sidebar_scroll: ScrollHandle::new(),
             sidebar_zones: Default::default(),
             status: None,
@@ -1236,16 +1253,26 @@ impl Render for AppView {
                     .gap_1p5()
                     .px(px(6.))
                     .pb_3()
-                    .child(label(words::ADMIN.theme.label))
                     .child({
-                        let entity = cx.entity();
+                        let (theme, w) = (self.theme, &words::ADMIN);
+                        self.theme_choice.update(cx, |choice, cx| {
+                            choice.show(
+                                w.theme.label,
+                                vec![
+                                    w.theme.light.into(),
+                                    w.theme.dark.into(),
+                                    w.theme.system.into(),
+                                ],
+                                theme,
+                                window,
+                                cx,
+                            )
+                        });
                         runner::desktop::in_view(
                             &self.sidebar_zones,
                             &self.sidebar_scroll,
                             "theme-choice",
-                            theme_choices(self.theme, &words::ADMIN.theme, move |choice, _, cx| {
-                                entity.update(cx, |view, cx| view.set_theme(choice, cx));
-                            }),
+                            self.theme_choice.clone(),
                             cx,
                         )
                     })

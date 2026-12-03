@@ -830,6 +830,9 @@ struct AppView {
     /// the list.
     open_systems: std::collections::BTreeSet<usize>,
     open_versions: std::collections::BTreeSet<usize>,
+    /// The drop-downs of the language and of the appearance, at the top right of every screen.
+    language_choice: Entity<runner::choice::Choice<Lang>>,
+    theme_choice: Entity<runner::choice::Choice<ThemeChoice>>,
 }
 
 impl AppView {
@@ -905,6 +908,32 @@ impl AppView {
             review_waiting: false,
             open_systems: Default::default(),
             open_versions: Default::default(),
+            language_choice: {
+                let entity = cx.entity();
+                cx.new(|cx| {
+                    runner::choice::Choice::new(
+                        vec![Lang::Cs, Lang::En],
+                        px(112.),
+                        move |lang, _, cx| {
+                            entity.update(cx, |view, cx| view.set_language(lang, cx))
+                        },
+                        window,
+                        cx,
+                    )
+                })
+            },
+            theme_choice: {
+                let entity = cx.entity();
+                cx.new(|cx| {
+                    runner::choice::Choice::new(
+                        ThemeChoice::ALL.to_vec(),
+                        px(124.),
+                        move |theme, _, cx| entity.update(cx, |view, cx| view.set_theme(theme, cx)),
+                        window,
+                        cx,
+                    )
+                })
+            },
         }
     }
 
@@ -2813,14 +2842,30 @@ impl Render for AppView {
         let content = self.content(cx);
         // The status button took the flag if it was drawn; on another screen it lapses.
         self.refocus_check = false;
-        let entity = cx.entity();
-        let language = language_switch(self.lang, {
-            let entity = entity.clone();
-            move |lang, _, cx| entity.update(cx, |view, cx| view.set_language(lang, cx))
+        let (lang, theme) = (self.lang, self.theme);
+        self.language_choice.update(cx, |choice, cx| {
+            choice.show(
+                w.chrome.language_label,
+                vec!["Čeština".into(), "English".into()],
+                lang,
+                window,
+                cx,
+            )
         });
-        let appearance = theme_switch(self.theme, &w.theme, move |theme, _, cx| {
-            entity.update(cx, |view, cx| view.set_theme(theme, cx));
+        self.theme_choice.update(cx, |choice, cx| {
+            choice.show(
+                w.theme.label,
+                vec![
+                    w.theme.light.into(),
+                    w.theme.dark.into(),
+                    w.theme.system.into(),
+                ],
+                theme,
+                window,
+                cx,
+            )
         });
+        let (language, appearance) = (self.language_choice.clone(), self.theme_choice.clone());
         // A save error sits beside the switches, in the fixed header, so it is in view on every page.
         let save_errors = div()
             .id("save-errors")
@@ -3263,6 +3308,22 @@ fn snapshots(output: PathBuf) {
             Screen::Status(Arc::new(samples::report_card_waiting())),
         ),
         (
+            "client-s-language-open",
+            Screen::Status(Arc::new(samples::report_card_good())),
+        ),
+        (
+            "client-s-language-open-cs",
+            Screen::Status(Arc::new(samples::report_card_good())),
+        ),
+        (
+            "client-s-theme-open",
+            Screen::Status(Arc::new(samples::report_card_good())),
+        ),
+        (
+            "client-s-theme-open-cs",
+            Screen::Status(Arc::new(samples::report_card_good())),
+        ),
+        (
             "client-r-rules-unavailable",
             Screen::Rules(Arc::new(samples::rules_unavailable())),
         ),
@@ -3406,6 +3467,7 @@ fn snapshots(output: PathBuf) {
         let (width, height) = match name {
             _ if name.starts_with("client-r-rules") && name.contains("-420") => (420., 2600.),
             _ if name.starts_with("client-r-rules") => (520., 2000.),
+            _ if name.starts_with("client-s-") => (520., 560.),
             _ if name.contains("-420") => (420., 1500.),
             _ if name.contains("-460") => (460., 1100.),
             "client-9-actions" | "client-9-actions-cs" | "client-a-vpn-only" => (1100., 980.),
@@ -3594,6 +3656,16 @@ fn snapshots(output: PathBuf) {
                     if let Screen::Rules(rules) = &app.screen {
                         let rules = rules.clone();
                         app.reset_rules_view(&rules);
+                    }
+                    if name.starts_with("client-s-language-open") {
+                        let choice = app.language_choice.clone();
+                        *opener.borrow_mut() =
+                            Some(Box::new(move |window, cx| runner::choice::Choice::open(&choice, window, cx)));
+                    }
+                    if name.starts_with("client-s-theme-open") {
+                        let choice = app.theme_choice.clone();
+                        *opener.borrow_mut() =
+                            Some(Box::new(move |window, cx| runner::choice::Choice::open(&choice, window, cx)));
                     }
                     app
                 })
