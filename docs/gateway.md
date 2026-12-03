@@ -118,11 +118,11 @@ The text form of `devices list` prints one line per device. A device whose stand
 `status --json` reads the manifest the same way `serve` does. The active database version takes precedence. Without one, the gateway reads `MANIFEST_PATH`, or the example manifest when that variable is unset. Status also reports `AUTO_APPROVE`:
 
 ```json
-{"version": "0.6.0", "manifest_hash": "sha256:…", "manifest_source": "database", "manifest_version": 3, "auto_approve": false,
+{"version": "<version>", "manifest_hash": "sha256:…", "manifest_source": "database", "manifest_version": 3, "auto_approve": false,
  "devices": {"pending": 1, "approved": 12, "revoked": 0}, "company_key_fingerprint": "sha256:…", "entra": null}
 ```
 
-`manifest_source` is `database`, `file` for `MANIFEST_PATH`, or `builtin` for the image's example manifest. `manifest_version` is the active database version, or `null` for either file source. `devices` counts distinct pseudonyms per state. `entra` is `null` when the Microsoft Entra ID sign-in is off. When it is on, it holds `join_url` (the gateway address with `/join`), `tenant_id`, `client_id`, `auto_approve` and `client_secret`, which is always `"set"`: the secret itself is never printed. Without `--json`, `status` prints the same facts as text, with one more line that reads `entra off` or `entra on: tenant …`.
+`manifest_source` is `database`, `file` for `MANIFEST_PATH`, or `builtin` for the image's example manifest. `manifest_version` is the active database version, or `null` for either file source. `devices` counts distinct pseudonyms per state. `entra` is `null` when the Microsoft Entra ID sign-in is off. When it is on, it holds `join_url` (the gateway address with `/join`), `tenant_id`, `client_id`, `auto_approve` (the `ENTRA_AUTO_APPROVE` setting alone), `approves_devices` (`true` when `AUTO_APPROVE` or `ENTRA_AUTO_APPROVE` is `true`, so the gateway approves a device that joins through Entra) and `client_secret`, which is always `"set"`: the secret itself is never printed. A `PUBLIC_URL` with a user name or a password is refused, so `join_url` never holds one. Without `--json`, `status` prints the same facts as one more line: `entra off`, or `entra on: tenant <tenant_id>, auto approve <auto_approve>, join <join_url>`.
 
 ## Let people join with Microsoft Entra ID
 

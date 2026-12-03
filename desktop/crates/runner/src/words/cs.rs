@@ -21,7 +21,7 @@ pub const WORDS: Words = Words {
             format!("Firemní přihlášení: zapnuto · tenant {tenant}… · {approval}")
         },
         off: "Firemní přihlášení: vypnuto",
-        unknown: "Firemní přihlášení: neznámé (brána je starší než 0.10.1)",
+        unknown: "Firemní přihlášení: stav neznámý (brána ho nehlásí)",
         copy_join_link: "Kopírovat odkaz pro připojení",
     },
     menu: MenuWords {

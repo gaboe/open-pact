@@ -2542,6 +2542,48 @@ async fn log_entries(
     Ok(())
 }
 
+/// The Entra sign-in that `status` reports, read through `get`: None when it is off. A refused or
+/// half-set sign-in is an error, as it is for `serve`.
+fn sign_in_status(get: impl Fn(&str) -> Option<String>) -> anyhow::Result<Option<entra::Summary>> {
+    let auto_approve = parse_flag("AUTO_APPROVE", get("AUTO_APPROVE").as_deref())?;
+    Ok(entra::Entra::from_lookup(&get)?.map(|sign_in| sign_in.summary(auto_approve)))
+}
+
+/// What `status` prints, with its settings read through `get`: the `status` command passes the
+/// process environment.
+async fn status_command(
+    db: &PgPool,
+    kek: &SealingKey,
+    manifest: &Manifest,
+    json: bool,
+    get: impl Fn(&str) -> Option<String>,
+    out: &mut impl std::io::Write,
+) -> anyhow::Result<()> {
+    let entra = sign_in_status(&get)?;
+    let auto_approve = parse_flag("AUTO_APPROVE", get("AUTO_APPROVE").as_deref())?;
+    let document = status(db, kek, manifest, auto_approve, entra).await?;
+    if json {
+        writeln!(out, "{}", serde_json::to_string_pretty(&document)?)?;
+    } else {
+        writeln!(
+            out,
+            "version {}\nmanifest {}\ncompany key {}\nauto approve {}\ndevices: {} pending, {} approved, {} revoked\n{}",
+            document.version,
+            document.manifest_hash,
+            document.company_key_fingerprint,
+            document.auto_approve,
+            document.devices.pending,
+            document.devices.approved,
+            document.devices.revoked,
+            document
+                .entra
+                .as_ref()
+                .map_or_else(|| "entra off".to_owned(), |sign_in| sign_in.line())
+        )?;
+    }
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     use std::io::Write;
@@ -2661,34 +2703,15 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
         Command::Status { json } => {
             let active = manifests::active(&db).await?;
             let manifest = select_manifest(active.as_ref(), &manifest_path())?.2;
-            let entra = entra::Entra::from_env()?.map(|sign_in| sign_in.summary());
-            let document = status(
+            status_command(
                 &db,
                 &SealingKey::kek_from_env()?,
                 &manifest,
-                env_flag("AUTO_APPROVE")?,
-                entra,
+                json,
+                |name| std::env::var(name).ok(),
+                &mut std::io::stdout(),
             )
-            .await?;
-            if json {
-                println!("{}", serde_json::to_string_pretty(&document)?);
-            } else {
-                println!(
-                    "version {}\nmanifest {}\ncompany key {}\nauto approve {}\ndevices: {} pending, {} approved, {} revoked\n{}",
-                    document.version,
-                    document.manifest_hash,
-                    document.company_key_fingerprint,
-                    document.auto_approve,
-                    document.devices.pending,
-                    document.devices.approved,
-                    document.devices.revoked,
-                    document
-                        .entra
-                        .as_ref()
-                        .map_or_else(|| "entra off".to_owned(), |sign_in| sign_in.line())
-                );
-            }
-            Ok(())
+            .await
         }
         Command::Log {
             command: LogCommand::Entries { from, limit },
@@ -8424,6 +8447,114 @@ grace = "1d"
         assert!(!printed["error"].as_str().unwrap().is_empty());
         assert_eq!(printed.as_object().unwrap().len(), 1);
     }
+    const SIGN_IN_TENANT: &str = "11111111-2222-4333-8444-555555555555";
+    const SIGN_IN_CLIENT: &str = "66666666-7777-4888-8999-aaaaaaaaaaaa";
+    const SIGN_IN: [(&str, &str); 4] = [
+        ("ENTRA_TENANT_ID", SIGN_IN_TENANT),
+        ("ENTRA_CLIENT_ID", SIGN_IN_CLIENT),
+        ("ENTRA_CLIENT_SECRET", "fictional-client-secret"),
+        ("PUBLIC_URL", "https://pact.example.com"),
+    ];
+
+    /// Settings as the process environment would read them.
+    fn settings(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
+        let owned: Vec<(String, String)> = pairs
+            .iter()
+            .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+            .collect();
+        move |name| {
+            owned
+                .iter()
+                .find(|(key, _)| key.as_str() == name)
+                .map(|(_, value)| value.clone())
+        }
+    }
+
+    #[test]
+    fn the_status_sign_in_is_off_on_or_refused_by_its_settings() {
+        assert!(sign_in_status(settings(&[])).unwrap().is_none());
+        let on = sign_in_status(settings(&SIGN_IN)).unwrap().unwrap();
+        assert_eq!(
+            on.line(),
+            format!(
+                "entra on: tenant {SIGN_IN_TENANT}, auto approve false, join https://pact.example.com/join"
+            )
+        );
+        let mut all = SIGN_IN.to_vec();
+        all.push(("AUTO_APPROVE", "true"));
+        let approved =
+            serde_json::to_value(sign_in_status(settings(&all)).unwrap().unwrap()).unwrap();
+        assert_eq!(approved["auto_approve"], false);
+        assert_eq!(approved["approves_devices"], true);
+        let half = [("ENTRA_TENANT_ID", SIGN_IN_TENANT)];
+        let Err(error) = sign_in_status(settings(&half)) else {
+            panic!("a half set sign-in is refused");
+        };
+        let text = format!("{error:#}");
+        assert!(text.contains("ENTRA_CLIENT_SECRET"), "{text}");
+        assert!(!text.contains(SIGN_IN_TENANT), "{text}");
+    }
+
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL"]
+    async fn status_command_prints_the_sign_in_and_refuses_a_half_set_one() {
+        let db = testdb::fresh().await;
+        let kek = SealingKey::new(&TEST_KEK);
+        let manifest = Manifest::parse(DEMO.as_bytes()).unwrap();
+
+        let mut as_json = Vec::new();
+        status_command(&db, &kek, &manifest, true, settings(&SIGN_IN), &mut as_json)
+            .await
+            .unwrap();
+        let document: Value = serde_json::from_slice(&as_json).unwrap();
+        assert_eq!(
+            document["entra"]["join_url"],
+            "https://pact.example.com/join"
+        );
+        assert_eq!(document["entra"]["client_secret"], "set");
+        assert_eq!(document["entra"]["approves_devices"], false);
+        assert!(
+            !String::from_utf8(as_json)
+                .unwrap()
+                .contains("fictional-client-secret")
+        );
+
+        let mut as_text = Vec::new();
+        status_command(
+            &db,
+            &kek,
+            &manifest,
+            false,
+            settings(&SIGN_IN),
+            &mut as_text,
+        )
+        .await
+        .unwrap();
+        let text = String::from_utf8(as_text).unwrap();
+        assert!(
+            text.contains(&format!(
+                "entra on: tenant {SIGN_IN_TENANT}, auto approve false, join https://pact.example.com/join"
+            )),
+            "{text}"
+        );
+        assert!(!text.contains("fictional-client-secret"), "{text}");
+
+        let mut off = Vec::new();
+        status_command(&db, &kek, &manifest, true, settings(&[]), &mut off)
+            .await
+            .unwrap();
+        let off: Value = serde_json::from_slice(&off).unwrap();
+        assert!(off["entra"].is_null());
+
+        let half = [("ENTRA_TENANT_ID", SIGN_IN_TENANT)];
+        let error = status_command(&db, &kek, &manifest, true, settings(&half), &mut Vec::new())
+            .await
+            .expect_err("a half set sign-in is refused");
+        let printed = json!({ "error": format!("{error:#}") }).to_string();
+        assert!(printed.contains("ENTRA_CLIENT_SECRET"), "{printed}");
+        assert!(!printed.contains(SIGN_IN_TENANT), "{printed}");
+    }
+
     /// What a gateway pod of an earlier version stores for one claim of an enrolled device: the
     /// statements of `origin/main` (`grace::save` and `devices::record_claim`), which know neither
     /// `grace_ends_at` nor `control_omissions`, in one transaction that holds the registration lock

@@ -216,13 +216,13 @@ impl AppView {
             runner::admin::EntraSignIn::On {
                 join_url,
                 tenant_id,
-                auto_approve,
+                approves_devices,
                 ..
             } => {
                 let short: String = tenant_id.chars().take(8).collect();
                 let join_url = join_url.clone();
                 let copy = self.handle("copy-join-link", false, cx);
-                row.child(note((w.on)(&short, *auto_approve))).child(
+                row.child(note((w.on)(&short, *approves_devices))).child(
                     div().track_focus(&copy).child(
                         Button::new("copy-join-link")
                             .label(w.copy_join_link)

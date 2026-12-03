@@ -58,8 +58,8 @@ pub struct Words {
 
 /// The company sign-in line of the administrator app's Devices screen.
 pub struct EntraWords {
-    /// The first argument is the first 8 characters of the tenant ID; the second is whether devices
-    /// are approved automatically.
+    /// The first argument is the first 8 characters of the tenant ID; the second is whether the
+    /// gateway approves devices that join through Entra.
     pub on: fn(&str, bool) -> String,
     pub off: &'static str,
     /// The gateway is older than the field that reports the sign-in.

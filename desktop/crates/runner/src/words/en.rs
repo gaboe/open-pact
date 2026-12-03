@@ -21,7 +21,7 @@ pub const WORDS: Words = Words {
             format!("Company sign-in: on · tenant {tenant}… · {approval}")
         },
         off: "Company sign-in: off",
-        unknown: "Company sign-in: unknown (gateway older than 0.10.1)",
+        unknown: "Company sign-in: unknown (gateway does not report it)",
         copy_join_link: "Copy join link",
     },
     menu: MenuWords {

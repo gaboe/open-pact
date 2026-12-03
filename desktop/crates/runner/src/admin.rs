@@ -245,13 +245,19 @@ pub struct Gateway {
     pub manifest_source: Option<String>,
     #[serde(default)]
     pub manifest_version: Option<u64>,
-    /// The Microsoft Entra ID sign-in. A key that status does not print reads as `Unknown`.
-    #[serde(default, deserialize_with = "entra_sign_in")]
+    /// The Microsoft Entra ID sign-in. A key that status does not print reads as `Unknown`, and
+    /// `Unknown` is not written back, so a serialized gateway holds the key only when status printed it.
+    #[serde(
+        default,
+        deserialize_with = "entra_sign_in",
+        serialize_with = "serialize_entra_sign_in",
+        skip_serializing_if = "EntraSignIn::is_unknown"
+    )]
     pub entra: EntraSignIn,
 }
 
 /// The Microsoft Entra ID sign-in of the gateway, as `status --json` reports it.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum EntraSignIn {
     /// The key is missing: the gateway is older than the field.
     #[default]
@@ -262,16 +268,53 @@ pub enum EntraSignIn {
         join_url: String,
         tenant_id: String,
         client_id: String,
+        /// The Entra setting alone.
         auto_approve: bool,
+        /// Whether the gateway approves a device that joins through Entra.
+        approves_devices: bool,
     },
 }
 
-#[derive(Deserialize)]
+impl EntraSignIn {
+    fn is_unknown(&self) -> bool {
+        matches!(self, EntraSignIn::Unknown)
+    }
+}
+
+/// The object of a sign-in that is on. Its `client_secret` is not read.
+#[derive(Serialize, Deserialize)]
 struct EntraOn {
     join_url: String,
     tenant_id: String,
     client_id: String,
     auto_approve: bool,
+    approves_devices: bool,
+}
+
+/// Writes a sign-in as `status --json` prints it: `null` when off, the object when on.
+fn serialize_entra_sign_in<S>(value: &EntraSignIn, serializer: S) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    match value {
+        EntraSignIn::On {
+            join_url,
+            tenant_id,
+            client_id,
+            auto_approve,
+            approves_devices,
+        } => serde::Serialize::serialize(
+            &EntraOn {
+                join_url: join_url.clone(),
+                tenant_id: tenant_id.clone(),
+                client_id: client_id.clone(),
+                auto_approve: *auto_approve,
+                approves_devices: *approves_devices,
+            },
+            serializer,
+        ),
+        EntraSignIn::Off | EntraSignIn::Unknown => serializer.serialize_none(),
+    }
 }
 
 /// Reads a key that is present: `null` is `Off`, an object is `On`. The secret field is not read.
@@ -286,6 +329,7 @@ where
             tenant_id: on.tenant_id,
             client_id: on.client_id,
             auto_approve: on.auto_approve,
+            approves_devices: on.approves_devices,
         },
     })
 }

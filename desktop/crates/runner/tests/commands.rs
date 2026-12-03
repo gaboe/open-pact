@@ -78,7 +78,7 @@ fn a_gateway_status_with_the_sign_in_off_reads_as_off() {
 #[test]
 fn a_gateway_status_with_the_sign_in_on_reads_its_fields_and_no_secret() {
     let text = gateway_status(
-        r#","entra":{"join_url":"https://pact.example.com/join","tenant_id":"00000000-0000-4000-8000-000000000001","client_id":"00000000-0000-4000-8000-000000000002","auto_approve":true,"client_secret":"set"}"#,
+        r#","entra":{"join_url":"https://pact.example.com/join","tenant_id":"00000000-0000-4000-8000-000000000001","client_id":"00000000-0000-4000-8000-000000000002","auto_approve":true,"approves_devices":true,"client_secret":"set"}"#,
     );
     let gateway: runner::admin::Gateway = serde_json::from_str(&text).unwrap();
     assert_eq!(
@@ -88,7 +88,53 @@ fn a_gateway_status_with_the_sign_in_on_reads_its_fields_and_no_secret() {
             tenant_id: "00000000-0000-4000-8000-000000000001".into(),
             client_id: "00000000-0000-4000-8000-000000000002".into(),
             auto_approve: true,
+            approves_devices: true,
         }
+    );
+}
+
+#[test]
+fn the_three_sign_in_states_round_trip_through_a_gateway() {
+    let on = r#","entra":{"join_url":"https://pact.example.com/join","tenant_id":"00000000-0000-4000-8000-000000000001","client_id":"00000000-0000-4000-8000-000000000002","auto_approve":false,"approves_devices":true,"client_secret":"set"}"#;
+    for entra in ["", r#","entra":null"#, on] {
+        let gateway: runner::admin::Gateway = serde_json::from_str(&gateway_status(entra)).unwrap();
+        let written = serde_json::to_value(&gateway).unwrap();
+        let again: runner::admin::Gateway = serde_json::from_value(written.clone()).unwrap();
+        assert_eq!(again.entra, gateway.entra, "{written}");
+        assert_eq!(
+            written.get("entra").cloned(),
+            match gateway.entra {
+                runner::admin::EntraSignIn::Unknown => None,
+                runner::admin::EntraSignIn::Off => Some(serde_json::Value::Null),
+                runner::admin::EntraSignIn::On { .. } => Some(serde_json::json!({
+                    "join_url": "https://pact.example.com/join",
+                    "tenant_id": "00000000-0000-4000-8000-000000000001",
+                    "client_id": "00000000-0000-4000-8000-000000000002",
+                    "auto_approve": false,
+                    "approves_devices": true,
+                })),
+            },
+            "{written}"
+        );
+    }
+}
+
+#[test]
+fn the_devices_line_says_who_approves_the_devices() {
+    let on = |approves| (runner::words::EN.entra.on)("00000000-fictional", approves);
+    assert!(
+        on(true).ends_with("devices approved automatically"),
+        "{}",
+        on(true)
+    );
+    assert!(
+        on(false).ends_with("devices wait for approval"),
+        "{}",
+        on(false)
+    );
+    assert_eq!(
+        runner::words::EN.entra.unknown,
+        "Company sign-in: unknown (gateway does not report it)"
     );
 }
 

@@ -68,7 +68,10 @@ pub struct Summary {
     join_url: String,
     tenant_id: String,
     client_id: String,
+    /// The Entra setting alone.
     auto_approve: bool,
+    /// Whether the gateway approves a device that joins through Entra: `AUTO_APPROVE` or the Entra setting.
+    approves_devices: bool,
     client_secret: &'static str,
 }
 
@@ -266,9 +269,9 @@ fn base_url(name: &str, value: &str) -> anyhow::Result<reqwest::Url> {
     let mut url = reqwest::Url::parse(value)
         .ok()
         .filter(|url| matches!(url.scheme(), "https" | "http") && url.host_str().is_some())
-        .ok_or_else(|| anyhow::anyhow!("{name} must be an http(s) URL, got {value:?}"))?;
+        .ok_or_else(|| anyhow::anyhow!("{name} must be an http(s) URL with a host"))?;
     if url.query().is_some() || url.fragment().is_some() {
-        anyhow::bail!("{name} must have no query and no fragment, got {value:?}");
+        anyhow::bail!("{name} must have no query and no fragment");
     }
     // Every trailing slash goes, as before: the paths are pushed segment by segment, and a
     // trailing empty segment would stay in front of them.
@@ -295,7 +298,7 @@ fn number(get: &impl Fn(&str) -> Option<String>, name: &str, default: u64) -> an
         Some(text) => text
             .trim()
             .parse()
-            .map_err(|_| anyhow::anyhow!("{name} must be a whole number, got {text:?}")),
+            .map_err(|_| anyhow::anyhow!("{name} must be a whole number")),
     }
 }
 
@@ -315,7 +318,8 @@ impl Entra {
             value("ENTRA_CLIENT_SECRET"),
         );
         let auto_approve =
-            crate::parse_flag("ENTRA_AUTO_APPROVE", get("ENTRA_AUTO_APPROVE").as_deref())?;
+            crate::parse_flag("ENTRA_AUTO_APPROVE", get("ENTRA_AUTO_APPROVE").as_deref())
+                .map_err(|_| anyhow::anyhow!("ENTRA_AUTO_APPROVE must be true or false"))?;
         let (Some(tenant), Some(client_id), Some(client_secret)) =
             (tenant, client_id, client_secret)
         else {
@@ -339,14 +343,12 @@ impl Entra {
         let tenant = tenant.trim().to_ascii_lowercase();
         if !is_guid(&tenant) {
             anyhow::bail!(
-                "ENTRA_TENANT_ID must be the Directory (tenant) ID, a GUID, not a domain name: {tenant:?}"
+                "ENTRA_TENANT_ID must be the Directory (tenant) ID, a GUID, not a domain name"
             );
         }
         let client_id = client_id.trim().to_ascii_lowercase();
         if !is_guid(&client_id) {
-            anyhow::bail!(
-                "ENTRA_CLIENT_ID must be the Application (client) ID, a GUID: {client_id:?}"
-            );
+            anyhow::bail!("ENTRA_CLIENT_ID must be the Application (client) ID, a GUID");
         }
         let public_url = value("PUBLIC_URL").ok_or_else(|| {
             anyhow::anyhow!(
@@ -354,16 +356,21 @@ impl Entra {
             )
         })?;
         let public_url = base_url("PUBLIC_URL", public_url.trim())?;
+        if !public_url.username().is_empty() || public_url.password().is_some() {
+            anyhow::bail!(
+                "PUBLIC_URL must have no user name and no password: the address goes into the join link"
+            );
+        }
         if public_url.path() != "/" {
             anyhow::bail!(
-                "PUBLIC_URL must have no path when the Entra sign-in is on: the routes sit at the root, got {public_url}"
+                "PUBLIC_URL must have no path when the Entra sign-in is on: the routes sit at the root"
             );
         }
         let authority = value("ENTRA_AUTHORITY").unwrap_or_else(|| DEFAULT_AUTHORITY.to_owned());
         let authority = base_url("ENTRA_AUTHORITY", authority.trim())?;
         if authority.scheme() != "https" && !is_loopback(&authority) {
             anyhow::bail!(
-                "ENTRA_AUTHORITY must be an https URL (http only for a loopback address): the client secret goes there, got {authority}"
+                "ENTRA_AUTHORITY must be an https URL (http only for a loopback address): the client secret goes there"
             );
         }
         let join_max = number(&get, "ENTRA_JOIN_MAX_PER_WINDOW", 1000)?;
@@ -408,13 +415,16 @@ impl Entra {
         )
     }
 
-    /// What `status` reports about the sign-in. The client secret never leaves this module.
-    pub fn summary(&self) -> Summary {
+    /// What `status` reports about the sign-in. `auto_approve_all` is the `AUTO_APPROVE` setting of the
+    /// gateway, which also approves a device that joins through Entra. The client secret never leaves
+    /// this module.
+    pub fn summary(&self, auto_approve_all: bool) -> Summary {
         Summary {
             join_url: format!("{}/join", self.public_base()),
             tenant_id: self.tenant.clone(),
             client_id: self.client_id.clone(),
             auto_approve: self.auto_approve,
+            approves_devices: auto_approve_all || self.auto_approve,
             client_secret: "set",
         }
     }
@@ -1245,7 +1255,7 @@ mod tests {
     #[test]
     fn the_status_summary_names_the_sign_in_and_never_the_secret() {
         let entra = Entra::from_lookup(lookup(&CONFIG)).unwrap().unwrap();
-        let value = serde_json::to_value(entra.summary()).unwrap();
+        let value = serde_json::to_value(entra.summary(false)).unwrap();
         assert_eq!(
             value,
             serde_json::json!({
@@ -1253,10 +1263,44 @@ mod tests {
                 "tenant_id": TENANT,
                 "client_id": CLIENT_ID,
                 "auto_approve": false,
+                "approves_devices": false,
                 "client_secret": "set",
             })
         );
         assert!(!value.to_string().contains("fictional-client-secret"));
+        let approved = serde_json::to_value(entra.summary(true)).unwrap();
+        assert_eq!(approved["auto_approve"], false);
+        assert_eq!(approved["approves_devices"], true);
+    }
+
+    #[test]
+    fn a_refusal_names_the_setting_and_never_its_value() {
+        let cases = [
+            ("ENTRA_TENANT_ID", "fictional-tenant.example.com"),
+            ("ENTRA_CLIENT_ID", "fictional-client-value"),
+            ("ENTRA_AUTO_APPROVE", "fictional-flag-value"),
+            ("ENTRA_JOIN_MAX_PER_WINDOW", "fictional-number-value"),
+            ("ENTRA_AUTHORITY", "http://fictional-authority.example.com"),
+            (
+                "PUBLIC_URL",
+                "https://fictional-user:fictional-password@pact.example.com",
+            ),
+            ("PUBLIC_URL", "https://pact.example.com/fictional-path"),
+            ("PUBLIC_URL", "https://pact.example.com/?fictional-query=1"),
+            ("PUBLIC_URL", "pact.fictional-host"),
+        ];
+        for (name, value) in cases {
+            let mut pairs = CONFIG.to_vec();
+            pairs.retain(|(key, _)| *key != name);
+            pairs.push((name, value));
+            let error = Entra::from_lookup(lookup(&pairs))
+                .err()
+                .unwrap_or_else(|| panic!("{name}={value} is refused"));
+            let text = format!("{error:#}");
+            assert!(text.contains(name), "{text}");
+            assert!(!text.contains(value), "{text}");
+            assert!(!text.contains("fictional-password"), "{text}");
+        }
     }
 
     #[test]
