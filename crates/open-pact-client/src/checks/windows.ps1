@@ -171,6 +171,17 @@ RunSection {
         Emit 'antimalware_detection_epoch' 'unknown'
     }
 }
+# Event 104 of the System log is also written when another log is cleared. The name of the cleared
+# log is in the event data (UserData/LogFileCleared/Channel), not in the System header, whose
+# Channel is the log that holds the event. Anything else gives ''.
+function ClearedLogName([string]$xml) {
+    $doc = [xml]$xml
+    $provider = $doc.SelectSingleNode("/*[local-name()='Event']/*[local-name()='System']/*[local-name()='Provider']")
+    if ($null -eq $provider -or $provider.GetAttribute('Name') -ne 'Microsoft-Windows-Eventlog') { return '' }
+    $node = $doc.SelectSingleNode("/*[local-name()='Event']/*[local-name()='UserData']/*[local-name()='LogFileCleared']/*[local-name()='Channel']")
+    if ($null -eq $node) { return '' }
+    return ([string]$node.InnerText) -replace '[^A-Za-z0-9 _-]', ''
+}
 function EventDate($log, $xpath, $newest) {
     $query = [Diagnostics.Eventing.Reader.EventLogQuery]::new($log, [Diagnostics.Eventing.Reader.PathType]::LogName, $xpath)
     $query.ReverseDirection = $newest
@@ -221,6 +232,15 @@ RunSection {
         } catch { }
     }
     Emit 'os_install_epoch' $install
+    # log_cleared@1 keeps its read: the newest record of each log, as before.
+    try {
+        if (-not $admin) { throw 'Privilege required' }
+        $securityClear = EventDate 'Security' '*[System[EventID=1102]]' $true
+        $clears = @($securityClear; EventDate 'System' '*[System[EventID=104]]' $true) | Where-Object { $null -ne $_ }
+        if (@($clears).Count -eq 0) { Emit 'log_cleared' 'null' }
+        else { Emit 'log_cleared' (($clears | Sort-Object -Descending | Select-Object -First 1).ToUniversalTime().ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", [Globalization.CultureInfo]::InvariantCulture)) }
+    } catch { Emit 'log_cleared' 'unknown' }
+    # log_clear_events feeds log_oldest_record_days@3 only.
     try {
         if (-not $admin) { throw 'Privilege required' }
         # Entries: 1102:<epoch> for the newest Security clear, 104:<epoch>:<Channel> for every System
@@ -233,9 +253,7 @@ RunSection {
         try {
             while ($null -ne ($event = $reader.ReadEvent())) {
                 try {
-                    $channel = ''
-                    $node = ([xml]$event.ToXml()).SelectSingleNode("//*[local-name()='Channel']")
-                    if ($null -ne $node) { $channel = ([string]$node.InnerText) -replace '[^A-Za-z0-9 _-]', '' }
+                    $channel = ClearedLogName $event.ToXml()
                     $entries += ('104:' + (EventEpoch $event.TimeCreated) + ':' + $channel)
                 } finally { $event.Dispose() }
             }

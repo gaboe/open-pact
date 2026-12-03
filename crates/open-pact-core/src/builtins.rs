@@ -1,7 +1,7 @@
 //! The built-in check catalog: which `builtin:<id>@<version>` checks exist and what each one means.
 //! A client runs the checks; this module owns the list, so every app reads it from one place.
 
-use crate::manifest::{Control, Manifest};
+use crate::manifest::{Control, Manifest, Os};
 
 /// The builtins a client can run, by control id and version. A manifest control runs only if its
 /// `check` is exactly `builtin:<id>@<version>` from this table or from `LATER_VERSIONS`.
@@ -364,23 +364,39 @@ pub fn builtin_about(check: &str) -> Option<&'static str> {
         .map(|(_, _, about)| *about)
 }
 
-/// The strings, other than a number, that a builtin version can report and a manifest can then
-/// require, as (id, version, strings). A builtin that has no row here is not checked: a
-/// requirement of a string or a minimum with listed values is accepted for it as before. Manifests
-/// name `n/a` for the OS where a version gives no number, so every row keeps it.
-const REPORTED_TEXT: &[(&str, u32, &[&str])] = &[
-    ("log_oldest_record_days", 1, &["n/a"]),
-    ("log_oldest_record_days", 2, &["n/a"]),
-    ("log_oldest_record_days", 3, &["n/a", "since_install"]),
+/// The strings, other than a number, that the adapter of an OS reports for a builtin version, and
+/// a manifest can then require, as (id, version, OS, strings). A builtin that has no row here is
+/// not checked: a requirement of a string or a minimum with listed values is accepted for it as
+/// before. An OS that never reports `n/a` for a version has an empty list.
+const REPORTED_TEXT: &[(&str, u32, Os, &[&str])] = &[
+    ("log_oldest_record_days", 1, Os::Macos, &["n/a"]),
+    ("log_oldest_record_days", 1, Os::Windows, &[]),
+    ("log_oldest_record_days", 1, Os::Linux, &[]),
+    ("log_oldest_record_days", 2, Os::Macos, &[]),
+    ("log_oldest_record_days", 2, Os::Windows, &[]),
+    ("log_oldest_record_days", 2, Os::Linux, &[]),
+    ("log_oldest_record_days", 3, Os::Macos, &[]),
+    ("log_oldest_record_days", 3, Os::Windows, &["since_install"]),
+    ("log_oldest_record_days", 3, Os::Linux, &[]),
 ];
 
-/// The strings that the builtin named by `check`, such as `builtin:log_oldest_record_days@3`, can
-/// report and a requirement can accept. `None` when the builtin is not listed.
-pub fn reported_text(check: &str) -> Option<&'static [&'static str]> {
+/// The strings that the adapter of `os` can report for the builtin named by `check`, such as
+/// `builtin:log_oldest_record_days@3`, and a requirement can accept. `None` when the builtin is
+/// not listed.
+pub fn reported_text(check: &str, os: Os) -> Option<&'static [&'static str]> {
     REPORTED_TEXT
         .iter()
-        .find(|(id, version, _)| check == format!("builtin:{id}@{version}"))
-        .map(|(_, _, text)| *text)
+        .find(|(id, version, row_os, _)| {
+            *row_os == os && check == format!("builtin:{id}@{version}")
+        })
+        .map(|(_, _, _, text)| *text)
+}
+
+/// Whether the builtin named by `check` reports a number or a text beside it, so its output must
+/// be an integer range. `@3` of `log_oldest_record_days` picks `since_install` or a number by the
+/// integer output, so a list-only output could never carry its number.
+pub fn needs_integer_output(check: &str) -> bool {
+    check == "builtin:log_oldest_record_days@3"
 }
 
 /// Later versions of a builtin. The registry runs one check per id and picks the version from the

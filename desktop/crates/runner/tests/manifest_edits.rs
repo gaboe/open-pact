@@ -281,6 +281,88 @@ fn a_change_of_the_listed_values_of_a_minimum_shows_in_the_summary() {
     assert!(changes[0].ends_with("90 → 60 days"), "{changes:?}");
 }
 
+/// The fixture without its own `log_oldest_record_days`, plus a new one of the latest version.
+fn with_new_log_check() -> (String, usize) {
+    let old = form(MANIFEST)
+        .controls
+        .iter()
+        .position(|control| control.id == "log_oldest_record_days")
+        .unwrap();
+    let text = manifest::remove_control(MANIFEST, old).unwrap();
+    manifest::add_control(&text, "log_oldest_record_days").unwrap()
+}
+
+fn errors_of(text: &str) -> Vec<String> {
+    runner::admin::check_draft(text)
+        .into_iter()
+        .map(|error| error.message)
+        .collect()
+}
+
+#[test]
+fn the_draft_stays_valid_through_every_step_of_the_windows_minimum() {
+    let (added, index) = with_new_log_check();
+    // A new check has an integer output without since_install and no Windows minimum.
+    assert_eq!(errors_of(&added), Vec::<String>::new());
+    assert!(!added.contains("since_install"), "{added}");
+    let control = form(&added).controls[index].clone();
+    assert!(control.check.ends_with("@3"));
+    assert_eq!(control.requirement(Os::Windows), &Requirement::Reported);
+    // The Windows minimum adds since_install to the minimum and to the output together.
+    let requirement = control.limit(Os::Windows, 90);
+    assert_eq!(
+        requirement,
+        Requirement::Min(90, vec!["since_install".into()])
+    );
+    let set = manifest::set_requirement(&added, index, Os::Windows, &requirement).unwrap();
+    assert_eq!(errors_of(&set), Vec::<String>::new(), "{set}");
+    assert!(
+        set.contains("windows = { min = 90, values = [\"since_install\"] }"),
+        "{set}"
+    );
+    assert!(set.contains("values = [\"since_install\"] }"), "{set}");
+    // A new number keeps both.
+    let again = form(&set).controls[index].limit(Os::Windows, 60);
+    let lower = manifest::set_requirement(&set, index, Os::Windows, &again).unwrap();
+    assert_eq!(errors_of(&lower), Vec::<String>::new(), "{lower}");
+    // Not required removes both.
+    let removed =
+        manifest::set_requirement(&set, index, Os::Windows, &Requirement::Reported).unwrap();
+    assert_eq!(errors_of(&removed), Vec::<String>::new(), "{removed}");
+    assert!(!removed.contains("since_install"), "{removed}");
+    // The same rule for a minimum of another OS: no since_install anywhere.
+    let linux = form(&added).controls[index].limit(Os::Linux, 30);
+    assert_eq!(linux, Requirement::Min(30, Vec::new()));
+    let other = manifest::set_requirement(&added, index, Os::Linux, &linux).unwrap();
+    assert_eq!(errors_of(&other), Vec::<String>::new(), "{other}");
+    assert!(!other.contains("since_install"), "{other}");
+}
+
+#[test]
+fn a_windows_minimum_is_never_a_maximum_from_another_os() {
+    let (added, index) = with_new_log_check();
+    let control = form(&added).controls[index].clone();
+    let linux = manifest::set_requirement(&added, index, Os::Linux, &Requirement::Max(90)).unwrap();
+    assert_eq!(errors_of(&linux), Vec::<String>::new(), "{linux}");
+    let control_with_linux = form(&linux).controls[index].clone();
+    assert!(!control_with_linux.limit_is_max());
+    assert_eq!(control_with_linux.limit_symbol(Os::Windows), "≥");
+    let requirement = control_with_linux.limit(Os::Windows, 90);
+    assert_eq!(
+        requirement,
+        Requirement::Min(90, vec!["since_install".into()])
+    );
+    let set = manifest::set_requirement(&linux, index, Os::Windows, &requirement).unwrap();
+    assert_eq!(errors_of(&set), Vec::<String>::new(), "{set}");
+    // Not required afterwards leaves the Linux maximum and drops since_install.
+    let removed =
+        manifest::set_requirement(&set, index, Os::Windows, &Requirement::Reported).unwrap();
+    assert_eq!(errors_of(&removed), Vec::<String>::new(), "{removed}");
+    assert!(removed.contains("linux = { max = 90 }"), "{removed}");
+    assert!(!removed.contains("since_install"), "{removed}");
+    let _ = control;
+}
+
 #[test]
 fn a_new_windows_minimum_accepts_the_value_that_the_output_lists() {
     let (text, index) =

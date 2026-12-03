@@ -1422,6 +1422,14 @@ impl ManifestBody {
                     c.id
                 ));
             }
+            if crate::builtins::needs_integer_output(&c.check)
+                && !matches!(c.output, Output::Integer(_))
+            {
+                return Err(format!(
+                    "{}: output must be an integer range, because {} reports a number",
+                    c.id, c.check
+                ));
+            }
             for (os, accepted) in &c.required {
                 if !accepted.valid_for(&c.output) {
                     return Err(format!(
@@ -1440,7 +1448,7 @@ impl ManifestBody {
                         c.id
                     ));
                 }
-                if let Some(text) = crate::builtins::reported_text(&c.check)
+                if let Some(text) = crate::builtins::reported_text(&c.check, *os)
                     && let Some(never) = asked.into_iter().find(|v| !text.contains(&v.as_str()))
                 {
                     return Err(format!(

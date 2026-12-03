@@ -293,6 +293,11 @@ fn reported_only_values_are_disclosed_without_access_requirements() {
 }
 
 fn since_install_manifest(output_values: &str, required: &str) -> String {
+    since_install_manifest_with(output_values, required, "")
+}
+
+/// `other` is appended to the requirement of Windows, such as `, linux = { max = 90 }`.
+fn since_install_manifest_with(output_values: &str, required: &str, other: &str) -> String {
     DEMO.replace(
         "builtin:log_oldest_record_days@1",
         "builtin:log_oldest_record_days@3",
@@ -301,7 +306,7 @@ fn since_install_manifest(output_values: &str, required: &str) -> String {
         r#"output = { integer = { min = 0, max = 2147483647 }, values = ["n/a"] }
 required = { windows = { min = 90 }, macos = "n/a" }"#,
         &format!(
-            "output = {{ integer = {{ min = 0, max = 2147483647 }}, values = {output_values} }}\nrequired = {{ windows = {required}, macos = \"n/a\" }}"
+            "output = {{ integer = {{ min = 0, max = 2147483647 }}, values = {output_values} }}\nrequired = {{ windows = {required}{other} }}"
         ),
     )
 }
@@ -392,12 +397,7 @@ fn a_requirement_must_name_a_string_that_the_rule_version_reports() {
 fn an_output_that_lists_since_install_needs_a_windows_requirement_that_accepts_it() {
     let both = r#"["n/a", "since_install"]"#;
     // A plain minimum, or a requirement of other values, would fail a full history.
-    for required in [
-        "{ min = 90 }",
-        "{ max = 90 }",
-        r#""n/a""#,
-        r#"{ min = 90, values = ["n/a"] }"#,
-    ] {
+    for required in ["{ min = 90 }", "{ max = 90 }"] {
         let error = Manifest::parse(since_install_manifest(both, required).as_bytes()).unwrap_err();
         assert!(
             error.to_string().contains("required.windows must accept"),
@@ -416,29 +416,99 @@ fn an_output_that_lists_since_install_needs_a_windows_requirement_that_accepts_i
         );
     }
     // No Windows requirement at all.
-    let none = since_install_manifest(both, "{ min = 90 }").replace("windows = { min = 90 }, ", "");
+    let none = since_install_manifest(both, "{ min = 90 }").replace("windows = { min = 90 }", "");
     assert!(Manifest::parse(none.as_bytes()).is_err());
+}
+
+#[test]
+fn version_three_needs_an_integer_output() {
+    // The two list-only outputs of review round 3.
+    let list = r#"["since_install", "unknown", "n/a"]"#;
+    let list_only = |required: &str| {
+        since_install_manifest(list, required).replace(
+            r#"{ integer = { min = 0, max = 2147483647 }, values = ["since_install", "unknown", "n/a"] }"#,
+            list,
+        )
+    };
+    for required in ["{}", r#""since_install""#] {
+        let text = list_only(required).replace("windows = {}", "");
+        let error = Manifest::parse(text.as_bytes()).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("output must be an integer range"),
+            "{required}: {error}"
+        );
+    }
+    // The same rule with an integer output is fine.
+    assert!(
+        Manifest::parse(
+            since_install_manifest(
+                r#"["n/a", "since_install"]"#,
+                r#"{ min = 90, values = ["since_install"] }"#
+            )
+            .as_bytes()
+        )
+        .is_ok()
+    );
+}
+
+#[test]
+fn n_a_is_accepted_only_for_an_os_whose_adapter_reports_it() {
+    let at = |version: u32, os: &str, required: &str| {
+        since_install_manifest_with(
+            r#"["n/a"]"#,
+            "{ min = 90 }",
+            &format!(", {os} = {required}"),
+        )
+        .replace("@3", &format!("@{version}"))
+    };
+    // Version 1 reports n/a on macOS only; versions 2 and 3 report it nowhere.
+    assert!(Manifest::parse(at(1, "macos", r#""n/a""#).as_bytes()).is_ok());
+    for (version, os) in [
+        (1, "linux"),
+        (2, "macos"),
+        (2, "linux"),
+        (3, "macos"),
+        (3, "linux"),
+    ] {
+        let error = Manifest::parse(at(version, os, r#""n/a""#).as_bytes()).unwrap_err();
+        assert!(
+            error.to_string().contains("never reports"),
+            "@{version} {os}: {error}"
+        );
+    }
+    for (version, text) in [
+        (1, "{ min = 90, values = [\"n/a\"] }"),
+        (3, "{ min = 90, values = [\"n/a\", \"since_install\"] }"),
+    ] {
+        let manifest = since_install_manifest(r#"["n/a", "since_install"]"#, text)
+            .replace("@3", &format!("@{version}"));
+        assert!(
+            Manifest::parse(manifest.as_bytes()).is_err(),
+            "@{version} windows"
+        );
+    }
 }
 
 #[test]
 fn since_install_is_accepted_only_by_the_windows_requirement() {
     let both = r#"["n/a", "since_install"]"#;
     let windows = r#"{ min = 90, values = ["since_install"] }"#;
-    let base = since_install_manifest(both, windows);
-    assert!(Manifest::parse(base.as_bytes()).is_ok());
-    for macos in [
+    assert!(Manifest::parse(since_install_manifest(both, windows).as_bytes()).is_ok());
+    for other in [
         r#""since_install""#,
         r#"["n/a", "since_install"]"#,
         r#"{ min = 1, values = ["since_install"] }"#,
     ] {
-        let text = base.replace(r#"macos = "n/a""#, &format!("macos = {macos}"));
+        let text = since_install_manifest_with(both, windows, &format!(", macos = {other}"));
         let error = Manifest::parse(text.as_bytes()).unwrap_err();
         assert!(
             error.to_string().contains("only required.windows can"),
-            "{macos}: {error}"
+            "{other}: {error}"
         );
-        let linux = base.replace(r#"macos = "n/a""#, &format!("linux = {macos}"));
-        assert!(Manifest::parse(linux.as_bytes()).is_err(), "{macos}");
+        let linux = since_install_manifest_with(both, windows, &format!(", linux = {other}"));
+        assert!(Manifest::parse(linux.as_bytes()).is_err(), "{other}");
     }
 }
 

@@ -263,7 +263,7 @@ pub fn powershell_logging() -> ControlValue {
 }
 
 pub fn log_cleared() -> ControlValue {
-    parse_clear_events(value("log_clear_events").unwrap_or_default())
+    parse_log_cleared(value("log_cleared").unwrap_or_default())
 }
 
 #[cfg(target_os = "windows")]
@@ -915,6 +915,7 @@ mod tests {
             "security_log_cleared_epoch",
             "antimalware_detection_epoch",
             "log_retention",
+            "log_cleared",
             "log_oldest_epochs",
             "os_install_epoch",
             "log_clear_events",
@@ -959,6 +960,7 @@ mod tests {
             "security_log_cleared_epoch\t1792500000\r\n",
             "antimalware_detection_epoch\tnone\r\n",
             "log_retention\t12|12\r\n",
+            "log_cleared\t2026-10-14T08:00:00Z\r\n",
             "log_clear_events\t1102:1792500000;104:1792400000:Application\r\n",
             "process_audit\t1|\r\n",
             "powershell_logging\t|\r\n",
@@ -984,6 +986,10 @@ mod tests {
         assert_eq!(
             parse_retention(&values["log_retention"]),
             ControlValue::Integer(12)
+        );
+        assert_eq!(
+            parse_log_cleared(&values["log_cleared"]),
+            "2026-10-14T08:00:00Z"
         );
         assert_eq!(
             parse_clear_events(&values["log_clear_events"]),
@@ -1197,6 +1203,62 @@ mod tests {
                 "{install}"
             );
         }
+    }
+
+    /// Runs `ClearedLogName` of windows.ps1 on a sample event.
+    #[cfg(windows)]
+    fn cleared_log_name(xml: &str) -> String {
+        let start = POWERSHELL
+            .find("function ClearedLogName")
+            .expect("windows.ps1 defines ClearedLogName");
+        let body = &POWERSHELL[start..];
+        let end = body.find("\n}").expect("the function ends") + 2;
+        let script = format!(
+            "{}\n[Console]::Out.Write((ClearedLogName $env:PACT_EVENT_XML))",
+            &body[..end]
+        );
+        let output = std::process::Command::new(crate::machine::system_powershell())
+            .args([
+                "-NoLogo",
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                &script,
+            ])
+            .env("PACT_EVENT_XML", xml)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).trim().to_owned()
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn cleared_log_name_comes_from_the_event_data() {
+        let event = |header: &str, cleared: &str| {
+            format!(
+                "<Event xmlns='http://schemas.microsoft.com/win/2004/08/events/event'>\
+                 <System><Provider Name='Microsoft-Windows-Eventlog' Guid='{{fc65ddd8-d6ef-4962-83d5-6e5cfe9ce148}}'/>\
+                 <EventID>104</EventID><Channel>{header}</Channel></System>\
+                 <UserData><LogFileCleared xmlns='http://manifests.microsoft.com/win/2004/08/windows/eventlog'>\
+                 <SubjectUserName>user</SubjectUserName><Channel>{cleared}</Channel></LogFileCleared></UserData></Event>"
+            )
+        };
+        // The System header holds the event; the user data names the cleared log.
+        assert_eq!(
+            cleared_log_name(&event("System", "Application")),
+            "Application"
+        );
+        assert_eq!(cleared_log_name(&event("System", "System")), "System");
+        // Another provider, or no user data, names no log.
+        let other = event("System", "System").replace("Microsoft-Windows-Eventlog", "Other");
+        assert_eq!(cleared_log_name(&other), "");
+        let bare = "<Event xmlns='http://schemas.microsoft.com/win/2004/08/events/event'><System><Provider Name='Microsoft-Windows-Eventlog'/><Channel>System</Channel></System></Event>";
+        assert_eq!(cleared_log_name(bare), "");
     }
 
     #[test]

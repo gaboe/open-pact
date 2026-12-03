@@ -133,6 +133,10 @@ pub fn date_text(text: &str) -> String {
 
 pub use open_pact_core::Os;
 
+/// The value that only Windows reports for `log_oldest_record_days@3`, and the check that does.
+const SINCE_INSTALL: &str = "since_install";
+const SINCE_INSTALL_CHECK: &str = "builtin:log_oldest_record_days@3";
+
 /// The name of an OS in the panel, such as "macOS". The manifest key is the `Display` of `Os`.
 pub fn os_name(os: Os) -> &'static str {
     match os {
@@ -318,6 +322,10 @@ impl Control {
 
     /// Whether a number limit is a maximum, from the manifest first and from the check second.
     pub fn limit_is_max(&self) -> bool {
+        // The oldest log record is a minimum, whatever another OS asks.
+        if self.builtin_id() == "log_oldest_record_days" {
+            return false;
+        }
         for requirement in &self.required {
             match requirement {
                 Requirement::Max(_) => return true,
@@ -361,13 +369,10 @@ impl Control {
             Requirement::Max(_) => Requirement::Max(number),
             Requirement::Min(_, values) => Requirement::Min(number, values.clone()),
             _ if self.limit_is_max() => Requirement::Max(number),
-            // A new Windows minimum accepts `since_install` when the output lists it: the gate
-            // refuses a manifest that lists it in the output and does not accept it.
-            _ if os == Os::Windows
-                && matches!(&self.output, Output::Integer { values, .. }
-                    if values.iter().any(|value| value == "since_install")) =>
-            {
-                Requirement::Min(number, vec!["since_install".to_owned()])
+            // A new Windows minimum of `log_oldest_record_days@3` accepts `since_install`. The
+            // output lists it with it (see `set_requirement`): the gate refuses either one alone.
+            _ if os == Os::Windows && self.check == SINCE_INSTALL_CHECK => {
+                Requirement::Min(number, vec![SINCE_INSTALL.to_owned()])
             }
             _ => Requirement::Min(number, Vec::new()),
         }
@@ -1150,7 +1155,7 @@ pub const BUILTINS: [Builtin; 32] = [
         name: "Oldest log record",
         line: "How far back the system log reaches",
         scope: "",
-        output: r#"{ integer = { min = 0, max = 2147483647 }, values = ["since_install"] }"#,
+        output: r#"{ integer = { min = 0, max = 2147483647 } }"#,
         max: false,
         noun: "oldest log record",
         group: Group::LogsAndAudit,
@@ -2330,6 +2335,7 @@ pub fn set_requirement(
     let value = match requirement {
         Requirement::Reported => {
             required.remove(&os.to_string());
+            sync_since_install_output(&mut document, index, os, requirement);
             return Ok(document.to_string());
         }
         Requirement::Values(values) if values.len() == 1 => Value::from(values[0].as_str()),
@@ -2361,7 +2367,64 @@ pub fn set_requirement(
     {
         inline.fmt();
     }
+    sync_since_install_output(&mut document, index, os, requirement);
     Ok(document.to_string())
+}
+
+/// The output of `log_oldest_record_days@3` lists `since_install` exactly when the Windows
+/// requirement accepts it: the gate refuses a manifest that lists it in the output and does not
+/// accept it. Setting the Windows requirement keeps the two together.
+fn sync_since_install_output(
+    document: &mut DocumentMut,
+    index: usize,
+    os: Os,
+    requirement: &Requirement,
+) {
+    if os != Os::Windows {
+        return;
+    }
+    let Some(control) = document
+        .get_mut("control")
+        .and_then(Item::as_array_of_tables_mut)
+        .and_then(|tables| tables.get_mut(index))
+    else {
+        return;
+    };
+    if control.get("check").and_then(Item::as_str) != Some(SINCE_INSTALL_CHECK) {
+        return;
+    }
+    let accepted = match requirement {
+        Requirement::Min(_, values) | Requirement::Values(values) => {
+            values.iter().any(|value| value == SINCE_INSTALL)
+        }
+        _ => false,
+    };
+    let Some(output) = control.get_mut("output").and_then(Item::as_table_like_mut) else {
+        return;
+    };
+    let mut listed: Vec<String> = output
+        .get("values")
+        .and_then(Item::as_array)
+        .map(|array| {
+            array
+                .iter()
+                .filter_map(|value| value.as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default();
+    if listed.iter().any(|value| value == SINCE_INSTALL) == accepted {
+        return;
+    }
+    if accepted {
+        listed.push(SINCE_INSTALL.to_owned());
+    } else {
+        listed.retain(|value| value != SINCE_INSTALL);
+    }
+    if listed.is_empty() {
+        output.remove("values");
+    } else {
+        put(output, "values", array_of(&listed));
+    }
 }
 
 /// Appends a built-in check that only reports. Returns the new text and the check's index.
