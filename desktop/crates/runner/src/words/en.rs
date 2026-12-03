@@ -79,6 +79,7 @@ pub const WORDS: Words = Words {
             ("Join preview", "Read the invitation"),
             ("Join", "Register"),
             ("Resume join", "Continue registration"),
+            ("Company rules version", "Version of the company rules"),
             ("Accept preview", "Read the new rules"),
             ("Accept", "Agree to the new rules"),
             ("Schedule on", "Turn on automatic checks"),

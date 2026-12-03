@@ -159,39 +159,42 @@ impl AppView {
         if status.approval.state == Some(DeviceStatus::Revoked) {
             // The owner can still remove what this client left on the computer.
             return column()
-                .child(verdict(
+                .child(card().child(verdict(
                     Tone::Bad,
                     w.status.revoked_title,
                     w.status.revoked_body,
-                ))
+                )))
                 // The rules stay readable: the history may refuse a revoked device, and the screen
-                // then says it could not be checked.
+                // then says it could not be checked. The actions sit in a card, as in every state.
                 .child(
-                    actions().child(
-                        self.button(
-                            "rules-from-revoked",
-                            w.status.company_rules,
-                            |_, _| Operation::Rules,
-                            false,
-                            cx,
-                        )
-                        .ghost(),
-                    ),
-                )
-                .when(self.removable, |view| {
-                    view.child(
-                        actions().child(
-                            self.button(
-                                "uninstall-from-revoked",
-                                w.remove.button,
-                                |_, _| Operation::UninstallPreview,
-                                false,
-                                cx,
-                            )
-                            .ghost(),
+                    card()
+                        .debug_selector(|| "revoked-actions".to_owned())
+                        .child(
+                            actions()
+                                .child(
+                                    self.button(
+                                        "rules-from-revoked",
+                                        w.status.company_rules,
+                                        |_, _| Operation::Rules,
+                                        false,
+                                        cx,
+                                    )
+                                    .ghost(),
+                                )
+                                .when(self.removable, |row| {
+                                    row.child(
+                                        self.button(
+                                            "uninstall-from-revoked",
+                                            w.remove.button,
+                                            |_, _| Operation::UninstallPreview,
+                                            false,
+                                            cx,
+                                        )
+                                        .ghost(),
+                                    )
+                                }),
                         ),
-                    )
-                });
+                );
         }
         let device = self.device(status);
         // The company and the badge come from the manifest this device holds; the version number
@@ -712,32 +715,31 @@ impl AppView {
     pub(super) fn card_version(&self, status: &Report) -> Option<i64> {
         self.signed_version
             .as_ref()
-            .filter(|(hash, _)| status.manifest.as_ref().is_some_and(|m| &m.signed == hash))
+            .filter(|(hash, _)| {
+                status
+                    .manifest
+                    .as_ref()
+                    .is_some_and(|m| &m.signed == hash && m.enforced.as_ref() == Some(hash))
+            })
             .map(|(_, number)| *number)
     }
 
-    /// The company rules card: the company and its version, the badge when this computer holds the
-    /// version it signed, and the waiting strip. A click on the top row opens the Company rules.
-    fn rules_card(
+    /// The top row of the company rules card, a button for a screen reader: it has the title of
+    /// the card as its name and a click action. Tab reaches it, Enter and Space open the rules, and
+    /// the page scrolls to it when the focus lands.
+    pub(super) fn rules_row(
         &self,
         w: &Words,
         cx: &mut Context<Self>,
-        company: Option<String>,
-        version: Option<i64>,
+        meta: String,
         verified: bool,
-        waiting: bool,
-    ) -> Div {
-        let meta = company
-            .into_iter()
-            .chain(version.map(|number| (w.status.rules_card_version)(number)))
-            .collect::<Vec<_>>()
-            .join(" · ");
-        // The row is a tab stop with a visible focus: Tab reaches it, Enter and Space open the
-        // rules (GPUI turns them into a click for a focused element), and the page scrolls to it
-        // when the focus lands.
+    ) -> Stateful<Div> {
+        // GPUI turns Enter and Space on a focused element into a click.
         let handle = self.rules_handle(&SharedString::from("rules-card"), cx);
-        let top = div()
+        div()
             .id("rules-card")
+            .role(Role::Button)
+            .aria_label(w.status.company_rules)
             .debug_selector(|| "rules".to_owned())
             .track_focus(&handle)
             .flex()
@@ -779,7 +781,12 @@ impl AppView {
                             .text_color(rgb(pal().ink))
                             .child(w.status.company_rules),
                     )
-                    .when(!meta.is_empty(), |text| text.child(note(meta))),
+                    .when(!meta.is_empty(), |text| {
+                        // The selector carries the text, so a test sees what the card shows.
+                        text.child(
+                            note(meta.clone()).debug_selector(|| format!("rules-meta:{meta}")),
+                        )
+                    }),
             )
             .when(verified, |row| {
                 row.child(pill(w.status.rules_verified, Tone::Good).flex_none())
@@ -789,7 +796,26 @@ impl AppView {
                     .flex_none()
                     .size(px(18.))
                     .text_color(rgb(pal().ink_2)),
-            );
+            )
+    }
+
+    /// The company rules card: the company and its version, the badge when this computer holds the
+    /// version it signed, and the waiting strip. A click on the top row opens the Company rules.
+    fn rules_card(
+        &self,
+        w: &Words,
+        cx: &mut Context<Self>,
+        company: Option<String>,
+        version: Option<i64>,
+        verified: bool,
+        waiting: bool,
+    ) -> Div {
+        let meta = company
+            .into_iter()
+            .chain(version.map(|number| (w.status.rules_card_version)(number)))
+            .collect::<Vec<_>>()
+            .join(" · ");
+        let top = self.rules_row(w, cx, meta, verified);
         card()
             .gap(px(12.))
             .child(self.in_view("rules-card", top, cx))

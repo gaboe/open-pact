@@ -188,9 +188,24 @@ impl AppView {
     /// Opens the version that this device signed, and the system of this computer, as the page
     /// first shows them. A new screen of the rules starts from here.
     pub(super) fn reset_rules_view(&mut self, rules: &CompanyRules) {
-        // A read that found no number leaves the one that the status screen has.
-        if let Some(version) = signed_version(rules) {
-            self.signed_version = Some(version);
+        match signed_version(rules) {
+            Some((hash, number)) if self.number_applies(&hash) => {
+                self.signed_version = Some((hash, number));
+            }
+            Some(_) => {}
+            // The history names no number for the rules that were signed: the status screen
+            // shows none either, and a read in flight does not bring one back.
+            None => {
+                if self
+                    .signed_version
+                    .as_ref()
+                    .is_some_and(|(hash, _)| *hash == rules.signed_hash)
+                {
+                    self.signed_version = None;
+                    self.version_reading = None;
+                    self.version_load += 1;
+                }
+            }
         }
         self.open_systems = rules
             .terms

@@ -82,6 +82,7 @@ pub const WORDS: Words = Words {
             ("Restart as administrator", "Restart jako správce"),
             ("Status", "Stav"),
             ("Check", "Kontrola"),
+            ("Company rules version", "Verze pravidel firmy"),
             ("Accept preview", "Načtení nových pravidel"),
             ("Accept", "Souhlas s novými pravidly"),
             ("Schedule on", "Zapnutí automatických kontrol"),

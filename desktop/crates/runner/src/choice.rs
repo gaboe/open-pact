@@ -1,8 +1,10 @@
 //! A compact drop-down button of a few choices: an icon, the current value and a chevron. Both apps
 //! use it for the language and the appearance, so the two choices look alike and take the keyboard
-//! the same way: the button is in the Tab order, Enter or Space opens the menu, the arrows move and
-//! Enter picks. The menu marks the current choice. The name of the choice is the accessible label of
-//! the button; it is not drawn.
+//! the same way: the button is in the Tab order, Enter, Space or an arrow opens the menu, the arrows
+//! move and Enter picks. The menu marks the current choice. The name of the choice is the accessible
+//! label of the button; it is not drawn. The button has a click action for assistive technology, and
+//! the focus comes back to it when the menu closes. (The Button of GPUI Kit 0.8.0 has no setter for
+//! the expanded state, so the button cannot announce whether its menu is open.)
 
 use crate::desktop::pal;
 use gpui::{prelude::*, *};
@@ -11,10 +13,11 @@ use gpui_component::ElementExt;
 use gpui_component::{
     Side, Sizable,
     button::Button,
-    menu::{DropdownMenu, PopupMenuItem},
+    menu::{PopupMenu, PopupMenuItem},
+    popover::Popover,
 };
 use gpui_kit_assets::IconName;
-use std::rc::Rc;
+use std::{cell::RefCell, rc::Rc};
 
 type Pick<V> = Rc<dyn Fn(V, &mut Window, &mut App)>;
 
@@ -29,6 +32,13 @@ pub struct Choice<V: Copy + PartialEq + 'static> {
     icons: Vec<IconName>,
     current: Option<V>,
     pick: Pick<V>,
+    /// Whether the menu is open. The popover follows this value.
+    open: bool,
+    /// The button of the drop-down, as the last key that it got saw it. The focus goes back to it
+    /// when the menu closes.
+    trigger: Rc<RefCell<Option<FocusHandle>>>,
+    /// The menu while it is open.
+    menu: Rc<RefCell<Option<Entity<PopupMenu>>>>,
     #[cfg(feature = "snapshot")]
     bounds: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>,
 }
@@ -45,6 +55,9 @@ impl<V: Copy + PartialEq + 'static> Choice<V> {
             icons: Vec::new(),
             current: None,
             pick: Rc::new(pick),
+            open: false,
+            trigger: Default::default(),
+            menu: Default::default(),
             #[cfg(feature = "snapshot")]
             bounds: Default::default(),
         }
@@ -100,6 +113,28 @@ impl<V: Copy + PartialEq + 'static> Choice<V> {
         (self.pick)(value, window, cx);
     }
 
+    /// Opens or closes the menu. A menu that closes gives the focus back to the button.
+    fn set_open(&mut self, open: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.open == open {
+            return;
+        }
+        self.open = open;
+        if !open {
+            self.menu.borrow_mut().take();
+            let trigger = self.trigger.borrow().clone();
+            if let Some(trigger) = trigger {
+                window.focus(&trigger, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    /// Whether the menu is open.
+    #[cfg(all(test, feature = "snapshot"))]
+    fn is_open(&self) -> bool {
+        self.open
+    }
+
     /// Clicks the button, as a snapshot of the open menu needs.
     #[cfg(feature = "snapshot")]
     pub fn open(this: &Entity<Self>, window: &mut Window, cx: &mut App) {
@@ -147,6 +182,45 @@ impl<V: Copy + PartialEq + 'static> Render for Choice<V> {
             .collect();
         let id = ElementId::from(("choice", cx.entity_id()));
         let stacked = self.stacked;
+        let open = self.open;
+        let menu_slot = self.menu.clone();
+        let trigger_slot = self.trigger.clone();
+        let button = Button::new(id.clone())
+            .outline()
+            .small()
+            .rounded(px(8.))
+            .when_some(icon, |button, icon| button.icon(icon))
+            .when_some(shown, |button, shown| button.label(shown))
+            .dropdown_caret(true)
+            .accessibility_label(name)
+            .text_color(rgb(pal().ink))
+            .when(stacked, |button| button.w_full())
+            // A press of the pointer opens the menu through the popover. The click action is for
+            // the keyboard and for assistive technology that sends no press: it opens the menu.
+            .on_click({
+                let this = this.clone();
+                move |event, window, cx| {
+                    if matches!(event, ClickEvent::Mouse(_)) {
+                        return;
+                    }
+                    this.update(cx, |choice, cx| choice.set_open(true, window, cx))
+                        .ok();
+                }
+            })
+            // An arrow opens the closed menu, as the arrows of a select do.
+            .on_key_down({
+                let this = this.clone();
+                let trigger = trigger_slot.clone();
+                move |event, window, cx| {
+                    *trigger.borrow_mut() = window.focused(cx);
+                    let key = event.keystroke.key.as_str();
+                    if (key == "down" || key == "up") && !event.keystroke.modifiers.modified() {
+                        this.update(cx, |choice, cx| choice.set_open(true, window, cx))
+                            .ok();
+                        cx.stop_propagation();
+                    }
+                }
+            });
         div()
             .flex()
             .flex_none()
@@ -157,34 +231,66 @@ impl<V: Copy + PartialEq + 'static> Render for Choice<V> {
                 field
             })
             .child(
-                Button::new(id)
-                    .outline()
-                    .small()
-                    .rounded(px(8.))
-                    .when_some(icon, |button, icon| button.icon(icon))
-                    .when_some(shown, |button, shown| button.label(shown))
-                    .dropdown_caret(true)
-                    .accessibility_label(name)
-                    .text_color(rgb(pal().ink))
-                    .when(stacked, |button| button.w_full())
-                    .dropdown_menu(move |menu, _, _| {
-                        // The check sits on the right: the icon of the choice keeps the left.
-                        let mut menu = menu.check_side(Side::Right);
-                        for (at, (label, icon)) in items.iter().enumerate() {
-                            let this = this.clone();
-                            menu = menu.item(
-                                PopupMenuItem::new(label.clone())
-                                    .when_some(*icon, |item, icon| item.icon(icon))
-                                    .checked(index == Some(at))
-                                    .on_click(move |_, window, cx| {
-                                        this.update(cx, |choice, cx| {
-                                            choice.pick_at(at, window, cx)
-                                        })
-                                        .ok();
-                                    }),
-                            );
+                Popover::new(ElementId::from(("choice-popover", cx.entity_id())))
+                    .appearance(false)
+                    .overlay_closable(false)
+                    .open(open)
+                    .on_open_change({
+                        let this = this.clone();
+                        move |open, window, cx| {
+                            this.update(cx, |choice, cx| choice.set_open(*open, window, cx))
+                                .ok();
                         }
-                        menu
+                    })
+                    .trigger(button)
+                    .content({
+                        let this = this.clone();
+                        move |_, window, cx| {
+                            let existing = menu_slot.borrow().clone();
+                            if let Some(menu) = existing {
+                                return menu;
+                            }
+                            let items = items.clone();
+                            let pick_from = this.clone();
+                            let back = trigger_slot.borrow().clone();
+                            let menu = PopupMenu::build(window, cx, move |menu, _, _| {
+                                // The check sits on the right: the icon of the choice keeps the left.
+                                let mut menu = menu.check_side(Side::Right);
+                                // The focus returns to the button when the menu closes.
+                                if let Some(back) = back.clone() {
+                                    menu = menu.action_context(back);
+                                }
+                                for (at, (label, icon)) in items.iter().enumerate() {
+                                    let this = pick_from.clone();
+                                    menu = menu.item(
+                                        PopupMenuItem::new(label.clone())
+                                            .when_some(*icon, |item, icon| item.icon(icon))
+                                            .checked(index == Some(at))
+                                            .on_click(move |_, window, cx| {
+                                                this.update(cx, |choice, cx| {
+                                                    choice.pick_at(at, window, cx)
+                                                })
+                                                .ok();
+                                            }),
+                                    );
+                                }
+                                menu
+                            });
+                            *menu_slot.borrow_mut() = Some(menu.clone());
+                            menu.focus_handle(cx).focus(window, cx);
+                            let slot = menu_slot.clone();
+                            let this = this.clone();
+                            window
+                                .subscribe(&menu, cx, move |_, _: &DismissEvent, window, cx| {
+                                    slot.borrow_mut().take();
+                                    this.update(cx, |choice, cx| {
+                                        choice.set_open(false, window, cx)
+                                    })
+                                    .ok();
+                                })
+                                .detach();
+                            menu
+                        }
                     }),
             )
     }
@@ -235,5 +341,72 @@ mod tests {
         // A place that no value has changes nothing.
         choice.update_in(cx, |choice, window, cx| choice.pick_at(7, window, cx));
         assert_eq!(picked.get(), Some(2));
+    }
+
+    /// The rendered drop-down: an arrow on the focused button opens the menu, the arrows and Enter
+    /// pick an item, and the focus is on the button again when the menu closes. A click, as
+    /// assistive technology sends it, opens the menu too, and Escape closes it.
+    #[gpui::test]
+    fn the_rendered_menu_opens_by_arrow_and_click_picks_an_item_and_returns_the_focus(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::{Keystroke, VisualTestContext};
+        cx.update(crate::desktop::init);
+        let picked = Rc::new(Cell::new(None));
+        let (choice, cx) = cx.add_window_view(|_, _| {
+            let picked = picked.clone();
+            Choice::new(vec![1, 2, 3], move |value, _, _| picked.set(Some(value)))
+        });
+        choice.update(cx, |choice, cx| {
+            choice.show(
+                "Number",
+                vec!["One".into(), "Two".into(), "Three".into()],
+                vec![IconName::Sun, IconName::Moon, IconName::Globe],
+                1,
+                cx,
+            )
+        });
+        fn draw(cx: &mut VisualTestContext) {
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+        }
+        fn press(cx: &mut VisualTestContext, key: &str) {
+            cx.update(|window, cx| {
+                window.dispatch_keystroke(Keystroke::parse(key).unwrap(), cx);
+            });
+            draw(cx);
+        }
+        draw(cx);
+        // Tab reaches the button.
+        cx.update(|window, cx| window.focus_next(cx));
+        draw(cx);
+        let button = cx
+            .update(|window, cx| window.focused(cx))
+            .expect("Tab focuses the button");
+        // An arrow opens the closed menu, which takes the focus.
+        press(cx, "down");
+        assert!(choice.read_with(cx, |choice, _| choice.is_open()));
+        assert!(cx.update(|window, cx| window.focused(cx)) != Some(button.clone()));
+        // The arrows move, and Enter picks "Two"; the menu closes and the button has the focus.
+        press(cx, "down");
+        press(cx, "down");
+        press(cx, "enter");
+        assert_eq!(picked.get(), Some(2), "picking an item changes the value");
+        assert_eq!(choice.read_with(cx, |choice, _| choice.current()), Some(2));
+        assert!(!choice.read_with(cx, |choice, _| choice.is_open()));
+        assert_eq!(
+            cx.update(|window, cx| window.focused(cx)),
+            Some(button.clone())
+        );
+        // A click opens it again, and Escape closes it and gives the focus back.
+        // The window is the drop-down here, so the button sits at its top left.
+        cx.simulate_click(
+            gpui::point(gpui::px(20.), gpui::px(12.)),
+            Default::default(),
+        );
+        draw(cx);
+        assert!(choice.read_with(cx, |choice, _| choice.is_open()));
+        press(cx, "escape");
+        assert!(!choice.read_with(cx, |choice, _| choice.is_open()));
+        assert_eq!(cx.update(|window, cx| window.focused(cx)), Some(button));
     }
 }

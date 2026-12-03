@@ -836,10 +836,21 @@ struct AppView {
     /// The version that this device signed, with its hash, as the company history last showed it.
     /// The status screen names the version only while its hash is the one the status reports.
     signed_version: Option<(open_pact_core::ManifestHash, i64)>,
+    /// The signed and the enforced hash of the last status that was accepted. The number above
+    /// holds only while the status reports the same hash as signed and as enforced.
+    version_key: Option<VersionKey>,
+    /// The hash that the history read in flight is for.
+    version_reading: Option<open_pact_core::ManifestHash>,
+    /// A status was accepted and the screen may start the read of its number.
+    version_wanted: bool,
+    /// The operation that started last, for a test to read.
+    #[cfg(test)]
+    last_started: Option<std::mem::Discriminant<Operation>>,
     /// Reads the version of the signed rules from the company history. The status screen starts it
     /// when a status arrives; a test gives it a fake.
     version_source: VersionSource,
-    /// The newest read of the version that was started. The answer of an older one is dropped.
+    /// The generation of the number. A new status with other hashes, a read that starts, and a
+    /// history without a number each count it up; the answer of an older read is dropped.
     version_load: u64,
     /// The systems and the versions of the Company rules screen that are open, by their place in
     /// the list.
@@ -924,6 +935,11 @@ impl AppView {
             agreement: Default::default(),
             rules_handles: Default::default(),
             signed_version: None,
+            version_key: None,
+            version_reading: None,
+            version_wanted: false,
+            #[cfg(test)]
+            last_started: None,
             // A test never reads the company: it gives the app a fake where it needs one.
             #[cfg(test)]
             version_source: std::rc::Rc::new(|_, _| Box::pin(std::future::ready(Ok(None)))),
@@ -1346,6 +1362,10 @@ impl AppView {
             cx.notify();
             return false;
         }
+        #[cfg(test)]
+        {
+            self.last_started = Some(std::mem::discriminant(&operation));
+        }
         self.busy = true;
         self.running_check = matches!(operation, Operation::Check);
         // Only a new check clears the line (a refresh keeps it), or a change of screen.
@@ -1616,36 +1636,62 @@ impl AppView {
         self.refresh_policy_length(fresh, cx);
     }
 
+    /// Whether the number of `hash` is the number of the rules in force: the last status reports
+    /// `hash` as signed and as enforced.
+    fn number_applies(&self, hash: &open_pact_core::ManifestHash) -> bool {
+        self.version_key
+            .as_ref()
+            .is_some_and(|(signed, enforced)| signed == hash && enforced.as_ref() == Some(hash))
+    }
+
     /// Reads the version number of the signed rules from the company history on the background,
-    /// once a status screen shows. The company rules card shows the number when it arrives. A read
-    /// that fails changes nothing: the card stays without a number and the dashboard says nothing.
+    /// when a status was accepted that can show it: not a revoked device, and the signed rules are
+    /// the ones in force. A read that runs for the same hash is used again. The company rules card
+    /// shows the number when it arrives. A read that fails changes nothing: the card stays without
+    /// a number and the dashboard says nothing, but the Details for IT show how the read ended.
     fn load_rules_version(&mut self, cx: &mut Context<Self>) {
+        if !std::mem::take(&mut self.version_wanted) {
+            return;
+        }
         let Screen::Status(status) = &self.screen else {
             return;
         };
+        if status.approval.state == Some(open_pact_core::DeviceStatus::Revoked) {
+            return;
+        }
         let Some(evidence) = status.manifest.as_ref() else {
             return;
         };
-        // The number of this very manifest is known already.
+        if evidence.enforced.as_ref() != Some(&evidence.signed) {
+            return;
+        }
+        let hash = evidence.signed.clone();
+        // The number of this very manifest is known already, or its read is running.
         if self
             .signed_version
             .as_ref()
-            .is_some_and(|(hash, _)| *hash == evidence.signed)
+            .is_some_and(|(known, _)| *known == hash)
+            || self.version_reading.as_ref() == Some(&hash)
         {
             return;
         }
+        self.version_reading = Some(hash);
         self.version_load += 1;
         let started = self.version_load;
         let read = (self.version_source)(&self.engine, &self.installed);
         cx.spawn(async move |this, cx| {
-            let Ok(Some(version)) = read.await else {
-                return;
-            };
+            let version = read.await;
             let _ = this.update(cx, |this, cx| {
                 if this.version_load == started {
-                    this.signed_version = Some(version);
-                    cx.notify();
+                    this.version_reading = None;
+                    if let Ok(Some((hash, number))) = version
+                        && this.number_applies(&hash)
+                    {
+                        this.signed_version = Some((hash, number));
+                    }
                 }
+                // The Details for IT show the end of the read, also when it gave no number.
+                cx.notify();
             });
         })
         .detach();
@@ -1789,6 +1835,19 @@ impl AppView {
     }
 
     fn show_status(&mut self, status: Report) {
+        // A number read for other hashes is not the number of these rules: a new status with
+        // another signed or enforced hash, or with none enforced, drops it and the read in flight.
+        let key = status
+            .manifest
+            .as_ref()
+            .map(|evidence| (evidence.signed.clone(), evidence.enforced.clone()));
+        if key != self.version_key {
+            self.signed_version = None;
+            self.version_reading = None;
+            self.version_load += 1;
+            self.version_key = key;
+        }
+        self.version_wanted = true;
         self.manifest = held_manifest_of(&self.installed);
         self.agreement = status_view::agreement_of(&status);
         self.system_job = status.schedule.system_job;
@@ -2800,26 +2859,37 @@ type VersionRead = std::pin::Pin<
     >,
 >;
 type VersionSource = std::rc::Rc<dyn Fn(&Engine, &Path) -> VersionRead>;
+/// The signed and the enforced hash of a status.
+type VersionKey = (
+    open_pact_core::ManifestHash,
+    Option<open_pact_core::ManifestHash>,
+);
+
+/// How the log of the Details for IT words the end of the read, in the words of the language.
+fn version_summary(
+    version: &Option<(open_pact_core::ManifestHash, i64)>,
+    w: &runner::words::Words,
+) -> String {
+    match version {
+        Some((_, number)) => (w.status.rules_version_name)(*number),
+        None => w.status.rules_version_unknown.to_owned(),
+    }
+}
 
 /// Reads the company history on the runtime and gives the version that this device signed.
 #[cfg_attr(test, allow(dead_code))]
 fn read_rules_version(engine: &Engine, installed: &Path) -> VersionRead {
     let installed = installed.to_path_buf();
-    Box::pin(engine.call(
-        "Company rules version",
-        |version: &Option<(open_pact_core::ManifestHash, i64)>, _| match version {
-            Some((_, number)) => format!("version {number}"),
-            None => "no version".to_owned(),
-        },
-        async move {
+    Box::pin(
+        engine.call("Company rules version", version_summary, async move {
             let session = session_of(&installed)?;
             let rules = session
                 .company_rules()
                 .await
                 .map_err(|e| format!("{e:#}"))?;
             Ok(rules_view::signed_version(&rules))
-        },
-    ))
+        }),
+    )
 }
 
 fn held_manifest_of(installed: &Path) -> Option<Manifest> {
@@ -4539,39 +4609,296 @@ mod tests {
         }
     }
 
-    /// The status screen starts the read of the company history, and the card names the version
-    /// when it arrives. A read that fails leaves the card without a number and the page without an
-    /// error.
+    /// A read of the company history that a test controls: it ends when the test says.
+    #[cfg(feature = "snapshot")]
+    #[derive(Clone, Default)]
+    struct Gate(
+        std::rc::Rc<
+            std::cell::RefCell<(
+                Option<Result<Option<(open_pact_core::ManifestHash, i64)>, String>>,
+                Option<std::task::Waker>,
+            )>,
+        >,
+    );
+
+    #[cfg(feature = "snapshot")]
+    impl Gate {
+        fn open(&self, answer: Result<Option<(open_pact_core::ManifestHash, i64)>, String>) {
+            let mut state = self.0.borrow_mut();
+            state.0 = Some(answer);
+            if let Some(waker) = state.1.take() {
+                waker.wake();
+            }
+        }
+    }
+
+    #[cfg(feature = "snapshot")]
+    impl std::future::Future for Gate {
+        type Output = Result<Option<(open_pact_core::ManifestHash, i64)>, String>;
+
+        fn poll(
+            self: std::pin::Pin<&mut Self>,
+            task: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Self::Output> {
+            let mut state = self.0.borrow_mut();
+            match state.0.take() {
+                Some(answer) => std::task::Poll::Ready(answer),
+                None => {
+                    state.1 = Some(task.waker().clone());
+                    std::task::Poll::Pending
+                }
+            }
+        }
+    }
+
+    /// Gives the app a history read that counts its starts and ends when the gate opens.
+    #[cfg(feature = "snapshot")]
+    fn gated_reads(
+        view: &gpui::Entity<AppView>,
+        cx: &mut gpui::VisualTestContext,
+    ) -> (Gate, std::rc::Rc<std::cell::Cell<usize>>) {
+        let gate = Gate::default();
+        let starts = std::rc::Rc::new(std::cell::Cell::new(0));
+        view.update_in(cx, |view, _, _| {
+            let (gate, starts) = (gate.clone(), starts.clone());
+            view.version_source = std::rc::Rc::new(move |_, _| {
+                starts.set(starts.get() + 1);
+                Box::pin(gate.clone())
+            });
+        });
+        (gate, starts)
+    }
+
+    /// What the rules card shows as its second line, from the drawn window.
+    #[cfg(feature = "snapshot")]
+    fn card_meta(cx: &mut gpui::VisualTestContext, meta: &str) -> bool {
+        draw(cx);
+        cx.debug_bounds(Box::leak(format!("rules-meta:{meta}").into_boxed_str()))
+            .is_some()
+    }
+
+    /// The status screen starts the read of the company history, and the card shows the version
+    /// when it arrives. A read that fails or finds none leaves the card without a number and the
+    /// page without an error.
     #[cfg(feature = "snapshot")]
     #[gpui::test]
-    fn the_rules_card_gets_its_version_after_the_history_loads_and_none_when_it_fails(
+    fn the_rules_card_shows_its_version_after_the_history_loads_and_none_when_it_fails(
         cx: &mut gpui::TestAppContext,
     ) {
         let signed = samples::manifest_card().hash().clone();
-        for (answer, number) in [
-            (Ok(Some((signed.clone(), 4))), Some(4)),
-            (Ok(None), None),
-            (Err("the company is not reachable".to_owned()), None),
+        for (answer, shown) in [
+            (Ok(Some((signed.clone(), 4))), true),
+            (Ok(None), false),
+            (Err("the company is not reachable".to_owned()), false),
         ] {
-            let report = samples::report_dashboard();
             let (view, cx) = check_window(cx, samples::report_dashboard());
-            view.update_in(cx, |view, _, _| {
-                let answer = answer.clone();
-                view.version_source =
-                    std::rc::Rc::new(move |_, _| Box::pin(std::future::ready(answer.clone())));
-            });
-            // Until the history arrives the card has no number.
+            let (gate, _) = gated_reads(&view, cx);
             view.update_in(cx, |view, _, cx| {
                 view.busy = true;
                 view.on_reply(Ok(Outcome::Status(samples::report_dashboard())), cx);
-                assert_eq!(view.card_version(&report), None);
             });
+            // Until the history arrives the card has no number.
+            assert!(!card_meta(cx, "version 4"));
+            gate.open(answer);
             cx.run_until_parked();
+            assert_eq!(card_meta(cx, "version 4"), shown);
             view.read_with(cx, |view, _| {
-                assert_eq!(view.card_version(&report), number);
                 assert!(view.error.is_none(), "the dashboard shows no error");
             });
         }
+    }
+
+    /// The card names a version only while the status reports the signed rules as enforced. A
+    /// status with another or no enforced hash drops the number, and the answer of a read that
+    /// was in flight for the older status is ignored.
+    #[cfg(feature = "snapshot")]
+    #[gpui::test]
+    fn a_status_with_other_enforced_rules_drops_the_number_and_a_late_reply_does_not_bring_it_back(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let signed = samples::manifest_card().hash().clone();
+        let other = |enforced: Option<open_pact_core::ManifestHash>| {
+            let mut report = samples::report_dashboard();
+            report.manifest.as_mut().expect("evidence").enforced = enforced;
+            report
+        };
+        for enforced in [Some(samples::hash("99")), None] {
+            // The number is known, then the status changes.
+            let (view, cx) = check_window(cx, samples::report_dashboard());
+            let (gate, starts) = gated_reads(&view, cx);
+            view.update_in(cx, |view, _, cx| {
+                view.on_reply(Ok(Outcome::Status(samples::report_dashboard())), cx);
+            });
+            gate.open(Ok(Some((signed.clone(), 4))));
+            cx.run_until_parked();
+            assert!(card_meta(cx, "version 4"));
+            view.update_in(cx, |view, _, cx| {
+                view.on_reply(Ok(Outcome::Status(other(enforced.clone()))), cx);
+            });
+            assert!(!card_meta(cx, "version 4"), "the status is for other rules");
+            assert_eq!(
+                view.read_with(cx, |view, _| view.signed_version.clone()),
+                None
+            );
+
+            // A read for the first status is still running when the status changes: its late
+            // reply brings no number.
+            let (view, cx) = check_window(cx, samples::report_dashboard());
+            let (gate, starts_late) = gated_reads(&view, cx);
+            view.update_in(cx, |view, _, cx| {
+                view.on_reply(Ok(Outcome::Status(samples::report_dashboard())), cx);
+                view.on_reply(Ok(Outcome::Status(other(enforced.clone()))), cx);
+            });
+            gate.open(Ok(Some((signed.clone(), 4))));
+            cx.run_until_parked();
+            assert!(!card_meta(cx, "version 4"), "a late reply is ignored");
+            assert_eq!(
+                view.read_with(cx, |view, _| view.signed_version.clone()),
+                None
+            );
+            assert_eq!(starts.get(), 1);
+            assert_eq!(
+                starts_late.get(),
+                1,
+                "a status of other rules starts no read"
+            );
+        }
+    }
+
+    /// One read runs for one status: the same status again, a failed other operation and a revoked
+    /// device start no second read.
+    #[cfg(feature = "snapshot")]
+    #[gpui::test]
+    fn the_history_is_read_once_for_a_status_that_can_show_a_number(cx: &mut gpui::TestAppContext) {
+        let (view, cx) = check_window(cx, samples::report_dashboard());
+        let (gate, starts) = gated_reads(&view, cx);
+        view.update_in(cx, |view, _, cx| {
+            view.on_reply(Ok(Outcome::Status(samples::report_dashboard())), cx);
+            assert_eq!(starts.get(), 1);
+            // The same status again while the read runs uses that read.
+            view.on_reply(Ok(Outcome::Status(samples::report_dashboard())), cx);
+            assert_eq!(starts.get(), 1);
+            // Another operation failed: nothing new was accepted.
+            view.on_reply(Err("the step failed".to_owned()), cx);
+            assert_eq!(starts.get(), 1);
+        });
+        gate.open(Ok(None));
+        cx.run_until_parked();
+        // A revoked device shows no number: it reads none.
+        let mut revoked = samples::report_dashboard();
+        revoked.approval.state = Some(open_pact_core::DeviceStatus::Revoked);
+        let (view, cx) = check_window(cx, samples::report_dashboard());
+        let (_, starts) = gated_reads(&view, cx);
+        view.update_in(cx, |view, _, cx| {
+            view.on_reply(Ok(Outcome::Status(revoked)), cx);
+        });
+        assert_eq!(starts.get(), 0);
+    }
+
+    /// A read that finds no number or fails tells the view, so that the Details for IT show how it
+    /// ended, in the shown language.
+    #[cfg(feature = "snapshot")]
+    #[gpui::test]
+    fn a_read_without_a_number_notifies_the_view_and_its_log_is_translated(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        for answer in [Ok(None), Err("the company is not reachable".to_owned())] {
+            let (view, cx) = check_window(cx, samples::report_dashboard());
+            let (gate, _) = gated_reads(&view, cx);
+            view.update_in(cx, |view, _, cx| {
+                view.on_reply(Ok(Outcome::Status(samples::report_dashboard())), cx);
+            });
+            let notified = std::rc::Rc::new(std::cell::Cell::new(0));
+            let seen = notified.clone();
+            cx.update(|_, cx| {
+                cx.observe(&view, move |_, _| seen.set(seen.get() + 1))
+                    .detach();
+            });
+            gate.open(answer);
+            cx.run_until_parked();
+            assert!(notified.get() > 0, "the end of the read redraws the view");
+        }
+        let words = &runner::words::CS;
+        assert_ne!(
+            runner::words::translate(words.chrome.operations, "Company rules version"),
+            "Company rules version"
+        );
+        assert_eq!(
+            crate::version_summary(&None, words),
+            words.status.rules_version_unknown
+        );
+        assert_eq!(
+            crate::version_summary(&Some((samples::hash("99"), 4)), words),
+            (words.status.rules_version_name)(4)
+        );
+        assert_ne!(
+            crate::version_summary(&None, words),
+            crate::version_summary(&None, &runner::words::EN)
+        );
+    }
+
+    /// Opening the Company rules with a history that names no number for the signed rules drops
+    /// the number that the status screen had.
+    #[cfg(feature = "snapshot")]
+    #[gpui::test]
+    fn a_history_without_a_number_drops_the_number_of_the_card(cx: &mut gpui::TestAppContext) {
+        let rules = samples::rules_unavailable();
+        let (view, cx) = check_window(cx, samples::report_dashboard());
+        view.update_in(cx, |view, _, _| {
+            let hash = rules.signed_hash.clone();
+            view.version_key = Some((hash.clone(), Some(hash.clone())));
+            view.signed_version = Some((hash, 4));
+            view.reset_rules_view(&rules);
+            assert_eq!(view.signed_version, None);
+        });
+    }
+
+    /// The rules card is a button for a screen reader: it has a name and a click action. Its
+    /// activation opens the Company rules once the reply arrives.
+    #[cfg(feature = "snapshot")]
+    #[gpui::test]
+    fn the_rules_card_is_a_named_button_with_a_click_action_that_opens_the_rules(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::Element as _;
+        let (view, cx) = check_window(cx, samples::report_dashboard());
+        draw(cx);
+        // The test platform never turns the accessibility tree on, so the test reads what the
+        // card writes into its node, as the tree builder does.
+        let row = view.update_in(cx, |view, _, cx| {
+            view.rules_row(&runner::words::EN, cx, String::new(), false)
+        });
+        assert_eq!(row.a11y_role(), Some(gpui::Role::Button));
+        let mut node = gpui::accesskit::Node::new(gpui::Role::Button);
+        row.write_a11y_info(&mut node);
+        assert_eq!(node.label(), Some(runner::words::EN.status.company_rules));
+        assert!(node.supports_action(gpui::accesskit::Action::Click));
+        // Enter on the focused card starts the Company rules, and the reply opens them.
+        let card = view
+            .read_with(cx, |view, _| {
+                view.rules_handles.borrow().get("rules-card").cloned()
+            })
+            .expect("the card keeps a focus handle");
+        cx.update(|window, cx| window.focus(&card, cx));
+        draw(cx);
+        cx.update(|window, cx| {
+            window.dispatch_keystroke(gpui::Keystroke::parse("enter").unwrap(), cx);
+            window.dispatch_event(
+                gpui::PlatformInput::KeyUp(gpui::KeyUpEvent {
+                    keystroke: gpui::Keystroke::parse("enter").unwrap(),
+                }),
+                cx,
+            );
+        });
+        view.update_in(cx, |view, _, cx| {
+            assert!(view.busy);
+            assert_eq!(
+                view.last_started,
+                Some(std::mem::discriminant(&crate::Operation::Rules))
+            );
+            view.on_reply(Ok(Outcome::Rules(samples::rules_checked())), cx);
+            assert!(matches!(view.screen, Screen::Rules(_)));
+        });
     }
 
     /// The company rules card is a tab stop, and Enter and Space open the rules.
@@ -4617,9 +4944,17 @@ mod tests {
         cx.update(runner::desktop::init);
         let mut report = samples::report_good();
         report.approval.state = Some(open_pact_core::DeviceStatus::Revoked);
-        let (_view, cx) = check_window(cx, report);
+        let (view, cx) = check_window(cx, report);
+        view.update_in(cx, |view, _, _| view.removable = true);
         draw(cx);
-        assert!(cx.debug_bounds("rules-from-revoked").is_some());
+        // Both actions sit in the card that holds them.
+        let card = cx
+            .debug_bounds("revoked-actions")
+            .expect("the actions card");
+        for button in ["rules-from-revoked", "uninstall-from-revoked"] {
+            let at = cx.debug_bounds(button).expect("the button");
+            assert!(card.contains(&at.center()), "{button} sits in its card");
+        }
     }
 
     /// `CompanyRules` has no `Clone`: the same sample again.
