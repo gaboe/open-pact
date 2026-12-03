@@ -999,7 +999,7 @@ impl Report {
                 self.issue(
                     urgency,
                     format!("Gateway at {}: {message}", record.time),
-                    hint,
+                    &hint,
                     command,
                     "check",
                     &deadline,
@@ -1378,7 +1378,7 @@ fn finding_hint(
     manifest: Option<&Manifest>,
     evidence: &ClaimEvidence,
     message: &str,
-) -> &'static str {
+) -> std::borrow::Cow<'static, str> {
     manifest
         .filter(|manifest| Some(manifest.hash()) == evidence.manifest.as_ref())
         .and_then(|manifest| {
@@ -1399,7 +1399,9 @@ fn finding_hint(
                 )
             })
         })
-        .unwrap_or("Fix the reported item. Tell IT if the cause is unclear.")
+        .unwrap_or(std::borrow::Cow::Borrowed(
+            "Fix the reported item. Tell IT if the cause is unclear.",
+        ))
 }
 
 #[cfg(test)]

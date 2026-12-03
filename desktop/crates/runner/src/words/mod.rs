@@ -2568,3 +2568,35 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod windows_length_text_tests {
+    use super::*;
+
+    /// The English text of the Windows length hint for a minimum, as the client library writes it.
+    fn english_hint(min: i32) -> String {
+        if min <= 14 {
+            format!(
+                "This is a rule of this computer, not your password. Run net accounts /minpwlen:{min} in an administrator terminal, or ask whoever manages this computer."
+            )
+        } else {
+            format!(
+                "This is a rule of this computer, not your password. Open Local Security Policy > Account Policies > Password Policy > Minimum password length, set it to {min}, with 'Relax minimum password length limits' enabled, or ask whoever manages this computer."
+            )
+        }
+    }
+
+    #[test]
+    fn the_czech_length_hint_shows_the_manifest_number_and_no_placeholder() {
+        for min in [1, 10, 14, 15, 128] {
+            let czech = library_text(&CS, &english_hint(min));
+            assert!(!czech.contains("<N>") && !czech.contains("{}"), "{czech}");
+            assert!(czech.contains(&min.to_string()), "{czech}");
+            assert!(
+                czech.starts_with("Toto je pravidlo tohoto počítače"),
+                "{czech}"
+            );
+        }
+        assert!(library_text(&CS, &english_hint(10)).contains("/minpwlen:10"));
+    }
+}

@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use open_pact_core::{Accepted, Os};
 
 const COMPLIANT: &[(&str, &[&str])] = &[
@@ -36,7 +38,7 @@ pub fn fix_hint_for_rule_requiring(
     value: &str,
     os: Os,
     required: Option<&Accepted>,
-) -> Option<&'static str> {
+) -> Option<Cow<'static, str>> {
     let version = if rule == format!("builtin:{check}@2") {
         2
     } else {
@@ -48,30 +50,39 @@ pub fn fix_hint_for_rule_requiring(
 /// The fix text for the Windows password length, picked by the minimum that the manifest requires:
 /// a limit that `net accounts` takes, a limit that only Local Security Policy takes, or one that
 /// Windows does not allow. Without a required minimum, it gives no steps.
-fn windows_length_hint(required: Option<&Accepted>) -> &'static str {
+fn windows_length_hint(required: Option<&Accepted>) -> Cow<'static, str> {
     match required {
-        Some(Accepted::Min(limit)) if limit.min <= 14 => {
-            "This is a rule of this computer, not your password. Run net accounts /minpwlen:<N> in an administrator terminal, or ask whoever manages this computer."
-        }
-        Some(Accepted::Min(limit)) if limit.min <= 128 => {
-            "This is a rule of this computer, not your password. Open Local Security Policy > Account Policies > Password Policy > Minimum password length, with 'Relax minimum password length limits' enabled, or ask whoever manages this computer."
-        }
-        Some(Accepted::Min(_)) => {
-            "Windows allows at most 128 characters for this rule. Ask the company to lower this requirement."
-        }
-        _ => {
-            "This is a rule of this computer, not your password. Ask whoever manages this computer."
-        }
+        Some(Accepted::Min(limit)) if limit.min <= 14 => Cow::Owned(format!(
+            "This is a rule of this computer, not your password. Run net accounts /minpwlen:{} in an administrator terminal, or ask whoever manages this computer.",
+            limit.min
+        )),
+        Some(Accepted::Min(limit)) if limit.min <= 128 => Cow::Owned(format!(
+            "This is a rule of this computer, not your password. Open Local Security Policy > Account Policies > Password Policy > Minimum password length, set it to {}, with 'Relax minimum password length limits' enabled, or ask whoever manages this computer.",
+            limit.min
+        )),
+        Some(Accepted::Min(_)) => Cow::Borrowed(
+            "Windows allows at most 128 characters for this rule. Ask the company to lower this requirement.",
+        ),
+        _ => Cow::Borrowed(
+            "This is a rule of this computer, not your password. Ask whoever manages this computer.",
+        ),
     }
 }
-
 fn fix_hint_version(
     check: &str,
     value: &str,
     os: Os,
     version: u32,
     required: Option<&Accepted>,
-) -> Option<&'static str> {
+) -> Option<Cow<'static, str>> {
+    // The Windows length text names the number that the manifest requires, so it is built, not a constant.
+    if check == "password_min_length" && os == Os::Windows && value != "unknown" {
+        return Some(windows_length_hint(required));
+    }
+    fix_hint_text(check, value, os, version).map(Cow::Borrowed)
+}
+
+fn fix_hint_text(check: &str, value: &str, os: Os, version: u32) -> Option<&'static str> {
     let (_, good) = COMPLIANT.iter().find(|(id, _)| *id == check)?;
     if good.contains(&value) {
         return None;
@@ -169,7 +180,6 @@ fn fix_hint_version(
         ("password_min_length", Os::Macos) => Some(
             "This is a rule of this computer, not your password. The open-pact app can raise it with an admin prompt, or ask whoever manages this computer.",
         ),
-        ("password_min_length", Os::Windows) => Some(windows_length_hint(required)),
         ("password_min_length", Os::Linux) => Some(
             "Set 'minlen' in /etc/security/pwquality.conf and make sure PAM uses pam_pwquality.",
         ),
@@ -264,7 +274,12 @@ mod tests {
     use super::*;
 
     /// The hint for the control whose rule is `rule` (`builtin:<id>@2`), without a requirement.
-    fn fix_hint_for_rule(rule: &str, check: &str, value: &str, os: Os) -> Option<&'static str> {
+    fn fix_hint_for_rule(
+        rule: &str,
+        check: &str,
+        value: &str,
+        os: Os,
+    ) -> Option<Cow<'static, str>> {
         fix_hint_for_rule_requiring(rule, check, value, os, None)
     }
 
@@ -274,7 +289,7 @@ mod tests {
         value: &str,
         os: Os,
         required: Option<&Accepted>,
-    ) -> Option<&'static str> {
+    ) -> Option<Cow<'static, str>> {
         fix_hint_version(check, value, os, 1, required)
     }
 
@@ -321,7 +336,7 @@ mod tests {
         assert_eq!(
             fix_hint("os_auto_updates", "unknown", Os::Macos),
             Some(
-                "This check could not read the setting. Run the check again; if it stays unknown, tell IT."
+                "This check could not read the setting. Run the check again; if it stays unknown, tell IT.".into()
             )
         );
     }
@@ -344,7 +359,7 @@ mod tests {
     }
 
     /// The hint under the version-1 rule, the one a control without `@2` runs.
-    fn fix_hint(check: &str, value: &str, os: Os) -> Option<&'static str> {
+    fn fix_hint(check: &str, value: &str, os: Os) -> Option<Cow<'static, str>> {
         fix_hint_for(check, value, os, None)
     }
 
@@ -386,11 +401,17 @@ mod tests {
         };
         for min in [1, 10, 14] {
             assert!(hint(Some(min)).contains("net accounts /minpwlen:"), "{min}");
+            assert!(
+                hint(Some(min)).contains(&format!("/minpwlen:{min} ")),
+                "{min}"
+            );
+            assert!(!hint(Some(min)).contains("<N>"), "{min}");
             assert!(!hint(Some(min)).contains("Local Security Policy"), "{min}");
         }
         for min in [15, 16, 128] {
             let text = hint(Some(min));
             assert!(text.contains("Local Security Policy"), "{min}");
+            assert!(text.contains(&format!("set it to {min},")), "{min}");
             assert!(
                 text.contains("Relax minimum password length limits"),
                 "{min}"

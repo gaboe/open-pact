@@ -867,6 +867,12 @@ impl Details {
     }
 }
 
+/// The version of the running app, shown in the strip header next to the details title. It is the
+/// version of this crate, the same one the update check reports.
+pub fn version_label() -> String {
+    format!("open-pact {}", env!("CARGO_PKG_VERSION"))
+}
+
 /// The blocks of each command: its input, the command, its output, its error text and its last
 /// line. A block with no text is not drawn and not copied. A command's output stays as the
 /// command wrote it, with its trailing newlines.
@@ -1076,7 +1082,19 @@ pub fn terminal_drawer_with(
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(rgb(pal().term_dim))
                 .on_click(toggle)
-                .child(w.chrome.terminal)
+                .child(
+                    div()
+                        .flex()
+                        .items_baseline()
+                        .gap_2()
+                        .child(w.chrome.terminal)
+                        .child(
+                            div()
+                                .font_weight(FontWeight::NORMAL)
+                                .text_size(px(10.5))
+                                .child(version_label()),
+                        ),
+                )
                 .child(
                     div()
                         .flex()
@@ -2240,6 +2258,13 @@ mod copy_text_tests {
             end: End::Ended,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn the_strip_header_names_the_running_version() {
+        let label = crate::desktop::version_label();
+        assert!(label.starts_with("open-pact "));
+        assert!(label.ends_with(env!("CARGO_PKG_VERSION")));
     }
 
     #[test]
