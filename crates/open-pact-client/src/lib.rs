@@ -9803,6 +9803,110 @@ grace = "1d"
         assert_eq!(sending_saved(&home), (true, false));
     }
 
+    fn newer_interval(signed: &str) -> String {
+        signed.replacen("interval = \"55m\"", "interval = \"5m\"", 1)
+    }
+
+    #[tokio::test]
+    async fn accept_and_check_accepts_the_new_manifest_and_then_runs_the_check() {
+        let fixture = claim_fixture_replying(
+            None,
+            newer_interval,
+            grown_checkpoint,
+            valid_pair,
+            None,
+            None,
+        )
+        .await;
+        let new = Manifest::parse(
+            newer_interval(&std::fs::read_to_string(fixture.home.file("manifest.toml")).unwrap())
+                .as_bytes(),
+        )
+        .unwrap();
+        dev_key::save(&fixture.home.file("owner-dev.pem"), &dev_key::generate()).unwrap();
+        PRETEND_JOB_ON.set(true);
+        let session = session_of(&fixture.home);
+        // The fake log knows only the old manifest, so the check fails after the accept: the accept
+        // is not undone and the check's failure is the inner error.
+        let (_warning, check) = session
+            .accept_and_check_with(Some(new.hash().clone()), |_| {})
+            .await
+            .unwrap();
+        PRETEND_JOB_ON.set(false);
+        let posts = fixture.gateway.posts();
+        assert_eq!(
+            posts[..2],
+            ["POST /v1/nonce", "POST /v1/device/accept"],
+            "the accept comes first: {posts:?}"
+        );
+        assert!(
+            posts[2..].contains(&"POST /v1/log/mine".to_string()),
+            "the check starts right after it: {posts:?}"
+        );
+        assert!(check.is_err(), "{check:?}");
+    }
+
+    #[tokio::test]
+    async fn accept_and_check_sends_a_claim_for_the_manifest_the_device_signed() {
+        let fixture = claim_fixture_replying(
+            None,
+            |signed| signed.to_string(),
+            grown_checkpoint,
+            valid_pair,
+            None,
+            None,
+        )
+        .await;
+        let signed = Manifest::parse(
+            std::fs::read_to_string(fixture.home.file("manifest.toml"))
+                .unwrap()
+                .as_bytes(),
+        )
+        .unwrap();
+        dev_key::save(&fixture.home.file("owner-dev.pem"), &dev_key::generate()).unwrap();
+        PRETEND_JOB_ON.set(true);
+        let session = session_of(&fixture.home);
+        let (_warning, check) = session
+            .accept_and_check_with(Some(signed.hash().clone()), |_| {})
+            .await
+            .unwrap();
+        PRETEND_JOB_ON.set(false);
+        let report = check.expect("the check ran and the gateway accepted the claim");
+        assert!(report.accepted);
+        let body: Value =
+            serde_json::from_str(&fixture.gateway.bodies("POST /v1/claim").remove(0)).unwrap();
+        let jws = verify_claim(body["jws"].as_str().unwrap()).unwrap();
+        assert_eq!(&jws.claim().manifest, signed.hash());
+    }
+
+    #[tokio::test]
+    async fn accept_and_check_refused_for_a_changed_manifest_sends_no_claim() {
+        let fixture = claim_fixture_replying(
+            None,
+            newer_interval,
+            grown_checkpoint,
+            valid_pair,
+            None,
+            None,
+        )
+        .await;
+        // The owner read the manifest the device already signed, not the one now published.
+        let shown =
+            Manifest::parse(&std::fs::read(fixture.home.file("manifest.toml")).unwrap()).unwrap();
+        let session = session_of(&fixture.home);
+        let error = session
+            .accept_and_check_with(Some(shown.hash().clone()), |_| {})
+            .await
+            .unwrap_err();
+        PRETEND_JOB_ON.set(false);
+        assert_eq!(format!("{error:#}"), MANIFEST_CHANGED);
+        assert!(
+            fixture.gateway.posts().is_empty(),
+            "no accept and no claim: {:?}",
+            fixture.gateway.posts()
+        );
+    }
+
     #[tokio::test]
     async fn a_schedule_off_that_ran_while_the_join_waited_wins_at_step_5() {
         let fixture = claim_fixture().await;

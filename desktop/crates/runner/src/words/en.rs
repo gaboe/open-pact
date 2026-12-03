@@ -328,7 +328,7 @@ pub const WORDS: Words = Words {
             format!("Sent {sent}. Fix the items below, then press Check now.")
         },
         changed_title: "Your company changed its rules",
-        changed_body: "Review the new rules. Agreeing records that you accept them.",
+        changed_body: "Review the new rules. Agreeing records that you accept them. Then the app checks this computer and sends the result at once.",
         change_names: &[
             ("disclosed_metadata", "What each check sends"),
             ("claim_retention", "How long results are kept"),

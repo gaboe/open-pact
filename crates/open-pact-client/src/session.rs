@@ -247,28 +247,52 @@ impl Session {
         on_step: impl FnMut(JoinStep) + Send + 'static,
     ) -> Result<Option<String>> {
         // The lock is taken inside the scope, so that a wait for the scheduled job reaches `on_step`.
-        let code = json_out::scope(Json::observed(Answers::default(), on_step), async {
-            let code = async {
-                let _lock = home_lock::writer(&self.home.0).await?;
-                crate::accept_expecting(
-                    &self.home,
-                    true,
-                    self.insecure_dev,
-                    &self.cli,
-                    expected.as_ref(),
-                )
-                .await
-            }
-            .await;
-            (code, json_out::last_note(), json_out::take_warning())
+        json_out::scope(Json::observed(Answers::default(), on_step), async {
+            let _lock = home_lock::writer(&self.home.0).await?;
+            self.accept_locked(expected).await
         })
+        .await
+    }
+
+    /// `accept_with`, and then the check under the same home lock, so that nothing runs between the
+    /// two. Gives the accept warning and the check: its failure is the inner `Err`. A refused accept
+    /// (`MANIFEST_CHANGED` or any other) is the outer `Err` and sends no claim.
+    pub async fn accept_and_check_with(
+        &self,
+        expected: Option<open_pact_core::ManifestHash>,
+        on_step: impl FnMut(JoinStep) + Send + 'static,
+    ) -> Result<(Option<String>, Result<ClaimReport, String>)> {
+        json_out::scope(Json::observed(Answers::default(), on_step), async {
+            let _lock = home_lock::writer(&self.home.0).await?;
+            let warning = self.accept_locked(expected).await?;
+            let check = match crate::check_report(&self.home, self.insecure_dev, &self.cli).await {
+                Ok(run) => run.report,
+                Err(error) => Err(format!("{error:#}")),
+            };
+            Ok((warning, check))
+        })
+        .await
+    }
+
+    /// The accept part, for a caller that holds the home lock inside a `json_out::scope`.
+    async fn accept_locked(
+        &self,
+        expected: Option<open_pact_core::ManifestHash>,
+    ) -> Result<Option<String>> {
+        let code = crate::accept_expecting(
+            &self.home,
+            true,
+            self.insecure_dev,
+            &self.cli,
+            expected.as_ref(),
+        )
         .await;
         match code {
-            (Ok(code), _, warning) if code == std::process::ExitCode::SUCCESS => Ok(warning),
-            (Ok(_), note, _) => Err(anyhow!(
-                note.unwrap_or_else(|| "accept did not finish".into())
+            Ok(code) if code == std::process::ExitCode::SUCCESS => Ok(json_out::take_warning()),
+            Ok(_) => Err(anyhow!(
+                json_out::last_note().unwrap_or_else(|| "accept did not finish".into())
             )),
-            (Err(error), _, _) => Err(error),
+            Err(error) => Err(error),
         }
     }
 

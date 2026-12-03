@@ -540,7 +540,10 @@ impl Outcome {
             Self::RecheckFailed(None, error, _) => error.clone(),
             Self::Rechecked(check, _, _, _) => (e.denied)(&check.reasons.join("; ")),
             Self::Changes(changes, _) => (e.changes)(changes.changes.len()),
-            Self::Accepted { status, .. } => verdict_text(w, status.verdict),
+            Self::Accepted { status, check, .. } => match check {
+                Ok(_) => verdict_text(w, status.verdict),
+                Err(error) => format!("{}; check failed: {error}", verdict_text(w, status.verdict)),
+            },
             Self::AcceptRefused(_) => e.manifest_changed.into(),
             Self::Removed(output, _) => library_text(w, &first(output)),
             Self::UninstallPreview(plan, notes) => (e.steps_notes)(plan.steps.len(), notes.len()),
@@ -1142,18 +1145,18 @@ impl AppView {
             }),
             Operation::Accept(shown) => engine.call("Accept", Outcome::summary, async move {
                 let session = session_of(&installed)?;
-                let warning = match session.accept_with(Some(shown), on_step()).await {
-                    Ok(warning) => warning,
+                // The check runs at once under the same lock, so that the screen shows the result
+                // under the new manifest.
+                let (warning, check) = match session
+                    .accept_and_check_with(Some(shown), on_step())
+                    .await
+                {
+                    Ok(both) => both,
                     Err(error) if format!("{error:#}") == open_pact_client::MANIFEST_CHANGED => {
                         return Ok(Outcome::AcceptRefused(format!("{error:#}")));
                     }
                     Err(error) => return Err(format!("{error:#}")),
                 };
-                // The check runs at once, so that the screen shows the result under the new manifest.
-                let check = session
-                    .check_with(on_step())
-                    .await
-                    .map_err(|e| format!("{e:#}"));
                 let status = status_of(&session).await?;
                 Ok(Outcome::Accepted {
                     status,

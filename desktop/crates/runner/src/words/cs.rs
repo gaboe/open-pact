@@ -352,7 +352,7 @@ pub const WORDS: Words = Words {
             format!("Odesláno {sent}. Opravte položky níže a potom stiskněte Zkontrolovat teď.")
         },
         changed_title: "Firma změnila svá pravidla",
-        changed_body: "Projděte si nová pravidla. Souhlasem zaznamenáte, že je přijímáte.",
+        changed_body: "Projděte si nová pravidla. Souhlasem zaznamenáte, že je přijímáte. Potom aplikace hned zkontroluje tento počítač a odešle výsledek.",
         change_names: &[
             ("disclosed_metadata", "Co kontrola odesílá"),
             ("claim_retention", "Jak dlouho se výsledky uchovávají"),
