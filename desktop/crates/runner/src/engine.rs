@@ -364,7 +364,10 @@ fn refresh_and_retarget(
     let state = refresh_installed_with(runner, log, bundled, installed, with_job)?;
     if with_job && state != Installed::Missing {
         let place = log.begin("Move the scheduled task to the job program");
-        log.finish(place, retarget().map(|done| format!("{done:?}")));
+        log.finish(
+            place,
+            retarget().map(|done| Said::of(|w| (w.engine.retarget_done)(done))),
+        );
     }
     Ok(state)
 }

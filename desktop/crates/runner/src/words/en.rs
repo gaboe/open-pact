@@ -94,6 +94,10 @@ pub const WORDS: Words = Words {
                 "Move the scheduled job to the installed command line tool",
                 "Move the background task",
             ),
+            (
+                "Move the scheduled task to the job program",
+                "Move the background task",
+            ),
             ("Install the command line tool", "Set up the helper program"),
             (
                 "Schedule on --system (administrator)",
@@ -736,6 +740,28 @@ pub const WORDS: Words = Words {
                 _ => "",
             };
             format!("The device key is stored in the file {path}.{why}")
+        },
+        retarget_done: |done: open_pact_client::Retarget| {
+            match done {
+                open_pact_client::Retarget::Changed => {
+                    "The background task now runs the job program."
+                }
+                open_pact_client::Retarget::NotWindows => {
+                    "This is not Windows, so there is no task to move."
+                }
+                open_pact_client::Retarget::NoTask => "No background task was found for this home.",
+                open_pact_client::Retarget::Disabled => {
+                    "The background task is turned off, so it was not changed."
+                }
+                open_pact_client::Retarget::SystemTask => "The computer-wide task stays as it is.",
+                open_pact_client::Retarget::NotConsoleClient => {
+                    "The background task already runs another program, so it was not changed."
+                }
+                open_pact_client::Retarget::NoJobProgram => {
+                    "The job program is not beside the console client, so the task was not changed."
+                }
+            }
+            .to_owned()
         },
         system_job_finished: "The administrator step finished. The main screen shows if the computer-wide task is working.",
         verdicts: &[("alarm", "serious problem")],

@@ -92,6 +92,10 @@ pub const WORDS: Words = Words {
                 "Aktualizace pomocného programu",
             ),
             ("Remove preview", "Seznam k odebrání"),
+            (
+                "Move the scheduled task to the job program",
+                "Přesun úlohy na pozadí",
+            ),
             ("Remove open-pact", "Odebrání open-pact"),
             ("Remove another copy", "Odebrání jiné kopie"),
             (
@@ -897,6 +901,30 @@ pub const WORDS: Words = Words {
                 _ => "",
             };
             format!("Klíč počítače je uložený v souboru {path}.{why}")
+        },
+        retarget_done: |done: open_pact_client::Retarget| {
+            match done {
+                open_pact_client::Retarget::Changed => "Úloha na pozadí nyní spouští program úloh.",
+                open_pact_client::Retarget::NotWindows => {
+                    "Nejde o Windows, takže není co přesouvat."
+                }
+                open_pact_client::Retarget::NoTask => {
+                    "Úloha na pozadí pro tento domov nebyla nalezena."
+                }
+                open_pact_client::Retarget::Disabled => {
+                    "Úloha na pozadí je vypnutá, proto se nezměnila."
+                }
+                open_pact_client::Retarget::SystemTask => {
+                    "Úloha pro celý počítač zůstává beze změny."
+                }
+                open_pact_client::Retarget::NotConsoleClient => {
+                    "Úloha na pozadí už spouští jiný program, proto se nezměnila."
+                }
+                open_pact_client::Retarget::NoJobProgram => {
+                    "Program úloh není vedle konzolového klienta, proto se úloha nezměnila."
+                }
+            }
+            .to_owned()
         },
         system_job_finished: "Krok správce skončil. Hlavní obrazovka ukáže, zda úloha pro celý počítač funguje.",
         verdicts: &[

@@ -4747,6 +4747,21 @@ fn refresh_job_with(
         save(home, JOB_REFRESH, &known)?;
         return Ok(false);
     }
+    // Only the trigger differs when the task already runs the action this job builds. `/Change /TR`
+    // does not move the trigger, so a rewrite would change nothing and would repeat on every wake.
+    let action_is_ours = observed.windows_task.as_ref().is_some_and(|task| {
+        let [action] = task.actions.as_slice() else {
+            return false;
+        };
+        observed_action_matches(action, &job.argv[0], &windows_task_arguments(&job))
+    });
+    if action_is_ours
+        && applied
+            .as_ref()
+            .is_some_and(|applied| desired.same_intent(applied))
+    {
+        return Ok(false);
+    }
     rewrite(&job)?;
     save(home, APPLIED, &desired)?;
     // `/Change /TR` fixes the action only. A trigger that is not the one this client installs
@@ -7519,6 +7534,65 @@ esac
         assert_eq!(*written.borrow(), [program]);
         let record: String = home.read_json(JOB_REFRESH).unwrap().unwrap();
         assert!(record.ends_with(program), "{record}");
+    }
+
+    #[test]
+    fn a_task_with_our_action_and_another_trigger_is_not_rewritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let (home, _plist, _job) = stale_launch_agent(dir.path());
+        let executable = Path::new("C:\\Pact\\open-pact-client.exe");
+        save(
+            &home,
+            APPLIED,
+            &Applied {
+                run_as: RunAs::User,
+                executable: executable.to_path_buf(),
+                user_home: None,
+            },
+        )
+        .unwrap();
+        // The task runs the job program with the arguments of this home, or another program.
+        let run = |ours: bool| {
+            let rewrites = std::cell::Cell::new(0);
+            let changed = refresh_job_with(
+                &home,
+                executable,
+                open_pact_core::Os::Windows,
+                |_| true,
+                |_, job| {
+                    let path = if ours {
+                        job.argv[0].clone()
+                    } else {
+                        "C:\\Old\\open-pact-client.exe".to_owned()
+                    };
+                    let args = windows_task_arguments(job);
+                    let mut task = task_state(&[(path.as_str(), args.as_str())]);
+                    task.repetition = Some("PT5M".into());
+                    Ok(Observed {
+                        exists: true,
+                        matches: false,
+                        windows_task: Some(task),
+                        ..Observed::default()
+                    })
+                },
+                |_| {
+                    rewrites.set(rewrites.get() + 1);
+                    Ok(())
+                },
+            )
+            .unwrap();
+            (changed, rewrites.get())
+        };
+        assert_eq!(
+            run(true),
+            (false, 0),
+            "same action, other trigger: no /Change /TR"
+        );
+        assert!(
+            !home.file(JOB_REFRESH).exists(),
+            "no record for a skipped rewrite"
+        );
+        assert_eq!(run(false), (true, 1), "another action is still rewritten");
     }
 
     #[test]

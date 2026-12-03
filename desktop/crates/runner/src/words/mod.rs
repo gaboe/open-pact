@@ -689,6 +689,8 @@ pub struct EngineWords {
     /// path of the key file and why it is a file, when the join said: `no_usable_tpm`,
     /// `software_key_asked` or `existing_file`.
     pub device_key_file: fn(&str, Option<&str>) -> String,
+    /// The result of the move of the per-user task (`open_pact_client::Retarget`).
+    pub retarget_done: fn(open_pact_client::Retarget) -> String,
     pub system_job_finished: &'static str,
     /// The verdicts of a status as (English, text). See `status_text::verdict_word`.
     pub verdicts: &'static [(&'static str, &'static str)],
@@ -2675,5 +2677,34 @@ mod windows_length_text_tests {
         }
         let czech = library_text(&CS, &english_hint(129));
         assert!(czech.contains("nejvýše 128 znaků"), "{czech}");
+    }
+}
+
+#[cfg(test)]
+mod retarget_words_tests {
+    use super::*;
+
+    #[test]
+    fn the_czech_retarget_journal_line_has_no_english_text_or_variant_name() {
+        let label = translate(
+            CS.chrome.operations,
+            "Move the scheduled task to the job program",
+        );
+        assert_eq!(label, "Přesun úlohy na pozadí");
+        assert_ne!(label, "Move the scheduled task to the job program");
+        for done in [
+            open_pact_client::Retarget::Changed,
+            open_pact_client::Retarget::NotWindows,
+            open_pact_client::Retarget::NoTask,
+            open_pact_client::Retarget::Disabled,
+            open_pact_client::Retarget::SystemTask,
+            open_pact_client::Retarget::NotConsoleClient,
+            open_pact_client::Retarget::NoJobProgram,
+        ] {
+            let text = (CS.engine.retarget_done)(done);
+            assert!(!text.contains(&format!("{done:?}")), "{text}");
+            assert!(!text.split_whitespace().any(|word| word == "the"), "{text}");
+            assert_ne!(text, (EN.engine.retarget_done)(done), "{text}");
+        }
     }
 }
