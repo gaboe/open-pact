@@ -1,11 +1,7 @@
 [advisories]
 unmaintained = "workspace"
 yanked = "deny"
-ignore = [
-    # pin-project-lite 0.2.11 to 0.2.18 were yanked on 2026-12-02 with no advisory; 0.2.19 is younger than our 7-day publish-age rule.
-    # Remove this entry when 0.2.19 or later is 7 days old and the lock file moves to it.
-    { crate = "pin-project-lite@0.2.17", reason = "yanked upstream with no advisory; next version too new" },
-]
+ignore = []
 
 [bans]
 multiple-versions = "warn"
