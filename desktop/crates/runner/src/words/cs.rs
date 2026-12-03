@@ -835,6 +835,7 @@ pub const WORDS: Words = Words {
         needs_admin: "potřebuje práva správce; nic nebylo odesláno",
         restarted: "spustila se kopie aplikace se správcovskými právy",
         denied: |reasons: &str| format!("zamítnuto: {reasons}"),
+        check_failed: |why: &str| format!("kontrola selhala: {why}"),
         changes: |count: usize| {
             let count = i64::try_from(count).unwrap_or(i64::MAX);
             format!("{count} {}", plural(count, "změna", "změny", "změn"))

@@ -151,7 +151,12 @@ pub(crate) async fn writer(home: &Path) -> Result<HomeLock> {
     let mut announced = false;
     loop {
         match file.try_lock() {
-            Ok(()) => return Ok(HomeLock(file)),
+            Ok(()) => {
+                if announced {
+                    crate::json_out::job_done();
+                }
+                return Ok(HomeLock(file));
+            }
             Err(TryLockError::WouldBlock) if Instant::now() < deadline => {
                 if !announced {
                     announced = true;
@@ -401,6 +406,41 @@ mod tests {
             "{steps:?}"
         );
         drop(held);
+    }
+
+    #[tokio::test]
+    async fn a_writer_that_gets_the_lock_after_a_wait_ends_the_wait_step() {
+        use crate::json_out::{Answers, Json, StepState, WAITING_FOR_JOB, scope};
+        set_wait_for_tests(Duration::from_millis(400));
+        let (_dir, home) = home();
+        let held = exclusive(&home).unwrap();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            drop(held);
+        });
+        let steps = Arc::new(Mutex::new(Vec::new()));
+        let seen = steps.clone();
+        let lock = scope(
+            Json::observed(Answers::default(), move |step| {
+                seen.lock().unwrap().push(step)
+            }),
+            writer(&home),
+        )
+        .await
+        .expect("the lock frees before the deadline");
+        release.join().unwrap();
+        drop(lock);
+        let steps = steps.lock().unwrap();
+        let states: Vec<StepState> = steps
+            .iter()
+            .filter(|step| step.title == WAITING_FOR_JOB)
+            .map(|step| step.state)
+            .collect();
+        assert_eq!(
+            states,
+            vec![StepState::Waiting, StepState::Done],
+            "{steps:?}"
+        );
     }
 
     #[cfg(unix)]

@@ -542,7 +542,11 @@ impl Outcome {
             Self::Changes(changes, _) => (e.changes)(changes.changes.len()),
             Self::Accepted { status, check, .. } => match check {
                 Ok(_) => verdict_text(w, status.verdict),
-                Err(error) => format!("{}; check failed: {error}", verdict_text(w, status.verdict)),
+                Err(error) => format!(
+                    "{}; {}",
+                    verdict_text(w, status.verdict),
+                    (e.check_failed)(error)
+                ),
             },
             Self::AcceptRefused(_) => e.manifest_changed.into(),
             Self::Removed(output, _) => library_text(w, &first(output)),
@@ -2403,6 +2407,16 @@ fn rejection_panel(w: &Words, check: &ClaimReport) -> Div {
         .children(rows)
 }
 
+/// Whether the note says the screen waits for the scheduled job. It does while the last lock
+/// step is a wait; the end step that follows a wait stops it.
+fn waiting_for_job_note(steps: &[JoinStep]) -> bool {
+    steps
+        .iter()
+        .rev()
+        .find(|step| step.title == WAITING_FOR_JOB)
+        .is_some_and(|step| step.state == StepState::Waiting)
+}
+
 fn step_view(w: &Words, event: &JoinStep) -> Div {
     let done = event.state == StepState::Done;
     let text = library_text(w, &event.title);
@@ -2816,7 +2830,7 @@ impl Render for AppView {
         page = page.child(content);
         // The loading screen names its step itself.
         if self.busy && !matches!(self.screen, Screen::Loading) {
-            let waiting = self.steps.iter().any(|step| step.title == WAITING_FOR_JOB);
+            let waiting = waiting_for_job_note(&self.steps);
             page = page.child(note(if waiting {
                 w.chrome.waiting_for_job
             } else {
@@ -3507,7 +3521,7 @@ mod tests {
         Enrolment, IncomingStep, LinkDecision, LinkNotice, MissingTool, Notice, Outcome, Reason,
         Removed, Screen, Unreadable, after_failed_removal, failed_join, incoming_step,
         join_failure, link_decision, link_waits, remove_everything, removed_title,
-        screen_without_tool,
+        screen_without_tool, waiting_for_job_note,
     };
     #[cfg(feature = "snapshot")]
     use runner::lang::Lang;
@@ -3522,6 +3536,38 @@ mod tests {
     #[cfg(feature = "snapshot")]
     use std::path::Path;
     use std::path::PathBuf;
+
+    #[test]
+    fn the_waiting_note_shows_only_while_the_last_wait_lasts() {
+        use open_pact_client::{JoinStep, StepState, WAITING_FOR_JOB};
+        let wait = |state| JoinStep {
+            step: 0,
+            title: WAITING_FOR_JOB.to_owned(),
+            state,
+            detail: None,
+        };
+        let other = JoinStep {
+            step: 1,
+            title: "Check".to_owned(),
+            state: StepState::Done,
+            detail: None,
+        };
+        assert!(!waiting_for_job_note(&[]));
+        assert!(waiting_for_job_note(&[wait(StepState::Waiting)]));
+        assert!(waiting_for_job_note(&[
+            wait(StepState::Waiting),
+            other.clone()
+        ]));
+        assert!(!waiting_for_job_note(&[
+            wait(StepState::Waiting),
+            wait(StepState::Done)
+        ]));
+        assert!(!waiting_for_job_note(&[
+            wait(StepState::Waiting),
+            wait(StepState::Done),
+            other,
+        ]));
+    }
 
     #[cfg(feature = "snapshot")]
     /// What the app protects after `outcome`, given what it protected before.

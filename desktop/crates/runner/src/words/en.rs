@@ -676,6 +676,7 @@ pub const WORDS: Words = Words {
         needs_admin: "needs administrator rights; nothing was sent",
         restarted: "the administrator copy of the app started",
         denied: |reasons: &str| format!("denied: {reasons}"),
+        check_failed: |why: &str| format!("check failed: {why}"),
         changes: |count: usize| format!("{count} changes"),
         steps_notes: |steps: usize, notes: usize| format!("{steps} steps, {notes} notes"),
         steps_done_left: |done: usize, left: usize| format!("{done} steps done, {left} left"),

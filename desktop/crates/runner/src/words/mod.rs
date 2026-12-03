@@ -611,6 +611,8 @@ pub struct EngineWords {
     pub needs_admin: &'static str,
     pub restarted: &'static str,
     pub denied: fn(&str) -> String,
+    /// The argument is the error of a check that ran after a write.
+    pub check_failed: fn(&str) -> String,
     pub changes: fn(usize) -> String,
     pub steps_notes: fn(usize, usize) -> String,
     pub steps_done_left: fn(usize, usize) -> String,
@@ -1524,6 +1526,11 @@ pub(crate) mod wording_checks {
             "EngineWords::denied"
         );
         assert_ne!(
+            (EN.engine.check_failed)("x"),
+            (CS.engine.check_failed)("x"),
+            "EngineWords::check_failed"
+        );
+        assert_ne!(
             (EN.engine.changes)(3),
             (CS.engine.changes)(3),
             "EngineWords::changes"
@@ -1659,6 +1666,7 @@ mod tests {
             (CS.engine.opened)("fictional", 1),
             (CS.engine.preview)("Fictional Co", true),
             (CS.engine.denied)("fictional reason"),
+            (CS.engine.check_failed)("fictional error"),
             (CS.engine.changes)(2),
             (CS.engine.steps_notes)(1, 2),
             (CS.engine.steps_done_left)(1, 2),

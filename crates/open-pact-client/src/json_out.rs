@@ -463,6 +463,22 @@ pub(crate) fn waiting_for_job() -> bool {
     .unwrap_or(false)
 }
 
+/// The wait for the scheduled job is over and the command holds the lock. An app that got the
+/// wait's event gets the matching end event.
+pub(crate) fn job_done() {
+    with(|json| {
+        let Some(observer) = &json.observer else {
+            return;
+        };
+        (observer.lock().unwrap())(JoinStep {
+            step: 0,
+            title: WAITING_FOR_JOB.to_owned(),
+            state: StepState::Done,
+            detail: None,
+        });
+    });
+}
+
 /// Whether warnings may go to stderr: not for a command that runs silent for an app.
 pub(crate) fn stderr_allowed() -> bool {
     with(|json| json.out.is_some()).unwrap_or(true)
