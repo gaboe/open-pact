@@ -1218,7 +1218,7 @@ mod tests {
         let body = &POWERSHELL[start..];
         let end = body.find("\n}").expect("the function ends") + 2;
         let script = format!(
-            "{}\n$name = ClearedLogName $env:PACT_EVENT_XML; if ($null -eq $name) { $name = '<skip>' }; [Console]::Out.Write($name)",
+            "{}\n$name = ClearedLogName $env:PACT_EVENT_XML; if ($null -eq $name) {{ $name = '<skip>' }}; [Console]::Out.Write($name)",
             &body[..end]
         );
         let output = std::process::Command::new(crate::machine::system_powershell())
