@@ -299,9 +299,10 @@ const BUILTIN_ABOUT: &[(&str, u32, &str)] = &[
             System log and keeps the smaller one (this needs administrator rights). \
             A computer reports since_install, when the output of the rule lists it, both oldest \
             records are at most 1 day before or after the install time, and neither \
-            log has a clear event (Security 1102, System 104), because its log \
-            reaches back to the install and nothing was lost. The manifest minimum \
-            does not change the result. A computer whose logs were cleared reports \
+            log has a clear event (Security 1102, System 104 that names the System \
+            log), because its log reaches back to the install and nothing was lost. \
+            The clearing of another log, such as Application, does not count. The \
+            manifest minimum does not change the result. A computer whose logs were cleared reports \
             the age in days, and so does one whose install time cannot be read. \
             On Linux and macOS the result is the same as version 2.",
     ),

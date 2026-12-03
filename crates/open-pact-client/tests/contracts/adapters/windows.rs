@@ -18,6 +18,7 @@ fn fixture(id: &str, case: &Case) -> Batch {
         "antimalware_signature_age_days" => "signature_days",
         "antimalware_full_scan_age_days" => "full_scan_days",
         "log_oldest_record_days" => "log_retention",
+        "log_cleared" => "log_clear_events",
         "screen_lock" => "lock_policy",
         "web_protection" => "smartscreen",
         other => other,

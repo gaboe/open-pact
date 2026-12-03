@@ -208,22 +208,40 @@ RunSection {
     $install = 'unknown'
     try {
         $time = RegValue $key 'InstallTime'
-        if ($time -match '^[0-9]+$' -and [long]$time -gt 0) { $install = EventEpoch ([DateTime]::FromFileTimeUtc([long]$time)) }
+        if ($time -match '^[0-9]+$' -and [long]$time -gt 0) {
+            $stamp = [DateTime]::FromFileTimeUtc([long]$time)
+            # A time before 2000-01-01 is not an install time; InstallDate then decides.
+            if ($stamp.Year -ge 2000) { $install = EventEpoch $stamp }
+        }
     } catch { }
     if ($install -eq 'unknown') {
         try {
             $date = RegValue $key 'InstallDate'
-            if ($date -match '^[0-9]+$' -and [long]$date -gt 0) { $install = $date }
+            if ($date -match '^[0-9]+$' -and [long]$date -ge 946684800) { $install = $date }
         } catch { }
     }
     Emit 'os_install_epoch' $install
     try {
         if (-not $admin) { throw 'Privilege required' }
+        # Entries: 1102:<epoch> for the newest Security clear, 104:<epoch>:<Channel> for every System
+        # clear event. Event 104 also records the clearing of other logs, so it names the log it cleared.
+        $entries = @()
         $securityClear = EventDate 'Security' '*[System[EventID=1102]]' $true
-        $clears = @($securityClear; EventDate 'System' '*[System[EventID=104]]' $true) | Where-Object { $null -ne $_ }
-        if (@($clears).Count -eq 0) { Emit 'log_cleared' 'null' }
-        else { Emit 'log_cleared' (($clears | Sort-Object -Descending | Select-Object -First 1).ToUniversalTime().ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", [Globalization.CultureInfo]::InvariantCulture)) }
-    } catch { Emit 'log_cleared' 'unknown' }
+        if ($null -ne $securityClear) { $entries += ('1102:' + (EventEpoch $securityClear)) }
+        $query = [Diagnostics.Eventing.Reader.EventLogQuery]::new('System', [Diagnostics.Eventing.Reader.PathType]::LogName, '*[System[EventID=104]]')
+        $reader = [Diagnostics.Eventing.Reader.EventLogReader]::new($query)
+        try {
+            while ($null -ne ($event = $reader.ReadEvent())) {
+                try {
+                    $channel = ''
+                    $node = ([xml]$event.ToXml()).SelectSingleNode("//*[local-name()='Channel']")
+                    if ($null -ne $node) { $channel = ([string]$node.InnerText) -replace '[^A-Za-z0-9 _-]', '' }
+                    $entries += ('104:' + (EventEpoch $event.TimeCreated) + ':' + $channel)
+                } finally { $event.Dispose() }
+            }
+        } finally { $reader.Dispose() }
+        if ($entries.Count -eq 0) { Emit 'log_clear_events' 'none' } else { Emit 'log_clear_events' ($entries -join ';') }
+    } catch { Emit 'log_clear_events' 'unknown' }
 }
 RunSection {
     try {

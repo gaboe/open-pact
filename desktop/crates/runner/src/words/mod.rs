@@ -2592,7 +2592,10 @@ mod windows_length_text_tests {
 
     /// The English text of the Windows length hint for a minimum, from the client library itself.
     fn english_hint(min: i32) -> String {
-        let required = Accepted::Min(Minimum { min });
+        let required = Accepted::Min(Minimum {
+            min,
+            values: Default::default(),
+        });
         open_pact_client::fix_hint_for_rule_requiring(
             "builtin:password_min_length@1",
             "password_min_length",

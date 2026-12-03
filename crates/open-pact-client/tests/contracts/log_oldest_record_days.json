@@ -151,5 +151,12 @@
       "expected": "unknown",
       "known_diff": null
     }
+  ],
+  "uncovered": [
+    {
+      "os": "windows",
+      "result": "since_install",
+      "reason": "Only version 3 reports it, and this adapter runs version 2. The tests of parse_retention_v3 cover it."
+    }
   ]
 }

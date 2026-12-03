@@ -2,6 +2,7 @@
 //! changes one value and prints the document again, so comments and order stay as written.
 use crate::admin::CheckError;
 use crate::text::humanize;
+use crate::words::{EN, Words};
 use open_pact_core::timestamp::parse_date as parse_iso_date;
 use open_pact_core::{Metadata, TrustLevel};
 use std::collections::{BTreeMap, BTreeSet};
@@ -299,6 +300,11 @@ impl Control {
         requirement_text(self, self.requirement(os))
     }
 
+    /// The same text in the words of the app language.
+    pub fn requirement_words(&self, w: &Words, os: Os) -> String {
+        requirement_words(w, self, self.requirement(os))
+    }
+
     /// "days", "characters" and so on, next to a number limit.
     pub fn limit_unit(&self) -> &'static str {
         match self.builtin_id() {
@@ -355,6 +361,14 @@ impl Control {
             Requirement::Max(_) => Requirement::Max(number),
             Requirement::Min(_, values) => Requirement::Min(number, values.clone()),
             _ if self.limit_is_max() => Requirement::Max(number),
+            // A new Windows minimum accepts `since_install` when the output lists it: the gate
+            // refuses a manifest that lists it in the output and does not accept it.
+            _ if os == Os::Windows
+                && matches!(&self.output, Output::Integer { values, .. }
+                    if values.iter().any(|value| value == "since_install")) =>
+            {
+                Requirement::Min(number, vec!["since_install".to_owned()])
+            }
             _ => Requirement::Min(number, Vec::new()),
         }
     }
@@ -505,7 +519,11 @@ fn read_requirement(item: Option<&Item>) -> Requirement {
             return Requirement::Max(max);
         }
         if let Some(min) = number_of(table.get("min")) {
-            return Requirement::Min(min, strings_of(table.get("values")));
+            // The listed values are a set: their order in the file carries no meaning.
+            let mut values = strings_of(table.get("values"));
+            values.sort();
+            values.dedup();
+            return Requirement::Min(min, values);
         }
     }
     Requirement::Reported
@@ -647,8 +665,10 @@ fn limit_text(control: &Control, symbol: &str, number: i64) -> String {
 
 /// What the table shows for one OS.
 /// "90 → 60 days", the change of one number.
-fn number_change(old: i64, new: i64, unit: &str) -> String {
-    if unit.is_empty() {
+fn number_change(w: &Words, old: i64, new: i64, unit: &str) -> String {
+    if translated(w) && unit == "days" {
+        format!("{old} → {}", (w.check.days)(new))
+    } else if unit.is_empty() {
         format!("{old} → {new}")
     } else {
         format!("{old} → {new} {unit}")
@@ -656,25 +676,88 @@ fn number_change(old: i64, new: i64, unit: &str) -> String {
 }
 
 pub fn requirement_text(control: &Control, requirement: &Requirement) -> String {
+    requirement_words(&EN, control, requirement)
+}
+
+/// Whether the words differ from the English text of the table.
+fn translated(w: &Words) -> bool {
+    w.lang != crate::lang::Lang::En
+}
+
+/// "≥ 90 days" or "at least 90 days", in the words of the language. A language that is not
+/// translated keeps the English text of the table.
+fn limit_words(w: &Words, control: &Control, symbol: &str, number: i64) -> String {
+    if translated(w) && control.limit_unit() == "days" {
+        format!("{symbol} {}", (w.check.days)(number))
+    } else {
+        limit_text(control, symbol, number)
+    }
+}
+
+/// What the table shows for one OS, in the words of `w`.
+pub fn requirement_words(w: &Words, control: &Control, requirement: &Requirement) -> String {
+    let label = |value: &str| {
+        if translated(w) {
+            crate::words::translate(
+                w.check.values,
+                &value_label(control.builtin_id(), value, false),
+            )
+        } else {
+            value_label(control.builtin_id(), value, false)
+        }
+    };
     match requirement {
         Requirement::Reported => "reported".into(),
-        Requirement::Values(values) => values
-            .iter()
-            .map(|value| value_label(control.builtin_id(), value, false))
-            .collect::<Vec<_>>()
-            .join(" or "),
-        Requirement::Max(number) => limit_text(control, "≤", *number),
+        Requirement::Values(values) => {
+            let labels: Vec<String> = values.iter().map(|value| label(value)).collect();
+            if translated(w) && labels.len() > 1 {
+                (w.check.one_of)(&labels.join(", "))
+            } else {
+                labels.join(" or ")
+            }
+        }
+        Requirement::Max(number) => limit_words(w, control, "≤", *number),
         Requirement::Min(number, values) => {
-            let limit = limit_text(control, "≥", *number);
+            let limit = limit_words(w, control, "≥", *number);
             if values.is_empty() {
                 return limit;
             }
-            let listed: Vec<String> = values
-                .iter()
-                .map(|value| value_label(control.builtin_id(), value, false))
-                .collect();
+            if translated(w) {
+                let names: Vec<String> = values
+                    .iter()
+                    .map(|value| label(value).to_lowercase())
+                    .collect();
+                return (w.check.or_else)(&limit, &names.join(", "));
+            }
+            let listed: Vec<String> = values.iter().map(|value| label(value)).collect();
             format!("{limit} or {}", listed.join(" or "))
         }
+    }
+}
+
+/// The values that a minimum also accepts, next to its number: "or Complete since ...".
+pub fn listed_words(w: &Words, control: &Control, values: &[String]) -> String {
+    let labels = |lower: bool| -> Vec<String> {
+        values
+            .iter()
+            .map(|value| {
+                let text = if translated(w) {
+                    crate::words::translate(
+                        w.check.values,
+                        &value_label(control.builtin_id(), value, false),
+                    )
+                } else {
+                    value_label(control.builtin_id(), value, false)
+                };
+                if lower { text.to_lowercase() } else { text }
+            })
+            .collect()
+    };
+    if translated(w) {
+        let text = (w.check.or_else)("", &labels(true).join(", "));
+        text.trim_start_matches([',', ' ']).to_owned()
+    } else {
+        format!("or {}", labels(false).join(" or "))
     }
 }
 
@@ -1188,6 +1271,11 @@ impl Form {
 
 /// What changed between the active manifest and the draft, in words.
 pub fn changes(before: &Form, after: &Form) -> Vec<String> {
+    changes_in(&EN, before, after)
+}
+
+/// The same list; the requirements read in the words of the app language.
+pub fn changes_in(w: &Words, before: &Form, after: &Form) -> Vec<String> {
     let mut list = Vec::new();
     let mut text = |label: &str, old: &str, new: &str| {
         if old != new {
@@ -1282,17 +1370,18 @@ pub fn changes(before: &Form, after: &Form) -> Vec<String> {
             }
             let words = match (a, b) {
                 (Requirement::Max(x), Requirement::Max(y)) => {
-                    number_change(*x, *y, new.limit_unit())
+                    number_change(w, *x, *y, new.limit_unit())
                 }
                 (Requirement::Min(x, listed_x), Requirement::Min(y, listed_y))
-                    if listed_x == listed_y =>
+                    if listed_x.iter().collect::<BTreeSet<_>>()
+                        == listed_y.iter().collect::<BTreeSet<_>>() =>
                 {
-                    number_change(*x, *y, new.limit_unit())
+                    number_change(w, *x, *y, new.limit_unit())
                 }
                 _ => format!(
                     "{} → {}",
-                    requirement_text(old, a),
-                    requirement_text(new, b)
+                    requirement_words(w, old, a),
+                    requirement_words(w, new, b)
                 ),
             };
             list.push(format!("{name}: {} {words}", os_name(os)));
@@ -1493,6 +1582,11 @@ pub fn other_edits(before: &str, after: &str) -> Vec<String> {
 /// The change list of the apply bar: what the form shows in words, then every edit it does not
 /// model, even when modelled edits exist.
 pub fn changes_between(before: &str, after: &str) -> Vec<String> {
+    changes_between_in(&EN, before, after)
+}
+
+/// The same list; the requirements read in the words of the app language.
+pub fn changes_between_in(w: &Words, before: &str, after: &str) -> Vec<String> {
     let (Ok(old), Ok(new)) = (Form::parse(before), Form::parse(after)) else {
         return if before == after {
             Vec::new()
@@ -1500,7 +1594,7 @@ pub fn changes_between(before: &str, after: &str) -> Vec<String> {
             vec!["The TOML text changed".into()]
         };
     };
-    let mut list = changes(&old, &new);
+    let mut list = changes_in(w, &old, &new);
     let other = other_edits(before, after);
     if !other.is_empty() {
         list.push(format!("Other edits in TOML: {}", other.join(", ")));

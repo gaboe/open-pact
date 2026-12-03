@@ -447,11 +447,8 @@ fn check_box(id: impl Into<ElementId>, on: bool) -> Stateful<Div> {
 fn was_limit(control: &Control, was: &Requirement, number: i64) -> String {
     match was {
         Requirement::Min(_, values) if !values.is_empty() => {
-            let listed: Vec<String> = values
-                .iter()
-                .map(|value| manifest::value_label(control.builtin_id(), value, false))
-                .collect();
-            format!("{number} or {}", listed.join(" or "))
+            let listed = manifest::listed_words(&crate::words::ADMIN, control, values);
+            format!("{number} {listed}")
         }
         _ => number.to_string(),
     }
@@ -1427,7 +1424,9 @@ impl AppView {
                     Requirement::Values(values) if values.len() == 1 => {
                         manifest::value_label(control.builtin_id(), &values[0], true).into()
                     }
-                    other => manifest::requirement_text(control, other).into(),
+                    other => {
+                        manifest::requirement_words(&crate::words::ADMIN, control, other).into()
+                    }
                 };
                 if !picks.iter().any(|(label, _)| *label == current_label) {
                     picks.push((current_label.clone(), Pick::Keep));
@@ -1483,7 +1482,7 @@ impl AppView {
 
 impl AppView {
     pub fn change_list(&self) -> Vec<String> {
-        manifest::changes_between(&self.active, &self.draft)
+        manifest::changes_between_in(&crate::words::ADMIN, &self.active, &self.draft)
     }
 
     /// Why the check panel may not be replaced now. Its inputs hold text that is not a value yet,
@@ -2246,7 +2245,7 @@ impl AppView {
                         ),
                 );
             for os in Os::ALL {
-                let text = control.requirement_text(os);
+                let text = control.requirement_words(&crate::words::ADMIN, os);
                 row = row.child(
                     div()
                         .w(px(92.))
@@ -2518,18 +2517,9 @@ impl AppView {
                     let limited = matches!(current, Requirement::Max(_) | Requirement::Min(..));
                     // The values that a minimum lists, shown as text: the number input does not set them.
                     let listed = match current {
-                        Requirement::Min(_, values) if !values.is_empty() => Some(format!(
-                            "or {}",
-                            values
-                                .iter()
-                                .map(|value| manifest::value_label(
-                                    control.builtin_id(),
-                                    value,
-                                    false
-                                ))
-                                .collect::<Vec<_>>()
-                                .join(" or ")
-                        )),
+                        Requirement::Min(_, values) if !values.is_empty() => Some(
+                            manifest::listed_words(&crate::words::ADMIN, control, values),
+                        ),
                         _ => None,
                     };
                     if limited || panel.opened[i] {
@@ -2596,7 +2586,9 @@ impl AppView {
                             .items_center()
                             .gap(px(10.))
                             .child(small(match current {
-                                Requirement::Values(_) => control.requirement_text(os),
+                                Requirement::Values(_) => {
+                                    control.requirement_words(&crate::words::ADMIN, os)
+                                }
                                 _ => "Not required".to_owned(),
                             }))
                             .when_some(was, |row, was| {

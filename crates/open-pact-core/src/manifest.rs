@@ -111,6 +111,8 @@ enum Unit {
     Month,
 }
 
+/// The result of `log_oldest_record_days@3` for logs that reach back to the Windows install.
+const SINCE_INSTALL: &str = "since_install";
 const HOUR: u64 = 3600;
 const DAY: u64 = 24 * HOUR;
 
@@ -1427,19 +1429,43 @@ impl ManifestBody {
                         c.id
                     ));
                 }
-                if let Some(text) = crate::builtins::reported_text(&c.check) {
-                    let asked: Vec<&String> = match accepted {
-                        Accepted::Values(values) => values.0.iter().collect(),
-                        Accepted::Min(limit) => limit.values.iter().collect(),
-                        Accepted::Max(_) => Vec::new(),
-                    };
-                    if let Some(never) = asked.into_iter().find(|v| !text.contains(&v.as_str())) {
-                        return Err(format!(
-                            "{}: required.{os} accepts {never:?}, which {} never reports",
-                            c.id, c.check
-                        ));
-                    }
+                let asked: Vec<&String> = match accepted {
+                    Accepted::Values(values) => values.0.iter().collect(),
+                    Accepted::Min(limit) => limit.values.iter().collect(),
+                    Accepted::Max(_) => Vec::new(),
+                };
+                if *os != Os::Windows && asked.iter().any(|v| v.as_str() == SINCE_INSTALL) {
+                    return Err(format!(
+                        "{}: required.{os} accepts {SINCE_INSTALL:?}, which only required.windows can",
+                        c.id
+                    ));
                 }
+                if let Some(text) = crate::builtins::reported_text(&c.check)
+                    && let Some(never) = asked.into_iter().find(|v| !text.contains(&v.as_str()))
+                {
+                    return Err(format!(
+                        "{}: required.{os} accepts {never:?}, which {} never reports",
+                        c.id, c.check
+                    ));
+                }
+            }
+            // A result that the output lists but the requirement refuses fails a computer that
+            // has the full history, and the gate then reads the same result as a failure.
+            if let Output::Integer(bounds) = &c.output
+                && bounds.values.iter().any(|v| v == SINCE_INSTALL)
+                && !c
+                    .required
+                    .get(&Os::Windows)
+                    .is_some_and(|accepted| match accepted {
+                        Accepted::Values(values) => values.0.contains(SINCE_INSTALL),
+                        Accepted::Min(limit) => limit.values.contains(SINCE_INSTALL),
+                        Accepted::Max(_) => false,
+                    })
+            {
+                return Err(format!(
+                    "{}: required.windows must accept {SINCE_INSTALL:?}, because output lists it",
+                    c.id
+                ));
             }
         }
         Ok(())

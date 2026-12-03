@@ -382,9 +382,63 @@ fn a_requirement_must_name_a_string_that_the_rule_version_reports() {
         assert!(error.to_string().contains("never reports"), "{error}");
         assert!(Manifest::parse(at(version, both, r#""since_install""#).as_bytes()).is_err());
     }
-    // A plain minimum is fine at every version.
+    // A plain minimum is fine at every version, with an output that does not list it.
     for version in [1, 2, 3] {
-        assert!(Manifest::parse(at(version, both, "{ min = 90 }").as_bytes()).is_ok());
+        assert!(Manifest::parse(at(version, r#"["n/a"]"#, "{ min = 90 }").as_bytes()).is_ok());
+    }
+}
+
+#[test]
+fn an_output_that_lists_since_install_needs_a_windows_requirement_that_accepts_it() {
+    let both = r#"["n/a", "since_install"]"#;
+    // A plain minimum, or a requirement of other values, would fail a full history.
+    for required in [
+        "{ min = 90 }",
+        "{ max = 90 }",
+        r#""n/a""#,
+        r#"{ min = 90, values = ["n/a"] }"#,
+    ] {
+        let error = Manifest::parse(since_install_manifest(both, required).as_bytes()).unwrap_err();
+        assert!(
+            error.to_string().contains("required.windows must accept"),
+            "{required}: {error}"
+        );
+    }
+    // The value is accepted in a minimum, in a list, or as a string.
+    for required in [
+        r#"{ min = 90, values = ["since_install"] }"#,
+        r#"["since_install"]"#,
+        r#""since_install""#,
+    ] {
+        assert!(
+            Manifest::parse(since_install_manifest(both, required).as_bytes()).is_ok(),
+            "{required}"
+        );
+    }
+    // No Windows requirement at all.
+    let none = since_install_manifest(both, "{ min = 90 }").replace("windows = { min = 90 }, ", "");
+    assert!(Manifest::parse(none.as_bytes()).is_err());
+}
+
+#[test]
+fn since_install_is_accepted_only_by_the_windows_requirement() {
+    let both = r#"["n/a", "since_install"]"#;
+    let windows = r#"{ min = 90, values = ["since_install"] }"#;
+    let base = since_install_manifest(both, windows);
+    assert!(Manifest::parse(base.as_bytes()).is_ok());
+    for macos in [
+        r#""since_install""#,
+        r#"["n/a", "since_install"]"#,
+        r#"{ min = 1, values = ["since_install"] }"#,
+    ] {
+        let text = base.replace(r#"macos = "n/a""#, &format!("macos = {macos}"));
+        let error = Manifest::parse(text.as_bytes()).unwrap_err();
+        assert!(
+            error.to_string().contains("only required.windows can"),
+            "{macos}: {error}"
+        );
+        let linux = base.replace(r#"macos = "n/a""#, &format!("linux = {macos}"));
+        assert!(Manifest::parse(linux.as_bytes()).is_err(), "{macos}");
     }
 }
 
@@ -394,13 +448,10 @@ fn dropping_the_listed_values_of_a_minimum_is_stricter() {
         r#"["n/a", "since_install"]"#,
         r#"{ min = 90, values = ["since_install"] }"#,
     ));
-    let without = manifest(&since_install_manifest(
-        r#"["n/a", "since_install"]"#,
-        "{ min = 90 }",
-    ));
-    // Dropping the listed value makes the rule stricter; adding it loosens the rule.
+    // The output must stop listing the value with it, or the manifest is refused.
+    let without = manifest(&since_install_manifest(r#"["n/a"]"#, "{ min = 90 }"));
+    // Dropping the listed value makes the rule stricter. Adding it widens the output too.
     assert!(is_narrowing(&with, &without).is_err());
-    assert!(is_narrowing(&without, &with).is_ok());
 }
 
 #[test]

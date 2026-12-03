@@ -180,6 +180,70 @@ fn a_new_minimum_keeps_the_values_that_the_rule_also_accepts() {
 }
 
 #[test]
+fn the_summary_and_the_table_read_in_the_app_language() {
+    use runner::words::{CS, EN};
+    let with = replaced(
+        "required = { windows = { min = 90 }, macos = \"n/a\" }",
+        "required = { windows = { min = 90, values = [\"since_install\"] }, macos = \"n/a\" }",
+    );
+    let without = replaced(
+        "required = { windows = { min = 90 }, macos = \"n/a\" }",
+        "required = { windows = { min = 90 }, macos = \"n/a\" }",
+    );
+    let control = form(&with)
+        .controls
+        .into_iter()
+        .find(|control| control.id == "log_oldest_record_days")
+        .unwrap();
+    assert_eq!(
+        control.requirement_words(&EN, Os::Windows),
+        control.requirement_text(Os::Windows)
+    );
+    assert_eq!(
+        control.requirement_words(&CS, Os::Windows),
+        "≥ 90 dní, nebo úplné od instalace systému"
+    );
+    assert_eq!(
+        manifest::listed_words(&CS, &control, &["since_install".to_owned()]),
+        "nebo úplné od instalace systému"
+    );
+    assert_eq!(
+        manifest::listed_words(&EN, &control, &["since_install".to_owned()]),
+        "or Complete since the system was installed"
+    );
+    let czech = manifest::changes_between_in(&CS, &with, &without);
+    assert_eq!(czech.len(), 1, "{czech:?}");
+    assert!(
+        czech[0].contains("≥ 90 dní, nebo úplné od instalace systému → ≥ 90 dní"),
+        "{czech:?}"
+    );
+    assert!(
+        !czech[0].contains("days") && !czech[0].contains(" or "),
+        "{czech:?}"
+    );
+    let lower = with.replace("min = 90, values", "min = 60, values");
+    let czech = manifest::changes_between_in(&CS, &with, &lower);
+    assert!(czech[0].ends_with("90 → 60 dní"), "{czech:?}");
+}
+
+#[test]
+fn the_listed_values_of_a_minimum_compare_as_a_set() {
+    let order = |values: &str| {
+        replaced(
+            "required = { windows = { min = 90 }, macos = \"n/a\" }",
+            &format!(
+                "required = {{ windows = {{ min = 90, values = {values} }}, macos = \"n/a\" }}"
+            ),
+        )
+    };
+    let a = order("[\"n/a\", \"since_install\"]");
+    let b = order("[\"since_install\", \"n/a\"]");
+    assert!(manifest::changes(&form(&a), &form(&b)).is_empty());
+    let c = order("[\"since_install\"]");
+    assert_eq!(manifest::changes(&form(&a), &form(&c)).len(), 1);
+}
+
+#[test]
 fn a_change_of_the_listed_values_of_a_minimum_shows_in_the_summary() {
     let with = replaced(
         "required = { windows = { min = 90 }, macos = \"n/a\" }",
@@ -215,4 +279,28 @@ fn a_change_of_the_listed_values_of_a_minimum_shows_in_the_summary() {
     let lower = with.replace("min = 90, values", "min = 60, values");
     let changes = manifest::changes_between(&with, &lower);
     assert!(changes[0].ends_with("90 → 60 days"), "{changes:?}");
+}
+
+#[test]
+fn a_new_windows_minimum_accepts_the_value_that_the_output_lists() {
+    let (text, index) =
+        manifest::add_control("manifest_version = 1\n", "log_oldest_record_days").unwrap();
+    let control = form(&text).controls[index].clone();
+    assert!(control.check.ends_with("@3"));
+    // The gate refuses an output that lists since_install under a requirement that does not accept it.
+    let requirement = control.limit(Os::Windows, 90);
+    assert_eq!(
+        requirement,
+        Requirement::Min(90, vec!["since_install".into()])
+    );
+    let edited = manifest::set_requirement(&text, index, Os::Windows, &requirement).unwrap();
+    assert!(
+        edited.contains("windows = { min = 90, values = [\"since_install\"] }"),
+        "{edited}"
+    );
+    // Another system keeps a plain minimum, which only Windows can report.
+    assert_eq!(
+        control.limit(Os::Linux, 90),
+        Requirement::Min(90, Vec::new())
+    );
 }

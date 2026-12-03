@@ -66,6 +66,49 @@ fn parse_metric(text: &str, allowed: &[&str]) -> ControlValue {
         "unknown".into()
     }
 }
+/// `log_clear_events`: `none`, or entries joined by `;`. `1102:<epoch>` is the newest clear event of
+/// the Security log. `104:<epoch>:<Channel>` is a System event 104, which Windows also writes when
+/// another log, such as Application, is cleared. A 104 counts only when its event data names the
+/// System log. The result is the time of the newest event that counts, `null` when none does, and
+/// `unknown` for a malformed entry.
+fn parse_clear_events(text: &str) -> ControlValue {
+    if text == "none" {
+        return ControlValue::Null;
+    }
+    let mut newest: Option<i64> = None;
+    for entry in text.split(';') {
+        let parts: Vec<&str> = entry.split(':').collect();
+        let (epoch, counts) = match parts.as_slice() {
+            ["1102", epoch] => (*epoch, true),
+            ["104", epoch, channel] => (*epoch, channel.eq_ignore_ascii_case("System")),
+            _ => return "unknown".into(),
+        };
+        if epoch.is_empty() || !epoch.bytes().all(|c| c.is_ascii_digit()) {
+            return "unknown".into();
+        }
+        let Some(epoch) = epoch.parse::<i64>().ok().filter(|e| *e > 0) else {
+            return "unknown".into();
+        };
+        if counts {
+            newest = newest.max(Some(epoch));
+        }
+    }
+    let Some(newest) = newest else {
+        return ControlValue::Null;
+    };
+    let Ok(time) = time::OffsetDateTime::from_unix_timestamp(newest) else {
+        return "unknown".into();
+    };
+    parse_log_cleared(&format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
+        time.year(),
+        u8::from(time.month()),
+        time.day(),
+        time.hour(),
+        time.minute(),
+        time.second()
+    ))
+}
 fn parse_log_cleared(text: &str) -> ControlValue {
     if text == "null" {
         return ControlValue::Null;
@@ -202,9 +245,10 @@ pub fn log_oldest_record_days() -> ControlValue {
 /// of the rule lists `since_install`. The decision uses nothing else from the manifest.
 pub fn log_oldest_record_days_v3(declared: bool) -> ControlValue {
     parse_retention_v3(
+        value("log_retention").unwrap_or_default(),
         value("log_oldest_epochs").unwrap_or_default(),
         value("os_install_epoch").unwrap_or_default(),
-        value("log_cleared").unwrap_or_default(),
+        value("log_clear_events").unwrap_or_default(),
         time::OffsetDateTime::now_utc(),
         declared,
     )
@@ -219,7 +263,7 @@ pub fn powershell_logging() -> ControlValue {
 }
 
 pub fn log_cleared() -> ControlValue {
-    parse_log_cleared(value("log_cleared").unwrap_or_default())
+    parse_clear_events(value("log_clear_events").unwrap_or_default())
 }
 
 #[cfg(target_os = "windows")]
@@ -316,20 +360,22 @@ fn parse_retention(text: &str) -> ControlValue {
 
 const DAY_SECONDS: i64 = 86_400;
 
-/// `oldest` is `<Security epoch>|<System epoch>`, the Unix seconds of the oldest record of each
-/// log. `install` is the Unix second of the Windows install. The result is the number of whole
-/// days since the newer of the two oldest records, as in version 2, unless `declared` (the output
-/// of the rule lists `since_install`), the install time is readable and not after `now`, both
-/// oldest records lie within 1 day of the install time (before or after), and `cleared` (the
-/// `log_cleared` read) says that no clear event exists (`null`). A computer whose logs were
-/// cleared keeps the number, also when the clear came on the first day. A feature update moves
-/// the install time past older records and keeps the number too. The number is also the result
-/// when the install time is unreadable. `unknown` when an oldest record is unreadable or lies in
-/// the future.
+/// `retention` is the `log_retention` read of version 2, `<Security days>|<System days>`. `oldest`
+/// is `<Security epoch>|<System epoch>`, the Unix seconds of the oldest record of each log.
+/// `install` is the Unix second of the Windows install; a time before 2000-01-01 is no install
+/// time. `events` is the `log_clear_events` read. The result is the number of version 2, from
+/// the exact time difference, unless `declared` (the output of the rule lists `since_install`),
+/// the install time is readable and not after `now`, both oldest records lie within 1 day of the
+/// install time (before or after), and no clear event counts (see `parse_clear_events`). A
+/// computer whose logs were cleared keeps the number, also when the clear came on the first day.
+/// A feature update moves the install time past older records and keeps the number too. The
+/// number is also the result when the install time is unreadable. `unknown` when an oldest record
+/// is unreadable or lies in the future.
 fn parse_retention_v3(
+    retention: &str,
     oldest: &str,
     install: &str,
-    cleared: &str,
+    events: &str,
     now: time::OffsetDateTime,
     declared: bool,
 ) -> ControlValue {
@@ -345,22 +391,23 @@ fn parse_retention_v3(
         return "unknown".into();
     };
     let now = now.unix_timestamp();
-    let newest = security.max(system);
-    if newest > now {
+    if security.max(system) > now {
         return "unknown".into();
     }
-    let days = i32::try_from((now - newest) / DAY_SECONDS).unwrap_or(i32::MAX);
-    if !declared || cleared != "null" {
-        return ControlValue::Integer(days);
+    let days = parse_retention(retention);
+    if !declared || parse_clear_events(events) != ControlValue::Null {
+        return days;
     }
-    let Some(install) = epoch(install).filter(|install| *install <= now) else {
-        return ControlValue::Integer(days);
+    // 2000-01-01T00:00:00Z.
+    let Some(install) = epoch(install).filter(|install| (946_684_800..=now).contains(install))
+    else {
+        return days;
     };
     let near = |record: i64| (record - install).abs() <= DAY_SECONDS;
     if near(security) && near(system) {
         "since_install".into()
     } else {
-        ControlValue::Integer(days)
+        days
     }
 }
 
@@ -870,7 +917,7 @@ mod tests {
             "log_retention",
             "log_oldest_epochs",
             "os_install_epoch",
-            "log_cleared",
+            "log_clear_events",
             "process_audit",
             "powershell_logging",
             "smartscreen",
@@ -912,7 +959,7 @@ mod tests {
             "security_log_cleared_epoch\t1792500000\r\n",
             "antimalware_detection_epoch\tnone\r\n",
             "log_retention\t12|12\r\n",
-            "log_cleared\t2026-10-14T08:00:00Z\r\n",
+            "log_clear_events\t1102:1792500000;104:1792400000:Application\r\n",
             "process_audit\t1|\r\n",
             "powershell_logging\t|\r\n",
         ));
@@ -939,8 +986,8 @@ mod tests {
             ControlValue::Integer(12)
         );
         assert_eq!(
-            parse_log_cleared(&values["log_cleared"]),
-            "2026-10-14T08:00:00Z"
+            parse_clear_events(&values["log_clear_events"]),
+            "2026-10-20T12:40:00Z"
         );
         assert_eq!(parse_process_audit(&values["process_audit"]), "off");
         assert_eq!(parse_logging(&values["powershell_logging"]), "off");
@@ -1070,57 +1117,133 @@ mod tests {
         let now = time::OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap();
         let ago = |days: f64| (1_800_000_000_f64 - days * 86_400.0) as i64;
         let pair = |security: f64, system: f64| format!("{}|{}", ago(security), ago(system));
-        let run = |oldest: String, install: f64, declared: bool| {
-            parse_retention_v3(&oldest, &ago(install).to_string(), "null", now, declared)
+        // The `log_retention` read of the same records: whole days of each log.
+        let retention =
+            |security: f64, system: f64| format!("{}|{}", security as i64, system as i64);
+        let run = |security: f64, system: f64, install: f64, declared: bool| {
+            parse_retention_v3(
+                &retention(security, system),
+                &pair(security, system),
+                &ago(install).to_string(),
+                "none",
+                now,
+                declared,
+            )
         };
         // A 14 day old computer whose logs start at the install.
-        assert_eq!(run(pair(13.9, 13.9), 14.0, true), "since_install");
+        assert_eq!(run(13.9, 13.9, 14.0, true), "since_install");
         // The two oldest records may lie up to 1 day from the install, before or after.
-        assert_eq!(run(pair(13.1, 14.9), 14.0, true), "since_install");
+        assert_eq!(run(13.1, 14.9, 14.0, true), "since_install");
         // Edge: exactly 1 day after, then just past it.
-        assert_eq!(run(pair(13.0, 13.0), 14.0, true), "since_install");
-        assert_eq!(
-            run(pair(12.99, 13.0), 14.0, true),
-            ControlValue::Integer(12)
-        );
+        assert_eq!(run(13.0, 13.0, 14.0, true), "since_install");
+        assert_eq!(run(12.99, 13.0, 14.0, true), ControlValue::Integer(12));
         // Cleared logs: the oldest record is 5 days old on a computer installed 14 days ago.
-        assert_eq!(run(pair(5.0, 5.0), 14.0, true), ControlValue::Integer(5));
+        assert_eq!(run(5.0, 5.0, 14.0, true), ControlValue::Integer(5));
         // One log reaches the install and the other was cleared.
-        assert_eq!(run(pair(13.9, 5.0), 14.0, true), ControlValue::Integer(5));
+        assert_eq!(run(13.9, 5.0, 14.0, true), ControlValue::Integer(5));
         // A feature update moved the install time past older records.
-        assert_eq!(run(pair(30.0, 30.0), 10.0, true), ControlValue::Integer(30));
+        assert_eq!(run(30.0, 30.0, 10.0, true), ControlValue::Integer(30));
         // An old install with its full history reports since_install, whatever the minimum is.
-        assert_eq!(run(pair(400.0, 400.0), 400.0, true), "since_install");
+        assert_eq!(run(400.0, 400.0, 400.0, true), "since_install");
         // An output without since_install keeps the number of version 2.
+        assert_eq!(run(13.9, 13.9, 14.0, false), ControlValue::Integer(13));
+        // The number is the exact elapsed time of version 2, not the difference of whole seconds:
+        // a record 0.7 seconds short of a day old is 0 days, although its whole second is a day away.
         assert_eq!(
-            run(pair(13.9, 13.9), 14.0, false),
-            ControlValue::Integer(13)
+            parse_retention_v3("0|0", &pair(1.0, 1.0), "1", "none", now, false),
+            ControlValue::Integer(0)
         );
         // A clear event keeps the number at any time, also 6 hours after the install.
         let early = pair(13.75, 13.75);
-        assert_eq!(run(early.clone(), 14.0, true), "since_install");
-        for cleared in ["2026-10-14T08:00:00Z", "unknown", ""] {
-            assert_eq!(
-                parse_retention_v3(&early, &ago(14.0).to_string(), cleared, now, true),
-                ControlValue::Integer(13),
-                "{cleared}"
-            );
+        let early_days = retention(13.75, 13.75);
+        let with_events = |events: &str| {
+            parse_retention_v3(
+                &early_days,
+                &early,
+                &ago(14.0).to_string(),
+                events,
+                now,
+                true,
+            )
+        };
+        assert_eq!(with_events("none"), "since_install");
+        let cleared_at = ago(13.9);
+        for events in [
+            format!("1102:{cleared_at}"),
+            format!("104:{cleared_at}:System"),
+            "unknown".to_owned(),
+            String::new(),
+        ] {
+            assert_eq!(with_events(&events), ControlValue::Integer(13), "{events}");
         }
+        // The clearing of another log does not block the exception.
+        assert_eq!(
+            with_events(&format!("104:{cleared_at}:Application")),
+            "since_install"
+        );
         // An unreadable oldest record or one in the future is unknown.
         for oldest in ["", "unknown", "none|none", "5", "-1|5", "1800000100|5"] {
             assert_eq!(
-                parse_retention_v3(oldest, &ago(14.0).to_string(), "null", now, true),
+                parse_retention_v3("14|14", oldest, &ago(14.0).to_string(), "none", now, true),
                 "unknown",
                 "{oldest}"
             );
         }
-        // An unreadable install, or one after now, keeps the number.
-        for install in ["unknown", "", "1800000001"] {
+        // An unreadable install, one after now, or one before 2000 keeps the number.
+        for install in ["unknown", "", "1800000001", "1", "946684799"] {
             assert_eq!(
-                parse_retention_v3(&pair(0.0, 0.0), install, "null", now, true),
+                parse_retention_v3("0|0", &pair(0.0, 0.0), install, "none", now, true),
                 ControlValue::Integer(0),
                 "{install}"
             );
+        }
+    }
+
+    #[test]
+    fn clear_events_count_only_for_the_security_and_the_system_log() {
+        // Sample event data of Windows: event 104 of the System log names the log it cleared.
+        assert_eq!(parse_clear_events("none"), ControlValue::Null);
+        assert_eq!(
+            parse_clear_events("1102:1792500000"),
+            "2026-10-20T12:40:00Z"
+        );
+        assert_eq!(
+            parse_clear_events("104:1792500000:System"),
+            "2026-10-20T12:40:00Z"
+        );
+        assert_eq!(
+            parse_clear_events("104:1792500000:system"),
+            "2026-10-20T12:40:00Z"
+        );
+        // Clearing Application, or a channel that is not named, is not a clear of these logs.
+        for text in [
+            "104:1792500000:Application",
+            "104:1792500000:",
+            "104:1792500000:Microsoft-Windows-PowerShell/Operational",
+        ] {
+            assert_eq!(parse_clear_events(text), ControlValue::Null, "{text}");
+        }
+        // The newest event that counts wins, in any order.
+        assert_eq!(
+            parse_clear_events("104:1792600000:Application;104:1792500000:System;1102:1792400000"),
+            "2026-10-20T12:40:00Z"
+        );
+        assert_eq!(
+            parse_clear_events("1102:1792700000;104:1792500000:System"),
+            "2026-10-22T20:13:20Z"
+        );
+        for text in [
+            "",
+            "unknown",
+            "1102:",
+            "1102:x",
+            "1102:0",
+            "104:1792500000",
+            "105:1792500000:System",
+            "1102:1792500000;",
+            "104:1792500000:System:extra",
+        ] {
+            assert_eq!(parse_clear_events(text), "unknown", "{text:?}");
         }
     }
 
