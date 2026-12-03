@@ -417,7 +417,7 @@ required = { macos = { max = 30 }, windows = { max = 30 }, linux = { max = 30 } 
 grace = "1d"
 ```
 
-Integer outputs always allow `"unknown"`. Both bounds are inclusive signed 32-bit integers. A requirement uses `{ max = 30 }` for at most 30, or `{ min = 90 }` for at least 90. The limit must be within the output range. Numeric strings, fractions, other strings and out-of-range values are refused. Unknown values use `unknown_grace`. A smaller output range is narrowing. Lowering a maximum or raising a minimum is stricter and needs owner consent. Switching comparison direction or output kind also needs consent. Manifest hashes remain SHA-256 of the exact TOML bytes. Claims retain JCS encoding.
+Integer outputs always allow `"unknown"`. Both bounds are inclusive signed 32-bit integers. A requirement uses `{ max = 30 }` for at most 30, or `{ min = 90 }` for at least 90. A minimum may also accept listed values, such as `{ min = 90, values = ["since_install"] }`: a number at or above the minimum passes, and so does a listed value. The output must list every such value. Dropping a listed value is stricter and needs owner consent. The limit must be within the output range. Numeric strings, fractions, other strings and out-of-range values are refused. Unknown values use `unknown_grace`. A smaller output range is narrowing. Lowering a maximum or raising a minimum is stricter and needs owner consent. Switching comparison direction or output kind also needs consent. Manifest hashes remain SHA-256 of the exact TOML bytes. Claims retain JCS encoding.
 
 The screen-lock output `"none"` means no screen lock. It replaces `"off"` in this breaking change. An enumerated control may declare `"n/a"` and accept it for an OS where the control does not apply. The gateway treats `"n/a"` as a declared string value, with no special bypass. When a check returns `"n/a"`, the client sends `"unknown"` only when the manifest allows `"unknown"` and does not allow `"n/a"`.
 
@@ -457,7 +457,7 @@ Windows collects the controls in one cached PowerShell batch. A missing source, 
 | `antimalware_signature_age_days` | Defender `AntivirusSignatureLastUpdated` | Defender status read access |
 | `antimalware_full_scan_age_days` | Defender `FullScanEndTime`; absent date means `unknown` | Defender status read access |
 | `web_protection` | Explorer SmartScreen plus Chrome, Edge, Brave, and Firefox preferences and HKLM/HKCU policies | Registry and browser-profile read access |
-| `log_oldest_record_days` | Shorter age of the oldest Security and System records | SYSTEM or elevated administrator |
+| `log_oldest_record_days` | Shorter age of the oldest Security and System records; `@3` reports `since_install` when both logs reach back to a Windows install that is younger than the minimum | SYSTEM or elevated administrator |
 | `process_audit` | Native Process Creation audit-policy success flag and command-line policy | SYSTEM or elevated administrator |
 | `remote_wipe` | `n/a`; Windows Find my device cannot erase without an MDM | n/a |
 | `powershell_logging` | Windows PowerShell ScriptBlockLogging policy, machine before interactive users, weakest user policy wins | Registry read access |

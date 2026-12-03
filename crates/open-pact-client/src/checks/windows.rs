@@ -197,6 +197,18 @@ pub fn log_oldest_record_days() -> ControlValue {
     parse_retention(value("log_retention").unwrap_or_default())
 }
 
+/// `log_oldest_record_days@3`: the age of the oldest record, or `since_install` when the logs
+/// reach back to the Windows install and the manifest asks for more days than the install is old.
+/// `needed` is the minimum that the manifest requires of this control on Windows.
+pub fn log_oldest_record_days_v3(needed: Option<i32>) -> ControlValue {
+    parse_retention_v3(
+        value("log_oldest_epochs").unwrap_or_default(),
+        value("os_install_epoch").unwrap_or_default(),
+        time::OffsetDateTime::now_utc(),
+        needed,
+    )
+}
+
 pub fn process_audit() -> ControlValue {
     parse_process_audit(value("process_audit").unwrap_or_default()).into()
 }
@@ -298,6 +310,53 @@ fn parse_retention(text: &str) -> ControlValue {
     ) {
         (ControlValue::Integer(a), ControlValue::Integer(b)) => ControlValue::Integer(a.min(b)),
         _ => "unknown".into(),
+    }
+}
+
+const DAY_SECONDS: i64 = 86_400;
+
+/// `oldest` is `<Security epoch>|<System epoch>`, the Unix seconds of the oldest record of each
+/// log. `install` is the Unix second of the Windows install. The result is the number of whole
+/// days since the newer of the two oldest records, as in version 2, unless that is less than
+/// `needed` and both oldest records lie within 1 day of the install time (before or after). A
+/// computer whose logs were cleared has an oldest record long after its install. A feature update
+/// moves the install time past older records. Both keep the number, and the rule fails them.
+/// `unknown` when a time is unreadable or lies in the future.
+fn parse_retention_v3(
+    oldest: &str,
+    install: &str,
+    now: time::OffsetDateTime,
+    needed: Option<i32>,
+) -> ControlValue {
+    let Some((security, system)) = oldest.split_once('|') else {
+        return "unknown".into();
+    };
+    let epoch = |text: &str| -> Option<i64> {
+        (!text.is_empty() && text.bytes().all(|c| c.is_ascii_digit()))
+            .then(|| text.parse().ok())
+            .flatten()
+    };
+    let (Some(security), Some(system)) = (epoch(security), epoch(system)) else {
+        return "unknown".into();
+    };
+    let now = now.unix_timestamp();
+    let newest = security.max(system);
+    if newest > now {
+        return "unknown".into();
+    }
+    let days = i32::try_from((now - newest) / DAY_SECONDS).unwrap_or(i32::MAX);
+    let Some(needed) = needed.filter(|needed| days < *needed) else {
+        return ControlValue::Integer(days);
+    };
+    let Some(install) = epoch(install).filter(|install| *install <= now + DAY_SECONDS) else {
+        return ControlValue::Integer(days);
+    };
+    let install_age = (now - install) / DAY_SECONDS;
+    let near = |record: i64| (record - install).abs() <= DAY_SECONDS;
+    if install_age < i64::from(needed) && near(security) && near(system) {
+        "since_install".into()
+    } else {
+        ControlValue::Integer(days)
     }
 }
 
@@ -986,6 +1045,65 @@ mod tests {
         for raw in ["12|unknown", "unknown|12", "12|", "12", "12|30|40", "!"] {
             assert_eq!(parse_retention(raw), "unknown", "{raw}");
         }
+    }
+
+    #[test]
+    fn retention_v3_reports_since_install_only_when_the_logs_reach_the_install() {
+        let now = time::OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap();
+        let ago = |days: f64| (1_800_000_000_f64 - days * 86_400.0) as i64;
+        let pair = |security: f64, system: f64| format!("{}|{}", ago(security), ago(system));
+        let run = |oldest: String, install: f64, needed: Option<i32>| {
+            parse_retention_v3(&oldest, &ago(install).to_string(), now, needed)
+        };
+        // A 14 day old computer whose logs start at the install.
+        assert_eq!(run(pair(13.9, 13.9), 14.0, Some(90)), "since_install");
+        // The two oldest records may lie up to 1 day from the install, before or after.
+        assert_eq!(run(pair(13.1, 14.9), 14.0, Some(90)), "since_install");
+        // Edge: exactly 1 day after, then just past it.
+        assert_eq!(run(pair(13.0, 13.0), 14.0, Some(90)), "since_install");
+        assert_eq!(
+            run(pair(12.99, 13.0), 14.0, Some(90)),
+            ControlValue::Integer(12)
+        );
+        // Cleared logs: the oldest record is 5 days old on a computer installed 14 days ago.
+        assert_eq!(
+            run(pair(5.0, 5.0), 14.0, Some(90)),
+            ControlValue::Integer(5)
+        );
+        // One log reaches the install and the other was cleared.
+        assert_eq!(
+            run(pair(13.9, 5.0), 14.0, Some(90)),
+            ControlValue::Integer(5)
+        );
+        // A feature update moved the install time past older records.
+        assert_eq!(
+            run(pair(30.0, 30.0), 10.0, Some(90)),
+            ControlValue::Integer(30)
+        );
+        // An install older than the minimum gives the number, and a number that meets it stays one.
+        assert_eq!(
+            run(pair(100.0, 100.0), 100.0, Some(90)),
+            ControlValue::Integer(100)
+        );
+        assert_eq!(run(pair(89.5, 89.5), 89.5, Some(90)), "since_install");
+        // Without a minimum on Windows the value is the number of version 2.
+        assert_eq!(run(pair(13.9, 13.9), 14.0, None), ControlValue::Integer(13));
+        // An unreadable or future time is unknown. An unreadable install keeps the number.
+        for oldest in ["", "unknown", "none|none", "5", "-1|5", "1800000100|5"] {
+            assert_eq!(
+                parse_retention_v3(oldest, &ago(14.0).to_string(), now, Some(90)),
+                "unknown",
+                "{oldest}"
+            );
+        }
+        assert_eq!(
+            parse_retention_v3(&pair(13.9, 13.9), "unknown", now, Some(90)),
+            ControlValue::Integer(13)
+        );
+        assert_eq!(
+            parse_retention_v3(&pair(13.9, 13.9), "", now, Some(90)),
+            ControlValue::Integer(13)
+        );
     }
 
     #[test]

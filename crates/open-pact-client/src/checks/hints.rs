@@ -21,7 +21,7 @@ const COMPLIANT: &[(&str, &[&str])] = &[
     ("antimalware_signature_age_days", &[]),
     ("antimalware_full_scan_age_days", &["n/a"]),
     ("web_protection", &["on", "n/a"]),
-    ("log_oldest_record_days", &["n/a"]),
+    ("log_oldest_record_days", &["n/a", "since_install"]),
     ("process_audit", &["on", "n/a"]),
     ("remote_wipe", &["on", "n/a"]),
     ("powershell_logging", &["on", "n/a"]),
@@ -365,7 +365,10 @@ mod tests {
     }
 
     fn minimum(min: i32) -> Accepted {
-        Accepted::Min(open_pact_core::Minimum { min })
+        Accepted::Min(open_pact_core::Minimum {
+            min,
+            values: Default::default(),
+        })
     }
 
     #[test]

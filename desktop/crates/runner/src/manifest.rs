@@ -621,6 +621,7 @@ pub fn value_label(check: &str, value: &str, long: bool) -> String {
         ("work_account", "admin") => "Administrator",
         ("work_account", "standard") => "Standard user",
         ("log_cleared", "null") => "Never cleared",
+        ("log_oldest_record_days", "since_install") => "Complete since the system was installed",
         (_, "on") => "On",
         (_, "off") => "Off",
         (_, "yes") => "Yes",
@@ -742,7 +743,7 @@ const INTEGER_MAX: &str = "{ integer = { min = 0, max = 2147483647 } }";
 /// minutes that fits an i32.
 const LOCK_MINUTES: &str = r#"{ integer = { min = 0, max = 2147483647 }, values = ["none"] }"#;
 
-pub const BUILTINS: [Builtin; 31] = [
+pub const BUILTINS: [Builtin; 32] = [
     Builtin {
         id: "disk_encryption",
         version: 1,
@@ -1036,6 +1037,17 @@ pub const BUILTINS: [Builtin; 31] = [
         line: "How far back the system log reaches",
         scope: "",
         output: INTEGER_MAX,
+        max: false,
+        noun: "oldest log record",
+        group: Group::LogsAndAudit,
+    },
+    Builtin {
+        id: "log_oldest_record_days",
+        version: 3,
+        name: "Oldest log record",
+        line: "How far back the system log reaches",
+        scope: "",
+        output: r#"{ integer = { min = 0, max = 2147483647 }, values = ["since_install"] }"#,
         max: false,
         noun: "oldest log record",
         group: Group::LogsAndAudit,
@@ -2205,6 +2217,13 @@ pub fn set_requirement(
         .get_mut("required")
         .and_then(Item::as_table_like_mut)
         .ok_or("required is not a table")?;
+    // A minimum may also accept listed values, such as `since_install`. A new number keeps them.
+    let kept_values = required
+        .get(&os.to_string())
+        .and_then(Item::as_table_like)
+        .and_then(|limit| limit.get("values"))
+        .and_then(Item::as_value)
+        .cloned();
     let value = match requirement {
         Requirement::Reported => {
             required.remove(&os.to_string());
@@ -2220,6 +2239,9 @@ pub fn set_requirement(
                 "min"
             };
             limit.insert(key, Value::from(*number));
+            if let (Requirement::Min(_), Some(values)) = (requirement, kept_values) {
+                limit.insert("values", values);
+            }
             limit.fmt();
             Value::InlineTable(limit)
         }

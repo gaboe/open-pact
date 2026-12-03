@@ -351,7 +351,7 @@ impl Output {
                     && bounds
                         .values
                         .iter()
-                        .all(|v| matches!(v.as_str(), "n/a" | "none"))
+                        .all(|v| matches!(v.as_str(), "n/a" | "none" | "since_install"))
                     && bounds.values.iter().collect::<BTreeSet<_>>().len() == bounds.values.len()
             }
         }
@@ -402,6 +402,9 @@ pub struct Maximum {
 #[serde(deny_unknown_fields)]
 pub struct Minimum {
     pub min: i32,
+    /// Result values, other than a number, that also pass, such as `since_install`.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub values: BTreeSet<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -429,6 +432,7 @@ impl Accepted {
             (Self::Values(values), ControlValue::Text(text)) => values.0.contains(text),
             (Self::Max(limit), ControlValue::Integer(n)) => *n <= limit.max,
             (Self::Min(limit), ControlValue::Integer(n)) => *n >= limit.min,
+            (Self::Min(limit), ControlValue::Text(text)) => limit.values.contains(text),
             _ => false,
         }
     }
@@ -436,7 +440,9 @@ impl Accepted {
         match (self, old) {
             (Self::Values(now), Self::Values(old)) => now.0.is_superset(&old.0),
             (Self::Max(now), Self::Max(old)) => now.max >= old.max,
-            (Self::Min(now), Self::Min(old)) => now.min <= old.min,
+            (Self::Min(now), Self::Min(old)) => {
+                now.min <= old.min && now.values.is_superset(&old.values)
+            }
             _ => false,
         }
     }
@@ -461,6 +467,7 @@ impl Accepted {
             }
             (Self::Min(limit), Output::Integer(bounds)) => {
                 (bounds.integer.min..=bounds.integer.max).contains(&limit.min)
+                    && limit.values.iter().all(|v| bounds.values.contains(v))
             }
             _ => false,
         }
@@ -477,7 +484,11 @@ impl fmt::Display for Accepted {
                 }
             }
             Self::Max(limit) => write!(f, "<= {}", limit.max),
-            Self::Min(limit) => write!(f, ">= {}", limit.min),
+            Self::Min(limit) if limit.values.is_empty() => write!(f, ">= {}", limit.min),
+            Self::Min(limit) => {
+                let values: Vec<&str> = limit.values.iter().map(String::as_str).collect();
+                write!(f, ">= {} or {}", limit.min, values.join(", "))
+            }
         }
     }
 }

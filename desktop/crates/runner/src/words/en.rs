@@ -630,6 +630,7 @@ pub const WORDS: Words = Words {
         at_least: |limit: &str| format!("at least {limit} needed"),
         must_be: |label: &str, wanted: &str| format!("{label}, must be {wanted}"),
         one_of: |list: &str| format!("one of {list}"),
+        or_else: |limit: &str, other: &str| format!("{limit}, or {other}"),
         lines: &[],
         not_required: "not required",
         on_systems: |systems: &str| format!("on {systems}"),

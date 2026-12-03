@@ -1180,7 +1180,9 @@ fn output_kind(output: &str) -> OutputKind {
             integer: IntegerRange { min, max },
             values: words(rest),
         });
-        let allowed = rest.iter().all(|value| matches!(*value, "n/a" | "none"));
+        let allowed = rest
+            .iter()
+            .all(|value| matches!(*value, "n/a" | "none" | "since_install"));
         if min <= max && allowed && integer.to_string() == output {
             return OutputKind::Range(min.to_string(), max.to_string());
         }

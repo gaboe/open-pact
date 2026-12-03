@@ -194,6 +194,20 @@ RunSection {
     } catch { Emit 'log_retention' 'unknown' }
     try {
         if (-not $admin) { throw 'Privilege required' }
+        Emit 'log_oldest_epochs' ((EventEpoch (EventDate 'Security' '*' $false)) + '|' + (EventEpoch (EventDate 'System' '*' $false)))
+    } catch { Emit 'log_oldest_epochs' 'unknown' }
+    try {
+        # InstallTime is a FILETIME (QWORD); InstallDate is Unix seconds (DWORD). Both are readable without elevation.
+        $key = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion'
+        $time = RegValue $key 'InstallTime'
+        if ($time -match '^[0-9]+$' -and [long]$time -gt 0) { Emit 'os_install_epoch' (EventEpoch ([DateTime]::FromFileTimeUtc([long]$time))) }
+        else {
+            $date = RegValue $key 'InstallDate'
+            if ($date -match '^[0-9]+$' -and [long]$date -gt 0) { Emit 'os_install_epoch' $date } else { Emit 'os_install_epoch' 'unknown' }
+        }
+    } catch { Emit 'os_install_epoch' 'unknown' }
+    try {
+        if (-not $admin) { throw 'Privilege required' }
         $securityClear = EventDate 'Security' '*[System[EventID=1102]]' $true
         $clears = @($securityClear; EventDate 'System' '*[System[EventID=104]]' $true) | Where-Object { $null -ne $_ }
         if (@($clears).Count -eq 0) { Emit 'log_cleared' 'null' }

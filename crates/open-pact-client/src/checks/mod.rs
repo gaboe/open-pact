@@ -69,13 +69,21 @@ pub(crate) fn event_markers() -> EventMarkerReads {
     }
 }
 
-/// The version that the control asks for: 2 for `builtin:<id>@2`, else 1. `screen_lock@2` reports
-/// whole minutes, and `screen_lock@1` keeps its buckets.
+/// The version that the control asks for: 2 for `builtin:<id>@2`, 3 for `@3`, else 1.
+/// `screen_lock@2` reports whole minutes, and `screen_lock@1` keeps its buckets.
 fn check_version(input: &CheckInput<'_>, id: &str) -> u32 {
-    if input.control.check == format!("builtin:{id}@2") {
-        2
-    } else {
-        1
+    [3, 2]
+        .into_iter()
+        .find(|version| input.control.check == format!("builtin:{id}@{version}"))
+        .unwrap_or(1)
+}
+
+/// The minimum that the manifest requires of the control on Windows, when it has one.
+#[cfg(any(target_os = "windows", test))]
+fn windows_minimum(input: &CheckInput<'_>) -> Option<i32> {
+    match input.control.required.get(&Os::Windows) {
+        Some(open_pact_core::Accepted::Min(limit)) => Some(limit.min),
+        _ => None,
     }
 }
 
@@ -170,7 +178,7 @@ const MACOS: Registry = &[
     ("web_protection", ignore_input!(macos_v3::web_protection)),
     ("log_oldest_record_days", |input| {
         match check_version(input, "log_oldest_record_days") {
-            2 => macos_v3::log_oldest_record_days(),
+            2 | 3 => macos_v3::log_oldest_record_days(),
             _ => common::not_applicable(),
         }
     }),
@@ -286,10 +294,12 @@ const WINDOWS: Registry = &[
         ignore_input!(windows::antimalware_full_scan_age_days),
     ),
     ("web_protection", ignore_input!(windows::web_protection)),
-    (
-        "log_oldest_record_days",
-        ignore_input!(windows::log_oldest_record_days),
-    ),
+    ("log_oldest_record_days", |input| {
+        match check_version(input, "log_oldest_record_days") {
+            3 => windows::log_oldest_record_days_v3(windows_minimum(input)),
+            _ => windows::log_oldest_record_days(),
+        }
+    }),
     ("process_audit", ignore_input!(windows::process_audit)),
     ("remote_wipe", ignore_input!(common::not_applicable)),
     (

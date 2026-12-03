@@ -656,6 +656,7 @@ pub const WORDS: Words = Words {
         at_least: |limit: &str| format!("alespoň {limit}"),
         must_be: |label: &str, wanted: &str| format!("{label}, musí být {wanted}"),
         one_of: |list: &str| format!("jedna z hodnot {list}"),
+        or_else: |limit: &str, other: &str| format!("{limit}, nebo {other}"),
         not_required: "nevyžaduje se",
         on_systems: |systems: &str| format!("na {systems}"),
         time_to_fix: |span: &str| format!("lhůta na opravu {span}"),
@@ -718,6 +719,10 @@ pub const WORDS: Words = Words {
             ("Administrator", "Správce"),
             ("Standard user", "Standardní uživatel"),
             ("Never cleared", "Nikdy nevymazáno"),
+            (
+                "Complete since the system was installed",
+                "Úplné od instalace systému",
+            ),
             ("On", "Zapnuto"),
             ("Off", "Vypnuto"),
             ("Yes", "Ano"),

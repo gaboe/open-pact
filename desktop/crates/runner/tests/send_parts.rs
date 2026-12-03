@@ -245,7 +245,9 @@ fn every_added_check_follows_the_core_output_rules() {
                 let unique: std::collections::BTreeSet<_> = values.iter().collect();
                 assert_eq!(unique.len(), values.len(), "{}", known.id);
                 assert!(
-                    values.iter().all(|v| matches!(v.as_str(), "n/a" | "none")),
+                    values
+                        .iter()
+                        .all(|v| matches!(v.as_str(), "n/a" | "none" | "since_install")),
                     "{}: {values:?}",
                     known.id
                 );

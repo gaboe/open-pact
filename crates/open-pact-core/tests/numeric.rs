@@ -291,3 +291,139 @@ fn reported_only_values_are_disclosed_without_access_requirements() {
         matches!(evaluate(&m, &c, c.time, &FirstFailures::new()).decision, Decision::Deny { reasons } if reasons.iter().any(|r| r.breaks_disclosure_contract()))
     );
 }
+
+fn since_install_manifest(output_values: &str, required: &str) -> String {
+    DEMO.replace(
+        "builtin:log_oldest_record_days@1",
+        "builtin:log_oldest_record_days@3",
+    )
+    .replace(
+        r#"output = { integer = { min = 0, max = 2147483647 }, values = ["n/a"] }
+required = { windows = { min = 90 }, macos = "n/a" }"#,
+        &format!(
+            "output = {{ integer = {{ min = 0, max = 2147483647 }}, values = {output_values} }}\nrequired = {{ windows = {required}, macos = \"n/a\" }}"
+        ),
+    )
+}
+
+#[test]
+fn a_minimum_accepts_a_number_at_or_above_it_or_a_listed_value() {
+    let m = manifest(&since_install_manifest(
+        r#"["n/a", "since_install"]"#,
+        r#"{ min = 90, values = ["since_install"] }"#,
+    ));
+    let required = &m.body().control("log_oldest_record_days").unwrap().required[&Os::Windows];
+    for value in [
+        ControlValue::Integer(90),
+        ControlValue::Integer(2_000),
+        "since_install".into(),
+    ] {
+        assert!(required.contains(&value), "{value:?}");
+    }
+    for value in [
+        ControlValue::Integer(89),
+        ControlValue::Integer(13),
+        "unknown".into(),
+        "n/a".into(),
+        "since_installed".into(),
+        ControlValue::Null,
+    ] {
+        assert!(!required.contains(&value), "{value:?}");
+    }
+    assert_eq!(required.to_string(), ">= 90 or since_install");
+}
+
+#[test]
+fn a_minimum_without_listed_values_ignores_text() {
+    let m = manifest(DEMO);
+    let required = &m.body().control("log_oldest_record_days").unwrap().required[&Os::Windows];
+    assert!(required.contains(&ControlValue::Integer(90)));
+    assert!(!required.contains(&"since_install".into()));
+    assert_eq!(required.to_string(), ">= 90");
+}
+
+#[test]
+fn a_listed_value_must_be_in_the_output_and_needs_a_minimum() {
+    let required = r#"{ min = 90, values = ["since_install"] }"#;
+    // The output does not list the value.
+    assert!(Manifest::parse(since_install_manifest(r#"["n/a"]"#, required).as_bytes()).is_err());
+    // A value that no builtin reports.
+    assert!(
+        Manifest::parse(
+            since_install_manifest(r#"["n/a", "other"]"#, r#"{ min = 90, values = ["other"] }"#)
+                .as_bytes()
+        )
+        .is_err()
+    );
+    // A list with no minimum is not a shape.
+    assert!(
+        Manifest::parse(
+            since_install_manifest(
+                r#"["n/a", "since_install"]"#,
+                r#"{ values = ["since_install"] }"#
+            )
+            .as_bytes()
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn dropping_the_listed_values_of_a_minimum_is_stricter() {
+    let with = manifest(&since_install_manifest(
+        r#"["n/a", "since_install"]"#,
+        r#"{ min = 90, values = ["since_install"] }"#,
+    ));
+    let without = manifest(&since_install_manifest(
+        r#"["n/a", "since_install"]"#,
+        "{ min = 90 }",
+    ));
+    // Dropping the listed value makes the rule stricter; adding it loosens the rule.
+    assert!(is_narrowing(&with, &without).is_err());
+    assert!(is_narrowing(&without, &with).is_ok());
+}
+
+#[test]
+fn evaluation_treats_the_listed_value_like_a_passing_number() {
+    let m = manifest(&since_install_manifest(
+        r#"["n/a", "since_install"]"#,
+        r#"{ min = 90, values = ["since_install"] }"#,
+    ));
+    let decision = |value: ControlValue| {
+        let mut c = claim(&m, 14.into());
+        c.os = Os::Windows;
+        c.results.insert("log_oldest_record_days".into(), value);
+        let e = evaluate(&m, &c, c.time, &FirstFailures::new());
+        (
+            e.decision,
+            e.first_failures.contains_key("log_oldest_record_days"),
+        )
+    };
+    let (_, failed) = decision(90.into());
+    assert!(!failed);
+    assert_eq!(decision("since_install".into()), decision(90.into()));
+    for value in [13.into(), "unknown".into()] {
+        assert!(
+            decision(value).1,
+            "a number below the minimum or unknown fails"
+        );
+    }
+    // A value that the output does not list breaks the disclosure contract.
+    let (decision, _) = self::decision_for(&m, "cleared");
+    assert!(matches!(
+        decision,
+        Decision::Deny { reasons } if reasons.iter().any(|r| r.breaks_disclosure_contract())
+    ));
+}
+
+fn decision_for(m: &Manifest, text: &str) -> (Decision, bool) {
+    let mut c = claim(m, 14.into());
+    c.os = Os::Windows;
+    c.results
+        .insert("log_oldest_record_days".into(), text.into());
+    let e = evaluate(m, &c, c.time, &FirstFailures::new());
+    (
+        e.decision,
+        e.first_failures.contains_key("log_oldest_record_days"),
+    )
+}

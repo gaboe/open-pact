@@ -146,3 +146,26 @@ fn a_single_line_list_stays_on_one_line_and_keeps_its_comment() {
         "{missing}"
     );
 }
+
+#[test]
+fn a_new_minimum_keeps_the_values_that_the_rule_also_accepts() {
+    let text = replaced(
+        "required = { windows = { min = 90 }, macos = \"n/a\" }",
+        "required = { windows = { min = 90, values = [\"since_install\"] }, macos = \"n/a\" }",
+    );
+    let index = form(&text)
+        .controls
+        .iter()
+        .position(|control| control.id == "log_oldest_record_days")
+        .unwrap();
+    let edited =
+        manifest::set_requirement(&text, index, Os::Windows, &Requirement::Min(60)).unwrap();
+    assert!(
+        edited.contains("windows = { min = 60, values = [\"since_install\"] }"),
+        "{edited}"
+    );
+    assert_eq!(
+        form(&edited).controls[index].requirement(Os::Windows),
+        &Requirement::Min(60)
+    );
+}

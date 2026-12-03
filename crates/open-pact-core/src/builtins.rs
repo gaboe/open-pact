@@ -292,6 +292,19 @@ const BUILTIN_ABOUT: &[(&str, u32, &str)] = &[
             On Windows and Linux the result is the same as version 1.",
     ),
     (
+        "log_oldest_record_days",
+        3,
+        "A short log history hides what happened before an incident. On Windows \
+            the client reads the age of the oldest event in the Security and the \
+            System log and keeps the smaller one (this needs administrator rights). \
+            A computer that Windows installed less time ago than the rule asks for \
+            reports since_install, when its oldest Security and System records are \
+            at most 1 day after the install time, because its log reaches back to \
+            the install and nothing was lost. A computer whose logs were cleared \
+            reports the age in days and fails. On Linux and macOS the result is the \
+            same as version 2.",
+    ),
+    (
         "process_audit",
         1,
         "Windows writes a log entry each time a program starts, so after an \
@@ -357,6 +370,7 @@ pub const LATER_VERSIONS: &[(&str, u32)] = &[
     ("antimalware_full_scan_age_days", 2),
     ("antimalware_signature_age_days", 2),
     ("log_oldest_record_days", 2),
+    ("log_oldest_record_days", 3),
 ];
 
 fn implements(control: &Control) -> bool {

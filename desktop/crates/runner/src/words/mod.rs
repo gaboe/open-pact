@@ -614,6 +614,8 @@ pub struct CheckWords {
     pub at_least: fn(&str) -> String,
     pub must_be: fn(&str, &str) -> String,
     pub one_of: fn(&str) -> String,
+    /// A limit and another way to meet it: "at least 90 days needed, or complete since install".
+    pub or_else: fn(&str, &str) -> String,
     /// What a changed rule says for a system that does not need it.
     pub not_required: &'static str,
     /// "on macOS, Windows": the systems of a requirement. The argument is their list.

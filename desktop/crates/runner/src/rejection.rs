@@ -304,7 +304,18 @@ pub fn requirement_sentence(w: &Words, id: &str) -> String {
 pub fn requirement_text(w: &Words, id: &str, required: &Accepted) -> String {
     match required {
         Accepted::Max(limit) => limit_text(w, id, w.check.at_most, i64::from(limit.max)),
-        Accepted::Min(limit) => limit_text(w, id, w.check.at_least, i64::from(limit.min)),
+        Accepted::Min(limit) => {
+            let at_least = limit_text(w, id, w.check.at_least, i64::from(limit.min));
+            if limit.values.is_empty() {
+                return at_least;
+            }
+            let names: Vec<String> = limit
+                .values
+                .iter()
+                .map(|value| value_text(w, id, value, true).to_lowercase())
+                .collect();
+            (w.check.or_else)(&at_least, &names.join(", "))
+        }
         Accepted::Values(values) => {
             if values.0.len() == 1 && values.0.contains("le_5min") {
                 return w.issue.five_minutes_or_less.into();
@@ -350,11 +361,26 @@ pub fn requirement_label(w: &Words, id: &str, required: &str) -> String {
         return required.to_owned();
     }
     for (prefix, at_limit) in [("<= ", w.check.at_most), (">= ", w.check.at_least)] {
-        if let Some(number) = required
-            .strip_prefix(prefix)
-            .and_then(|limit| limit.parse::<i64>().ok())
-        {
-            return at_limit(&amount(w, id, number));
+        let Some(rest) = required.strip_prefix(prefix) else {
+            continue;
+        };
+        // A minimum that also accepts listed values reads ">= 90 or since_install".
+        let (number, others) = match rest.split_once(" or ") {
+            Some((number, others)) if prefix == ">= " => (number, Some(others)),
+            _ => (rest, None),
+        };
+        if let Ok(number) = number.parse::<i64>() {
+            let limit = at_limit(&amount(w, id, number));
+            return match others {
+                None => limit,
+                Some(others) => {
+                    let names: Vec<String> = others
+                        .split(", ")
+                        .map(|one| value_text(w, id, one, true).to_lowercase())
+                        .collect();
+                    (w.check.or_else)(&limit, &names.join(", "))
+                }
+            };
         }
     }
     match required.strip_prefix("one of ") {
@@ -392,6 +418,25 @@ mod tests {
 
     fn prague(time: OffsetDateTime) -> OffsetDateTime {
         time.to_offset(UtcOffset::from_hms(1, 0, 0).unwrap())
+    }
+
+    #[test]
+    fn a_minimum_that_also_accepts_a_value_names_both() {
+        use crate::words::CS;
+        let required = Accepted::Min(open_pact_core::Minimum {
+            min: 90,
+            values: ["since_install".to_owned()].into(),
+        });
+        let id = "log_oldest_record_days";
+        assert_eq!(
+            requirement_text(&EN, id, &required),
+            "at least 90 days needed, or complete since the system was installed"
+        );
+        assert_eq!(
+            requirement_label(&CS, id, &required.to_string()),
+            requirement_text(&CS, id, &required)
+        );
+        assert!(requirement_text(&CS, id, &required).contains("nebo úplné od instalace systému"));
     }
 
     fn row(reason: &str) -> ReasonRow {
