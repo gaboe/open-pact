@@ -1252,6 +1252,33 @@ pub fn change_values(w: &Words, id: &str, before: &str, after: &str) -> (String,
     }
 }
 
+/// Both sides of a change as (new, old), like `change_values`, but a control shows only the fields
+/// that differ: its requirement, its time to fix, what it reports, its check. The Company rules
+/// history lists many changes, so each stays short.
+pub fn change_differences(w: &Words, id: &str, before: &str, after: &str) -> (String, String) {
+    if let (Some(new), Some(old)) = (control_fields(w, id, after), control_fields(w, id, before)) {
+        let line = |side: &[Field; 4], other: &[Field; 4]| {
+            side.iter()
+                .zip(other)
+                .filter(|(field, other)| field.raw != other.raw)
+                .map(|(field, other)| {
+                    if field.text == other.text {
+                        field.quoted.as_str()
+                    } else {
+                        field.text.as_str()
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let (now, was) = (line(&new, &old), line(&old, &new));
+        if !now.is_empty() {
+            return (now, was);
+        }
+    }
+    change_values(w, id, before, after)
+}
+
 /// The check of a control, as "check builtin:firewall@2": its version, and its name when it is not
 /// the built-in check of the control.
 fn check_text(w: &Words, id: &str, check: &str) -> String {
@@ -1427,6 +1454,31 @@ pub fn schedule_fix_rows<'a>(
 #[cfg(test)]
 mod tests {
     use crate::words::{CS, EN};
+
+    #[test]
+    fn a_changed_control_shows_only_the_fields_that_differ() {
+        let before = "must be >= 8 on macos, windows, linux (grace 7d, reports value); check password_min_length";
+        let after = "must be >= 10 on macos, windows, linux (grace 7d, reports value); check password_min_length";
+        let (now, was) = change_differences(&EN, "password_min_length", before, after);
+        assert!(now.contains("10") && was.contains('8'), "{now} / {was}");
+        assert!(
+            !now.contains("check") && !now.contains("time to fix") && !was.contains("time to fix"),
+            "{now} / {was}"
+        );
+        // A change of the time to fix alone shows that field and no other.
+        let later = "must be >= 8 on macos, windows, linux (grace 3d, reports value); check password_min_length";
+        let (now, was) = change_differences(&EN, "password_min_length", before, later);
+        assert!(
+            now.contains("3 days") && was.contains("7 days"),
+            "{now} / {was}"
+        );
+        assert!(!now.contains("characters"), "{now}");
+        // A value that is no control falls back to the whole values.
+        assert_eq!(
+            change_differences(&EN, "claim_max_age", "24h", "12h"),
+            change_values(&EN, "claim_max_age", "24h", "12h")
+        );
+    }
 
     #[test]
     fn the_czech_status_sample_shows_no_english_table_text() {

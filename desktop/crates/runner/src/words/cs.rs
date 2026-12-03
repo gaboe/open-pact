@@ -398,6 +398,43 @@ pub const WORDS: Words = Words {
         rules_unavailable: "Server firmy historii zatím nenabízí. Požádejte IT o aktualizaci.",
         rules_alarm_title: "Historie neprošla kontrolou logu",
         rules_dates: "Data a čísla verzí pocházejí ze serveru firmy. Log potvrzuje text, ne datum.",
+        rules_state_in_force: "Platí",
+        rules_state_waiting: "Čeká nová verze",
+        rules_waiting_title: "Čeká nová verze pravidel",
+        rules_waiting_body: "Přečtěte si, co se mění, a odsouhlaste to.",
+        rules_header_version: |number: i64| format!("Pravidla verze {number}"),
+        rules_checks_heading: "Co firma kontroluje",
+        rules_col_rule: "Pravidlo",
+        rules_col_requires: "Firma vyžaduje",
+        rules_col_fix: "Čas na opravu",
+        rules_this_computer: "tento počítač",
+        rules_count: |count: usize| {
+            format!(
+                "{count} {}",
+                plural(
+                    i64::try_from(count).unwrap_or(i64::MAX),
+                    "pravidlo",
+                    "pravidla",
+                    "pravidel"
+                )
+            )
+        },
+        rules_sent_heading: "Co se odesílá a komu",
+        rules_sent_what: "Co se odesílá",
+        rules_sent_to: "Komu",
+        rules_sent_keep: "Jak dlouho",
+        rules_kept_for: |time: &str| format!("firma výsledky uchovává {time}"),
+        rules_schedule: |policy: &str| {
+            format!("{policy} Přepínač na hlavní obrazovce automatické kontroly zapíná a vypíná.")
+        },
+        rules_history_heading: "Historie verzí",
+        rules_version_name: |number: i64| format!("Verze {number}"),
+        rules_version_unknown: "Verze neznámá",
+        rules_against: |number: i64| format!("Oproti verzi {number}"),
+        rules_added: "Přidáno",
+        rules_changed: "Změněno",
+        rules_removed: "Odebráno",
+        rules_remove_hint: "Pro návrat budete potřebovat novou pozvánku od IT.",
         back_to_status: "Zpět",
         rules_not_checked: |reason: &str| format!("Historii nelze ověřit: {reason}"),
         accepted_result: "přijato",

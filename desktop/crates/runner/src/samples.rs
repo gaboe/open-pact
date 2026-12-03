@@ -10,7 +10,10 @@ use open_pact_client::{
     KeyStore, ManifestChange, Notice, PreviewCompany, PreviewControl, RunAs, UninstallPlan,
     UninstallStep,
 };
-use open_pact_client::{CheckedVersion, CompanyRules, FailReason, History, VersionCheck};
+use open_pact_client::{
+    CheckedVersion, CompanyRules, FailReason, History, RulesTerms, SystemControl, SystemRules,
+    VersionCheck,
+};
 use open_pact_core::{ControlValue, DeviceStatus, ManifestHash, Schedule};
 use std::collections::BTreeMap;
 
@@ -575,6 +578,21 @@ pub fn report_card_fix() -> Report {
     report
 }
 
+/// Everything passes, and the gateway enforces a manifest this device has not signed.
+pub fn report_card_waiting() -> Report {
+    let mut report = report_card_good();
+    report.verdict = Verdict::ActionNeeded;
+    report.exit_code = 2;
+    report.issues = vec![issue(
+        Urgency::Action,
+        "The gateway enforces a manifest you have not signed.",
+        "Review the new rules, then agree to them.",
+        Some("open-pact-client accept"),
+        "",
+    )];
+    report
+}
+
 /// Everything in order, the company agrees with the manifest.
 pub fn report_card_good() -> Report {
     let mut report = online();
@@ -817,6 +835,84 @@ pub fn changes() -> AcceptPreview {
     }
 }
 
+/// The terms of the sample manifest: this Mac has five controls, Windows five, Linux two.
+pub fn rules_terms() -> RulesTerms {
+    let schedule = serde_json::from_value::<Schedule>(serde_json::json!({
+        "mode": "vpn",
+        "vpn_probe": "10.0.0.1:443",
+        "interval": "55m",
+    }))
+    .expect("a fictional schedule");
+    let control = |id: &str, title: &str, requirement: &str, grace: &str| SystemControl {
+        id: id.into(),
+        title: title.into(),
+        requirement: requirement.into(),
+        grace: grace.into(),
+    };
+    let system = |os: &str, here: bool, controls: Vec<SystemControl>| SystemRules {
+        os: os.into(),
+        here,
+        controls,
+    };
+    RulesTerms {
+        issuer: "Example Corp".into(),
+        gateway: "https://pact.example.com".into(),
+        recipients: vec!["pact.example.com".into()],
+        disclosed_metadata: vec![
+            "manifest_hash".into(),
+            "device_pseudonym".into(),
+            "nonce".into(),
+            "time".into(),
+            "client_version".into(),
+            "os".into(),
+        ],
+        retention: "180d".into(),
+        schedule: Some(schedule),
+        systems: vec![
+            system(
+                "macos",
+                true,
+                vec![
+                    control("disk_encryption", "Disk encryption", "one of full", "3d"),
+                    control("firewall", "Firewall", "on", "3d"),
+                    control("screen_lock", "Screen locks after", "one of le_5min", "1d"),
+                    control("password_min_length", "Password length", ">= 10", "7d"),
+                    control(
+                        "antimalware_signature_age_days",
+                        "Antimalware signatures",
+                        "<= 3",
+                        "2d",
+                    ),
+                ],
+            ),
+            system(
+                "windows",
+                false,
+                vec![
+                    control("disk_encryption", "Disk encryption", "one of full", "3d"),
+                    control("firewall", "Firewall", "on", "3d"),
+                    control("screen_lock", "Screen locks after", "one of le_15min", "1d"),
+                    control("password_min_length", "Password length", ">= 12", "7d"),
+                    control(
+                        "antimalware_signature_age_days",
+                        "Antimalware signatures",
+                        "<= 3",
+                        "2d",
+                    ),
+                ],
+            ),
+            system(
+                "linux",
+                false,
+                vec![
+                    control("disk_encryption", "Disk encryption", "one of full", "7d"),
+                    control("firewall", "Firewall", "report only", "7d"),
+                ],
+            ),
+        ],
+    }
+}
+
 /// The company rules with one row of each check, newest first, and the changes between the rows.
 pub fn rules_checked() -> CompanyRules {
     let entry = |version: Option<i64>,
@@ -825,7 +921,17 @@ pub fn rules_checked() -> CompanyRules {
                  changes: Option<Vec<ManifestChange>>| CheckedVersion {
         version,
         manifest_hash: hash(digits),
-        created_at: version.map(|_| "2026-11-20T09:00:00Z".to_owned()),
+        created_at: version.map(|version| {
+            match version {
+                6 => "2026-11-28T09:00:00Z",
+                5 => "2026-11-02T09:00:00Z",
+                4 => "2026-10-14T09:00:00Z",
+                3 => "2026-09-18T09:00:00Z",
+                2 => "2026-09-02T09:00:00Z",
+                _ => "2026-08-18T09:00:00Z",
+            }
+            .to_owned()
+        }),
         active: version == Some(6),
         check,
         changes,
@@ -888,6 +994,7 @@ pub fn rules_checked() -> CompanyRules {
     CompanyRules {
         signed_hash: hash("a1"),
         current: preview().controls,
+        terms: rules_terms(),
         history: History::Checked {
             versions: rows,
             more: false,
@@ -900,6 +1007,7 @@ pub fn rules_unavailable() -> CompanyRules {
     CompanyRules {
         signed_hash: hash("a1"),
         current: preview().controls,
+        terms: rules_terms(),
         history: History::Unavailable,
     }
 }
@@ -909,6 +1017,7 @@ pub fn rules_alarm() -> CompanyRules {
     CompanyRules {
         signed_hash: hash("a1"),
         current: preview().controls,
+        terms: rules_terms(),
         history: History::Alarm {
             reason: "the gateway returned an entry outside the checkpoint".into(),
         },
@@ -975,6 +1084,7 @@ mod tests {
         report_needs_action();
         report_card_fix();
         report_card_good();
+        report_card_waiting();
         manifest_card();
         report_vpn_only();
         report_with_update(None);

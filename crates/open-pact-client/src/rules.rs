@@ -10,7 +10,7 @@ use open_pact_core::{
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::{ManifestChange, PreviewControl, manifest_change_list};
+use crate::{ManifestChange, PreviewControl, manifest_change_list, requirement_text};
 
 /// What the Company rules screen and `manifest history` show.
 #[derive(Debug, Serialize)]
@@ -19,7 +19,86 @@ pub struct CompanyRules {
     pub signed_hash: ManifestHash,
     /// Its controls, built as `join --preview` builds them.
     pub current: Vec<PreviewControl>,
+    /// What it promises besides its controls, and its controls system by system.
+    pub terms: RulesTerms,
     pub history: History,
+}
+
+/// The signed manifest as a page of terms: who issued it, who gets the claims and what they
+/// hold, and the controls of every system.
+#[derive(Debug, Serialize)]
+pub struct RulesTerms {
+    pub issuer: String,
+    /// The gateway address of the enrolment.
+    pub gateway: String,
+    /// Who receives the claims.
+    pub recipients: Vec<String>,
+    /// The metadata every claim carries.
+    pub disclosed_metadata: Vec<String>,
+    /// How long the company keeps a claim, as the manifest writes it (`12mo`).
+    pub retention: String,
+    pub schedule: Option<open_pact_core::Schedule>,
+    /// One entry for each system the manifest has a control for, this system first.
+    pub systems: Vec<SystemRules>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct SystemRules {
+    /// `macos`, `windows` or `linux`.
+    pub os: String,
+    /// This computer runs this system.
+    pub here: bool,
+    pub controls: Vec<SystemControl>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct SystemControl {
+    pub id: String,
+    pub title: String,
+    /// What the control asks of this system, as in `current`.
+    pub requirement: String,
+    /// The time to fix, as the manifest writes it (`3d`).
+    pub grace: String,
+}
+
+/// The terms of `body` for the computer that runs `here`. The systems come in the order of
+/// `Os::ALL`, with `here` first.
+pub(crate) fn terms_of(
+    body: &open_pact_core::ManifestBody,
+    gateway: &str,
+    here: open_pact_core::Os,
+) -> RulesTerms {
+    let mut order = open_pact_core::Os::ALL.to_vec();
+    order.sort_by_key(|os| *os != here);
+    RulesTerms {
+        issuer: body.issuer.clone(),
+        gateway: gateway.to_owned(),
+        recipients: body.claim_recipients.iter().cloned().collect(),
+        disclosed_metadata: body
+            .disclosed_metadata
+            .iter()
+            .map(ToString::to_string)
+            .collect(),
+        retention: body.claim_retention.to_string(),
+        schedule: body.schedule.clone(),
+        systems: order
+            .into_iter()
+            .map(|os| SystemRules {
+                os: os.to_string(),
+                here: os == here,
+                controls: body
+                    .controls
+                    .iter()
+                    .map(|control| SystemControl {
+                        id: control.id.clone(),
+                        title: crate::control_title(&control.id),
+                        requirement: requirement_text(control, os),
+                        grace: control.grace.to_string(),
+                    })
+                    .collect(),
+            })
+            .collect(),
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -621,5 +700,33 @@ mod tests {
         assert_eq!(versions[0].changes, Some(manifest_change_list(&a, &c)));
         assert!(versions[1].changes.is_none());
         assert!(versions[2].changes.is_none());
+    }
+
+    #[test]
+    fn the_terms_list_this_system_first_and_every_system_with_its_grace() {
+        let manifest = parse(&base_text());
+        let terms = terms_of(
+            manifest.body(),
+            "https://pact.example.com",
+            open_pact_core::Os::Windows,
+        );
+        assert_eq!(terms.issuer, manifest.body().issuer);
+        assert_eq!(terms.gateway, "https://pact.example.com");
+        assert_eq!(terms.retention, manifest.body().claim_retention.to_string());
+        let systems: Vec<(&str, bool)> = terms
+            .systems
+            .iter()
+            .map(|system| (system.os.as_str(), system.here))
+            .collect();
+        assert_eq!(
+            systems,
+            [("windows", true), ("macos", false), ("linux", false)]
+        );
+        for system in &terms.systems {
+            assert_eq!(system.controls.len(), manifest.body().controls.len());
+        }
+        let first = &manifest.body().controls[0];
+        assert_eq!(terms.systems[0].controls[0].id, first.id);
+        assert_eq!(terms.systems[0].controls[0].grace, first.grace.to_string());
     }
 }

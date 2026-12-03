@@ -33,6 +33,7 @@ use std::{
     time::Duration,
 };
 
+mod rules_view;
 mod status_view;
 
 /// The app name in the window title, the menus and the launch.
@@ -822,6 +823,13 @@ struct AppView {
     lock: LockSlot,
     /// The controls of the status screen that scroll into view on focus, by name.
     zones: runner::desktop::FocusZones,
+    /// A new manifest waits for the owner. The last status screen says so, and the Company rules
+    /// screen shows the same strip.
+    review_waiting: bool,
+    /// The systems and the versions of the Company rules screen that are open, by their place in
+    /// the list.
+    open_systems: std::collections::BTreeSet<usize>,
+    open_versions: std::collections::BTreeSet<usize>,
 }
 
 impl AppView {
@@ -894,6 +902,9 @@ impl AppView {
             open_step: Arc::new(Mutex::new(None)),
             narrow: false,
             lock: LockSlot::default(),
+            review_waiting: false,
+            open_systems: Default::default(),
+            open_versions: Default::default(),
         }
     }
 
@@ -1483,7 +1494,10 @@ impl AppView {
             Ok(Outcome::Changes(changes, turns_on)) => {
                 self.screen = Screen::Changed(Arc::new((changes, turns_on)))
             }
-            Ok(Outcome::Rules(rules)) => self.screen = Screen::Rules(Arc::new(rules)),
+            Ok(Outcome::Rules(rules)) => {
+                self.reset_rules_view(&rules);
+                self.screen = Screen::Rules(Arc::new(rules));
+            }
             Ok(Outcome::Accepted {
                 status,
                 warning,
@@ -1695,6 +1709,7 @@ impl AppView {
 
     fn show_status(&mut self, status: Report) {
         self.manifest = held_manifest_of(&self.installed);
+        self.review_waiting = status_view::review_pending(&status);
         self.system_job = status.schedule.system_job;
         self.system_pending = status.schedule.system_job_pending;
         self.system_route = job_install(&status.schedule) == JobInstall::System;
@@ -1859,71 +1874,6 @@ impl AppView {
             );
         }
         list
-    }
-
-    /// One stored version of the company rules: its number, its date, what the check found, and the
-    /// changes against the next older version that could be read.
-    fn rule_version(&self, w: &Words, version: &open_pact_client::CheckedVersion) -> Div {
-        use open_pact_client::{FailReason, VersionCheck};
-        let (label, color) = match &version.check {
-            VersionCheck::SignedHere => (w.status.rules_signed_here, pal().good),
-            VersionCheck::AcceptedInLog { .. } => (w.status.rules_accepted_in_log, pal().good),
-            VersionCheck::Published { .. } => (w.status.rules_published, pal().ink_2),
-            VersionCheck::NotInLog => (w.status.rules_not_in_log, pal().muted),
-            VersionCheck::NotStored => (w.status.rules_not_stored, pal().muted),
-            VersionCheck::Failed {
-                reason: FailReason::Unreadable { .. },
-            } => (w.status.rules_failed_unreadable, pal().bad),
-            VersionCheck::Failed {
-                reason: FailReason::HashMismatch { .. },
-            } => (w.status.rules_failed_hash, pal().bad),
-        };
-        let number = version
-            .version
-            .map_or_else(|| "-".to_owned(), |number| format!("v{number}"));
-        let created = version
-            .created_at
-            .as_deref()
-            .map(|at| runner::text::readable_local(w, at))
-            .unwrap_or_default();
-        let fingerprint: String = version
-            .manifest_hash
-            .as_str()
-            .trim_start_matches("sha256:")
-            .chars()
-            .take(12)
-            .collect();
-        let mut block = column()
-            .gap(px(4.))
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .gap_2()
-                    .child(div().child(format!("{number}  {created}")))
-                    .child(div().text_color(rgb(color)).child(label))
-                    .when(version.active, |line| {
-                        line.child(
-                            div()
-                                .text_color(rgb(pal().muted))
-                                .child(w.status.rules_in_force),
-                        )
-                    }),
-            )
-            .child(div().text_color(rgb(pal().muted)).child(fingerprint));
-        match &version.changes {
-            Some(changes) if changes.is_empty() => {
-                block = block.child(note(w.status.rules_no_change));
-            }
-            Some(changes) => block = block.child(self.change_rows(w, changes)),
-            None if version.version.is_some()
-                && !matches!(version.check, VersionCheck::Failed { .. }) =>
-            {
-                block = block.child(note(w.status.rules_first_version));
-            }
-            None => {}
-        }
-        block
     }
 
     fn content(&mut self, cx: &mut Context<Self>) -> Div {
@@ -2361,71 +2311,7 @@ impl AppView {
                             cx,
                         )),
                 ),
-            Screen::Rules(rules) => {
-                let shown = if self.all_controls { usize::MAX } else { 5 };
-                let mut checks = table();
-                for control in rules.current.iter().take(shown) {
-                    let (name, requirement) = if w.check.translated {
-                        (
-                            control_label(w, &control.id),
-                            requirement_label(w, &control.id, &control.requirement),
-                        )
-                    } else {
-                        (control.title.clone(), control.requirement.clone())
-                    };
-                    checks = checks.child(row(name, requirement));
-                }
-                if rules.current.len() > 5 && !self.all_controls {
-                    checks = checks.child(row(
-                        note((w.screen.and_more)(rules.current.len() - 5)),
-                        ghost("show-all", w.screen.show_all).on_click(cx.listener(
-                            |this, _, _, cx| {
-                                this.all_controls = true;
-                                cx.notify();
-                            },
-                        )),
-                    ));
-                }
-                let mut history = column().gap(px(10.));
-                match &rules.history {
-                    open_pact_client::History::Checked { versions, more } => {
-                        for version in versions {
-                            history = history.child(self.rule_version(w, version));
-                        }
-                        if *more {
-                            history = history.child(note(w.status.rules_more));
-                        }
-                    }
-                    open_pact_client::History::Unavailable => {
-                        history = history.child(note(w.status.rules_unavailable));
-                    }
-                    open_pact_client::History::Alarm { reason } => {
-                        history = history.child(verdict(
-                            Tone::Bad,
-                            w.status.rules_alarm_title,
-                            reason.as_str(),
-                        ));
-                    }
-                    open_pact_client::History::NotChecked { reason } => {
-                        history = history.child(note((w.status.rules_not_checked)(reason)));
-                    }
-                }
-                column()
-                    .gap(px(14.))
-                    .child(title(w.status.rules_title))
-                    .child(note(w.status.rules_current))
-                    .child(checks)
-                    .child(note(w.status.rules_history))
-                    .child(history)
-                    .child(note(w.status.rules_dates))
-                    .child(actions().child(self.button(
-                        "back",
-                        w.status.back_to_status,
-                        |_, _| Operation::Status,
-                        false,
-                        cx,
-                    )))
-            }
+            Screen::Rules(rules) => self.rules_screen(&rules, cx),
             Screen::Changed(preview) => {
                 let (changes, turns_on) = (&preview.0, preview.1);
                 let shown = changes.published_hash.clone();
@@ -3361,6 +3247,22 @@ fn snapshots(output: PathBuf) {
             Screen::Rules(Arc::new(samples::rules_checked())),
         ),
         (
+            "client-r-rules-waiting",
+            Screen::Rules(Arc::new(samples::rules_checked())),
+        ),
+        (
+            "client-r-rules-waiting-cs",
+            Screen::Rules(Arc::new(samples::rules_checked())),
+        ),
+        (
+            "client-b-waiting",
+            Screen::Status(Arc::new(samples::report_card_waiting())),
+        ),
+        (
+            "client-b-waiting-cs",
+            Screen::Status(Arc::new(samples::report_card_waiting())),
+        ),
+        (
             "client-r-rules-unavailable",
             Screen::Rules(Arc::new(samples::rules_unavailable())),
         ),
@@ -3495,7 +3397,15 @@ fn snapshots(output: PathBuf) {
             Screen::UninstallLost("The job org.open-pact.report.0123456789abcdef is not in the list you approved. Nothing was removed. Run uninstall again for a new list.".into()),
         ),
     ] {
+        // OPEN_PACT_SHOTS_ONLY=client-r draws only the pictures whose name starts so.
+        if let Ok(only) = std::env::var("OPEN_PACT_SHOTS_ONLY")
+            && !name.starts_with(&only)
+        {
+            continue;
+        }
         let (width, height) = match name {
+            _ if name.starts_with("client-r-rules") && name.contains("-420") => (420., 2600.),
+            _ if name.starts_with("client-r-rules") => (520., 2000.),
             _ if name.contains("-420") => (420., 1500.),
             _ if name.contains("-460") => (460., 1100.),
             "client-9-actions" | "client-9-actions-cs" | "client-a-vpn-only" => (1100., 980.),
@@ -3520,7 +3430,11 @@ fn snapshots(output: PathBuf) {
             name.to_owned()
         };
         let screen = screen.clone();
-        snapshot(&output, &shot, width, height, theme, |window, cx| {
+        // A name with "-open" clicks its drop-down once the first frames are drawn.
+        let open: std::rc::Rc<std::cell::RefCell<Option<Box<dyn FnOnce(&mut Window, &mut App)>>>> =
+            Default::default();
+        let opener = open.clone();
+        runner::desktop::snapshot_after(&output, &shot, width, height, theme, |window, cx| {
             cx.new(|cx| {
                     let mut app = AppView::new(
                         screen,
@@ -3672,8 +3586,21 @@ fn snapshots(output: PathBuf) {
                         app.busy = true;
                         app.steps = vec![step(0, WAITING_FOR_JOB, StepState::Waiting)];
                     }
+                    if name.contains("-waiting") && name.starts_with("client-r-rules")
+                        || name.starts_with("client-b-waiting")
+                    {
+                        app.review_waiting = true;
+                    }
+                    if let Screen::Rules(rules) = &app.screen {
+                        let rules = rules.clone();
+                        app.reset_rules_view(&rules);
+                    }
                     app
                 })
+        }, move |window, cx| {
+            if let Some(act) = open.borrow_mut().take() {
+                act(window, cx);
+            }
         });
         }
     }
@@ -4086,6 +4013,60 @@ mod tests {
             view.read_with(cx, |view, _| view.error_text()),
             Some(CS.link.already_joined.to_owned())
         );
+    }
+
+    /// The Company rules page starts with this computer's system and the signed version open, and
+    /// it draws for every state of the history, with and without the strip of a waiting manifest.
+    #[cfg(feature = "snapshot")]
+    #[gpui::test]
+    fn the_rules_page_opens_this_system_and_the_signed_version_and_draws_each_history(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(runner::desktop::init);
+        for (rules, signed_row) in [
+            (samples::rules_checked(), Some(0)),
+            (samples::rules_unavailable(), None),
+            (samples::rules_alarm(), None),
+        ] {
+            for waiting in [false, true] {
+                let screen = Screen::Rules(std::sync::Arc::new(rules_copy(&rules)));
+                let (view, cx) = cx.add_window_view(|window, cx| {
+                    let mut app = AppView::new(
+                        screen,
+                        Engine::start(&runner::words::EN).expect("the background runtime"),
+                        Runner::default(),
+                        crate::test_tool(),
+                        crate::test_tool(),
+                        window,
+                        cx,
+                    );
+                    app.review_waiting = waiting;
+                    app.reset_rules_view(&rules);
+                    app
+                });
+                cx.update(|window, cx| {
+                    window.draw(cx).clear(cx);
+                });
+                view.read_with(cx, |view, _| {
+                    assert_eq!(view.open_systems.iter().copied().collect::<Vec<_>>(), [0]);
+                    assert_eq!(
+                        view.open_versions.iter().copied().next(),
+                        signed_row,
+                        "the signed version is open"
+                    );
+                });
+            }
+        }
+    }
+
+    /// `CompanyRules` has no `Clone`: the same sample again.
+    #[cfg(feature = "snapshot")]
+    fn rules_copy(rules: &open_pact_client::CompanyRules) -> open_pact_client::CompanyRules {
+        match &rules.history {
+            open_pact_client::History::Checked { .. } => samples::rules_checked(),
+            open_pact_client::History::Unavailable => samples::rules_unavailable(),
+            _ => samples::rules_alarm(),
+        }
     }
 
     /// Tab and Shift+Tab move the focus through every control of the status screen. In a window of

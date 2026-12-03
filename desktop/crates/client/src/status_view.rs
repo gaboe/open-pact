@@ -12,7 +12,7 @@ use time::OffsetDateTime;
 
 /// The icon of an item: the control it is about, else the job or the VPN, else a neutral one.
 /// The gateway enforces a manifest this device has not signed, or the local one cannot be read.
-fn review_pending(status: &Report) -> bool {
+pub(super) fn review_pending(status: &Report) -> bool {
     status
         .issues
         .iter()
@@ -232,7 +232,9 @@ impl AppView {
                     ))
                     .into_any_element()
             };
-        let mut view = column().gap(px(10.)).child(
+        // A waiting manifest comes first: it is the one thing that needs the owner.
+        let waiting = review_pending(status).then(|| self.waiting_banner(w, cx));
+        let mut view = column().gap(px(10.)).children(waiting).child(
             card()
                 .flex_row()
                 .items_center()
@@ -636,23 +638,6 @@ impl AppView {
                         cx,
                     ),
                 )
-                .when(review_pending(status), |row| {
-                    row.child(
-                        self.in_view(
-                            "changes",
-                            self.button(
-                                "changes",
-                                w.issue.review_changes,
-                                |_, _| Operation::Changes,
-                                false,
-                                cx,
-                            )
-                            .ghost()
-                            .small(),
-                            cx,
-                        ),
-                    )
-                })
                 .child(
                     self.in_view(
                         "uninstall",
@@ -681,7 +666,10 @@ impl AppView {
         cx: &mut Context<Self>,
     ) -> Div {
         let w = self.lang.words();
-        let button = issue_action_shown(&status.schedule, item.action).map(|action| {
+        // The strip at the top of the screen carries the button that reviews a waiting manifest.
+        let shown = issue_action_shown(&status.schedule, item.action)
+            .filter(|action| !matches!(action, IssueAction::Review));
+        let button = shown.map(|action| {
             let check_now = check_button(w, self.running_check);
             let is_check = matches!(action, IssueAction::CheckNow);
             let id = ElementId::from(("issue-action", index));

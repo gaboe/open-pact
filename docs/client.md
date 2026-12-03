@@ -735,6 +735,23 @@ On a failure the last line is `{"error": "..."}`. A failure that an app can act 
   "current": [
     {"id": "password_min_length", "title": "…", "requirement": "…"}
   ],
+  "terms": {
+    "issuer": "Example Corp",
+    "gateway": "https://pact.example.com",
+    "recipients": ["pact.example.com"],
+    "disclosed_metadata": ["manifest_hash", "nonce", "time"],
+    "retention": "180d",
+    "schedule": null,
+    "systems": [
+      {
+        "os": "macos",
+        "here": true,
+        "controls": [
+          {"id": "password_min_length", "title": "…", "requirement": "…", "grace": "7d"}
+        ]
+      }
+    ]
+  },
   "history": {
     "state": "checked",
     "versions": [
@@ -760,7 +777,7 @@ On a failure the last line is `{"error": "..."}`. A failure that an app can act 
 }
 ```
 
-`history.state` is `checked`, `unavailable`, `alarm` or `not_checked`. Only `checked` has `versions`, and `more` is true when the gateway holds older versions than it shows. `check.result` is `signed_here`, `accepted_in_log` (with `log_index`), `published` (with `log_index`), `not_in_log`, `not_stored`, or `failed` (with `reason`: `unreadable` or `hash_mismatch`). `changes` is null for the oldest version that could be read, for a version that cannot be read, and for a `not_stored` row; it is an empty list when nothing changed against the next older version.
+`terms` is the signed manifest as a page: the issuer, the gateway address, who receives claims, the metadata each claim carries, how long the company keeps a claim, the schedule, and the controls of every system with the time to fix. `systems` lists the system of this computer first, and `here` marks it. `history.state` is `checked`, `unavailable`, `alarm` or `not_checked`. Only `checked` has `versions`, and `more` is true when the gateway holds older versions than it shows. `check.result` is `signed_here`, `accepted_in_log` (with `log_index`), `published` (with `log_index`), `not_in_log`, `not_stored`, or `failed` (with `reason`: `unreadable` or `hash_mismatch`). `changes` is null for the oldest version that could be read, for a version that cannot be read, and for a `not_stored` row; it is an empty list when nothing changed against the next older version.
 
 ## Show the device status
 

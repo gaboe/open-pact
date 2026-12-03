@@ -100,7 +100,10 @@ use open_pact_core::{
 #[cfg(test)]
 use open_pact_core::{Claim, PublicKey};
 use rcgen::{CertificateParams, DistinguishedName, KeyPair};
-pub use rules::{CheckedVersion, CompanyRules, FailReason, History, VersionCheck};
+pub use rules::{
+    CheckedVersion, CompanyRules, FailReason, History, RulesTerms, SystemControl, SystemRules,
+    VersionCheck,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 #[cfg(test)]
@@ -5508,7 +5511,9 @@ async fn company_rules(home: &Home, insecure_dev: bool) -> Result<CompanyRules> 
     if local.hash() != &enrolment.manifest {
         bail!("manifest.toml no longer matches the hash you signed");
     }
-    let current = preview_controls(local.body(), current_os()?);
+    let os = current_os()?;
+    let current = preview_controls(local.body(), os);
+    let terms = rules::terms_of(local.body(), &enrolment.gateway, os);
     let history = match fetch_history(home, &enrolment, &local).await {
         Ok(history) => history,
         Err(error) => History::NotChecked {
@@ -5518,6 +5523,7 @@ async fn company_rules(home: &Home, insecure_dev: bool) -> Result<CompanyRules> 
     Ok(CompanyRules {
         signed_hash: enrolment.manifest.clone(),
         current,
+        terms,
         history,
     })
 }
