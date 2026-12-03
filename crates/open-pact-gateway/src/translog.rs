@@ -176,6 +176,26 @@ pub async fn mine(
     .collect()
 }
 
+/// The manifest_published entries below `size` for these hashes. The partial index
+/// `log_entries_manifest` (migration 0013) serves it.
+pub async fn published(
+    conn: &mut PgConnection,
+    size: u64,
+    hashes: &[String],
+) -> anyhow::Result<Vec<Entry>> {
+    sqlx::query_as::<_, Row>(
+        "SELECT idx, kind, data FROM log_entries WHERE idx < $1 AND kind = 'manifest_published' \
+         AND data->>'manifest' = ANY($2) ORDER BY idx",
+    )
+    .bind(i64::try_from(size)?)
+    .bind(hashes)
+    .fetch_all(conn)
+    .await?
+    .into_iter()
+    .map(entry)
+    .collect()
+}
+
 /// Entries `from..to` in index order; fails if the table has a gap there.
 pub async fn range(conn: &mut PgConnection, from: u64, to: u64) -> anyhow::Result<Vec<Entry>> {
     let rows = sqlx::query(

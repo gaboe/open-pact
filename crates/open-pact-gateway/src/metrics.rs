@@ -182,6 +182,7 @@ impl Push {
 pub enum Caller {
     Checkpoint,
     Mine,
+    History,
     Enroll,
     Claim,
 }
@@ -388,6 +389,7 @@ impl Metrics {
         let caller = match caller {
             Caller::Checkpoint => "checkpoint",
             Caller::Mine => "mine",
+            Caller::History => "history",
             Caller::Enroll => "enroll",
             Caller::Claim => "claim",
         };

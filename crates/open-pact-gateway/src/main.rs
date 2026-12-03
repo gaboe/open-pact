@@ -50,8 +50,8 @@ use clap::{Parser, Subcommand};
 use open_pact_core::{
     Checkpoint, Claim, CsrHash, Decision, Endorsement, EnrolRequest, Entry, EntryKind, Evaluation,
     FirstFailures, Frontier, Invitation, LogCheckpoint, LogHash, LogKey, LogPolicy, Manifest,
-    MerkleCache, NotCollected, Note, NoteSignature, Pseudonym, PublicKey, Reason, SigningKey,
-    WitnessKey, root, verified_trust_level, verify_claim,
+    ManifestHistory, MerkleCache, NotCollected, Note, NoteSignature, Pseudonym, PublicKey, Reason,
+    SigningKey, WitnessKey, root, verified_trust_level, verify_claim,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -1345,29 +1345,41 @@ async fn approved_enrolment(
         .ok_or_else(device_denied)
 }
 
-async fn log_mine(
-    Extension(app): Extension<App>,
-    RawQuery(query): RawQuery,
-    body: Result<Json<MyEntriesRequest>, JsonRejection>,
-) -> Result<axum::response::Response, Reply> {
-    let Json(request) = body.map_err(|_| device_denied())?;
-    authenticate_device(&app, &request, DeviceAuthPurpose::LogMine).await?;
-    let requested = served::request_policy(query.as_deref())?;
+/// What a device's entry read proves against: the checkpoint its read waited for, the tree that
+/// signed it, and the count of the answer.
+struct Waited {
+    note: Note,
+    tree: Tree,
+    cp: Checkpoint,
+    served: metrics::Served,
+}
+
+/// Authenticates the request for `purpose`, refuses a device that is not approved before any wait,
+/// and waits for a checkpoint the policy accepts. Ok(Err(response)) is the 503 answer.
+async fn served_for_device(
+    app: &App,
+    query: Option<&str>,
+    request: &MyEntriesRequest,
+    purpose: DeviceAuthPurpose,
+    caller: metrics::Caller,
+) -> Result<Result<Waited, axum::response::Response>, Reply> {
+    authenticate_device(app, request, purpose).await?;
+    let requested = served::request_policy(query)?;
     let policy = requested.as_ref().or(app.manifest.body().log.as_ref());
     let has_witnesses = policy.is_some_and(|p| !p.witnesses.is_empty());
     // A pending or revoked device gets the base 403 whether or not a checkpoint is ready. The
     // connection goes back to the pool before any wait for a witness.
     {
         let mut conn = app.conn().await?;
-        approved_enrolment(&app, &mut conn, &request.pseudonym).await?;
+        approved_enrolment(app, &mut conn, &request.pseudonym).await?;
     }
     app.owners.hooks().hit("served_entered").await;
     let deadline = Instant::now() + app.wait;
     let (note, tree) = match app.served(policy, deadline).await {
         served::Answer::Witnessed { note, tree } => (note, tree),
         served::Answer::Unavailable(why) => {
-            app.count_served(metrics::Caller::Mine, metrics::Served::NotYet);
-            return Ok(unavailable(why));
+            app.count_served(caller, metrics::Served::NotYet);
+            return Ok(Err(unavailable(why)));
         }
     };
     let served = if has_witnesses {
@@ -1376,6 +1388,38 @@ async fn log_mine(
         metrics::Served::LogSigned
     };
     let cp = Checkpoint::parse(&note.text).map_err(internal)?;
+    Ok(Ok(Waited {
+        note,
+        tree,
+        cp,
+        served,
+    }))
+}
+
+async fn log_mine(
+    Extension(app): Extension<App>,
+    RawQuery(query): RawQuery,
+    body: Result<Json<MyEntriesRequest>, JsonRejection>,
+) -> Result<axum::response::Response, Reply> {
+    let Json(request) = body.map_err(|_| device_denied())?;
+    let waited = match served_for_device(
+        &app,
+        query.as_deref(),
+        &request,
+        DeviceAuthPurpose::LogMine,
+        metrics::Caller::Mine,
+    )
+    .await?
+    {
+        Ok(waited) => waited,
+        Err(response) => return Ok(response),
+    };
+    let Waited {
+        note,
+        tree,
+        cp,
+        served,
+    } = waited;
     // The wait above can last seconds, so the approval is read again on the connection that reads
     // the entries: a device revoked during the wait gets the 403, not its entries.
     let mut tx = metrics::timed(
@@ -1413,6 +1457,82 @@ async fn log_mine(
     Ok(Json(MyEntries {
         checkpoint: note.to_string(),
         manifest,
+        device,
+    })
+    .into_response())
+}
+
+/// The stored manifest versions, the manifest_published entries of their hashes, and this device's
+/// own entries, each with its proof against one checkpoint. Approved devices only.
+async fn manifest_history(
+    Extension(app): Extension<App>,
+    RawQuery(query): RawQuery,
+    body: Result<Json<MyEntriesRequest>, JsonRejection>,
+) -> Result<axum::response::Response, Reply> {
+    let Json(request) = body.map_err(|_| device_denied())?;
+    let waited = match served_for_device(
+        &app,
+        query.as_deref(),
+        &request,
+        DeviceAuthPurpose::ManifestHistory,
+        metrics::Caller::History,
+    )
+    .await?
+    {
+        Ok(waited) => waited,
+        Err(response) => return Ok(response),
+    };
+    let Waited {
+        note,
+        tree,
+        cp,
+        served,
+    } = waited;
+    // As in log_mine, the approval is read again on the connection that reads the rows.
+    let mut tx = metrics::timed(
+        app.metrics(),
+        |m, secs| m.db_acquire(metrics::Site::OtherTx, secs),
+        translog::begin_proof(&app.db),
+    )
+    .await
+    .map_err(internal)?;
+    let enrolment = approved_enrolment(&app, &mut tx, &request.pseudonym).await?;
+    let commitment =
+        devices::commitment(&enrolment.salt, request.pseudonym.as_str()).map_err(internal)?;
+    let entries = translog::mine(&mut tx, cp.size, &enrolment.manifest, &commitment)
+        .await
+        .map_err(internal)?;
+    let (versions, more) = manifests::for_device(&mut tx).await.map_err(internal)?;
+    let hashes: Vec<String> = versions
+        .iter()
+        .map(|version| version.manifest_hash.as_str().to_owned())
+        .collect();
+    let published = translog::published(&mut tx, cp.size, &hashes)
+        .await
+        .map_err(internal)?;
+    tx.commit().await.map_err(internal)?;
+    let with_proof = |entry: Entry| -> Result<EntryWithProof, Reply> {
+        let proof = tree
+            .cache()
+            .inclusion_proof(cp.size, entry.index)
+            .map_err(internal)?;
+        Ok(EntryWithProof { entry, proof })
+    };
+    let published = published
+        .into_iter()
+        .map(&with_proof)
+        .collect::<Result<Vec<_>, _>>()?;
+    let device = entries
+        .into_iter()
+        .filter(|entry| entry.kind != EntryKind::ManifestPublished)
+        .map(&with_proof)
+        .collect::<Result<Vec<_>, _>>()?;
+    app.count_served(metrics::Caller::History, served);
+    Ok(Json(ManifestHistory {
+        checkpoint: note.to_string(),
+        versions,
+        more,
+        published,
         device,
     })
     .into_response())
@@ -2297,6 +2417,7 @@ fn router(app: App) -> Router {
         .route("/v1/nonce", post(nonce))
         .route("/v1/claim", post(claim))
         .route("/v1/log/mine", post(log_mine))
+        .route("/v1/manifest/history", post(manifest_history))
         .route("/v1/device/status", post(device_status))
         .route("/v1/device/accept", post(accept_manifest))
         .route("/join", get(entra::join).head(entra::join_head))
@@ -6698,6 +6819,7 @@ mod tests {
         for (path, wrong_purpose) in [
             ("/v1/log/mine", DeviceAuthPurpose::DeviceStatus),
             ("/v1/device/status", DeviceAuthPurpose::LogMine),
+            ("/v1/manifest/history", DeviceAuthPurpose::LogMine),
         ] {
             let request = auth_request(&app, &second, wrong_purpose).await;
             assert_eq!(
@@ -6713,6 +6835,120 @@ mod tests {
                 StatusCode::FORBIDDEN
             );
         }
+    }
+
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL"]
+    async fn manifest_history_serves_an_approved_device_without_the_note() {
+        let (app, db) = test_app_with(DEMO, 100, 100).await;
+        let (key, _) = enrolled_claim(&app, &db, DEMO).await;
+        let keys = Keys::load_or_create(&db, &SealingKey::new(&TEST_KEK))
+            .await
+            .unwrap();
+        let newer = format!("{DEMO}\n# FICTIONAL revision\n");
+        manifests::set_for_test(&db, &keys, &newer).await;
+        sqlx::query("UPDATE manifest_versions SET note = 'fictional admin note' WHERE active")
+            .execute(&db)
+            .await
+            .unwrap();
+        let request = auth_request(&app, &key, DeviceAuthPurpose::ManifestHistory).await;
+        let (status, body) = post_json(&app, "/v1/manifest/history", &request).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(!body.to_string().contains("fictional admin note"), "{body}");
+        assert!(
+            body["versions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|version| version.get("note").is_none())
+        );
+        let history: ManifestHistory = serde_json::from_value(body).unwrap();
+        let newer_hash = Manifest::parse(newer.as_bytes()).unwrap().hash().clone();
+        assert_eq!(history.versions[0].manifest_hash, newer_hash);
+        assert!(history.versions[0].active);
+        assert!(
+            history
+                .versions
+                .windows(2)
+                .all(|pair| pair[0].version > pair[1].version)
+        );
+        assert!(
+            history
+                .published
+                .iter()
+                .any(|item| item.entry.data["manifest"] == newer_hash.as_str())
+        );
+        assert!(
+            history
+                .device
+                .iter()
+                .all(|item| item.entry.kind != EntryKind::ManifestPublished)
+        );
+        let cp = LogKey::new("log.example.org/test", &PublicKey::from(&keys.log))
+            .verify(&Note::parse(&history.checkpoint).unwrap())
+            .unwrap();
+        for item in history.published.iter().chain(&history.device) {
+            open_pact_core::verify_inclusion(
+                &item.entry.leaf_hash(),
+                item.entry.index,
+                cp.size,
+                &item.proof,
+                &cp.root,
+            )
+            .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL"]
+    async fn manifest_history_refuses_a_pending_and_a_revoked_device() {
+        let (app, db) = test_app_with(DEMO, 100, 100).await;
+        let (key, _) = enrolled_claim(&app, &db, DEMO).await;
+        let device = Pseudonym::of(&PublicKey::from(&key));
+        for state in ["pending", "revoked"] {
+            sqlx::query("UPDATE devices SET state = $1 WHERE pseudonym = $2")
+                .bind(state)
+                .bind(device.as_str())
+                .execute(&db)
+                .await
+                .unwrap();
+            let request = auth_request(&app, &key, DeviceAuthPurpose::ManifestHistory).await;
+            let (status, body) = post_json(&app, "/v1/manifest/history", &request).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{state}");
+            assert!(body.to_string().contains("device access denied"), "{body}");
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL"]
+    async fn manifest_history_marks_more_after_the_limit() {
+        let (app, db) = test_app_with(DEMO, 100, 100).await;
+        let (key, _) = enrolled_claim(&app, &db, DEMO).await;
+        // One published entry first, so the log has a checkpoint the witnesses cosign.
+        let keys = Keys::load_or_create(&db, &SealingKey::new(&TEST_KEK))
+            .await
+            .unwrap();
+        manifests::set_for_test(&db, &keys, &format!("{DEMO}\n# FICTIONAL revision\n")).await;
+        let hash = Manifest::parse(DEMO.as_bytes()).unwrap().hash().to_string();
+        sqlx::query(
+            "INSERT INTO manifest_versions (toml, hash, note, active) \
+             SELECT $1, $2, '', false FROM generate_series(1, $3)",
+        )
+        .bind(DEMO)
+        .bind(&hash)
+        .bind(open_pact_core::MANIFEST_HISTORY_LIMIT + 1)
+        .execute(&db)
+        .await
+        .unwrap();
+        let request = auth_request(&app, &key, DeviceAuthPurpose::ManifestHistory).await;
+        let (status, body) = post_json(&app, "/v1/manifest/history", &request).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let history: ManifestHistory = serde_json::from_value(body).unwrap();
+        assert_eq!(
+            history.versions.len(),
+            usize::try_from(open_pact_core::MANIFEST_HISTORY_LIMIT).unwrap()
+        );
+        assert!(history.more);
     }
 
     const PASSWORD_RULE: &str = r#"[[control]]

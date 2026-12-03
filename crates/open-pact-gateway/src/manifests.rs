@@ -1,4 +1,5 @@
 use super::*;
+use open_pact_core::{MANIFEST_HISTORY_LIMIT, ManifestHash, StoredManifest};
 use std::io::{Read, Write};
 use time::OffsetDateTime;
 
@@ -48,6 +49,42 @@ pub async fn active(db: &PgPool) -> anyhow::Result<Option<Version>> {
             .fetch_optional(db)
             .await?,
     )
+}
+
+/// The newest stored versions, without the admin note, and whether older ones exist.
+pub async fn for_device(
+    conn: &mut sqlx::PgConnection,
+) -> anyhow::Result<(Vec<StoredManifest>, bool)> {
+    #[derive(sqlx::FromRow)]
+    struct Row {
+        version: i64,
+        toml: String,
+        hash: String,
+        created_at: OffsetDateTime,
+        active: bool,
+    }
+    let mut rows: Vec<Row> = sqlx::query_as(
+        "SELECT version, toml, hash, created_at, active FROM manifest_versions \
+         ORDER BY version DESC LIMIT $1",
+    )
+    .bind(MANIFEST_HISTORY_LIMIT + 1)
+    .fetch_all(conn)
+    .await?;
+    let more = i64::try_from(rows.len())? > MANIFEST_HISTORY_LIMIT;
+    rows.truncate(usize::try_from(MANIFEST_HISTORY_LIMIT)?);
+    let versions = rows
+        .into_iter()
+        .map(|row| -> anyhow::Result<StoredManifest> {
+            Ok(StoredManifest {
+                version: row.version,
+                created_at: row.created_at,
+                active: row.active,
+                manifest_hash: ManifestHash::try_from(row.hash).map_err(anyhow::Error::msg)?,
+                toml: row.toml,
+            })
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    Ok((versions, more))
 }
 
 pub fn enforced(toml: &str, keys: &Keys, version: Option<i64>) -> anyhow::Result<Enforced> {
