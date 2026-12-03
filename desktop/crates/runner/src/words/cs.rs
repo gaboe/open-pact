@@ -681,8 +681,8 @@ pub const WORDS: Words = Words {
                 "Jak staré jsou signatury antimalwaru",
             ),
             (
-                "How old the antimalware signatures are; on macOS 0 only when softwareupdate --list --include-config-data clearly shows no XProtect update and the version 1 value is known",
-                "Jak staré jsou signatury antimalwaru; na macOS 0 jen když příkaz softwareupdate --list --include-config-data jasně nehlásí žádnou aktualizaci XProtectu a hodnota verze 1 je známá",
+                "How old the antimalware signatures are; on macOS 0 only when softwareupdate --list --include-config-data clearly shows no XProtect update pending and the version 1 value is known; with an XProtect update pending, an unclear or failed query, or output still open after the short grace, the version 1 value",
+                "Jak staré jsou signatury antimalwaru; na macOS 0 jen když příkaz softwareupdate --list --include-config-data jasně nehlásí žádnou čekající aktualizaci XProtectu a hodnota verze 1 je známá; s čekající aktualizací XProtectu, při nejasném nebo neúspěšném dotazu nebo výstupu, který je i po krátké lhůtě otevřený, je to hodnota verze 1",
             ),
             (
                 "Days since the last Windows Defender full scan",

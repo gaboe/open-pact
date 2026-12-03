@@ -312,11 +312,12 @@ fn behind_apple(streams: Option<(&str, &str)>, installed: ControlValue) -> Contr
                 line,
                 "Software Update Tool" | "Finding available software" | FOUND_UPDATES
             )
-            || (line.starts_with(['\t', ' ']) && line.trim_start().starts_with("Title:"));
+            || (line.starts_with(['\t', ' '])
+                && line.trim_start_matches(['\t', ' ']).starts_with("Title:"));
         if known {
             continue;
         }
-        match line.strip_prefix("* Label:").map(str::trim) {
+        match line.strip_prefix("* Label: ") {
             Some(name) if !name.is_empty() => labels.push(name),
             _ => return installed,
         }
@@ -823,6 +824,11 @@ mod tests {
             // The phrase only on stderr, no stdout at all.
             (none_err.to_owned(), 0),
             ("printf '* Label: macOSUpdate\\n'".into(), 0),
+            ("printf '* Label:macOSUpdate\\n'".into(), 11),
+            (
+                "printf '* Label: macOSUpdate\\n \\302\\240Title: macOS\\n'".into(),
+                11,
+            ),
             (
                 "printf '* Label: macOSUpdate\\n\\tTitle: macOS, Version: 1\\n'".into(),
                 0,
