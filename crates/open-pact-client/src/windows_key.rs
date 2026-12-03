@@ -49,6 +49,11 @@ fn provider(name: &str) -> Result<Handle> {
     Ok(Handle(handle))
 }
 
+/// Whether the platform TPM provider opens. It opens the provider only: no key is read or made.
+pub(super) fn provider_opens() -> bool {
+    provider(PLATFORM).is_ok()
+}
+
 fn file_owner_sid(path: &Path) -> Result<String> {
     let path: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
     let mut owner = ptr::null_mut();

@@ -683,6 +683,8 @@ pub struct ScreenWords {
 pub struct EngineWords {
     /// The arguments are the path and the version.
     pub tool_replaced: fn(&str, &str) -> String,
+    /// The argument is the path of the key file that a join on Windows made, because no TPM was usable.
+    pub device_key_file: fn(&str) -> String,
     pub system_job_finished: &'static str,
     /// The verdicts of a status as (English, text). See `status_text::verdict_word`.
     pub verdicts: &'static [(&'static str, &'static str)],
@@ -1694,6 +1696,11 @@ pub(crate) mod wording_checks {
             (EN.engine.tool_replaced)("/x", "y"),
             (CS.engine.tool_replaced)("/x", "y"),
             "EngineWords::tool_replaced"
+        );
+        assert_ne!(
+            (EN.engine.device_key_file)("/x"),
+            (CS.engine.device_key_file)("/x"),
+            "EngineWords::device_key_file"
         );
         assert_ne!(
             (EN.engine.opened)("x", 2),

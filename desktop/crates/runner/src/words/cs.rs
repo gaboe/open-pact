@@ -882,6 +882,9 @@ pub const WORDS: Words = Words {
     },
     engine: EngineWords {
         tool_replaced: |path: &str, version: &str| format!("{path} je nyní {version}"),
+        device_key_file: |path: &str| {
+            format!("Klíč počítače je uložený v souboru {path}, protože TPM není dostupný.")
+        },
         system_job_finished: "Krok správce skončil. Hlavní obrazovka ukáže, zda úloha pro celý počítač funguje.",
         verdicts: &[
             ("no known problem", "žádný známý problém"),

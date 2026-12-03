@@ -375,7 +375,7 @@ enum Outcome {
     Status(Report),
     /// A schedule change: the status, and the executable that the user job records now.
     Scheduled(Report, Option<PathBuf>),
-    Joined(Report, Option<ClaimReport>),
+    Joined(Report, Option<ClaimReport>, Option<PathBuf>),
     /// The join stopped before it sent anything: it needs an elevated process.
     NeedsElevation,
     /// The administrator copy of the app started.
@@ -536,7 +536,7 @@ impl Outcome {
             Self::Preview(preview, _) => {
                 (e.preview)(&preview.company.name, preview.company.matches_invitation)
             }
-            Self::Status(status) | Self::Scheduled(status, _) | Self::Joined(status, _) => {
+            Self::Status(status) | Self::Scheduled(status, _) | Self::Joined(status, _, _) => {
                 verdict_text(w, status.verdict)
             }
             Self::NeedsElevation => e.needs_admin.into(),
@@ -1173,7 +1173,8 @@ impl AppView {
                         }
                     };
                     let status = status_of(&session).await?;
-                    Ok(Outcome::Joined(status, joined.claim))
+                    let key_file = open_pact_client::device_key_file(session.home());
+                    Ok(Outcome::Joined(status, joined.claim, key_file))
                 },
             ),
             Operation::Restart(link) => {
@@ -1531,7 +1532,15 @@ impl AppView {
                 self.active = active;
                 self.show_status(status);
             }
-            Ok(Outcome::Joined(status, claim)) => {
+            Ok(Outcome::Joined(status, claim, key_file)) => {
+                // A join that made a key file on Windows says so once, in the Details for IT.
+                if let Some(path) = key_file.filter(|_| cfg!(windows)) {
+                    let place = self.engine.log.begin("Device key");
+                    let said = engine::Said::of(|w| {
+                        (w.engine.device_key_file)(&path.display().to_string())
+                    });
+                    self.engine.log.finish(place, Ok(said));
+                }
                 // A denied first claim is a result, not a failure: show which checks failed.
                 if let Some(claim) = claim {
                     self.all_controls |= !claim.accepted;

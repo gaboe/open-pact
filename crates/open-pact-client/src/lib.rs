@@ -87,6 +87,11 @@ pub use checks::{
 pub use device_config::RunAs;
 use device_key::DeviceKey;
 pub use device_key::{KeyStore, NEEDS_ELEVATION_CODE, NeedsElevation};
+
+/// The key file that `home` holds, when its device key is a file. `None` when it has no such file.
+pub fn device_key_file(home: &std::path::Path) -> Option<std::path::PathBuf> {
+    DeviceKey::key_file(home)
+}
 use open_pact_core::{
     AcceptRequest, DeviceAuthPurpose, DeviceStatus, ManifestHistory, MyEntries, MyEntriesRequest,
     device_auth_statement,
@@ -1757,6 +1762,8 @@ struct PlanInputs<'a> {
     /// The command goes on after the approval: it has a terminal or an app to ask. Else the rest
     /// of the list is for a later `join`.
     finishes: bool,
+    /// Whether the TPM provider opens on this PC. A PC where it does not gets a key file.
+    tpm_open: bool,
 }
 
 /// Everything joining does, in order: the list that the owner approves with one answer.
@@ -1773,12 +1780,14 @@ fn join_plan(inputs: &PlanInputs<'_>) -> Result<Vec<JoinAction>> {
         stop,
         waits,
         finishes,
+        tpm_open,
     } = inputs;
     let mut plan = vec![JoinAction::SignManifest {
         owner_key: home.file("owner-dev.pem"),
         manifest_hash: manifest.hash().clone(),
     }];
-    if let Some(store) = DeviceKey::planned_store(&home.0, *software_key, *os, *elevated) {
+    if let Some(store) = DeviceKey::planned_store(&home.0, *software_key, *os, *elevated, *tpm_open)
+    {
         plan.push(JoinAction::CreateDeviceKey {
             store,
             path: home.file(store.marker()),
@@ -4107,6 +4116,7 @@ async fn print_join_plan(
         os,
         elevated,
         software_key,
+        tpm_open: DeviceKey::tpm_provider_opens(),
         auto_send: answers.auto_send,
         current: &current,
         stop: stop.clone(),
@@ -4409,6 +4419,12 @@ async fn join(
         device.describe(),
         device.trust_level()
     );
+    if let Some(path) = DeviceKey::key_file(&home.0).filter(|_| cfg!(windows)) {
+        println!(
+            "  Device key   file: {}, because no usable TPM was found.",
+            path.display()
+        );
+    }
     if let Some(index) = body["log_index"].as_u64() {
         println!(
             "  Public log   enrolment is entry #{index}. Prove it with: open-pact-client log prove"
@@ -5850,6 +5866,7 @@ async fn join_preview(
         os,
         elevated: DeviceKey::process_is_elevated(),
         software_key: choices.software_key,
+        tpm_open: DeviceKey::tpm_provider_opens(),
         auto_send: choices.auto_send,
         current: &current,
         stop,
@@ -12667,6 +12684,7 @@ grace = "1d"
             os,
             elevated: false,
             software_key: false,
+            tpm_open: true,
             auto_send: true,
             current,
             stop: None,
@@ -12752,6 +12770,17 @@ grace = "1d"
         )));
         windows.software_key = true;
         assert_eq!(store(&join_plan(&windows).unwrap()), Some(KeyStore::File));
+        windows.software_key = false;
+        windows.tpm_open = false;
+        let plan = join_plan(&windows).unwrap();
+        assert_eq!(store(&plan), Some(KeyStore::File));
+        assert_eq!(
+            plan[1].to_string(),
+            format!(
+                "Create the device key as a file: {}.",
+                home.file("device-dev.pem").display()
+            )
+        );
 
         #[cfg(unix)]
         {

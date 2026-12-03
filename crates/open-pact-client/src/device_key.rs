@@ -271,21 +271,43 @@ impl DeviceKey {
     }
 
     /// The store a join creates the device key in, or `None` when `home` holds a key already. A
-    /// Mac without a usable Secure Enclave, or a TPM that is not there, ends with a key file.
+    /// Mac without a usable Secure Enclave, or a PC whose TPM provider does not open (`tpm_open`),
+    /// ends with a key file.
     pub(crate) fn planned_store(
         home: &Path,
         software: bool,
         os: Os,
         elevated: bool,
+        tpm_open: bool,
     ) -> Option<KeyStore> {
         if Self::existing_store(home).is_some() {
             return None;
         }
         Some(match os {
             Os::Macos if !software => KeyStore::SecureEnclave,
-            Os::Windows if !software && elevated => KeyStore::Tpm,
+            Os::Windows if !software && elevated && tpm_open => KeyStore::Tpm,
             _ => KeyStore::File,
         })
+    }
+
+    /// Whether the platform TPM provider opens on this PC. It opens nothing else: no key is read or
+    /// made. Off Windows it is false, and no join reads it there.
+    pub(crate) fn tpm_provider_opens() -> bool {
+        #[cfg(windows)]
+        {
+            windows_key::provider_opens()
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    }
+
+    /// The key file that `home` holds, when the device key is a file. The join and the app name it,
+    /// so the owner sees where the key is.
+    pub fn key_file(home: &Path) -> Option<std::path::PathBuf> {
+        (Self::existing_store(home) == Some(KeyStore::File))
+            .then(|| home.join(KeyStore::File.marker()))
     }
 
     /// Reuses the existing key. Tries platform hardware for a new key unless `software`.
@@ -762,6 +784,30 @@ mod tests {
         assert!(!windows_join_needs_elevation(false, false, true));
         assert!(!windows_join_needs_elevation(false, true, false));
         assert!(!windows_join_needs_elevation(true, false, false));
+    }
+
+    #[test]
+    fn an_elevated_windows_join_without_an_open_tpm_plans_a_key_file() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(
+            DeviceKey::planned_store(dir.path(), false, Os::Windows, true, false),
+            Some(KeyStore::File)
+        );
+        assert_eq!(
+            DeviceKey::planned_store(dir.path(), false, Os::Windows, true, true),
+            Some(KeyStore::Tpm)
+        );
+    }
+
+    #[test]
+    fn an_existing_key_file_is_named_and_a_home_without_one_names_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(DeviceKey::key_file(dir.path()), None);
+        std::fs::write(dir.path().join(SOFTWARE_FILE), b"key").unwrap();
+        assert_eq!(
+            DeviceKey::key_file(dir.path()),
+            Some(dir.path().join(SOFTWARE_FILE))
+        );
     }
 
     #[test]

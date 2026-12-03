@@ -725,6 +725,9 @@ pub const WORDS: Words = Words {
     },
     engine: EngineWords {
         tool_replaced: |path: &str, version: &str| format!("{path} is now {version}"),
+        device_key_file: |path: &str| {
+            format!("The device key is a file: {path}, because no usable TPM was found.")
+        },
         system_job_finished: "The administrator step finished. The main screen shows if the computer-wide task is working.",
         verdicts: &[("alarm", "serious problem")],
         not_installed: "the helper program is not set up yet",
