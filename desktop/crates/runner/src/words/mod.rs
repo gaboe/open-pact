@@ -690,6 +690,7 @@ pub struct EngineWords {
     /// `software_key_asked` or `existing_file`.
     pub device_key_file: fn(&str, Option<&str>) -> String,
     /// The result of the move of the per-user task (`open_pact_client::Retarget`).
+    #[cfg(feature = "client")]
     pub retarget_done: fn(open_pact_client::Retarget) -> String,
     pub system_job_finished: &'static str,
     /// The verdicts of a status as (English, text). See `status_text::verdict_word`.
@@ -2680,7 +2681,7 @@ mod windows_length_text_tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "client"))]
 mod retarget_words_tests {
     use super::*;
 

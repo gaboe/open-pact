@@ -741,6 +741,7 @@ pub const WORDS: Words = Words {
             };
             format!("The device key is stored in the file {path}.{why}")
         },
+        #[cfg(feature = "client")]
         retarget_done: |done: open_pact_client::Retarget| {
             match done {
                 open_pact_client::Retarget::Changed => {

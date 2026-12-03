@@ -902,6 +902,7 @@ pub const WORDS: Words = Words {
             };
             format!("Klíč počítače je uložený v souboru {path}.{why}")
         },
+        #[cfg(feature = "client")]
         retarget_done: |done: open_pact_client::Retarget| {
             match done {
                 open_pact_client::Retarget::Changed => "Úloha na pozadí nyní spouští program úloh.",
