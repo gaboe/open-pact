@@ -457,7 +457,7 @@ Windows collects the controls in one cached PowerShell batch. A missing source, 
 | `antimalware_signature_age_days` | Defender `AntivirusSignatureLastUpdated` | Defender status read access |
 | `antimalware_full_scan_age_days` | Defender `FullScanEndTime`; absent date means `unknown` | Defender status read access |
 | `web_protection` | Explorer SmartScreen plus Chrome, Edge, Brave, and Firefox preferences and HKLM/HKCU policies | Registry and browser-profile read access |
-| `log_oldest_record_days` | Shorter age of the oldest Security and System records; `@3` reports `since_install` when both logs reach back to a Windows install that is younger than the minimum | SYSTEM or elevated administrator |
+| `log_oldest_record_days` | Shorter age of the oldest Security and System records; `@3` reports `since_install` when both logs reach back to the Windows install (within 1 day) and neither was cleared | SYSTEM or elevated administrator |
 | `process_audit` | Native Process Creation audit-policy success flag and command-line policy | SYSTEM or elevated administrator |
 | `remote_wipe` | `n/a`; Windows Find my device cannot erase without an MDM | n/a |
 | `powershell_logging` | Windows PowerShell ScriptBlockLogging policy, machine before interactive users, weakest user policy wins | Registry read access |

@@ -46,8 +46,11 @@ fn an_os_number_keeps_its_own_operator() {
     let form = form(&text);
     let uptime = form.control("uptime_days").unwrap();
     assert_eq!(uptime.requirement(Os::Macos), &Requirement::Max(90));
-    assert_eq!(uptime.requirement(Os::Windows), &Requirement::Min(30));
-    assert_eq!(uptime.limit(Os::Windows, 31), Requirement::Min(31));
+    assert_eq!(
+        uptime.requirement(Os::Windows),
+        &Requirement::Min(30, vec![])
+    );
+    assert_eq!(uptime.limit(Os::Windows, 31), Requirement::Min(31, vec![]));
     assert_eq!(uptime.limit(Os::Macos, 91), Requirement::Max(91));
     assert_eq!(uptime.limit(Os::Linux, 5), Requirement::Max(5));
     let index = form
@@ -72,7 +75,7 @@ fn a_control_without_a_bound_uses_the_default_of_its_check() {
         Requirement::Reported,
         Requirement::Reported,
     ];
-    assert_eq!(unset.limit(Os::Macos, 8), Requirement::Min(8));
+    assert_eq!(unset.limit(Os::Macos, 8), Requirement::Min(8, vec![]));
     let mut uptime = form.control("uptime_days").unwrap().clone();
     uptime.required = [
         Requirement::Reported,
@@ -158,14 +161,58 @@ fn a_new_minimum_keeps_the_values_that_the_rule_also_accepts() {
         .iter()
         .position(|control| control.id == "log_oldest_record_days")
         .unwrap();
-    let edited =
-        manifest::set_requirement(&text, index, Os::Windows, &Requirement::Min(60)).unwrap();
+    // The editor builds the new requirement from the current one, so the listed values stay.
+    let current = form(&text).controls[index].clone();
+    let requirement = current.limit(Os::Windows, 60);
+    assert_eq!(
+        requirement,
+        Requirement::Min(60, vec!["since_install".into()])
+    );
+    let edited = manifest::set_requirement(&text, index, Os::Windows, &requirement).unwrap();
     assert!(
         edited.contains("windows = { min = 60, values = [\"since_install\"] }"),
         "{edited}"
     );
     assert_eq!(
         form(&edited).controls[index].requirement(Os::Windows),
-        &Requirement::Min(60)
+        &requirement
     );
+}
+
+#[test]
+fn a_change_of_the_listed_values_of_a_minimum_shows_in_the_summary() {
+    let with = replaced(
+        "required = { windows = { min = 90 }, macos = \"n/a\" }",
+        "required = { windows = { min = 90, values = [\"since_install\"] }, macos = \"n/a\" }",
+    );
+    let without = replaced(
+        "required = { windows = { min = 90 }, macos = \"n/a\" }",
+        "required = { windows = { min = 90 }, macos = \"n/a\" }",
+    );
+    let index = form(&with)
+        .controls
+        .iter()
+        .position(|control| control.id == "log_oldest_record_days")
+        .unwrap();
+    assert_eq!(
+        form(&with).controls[index].requirement(Os::Windows),
+        &Requirement::Min(90, vec!["since_install".into()])
+    );
+    assert_eq!(
+        form(&with).controls[index].requirement_text(Os::Windows),
+        "≥ 90 days or Complete since the system was installed"
+    );
+    let changes = manifest::changes_between(&with, &without);
+    assert_eq!(changes.len(), 1, "{changes:?}");
+    assert!(
+        changes[0].contains("Windows")
+            && changes[0]
+                .contains("≥ 90 days or Complete since the system was installed → ≥ 90 days"),
+        "{changes:?}"
+    );
+    assert!(!changes[0].contains("Layout changed"));
+    // Only the number changes: the short form.
+    let lower = with.replace("min = 90, values", "min = 60, values");
+    let changes = manifest::changes_between(&with, &lower);
+    assert!(changes[0].ends_with("90 → 60 days"), "{changes:?}");
 }

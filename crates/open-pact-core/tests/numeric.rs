@@ -369,6 +369,26 @@ fn a_listed_value_must_be_in_the_output_and_needs_a_minimum() {
 }
 
 #[test]
+fn a_requirement_must_name_a_string_that_the_rule_version_reports() {
+    let required = r#"{ min = 90, values = ["since_install"] }"#;
+    let at = |version: u32, output: &str, required: &str| {
+        since_install_manifest(output, required).replace("@3", &format!("@{version}"))
+    };
+    let both = r#"["n/a", "since_install"]"#;
+    // Version 3 reports since_install; versions 1 and 2 never do.
+    assert!(Manifest::parse(at(3, both, required).as_bytes()).is_ok());
+    for version in [1, 2] {
+        let error = Manifest::parse(at(version, both, required).as_bytes()).unwrap_err();
+        assert!(error.to_string().contains("never reports"), "{error}");
+        assert!(Manifest::parse(at(version, both, r#""since_install""#).as_bytes()).is_err());
+    }
+    // A plain minimum is fine at every version.
+    for version in [1, 2, 3] {
+        assert!(Manifest::parse(at(version, both, "{ min = 90 }").as_bytes()).is_ok());
+    }
+}
+
+#[test]
 fn dropping_the_listed_values_of_a_minimum_is_stricter() {
     let with = manifest(&since_install_manifest(
         r#"["n/a", "since_install"]"#,

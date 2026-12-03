@@ -78,13 +78,13 @@ fn check_version(input: &CheckInput<'_>, id: &str) -> u32 {
         .unwrap_or(1)
 }
 
-/// The minimum that the manifest requires of the control on Windows, when it has one.
+/// Whether the signed output of the control lists `since_install`.
 #[cfg(any(target_os = "windows", test))]
-fn windows_minimum(input: &CheckInput<'_>) -> Option<i32> {
-    match input.control.required.get(&Os::Windows) {
-        Some(open_pact_core::Accepted::Min(limit)) => Some(limit.min),
-        _ => None,
-    }
+fn declares_since_install(input: &CheckInput<'_>) -> bool {
+    matches!(
+        &input.control.output,
+        open_pact_core::Output::Integer(bounds) if bounds.values.iter().any(|v| v == "since_install")
+    )
 }
 
 #[cfg(test)]
@@ -296,7 +296,7 @@ const WINDOWS: Registry = &[
     ("web_protection", ignore_input!(windows::web_protection)),
     ("log_oldest_record_days", |input| {
         match check_version(input, "log_oldest_record_days") {
-            3 => windows::log_oldest_record_days_v3(windows_minimum(input)),
+            3 => windows::log_oldest_record_days_v3(declares_since_install(input)),
             _ => windows::log_oldest_record_days(),
         }
     }),
@@ -731,6 +731,44 @@ mod tests {
                 "{os}"
             );
         }
+    }
+
+    #[test]
+    fn since_install_depends_on_the_declared_output_and_not_on_the_minimum() {
+        let manifest =
+            Manifest::parse(include_bytes!("../../../../examples/manifest.toml")).unwrap();
+        let mut control = manifest
+            .body()
+            .control("log_oldest_record_days")
+            .unwrap()
+            .clone();
+        let device_config = None;
+        let declares = |control: &Control| {
+            declares_since_install(&CheckInput {
+                control,
+                device_config,
+            })
+        };
+        // The demo output lists n/a only.
+        assert!(!declares(&control));
+        let open_pact_core::Output::Integer(bounds) = &mut control.output else {
+            panic!("the demo output is an integer range");
+        };
+        bounds.values.push("since_install".into());
+        assert!(declares(&control));
+        // The same output under other minimums, and with none, gives the same answer.
+        for minimum in [1, 30, 90, 3650] {
+            control.required.insert(
+                Os::Windows,
+                open_pact_core::Accepted::Min(open_pact_core::Minimum {
+                    min: minimum,
+                    values: Default::default(),
+                }),
+            );
+            assert!(declares(&control), "{minimum}");
+        }
+        control.required.remove(&Os::Windows);
+        assert!(declares(&control));
     }
 
     #[test]

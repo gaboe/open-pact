@@ -443,6 +443,20 @@ fn check_box(id: impl Into<ElementId>, on: bool) -> Stateful<Div> {
         })
 }
 
+/// The earlier limit as text: the number, and the values that the earlier minimum listed.
+fn was_limit(control: &Control, was: &Requirement, number: i64) -> String {
+    match was {
+        Requirement::Min(_, values) if !values.is_empty() => {
+            let listed: Vec<String> = values
+                .iter()
+                .map(|value| manifest::value_label(control.builtin_id(), value, false))
+                .collect();
+            format!("{number} or {}", listed.join(" or "))
+        }
+        _ => number.to_string(),
+    }
+}
+
 fn small(text: impl Into<SharedString>) -> Div {
     div()
         .text_size(px(13.))
@@ -1346,7 +1360,7 @@ impl AppView {
         match &control.output {
             Output::Integer { .. } => {
                 let number = match control.requirement(os) {
-                    Requirement::Max(n) | Requirement::Min(n) => n.to_string(),
+                    Requirement::Max(n) | Requirement::Min(n, _) => n.to_string(),
                     _ => String::new(),
                 };
                 let input = cx.new(|cx| {
@@ -2501,7 +2515,23 @@ impl AppView {
                     .w_full()
                     .child(Select::new(select).disabled(self.busy)),
                 OsInput::Limit(input) => {
-                    let limited = matches!(current, Requirement::Max(_) | Requirement::Min(_));
+                    let limited = matches!(current, Requirement::Max(_) | Requirement::Min(..));
+                    // The values that a minimum lists, shown as text: the number input does not set them.
+                    let listed = match current {
+                        Requirement::Min(_, values) if !values.is_empty() => Some(format!(
+                            "or {}",
+                            values
+                                .iter()
+                                .map(|value| manifest::value_label(
+                                    control.builtin_id(),
+                                    value,
+                                    false
+                                ))
+                                .collect::<Vec<_>>()
+                                .join(" or ")
+                        )),
+                        _ => None,
+                    };
                     if limited || panel.opened[i] {
                         div()
                             .flex()
@@ -2521,14 +2551,15 @@ impl AppView {
                                     .child(Input::new(input).disabled(self.busy)),
                             )
                             .child(small(control.limit_unit()))
+                            .when_some(listed, |row, listed| row.child(small(listed)))
                             .when_some(was, |row, was| {
                                 row.child(
                                     div()
                                         .text_size(px(13.))
                                         .text_color(rgb(pal().blue_ink))
                                         .child(match was {
-                                            Requirement::Max(n) | Requirement::Min(n) => {
-                                                format!("was {n}")
+                                            Requirement::Max(n) | Requirement::Min(n, _) => {
+                                                format!("was {}", was_limit(control, was, *n))
                                             }
                                             _ => "was not required".to_owned(),
                                         }),
@@ -2571,8 +2602,8 @@ impl AppView {
                             .when_some(was, |row, was| {
                                 row.child(div().text_size(px(13.)).text_color(rgb(pal().blue_ink)).child(
                                     match was {
-                                        Requirement::Max(n) | Requirement::Min(n) => {
-                                            format!("was {n}")
+                                        Requirement::Max(n) | Requirement::Min(n, _) => {
+                                            format!("was {}", was_limit(control, was, *n))
                                         }
                                         _ => "was not required".to_owned(),
                                     },

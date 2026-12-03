@@ -297,12 +297,13 @@ const BUILTIN_ABOUT: &[(&str, u32, &str)] = &[
         "A short log history hides what happened before an incident. On Windows \
             the client reads the age of the oldest event in the Security and the \
             System log and keeps the smaller one (this needs administrator rights). \
-            A computer that Windows installed less time ago than the rule asks for \
-            reports since_install, when its oldest Security and System records are \
-            at most 1 day after the install time, because its log reaches back to \
-            the install and nothing was lost. A computer whose logs were cleared \
-            reports the age in days and fails. On Linux and macOS the result is the \
-            same as version 2.",
+            A computer reports since_install, when the output of the rule lists it, both oldest \
+            records are at most 1 day before or after the install time, and neither \
+            log has a clear event (Security 1102, System 104), because its log \
+            reaches back to the install and nothing was lost. The manifest minimum \
+            does not change the result. A computer whose logs were cleared reports \
+            the age in days, and so does one whose install time cannot be read. \
+            On Linux and macOS the result is the same as version 2.",
     ),
     (
         "process_audit",
@@ -360,6 +361,25 @@ pub fn builtin_about(check: &str) -> Option<&'static str> {
         .iter()
         .find(|(id, version, _)| check == format!("builtin:{id}@{version}"))
         .map(|(_, _, about)| *about)
+}
+
+/// The strings, other than a number, that a builtin version can report and a manifest can then
+/// require, as (id, version, strings). A builtin that has no row here is not checked: a
+/// requirement of a string or a minimum with listed values is accepted for it as before. Manifests
+/// name `n/a` for the OS where a version gives no number, so every row keeps it.
+const REPORTED_TEXT: &[(&str, u32, &[&str])] = &[
+    ("log_oldest_record_days", 1, &["n/a"]),
+    ("log_oldest_record_days", 2, &["n/a"]),
+    ("log_oldest_record_days", 3, &["n/a", "since_install"]),
+];
+
+/// The strings that the builtin named by `check`, such as `builtin:log_oldest_record_days@3`, can
+/// report and a requirement can accept. `None` when the builtin is not listed.
+pub fn reported_text(check: &str) -> Option<&'static [&'static str]> {
+    REPORTED_TEXT
+        .iter()
+        .find(|(id, version, _)| check == format!("builtin:{id}@{version}"))
+        .map(|(_, _, text)| *text)
 }
 
 /// Later versions of a builtin. The registry runs one check per id and picks the version from the

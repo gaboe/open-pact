@@ -245,7 +245,8 @@ pub enum Requirement {
     Reported,
     Values(Vec<String>),
     Max(i64),
-    Min(i64),
+    /// A number at or above the limit, or one of the listed values, such as `since_install`.
+    Min(i64, Vec<String>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -314,7 +315,7 @@ impl Control {
         for requirement in &self.required {
             match requirement {
                 Requirement::Max(_) => return true,
-                Requirement::Min(_) => return false,
+                Requirement::Min(..) => return false,
                 _ => (),
             }
         }
@@ -325,7 +326,7 @@ impl Control {
     pub fn limit_symbol(&self, os: Os) -> &'static str {
         let max = match self.requirement(os) {
             Requirement::Max(_) => true,
-            Requirement::Min(_) => false,
+            Requirement::Min(..) => false,
             _ => self.limit_is_max(),
         };
         if max { "≤" } else { "≥" }
@@ -334,7 +335,7 @@ impl Control {
     /// Whether some OS has a maximum and another a minimum, so no one direction fits them all.
     pub fn mixed_limits(&self) -> bool {
         let has = |wanted: fn(&Requirement) -> bool| self.required.iter().any(wanted);
-        has(|r| matches!(r, Requirement::Max(_))) && has(|r| matches!(r, Requirement::Min(_)))
+        has(|r| matches!(r, Requirement::Max(_))) && has(|r| matches!(r, Requirement::Min(..)))
     }
 
     pub fn grace_text(&self) -> String {
@@ -347,14 +348,14 @@ impl Control {
         self.check.starts_with("builtin:")
     }
 
-    /// The number requirement for one OS. An OS that has a bound keeps its own operator; the
-    /// control's default applies only to an OS that had no bound.
+    /// The number requirement for one OS. An OS that has a bound keeps its own operator and the
+    /// values that a minimum lists; the control's default applies only to an OS that had no bound.
     pub fn limit(&self, os: Os, number: i64) -> Requirement {
         match self.requirement(os) {
             Requirement::Max(_) => Requirement::Max(number),
-            Requirement::Min(_) => Requirement::Min(number),
+            Requirement::Min(_, values) => Requirement::Min(number, values.clone()),
             _ if self.limit_is_max() => Requirement::Max(number),
-            _ => Requirement::Min(number),
+            _ => Requirement::Min(number, Vec::new()),
         }
     }
 }
@@ -504,7 +505,7 @@ fn read_requirement(item: Option<&Item>) -> Requirement {
             return Requirement::Max(max);
         }
         if let Some(min) = number_of(table.get("min")) {
-            return Requirement::Min(min);
+            return Requirement::Min(min, strings_of(table.get("values")));
         }
     }
     Requirement::Reported
@@ -645,6 +646,15 @@ fn limit_text(control: &Control, symbol: &str, number: i64) -> String {
 }
 
 /// What the table shows for one OS.
+/// "90 → 60 days", the change of one number.
+fn number_change(old: i64, new: i64, unit: &str) -> String {
+    if unit.is_empty() {
+        format!("{old} → {new}")
+    } else {
+        format!("{old} → {new} {unit}")
+    }
+}
+
 pub fn requirement_text(control: &Control, requirement: &Requirement) -> String {
     match requirement {
         Requirement::Reported => "reported".into(),
@@ -654,7 +664,17 @@ pub fn requirement_text(control: &Control, requirement: &Requirement) -> String 
             .collect::<Vec<_>>()
             .join(" or "),
         Requirement::Max(number) => limit_text(control, "≤", *number),
-        Requirement::Min(number) => limit_text(control, "≥", *number),
+        Requirement::Min(number, values) => {
+            let limit = limit_text(control, "≥", *number);
+            if values.is_empty() {
+                return limit;
+            }
+            let listed: Vec<String> = values
+                .iter()
+                .map(|value| value_label(control.builtin_id(), value, false))
+                .collect();
+            format!("{limit} or {}", listed.join(" or "))
+        }
     }
 }
 
@@ -1261,17 +1281,13 @@ pub fn changes(before: &Form, after: &Form) -> Vec<String> {
                 continue;
             }
             let words = match (a, b) {
-                (Requirement::Max(x), Requirement::Max(y))
-                | (Requirement::Min(x), Requirement::Min(y)) => {
-                    let unit = new.limit_unit();
-                    format!(
-                        "{x} → {y}{}",
-                        if unit.is_empty() {
-                            String::new()
-                        } else {
-                            format!(" {unit}")
-                        }
-                    )
+                (Requirement::Max(x), Requirement::Max(y)) => {
+                    number_change(*x, *y, new.limit_unit())
+                }
+                (Requirement::Min(x, listed_x), Requirement::Min(y, listed_y))
+                    if listed_x == listed_y =>
+                {
+                    number_change(*x, *y, new.limit_unit())
                 }
                 _ => format!(
                     "{} → {}",
@@ -2217,13 +2233,6 @@ pub fn set_requirement(
         .get_mut("required")
         .and_then(Item::as_table_like_mut)
         .ok_or("required is not a table")?;
-    // A minimum may also accept listed values, such as `since_install`. A new number keeps them.
-    let kept_values = required
-        .get(&os.to_string())
-        .and_then(Item::as_table_like)
-        .and_then(|limit| limit.get("values"))
-        .and_then(Item::as_value)
-        .cloned();
     let value = match requirement {
         Requirement::Reported => {
             required.remove(&os.to_string());
@@ -2231,16 +2240,18 @@ pub fn set_requirement(
         }
         Requirement::Values(values) if values.len() == 1 => Value::from(values[0].as_str()),
         Requirement::Values(values) => array_of(values),
-        Requirement::Max(number) | Requirement::Min(number) => {
+        Requirement::Max(number) => {
             let mut limit = InlineTable::new();
-            let key = if matches!(requirement, Requirement::Max(_)) {
-                "max"
-            } else {
-                "min"
-            };
-            limit.insert(key, Value::from(*number));
-            if let (Requirement::Min(_), Some(values)) = (requirement, kept_values) {
-                limit.insert("values", values);
+            limit.insert("max", Value::from(*number));
+            limit.fmt();
+            Value::InlineTable(limit)
+        }
+        // A minimum may also accept listed values, such as `since_install`. They stay in it.
+        Requirement::Min(number, values) => {
+            let mut limit = InlineTable::new();
+            limit.insert("min", Value::from(*number));
+            if !values.is_empty() {
+                limit.insert("values", array_of(values));
             }
             limit.fmt();
             Value::InlineTable(limit)

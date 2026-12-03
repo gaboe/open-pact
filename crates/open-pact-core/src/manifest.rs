@@ -1427,6 +1427,19 @@ impl ManifestBody {
                         c.id
                     ));
                 }
+                if let Some(text) = crate::builtins::reported_text(&c.check) {
+                    let asked: Vec<&String> = match accepted {
+                        Accepted::Values(values) => values.0.iter().collect(),
+                        Accepted::Min(limit) => limit.values.iter().collect(),
+                        Accepted::Max(_) => Vec::new(),
+                    };
+                    if let Some(never) = asked.into_iter().find(|v| !text.contains(&v.as_str())) {
+                        return Err(format!(
+                            "{}: required.{os} accepts {never:?}, which {} never reports",
+                            c.id, c.check
+                        ));
+                    }
+                }
             }
         }
         Ok(())

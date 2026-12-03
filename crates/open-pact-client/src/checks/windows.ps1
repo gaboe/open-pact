@@ -186,26 +186,37 @@ RunSection {
     catch { Emit 'security_log_cleared_epoch' 'unknown' }
 }
 RunSection {
+    # Each oldest record is read once. Both outputs come from it.
+    $oldestSecurity = $null; $oldestSystem = $null; $oldestRead = $false
     try {
         if (-not $admin) { throw 'Privilege required' }
-        $security = Age (EventDate 'Security' '*' $false) 'days'
-        $system = Age (EventDate 'System' '*' $false) 'days'
-        Emit 'log_retention' ($security + '|' + $system)
+        $oldestSecurity = EventDate 'Security' '*' $false
+        $oldestSystem = EventDate 'System' '*' $false
+        $oldestRead = $true
+    } catch { }
+    try {
+        if (-not $oldestRead) { throw 'Unreadable oldest record' }
+        Emit 'log_retention' ((Age $oldestSecurity 'days') + '|' + (Age $oldestSystem 'days'))
     } catch { Emit 'log_retention' 'unknown' }
     try {
-        if (-not $admin) { throw 'Privilege required' }
-        Emit 'log_oldest_epochs' ((EventEpoch (EventDate 'Security' '*' $false)) + '|' + (EventEpoch (EventDate 'System' '*' $false)))
+        if (-not $oldestRead) { throw 'Unreadable oldest record' }
+        Emit 'log_oldest_epochs' ((EventEpoch $oldestSecurity) + '|' + (EventEpoch $oldestSystem))
     } catch { Emit 'log_oldest_epochs' 'unknown' }
+    # InstallTime is a FILETIME (QWORD); InstallDate is Unix seconds (DWORD). Both are readable without elevation.
+    # Each has its own try, so a bad InstallTime falls back to InstallDate.
+    $key = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion'
+    $install = 'unknown'
     try {
-        # InstallTime is a FILETIME (QWORD); InstallDate is Unix seconds (DWORD). Both are readable without elevation.
-        $key = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion'
         $time = RegValue $key 'InstallTime'
-        if ($time -match '^[0-9]+$' -and [long]$time -gt 0) { Emit 'os_install_epoch' (EventEpoch ([DateTime]::FromFileTimeUtc([long]$time))) }
-        else {
+        if ($time -match '^[0-9]+$' -and [long]$time -gt 0) { $install = EventEpoch ([DateTime]::FromFileTimeUtc([long]$time)) }
+    } catch { }
+    if ($install -eq 'unknown') {
+        try {
             $date = RegValue $key 'InstallDate'
-            if ($date -match '^[0-9]+$' -and [long]$date -gt 0) { Emit 'os_install_epoch' $date } else { Emit 'os_install_epoch' 'unknown' }
-        }
-    } catch { Emit 'os_install_epoch' 'unknown' }
+            if ($date -match '^[0-9]+$' -and [long]$date -gt 0) { $install = $date }
+        } catch { }
+    }
+    Emit 'os_install_epoch' $install
     try {
         if (-not $admin) { throw 'Privilege required' }
         $securityClear = EventDate 'Security' '*[System[EventID=1102]]' $true
