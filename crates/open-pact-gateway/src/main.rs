@@ -1530,6 +1530,9 @@ async fn manifest_history(
     app.count_served(metrics::Caller::History, served);
     Ok(Json(ManifestHistory {
         checkpoint: note.to_string(),
+        // The manifest this instance enforces, not the database flag: a new version that the
+        // reload has not picked up yet is stored as active but not enforced.
+        enforced: app.manifest.hash().clone(),
         versions,
         more,
         published,
@@ -6865,7 +6868,14 @@ mod tests {
         let history: ManifestHistory = serde_json::from_value(body).unwrap();
         let newer_hash = Manifest::parse(newer.as_bytes()).unwrap().hash().clone();
         assert_eq!(history.versions[0].manifest_hash, newer_hash);
+        // The database flag moved to the new version. This instance never reloaded, so it still
+        // enforces the manifest it started with, and the answer says so in its own field.
         assert!(history.versions[0].active);
+        assert_eq!(
+            history.enforced,
+            *Manifest::parse(DEMO.as_bytes()).unwrap().hash()
+        );
+        assert_ne!(history.enforced, newer_hash);
         assert!(
             history
                 .versions
@@ -6896,6 +6906,73 @@ mod tests {
                 &cp.root,
             )
             .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL and LOG_ORIGIN"]
+    async fn manifest_history_names_the_manifest_this_instance_enforces_until_it_reloads() {
+        let db = testdb::fresh().await;
+        let kek = SealingKey::new(&TEST_KEK);
+        let keys = Keys::load_or_create(&db, &kek).await.unwrap();
+        // Two manifests that need no witness, so the answer waits for none.
+        let open = |toml: &str| {
+            let witnesses = toml
+                .lines()
+                .filter(|line| line.starts_with("witness"))
+                .collect::<Vec<_>>();
+            assert_eq!(
+                witnesses.len(),
+                2,
+                "the demo lists one witness and a quorum"
+            );
+            let mut open = toml.to_owned();
+            for line in witnesses {
+                open = open.replace(line, "");
+            }
+            open.replace(
+                "[log]",
+                "[log]\nallow_split_views = true\nwitnesses = []\nwitness_quorum = 0",
+            )
+        };
+        let (old, new) = (open(&manifest_a()), open(DEMO));
+        let enforced = Arc::new(manifests::enforced(&old, &keys, None).unwrap());
+        let current = Arc::new(RwLock::new(enforced.clone()));
+        let read_db = testdb::read_pool(&db, 2);
+        let app = App {
+            owners: owners_for(&current, &db, &read_db, vec![], None),
+            wait: Duration::from_secs(3),
+            db: db.clone(),
+            read_db,
+            enforced,
+            current,
+            keys: Arc::new(keys),
+            auto_approve: false,
+            limiter: Arc::new(Limiter::new(100, Duration::from_secs(60), 100)),
+            nonce_limiter: Arc::new(Limiter::new(100, Duration::from_secs(60), 100)),
+            max_nonces: 10000,
+            kek: Arc::new(kek),
+            observe: None,
+            entra: None,
+            inactive_after: None,
+        };
+        let router = router(app.clone());
+        let (key, _) = enrolled_claim(&router, &db, &old).await;
+        manifests::set_for_test(&db, &app.keys, &new).await;
+        let old_hash = Manifest::parse(old.as_bytes()).unwrap().hash().clone();
+        let new_hash = Manifest::parse(new.as_bytes()).unwrap().hash().clone();
+        for (reloaded, expected) in [(false, &old_hash), (true, &new_hash)] {
+            if reloaded {
+                reload_manifest(&app).await.unwrap();
+            }
+            let request = auth_request(&router, &key, DeviceAuthPurpose::ManifestHistory).await;
+            let (status, body) = post_json(&router, "/v1/manifest/history", &request).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            let history: ManifestHistory = serde_json::from_value(body).unwrap();
+            assert_eq!(&history.enforced, expected, "reloaded: {reloaded}");
+            // The stored flag is on the new version in both answers.
+            assert_eq!(history.versions[0].manifest_hash, new_hash);
+            assert!(history.versions[0].active);
         }
     }
 

@@ -22,6 +22,9 @@ pub struct CompanyRules {
     /// What it promises besides its controls, and its controls system by system.
     pub terms: RulesTerms,
     pub history: History,
+    /// The signed manifest's log policy allows split views: it needs no witness cosignature, so
+    /// the log proof cannot show that other devices see the same history. A screen says so.
+    pub split_views_allowed: bool,
 }
 
 /// The signed manifest as a page of terms: who issued it, who gets the claims and what they
@@ -108,6 +111,8 @@ pub enum History {
     Checked {
         versions: Vec<CheckedVersion>,
         more: bool,
+        /// The manifest the gateway says it enforces now. The log does not prove this.
+        enforced: ManifestHash,
     },
     /// The gateway has no history route (404): an older gateway.
     Unavailable,
@@ -124,12 +129,31 @@ pub struct CheckedVersion {
     pub manifest_hash: ManifestHash,
     /// As the gateway reports it (RFC 3339). The log confirms no date.
     pub created_at: Option<String>,
-    /// The gateway enforces this version now.
-    pub active: bool,
+    /// The database flag of the gateway: stored as active. It can lag what the gateway enforces.
+    pub stored_active: bool,
+    /// The hash is the manifest that the gateway says it enforces now (`History::Checked::enforced`).
+    /// A row whose text failed its check is never marked.
+    pub in_force: bool,
     pub check: VersionCheck,
-    /// Against the next older row that parsed. None for the oldest parsed row, a NotStored row
-    /// or a row that did not parse.
-    pub changes: Option<Vec<ManifestChange>>,
+    pub comparison: Comparison,
+}
+
+/// What a row was compared with. Only a row whose text matched its hash is compared, and only
+/// with an older row of the same kind.
+#[derive(Debug, PartialEq, Serialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum Comparison {
+    /// The row is not compared: its text failed the check, or it has no text (NotStored).
+    NotCompared,
+    /// The changes against `version`, the next older row whose text matched its hash.
+    Against {
+        version: i64,
+        changes: Vec<ManifestChange>,
+    },
+    /// No older row of the answer matched its hash. Older versions may exist.
+    NoEarlierVerified,
+    /// The oldest version: no older row exists and the gateway holds no older version.
+    First,
 }
 
 #[derive(Debug, PartialEq, Serialize)]
@@ -141,11 +165,14 @@ pub enum VersionCheck {
     AcceptedInLog {
         log_index: u64,
     },
-    /// A proved manifest_published entry names the hash; this device did not accept it.
+    /// A proved manifest_published entry names the hash. The log shows no acceptance of it by
+    /// this device. That does not mean the owner did not agree: the entry of the enrolment names
+    /// no manifest, so the version the device joined under looks like this too.
     Published {
         log_index: u64,
     },
-    /// The text parses and matches its hash, but the log has no entry for it.
+    /// The text parses and matches its hash, but the answer carries no proof of a log entry for
+    /// it. That is a statement about the answer, not about the log.
     NotInLog,
     /// The log or this device names the hash, but the gateway history does not hold it.
     NotStored,
@@ -234,26 +261,35 @@ fn grade(
     }
 
     let mut rows = Vec::with_capacity(response.versions.len());
-    let mut parsed = Vec::with_capacity(response.versions.len());
+    let mut verified = Vec::with_capacity(response.versions.len());
     for stored in &response.versions {
         let (check, manifest) = check_text(stored, local, &accepted, &published);
         rows.push(CheckedVersion {
             version: Some(stored.version),
             manifest_hash: stored.manifest_hash.clone(),
             created_at: Some(rfc3339_auto(stored.created_at)),
-            active: stored.active,
+            stored_active: stored.active,
+            in_force: manifest.is_some() && stored.manifest_hash == response.enforced,
             check,
-            changes: None,
+            comparison: Comparison::NotCompared,
         });
-        parsed.push(manifest);
+        verified.push(manifest);
     }
-    // Each parsed row is compared with the next older parsed row of the list.
-    let mut older: Option<&Manifest> = None;
-    for (row, manifest) in rows.iter_mut().zip(&parsed).rev() {
-        if let Some(manifest) = manifest {
-            row.changes = older.map(|old| manifest_change_list(old, manifest));
-            older = Some(manifest);
-        }
+    // Only a row whose text matched its hash is compared, and only with the next older row that
+    // matched its hash: a failed row never feeds a comparison.
+    let mut older: Option<(i64, &Manifest)> = None;
+    for (index, (row, manifest)) in rows.iter_mut().zip(&verified).enumerate().rev() {
+        let Some(manifest) = manifest else { continue };
+        let version = response.versions[index].version;
+        row.comparison = match older {
+            Some((against, old)) => Comparison::Against {
+                version: against,
+                changes: manifest_change_list(old, manifest),
+            },
+            None if index + 1 == response.versions.len() && !response.more => Comparison::First,
+            None => Comparison::NoEarlierVerified,
+        };
+        older = Some((version, manifest));
     }
 
     if !response.more {
@@ -275,19 +311,22 @@ fn grade(
                 version: None,
                 manifest_hash: hash,
                 created_at: None,
-                active: false,
+                stored_active: false,
+                in_force: false,
                 check: VersionCheck::NotStored,
-                changes: None,
+                comparison: Comparison::NotCompared,
             });
         }
     }
     Ok(History::Checked {
         versions: rows,
         more: response.more,
+        enforced: response.enforced.clone(),
     })
 }
 
-/// Parses one stored text and grades it against its hash, the local manifest and the log.
+/// Parses one stored text and grades it against its hash, the local manifest and the log. The
+/// manifest comes back only when the text matched its hash: only then may it be compared.
 fn check_text(
     stored: &StoredManifest,
     local: &Manifest,
@@ -304,12 +343,12 @@ fn check_text(
         }
     };
     let hash = &stored.manifest_hash;
-    let check = if manifest.hash() != hash {
+    if manifest.hash() != hash {
         let computed = manifest.hash().clone();
-        VersionCheck::Failed {
-            reason: FailReason::HashMismatch { computed },
-        }
-    } else if hash == local.hash() {
+        let reason = FailReason::HashMismatch { computed };
+        return (VersionCheck::Failed { reason }, None);
+    }
+    let check = if hash == local.hash() {
         VersionCheck::SignedHere
     } else if let Some(&log_index) = accepted.get(hash) {
         VersionCheck::AcceptedInLog { log_index }
@@ -334,13 +373,21 @@ fn remember(map: &mut BTreeMap<ManifestHash, u64>, value: &Value, index: u64) {
         .or_insert(index);
 }
 
+/// Whether the log policy lets the gateway show this device another history than other devices:
+/// no policy, or one that sets `allow_split_views`. It needs no witness cosignature.
+pub(crate) fn split_views_allowed(policy: Option<&open_pact_core::LogPolicy>) -> bool {
+    policy.is_none_or(|policy| policy.allow_split_views)
+}
+
 /// The label of one check, as `manifest history` prints it.
 fn check_label(check: &VersionCheck) -> &'static str {
     match check {
         VersionCheck::SignedHere => "you signed this",
         VersionCheck::AcceptedInLog { .. } => "your agreement is in the log",
-        VersionCheck::Published { .. } => "published by the company, not agreed by you",
-        VersionCheck::NotInLog => "not confirmed: not in the log",
+        VersionCheck::Published { .. } => {
+            "published by the company; this device's agreement is not shown in the log"
+        }
+        VersionCheck::NotInLog => "the gateway's answer carries no log proof for this version",
         VersionCheck::NotStored => "not in the company's history",
         VersionCheck::Failed {
             reason: FailReason::Unreadable { .. },
@@ -352,30 +399,47 @@ fn check_label(check: &VersionCheck) -> &'static str {
 }
 
 /// The fixed line under every `manifest history` answer.
-pub(crate) const DATES_NOTE: &str = "Dates and version numbers come from the company's server. The log confirms the text, not the date.";
+pub(crate) const DATES_NOTE: &str = "Dates, version numbers and the version in force come from the company's server. The log confirms the text, not these.";
+
+/// The line under a `manifest history` answer when the signed manifest allows split views.
+pub(crate) const SPLIT_VIEWS_NOTE: &str = "Your manifest allows split views: no witness has to cosign the log, so these proofs cannot show that other devices see the same history.";
 
 /// The text `manifest history` prints for a checked answer, one line per string.
 pub(crate) fn history_lines(rules: &CompanyRules) -> Vec<String> {
     let mut lines = vec![format!("Signed: {}", rules.signed_hash)];
-    if let History::Checked { versions, more } = &rules.history {
+    if let History::Checked { versions, more, .. } = &rules.history {
         for row in versions {
             let version = row
                 .version
                 .map_or_else(|| "v-".to_owned(), |version| format!("v{version}"));
             let created = row.created_at.as_deref().unwrap_or("-");
-            let in_force = if row.active { "  (in force)" } else { "" };
+            let in_force = if row.in_force { "  (in force)" } else { "" };
             lines.push(format!(
                 "{version}  {created}  {}  {}{in_force}",
                 row.manifest_hash,
                 check_label(&row.check)
             ));
-            for change in row.changes.iter().flatten() {
-                lines.push(format!("    {}", change.line));
+            match &row.comparison {
+                Comparison::NotCompared => {}
+                Comparison::Against { version, changes } if changes.is_empty() => {
+                    lines.push(format!("    no change against v{version}"));
+                }
+                Comparison::Against { version, changes } => {
+                    lines.push(format!("    against v{version}:"));
+                    lines.extend(changes.iter().map(|change| format!("    {}", change.line)));
+                }
+                Comparison::NoEarlierVerified => {
+                    lines.push("    no earlier verified version shown".into());
+                }
+                Comparison::First => lines.push("    first version".into()),
             }
         }
         if *more {
             lines.push("Older versions are not shown.".into());
         }
+    }
+    if rules.split_views_allowed {
+        lines.push(SPLIT_VIEWS_NOTE.into());
     }
     lines.push(DATES_NOTE.into());
     lines
@@ -431,6 +495,7 @@ mod tests {
         (cp, proven)
     }
 
+    /// The gateway enforces nothing the tests list, unless a test says otherwise.
     fn answer(
         versions: Vec<StoredManifest>,
         more: bool,
@@ -439,6 +504,7 @@ mod tests {
     ) -> ManifestHistory {
         ManifestHistory {
             checkpoint: String::new(),
+            enforced: ManifestHash::try_from(OTHER.to_owned()).unwrap(),
             versions,
             more,
             published,
@@ -448,7 +514,7 @@ mod tests {
 
     fn rows(history: History) -> (Vec<CheckedVersion>, bool) {
         match history {
-            History::Checked { versions, more } => (versions, more),
+            History::Checked { versions, more, .. } => (versions, more),
             other => panic!("expected checked rows, got {other:?}"),
         }
     }
@@ -476,7 +542,8 @@ mod tests {
                 reason: FailReason::HashMismatch { computed }
             }
         );
-        assert!(versions[0].changes.is_none());
+        assert_eq!(versions[0].comparison, Comparison::NotCompared);
+        assert!(!versions[0].in_force);
     }
 
     #[test]
@@ -677,13 +744,23 @@ mod tests {
         assert_eq!(versions.len(), 1);
     }
 
+    /// The demo text with another longest age of a claim: a change the lists can show.
+    fn with_max_age(age: &str) -> String {
+        let text = base_text().replace(
+            "claim_max_age = \"24h\"",
+            &format!("claim_max_age = \"{age}\""),
+        );
+        assert_ne!(text, base_text());
+        text
+    }
+
     #[test]
-    fn changes_use_the_next_older_parsed_row() {
-        let (a, c) = (parse(&base_text()), parse(&revision(2)));
+    fn changes_name_the_older_version_that_they_were_compared_with() {
+        let (a, c) = (parse(&base_text()), parse(&with_max_age("12h")));
         let (cp, _) = log(&[]);
         let response = answer(
             vec![
-                stored(3, c.hash().clone(), revision(2), true),
+                stored(3, c.hash().clone(), with_max_age("12h"), true),
                 stored(
                     2,
                     ManifestHash::try_from(OTHER.to_owned()).unwrap(),
@@ -697,9 +774,222 @@ mod tests {
             Vec::new(),
         );
         let (versions, _) = rows(verify_history(&response, &a, MINE, &cp));
-        assert_eq!(versions[0].changes, Some(manifest_change_list(&a, &c)));
-        assert!(versions[1].changes.is_none());
-        assert!(versions[2].changes.is_none());
+        assert_eq!(
+            versions[0].comparison,
+            Comparison::Against {
+                version: 1,
+                changes: manifest_change_list(&a, &c)
+            }
+        );
+        assert_eq!(versions[1].comparison, Comparison::NotCompared);
+        assert_eq!(versions[2].comparison, Comparison::First);
+    }
+
+    #[test]
+    fn a_row_that_failed_its_hash_check_feeds_no_comparison() {
+        // Version 2 keeps its old fingerprint, but its text has another longest age.
+        let (a, c) = (parse(&base_text()), parse(&with_max_age("12h")));
+        let (cp, _) = log(&[]);
+        let response = answer(
+            vec![
+                stored(3, c.hash().clone(), with_max_age("12h"), true),
+                stored(2, a.hash().clone(), with_max_age("6h"), false),
+                stored(1, a.hash().clone(), base_text(), false),
+            ],
+            false,
+            Vec::new(),
+            Vec::new(),
+        );
+        let (versions, _) = rows(verify_history(&response, &a, MINE, &cp));
+        assert!(matches!(versions[1].check, VersionCheck::Failed { .. }));
+        assert_eq!(versions[1].comparison, Comparison::NotCompared);
+        // Version 3 shows its change against version 1, not the failed text of version 2.
+        assert_eq!(
+            versions[0].comparison,
+            Comparison::Against {
+                version: 1,
+                changes: manifest_change_list(&a, &c)
+            }
+        );
+    }
+
+    #[test]
+    fn first_version_only_when_no_older_row_exists_and_the_gateway_holds_no_more() {
+        let (a, b) = (parse(&base_text()), parse(&with_max_age("12h")));
+        let (cp, _) = log(&[]);
+        let listed = |more: bool, oldest_text: String| {
+            answer(
+                vec![
+                    stored(2, b.hash().clone(), with_max_age("12h"), true),
+                    stored(1, a.hash().clone(), oldest_text, false),
+                ],
+                more,
+                Vec::new(),
+                Vec::new(),
+            )
+        };
+        // The oldest row is the last one and nothing older is stored.
+        let (versions, _) = rows(verify_history(&listed(false, base_text()), &a, MINE, &cp));
+        assert_eq!(versions[1].comparison, Comparison::First);
+        // The gateway holds older versions than the list.
+        let (versions, _) = rows(verify_history(&listed(true, base_text()), &a, MINE, &cp));
+        assert_eq!(versions[1].comparison, Comparison::NoEarlierVerified);
+        // The only older row failed its hash check.
+        let (versions, _) = rows(verify_history(
+            &listed(false, with_max_age("6h")),
+            &a,
+            MINE,
+            &cp,
+        ));
+        assert_eq!(versions[0].comparison, Comparison::NoEarlierVerified);
+    }
+
+    #[test]
+    fn a_row_is_in_force_by_the_hash_the_gateway_enforces_not_by_the_stored_flag() {
+        let (a, b) = (parse(&base_text()), parse(&with_max_age("12h")));
+        let (cp, _) = log(&[]);
+        let mut response = answer(
+            vec![
+                stored(2, b.hash().clone(), with_max_age("12h"), true),
+                stored(1, a.hash().clone(), base_text(), false),
+            ],
+            false,
+            Vec::new(),
+            Vec::new(),
+        );
+        // The database says version 2 is active. This gateway instance still enforces version 1.
+        response.enforced = a.hash().clone();
+        let (versions, _) = rows(verify_history(&response, &a, MINE, &cp));
+        assert!(versions[0].stored_active && !versions[0].in_force);
+        assert!(!versions[1].stored_active && versions[1].in_force);
+        // A row whose text failed its check is not marked, whatever its fingerprint says.
+        response.versions[1].toml = with_max_age("6h");
+        let (versions, _) = rows(verify_history(&response, &a, MINE, &cp));
+        assert!(versions.iter().all(|row| !row.in_force));
+    }
+
+    #[test]
+    fn the_checked_answer_keeps_the_hash_the_gateway_enforces() {
+        let a = parse(&base_text());
+        let (cp, _) = log(&[]);
+        let mut response = answer(
+            vec![stored(1, a.hash().clone(), base_text(), true)],
+            false,
+            Vec::new(),
+            Vec::new(),
+        );
+        response.enforced = a.hash().clone();
+        let History::Checked { enforced, .. } = verify_history(&response, &a, MINE, &cp) else {
+            panic!("expected checked rows");
+        };
+        assert_eq!(&enforced, a.hash());
+    }
+
+    #[test]
+    fn the_text_claims_no_more_than_the_log_showed() {
+        let (a, b, c) = (
+            parse(&base_text()),
+            parse(&revision(1)),
+            parse(&revision(2)),
+        );
+        let (cp, proven) = log(&[
+            entry(
+                0,
+                EntryKind::ManifestPublished,
+                json!({"manifest": b.hash()}),
+            ),
+            entry(
+                1,
+                EntryKind::ManifestPublished,
+                json!({"manifest": c.hash()}),
+            ),
+        ]);
+        let response = answer(
+            vec![
+                stored(3, c.hash().clone(), revision(2), true),
+                stored(2, b.hash().clone(), revision(1), false),
+                stored(1, a.hash().clone(), base_text(), false),
+            ],
+            false,
+            proven,
+            Vec::new(),
+        );
+        let history = verify_history(&response, &a, MINE, &cp);
+        let rules = CompanyRules {
+            signed_hash: a.hash().clone(),
+            current: Vec::new(),
+            terms: terms_of(
+                a.body(),
+                "https://pact.example.com",
+                open_pact_core::Os::Linux,
+            ),
+            history,
+            split_views_allowed: false,
+        };
+        let text = history_lines(&rules).join("\n");
+        assert!(
+            text.contains(
+                "published by the company; this device's agreement is not shown in the log"
+            ),
+            "{text}"
+        );
+        assert!(!text.contains("not agreed"), "{text}");
+        assert!(!text.contains("split views"), "{text}");
+        // A published hash that no log entry lists says only what the answer lacks.
+        let unlisted = answer(
+            vec![stored(1, b.hash().clone(), revision(1), false)],
+            true,
+            Vec::new(),
+            Vec::new(),
+        );
+        let rules = CompanyRules {
+            history: verify_history(&unlisted, &a, MINE, &cp),
+            ..rules
+        };
+        let text = history_lines(&rules).join("\n");
+        assert!(
+            text.contains("the gateway's answer carries no log proof for this version"),
+            "{text}"
+        );
+        assert!(!text.contains("not in the log"), "{text}");
+    }
+
+    #[test]
+    fn the_text_says_when_the_manifest_allows_split_views() {
+        let a = parse(&base_text());
+        let (cp, _) = log(&[]);
+        let response = answer(Vec::new(), false, Vec::new(), Vec::new());
+        let rules = CompanyRules {
+            signed_hash: a.hash().clone(),
+            current: Vec::new(),
+            terms: terms_of(
+                a.body(),
+                "https://pact.example.com",
+                open_pact_core::Os::Linux,
+            ),
+            history: verify_history(&response, &a, MINE, &cp),
+            split_views_allowed: true,
+        };
+        assert!(history_lines(&rules).contains(&SPLIT_VIEWS_NOTE.to_string()));
+    }
+
+    #[test]
+    fn a_manifest_without_witnesses_that_allows_split_views_says_so() {
+        let witnessed = parse(&base_text());
+        assert!(!split_views_allowed(witnessed.body().log.as_ref()));
+        let open = base_text()
+            .lines()
+            .filter(|line| !line.starts_with("witness"))
+            .collect::<Vec<_>>()
+            .join("\n")
+            .replace(
+                "[log]",
+                "[log]\nallow_split_views = true\nwitnesses = []\nwitness_quorum = 0",
+            );
+        let open = parse(&open);
+        assert!(split_views_allowed(open.body().log.as_ref()));
+        // No log policy at all allows it too, as the warning of the log checks says.
+        assert!(split_views_allowed(None));
     }
 
     #[test]

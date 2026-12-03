@@ -11,8 +11,8 @@ use open_pact_client::{
     UninstallStep,
 };
 use open_pact_client::{
-    CheckedVersion, CompanyRules, FailReason, History, RulesTerms, SystemControl, SystemRules,
-    VersionCheck,
+    CheckedVersion, CompanyRules, Comparison, FailReason, History, RulesTerms, SystemControl,
+    SystemRules, VersionCheck,
 };
 use open_pact_core::{ControlValue, DeviceStatus, ManifestHash, Schedule};
 use std::collections::BTreeMap;
@@ -583,13 +583,37 @@ pub fn report_card_waiting() -> Report {
     let mut report = report_card_good();
     report.verdict = Verdict::ActionNeeded;
     report.exit_code = 2;
+    // The production message and fix, so the Czech picture shows the translated sentence.
     report.issues = vec![issue(
         Urgency::Action,
         "The gateway enforces a manifest you have not signed.",
-        "Review the new rules, then agree to them.",
+        "Review the changes and sign if you agree.",
         Some("open-pact-client accept"),
         "",
     )];
+    if let Some(manifest) = report.manifest.as_mut() {
+        manifest.enforced = Some(hash("b2"));
+    }
+    report
+}
+
+/// Everything passes, but the gateway could not be asked which manifest it enforces: the status
+/// failed to confirm the agreement.
+pub fn report_gateway_unknown() -> Report {
+    let mut report = report_card_good();
+    report.verdict = Verdict::ActionNeeded;
+    report.exit_code = 2;
+    report.issues = vec![issue(
+        Urgency::Action,
+        "Live approval and manifest agreement could not be confirmed.",
+        "Connect the company network and retry.",
+        Some("open-pact-client status --online"),
+        "",
+    )];
+    if let Some(manifest) = report.manifest.as_mut() {
+        manifest.enforced = None;
+        manifest.agreement = "unknown; gateway not checked".into();
+    }
     report
 }
 
@@ -918,7 +942,7 @@ pub fn rules_checked() -> CompanyRules {
     let entry = |version: Option<i64>,
                  digits: &str,
                  check: VersionCheck,
-                 changes: Option<Vec<ManifestChange>>| CheckedVersion {
+                 comparison: Comparison| CheckedVersion {
         version,
         manifest_hash: hash(digits),
         created_at: version.map(|version| {
@@ -932,52 +956,64 @@ pub fn rules_checked() -> CompanyRules {
             }
             .to_owned()
         }),
-        active: version == Some(6),
+        stored_active: version == Some(6),
+        in_force: version == Some(6) && !matches!(check, VersionCheck::Failed { .. }),
         check,
-        changes,
+        comparison,
     };
     let rows = vec![
         entry(
             Some(6),
             "a1",
             VersionCheck::SignedHere,
-            Some(changes().changes),
+            Comparison::Against {
+                version: 5,
+                changes: changes().changes,
+            },
         ),
         entry(
             Some(5),
             "b2",
             VersionCheck::AcceptedInLog { log_index: 9 },
-            Some(vec![ManifestChange::new(
-                "claim_max_age",
-                Some("24h".into()),
-                Some("12h".into()),
-            )]),
+            Comparison::Against {
+                version: 4,
+                changes: vec![ManifestChange::new(
+                    "claim_max_age",
+                    Some("24h".into()),
+                    Some("12h".into()),
+                )],
+            },
         ),
+        // Version 3 failed its check, so version 4 is compared with version 2.
         entry(
             Some(4),
             "c3",
             VersionCheck::Published { log_index: 6 },
-            Some(Vec::new()),
+            Comparison::Against {
+                version: 2,
+                changes: vec![ManifestChange::new(
+                    "disclosed_metadata",
+                    Some("manifest_hash, nonce, time".into()),
+                    Some("manifest_hash, nonce, time, os".into()),
+                )],
+            },
         ),
         entry(
             Some(3),
             "d4",
-            VersionCheck::NotInLog,
-            Some(vec![ManifestChange::new(
-                "disclosed_metadata",
-                Some("manifest_hash, nonce, time".into()),
-                Some("manifest_hash, nonce, time, os".into()),
-            )]),
-        ),
-        entry(
-            Some(2),
-            "e5",
             VersionCheck::Failed {
                 reason: FailReason::HashMismatch {
                     computed: hash("f6"),
                 },
             },
-            None,
+            Comparison::NotCompared,
+        ),
+        // Version 1 cannot be read, so nothing verified lies below version 2.
+        entry(
+            Some(2),
+            "e5",
+            VersionCheck::NotInLog,
+            Comparison::NoEarlierVerified,
         ),
         entry(
             Some(1),
@@ -987,9 +1023,9 @@ pub fn rules_checked() -> CompanyRules {
                     error: "missing key".into(),
                 },
             },
-            None,
+            Comparison::NotCompared,
         ),
-        entry(None, "07", VersionCheck::NotStored, None),
+        entry(None, "07", VersionCheck::NotStored, Comparison::NotCompared),
     ];
     CompanyRules {
         signed_hash: hash("a1"),
@@ -998,7 +1034,17 @@ pub fn rules_checked() -> CompanyRules {
         history: History::Checked {
             versions: rows,
             more: false,
+            enforced: hash("a1"),
         },
+        split_views_allowed: false,
+    }
+}
+
+/// The company rules of a company that allows split views: the same history, with the note.
+pub fn rules_split_views() -> CompanyRules {
+    CompanyRules {
+        split_views_allowed: true,
+        ..rules_checked()
     }
 }
 
@@ -1009,6 +1055,7 @@ pub fn rules_unavailable() -> CompanyRules {
         current: preview().controls,
         terms: rules_terms(),
         history: History::Unavailable,
+        split_views_allowed: false,
     }
 }
 
@@ -1021,6 +1068,7 @@ pub fn rules_alarm() -> CompanyRules {
         history: History::Alarm {
             reason: "the gateway returned an entry outside the checkpoint".into(),
         },
+        split_views_allowed: false,
     }
 }
 

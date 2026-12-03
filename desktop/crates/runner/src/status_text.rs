@@ -154,6 +154,14 @@ pub fn is_vpn_probe(issue: &Issue) -> bool {
     issue.message.starts_with("The signed VPN probe failed")
 }
 
+/// The status found the signed local manifest.toml unreadable. Its fix is also the command `accept`,
+/// but it says nothing about a new version of the rules.
+pub fn is_local_manifest_unavailable(issue: &Issue) -> bool {
+    issue
+        .message
+        .starts_with("The signed local manifest is unavailable")
+}
+
 pub fn issue_action(issue: &Issue) -> Option<IssueAction> {
     if is_vpn_probe(issue) {
         return Some(IssueAction::Retry);

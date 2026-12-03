@@ -1676,6 +1676,19 @@ fn shoot<V: Render + 'static>(
     }
     cx.update_window(handle.into(), |_, window, cx| act(window, cx))
         .expect("act");
+    // A list that opened starts its motion when it is first drawn, so it draws once before the
+    // clock moves. Otherwise the clock runs out before the motion starts, and the picture shows
+    // the first frame of it: a list that is still see-through.
+    // The list shows from the frame after the click, so a few frames pass before the clock moves.
+    for _ in 0..3 {
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.refresh();
+            window.draw(cx).clear(cx);
+            window.simulate_next_frame(cx);
+        })
+        .expect("draw after the act");
+    }
     // A list that opened, or a panel that unfolded, finishes its motion before the picture.
     cx.advance_clock(Duration::from_millis(600));
     for _ in 0..3 {

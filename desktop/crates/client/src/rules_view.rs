@@ -2,31 +2,42 @@
 //! what is sent and to whom, the version history, and the removal. Only layout lives here; the
 //! checks and the words come from the client library and the word tables.
 
+use super::status_view::Agreement;
 use super::*;
-use gpui_component::{Icon, accordion::Accordion};
+use gpui_component::Icon;
 use gpui_kit_assets::IconName;
-use open_pact_client::{CheckedVersion, CompanyRules, FailReason, History, VersionCheck};
+use open_pact_client::{
+    CheckedVersion, CompanyRules, Comparison, FailReason, History, VersionCheck,
+};
 use runner::text::Tone;
 
 /// A rounded label with an optional icon, in the colours of its tone.
 fn tag(icon: Option<IconName>, text: impl Into<SharedString>, tone: Tone, small: bool) -> Div {
     let (ink, _, wash) = tone_colors(tone);
+    // The label may be long, so it shrinks to the width of its row and wraps there, never past it.
     div()
         .flex()
-        .flex_none()
         .items_center()
         .gap(px(5.))
-        .h(px(if small { 20. } else { 24. }))
+        .min_h(px(if small { 20. } else { 24. }))
+        .max_w_full()
+        .min_w_0()
         .px(px(if small { 8. } else { 10. }))
-        .rounded_full()
+        .py(px(2.))
+        .rounded(px(12.))
         .bg(rgb(wash))
         .text_color(rgb(ink))
         .text_size(px(if small { 12. } else { 13. }))
         .font_weight(FontWeight::SEMIBOLD)
         .when_some(icon, |tag, icon| {
-            tag.child(Icon::new(icon).size(px(13.)).text_color(rgb(ink)))
+            tag.child(
+                Icon::new(icon)
+                    .size(px(13.))
+                    .flex_none()
+                    .text_color(rgb(ink)),
+            )
         })
-        .child(text.into())
+        .child(div().min_w_0().child(text.into()))
 }
 
 /// The heading of a card: an icon and a name.
@@ -104,6 +115,37 @@ fn check_tag(w: &Words, check: &VersionCheck) -> (&'static str, Tone, Option<Ico
             Tone::Bad,
             Some(IconName::CircleX),
         ),
+    }
+}
+
+/// What the header of the Company rules screen says about the signed rules.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum HeaderState {
+    InForce,
+    Waiting,
+    Unknown(Why),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Why {
+    /// The last status did not confirm with the company's server which manifest it enforces.
+    StatusUnconfirmed,
+    /// The status confirmed it, but the history names another version in force now.
+    ServerNamesAnother,
+}
+
+/// "In force" only when the last status confirmed the agreement, and the history, when it was read,
+/// does not name another version. Without that the header says the state is unknown, and why.
+pub(super) fn header_state(agreement: Agreement, rules: &CompanyRules) -> HeaderState {
+    match (agreement, &rules.history) {
+        (Agreement::Waiting, _) => HeaderState::Waiting,
+        (Agreement::Confirmed, History::Checked { enforced, .. })
+            if *enforced != rules.signed_hash =>
+        {
+            HeaderState::Unknown(Why::ServerNamesAnother)
+        }
+        (Agreement::Confirmed, _) => HeaderState::InForce,
+        (Agreement::Unknown, _) => HeaderState::Unknown(Why::StatusUnconfirmed),
     }
 }
 
@@ -204,7 +246,7 @@ impl AppView {
                 ),
             )
             .child(title(w.status.rules_title));
-        if self.review_waiting {
+        if self.agreement == Agreement::Waiting {
             page = page.child(self.waiting_banner(w, cx));
         }
         page.child(self.rules_header(w, rules))
@@ -226,10 +268,19 @@ impl AppView {
         };
         let host = runner::link::gateway_host(&rules.terms.gateway)
             .unwrap_or_else(|| w.link.unreadable_address.to_owned());
-        let (state, tone, icon) = if self.review_waiting {
-            (w.status.rules_state_waiting, Tone::Warn, None)
-        } else {
-            (w.status.rules_state_in_force, Tone::Good, None::<IconName>)
+        let (state, tone, why) = match header_state(self.agreement, rules) {
+            HeaderState::Waiting => (w.status.rules_state_waiting, Tone::Warn, None),
+            HeaderState::InForce => (w.status.rules_state_in_force, Tone::Good, None),
+            HeaderState::Unknown(Why::StatusUnconfirmed) => (
+                w.status.rules_state_unknown,
+                Tone::Warn,
+                Some(w.status.rules_unknown_status),
+            ),
+            HeaderState::Unknown(Why::ServerNamesAnother) => (
+                w.status.rules_state_unknown,
+                Tone::Warn,
+                Some(w.status.rules_unknown_differs),
+            ),
         };
         card()
             .flex_row()
@@ -276,7 +327,15 @@ impl AppView {
                             })
                             .child(hash_chip(rules.signed_hash.as_str()))
                             .child(host),
-                    ),
+                    )
+                    .when_some(why, |column, why| {
+                        column.child(
+                            div()
+                                .text_size(px(13.))
+                                .text_color(rgb(pal().warn_text))
+                                .child(why),
+                        )
+                    }),
             )
             .child(
                 div()
@@ -285,15 +344,13 @@ impl AppView {
                     .flex_none()
                     .items_end()
                     .gap_2()
-                    .child(tag(icon, state, tone, false)),
+                    .child(tag(None, state, tone, false)),
             )
     }
 
     /// The rules of each system as an accordion: this computer open, the others folded.
     fn rules_checks(&self, w: &Words, rules: &CompanyRules, cx: &mut Context<Self>) -> Div {
-        let mut list = Accordion::new("rules-systems")
-            .multiple(true)
-            .bordered(false);
+        let mut list = column().gap_0();
         for (index, system) in rules.terms.systems.iter().enumerate() {
             let title = div()
                 .flex()
@@ -408,24 +465,15 @@ impl AppView {
                         .child(fix.w(px(92.)).text_right())
                 });
             }
-            list = list.item(|item| {
-                item.open(self.open_systems.contains(&index))
-                    .bg(rgb(pal().surface))
-                    .text_color(rgb(pal().ink))
-                    .title_style(StyleRefinement::default().px_0())
-                    .content_style(StyleRefinement::default().px_0())
-                    .title(title)
-                    .child(body)
-            });
+            list = list.child(self.disclosure(
+                format!("rules-system-{index}"),
+                self.open_systems.contains(&index),
+                title,
+                body,
+                move |view| toggle(&mut view.open_systems, index),
+                cx,
+            ));
         }
-        let entity = cx.entity();
-        let list = list.on_toggle_click(move |open, _, cx| {
-            let open: std::collections::BTreeSet<usize> = open.iter().copied().collect();
-            entity.update(cx, |view, cx| {
-                view.open_systems = open;
-                cx.notify();
-            });
-        });
         card()
             .child(card_heading(
                 IconName::ShieldCheck,
@@ -498,31 +546,20 @@ impl AppView {
     fn rules_history(&self, w: &Words, rules: &CompanyRules, cx: &mut Context<Self>) -> Div {
         let mut body = column().gap_0();
         match &rules.history {
-            History::Checked { versions, more } => {
-                let mut list = Accordion::new("rules-versions")
-                    .multiple(true)
-                    .bordered(false);
+            History::Checked { versions, more, .. } => {
+                let mut list = column().gap_0();
                 for (index, version) in versions.iter().enumerate() {
-                    let older = versions[index + 1..].iter().find_map(|older| older.version);
-                    let (title, content) = self.rules_version(w, version, older);
-                    list = list.item(|item| {
-                        item.open(self.open_versions.contains(&index))
-                            .bg(rgb(pal().surface))
-                            .text_color(rgb(pal().ink))
-                            .title_style(StyleRefinement::default().px_0())
-                            .content_style(StyleRefinement::default().px_0())
-                            .title(title)
-                            .child(content)
-                    });
+                    let (title, content) = self.rules_version(w, version);
+                    list = list.child(self.disclosure(
+                        format!("rules-version-{index}"),
+                        self.open_versions.contains(&index),
+                        title,
+                        content,
+                        move |view| toggle(&mut view.open_versions, index),
+                        cx,
+                    ));
                 }
-                let entity = cx.entity();
-                body = body.child(list.on_toggle_click(move |open, _, cx| {
-                    let open: std::collections::BTreeSet<usize> = open.iter().copied().collect();
-                    entity.update(cx, |view, cx| {
-                        view.open_versions = open;
-                        cx.notify();
-                    });
-                }));
+                body = body.child(list);
                 if *more {
                     body = body.child(note(w.status.rules_more).py_2());
                 }
@@ -547,17 +584,82 @@ impl AppView {
             .child(body)
             .child(
                 div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
                     .mt(px(4.))
                     .pt(px(10.))
                     .border_t_1()
                     .border_color(rgb(pal().rule_2))
+                    .when(rules.split_views_allowed, |notes| {
+                        notes.child(aside(IconName::TriangleAlert, w.status.rules_split_views))
+                    })
                     .child(aside(IconName::Info, w.status.rules_dates)),
             )
     }
 
+    /// The focus handle of a header of the page, kept under `name`. A header is a tab stop.
+    fn rules_handle(&self, name: &SharedString, cx: &App) -> FocusHandle {
+        self.rules_handles
+            .borrow_mut()
+            .entry(name.clone())
+            .or_insert_with(|| cx.focus_handle().tab_stop(true))
+            .clone()
+    }
+
+    /// A section that opens and folds. Its header is a tab stop with a visible focus: Tab reaches
+    /// it, Enter and Space toggle it (GPUI turns them into a click for a focused element), and the
+    /// page scrolls to it when the focus lands.
+    fn disclosure(
+        &self,
+        key: String,
+        open: bool,
+        title: Div,
+        body: Div,
+        toggle: impl Fn(&mut AppView) + 'static,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let key = SharedString::from(key);
+        let handle = self.rules_handle(&key, cx);
+        let header = div()
+            .id(key.clone())
+            .track_focus(&handle)
+            .flex()
+            .items_center()
+            .gap_2()
+            .py(px(9.))
+            .px(px(4.))
+            .rounded(px(6.))
+            .border_1()
+            .border_color(rgba(pal().transparent))
+            .focus_visible(|header| header.border_color(rgb(pal().blue)))
+            .cursor_pointer()
+            .on_click(cx.listener(move |view, _, _, cx| {
+                toggle(view);
+                cx.notify();
+            }))
+            .child(
+                Icon::new(if open {
+                    IconName::ChevronDown
+                } else {
+                    IconName::ChevronRight
+                })
+                .size(px(14.))
+                .flex_none()
+                .text_color(rgb(pal().muted)),
+            )
+            .child(title.flex_1().min_w_0());
+        column()
+            .gap_0()
+            .border_b_1()
+            .border_color(rgb(pal().rule_2))
+            .child(self.in_view(key.to_string(), header, cx))
+            .when(open, |item| item.child(body.px(px(4.)).pb(px(8.))))
+    }
+
     /// One version: the header that stays visible (name, date, state, check) and the content that
-    /// opens (its changes against `older`, the number of the next older version, and its fingerprint).
-    fn rules_version(&self, w: &Words, version: &CheckedVersion, older: Option<i64>) -> (Div, Div) {
+    /// opens (its changes, the version they were compared with, and its fingerprint).
+    fn rules_version(&self, w: &Words, version: &CheckedVersion) -> (Div, Div) {
         let (label, tone, icon) = check_tag(w, &version.check);
         let name = version.version.map_or_else(
             || w.status.rules_version_unknown.to_owned(),
@@ -577,8 +679,11 @@ impl AppView {
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .items_center()
-                    .gap_2()
+                    .gap_x_2()
+                    .gap_y_1()
+                    .min_w_0()
                     .child(div().font_weight(FontWeight::SEMIBOLD).child(name))
                     .child(
                         div()
@@ -586,24 +691,27 @@ impl AppView {
                             .text_color(rgb(pal().muted))
                             .child(created),
                     )
-                    .when(version.active, |line| {
-                        line.child(tag(None, w.status.rules_state_in_force, Tone::Info, true))
+                    .when(version.in_force, |line| {
+                        line.child(tag(None, w.status.rules_in_force, Tone::Info, true))
                     }),
             )
             .child(div().flex_1().min_w(px(8.)))
             .child(tag(icon, label, tone, true));
         let mut content = column().gap(px(6.)).pt(px(2.)).pb(px(4.));
-        match &version.changes {
-            Some(changes) if changes.is_empty() => {
-                content = content.child(note(w.status.rules_no_change));
+        match &version.comparison {
+            Comparison::Against { version, changes } => {
+                content = content.child(note((w.status.rules_against)(*version)));
+                content = if changes.is_empty() {
+                    content.child(note(w.status.rules_no_change))
+                } else {
+                    content.child(self.rules_changes(w, changes))
+                };
             }
-            Some(changes) => content = content.child(self.rules_changes(w, changes)),
-            None if version.version.is_some()
-                && !matches!(version.check, VersionCheck::Failed { .. }) =>
-            {
-                content = content.child(note(w.status.rules_first_version));
+            Comparison::NoEarlierVerified => {
+                content = content.child(note(w.status.rules_no_earlier));
             }
-            None => {}
+            Comparison::First => content = content.child(note(w.status.rules_first_version)),
+            Comparison::NotCompared => {}
         }
         content = content.child(
             div()
@@ -612,9 +720,7 @@ impl AppView {
                 .gap_2()
                 .text_size(px(13.))
                 .text_color(rgb(pal().muted))
-                .when_some(older, |line, number| {
-                    line.child((w.status.rules_against)(number))
-                })
+                .child(w.status.rules_fingerprint)
                 .child(hash_chip(version.manifest_hash.as_str())),
         );
         (title, content)
@@ -719,5 +825,12 @@ impl AppView {
                     .icon(IconName::Trash),
                 ),
         )
+    }
+}
+
+/// Opens `index` when it is folded, and folds it when it is open.
+fn toggle(set: &mut std::collections::BTreeSet<usize>, index: usize) {
+    if !set.remove(&index) {
+        set.insert(index);
     }
 }

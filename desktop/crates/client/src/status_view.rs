@@ -11,12 +11,43 @@ use runner::status_text::is_unmapped_rejection;
 use time::OffsetDateTime;
 
 /// The icon of an item: the control it is about, else the job or the VPN, else a neutral one.
-/// The gateway enforces a manifest this device has not signed, or the local one cannot be read.
+/// A manifest waits for the owner: the status names the review of a manifest the gateway
+/// enforces and this device has not signed. An unreadable local manifest is another problem: it
+/// keeps its own issue and says nothing about a new version.
 pub(super) fn review_pending(status: &Report) -> bool {
-    status
-        .issues
-        .iter()
-        .any(|issue| runner::status_text::issue_action(issue) == Some(IssueAction::Review))
+    status.issues.iter().any(is_waiting_manifest)
+}
+
+fn is_waiting_manifest(issue: &open_pact_client::status::Issue) -> bool {
+    runner::status_text::issue_action(issue) == Some(IssueAction::Review)
+        && !runner::status_text::is_local_manifest_unavailable(issue)
+}
+
+/// What the last status said about the company's rules.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum Agreement {
+    /// The status did not confirm with the company's server which manifest it enforces: the
+    /// call failed, or no status has been read.
+    #[default]
+    Unknown,
+    /// The company's server enforces the manifest this device signed, confirmed by the status.
+    Confirmed,
+    /// A new manifest waits for the owner.
+    Waiting,
+}
+
+pub(super) fn agreement_of(status: &Report) -> Agreement {
+    if review_pending(status) {
+        Agreement::Waiting
+    } else if status
+        .manifest
+        .as_ref()
+        .is_some_and(|manifest| manifest.enforced.as_ref() == Some(&manifest.signed))
+    {
+        Agreement::Confirmed
+    } else {
+        Agreement::Unknown
+    }
 }
 
 fn item_icon(control: Option<&str>, action: Option<IssueAction>) -> IconName {
@@ -131,6 +162,20 @@ impl AppView {
                     w.status.revoked_title,
                     w.status.revoked_body,
                 ))
+                // The rules stay readable: the history may refuse a revoked device, and the screen
+                // then says it could not be checked.
+                .child(
+                    actions().child(
+                        self.button(
+                            "rules-from-revoked",
+                            w.status.company_rules,
+                            |_, _| Operation::Rules,
+                            false,
+                            cx,
+                        )
+                        .ghost(),
+                    ),
+                )
                 .when(self.removable, |view| {
                     view.child(
                         actions().child(
@@ -638,6 +683,26 @@ impl AppView {
                         cx,
                     ),
                 )
+                // The status could not confirm which manifest the company enforces, so the strip
+                // of a waiting manifest is not there. The preview only reads the manifest and the
+                // log, so it stays one click away, as it was before the Company rules screen.
+                .when(agreement_of(status) == Agreement::Unknown, |row| {
+                    row.child(
+                        self.in_view(
+                            "changes",
+                            self.button(
+                                "changes",
+                                w.issue.review_changes,
+                                |_, _| Operation::Changes,
+                                false,
+                                cx,
+                            )
+                            .ghost()
+                            .small(),
+                            cx,
+                        ),
+                    )
+                })
                 .child(
                     self.in_view(
                         "uninstall",
@@ -667,8 +732,9 @@ impl AppView {
     ) -> Div {
         let w = self.lang.words();
         // The strip at the top of the screen carries the button that reviews a waiting manifest.
+        let waiting = review_pending(status);
         let shown = issue_action_shown(&status.schedule, item.action)
-            .filter(|action| !matches!(action, IssueAction::Review));
+            .filter(|action| !(waiting && matches!(action, IssueAction::Review)));
         let button = shown.map(|action| {
             let check_now = check_button(w, self.running_check);
             let is_check = matches!(action, IssueAction::CheckNow);
@@ -846,6 +912,21 @@ mod tests {
             deadline: String::new(),
         });
         assert!(review_pending(&report));
+    }
+
+    #[test]
+    fn an_unreadable_local_manifest_is_not_a_waiting_manifest() {
+        let mut report = runner::samples::report_good();
+        report.issues.push(Issue {
+            urgency: Urgency::Action,
+            message: "The signed local manifest is unavailable: No such file".into(),
+            fix: None,
+            command: Some("open-pact-client accept".into()),
+            stop_job_command: None,
+            deadline: String::new(),
+        });
+        assert!(!review_pending(&report));
+        assert_ne!(super::agreement_of(&report), super::Agreement::Waiting);
     }
 
     fn view(message: &str) -> IssueView {

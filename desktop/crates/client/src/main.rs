@@ -823,9 +823,12 @@ struct AppView {
     lock: LockSlot,
     /// The controls of the status screen that scroll into view on focus, by name.
     zones: runner::desktop::FocusZones,
-    /// A new manifest waits for the owner. The last status screen says so, and the Company rules
-    /// screen shows the same strip.
-    review_waiting: bool,
+    /// What the last status said about the company's rules: confirmed in force, a new manifest
+    /// waiting, or not confirmed. The Company rules screen shows the strip of a waiting manifest,
+    /// and says "In force" only for a confirmed one.
+    agreement: status_view::Agreement,
+    /// The focus handles of the section headers of the Company rules screen, by name.
+    rules_handles: std::cell::RefCell<std::collections::HashMap<SharedString, FocusHandle>>,
     /// The systems and the versions of the Company rules screen that are open, by their place in
     /// the list.
     open_systems: std::collections::BTreeSet<usize>,
@@ -905,7 +908,8 @@ impl AppView {
             open_step: Arc::new(Mutex::new(None)),
             narrow: false,
             lock: LockSlot::default(),
-            review_waiting: false,
+            agreement: Default::default(),
+            rules_handles: Default::default(),
             open_systems: Default::default(),
             open_versions: Default::default(),
             language_choice: {
@@ -1525,6 +1529,8 @@ impl AppView {
             }
             Ok(Outcome::Rules(rules)) => {
                 self.reset_rules_view(&rules);
+                // The page scroll is shared by every screen: the rules start at their top.
+                self.page_scroll.set_offset(gpui::point(px(0.), px(0.)));
                 self.screen = Screen::Rules(Arc::new(rules));
             }
             Ok(Outcome::Accepted {
@@ -1738,7 +1744,7 @@ impl AppView {
 
     fn show_status(&mut self, status: Report) {
         self.manifest = held_manifest_of(&self.installed);
-        self.review_waiting = status_view::review_pending(&status);
+        self.agreement = status_view::agreement_of(&status);
         self.system_job = status.schedule.system_job;
         self.system_pending = status.schedule.system_job_pending;
         self.system_route = job_install(&status.schedule) == JobInstall::System;
@@ -3324,6 +3330,14 @@ fn snapshots(output: PathBuf) {
             Screen::Status(Arc::new(samples::report_card_good())),
         ),
         (
+            "client-r-rules-unknown",
+            Screen::Rules(Arc::new(samples::rules_checked())),
+        ),
+        (
+            "client-r-rules-split",
+            Screen::Rules(Arc::new(samples::rules_split_views())),
+        ),
+        (
             "client-r-rules-unavailable",
             Screen::Rules(Arc::new(samples::rules_unavailable())),
         ),
@@ -3465,8 +3479,8 @@ fn snapshots(output: PathBuf) {
             continue;
         }
         let (width, height) = match name {
-            _ if name.starts_with("client-r-rules") && name.contains("-420") => (420., 2600.),
-            _ if name.starts_with("client-r-rules") => (520., 2000.),
+            _ if name.starts_with("client-r-rules") && name.contains("-420") => (420., 2800.),
+            _ if name.starts_with("client-r-rules") => (520., 2500.),
             _ if name.starts_with("client-s-") => (520., 560.),
             _ if name.contains("-420") => (420., 1500.),
             _ if name.contains("-460") => (460., 1100.),
@@ -3493,8 +3507,8 @@ fn snapshots(output: PathBuf) {
         };
         let screen = screen.clone();
         // A name with "-open" clicks its drop-down once the first frames are drawn.
-        let open: std::rc::Rc<std::cell::RefCell<Option<Box<dyn FnOnce(&mut Window, &mut App)>>>> =
-            Default::default();
+        type Act = Option<Box<dyn FnOnce(&mut Window, &mut App)>>;
+        let open: std::rc::Rc<std::cell::RefCell<Act>> = Default::default();
         let opener = open.clone();
         runner::desktop::snapshot_after(&output, &shot, width, height, theme, |window, cx| {
             cx.new(|cx| {
@@ -3651,7 +3665,11 @@ fn snapshots(output: PathBuf) {
                     if name.contains("-waiting") && name.starts_with("client-r-rules")
                         || name.starts_with("client-b-waiting")
                     {
-                        app.review_waiting = true;
+                        app.agreement = status_view::Agreement::Waiting;
+                    } else if name.starts_with("client-r-rules") && !name.contains("-unknown") {
+                        // The pictures show a status that confirmed the agreement, unless a
+                        // name says it did not.
+                        app.agreement = status_view::Agreement::Confirmed;
                     }
                     if let Screen::Rules(rules) = &app.screen {
                         let rules = rules.clone();
@@ -3693,6 +3711,8 @@ mod tests {
         join_failure, link_decision, link_waits, remove_everything, removed_title,
         screen_without_tool, waiting_for_job_note,
     };
+    #[cfg(feature = "snapshot")]
+    use crate::{rules_view, status_view};
     #[cfg(feature = "snapshot")]
     use runner::lang::Lang;
     use runner::link::Incoming;
@@ -4100,7 +4120,11 @@ mod tests {
             (samples::rules_unavailable(), None),
             (samples::rules_alarm(), None),
         ] {
-            for waiting in [false, true] {
+            for agreement in [
+                status_view::Agreement::Unknown,
+                status_view::Agreement::Confirmed,
+                status_view::Agreement::Waiting,
+            ] {
                 let screen = Screen::Rules(std::sync::Arc::new(rules_copy(&rules)));
                 let (view, cx) = cx.add_window_view(|window, cx| {
                     let mut app = AppView::new(
@@ -4112,7 +4136,7 @@ mod tests {
                         window,
                         cx,
                     );
-                    app.review_waiting = waiting;
+                    app.agreement = agreement;
                     app.reset_rules_view(&rules);
                     app
                 });
@@ -4129,6 +4153,168 @@ mod tests {
                 });
             }
         }
+    }
+
+    #[cfg(feature = "snapshot")]
+    #[test]
+    fn the_header_says_in_force_only_when_the_status_confirmed_it() {
+        let rules = samples::rules_checked();
+        assert_eq!(
+            rules_view::header_state(status_view::Agreement::Confirmed, &rules),
+            rules_view::HeaderState::InForce
+        );
+        assert_eq!(
+            rules_view::header_state(status_view::Agreement::Unknown, &rules),
+            rules_view::HeaderState::Unknown(rules_view::Why::StatusUnconfirmed)
+        );
+        assert_eq!(
+            rules_view::header_state(status_view::Agreement::Waiting, &rules),
+            rules_view::HeaderState::Waiting
+        );
+        // A history that could not be read says nothing against a confirmed status.
+        assert_eq!(
+            rules_view::header_state(
+                status_view::Agreement::Confirmed,
+                &samples::rules_unavailable()
+            ),
+            rules_view::HeaderState::InForce
+        );
+        assert_eq!(
+            rules_view::header_state(status_view::Agreement::Unknown, &samples::rules_alarm()),
+            rules_view::HeaderState::Unknown(rules_view::Why::StatusUnconfirmed)
+        );
+    }
+
+    #[cfg(feature = "snapshot")]
+    #[test]
+    fn a_confirmed_status_does_not_hide_that_the_server_now_names_another_version() {
+        let mut rules = samples::rules_checked();
+        if let open_pact_client::History::Checked { enforced, .. } = &mut rules.history {
+            *enforced = samples::hash("99");
+        }
+        assert_eq!(
+            rules_view::header_state(status_view::Agreement::Confirmed, &rules),
+            rules_view::HeaderState::Unknown(rules_view::Why::ServerNamesAnother)
+        );
+    }
+
+    #[cfg(feature = "snapshot")]
+    fn rules_window(
+        cx: &mut gpui::TestAppContext,
+        rules: open_pact_client::CompanyRules,
+        agreement: status_view::Agreement,
+    ) -> (gpui::Entity<AppView>, &mut gpui::VisualTestContext) {
+        cx.update(runner::desktop::init);
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            let mut app = AppView::new(
+                Screen::Rules(std::sync::Arc::new(rules_copy(&rules))),
+                Engine::start(&runner::words::EN).expect("the background runtime"),
+                Runner::default(),
+                crate::test_tool(),
+                crate::test_tool(),
+                window,
+                cx,
+            );
+            app.agreement = agreement;
+            app.reset_rules_view(&rules);
+            app
+        });
+        draw(cx);
+        (view, cx)
+    }
+
+    /// Tab reaches every header of the systems and of the versions, and Enter and Space fold and
+    /// unfold them.
+    #[cfg(feature = "snapshot")]
+    #[gpui::test]
+    fn the_rules_headers_are_tab_stops_and_enter_and_space_toggle_them(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::{KeyUpEvent, Keystroke, PlatformInput};
+        let (view, cx) = rules_window(
+            cx,
+            samples::rules_checked(),
+            status_view::Agreement::Confirmed,
+        );
+        let headers: std::collections::BTreeMap<String, gpui::FocusHandle> =
+            view.read_with(cx, |view, _| {
+                view.rules_handles
+                    .borrow()
+                    .iter()
+                    .map(|(name, handle)| (name.to_string(), handle.clone()))
+                    .collect()
+            });
+        // Three systems and the seven rows of the sample history.
+        assert_eq!(headers.len(), 10, "{:?}", headers.keys());
+        let stops = tab_stops(cx);
+        for (name, handle) in &headers {
+            assert!(stops.contains(handle), "{name} is in the Tab order");
+        }
+        let press = |cx: &mut gpui::VisualTestContext, key: &str| {
+            cx.update(|window, cx| {
+                window.dispatch_keystroke(Keystroke::parse(key).unwrap(), cx);
+                window.dispatch_event(
+                    PlatformInput::KeyUp(KeyUpEvent {
+                        keystroke: Keystroke::parse(key).unwrap(),
+                    }),
+                    cx,
+                );
+            });
+            draw(cx);
+        };
+        // The second version starts folded, and the first system (this computer) starts open.
+        for (name, key, opens) in [
+            ("rules-version-1", "enter", true),
+            ("rules-version-1", "space", false),
+            ("rules-system-0", "enter", false),
+            ("rules-system-0", "space", true),
+        ] {
+            let handle = headers[name].clone();
+            cx.update(|window, cx| window.focus(&handle, cx));
+            draw(cx);
+            press(cx, key);
+            let (systems, versions) = view.read_with(cx, |view, _| {
+                (view.open_systems.clone(), view.open_versions.clone())
+            });
+            let open = if name.starts_with("rules-version") {
+                versions.contains(&1)
+            } else {
+                systems.contains(&0)
+            };
+            assert_eq!(open, opens, "{key} on {name}");
+        }
+    }
+
+    /// The status that could not confirm the agreement still offers the preview of the changes; a
+    /// confirmed status does not, and a waiting manifest has the button in its strip.
+    #[cfg(feature = "snapshot")]
+    #[gpui::test]
+    fn the_status_offers_the_changes_when_the_company_could_not_be_asked(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(runner::desktop::init);
+        for (report, changes, rules) in [
+            (samples::report_gateway_unknown(), true, true),
+            (samples::report_card_good(), false, true),
+            (samples::report_card_waiting(), true, true),
+        ] {
+            let (_view, cx) = check_window(cx, report);
+            draw(cx);
+            assert_eq!(cx.debug_bounds("changes").is_some(), changes);
+            assert_eq!(cx.debug_bounds("rules").is_some(), rules);
+        }
+    }
+
+    /// A revoked device reads no more, but it can still open the rules that it holds.
+    #[cfg(feature = "snapshot")]
+    #[gpui::test]
+    fn a_revoked_device_can_still_open_its_rules(cx: &mut gpui::TestAppContext) {
+        cx.update(runner::desktop::init);
+        let mut report = samples::report_good();
+        report.approval.state = Some(open_pact_core::DeviceStatus::Revoked);
+        let (_view, cx) = check_window(cx, report);
+        draw(cx);
+        assert!(cx.debug_bounds("rules-from-revoked").is_some());
     }
 
     /// `CompanyRules` has no `Clone`: the same sample again.

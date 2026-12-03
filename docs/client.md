@@ -319,14 +319,20 @@ The Company rules screen of the app, and `open-pact-client manifest history`, sh
 | --- | --- |
 | You signed this | The text is the `manifest.toml` this device signed. |
 | Your agreement is in the log | The log holds this device's acceptance of the text. |
-| Published by the company, not agreed by you | The log holds the company's publication of the text. This device did not accept it. |
-| Not confirmed: not in the log | The text matches its hash, but the log has no entry for it. |
+| Published by the company; this device's agreement is not shown in the log | The log holds the company's publication of the text. It shows no acceptance of this text by this device. That is not proof that you did not agree. The log entry of a join names no manifest, so a version that you agreed to by joining shows this label. This includes the manifest in the join link when the device later agreed to a newer one. |
+| The gateway's answer carries no log proof for this version | The text matches its hash, but the answer holds no log entry for it. The label describes the answer. It does not say that the log lacks the entry. |
 | Not in the company's history | This device or the log knows the hash, but the gateway does not show the version. |
 | Check failed | The text cannot be read, or it does not match its hash. |
 
-Dates and version numbers come from the company's server. The log confirms the text, not the date. The screen and the command say so.
+Dates, version numbers and the version in force come from the company's server. The log confirms the text, not these. The screen and the command say so.
 
-The command writes no file and changes no setting. A gateway without the history route answers that the history is unavailable; the screen still shows the rules you signed. A failed log check shows no version and exits with code 2.
+Each version shows its changes against the next older version whose text matched its hash, and it names that version. A version that failed its check is never compared and never the base of a comparison. "First version" appears only when no older version is listed and the gateway holds no more. Otherwise a version without an older verified one says "No earlier verified version shown".
+
+A version is "in force" when its hash is the manifest that this gateway instance enforces now. The gateway sends that hash from its memory in the `enforced` field of its answer. The log does not prove it. A new version is stored as active at once, but the gateway loads it up to about 10 seconds later, so the database flag (`stored_active` in the JSON) can name a newer version than the one in force. The header of the screen says "In force" only when the last status confirmed the agreement with the company's server. Otherwise it says that the state is unknown, and why.
+
+When the signed manifest sets `allow_split_views = true`, no witness has to cosign the log. The screen and the command then add a fixed note: the proofs cannot show that other devices see the same history.
+
+The command writes no file and changes no setting. A gateway without the history route answers that the history is unavailable; the screen still shows the rules you signed. The client asks for the route after it has verified the checkpoint. An older gateway that cannot give a checkpoint (503) therefore ends as "could not be checked", with that reason, before the client sees its 404. In the text form a failed log check shows no version and exits with code 2, and a history that could not be checked exits with code 1. With `--json` the command prints the document and exits with code 0 when it could write it, whatever `history.state` is. Automation reads `history.state`.
 
 ## See what a claim sends
 
@@ -759,25 +765,33 @@ On a failure the last line is `{"error": "..."}`. A failure that an app can act 
         "version": 3,
         "manifest_hash": "sha256:…",
         "created_at": "2026-11-20T09:00:00Z",
-        "active": true,
+        "stored_active": true,
+        "in_force": true,
         "check": {"result": "signed_here"},
-        "changes": [{"id": "claim_max_age", "before": "24h", "after": "12h"}]
+        "comparison": {
+          "state": "against",
+          "version": 2,
+          "changes": [{"id": "claim_max_age", "before": "24h", "after": "12h"}]
+        }
       },
       {
         "version": null,
         "manifest_hash": "sha256:…",
         "created_at": null,
-        "active": false,
+        "stored_active": false,
+        "in_force": false,
         "check": {"result": "not_stored"},
-        "changes": null
+        "comparison": {"state": "not_compared"}
       }
     ],
-    "more": false
-  }
+    "more": false,
+    "enforced": "sha256:…"
+  },
+  "split_views_allowed": false
 }
 ```
 
-`terms` is the signed manifest as a page: the issuer, the gateway address, who receives claims, the metadata each claim carries, how long the company keeps a claim, the schedule, and the controls of every system with the time to fix. `systems` lists the system of this computer first, and `here` marks it. `history.state` is `checked`, `unavailable`, `alarm` or `not_checked`. Only `checked` has `versions`, and `more` is true when the gateway holds older versions than it shows. `check.result` is `signed_here`, `accepted_in_log` (with `log_index`), `published` (with `log_index`), `not_in_log`, `not_stored`, or `failed` (with `reason`: `unreadable` or `hash_mismatch`). `changes` is null for the oldest version that could be read, for a version that cannot be read, and for a `not_stored` row; it is an empty list when nothing changed against the next older version.
+`terms` is the signed manifest as a page: the issuer, the gateway address, who receives claims, the metadata each claim carries, how long the company keeps a claim, the schedule, and the controls of every system with the time to fix. `systems` lists the system of this computer first, and `here` marks it. `history.state` is `checked`, `unavailable`, `alarm` or `not_checked`. Only `checked` has `versions`, and `more` is true when the gateway holds older versions than it shows. `check.result` is `signed_here`, `accepted_in_log` (with `log_index`), `published` (with `log_index`), `not_in_log`, `not_stored`, or `failed` (with `reason`: `unreadable` or `hash_mismatch`). `enforced` is the hash of the manifest the gateway says it enforces now, and `in_force` marks the rows with that hash, except a row whose text failed its check. `stored_active` is the database flag of the gateway and can lag `enforced`. `comparison.state` is `against` (with the `version` that the `changes` were computed from; the list is empty when nothing changed), `no_earlier_verified` (no older row matched its hash, and older versions may exist), `first` (no older version exists) or `not_compared` (a row that failed its check, and a `not_stored` row). `split_views_allowed` is true when the signed manifest allows split views. The exit code of the JSON form is 0 for every `history.state`.
 
 ## Show the device status
 

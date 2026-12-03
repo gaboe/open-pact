@@ -82,6 +82,9 @@ pub struct StoredManifest {
     pub version: i64,
     #[serde(with = "crate::timestamp::serde_rfc3339")]
     pub created_at: time::OffsetDateTime,
+    /// The database flag. A gateway enforces the manifest it loaded, which can lag a new
+    /// version for a few seconds, so this is "stored as active", not "in force": see
+    /// `ManifestHistory::enforced`.
     pub active: bool,
     pub manifest_hash: ManifestHash,
     pub toml: String,
@@ -92,6 +95,9 @@ pub struct StoredManifest {
 pub struct ManifestHistory {
     /// The checkpoint every proof below is against.
     pub checkpoint: String,
+    /// The hash of the manifest this gateway instance enforces now, from its memory. It is not
+    /// part of the log, so the client shows it as the gateway's statement.
+    pub enforced: ManifestHash,
     /// Newest first, at most MANIFEST_HISTORY_LIMIT.
     pub versions: Vec<StoredManifest>,
     /// The gateway holds older versions than the list.

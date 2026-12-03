@@ -410,6 +410,7 @@ pub struct StatusWords {
     pub rules_not_stored: &'static str,
     pub rules_failed_unreadable: &'static str,
     pub rules_failed_hash: &'static str,
+    /// The tag of a row of the history that the company's server says is in force now.
     pub rules_in_force: &'static str,
     pub rules_first_version: &'static str,
     pub rules_no_change: &'static str,
@@ -422,6 +423,17 @@ pub struct StatusWords {
     /// The state badge of the header of the Company rules screen.
     pub rules_state_in_force: &'static str,
     pub rules_state_waiting: &'static str,
+    /// The state when the last status check did not confirm agreement: the badge, and the line
+    /// that says why, for a status that could not be confirmed and for a server that now reports
+    /// another version in force.
+    pub rules_state_unknown: &'static str,
+    pub rules_unknown_status: &'static str,
+    pub rules_unknown_differs: &'static str,
+    /// The fixed note under the history when the log policy allows split views.
+    pub rules_split_views: &'static str,
+    /// Under a version that no older verified version could be compared with.
+    pub rules_no_earlier: &'static str,
+    pub rules_fingerprint: &'static str,
     /// The banner that says a new version of the rules waits: its heading and its line. The button
     /// is `review_and_sign`.
     pub rules_waiting_title: &'static str,
@@ -447,7 +459,7 @@ pub struct StatusWords {
     /// "Version 4", the name of a row of the history.
     pub rules_version_name: fn(i64) -> String,
     pub rules_version_unknown: &'static str,
-    /// "Against version 3", the line under the changes of a version.
+    /// "Compared with version 3": the version whose text the changes of a row were computed from.
     pub rules_against: fn(i64) -> String,
     pub rules_added: &'static str,
     pub rules_changed: &'static str,

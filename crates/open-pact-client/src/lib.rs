@@ -101,8 +101,8 @@ use open_pact_core::{
 use open_pact_core::{Claim, PublicKey};
 use rcgen::{CertificateParams, DistinguishedName, KeyPair};
 pub use rules::{
-    CheckedVersion, CompanyRules, FailReason, History, RulesTerms, SystemControl, SystemRules,
-    VersionCheck,
+    CheckedVersion, CompanyRules, Comparison, FailReason, History, RulesTerms, SystemControl,
+    SystemRules, VersionCheck,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -2773,7 +2773,7 @@ async fn sync_checkpoint_with(
         Ok(new) => new,
         Err(e) => return Ok(Err(e.alarm_text())),
     };
-    if policy.is_none_or(|p| p.allow_split_views) {
+    if rules::split_views_allowed(policy) {
         eprintln!(
             "\n!!! WARNING: SPLIT VIEWS ALLOWED !!!\n\
              The signed manifest sets allow_split_views = true and lists no witnesses. The gateway \
@@ -5525,11 +5525,14 @@ async fn company_rules(home: &Home, insecure_dev: bool) -> Result<CompanyRules> 
         current,
         terms,
         history,
+        split_views_allowed: rules::split_views_allowed(local.body().log.as_ref()),
     })
 }
 
 /// The network part of `company_rules`: one checkpoint, one history fetch, and the grading. A
-/// failed check of the log is an alarm; any other failure returns as an error.
+/// failed check of the log is an alarm; any other failure returns as an error. The route is
+/// probed by the fetch itself, after the checkpoint: an older gateway that cannot give a
+/// checkpoint (503) ends as `NotChecked` before its 404 is seen.
 async fn fetch_history(home: &Home, enrolment: &Enrolment, local: &Manifest) -> Result<History> {
     let http = http_client()?;
     let policy = local.body().log.as_ref();
@@ -5632,13 +5635,30 @@ async fn history_once(
         reqwest::StatusCode::NOT_FOUND => Ok(HistoryReply::Missing),
         reqwest::StatusCode::SERVICE_UNAVAILABLE => Ok(HistoryReply::Busy(retry_delay(&response))),
         _ => {
-            let body = response.error_for_status()?.bytes().await?;
-            if body.len() > MAX_HISTORY_BYTES {
-                bail!("the history is larger than 8 MiB");
-            }
-            Ok(HistoryReply::Body(body.to_vec()))
+            let body = read_limited(response.error_for_status()?, MAX_HISTORY_BYTES).await?;
+            Ok(HistoryReply::Body(body))
         }
     }
+}
+
+/// The body of `response`, read chunk by chunk. It stops with an error at the first chunk that
+/// takes the body over `limit`, so a gateway that sends more never fills this device's memory.
+async fn read_limited(mut response: reqwest::Response, limit: usize) -> Result<Vec<u8>> {
+    let too_large = || anyhow::anyhow!("the history is larger than {} MiB", limit >> 20);
+    if response
+        .content_length()
+        .is_some_and(|length| length > limit as u64)
+    {
+        return Err(too_large());
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        if body.len() + chunk.len() > limit {
+            return Err(too_large());
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
 }
 
 /// Runs `manifest history --json` and prints its document, or its error.
@@ -7324,8 +7344,9 @@ mod tests {
         assert_eq!(home_files(&home), before);
     }
 
-    #[tokio::test]
-    async fn manifest_history_is_unavailable_on_an_older_gateway_and_writes_nothing() {
+    /// The rules that `company_rules` returns when the gateway answers `/v1/manifest/history` with
+    /// `status` and `body`, after a good checkpoint. The call writes no file.
+    async fn rules_from_history_answer(status: u16, body: String) -> (CompanyRules, ManifestHash) {
         let company = Company::new();
         let witness = Witness::new();
         let toml = witnessed_manifest(&witness);
@@ -7354,6 +7375,7 @@ mod tests {
             "GET /v1/log/key" => (200, log.clone()),
             "GET /v1/log/checkpoint" => (200, note.clone()),
             "POST /v1/nonce" => (200, json!({"nonce": "history-nonce"}).to_string()),
+            "POST /v1/manifest/history" => (status, body.clone()),
             _ => not_found(),
         })
         .await;
@@ -7365,13 +7387,97 @@ mod tests {
 
         let rules = company_rules(&home, true).await.unwrap();
 
+        assert_eq!(home_files(&home), before, "the history writes no file");
+        assert_eq!(rules.signed_hash, enrolment.manifest);
+        (rules, enrolment.manifest)
+    }
+
+    #[tokio::test]
+    async fn manifest_history_is_unavailable_on_an_older_gateway_and_writes_nothing() {
+        let (rules, _) = rules_from_history_answer(404, String::new()).await;
+
         assert!(
             matches!(rules.history, History::Unavailable),
             "{:?}",
             rules.history
         );
-        assert_eq!(rules.signed_hash, enrolment.manifest);
-        assert_eq!(home_files(&home), before);
+        // The witnessed manifest of the test needs a cosignature, so it allows no split view.
+        assert!(!rules.split_views_allowed);
+    }
+
+    #[tokio::test]
+    async fn a_history_larger_than_the_limit_is_not_checked() {
+        let body = "x".repeat(MAX_HISTORY_BYTES + 1);
+
+        let (rules, _) = rules_from_history_answer(200, body).await;
+
+        let History::NotChecked { reason } = rules.history else {
+            panic!("expected an unchecked history, got {:?}", rules.history);
+        };
+        assert!(reason.contains("larger than 8 MiB"), "{reason}");
+    }
+
+    /// A gateway that answers one request with a chunked body, `chunks` of 64 KiB, or with no end
+    /// at all when `chunks` is None. Returns its URL and the count of bytes it wrote.
+    async fn chunked_body(
+        chunks: Option<usize>,
+    ) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let written = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let sent = written.clone();
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = [0; 1024];
+            let _ = stream.read(&mut request).await;
+            if stream
+                .write_all(b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n")
+                .await
+                .is_err()
+            {
+                return;
+            }
+            let mut chunk = b"10000\r\n".to_vec();
+            chunk.extend(std::iter::repeat_n(b'x', 0x10000));
+            chunk.extend_from_slice(b"\r\n");
+            for _ in 0..chunks.unwrap_or(usize::MAX) {
+                if stream.write_all(&chunk).await.is_err() {
+                    return;
+                }
+                sent.fetch_add(0x10000, std::sync::atomic::Ordering::SeqCst);
+            }
+            let _ = stream.write_all(b"0\r\n\r\n").await;
+        });
+        (url, written)
+    }
+
+    #[tokio::test]
+    async fn a_body_with_no_length_is_read_in_chunks_and_stops_at_the_limit() {
+        let (url, _) = chunked_body(None).await;
+        let response = reqwest::get(&url).await.unwrap();
+
+        // A reader that buffers the whole body never returns from a body that has no end.
+        let error = tokio::time::timeout(Duration::from_secs(20), read_limited(response, 1 << 20))
+            .await
+            .expect("the read stops at the limit")
+            .unwrap_err();
+
+        assert!(error.to_string().contains("larger than 1 MiB"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn a_body_within_the_limit_is_read_whole() {
+        let (url, written) = chunked_body(Some(3)).await;
+        let response = reqwest::get(&url).await.unwrap();
+
+        let body = read_limited(response, 1 << 20).await.unwrap();
+
+        assert_eq!(body.len(), 3 * 0x10000);
+        assert_eq!(
+            written.load(std::sync::atomic::Ordering::SeqCst),
+            body.len()
+        );
     }
 
     #[test]
