@@ -311,6 +311,23 @@ Before you sign, `accept` prints the absolute path of a copy of the whole new ma
 
 Run `open-pact-client manifest show` to review the signed manifest stored on this device. It checks that `manifest.toml` still matches the hash in `enrolment.json`, then prints the manifest summary, signed hash, and the absolute path of the full text. It also prints the automatic-claims line. It also prints the manifest's transparency log entry index when the client has it. If the index is not stored, use `open-pact-client log prove` to verify the entries available to this device. This command reads local files and does not contact the gateway.
 
+### See the company rules and their history
+
+The Company rules screen of the app, and `open-pact-client manifest history`, show the manifest this device signed and each earlier version that the company's gateway stored. The client checks each version itself. It reads the text, compares its hash with the hash the gateway names, and looks for the hash in the transparency log. Each version gets one label:
+
+| Label | Meaning |
+| --- | --- |
+| You signed this | The text is the `manifest.toml` this device signed. |
+| Your agreement is in the log | The log holds this device's acceptance of the text. |
+| Published by the company, not agreed by you | The log holds the company's publication of the text. This device did not accept it. |
+| Not confirmed: not in the log | The text matches its hash, but the log has no entry for it. |
+| Not in the company's history | This device or the log knows the hash, but the gateway does not show the version. |
+| Check failed | The text cannot be read, or it does not match its hash. |
+
+Dates and version numbers come from the company's server. The log confirms the text, not the date. The screen and the command say so.
+
+The command writes no file and changes no setting. A gateway without the history route answers that the history is unavailable; the screen still shows the rules you signed. A failed log check shows no version and exits with code 2.
+
 ## See what a claim sends
 
 Inspect the claim that `check` would send now:
@@ -709,6 +726,41 @@ On a failure the last line is `{"error": "..."}`. A failure that an app can act 
 ```
 
 `changes` has one entry per change that the text list of `accept` shows. `id` is the control id, or one of `disclosed_metadata`, `claim_retention`, `claim_recipients`, `data_controller`, `issuer`, `valid_from`, `claim_max_age`, `unknown_grace`, `min_trust_level`, `schedule`, `log_witnesses`, `log_witness_quorum`, `log_allows_split_views`, `log_checkpoint_max_age`. `before` is null for an added control and `after` is null for a removed one. `schedule_widened` is true when the new schedule adds automatic sending, changes its mode or probe, or checks more often. The change stays in `changes`, so you see it before you sign; `accept` keeps your no, and turns sending on when the new manifest has a schedule, sending is off and you did not choose off. When the device signed the manifest the gateway enforces, `changes` is empty.
+
+### `manifest history --json`
+
+```json
+{
+  "signed_hash": "sha256:…",
+  "current": [
+    {"id": "password_min_length", "title": "…", "requirement": "…"}
+  ],
+  "history": {
+    "state": "checked",
+    "versions": [
+      {
+        "version": 3,
+        "manifest_hash": "sha256:…",
+        "created_at": "2026-11-20T09:00:00Z",
+        "active": true,
+        "check": {"result": "signed_here"},
+        "changes": [{"id": "claim_max_age", "before": "24h", "after": "12h"}]
+      },
+      {
+        "version": null,
+        "manifest_hash": "sha256:…",
+        "created_at": null,
+        "active": false,
+        "check": {"result": "not_stored"},
+        "changes": null
+      }
+    ],
+    "more": false
+  }
+}
+```
+
+`history.state` is `checked`, `unavailable`, `alarm` or `not_checked`. Only `checked` has `versions`, and `more` is true when the gateway holds older versions than it shows. `check.result` is `signed_here`, `accepted_in_log` (with `log_index`), `published` (with `log_index`), `not_in_log`, `not_stored`, or `failed` (with `reason`: `unreadable` or `hash_mismatch`). `changes` is null for the oldest version that could be read, for a version that cannot be read, and for a `not_stored` row; it is an empty list when nothing changed against the next older version.
 
 ## Show the device status
 
