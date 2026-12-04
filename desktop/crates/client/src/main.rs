@@ -398,6 +398,10 @@ enum Outcome {
     /// the flag is true when Windows has to restart before the install is in place, whatever else
     /// went wrong; the text is the cause.
     ComputerInstallFailed(Option<Report>, bool, String),
+    /// The installer for the whole computer still runs after the wait: no failure and no success.
+    /// The status is there when it could be read. The window keeps the state of a running install
+    /// (`UpdateState::StillRunning`), so no second attempt starts and the poll shows how it ended.
+    ComputerInstallRunning(Option<Report>),
     /// The status, the first claim, and why the device key is a file when the join said so.
     Joined(Report, Option<ClaimReport>, Option<String>),
     /// The join stopped before it sent anything: it needs an elevated process.
@@ -611,6 +615,7 @@ impl Outcome {
             Self::JoinFailed(_, why, ..) | Self::ComputerInstallFailed(_, _, why) => {
                 (e.failed)(&library_text(w, &first(why)))
             }
+            Self::ComputerInstallRunning(_) => (w.update.still_running)(update::CURRENT),
         }
     }
 }
@@ -1418,8 +1423,19 @@ impl AppView {
                     let (run, record) = (runner.clone(), log.clone());
                     let installed_msi =
                         engine::blocking(move || engine::install_for_computer(&run, &record)).await;
+                    // The installer outlives the wait: the task of the computer must not start
+                    // against a helper program that may not be in place, and the window keeps the
+                    // state of a running install until the script says how it ended.
+                    if installed_msi
+                        .as_ref()
+                        .is_ok_and(|finished| finished.still_running)
+                    {
+                        return Ok(Outcome::ComputerInstallRunning(
+                            status_of(&session).await.ok(),
+                        ));
+                    }
                     let (mut restart, mut failure) = match installed_msi {
-                        Ok(restart) => (restart, None),
+                        Ok(finished) => (finished.restart_windows, None),
                         // The install failed, but a restart that an earlier or this attempt asked
                         // for stays due.
                         Err(error) => (update::restart_pending().is_some(), Some(error)),
@@ -1740,6 +1756,12 @@ impl AppView {
             Ok(Outcome::ComputerInstalled(status, restart)) => {
                 self.show_status(status);
                 self.computer_install_ended(restart);
+            }
+            Ok(Outcome::ComputerInstallRunning(status)) => {
+                self.update = UpdateState::StillRunning(update::CURRENT.to_owned());
+                if let Some(status) = status {
+                    self.show_status(status);
+                }
             }
             Ok(Outcome::ComputerInstallFailed(status, restart, why)) => {
                 // The notice comes first: nothing below can lose it.
@@ -7368,7 +7390,7 @@ mod tests {
                     Some(&folder.join("restart-pending-client.json")),
                     runner::update::App::Client,
                     "0.1.0",
-                    None,
+                    runner::update::Boot::default(),
                     &|_| false,
                 ));
                 assert_eq!(
@@ -7476,6 +7498,50 @@ mod tests {
                     assert!(app.last_started.is_none(), "operation {which}");
                 });
             }
+        }
+
+        /// An installer for the whole computer that still runs after the wait is no failure: the window
+        /// keeps the state of a running install (no notice of a failure, no second attempt, no task
+        /// step beside it), refreshes the status, and the poll then ends it by how the script ended.
+        #[gpui::test]
+        fn an_installer_for_the_computer_that_still_runs_is_no_failure(cx: &mut TestAppContext) {
+            let (view, cx, _runner) = window(cx);
+            view.update(cx, |app, cx| {
+                app.system_route = true;
+                app.elevated = false;
+                let still = Outcome::ComputerInstallRunning(Some(missing_client_report()));
+                assert_eq!(still.failure(), None, "it is no failure of the operation");
+                let w = app.lang.words();
+                assert_eq!(
+                    still.summary(w),
+                    (w.update.still_running)(crate::update::CURRENT)
+                );
+                app.finish(Ok(still), cx);
+                assert_eq!(
+                    app.update,
+                    crate::UpdateState::StillRunning(crate::update::CURRENT.into())
+                );
+                assert!(app.update.running(), "it counts as a running install");
+                assert_eq!(app.error, None, "no failure text");
+                assert!(
+                    matches!(app.screen, Screen::Status(_)),
+                    "the status is refreshed"
+                );
+                for operation in [
+                    crate::Operation::InstallForComputer,
+                    crate::Operation::Schedule(true),
+                    crate::Operation::Check,
+                ] {
+                    assert!(!app.start(operation, cx), "no step starts beside it");
+                    assert!(!app.busy, "nothing started");
+                    assert!(app.last_started.is_none());
+                    app.error = None;
+                }
+                // The status read can fail: the state is still kept.
+                app.update = crate::UpdateState::None;
+                app.finish(Ok(Outcome::ComputerInstallRunning(None)), cx);
+                assert!(app.update.running());
+            });
         }
 
         /// The notice to restart Windows stays through every later operation, because no operation

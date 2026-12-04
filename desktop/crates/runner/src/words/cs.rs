@@ -206,7 +206,6 @@ pub const WORDS: Words = Words {
         not_recorded: "výsledek se nepodařilo zaznamenat",
         uac_cancelled_task: "potvrzení správce bylo zrušeno, a úloha pro celý počítač se tedy nenastavila",
         not_published: "Scoop ponechal starou verzi, pravděpodobně proto, že balíček ještě není zveřejněn. Zkuste to později",
-        still_running_cause: "instalátor stále běží, výsledek tedy zatím není znám. Zkontrolujte to za několik minut",
     },
     link: LinkWords {
         not_join: "Tento odkaz není pozvánka open-pact.",

@@ -239,8 +239,6 @@ pub struct UpdateWords {
     /// The cause of a Scoop update that ended with the old version: the bucket lists the release
     /// before its package is published.
     pub not_published: &'static str,
-    /// The install for the whole computer waited as long as it could and the installer still runs.
-    pub still_running_cause: &'static str,
 }
 
 /// The texts of the join link and of the screens that go with it: what a link that the app refuses
@@ -987,9 +985,6 @@ pub fn library_text(w: &Words, english: &str) -> String {
     if english == crate::update::CAUSE_NOT_PUBLISHED {
         return w.update.not_published.to_owned();
     }
-    if english == crate::update::CAUSE_STILL_RUNNING {
-        return w.update.still_running_cause.to_owned();
-    }
     let with = |mark, part: &str| match mark {
         Mark::Kept => part.to_owned(),
         Mark::Schedule => schedule_sentence(w, part),
@@ -1244,7 +1239,6 @@ pub(crate) mod wording_checks {
             EN.update.not_recorded,
             EN.update.uac_cancelled_task,
             EN.update.not_published,
-            EN.update.still_running_cause,
             EN.status.install_for_computer_administrator,
             EN.status.press_install_for_computer,
             EN.status.update_through_msi,
@@ -1508,7 +1502,6 @@ pub(crate) mod wording_checks {
             (EN.update.not_recorded, CS.update.not_recorded),
             (EN.update.uac_cancelled_task, CS.update.uac_cancelled_task),
             (EN.update.not_published, CS.update.not_published),
-            (EN.update.still_running_cause, CS.update.still_running_cause),
             (
                 EN.status.install_for_computer_administrator,
                 CS.status.install_for_computer_administrator,

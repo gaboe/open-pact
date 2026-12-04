@@ -448,9 +448,14 @@ pub fn remove_copy(
 /// the call of the MSI update (`update::machine_msi_invocation`): the script of the release tag
 /// downloads the MSI, checks it against `SHA256SUMS` and runs `msiexec` through one UAC prompt. The
 /// MSI holds the helper program that the computer-wide task runs, in Program Files, protected like
-/// any MSI install. The app that runs stays where it is. `Ok(true)` when Windows has to restart
-/// before the install is in place.
-pub fn install_for_computer(runner: &Runner, log: &OperationLog) -> Result<bool, String> {
+/// any MSI install. The app that runs stays where it is. The result says whether Windows has to
+/// restart before the install is in place (`restart_windows`), or that the installer still runs after
+/// the wait (`still_running`): that is no failure and no success, and the app keeps the state of a
+/// running install until the script says how it ended (see `update::UpdateState::StillRunning`).
+pub fn install_for_computer(
+    runner: &Runner,
+    log: &OperationLog,
+) -> Result<update::Finished, String> {
     install_for_computer_as(runner, log, update::running_elevated(), || {
         update::machine_msi_invocation(update::CURRENT)
     })
@@ -468,28 +473,21 @@ pub fn install_for_computer_as(
     log: &OperationLog,
     elevated: bool,
     call: impl FnOnce() -> update::Invocation,
-) -> Result<bool, String> {
+) -> Result<update::Finished, String> {
     if elevated {
         return Err(ELEVATED_REFUSAL.to_owned());
     }
     let place = log.begin("Install open-pact for the whole computer (administrator)");
     let call = call();
-    // A script that still runs after the wait is neither done nor failed, but this call needs a
-    // result: the task of the computer must not start against a helper program that may not be in
-    // place. The cause says so, and the outcome file of the script is read at the next start.
-    let result = update::run(runner, &call).and_then(|finished| {
-        if finished.still_running {
-            Err(update::CAUSE_STILL_RUNNING.to_owned())
-        } else {
-            Ok(finished)
-        }
-    });
+    let result = update::run(runner, &call);
     log.finish(
         place,
         result.clone().map(|finished| {
-            let restart = finished.restart_windows;
+            let (restart, running) = (finished.restart_windows, finished.still_running);
             Said::of(move |w| {
-                if restart {
+                if running {
+                    (w.update.still_running)(update::CURRENT)
+                } else if restart {
                     w.engine.computer_install_restart.to_owned()
                 } else {
                     w.engine.computer_installed.to_owned()
@@ -497,7 +495,7 @@ pub fn install_for_computer_as(
             })
         }),
     );
-    result.map(|finished| finished.restart_windows)
+    result
 }
 
 /// Starts the machine client elevated to install the SYSTEM job. The library cannot elevate, so

@@ -49,6 +49,11 @@ pub struct Invocation {
     pub env: Vec<(String, String)>,
     /// The command outlives the app: the app starts it, does not wait for it and quits.
     pub detached: bool,
+    /// An install script that can wait for a person (the prompt of the administrator) or for a slow
+    /// `msiexec`: the app waits for it [`INSTALL_WAIT`] and, when that is over, leaves it running
+    /// instead of stopping it. Any other command is stopped after [`COMMAND_WAIT`]. The kind of the
+    /// install says which it is, not the presence of a file or a variable.
+    pub long_wait: bool,
 }
 
 impl Invocation {
@@ -58,6 +63,7 @@ impl Invocation {
             args: args(words),
             env: Vec::new(),
             detached: false,
+            long_wait: false,
         }
     }
 }
@@ -509,6 +515,7 @@ pub fn update_invocation_at(
         Platform::Mac => Some(Invocation {
             program: "sh".into(),
             detached: false,
+            long_wait: false,
             args: args(&["-c", &mac_installer_script(version)]),
             env: match kind {
                 InstallKind::Direct => {
@@ -559,6 +566,9 @@ fn windows_update(
             ..shell_invocation(Platform::Windows, "")
         },
         WindowsInstall::Msi | WindowsInstall::Zip => {
+            // Only the MSI waits for a person or for `msiexec`; the zip update copies files and is
+            // stopped at the limit of any command, as it was.
+            let long_wait = kind == WindowsInstall::Msi;
             let mut env = install_dir_env(Platform::Windows, exe, version);
             env.push((
                 INSTALL_KIND_ENV.to_owned(),
@@ -572,6 +582,7 @@ fn windows_update(
             env.extend(outcome_env(outcome));
             Invocation {
                 env,
+                long_wait,
                 ..shell_invocation(Platform::Windows, &windows_installer_script(version))
             }
         }
@@ -599,6 +610,7 @@ pub fn machine_msi_invocation_at(version: &str, outcome: Option<&Path>) -> Invoc
     env.extend(outcome_env(outcome));
     Invocation {
         env,
+        long_wait: true,
         ..shell_invocation(Platform::Windows, &windows_installer_script(version))
     }
 }
@@ -665,7 +677,8 @@ fn scoop_update_script(exe: &str, version: &str, app_pid: u32, outcome: Option<&
     // Scoop moves the `current` folder to the new version, so the app of the update is found there.
     // The version folder of the running exe may be gone when the update ends. With the Scoop setting
     // `no_junction` there is no `current` folder: the script then reads the manifest from, and
-    // starts, the folder of the wanted version.
+    // starts, the folder of the wanted version, or the folder of the version that ran before when
+    // Scoop kept it (the package is not published yet).
     let package = scoop_package_dir(exe)
         .map(|folder| literal(&folder))
         .unwrap_or_else(|| "$null".to_owned());
@@ -697,7 +710,9 @@ fn scoop_update_script(exe: &str, version: &str, app_pid: u32, outcome: Option<&
          $log = (& scoop update {name} 2>&1 | Out-String); \
          $ErrorActionPreference = 'Stop'; \
          if (-not (Test-Path -LiteralPath $exe)) {{ \
-         $exe = Join-Path (Join-Path (Split-Path -Parent (Split-Path -Parent $exe)) $want) (Split-Path -Leaf $exe) }}; \
+         $apps = Split-Path -Parent (Split-Path -Parent $exe); $leaf = Split-Path -Leaf $exe; \
+         $exe = Join-Path (Join-Path $apps $want) $leaf; \
+         if (-not (Test-Path -LiteralPath $exe)) {{ $exe = Join-Path (Join-Path $apps $was) $leaf }} }}; \
          $manifest = Join-Path (Split-Path -Parent $exe) 'manifest.json'; \
          if (-not (Test-Path -LiteralPath $manifest)) {{ $manifest = Join-Path (Split-Path -Parent $exe) 'scoop-manifest.json' }}; \
          $have = (Get-Content -Raw -LiteralPath $manifest | ConvertFrom-Json).version; \
@@ -891,12 +906,16 @@ impl UpdateState {
         restart: Option<&Path>,
         app: App,
         current: &str,
-        booted: Option<SystemTime>,
+        booted: Boot,
         alive: &dyn Fn(ProcessId) -> bool,
     ) -> (Self, Option<Self>) {
         if matches!(self, Self::StillRunning(_)) {
-            return self.clone().after_still_running(
-                still_running_end(dir, app),
+            // The file of this process is read although the process lives: it is the file of the
+            // script that this app started and waits for.
+            let own = dir.join(app.outcome_file(ProcessId::this()));
+            return self.after_still_running(
+                take_own(&own, None),
+                take_late_end(Some(&own)),
                 restart_file_at(restart, booted),
             );
         }
@@ -909,21 +928,40 @@ impl UpdateState {
         self.after_outcome(pending_state_at(dir, restart, app, current, booted, alive))
     }
 
-    /// The state of an update whose script still ran when the app stopped waiting: the outcome that
-    /// the script wrote to the file of this process (`own`), or a restart of Windows that its restart
-    /// file holds. With neither, the script still runs, and so does the state. The outcome files of
-    /// other windows stay alone: nothing here shows them.
+    /// The state of an install whose script still ran when the app stopped waiting. The script ends
+    /// it in one of three ways, and the first that is there decides: the exit code of the script
+    /// (`late`, handed over when the process ends: 3010 is a restart of Windows, 4002 a result that
+    /// could not be recorded, any other code a failure, as before the limit), the outcome that the
+    /// script wrote to the file of this process (`own`), or a restart of Windows that its restart
+    /// file holds. With none of them the script still runs, and so does the state. The outcome files
+    /// of other windows stay alone: nothing here shows them.
     #[must_use]
     fn after_still_running(
         self,
-        own: Option<UpdateState>,
+        own: Option<(Outcome, bool)>,
+        late: Option<LateEnd>,
         restart: Option<String>,
     ) -> (Self, Option<Self>) {
-        match (own, restart) {
-            (Some(state), _) => (state, None),
-            (None, Some(version)) => (Self::RestartWindows(version), None),
-            (None, None) => (self, None),
-        }
+        let Self::StillRunning(version) = &self else {
+            return (self, None);
+        };
+        let state = match (late, own, restart) {
+            (Some(late), own, _) => {
+                let machine = late.machine || own.as_ref().is_some_and(|(_, machine)| *machine);
+                match after_exit(&late.log, own) {
+                    Ok(finished) if finished.restart_windows => {
+                        Self::RestartWindows(version.clone())
+                    }
+                    Ok(_) if machine => Self::None,
+                    Ok(_) => Self::Done(version.clone()),
+                    Err(cause) => Self::Failed(version.clone(), cause),
+                }
+            }
+            (None, Some((outcome, machine)), _) => ended_state(outcome, machine),
+            (None, None, Some(version)) => Self::RestartWindows(version),
+            (None, None, None) => return (self, None),
+        };
+        (state, None)
     }
 
     /// `after_poll_at` for the files of this app.
@@ -936,10 +974,11 @@ impl UpdateState {
                     restart_pending_path().as_deref(),
                     this_app(),
                     CURRENT,
-                    system_boot_time(),
+                    system_boot(),
                     &process_running,
                 ),
-                None => (self, None),
+                // No place for the files: only the exit code of the script can end the state.
+                None => self.after_still_running(None, take_late_end(None), None),
             };
         }
         if matches!(
@@ -998,8 +1037,6 @@ fn failure_text(w: &Words, error: &str) -> String {
         w.update.not_recorded.to_owned()
     } else if error == CAUSE_NOT_PUBLISHED {
         w.update.not_published.to_owned()
-    } else if error == CAUSE_STILL_RUNNING {
-        w.update.still_running_cause.to_owned()
     } else {
         error.to_owned()
     }
@@ -1123,16 +1160,14 @@ pub struct Finished {
     pub still_running: bool,
 }
 
-/// How long the app waits for an install script that records an outcome (the MSI and the zip update).
-/// A slow download, a prompt that waits for the owner and a slow `msiexec` fit in it. When it is
-/// over and the script still runs, the app does not stop it and does not call it a failure.
+/// How long the app waits for an MSI install script (the MSI update and the install for the whole
+/// computer, see [`Invocation::long_wait`]). A slow download, a prompt that waits for the owner and a
+/// slow `msiexec` fit in it. When it is over and the script still runs, the app does not stop it and
+/// does not call it a failure.
 pub const INSTALL_WAIT: Duration = Duration::from_secs(30 * 60);
 /// How long any other command of an update (the shell line of a package manager) is waited for. It is
 /// stopped after that.
 const COMMAND_WAIT: Duration = Duration::from_secs(600);
-/// The cause that `run` gives when the install script still runs after `INSTALL_WAIT` and the call
-/// needs a result now (the install for the whole computer): the app words it.
-pub const CAUSE_STILL_RUNNING: &str = "installer-still-running";
 
 /// The exit code of msiexec, and of the install script, when Windows has to restart.
 pub const EXIT_RESTART: i32 = 3010;
@@ -1179,10 +1214,25 @@ fn run_waiting(
     if let Some(stale) = &own {
         let _ = std::fs::remove_file(stale);
     }
-    // A script that records an outcome is left running at the deadline: it is no failure yet, and
-    // the outcome file decides later. Any other command is stopped, as before.
-    let waiting = if own.is_some() {
-        runner.with_timeout(install_wait).keeping_running()
+    // An install script is left running at the deadline: it is no failure yet. Its outcome file, or
+    // its exit code that the runner hands over when it ends, decides later (see
+    // [`UpdateState::StillRunning`]). Any other command is stopped, as before.
+    let waiting = if call.long_wait {
+        forget_late_end(own.as_deref());
+        let machine = is_machine_install(&call.env);
+        let key = own.clone();
+        runner
+            .with_timeout(install_wait)
+            .keeping_running()
+            .reporting_late_end(move |log| {
+                remember_late_end(
+                    key.clone(),
+                    LateEnd {
+                        log: log.clone(),
+                        machine,
+                    },
+                );
+            })
     } else {
         runner.with_timeout(command_wait)
     };
@@ -1199,6 +1249,41 @@ fn run_waiting(
     // The script wrote how it ended. This read removes the file, so nothing else finds it.
     let outcome = own.and_then(|path| take_own(&path, None));
     after_exit(&log, outcome)
+}
+
+/// How an install script that the app stopped waiting for ended: its log with the exit code, and
+/// whether it was the install for the whole computer (`msi-machine`).
+#[derive(Clone, Debug)]
+struct LateEnd {
+    log: crate::CommandLog,
+    machine: bool,
+}
+
+/// The late ends that no poll took yet, by the outcome file of the call (`None` for a call that
+/// has none). The poll of a state that still runs takes its own.
+static LATE_ENDS: std::sync::Mutex<Vec<(Option<PathBuf>, LateEnd)>> =
+    std::sync::Mutex::new(Vec::new());
+
+fn remember_late_end(key: Option<PathBuf>, end: LateEnd) {
+    let mut ends = LATE_ENDS.lock().unwrap_or_else(|e| e.into_inner());
+    ends.retain(|(other, _)| *other != key);
+    ends.push((key, end));
+}
+
+fn forget_late_end(key: Option<&Path>) {
+    take_late_end(key);
+}
+
+fn take_late_end(key: Option<&Path>) -> Option<LateEnd> {
+    let mut ends = LATE_ENDS.lock().unwrap_or_else(|e| e.into_inner());
+    let at = ends.iter().position(|(other, _)| other.as_deref() == key)?;
+    Some(ends.remove(at).1)
+}
+
+/// Whether the call installs the release MSI for the whole computer.
+fn is_machine_install(env: &[(String, String)]) -> bool {
+    env.iter()
+        .any(|(name, value)| name == INSTALL_KIND_ENV && value == "msi-machine")
 }
 
 /// How the command ended, from its exit code and the outcome that it recorded.
@@ -1743,18 +1828,36 @@ fn registry_signal(signal: RebootSignal) -> std::io::Result<bool> {
     }
 }
 
+/// How the code tells one boot of Windows from the next.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Boot {
+    /// The boot counter of Windows (see [`BOOT_ID_KEY`]). It changes at each boot and no change of
+    /// the clock moves it. `None` when Windows does not say it, and off Windows.
+    pub id: Option<u32>,
+    /// When Windows started, from the clock of now minus the time that the computer has run. A change
+    /// of the clock moves it: it is the fallback for a restart file that holds no boot counter.
+    pub time: Option<SystemTime>,
+}
+
+impl Boot {
+    /// A boot known only by its time, as the files of the older scripts are read.
+    pub fn at(time: Option<SystemTime>) -> Self {
+        Self { id: None, time }
+    }
+}
+
 /// The restart of Windows that is still due: the version that was installed, or `current` when only
 /// Windows says so. Two sources count and either one is enough: the restart file at `path` that our
 /// script wrote after an MSI ended with 3010, and `windows` (see [`RebootSignals`]). The file is a
-/// state, not an event: no reader removes it. It counts while its write time is not before the last
-/// boot `booted`; a file from before the boot is stale and is ignored, and the script replaces it at
-/// the next 3010. With no boot time (`None`) the file counts.
+/// state, not an event: no reader removes it. It counts while it was written in the boot `booted`
+/// (see [`restart_marker`]); a file from an earlier boot is stale and is ignored, and the script
+/// replaces it at the next 3010.
 ///
 /// This is what the step for the SYSTEM task asks. The state of the banner takes the file alone
 /// (see [`restart_file_at`]): a restart that only Windows asks for must not hide an update of the app.
 pub fn restart_pending_at(
     path: Option<&Path>,
-    booted: Option<SystemTime>,
+    booted: Boot,
     windows: RebootSignals,
     current: &str,
 ) -> Option<String> {
@@ -1762,22 +1865,32 @@ pub fn restart_pending_at(
 }
 
 /// The version in the restart file at `path`, when it counts (see [`restart_marker`]).
-fn restart_file_at(path: Option<&Path>, booted: Option<SystemTime>) -> Option<String> {
+fn restart_file_at(path: Option<&Path>, booted: Boot) -> Option<String> {
     path.and_then(|path| restart_marker(path, booted))
 }
 
-/// The version in the restart file at `path`, when the file is not older than the last boot. A change
-/// of the clock after the boot moves neither time (see [`boot_time_from`]), so it neither hides a
-/// restart that is due nor keeps one that Windows has done.
-fn restart_marker(path: &Path, booted: Option<SystemTime>) -> Option<String> {
+/// The version in the restart file at `path`, when the file was written in the boot `booted`. The
+/// script records the boot counter of Windows in the file (`boot`): the same counter is the same
+/// boot, another one means that Windows has restarted since, and no clock is compared, so no change of
+/// the clock hides a restart that is due or keeps one that Windows has done. A file without the
+/// counter (an older script), or a counter that Windows does not give now, falls back to the time:
+/// the file counts while its write time is not before the start of this boot.
+fn restart_marker(path: &Path, booted: Boot) -> Option<String> {
     let text = std::fs::read_to_string(path).ok()?;
     let value: Value = serde_json::from_str(text.trim_start_matches('\u{feff}')).ok()?;
     let version = value.get("version")?.as_str()?.to_owned();
+    let recorded = value
+        .get("boot")
+        .and_then(Value::as_u64)
+        .and_then(|id| u32::try_from(id).ok());
+    if let (Some(recorded), Some(now)) = (recorded, booted.id) {
+        return (recorded == now).then_some(version);
+    }
     let written = std::fs::metadata(path)
         .and_then(|data| data.modified())
         .ok();
-    match (written, booted) {
-        (Some(written), Some(booted)) if booted > written => None,
+    match (written, booted.time) {
+        (Some(written), Some(started)) if started > written => None,
         _ => Some(version),
     }
 }
@@ -1786,7 +1899,7 @@ fn restart_marker(path: &Path, booted: Option<SystemTime>) -> Option<String> {
 /// Windows asks for.
 pub fn restart_pending_recorded() -> Option<(String, bool)> {
     let path = restart_pending_path();
-    let booted = system_boot_time();
+    let booted = system_boot();
     match restart_file_at(path.as_deref(), booted) {
         Some(version) => Some((version, true)),
         None => RebootSignals::read()
@@ -1799,43 +1912,40 @@ pub fn restart_pending_recorded() -> Option<(String, bool)> {
 pub fn restart_pending() -> Option<String> {
     restart_pending_at(
         restart_pending_path().as_deref(),
-        system_boot_time(),
+        system_boot(),
         RebootSignals::read(),
         CURRENT,
     )
 }
 
-/// The process number of the System process of Windows: the kernel creates it once at each boot.
-const SYSTEM_PROCESS: u32 = 4;
+/// The place of the boot counter of Windows: `BootId` of the prefetcher, a number that rises by one at
+/// each boot (Microsoft's OEM guidance for memory integrity names this value as the counter of the
+/// successful boots: learn.microsoft.com/windows-hardware/design/device-experiences/oem-hvci-enablement). The app and the install script read it in the same place (see `Write-RestartPending`)
+/// without a prompt: the app runs as a standard user, and a value that it cannot read is the same as
+/// no value (the time decides then, see [`restart_marker`]).
+pub const BOOT_ID_KEY: &str =
+    r"SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management\PrefetchParameters";
 
-/// The 100 ns steps between 1601 (the start of a FILETIME) and 1970 (the Unix epoch).
-#[cfg_attr(not(any(windows, test)), allow(dead_code))]
-const FILETIME_UNIX_EPOCH: u64 = 116_444_736_000_000_000;
-
-/// A FILETIME as a system time. A stamp of 0 or from before 1970 is no time.
-#[cfg_attr(not(any(windows, test)), allow(dead_code))]
-fn filetime_time(filetime: u64) -> Option<SystemTime> {
-    let since_epoch = filetime
-        .checked_sub(FILETIME_UNIX_EPOCH)
-        .filter(|steps| *steps > 0)?;
-    SystemTime::UNIX_EPOCH.checked_add(Duration::from_nanos(since_epoch.checked_mul(100)?))
+/// The boot counter of Windows, or `None` when Windows does not give it (the value or the key is
+/// missing or unreadable), and off Windows.
+pub fn boot_id() -> Option<u32> {
+    #[cfg(windows)]
+    {
+        use winreg::RegKey;
+        use winreg::enums::{HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_64KEY};
+        RegKey::predef(HKEY_LOCAL_MACHINE)
+            .open_subkey_with_flags(BOOT_ID_KEY, KEY_READ | KEY_WOW64_64KEY)
+            .and_then(|key| key.get_value::<u32, _>("BootId"))
+            .ok()
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
 }
 
-/// When Windows started. The start of the System process is a stamp that the kernel wrote at the
-/// boot: a later change of the clock (a manual change, an NTP jump) does not move it, and it is
-/// compared with the write time of the restart file, which no change moves either. Only when Windows
-/// does not say it, the time that the computer has run (`uptime_boot`) is counted back from the clock
-/// of now; a change of the clock moves that time.
-#[cfg_attr(not(any(windows, test)), allow(dead_code))]
-fn boot_time_from(
-    system_started: Option<u64>,
-    uptime_boot: Option<SystemTime>,
-) -> Option<SystemTime> {
-    system_started.and_then(filetime_time).or(uptime_boot)
-}
-
-/// When Windows started (see [`boot_time_from`]). `None` off Windows.
-pub fn system_boot_time() -> Option<SystemTime> {
+/// The boot that runs now. Off Windows nothing is known.
+pub fn system_boot() -> Boot {
     #[cfg(windows)]
     {
         #[link(name = "kernel32")]
@@ -1844,15 +1954,14 @@ pub fn system_boot_time() -> Option<SystemTime> {
         }
         // SAFETY: the call takes no argument and only reads the tick count.
         let ticks = unsafe { GetTickCount64() };
-        boot_time_from(
-            process_start(SYSTEM_PROCESS),
-            SystemTime::now().checked_sub(Duration::from_millis(ticks)),
-        )
+        Boot {
+            id: boot_id(),
+            time: SystemTime::now().checked_sub(Duration::from_millis(ticks)),
+        }
     }
     #[cfg(not(windows))]
     {
-        let _ = SYSTEM_PROCESS;
-        None
+        Boot::default()
     }
 }
 
@@ -1869,15 +1978,16 @@ pub fn outcome_state(outcome: Outcome, machine: bool, current: &str) -> UpdateSt
     }
 }
 
-/// How the script of this process ended, when it wrote its outcome file in `dir` after the app
-/// stopped waiting for it (see [`UpdateState::StillRunning`]). The read removes the file. An update
-/// that is in place shows as installed, and waits for a reopen like any finished update.
-fn still_running_end(dir: &Path, app: App) -> Option<UpdateState> {
-    let (outcome, _) = take_own(&dir.join(app.outcome_file(ProcessId::this())), None)?;
-    Some(match outcome {
+/// The state of an install that the app waited for, from the outcome that its script wrote after the
+/// app stopped waiting (see [`UpdateState::StillRunning`]). An update that is in place shows as
+/// installed, and waits for a reopen like any finished update. The install for the whole computer
+/// leaves no banner when it worked: its own row of the task shows what is next.
+fn ended_state(outcome: Outcome, machine: bool) -> UpdateState {
+    match outcome {
+        Outcome::Updated(_) if machine => UpdateState::None,
         Outcome::Updated(version) => UpdateState::Done(version),
         Outcome::Failed(version, error) => UpdateState::Failed(version, error),
-    })
+    }
 }
 
 /// The state of the orphaned outcome files and the restart of Windows (see [`pending_state_at`]).
@@ -1890,7 +2000,7 @@ pub fn pending_state() -> UpdateState {
             restart_pending_path().as_deref(),
             this_app(),
             CURRENT,
-            system_boot_time(),
+            system_boot(),
             &process_running,
         ),
         None => UpdateState::None,
@@ -1908,7 +2018,7 @@ pub fn pending_state_at(
     restart: Option<&Path>,
     app: App,
     current: &str,
-    booted: Option<SystemTime>,
+    booted: Boot,
     alive: &dyn Fn(ProcessId) -> bool,
 ) -> UpdateState {
     let from_outcomes = take_orphans(dir, app, alive)
@@ -2239,58 +2349,93 @@ mod tests {
         assert_eq!(state.startable(), Some("0.10.4"));
     }
 
-    /// The boot time is the stamp of the System process, which no later change of the clock moves; the
-    /// time that the computer has run, counted back from the clock of now, is only the fallback. A
-    /// restart file written after the boot counts, whatever the clock says now.
+    /// A restart file holds the boot counter of Windows: the same counter is the same boot, another
+    /// one means that Windows has restarted since, whatever the clocks say (a clock that was moved
+    /// before the write, or after the boot, hides nothing and keeps nothing). A file without the
+    /// counter (an older script), or a counter that Windows does not give now, falls back to the
+    /// times: the file counts while it was not written before the start of this boot.
     #[test]
-    fn the_boot_time_is_a_stamp_that_a_clock_change_does_not_move() {
-        // A FILETIME is 100 ns steps from 1601: the Unix epoch and one second later.
-        assert_eq!(
-            filetime_time(FILETIME_UNIX_EPOCH),
-            None,
-            "the epoch itself is no stamp"
-        );
-        assert_eq!(
-            filetime_time(FILETIME_UNIX_EPOCH + 10_000_000),
-            Some(SystemTime::UNIX_EPOCH + Duration::from_secs(1))
-        );
-        assert_eq!(filetime_time(0), None);
-        assert_eq!(filetime_time(10_000_000), None, "before 1970");
-        let stamp = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
-        let steps = FILETIME_UNIX_EPOCH + 1_800_000_000 * 10_000_000;
-        // The clock jumped forward by two hours after the boot: the time counted back from now moved
-        // with it, and the stamp did not.
-        let jumped = stamp + Duration::from_secs(2 * 3600);
-        assert_eq!(boot_time_from(Some(steps), Some(jumped)), Some(stamp));
-        assert_eq!(boot_time_from(None, Some(jumped)), Some(jumped));
-        assert_eq!(boot_time_from(Some(0), Some(jumped)), Some(jumped));
-        assert_eq!(boot_time_from(None, None), None);
-        // A restart file written one hour after the boot still counts after a jump forward of three
-        // hours (the old way read it as written before the boot) and after a jump back of a day, and
-        // a boot after the file's write makes it stale.
+    fn a_restart_file_counts_by_the_boot_counter_and_not_by_the_clock() {
         let folder = tempfile::tempdir().unwrap();
         let path = folder.path().join("restart-pending-client.json");
-        std::fs::write(&path, r#"{"version":"0.10.3","time":"t"}"#).unwrap();
-        let written = std::fs::metadata(&path).unwrap().modified().unwrap();
-        let boot = written - Duration::from_secs(3600);
+        let write = |text: &str| {
+            std::fs::write(&path, text).unwrap();
+            std::fs::metadata(&path).unwrap().modified().unwrap()
+        };
+        let hours = |count: u64| Duration::from_secs(count * 3600);
+        let version = Some("0.10.3".to_owned());
+        let boot = |id, time| Boot { id, time };
+
+        let written = write(r#"{"version":"0.10.3","boot":41,"time":"t"}"#);
+        // The same boot, and a clock that now says Windows started after the write (it jumped forward
+        // by hours, or was set back before the write): the counter decides, the file counts.
         assert_eq!(
-            restart_marker(&path, boot_time_from(Some(filetime_of(boot)), None)),
-            Some("0.10.3".into())
+            restart_marker(&path, boot(Some(41), Some(written + hours(3)))),
+            version
         );
         assert_eq!(
-            restart_marker(
-                &path,
-                boot_time_from(Some(filetime_of(written + Duration::from_secs(60))), None)
-            ),
+            restart_marker(&path, boot(Some(41), Some(written - hours(3)))),
+            version
+        );
+        // Another boot, with a clock that makes the file look newer than the boot: it is stale.
+        assert_eq!(
+            restart_marker(&path, boot(Some(42), Some(written - hours(3)))),
+            None
+        );
+        assert_eq!(restart_marker(&path, boot(Some(42), None)), None);
+
+        // No counter in the file: the time rule, as before.
+        let written = write(r#"{"version":"0.10.3","time":"t"}"#);
+        assert_eq!(
+            restart_marker(&path, boot(Some(42), Some(written - hours(1)))),
+            version
+        );
+        assert_eq!(
+            restart_marker(&path, boot(Some(42), Some(written + hours(1)))),
             None,
             "Windows started after the file was written"
         );
+        // A counter in the file, none from Windows now: the time rule too, and with no time the file counts.
+        let written = write(r#"{"version":"0.10.3","boot":41,"time":"t"}"#);
+        assert_eq!(
+            restart_marker(&path, Boot::at(Some(written - hours(1)))),
+            version
+        );
+        assert_eq!(
+            restart_marker(&path, Boot::at(Some(written + hours(1)))),
+            None
+        );
+        assert_eq!(restart_marker(&path, Boot::default()), version);
+        // A counter that is no number gives no boot: it is read as none.
+        write(r#"{"version":"0.10.3","boot":"x"}"#);
+        assert_eq!(restart_marker(&path, boot(Some(41), None)), version);
+        // The registry place is the one that the script reads, and off Windows nothing is known.
+        assert!(BOOT_ID_KEY.ends_with(r"Memory Management\PrefetchParameters"));
+        if !cfg!(windows) {
+            assert_eq!(system_boot(), Boot::default());
+        }
     }
 
-    /// A time as a FILETIME, for a test.
-    fn filetime_of(time: SystemTime) -> u64 {
-        let since = time.duration_since(SystemTime::UNIX_EPOCH).unwrap();
-        FILETIME_UNIX_EPOCH + (since.as_nanos() / 100) as u64
+    /// The kind of the install decides how long the app waits, not a file or a variable: the MSI update
+    /// and the install for the whole computer are long installs (waited for 30 minutes, then left
+    /// running), also when the app has no outcome file, and the zip update is a command like any other
+    /// (stopped after ten minutes, as it was).
+    #[test]
+    fn only_an_msi_install_is_a_long_wait() {
+        let exe = r"C:\Users\fictional\open-pact\open-pact.exe";
+        let outcome = Path::new(r"C:\Users\fictional\open-pact\update-outcome-client.1-2.json");
+        for outcome in [Some(outcome), None] {
+            let msi = windows_update(exe, "0.10.3", WindowsInstall::Msi, outcome);
+            assert!(msi.long_wait && !msi.detached);
+            let zip = windows_update(exe, "0.10.3", WindowsInstall::Zip, outcome);
+            assert!(!zip.long_wait && !zip.detached);
+            let machine = machine_msi_invocation_at("0.10.3", outcome);
+            assert!(machine.long_wait);
+            assert!(is_machine_install(&machine.env));
+            assert!(!is_machine_install(&msi.env));
+        }
+        assert!(!shell_invocation(Platform::Windows, "scoop update").long_wait);
+        assert!(INSTALL_WAIT > COMMAND_WAIT);
     }
 
     #[test]
@@ -2426,17 +2571,17 @@ mod tests {
         let quiet = RebootSignals::default();
         let at = |booted| restart_pending_at(Some(&path), booted, quiet, "0.10.0");
         for _ in 0..3 {
-            assert_eq!(at(Some(before)), Some("0.10.3".to_owned()));
+            assert_eq!(at(Boot::at(Some(before))), Some("0.10.3".to_owned()));
             assert!(path.exists(), "no read removes a restart that counts");
         }
         // With no boot time the restart counts.
-        assert_eq!(at(None), Some("0.10.3".to_owned()));
+        assert_eq!(at(Boot::default()), Some("0.10.3".to_owned()));
         assert!(path.exists());
         // A boot after the write: the file is stale and says nothing, and no reader deletes it
         // (verify9 A-P2-3): the script replaces it at the next 3010.
-        assert_eq!(at(Some(after)), None);
+        assert_eq!(at(Boot::at(Some(after))), None);
         assert!(path.exists(), "a stale marker is ignored, never deleted");
-        assert_eq!(at(Some(after)), None);
+        assert_eq!(at(Boot::at(Some(after))), None);
         // The banner state comes from this file alone, whatever version runs, with no outcome file.
         let none = |_: ProcessId| false;
         for current in ["0.10.0", "0.10.3"] {
@@ -2446,7 +2591,7 @@ mod tests {
                     Some(&path),
                     App::Client,
                     current,
-                    Some(before),
+                    Boot::at(Some(before)),
                     &none
                 ),
                 UpdateState::RestartWindows("0.10.3".into())
@@ -2467,7 +2612,7 @@ mod tests {
                 Some(&path),
                 App::Client,
                 "0.10.0",
-                None,
+                Boot::default(),
                 &none
             ),
             UpdateState::None
@@ -2501,7 +2646,7 @@ mod tests {
         for windows in signals {
             assert!(windows.any());
             assert_eq!(
-                restart_pending_at(Some(&missing), None, windows, "0.10.3"),
+                restart_pending_at(Some(&missing), Boot::default(), windows, "0.10.3"),
                 Some("0.10.3".to_owned()),
                 "{windows:?}"
             );
@@ -2511,7 +2656,7 @@ mod tests {
                     Some(&missing),
                     App::Client,
                     "0.10.3",
-                    None,
+                    Boot::default(),
                     &none
                 ),
                 UpdateState::None,
@@ -2520,12 +2665,17 @@ mod tests {
         }
         assert!(!RebootSignals::default().any());
         assert_eq!(
-            restart_pending_at(Some(&missing), None, RebootSignals::default(), "0.10.3"),
+            restart_pending_at(
+                Some(&missing),
+                Boot::default(),
+                RebootSignals::default(),
+                "0.10.3"
+            ),
             None
         );
         // With no folder for the marker the signals of Windows still count.
         assert_eq!(
-            restart_pending_at(None, None, signals[0], "0.10.3"),
+            restart_pending_at(None, Boot::default(), signals[0], "0.10.3"),
             Some("0.10.3".to_owned())
         );
         // A stale marker with no signal says nothing; with a signal, the signal says it.
@@ -2534,14 +2684,14 @@ mod tests {
         assert_eq!(
             restart_pending_at(
                 Some(&missing),
-                Some(future),
+                Boot::at(Some(future)),
                 RebootSignals::default(),
                 "0.10.3"
             ),
             None
         );
         assert_eq!(
-            restart_pending_at(Some(&missing), Some(future), signals[1], "0.10.3"),
+            restart_pending_at(Some(&missing), Boot::at(Some(future)), signals[1], "0.10.3"),
             Some("0.10.3".to_owned())
         );
         assert!(missing.exists());
@@ -2561,7 +2711,7 @@ mod tests {
             Some(&restart),
             App::Client,
             "0.10.0",
-            None,
+            Boot::default(),
             &|_| false,
         );
         assert_eq!(state, UpdateState::RestartWindows("0.10.3".into()));
@@ -2666,16 +2816,21 @@ mod tests {
         assert!(script.contains("Join-Path (Split-Path -Parent $exe) 'manifest.json'"));
         assert!(script.contains("Start-Process -FilePath $exe"));
         // With `no_junction` there is no `current` folder: the script falls back to the folder of
-        // the wanted version for the manifest and for the start, before it reads the manifest.
+        // the wanted version for the manifest and for the start, before it reads the manifest. When
+        // Scoop kept the old version, that folder is missing too: the folder of the version that ran
+        // before is the next one, so the old-version check below it is reached (the package is not
+        // published yet) and the app opens again.
         let fallback = script
             .find("if (-not (Test-Path -LiteralPath $exe))")
             .expect(&script);
-        assert!(
-            script[fallback..].contains(
-                "$exe = Join-Path (Join-Path (Split-Path -Parent (Split-Path -Parent $exe)) $want) (Split-Path -Leaf $exe)"
-            ),
-            "{script}"
-        );
+        let wanted = script
+            .find("$exe = Join-Path (Join-Path $apps $want) $leaf")
+            .expect(&script);
+        let before = script
+            .find("if (-not (Test-Path -LiteralPath $exe)) { $exe = Join-Path (Join-Path $apps $was) $leaf }")
+            .expect(&script);
+        assert!(fallback < wanted && wanted < before, "{script}");
+        assert!(script.contains("$apps = Split-Path -Parent (Split-Path -Parent $exe)"));
         assert!(fallback < script.find("$manifest = ").unwrap(), "{script}");
         assert!(fallback > script.find("scoop update").unwrap(), "{script}");
     }
@@ -3454,7 +3609,7 @@ mod tests {
                 Some(&restart),
                 App::Client,
                 "0.10.0",
-                None,
+                Boot::default(),
                 &|_| false,
             ))
         };
@@ -3611,7 +3766,7 @@ mod tests {
             Some(&dir.join("restart-pending-client.json")),
             App::Client,
             "0.10.0",
-            None,
+            Boot::default(),
             &|who| who.pid == 901,
         );
         assert_eq!(
@@ -3662,6 +3817,7 @@ mod tests {
                 outcome.to_string_lossy().into_owned(),
             )],
             detached: false,
+            long_wait: true,
         }
     }
 
@@ -3730,7 +3886,14 @@ mod tests {
         );
         let tick = |state: UpdateState| {
             state
-                .after_poll_at(dir, Some(&restart), App::Client, "0.10.0", None, &|_| false)
+                .after_poll_at(
+                    dir,
+                    Some(&restart),
+                    App::Client,
+                    "0.10.0",
+                    Boot::default(),
+                    &|_| false,
+                )
                 .0
         };
         let mut seen = tick(state.clone());
@@ -3745,13 +3908,24 @@ mod tests {
         assert_eq!(seen, UpdateState::Done("0.10.3".into()));
         assert!(!mine.exists(), "the outcome was read once");
         assert!(theirs.exists(), "the file of another window is not read");
-        // A command with no outcome file is stopped at its wait.
-        let plain = Invocation {
+        // A command that is no long install is stopped at its wait, whether or not it names an outcome
+        // file (the zip update does): the kind of the call decides, not the variable.
+        for env in [Vec::new(), script_call("", &mine).env] {
+            let plain = Invocation {
+                env,
+                long_wait: false,
+                ..script_call("sleep 5", &mine)
+            };
+            let error = run_waiting(&Runner::default(), &plain, wait, wait).unwrap_err();
+            assert!(error.contains("did not finish within"), "{error}");
+        }
+        // A long install with no outcome file (no folder for it) is kept running, not stopped.
+        let no_file = Invocation {
             env: Vec::new(),
-            ..script_call("sleep 5", &mine)
+            ..script_call("sleep 1", &mine)
         };
-        let error = run_waiting(&Runner::default(), &plain, wait, wait).unwrap_err();
-        assert!(error.contains("did not finish within"), "{error}");
+        let finished = run_waiting(&Runner::default(), &no_file, wait, wait).unwrap();
+        assert!(finished.still_running);
     }
 
     /// The state of a script that still ran takes the outcome of its own file, and a restart of
@@ -3765,9 +3939,14 @@ mod tests {
         let mine = dir.join(App::Client.outcome_file(ProcessId::this()));
         let state = UpdateState::StillRunning("0.10.3".into());
         let tick = || {
-            state
-                .clone()
-                .after_poll_at(dir, Some(&restart), App::Client, "0.10.0", None, &|_| false)
+            state.clone().after_poll_at(
+                dir,
+                Some(&restart),
+                App::Client,
+                "0.10.0",
+                Boot::default(),
+                &|_| false,
+            )
         };
         let theirs = orphan(dir, "update-outcome-client.7002-7.json", FAILED_OUTCOME);
         assert_eq!(tick(), (state.clone(), None));
@@ -3795,17 +3974,121 @@ mod tests {
             (state.clone(), None)
         );
         assert_eq!(
-            state.after_outcome(UpdateState::RestartWindows("0.10.3".into())),
+            state
+                .clone()
+                .after_outcome(UpdateState::RestartWindows("0.10.3".into())),
             (UpdateState::RestartWindows("0.10.3".into()), None)
         );
-        // The install for the whole computer needs a result now: the cause is worded, no failure text.
-        for words in [&EN, &CS] {
-            assert_eq!(
-                crate::words::library_text(words, CAUSE_STILL_RUNNING),
-                words.update.still_running_cause
-            );
+        // The file of the script that this very app started is read although its writer lives: this
+        // process is the writer, and the poll waits for exactly that file. The install for the whole
+        // computer leaves no banner when it worked.
+        let alive = |state: UpdateState| {
+            state.after_poll_at(
+                dir,
+                Some(&restart),
+                App::Client,
+                "0.10.0",
+                Boot::default(),
+                &|_| true,
+            )
+        };
+        std::fs::remove_file(&restart).unwrap();
+        std::fs::write(
+            &mine,
+            r#"{"outcome":"updated","version":"0.10.3","kind":"msi-machine"}"#,
+        )
+        .unwrap();
+        assert_eq!(alive(state.clone()), (UpdateState::None, None));
+        std::fs::write(
+            &mine,
+            r#"{"outcome":"failed","version":"0.10.3","kind":"msi-machine","error":"No"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            alive(state),
+            (UpdateState::Failed("0.10.3".into(), "No".into()), None)
+        );
+    }
+
+    /// The tick of the poll for a state that still runs, until its script has ended it (the exit
+    /// code arrives from the thread that reaps the process).
+    fn poll_until_ended(dir: &Path, state: &UpdateState) -> UpdateState {
+        let tick = || {
+            state
+                .clone()
+                .after_poll_at(dir, None, App::Client, "0.10.0", Boot::default(), &|_| true)
+                .0
+        };
+        for _ in 0..100 {
+            let seen = tick();
+            if seen != *state {
+                return seen;
+            }
+            std::thread::sleep(Duration::from_millis(100));
         }
-        assert_ne!(EN.update.still_running_cause, CS.update.still_running_cause);
+        state.clone()
+    }
+
+    /// A script that outlives the wait ends the state by its exit code, as it did before the limit:
+    /// 3010 is a restart of Windows, 4002 a result that could not be recorded, any other code a
+    /// failure, and 0 an install that is in place. The install for the whole computer leaves no banner
+    /// when it worked. A shell cannot end with 3010 or 4002 off Windows, so those two codes are handed
+    /// over as the runner hands them over; the others run for real, through the callback of the runner.
+    #[test]
+    fn a_script_that_ends_after_the_wait_ends_the_state_by_its_exit_code() {
+        let wait = Duration::from_millis(200);
+        let version = || "0.10.3".to_owned();
+        for (code, machine, expected) in [
+            (0, false, UpdateState::Done(version())),
+            (0, true, UpdateState::None),
+            (EXIT_RESTART, false, UpdateState::RestartWindows(version())),
+            (EXIT_RESTART, true, UpdateState::RestartWindows(version())),
+            (
+                EXIT_NOT_RECORDED,
+                false,
+                UpdateState::Failed(version(), CAUSE_NOT_RECORDED.into()),
+            ),
+        ] {
+            let folder = tempfile::tempdir().unwrap();
+            let dir = folder.path();
+            let mine = dir.join(App::Client.outcome_file(ProcessId::this()));
+            let state = if code == 0 {
+                let mut call = script_call("sleep 1; exit 0", &mine);
+                if machine {
+                    call.env
+                        .push((INSTALL_KIND_ENV.to_owned(), "msi-machine".to_owned()));
+                }
+                let finished = run_waiting(&Runner::default(), &call, wait, wait).unwrap();
+                assert!(finished.still_running);
+                finished.state(version())
+            } else {
+                remember_late_end(
+                    Some(mine.clone()),
+                    LateEnd {
+                        log: crate::CommandLog {
+                            exit: Some(code),
+                            end: crate::End::Ended,
+                            ..Default::default()
+                        },
+                        machine,
+                    },
+                );
+                UpdateState::StillRunning(version())
+            };
+            assert_eq!(poll_until_ended(dir, &state), expected, "{code} {machine}");
+        }
+        // Any other code is a failure with the cause that the command gives.
+        let folder = tempfile::tempdir().unwrap();
+        let mine = folder
+            .path()
+            .join(App::Client.outcome_file(ProcessId::this()));
+        let call = script_call("sleep 1; exit 1", &mine);
+        let finished = run_waiting(&Runner::default(), &call, wait, wait).unwrap();
+        let state = finished.state(version());
+        assert!(matches!(
+            poll_until_ended(folder.path(), &state),
+            UpdateState::Failed(found, _) if found == "0.10.3"
+        ));
     }
 
     /// The exit code 3010 is a restart of Windows even when no file could be written (S2), and the
@@ -3864,7 +4147,14 @@ mod tests {
         let restart = dir.join("restart-pending-client.json");
         let tick = |state: UpdateState| {
             state
-                .after_poll_at(dir, Some(&restart), App::Client, "0.10.0", None, &|_| false)
+                .after_poll_at(
+                    dir,
+                    Some(&restart),
+                    App::Client,
+                    "0.10.0",
+                    Boot::default(),
+                    &|_| false,
+                )
                 .0
         };
         let offer = UpdateState::Available("0.10.3".into());
@@ -3991,19 +4281,30 @@ mod tests {
         };
         // The step for the SYSTEM task still sees it.
         assert_eq!(
-            restart_pending_at(None, None, windows_update, "0.10.3"),
+            restart_pending_at(None, Boot::default(), windows_update, "0.10.3"),
             Some("0.10.3".to_owned())
         );
         // The state of the app does not: an offer stays on offer, and the update may start.
-        let state = pending_state_at(folder.path(), None, App::Client, "0.10.3", None, &none);
+        let state = pending_state_at(
+            folder.path(),
+            None,
+            App::Client,
+            "0.10.3",
+            Boot::default(),
+            &none,
+        );
         assert_eq!(state, UpdateState::None);
         let offer = state.after_check_as(Some("0.10.4".into()), false);
         assert_eq!(offer, UpdateState::Available("0.10.4".into()));
         assert_eq!(offer.startable(), Some("0.10.4"));
-        let (after, unseen) =
-            offer
-                .clone()
-                .after_poll_at(folder.path(), None, App::Client, "0.10.3", None, &none);
+        let (after, unseen) = offer.clone().after_poll_at(
+            folder.path(),
+            None,
+            App::Client,
+            "0.10.3",
+            Boot::default(),
+            &none,
+        );
         assert_eq!((after, unseen), (offer, None));
     }
 

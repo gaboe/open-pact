@@ -148,6 +148,7 @@ pub fn removal(copy: &OtherCopy, platform: Platform) -> Option<Removal> {
                     args: vec!["uninstall".into(), PACKAGE.into()],
                     env: Vec::new(),
                     detached: false,
+                    long_wait: false,
                 },
             }
         }

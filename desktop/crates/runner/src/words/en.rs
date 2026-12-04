@@ -182,7 +182,6 @@ pub const WORDS: Words = Words {
         not_recorded: "the result could not be recorded",
         uac_cancelled_task: "the administrator confirmation was cancelled, so the task for the whole computer was not set up",
         not_published: "Scoop kept the old version, probably because the package is not published yet. Try again later",
-        still_running_cause: "the installer is still running, so the result is not known yet. Check again in a few minutes",
     },
     link: LinkWords {
         not_join: "This link is not an open-pact invitation.",

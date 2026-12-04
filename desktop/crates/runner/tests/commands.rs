@@ -1668,6 +1668,46 @@ fn a_kept_command_is_left_running_at_the_deadline() {
     assert!(finished, "the command was stopped at the deadline");
 }
 
+/// A kept command goes on writing after the call returned, and the runner reads and drops that
+/// output: no write of the command meets a closed pipe. Its late exit code reaches the runner's
+/// callback, so the one that keeps it can end what it showed as running.
+#[test]
+#[cfg(unix)]
+fn a_kept_command_writes_on_and_its_late_exit_is_reported() {
+    let temp = tempfile::tempdir().unwrap();
+    let done = temp.path().join("done");
+    let script = format!(
+        "set -e; sleep 1; printf 'first\\n'; sleep 1; printf 'second\\n'; echo finished > '{}'; exit 7",
+        done.display()
+    );
+    let ended = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let seen = ended.clone();
+    let runner = Runner::default()
+        .with_timeout(std::time::Duration::from_millis(300))
+        .keeping_running()
+        .reporting_late_end(move |log| {
+            *seen.lock().unwrap() = Some((log.exit, log.end));
+        });
+    let log = runner
+        .stream_any(
+            std::path::Path::new("/bin/sh"),
+            &runner::args(&["-c", &script]),
+            |_| {},
+        )
+        .unwrap();
+    assert_eq!(log.end, runner::End::Running);
+    let mut late = None;
+    for _ in 0..100 {
+        late = *ended.lock().unwrap();
+        if late.is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    assert!(done.exists(), "a write after the deadline failed");
+    assert_eq!(late, Some((Some(7), runner::End::Ended)));
+}
+
 /// A command that ends before the deadline is the same with a kept runner: its exit code is there.
 #[test]
 #[cfg(unix)]

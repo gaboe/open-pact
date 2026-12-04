@@ -227,6 +227,9 @@ impl CommandLog {
     }
 }
 
+/// A callback for the end of a command that outlived its deadline, with its log as it ends.
+type LateEnd = Arc<dyn Fn(&CommandLog) + Send + Sync>;
+
 #[derive(Clone, Default)]
 pub struct Runner {
     log: Arc<Mutex<Vec<CommandLog>>>,
@@ -237,6 +240,9 @@ pub struct Runner {
     /// A command that is still running at the deadline is left running, not stopped: the call
     /// returns its log with [`End::Running`], and the command's own record says how it ended later.
     keep_running: bool,
+    /// What runs when a command that was left running at the deadline ends later (see
+    /// [`Runner::reporting_late_end`]).
+    late_end: Option<LateEnd>,
     /// The arguments that the log records in place of the real ones, for a command whose
     /// arguments hold a secret. The process still gets the real arguments.
     shown_args: Option<Vec<String>>,
@@ -309,12 +315,8 @@ impl Runner {
     /// A runner that shares this one's log and stops each command after `timeout`.
     pub fn with_timeout(&self, timeout: Duration) -> Self {
         Self {
-            log: self.log.clone(),
             timeout: Some(timeout),
-            env: self.env.clone(),
-            clean_env: self.clean_env,
-            keep_running: self.keep_running,
-            shown_args: self.shown_args.clone(),
+            ..self.clone()
         }
     }
 
@@ -328,28 +330,30 @@ impl Runner {
         }
     }
 
+    /// A runner of a kept command (see [`Self::keeping_running`]) that calls `on_end` when a command
+    /// that was left running at the deadline ends later, with its log: the exit code is in it. The call
+    /// runs on the thread that reaps the command. It does not run for a command that ended in time.
+    pub fn reporting_late_end(&self, on_end: impl Fn(&CommandLog) + Send + Sync + 'static) -> Self {
+        Self {
+            late_end: Some(Arc::new(on_end)),
+            ..self.clone()
+        }
+    }
+
     /// A runner that shares this one's log and records `shown` as the arguments of each command,
     /// in place of the real ones.
     pub fn with_shown_args(&self, shown: Vec<String>) -> Self {
         Self {
-            log: self.log.clone(),
-            timeout: self.timeout,
-            env: self.env.clone(),
-            clean_env: self.clean_env,
-            keep_running: self.keep_running,
             shown_args: Some(shown),
+            ..self.clone()
         }
     }
 
     /// A runner that shares this one's log and adds `env` to each command.
     pub fn with_env(&self, env: &[(String, String)]) -> Self {
         Self {
-            log: self.log.clone(),
-            timeout: self.timeout,
             env: self.env.iter().chain(env.iter()).cloned().collect(),
-            clean_env: self.clean_env,
-            keep_running: self.keep_running,
-            shown_args: self.shown_args.clone(),
+            ..self.clone()
         }
     }
 
@@ -358,12 +362,9 @@ impl Runner {
     /// not read what a user can put in the environment of the app.
     pub fn with_clean_env(&self, env: &[(String, String)]) -> Self {
         Self {
-            log: self.log.clone(),
-            timeout: self.timeout,
             env: env.to_vec(),
             clean_env: true,
-            keep_running: self.keep_running,
-            shown_args: self.shown_args.clone(),
+            ..self.clone()
         }
     }
 
@@ -546,6 +547,9 @@ impl Runner {
                 })
             };
             let (rows, incoming) = channel::<std::io::Result<Vec<u8>>>();
+            // A kept command goes on after the call returns and still writes: its output is read and
+            // dropped, so a write of the command never meets a closed pipe and fails.
+            let keep_reading = self.keep_running;
             std::thread::spawn(move || {
                 let mut stdout = BufReader::new(stdout);
                 loop {
@@ -558,7 +562,7 @@ impl Runner {
                             return;
                         }
                     };
-                    if sent.is_err() {
+                    if sent.is_err() && !keep_reading {
                         return;
                     }
                 }
@@ -651,9 +655,16 @@ impl Runner {
             // has so far and leave it behind.
             entry.stderr = errors.lock().unwrap_or_else(|e| e.into_inner()).freeze();
             if left_running {
+                let late_end = self.late_end.clone();
+                let mut ended = entry.clone();
                 std::thread::spawn(move || {
                     let mut child = child;
-                    let _ = child.wait();
+                    let status = child.wait();
+                    if let Some(late_end) = late_end {
+                        ended.exit = status.ok().and_then(|status| status.code());
+                        ended.end = End::Ended;
+                        late_end(&ended);
+                    }
                 });
                 return Ok(());
             }

@@ -34,10 +34,12 @@
 # script, so the result belongs to that app alone: it reads the file when the script ends, and any
 # window of the app takes it after that process is gone.
 # When msiexec ends with 3010 (Windows has to restart), the script writes the file that
-# $env:OPEN_PACT_RESTART_PENDING names ({"version": "...", "time": "..."}); an app of v0.10.2 or older
+# $env:OPEN_PACT_RESTART_PENDING names ({"version": "...", "time": "...", "boot": N}); an app of v0.10.2 or older
 # (it names only its folder) gets the same file for both apps in %LOCALAPPDATA%\open-pact and the exit
 # code too, so its restart is not lost. That file is a state: the
-# app counts it until Windows has started again, and no reader removes it before. The script also
+# app counts it until Windows has started again, and no reader removes it before. "boot" is the boot
+# counter of Windows (BootId, see Get-BootId): the app compares it for equality, so no change of the
+# clock hides a restart that is due or keeps one that Windows has done. The script also
 # ends with the exit code 3010, so the app knows the restart is due even when that file could not be
 # written.
 # Every file is written whole to a temp file in the same folder and then put in place: [IO.File]::Replace
@@ -176,6 +178,16 @@ function Write-Outcome($outcome, $text) {
   $json = ConvertTo-Json -Compress @{ outcome = $outcome; version = $outcomeVersion; error = [string]$text; kind = $kind; cause = $cause }
   return (Write-Atomic $env:OPEN_PACT_UPDATE_OUTCOME $json)
 }
+# The boot counter of Windows: BootId of the prefetcher, a number that rises by one at each boot. The
+# app reads the same value. $null when Windows does not give it (the app then compares times).
+function Get-BootId {
+  try {
+    $key = 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management\PrefetchParameters'
+    $value = (Get-ItemProperty -LiteralPath $key -Name BootId -ErrorAction Stop).BootId
+    if ($null -ne $value) { return ([int64]$value -band 4294967295) }
+  } catch {}
+  return $null
+}
 # A restart of Windows is due: the state that the app counts until Windows has started again.
 # The app names the file in $env:OPEN_PACT_RESTART_PENDING. An app that is older than the variable names
 # none: its restart goes to the files that the new app reads for each of the two apps.
@@ -188,7 +200,10 @@ function Write-RestartPending {
     $paths = @((Join-Path $data 'restart-pending-client.json'), (Join-Path $data 'restart-pending-admin.json'))
   }
   if (-not $paths) { return $true }
-  $json = ConvertTo-Json -Compress @{ version = $outcomeVersion; time = [DateTime]::UtcNow.ToString('o') }
+  $record = @{ version = $outcomeVersion; time = [DateTime]::UtcNow.ToString('o') }
+  $boot = Get-BootId
+  if ($null -ne $boot) { $record['boot'] = $boot }
+  $json = ConvertTo-Json -Compress $record
   $written = $true
   foreach ($path in $paths) { if (-not (Write-Atomic $path $json)) { $written = $false } }
   return $written

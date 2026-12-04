@@ -977,6 +977,22 @@ class InstallDesktopScriptTest(unittest.TestCase):
                 self.check_the_legacy_app_gets_exit_zero(defect)
         self.assertLess(self.SCRIPT.index("$legacyMsiApp = "), self.SCRIPT.index("function Write-RestartPending"))
 
+    def test_the_restart_file_records_the_boot_counter_that_the_app_reads(self):
+        # The app compares the boot counter for equality, so the script writes it in the restart file
+        # from the registry value that the app reads (BootId of the prefetcher), and only when it is
+        # there: a file without it is read by the time of its write.
+        start = self.SCRIPT.index("function Write-RestartPending")
+        body = self.SCRIPT[start : self.SCRIPT.index("$exitCode = 0", start)]
+        self.assertIn("$boot = Get-BootId", body)
+        self.assertIn("if ($null -ne $boot) { $record['boot'] = $boot }", body)
+        getter = self.SCRIPT[self.SCRIPT.index("function Get-BootId") : start]
+        path = r"SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management\PrefetchParameters"
+        self.assertIn(path, getter)
+        self.assertIn("-Name BootId", getter)
+        self.assertIn("catch {}", getter)
+        runner = (HERE.parent.parent / "desktop" / "crates" / "runner" / "src" / "update.rs").read_text()
+        self.assertIn(path, runner)
+
     def test_a_late_older_install_never_deletes_the_source_of_a_newer_one(self):
         branch = self.msi_branch()
         # The time of an install is the last write of its log, else the creation of the folder.
