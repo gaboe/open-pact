@@ -73,14 +73,14 @@ jobs:
         if: matrix.target == 'x86_64-pc-windows-msvc'
         shell: bash
         run: cp "target/${{ matrix.target }}/release/open-pact-client-job.exe" open-pact-client-job-x86_64-pc-windows-msvc.exe
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: matrix.target != 'x86_64-pc-windows-msvc'
         with:
           name: ${{ matrix.artifact }}
           path: ${{ matrix.binary }}
           if-no-files-found: error
           retention-days: 1
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: matrix.target == 'x86_64-pc-windows-msvc'
         with:
           name: ${{ matrix.artifact }}
@@ -115,7 +115,7 @@ jobs:
               "target/aarch64-apple-darwin/release/$binary" \
               "target/x86_64-apple-darwin/release/$binary"
           done
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: client-*-apple-darwin
           merge-multiple: true
@@ -137,7 +137,7 @@ jobs:
           ditto -c -k --norsrc dist "$GITHUB_WORKSPACE/out/macos-apps.zip"
       # The name must not start with desktop-: the package job downloads desktop-* into the release,
       # and these apps are not the release files. The macos-package job makes those.
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: macos-apps
           path: out/macos-apps.zip
@@ -157,7 +157,7 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: macos-apps
           path: ${{ runner.temp }}/in
@@ -173,7 +173,7 @@ jobs:
         run: |
           ditto -x -k "$RUNNER_TEMP/in/macos-apps.zip" "$RUNNER_TEMP/apps"
           sh desktop/scripts/sign-macos.sh "$RUNNER_TEMP/apps" "${TAG#v}" "$GITHUB_WORKSPACE/out"
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: desktop-macos
           path: out/*
@@ -198,7 +198,7 @@ jobs:
         env:
           OPEN_PACT_REPOSITORY: ${{ github.repository }}
         run: cargo build --release --locked --workspace
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: windows-client-unsigned
           path: ${{ github.workspace }}/cli
@@ -209,7 +209,7 @@ jobs:
           cp "$GITHUB_WORKSPACE/cli/open-pact-client-x86_64-pc-windows-msvc.exe" stage/open-pact-client.exe
           cp "$GITHUB_WORKSPACE/cli/open-pact-client-job-x86_64-pc-windows-msvc.exe" stage/open-pact-client-job.exe
       # The msi job zips them after the optional Authenticode job, so the zip holds the signed files.
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: windows-exes
           path: desktop/stage/*
@@ -243,12 +243,12 @@ jobs:
       - uses: actions/setup-dotnet@2016bd2012dba4e32de620c46fe006a3ac9f0602 # v5.0.1
         with:
           dotnet-version: 8.0.x
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         if: ${{ vars.ARTIFACT_SIGNING_ACCOUNT != '' }}
         with:
           name: windows-exes-signed
           path: ${{ runner.temp }}/exes
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         if: ${{ vars.ARTIFACT_SIGNING_ACCOUNT == '' }}
         with:
           name: windows-exes
@@ -274,7 +274,7 @@ jobs:
           python scripts/packaging/check-windows-imports.py $job --subsystem gui
           if ($LASTEXITCODE -ne 0) { throw 'open-pact-client-job.exe is not a GUI program, or it imports the Visual C++ runtime.' }
           ./scripts/packaging/build-msi.ps1 -Exe $exe -Job $job -App $app -Version $wanted -Out $out
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: client-msi
           path: msi/open-pact-client-x86_64-pc-windows-msvc.msi
@@ -292,13 +292,13 @@ jobs:
           Compress-Archive -Path (Join-Path $exes '*') -DestinationPath (Join-Path $out "open-pact-desktop-$($env:TAG.Substring(1))-windows-x64.zip")
           Copy-Item (Join-Path $exes 'open-pact-client.exe') (Join-Path $client 'open-pact-client-x86_64-pc-windows-msvc.exe')
           Copy-Item (Join-Path $exes 'open-pact-client-job.exe') (Join-Path $client 'open-pact-client-job-x86_64-pc-windows-msvc.exe')
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: desktop-windows
           path: out/*
           if-no-files-found: error
           retention-days: 1
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: client-x86_64-pc-windows-msvc
           path: client/*
@@ -327,30 +327,30 @@ jobs:
       - uses: actions/checkout@v6
       # client-msi and client-msi-signed both exist when signing runs, so the package never
       # downloads the client-* pattern. Each MSI name is downloaded alone.
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: client-*-apple-darwin
           merge-multiple: true
           path: dist
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: client-x86_64-unknown-linux-musl
           path: dist
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: client-x86_64-pc-windows-msvc
           path: dist
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         if: ${{ vars.ARTIFACT_SIGNING_ACCOUNT != '' }}
         with:
           name: client-msi-signed
           path: dist
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         if: ${{ vars.ARTIFACT_SIGNING_ACCOUNT == '' }}
         with:
           name: client-msi
           path: dist
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: desktop-*
           merge-multiple: true
@@ -384,7 +384,7 @@ jobs:
             fi
           done
           sha256sum open-pact-client* open-pact-desktop-*.zip open-pact-desktop-*.pkg NOTICE > SHA256SUMS
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-dist
           path: dist
@@ -404,7 +404,7 @@ jobs:
     permissions:
       id-token: write
     steps:
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: release-dist
           path: dist
@@ -421,7 +421,7 @@ jobs:
             name="${name#\*}"
             cosign sign-blob --yes --bundle "$name.sigstore.json" "$name"
           done < SHA256SUMS
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-signatures
           path: dist/*.sigstore.json
@@ -439,11 +439,11 @@ jobs:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: release-dist
           path: dist
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: release-signatures
           path: dist

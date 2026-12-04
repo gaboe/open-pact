@@ -175,14 +175,14 @@ jobs:
               $global:LASTEXITCODE = 0
           } elseif ($code -ne 0) { throw "winget validate exits with $code." }
       - name: Upload the fixtures
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: machine-package-fixtures
           path: ${{ runner.temp }}/machine-package/fixtures
           if-no-files-found: error
       - name: Upload the logs
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: machine-package-logs
           path: ${{ runner.temp }}/machine-package/logs
