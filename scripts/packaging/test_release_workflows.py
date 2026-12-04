@@ -665,5 +665,66 @@ class VerifyClientReleaseTest(unittest.TestCase):
             self.assertNotEqual(result.returncode, 0, missing)
 
 
+RELEASE_NOTES = HERE / "release-notes.py"
+
+
+def release_notes(tag: str, repo: str = "owner/repo") -> subprocess.CompletedProcess[str]:
+    return subprocess.run([sys.executable, str(RELEASE_NOTES), tag, repo], capture_output=True, text=True)
+
+
+class ReleaseNotesTest(unittest.TestCase):
+    def test_the_table_links_the_six_installers_under_their_uploaded_names(self):
+        result = release_notes("v1.2.3")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        base = "https://github.com/owner/repo/releases/download/v1.2.3/"
+        urls = [
+            base + "open-pact-desktop-1.2.3-macos.pkg",
+            base + "open-pact-desktop-admin-1.2.3-macos.pkg",
+            base + "open-pact-client-x86_64-pc-windows-msvc.msi",
+            base + "open-pact-desktop-1.2.3-windows-x64.zip",
+            base + "open-pact-client_1.2.3_amd64.deb",
+            base + "open-pact-client-1.2.3-1.x86_64.rpm",
+        ]
+        for url in urls:
+            self.assertIn(f"]({url})", result.stdout)
+        workflow = (WORKFLOWS / "client-release.yml").read_text()
+        for name in (
+            "open-pact-desktop-$version-macos.pkg",
+            "open-pact-desktop-admin-$version-macos.pkg",
+            "open-pact-client-x86_64-pc-windows-msvc.msi",
+            "-windows-x64.zip",
+        ):
+            self.assertIn(name, workflow)
+        verify = (ROOT / "scripts" / "verify-client-release.sh").read_text()
+        for pattern in ("open-pact-client_*.deb", "open-pact-client-*.rpm"):
+            self.assertIn(pattern, verify)
+
+    def test_a_release_candidate_says_so_and_a_release_does_not(self):
+        self.assertIn("This is a release candidate for testing.", release_notes("v1.2.3-rc.1").stdout)
+        self.assertNotIn("release candidate", release_notes("v1.2.3").stdout)
+
+    def test_a_bad_tag_or_repository_exits_2_with_a_message(self):
+        for tag in ("1.2.3", "v1.2", "v1.2.3-", "v1.2.3;echo", "v1.2.3\n"):
+            result = release_notes(tag)
+            self.assertEqual(result.returncode, 2, tag)
+            self.assertTrue(result.stderr, tag)
+        for repo in ("owner", "owner/repo/extra", "own er/repo", "owner/repo;x"):
+            result = release_notes("v1.2.3", repo)
+            self.assertEqual(result.returncode, 2, repo)
+            self.assertTrue(result.stderr, repo)
+
+
+class ReleaseNotesWiringTest(unittest.TestCase):
+    def test_the_release_is_created_with_the_generated_notes(self):
+        text = (WORKFLOWS / "client-release.yml").read_text()
+        create_lines = [line for line in text.splitlines() if "gh release create" in line]
+        self.assertEqual(len(create_lines), 1)
+        self.assertNotIn('--notes ""', create_lines[0])
+        self.assertIn('--notes-file "$notes"', create_lines[0])
+        generate = 'notes=$(mktemp) && python3 scripts/packaging/release-notes.py "$TAG" "$GH_REPO" > "$notes"'
+        self.assertEqual(text.count(generate), 1)
+        self.assertLess(text.index(generate), text.index("gh release create"))
+
+
 if __name__ == "__main__":
     unittest.main()
