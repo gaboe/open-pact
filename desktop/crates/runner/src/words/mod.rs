@@ -1236,7 +1236,23 @@ pub(crate) mod wording_checks {
             EN.engine.restarted,
             EN.engine.manifest_changed,
         ];
-        texts.extend(sent_static_texts().map(|(english, _)| english));
+        texts.extend([
+            EN.sent.link,
+            EN.sent.title,
+            EN.sent.empty,
+            EN.sent.damaged,
+            EN.sent.accepted,
+            EN.sent.denied,
+            EN.sent.no_verdict,
+            EN.sent.what_sent,
+            EN.sent.gateway_answer,
+            EN.sent.raw_form,
+            EN.sent.fingerprint,
+            EN.sent.unreadable,
+            EN.sent.show_older,
+            EN.sent.unknown_destination,
+            EN.sent.foreign_claim,
+        ]);
         texts.extend(ALL_STEPS.map(|step| (EN.screen.open_step)(step)));
         texts.extend(EN.issue.control_names.iter().map(|(_, name)| *name));
         texts.extend(CS.check.names.iter().map(|(english, _)| *english));
@@ -1245,40 +1261,11 @@ pub(crate) mod wording_checks {
         texts
     }
 
-    /// The static texts of the Sent data page, in English and in Czech. A small table of its own:
-    /// the one of `every_czech_static_text_differs_from_its_english_text` is at the stack limit of a
-    /// debug test already.
-    fn sent_static_texts() -> [(&'static str, &'static str); 15] {
-        [
-            (EN.sent.link, CS.sent.link),
-            (EN.sent.title, CS.sent.title),
-            (EN.sent.empty, CS.sent.empty),
-            (EN.sent.damaged, CS.sent.damaged),
-            (EN.sent.accepted, CS.sent.accepted),
-            (EN.sent.denied, CS.sent.denied),
-            (EN.sent.no_verdict, CS.sent.no_verdict),
-            (EN.sent.what_sent, CS.sent.what_sent),
-            (EN.sent.gateway_answer, CS.sent.gateway_answer),
-            (EN.sent.raw_form, CS.sent.raw_form),
-            (EN.sent.fingerprint, CS.sent.fingerprint),
-            (EN.sent.unreadable, CS.sent.unreadable),
-            (EN.sent.show_older, CS.sent.show_older),
-            (EN.sent.unknown_destination, CS.sent.unknown_destination),
-            (EN.sent.foreign_claim, CS.sent.foreign_claim),
-        ]
-    }
-
-    #[test]
-    fn every_czech_sent_text_differs_from_its_english_text_and_is_not_empty() {
-        for (english, czech) in sent_static_texts() {
-            assert!(!english.is_empty() && !czech.is_empty());
-            assert_ne!(english, czech);
-        }
-    }
-
     #[test]
     fn every_czech_static_text_differs_from_its_english_text() {
-        let pairs = [
+        // A const table: its pairs are read at compile time, so no pair takes stack in the test
+        // thread, whatever the number of texts.
+        const PAIRS: &[(&str, &str)] = &[
             (EN.status.check_now, CS.status.check_now),
             (EN.status.checking, CS.status.checking),
             (EN.status.refresh_status, CS.status.refresh_status),
@@ -1513,10 +1500,26 @@ pub(crate) mod wording_checks {
             (EN.engine.needs_admin, CS.engine.needs_admin),
             (EN.engine.restarted, CS.engine.restarted),
             (EN.engine.manifest_changed, CS.engine.manifest_changed),
+            (EN.sent.link, CS.sent.link),
+            (EN.sent.title, CS.sent.title),
+            (EN.sent.empty, CS.sent.empty),
+            (EN.sent.damaged, CS.sent.damaged),
+            (EN.sent.accepted, CS.sent.accepted),
+            (EN.sent.denied, CS.sent.denied),
+            (EN.sent.no_verdict, CS.sent.no_verdict),
+            (EN.sent.what_sent, CS.sent.what_sent),
+            (EN.sent.gateway_answer, CS.sent.gateway_answer),
+            (EN.sent.raw_form, CS.sent.raw_form),
+            (EN.sent.fingerprint, CS.sent.fingerprint),
+            (EN.sent.unreadable, CS.sent.unreadable),
+            (EN.sent.show_older, CS.sent.show_older),
+            (EN.sent.unknown_destination, CS.sent.unknown_destination),
+            (EN.sent.foreign_claim, CS.sent.foreign_claim),
         ];
-        for (english, czech) in pairs {
+        for (english, czech) in PAIRS {
+            assert!(!english.is_empty() && !czech.is_empty(), "{english}");
             assert!(
-                SAME_IN_BOTH.contains(&english) || english != czech,
+                SAME_IN_BOTH.contains(english) || english != czech,
                 "the Czech text equals the English one: {english}"
             );
         }
@@ -1539,12 +1542,13 @@ pub(crate) mod wording_checks {
 
     #[test]
     fn every_czech_table_entry_differs_from_its_english_key() {
+        let cs = &CS;
         let tables = [
-            CS.check.names,
-            CS.check.values,
-            CS.check.lines,
-            CS.issue.control_names,
-            CS.issue.measures,
+            cs.check.names,
+            cs.check.values,
+            cs.check.lines,
+            cs.issue.control_names,
+            cs.issue.measures,
         ];
         for (english, czech) in tables.into_iter().flatten() {
             assert!(
@@ -1556,52 +1560,53 @@ pub(crate) mod wording_checks {
 
     #[test]
     fn every_czech_function_words_differently_and_leaves_no_placeholder() {
+        let (en, cs) = (&EN, &CS);
         assert_ne!(
-            (EN.status.job_runs_stays)("/x", "y"),
-            (CS.status.job_runs_stays)("/x", "y"),
+            (en.status.job_runs_stays)("/x", "y"),
+            (cs.status.job_runs_stays)("/x", "y"),
             "StatusWords::job_runs_stays"
         );
         assert_ne!(
-            (EN.status.other_copy)("/x", "y"),
-            (CS.status.other_copy)("/x", "y"),
+            (en.status.other_copy)("/x", "y"),
+            (cs.status.other_copy)("/x", "y"),
             "StatusWords::other_copy"
         );
         assert_ne!(
-            (EN.status.machine_copy)("/x"),
-            (CS.status.machine_copy)("/x"),
+            (en.status.machine_copy)("/x"),
+            (cs.status.machine_copy)("/x"),
             "StatusWords::machine_copy"
         );
         assert_ne!(
-            (EN.sent.sent_to)("pact.example.com"),
-            (CS.sent.sent_to)("pact.example.com"),
+            (en.sent.sent_to)("pact.example.com"),
+            (cs.sent.sent_to)("pact.example.com"),
             "SentWords::sent_to"
         );
         for count in [1, 2, 5] {
             assert_ne!(
-                (EN.sent.checks)(count),
-                (CS.sent.checks)(count),
+                (en.sent.checks)(count),
+                (cs.sent.checks)(count),
                 "SentWords::checks"
             );
         }
         for (english, czech, name) in [
             (
-                (EN.status.check_accepted)("14:32"),
-                (CS.status.check_accepted)("14:32"),
+                (en.status.check_accepted)("14:32"),
+                (cs.status.check_accepted)("14:32"),
                 "StatusWords::check_accepted",
             ),
             (
-                (EN.status.check_rejected)("14:32"),
-                (CS.status.check_rejected)("14:32"),
+                (en.status.check_rejected)("14:32"),
+                (cs.status.check_rejected)("14:32"),
                 "StatusWords::check_rejected",
             ),
             (
-                EN.status.check_failed.to_owned(),
-                CS.status.check_failed.to_owned(),
+                en.status.check_failed.to_owned(),
+                cs.status.check_failed.to_owned(),
                 "StatusWords::check_failed",
             ),
             (
-                EN.status.check_failed_busy.to_owned(),
-                CS.status.check_failed_busy.to_owned(),
+                en.status.check_failed_busy.to_owned(),
+                cs.status.check_failed_busy.to_owned(),
                 "StatusWords::check_failed_busy",
             ),
         ] {
@@ -1609,245 +1614,245 @@ pub(crate) mod wording_checks {
             assert!(!english.contains('{') && !czech.contains('{'), "{name}");
         }
         assert_ne!(
-            (EN.status.rejected_no_reason)("x"),
-            (CS.status.rejected_no_reason)("x"),
+            (en.status.rejected_no_reason)("x"),
+            (cs.status.rejected_no_reason)("x"),
             "StatusWords::rejected_no_reason"
         );
         assert_ne!(
-            (EN.status.rejected_fix)("x"),
-            (CS.status.rejected_fix)("x"),
+            (en.status.rejected_fix)("x"),
+            (cs.status.rejected_fix)("x"),
             "StatusWords::rejected_fix"
         );
         assert_ne!(
-            (EN.status.was_item)("x"),
-            (CS.status.was_item)("x"),
+            (en.status.was_item)("x"),
+            (cs.status.was_item)("x"),
             "StatusWords::was_item"
         );
         assert_ne!(
-            (EN.issue.last_denied)("x"),
-            (CS.issue.last_denied)("x"),
+            (en.issue.last_denied)("x"),
+            (cs.issue.last_denied)("x"),
             "IssueWords::last_denied"
         );
         assert_ne!(
-            (EN.issue.last_accepted)("x"),
-            (CS.issue.last_accepted)("x"),
+            (en.issue.last_accepted)("x"),
+            (cs.issue.last_accepted)("x"),
             "IssueWords::last_accepted"
         );
         assert_ne!(
-            (EN.issue.last_other)("x", "y"),
-            (CS.issue.last_other)("x", "y"),
+            (en.issue.last_other)("x", "y"),
+            (cs.issue.last_other)("x", "y"),
             "IssueWords::last_other"
         );
         assert_ne!(
-            (EN.issue.fix_many)(3),
-            (CS.issue.fix_many)(3),
+            (en.issue.fix_many)(3),
+            (cs.issue.fix_many)(3),
             "IssueWords::fix_many"
         );
         assert_ne!(
-            (EN.issue.access_ends)("x", "y"),
-            (CS.issue.access_ends)("x", "y"),
+            (en.issue.access_ends)("x", "y"),
+            (cs.issue.access_ends)("x", "y"),
             "IssueWords::access_ends"
         );
         assert_ne!(
-            (EN.issue.access_ended)("x"),
-            (CS.issue.access_ended)("x"),
+            (en.issue.access_ended)("x"),
+            (cs.issue.access_ended)("x"),
             "IssueWords::access_ended"
         );
         assert_ne!(
-            (EN.issue.refused_by_gateway)("x"),
-            (CS.issue.refused_by_gateway)("x"),
+            (en.issue.refused_by_gateway)("x"),
+            (cs.issue.refused_by_gateway)("x"),
             "IssueWords::refused_by_gateway"
         );
         assert_ne!(
-            (EN.issue.now_on_device)("x", "y"),
-            (CS.issue.now_on_device)("x", "y"),
+            (en.issue.now_on_device)("x", "y"),
+            (cs.issue.now_on_device)("x", "y"),
             "IssueWords::now_on_device"
         );
         assert_ne!(
-            (EN.issue.lock_sum)(None, LockFirst::Display, "x", None, "y"),
-            (CS.issue.lock_sum)(None, LockFirst::Display, "x", None, "y"),
+            (en.issue.lock_sum)(None, LockFirst::Display, "x", None, "y"),
+            (cs.issue.lock_sum)(None, LockFirst::Display, "x", None, "y"),
             "IssueWords::lock_sum"
         );
         assert_ne!(
-            (EN.issue.lock_now)("x"),
-            (CS.issue.lock_now)("x"),
+            (en.issue.lock_now)("x"),
+            (cs.issue.lock_now)("x"),
             "IssueWords::lock_now"
         );
         assert_ne!(
-            (EN.issue.lock_never_now)("x"),
-            (CS.issue.lock_never_now)("x"),
+            (en.issue.lock_never_now)("x"),
+            (cs.issue.lock_never_now)("x"),
             "IssueWords::lock_never_now"
         );
         assert_ne!(
-            (EN.issue.lock_never)(None),
-            (CS.issue.lock_never)(None),
+            (en.issue.lock_never)(None),
+            (cs.issue.lock_never)(None),
             "IssueWords::lock_never"
         );
         assert_ne!(
-            (EN.issue.lock_counted)("6 min"),
-            (CS.issue.lock_counted)("6 min"),
+            (en.issue.lock_counted)("6 min"),
+            (cs.issue.lock_counted)("6 min"),
             "IssueWords::lock_counted"
         );
         assert_ne!(
-            (EN.issue.now_read_here)("x"),
-            (CS.issue.now_read_here)("x"),
+            (en.issue.now_read_here)("x"),
+            (cs.issue.now_read_here)("x"),
             "IssueWords::now_read_here"
         );
         assert_ne!(
-            EN.issue.read_now_note, CS.issue.read_now_note,
+            en.issue.read_now_note, cs.issue.read_now_note,
             "IssueWords::read_now_note"
         );
         assert_ne!(
-            (EN.issue.checked_at)("x"),
-            (CS.issue.checked_at)("x"),
+            (en.issue.checked_at)("x"),
+            (cs.issue.checked_at)("x"),
             "IssueWords::checked_at"
         );
         assert_ne!(
-            (EN.issue.required_row)("x"),
-            (CS.issue.required_row)("x"),
+            (en.issue.required_row)("x"),
+            (cs.issue.required_row)("x"),
             "IssueWords::required_row"
         );
         assert_ne!(
-            (EN.issue.company_rejected)("x"),
-            (CS.issue.company_rejected)("x"),
+            (en.issue.company_rejected)("x"),
+            (cs.issue.company_rejected)("x"),
             "IssueWords::company_rejected"
         );
         assert_ne!(
-            (EN.issue.company_answered)("x"),
-            (CS.issue.company_answered)("x"),
+            (en.issue.company_answered)("x"),
+            (cs.issue.company_answered)("x"),
             "IssueWords::company_answered"
         );
         assert_ne!(
-            (EN.issue.could_not_be_read)("x"),
-            (CS.issue.could_not_be_read)("x"),
+            (en.issue.could_not_be_read)("x"),
+            (cs.issue.could_not_be_read)("x"),
             "IssueWords::could_not_be_read"
         );
         assert_ne!(
-            (EN.issue.finding)("x", "y", "z"),
-            (CS.issue.finding)("x", "y", "z"),
+            (en.issue.finding)("x", "y", "z"),
+            (cs.issue.finding)("x", "y", "z"),
             "IssueWords::finding"
         );
         assert_ne!(
-            (EN.issue.at_least)("x", "y"),
-            (CS.issue.at_least)("x", "y"),
+            (en.issue.at_least)("x", "y"),
+            (cs.issue.at_least)("x", "y"),
             "IssueWords::at_least"
         );
         assert_ne!(
-            (EN.issue.at_most)("x", "y"),
-            (CS.issue.at_most)("x", "y"),
+            (en.issue.at_most)("x", "y"),
+            (cs.issue.at_most)("x", "y"),
             "IssueWords::at_most"
         );
         assert_ne!(
-            (EN.check.grace_ends)("x", "y"),
-            (CS.check.grace_ends)("x", "y"),
+            (en.check.grace_ends)("x", "y"),
+            (cs.check.grace_ends)("x", "y"),
             "CheckWords::grace_ends"
         );
         assert_ne!(
-            (EN.check.in_days)(3),
-            (CS.check.in_days)(3),
+            (en.check.in_days)(3),
+            (cs.check.in_days)(3),
             "CheckWords::in_days"
         );
         assert_ne!(
-            (EN.check.in_day_and_hours)(3),
-            (CS.check.in_day_and_hours)(3),
+            (en.check.in_day_and_hours)(3),
+            (cs.check.in_day_and_hours)(3),
             "CheckWords::in_day_and_hours"
         );
         assert_ne!(
-            (EN.check.in_hours)(3),
-            (CS.check.in_hours)(3),
+            (en.check.in_hours)(3),
+            (cs.check.in_hours)(3),
             "CheckWords::in_hours"
         );
         assert_ne!(
-            (EN.check.in_minutes)(3),
-            (CS.check.in_minutes)(3),
+            (en.check.in_minutes)(3),
+            (cs.check.in_minutes)(3),
             "CheckWords::in_minutes"
         );
         assert_ne!(
-            (EN.check.not_reported_on)("x"),
-            (CS.check.not_reported_on)("x"),
+            (en.check.not_reported_on)("x"),
+            (cs.check.not_reported_on)("x"),
             "CheckWords::not_reported_on"
         );
         assert_ne!(
-            (EN.check.age_days)(3),
-            (CS.check.age_days)(3),
+            (en.check.age_days)(3),
+            (cs.check.age_days)(3),
             "CheckWords::age_days"
         );
-        assert_ne!((EN.check.days)(3), (CS.check.days)(3), "CheckWords::days");
+        assert_ne!((en.check.days)(3), (cs.check.days)(3), "CheckWords::days");
         assert_ne!(
-            (EN.check.characters)(3),
-            (CS.check.characters)(3),
+            (en.check.characters)(3),
+            (cs.check.characters)(3),
             "CheckWords::characters"
         );
         assert_ne!(
-            (EN.check.minutes)(3),
-            (CS.check.minutes)(3),
+            (en.check.minutes)(3),
+            (cs.check.minutes)(3),
             "CheckWords::minutes"
         );
         assert_ne!(
-            (EN.check.at_most)("3"),
-            (CS.check.at_most)("3"),
+            (en.check.at_most)("3"),
+            (cs.check.at_most)("3"),
             "CheckWords::at_most"
         );
         assert_ne!(
-            (EN.check.at_least)("3"),
-            (CS.check.at_least)("3"),
+            (en.check.at_least)("3"),
+            (cs.check.at_least)("3"),
             "CheckWords::at_least"
         );
         assert_ne!(
-            (EN.check.must_be)("x", "y"),
-            (CS.check.must_be)("x", "y"),
+            (en.check.must_be)("x", "y"),
+            (cs.check.must_be)("x", "y"),
             "CheckWords::must_be"
         );
         assert_ne!(
-            (EN.check.one_of)("x"),
-            (CS.check.one_of)("x"),
+            (en.check.one_of)("x"),
+            (cs.check.one_of)("x"),
             "CheckWords::one_of"
         );
         assert_ne!(
-            (EN.screen.and_more)(3),
-            (CS.screen.and_more)(3),
+            (en.screen.and_more)(3),
+            (cs.screen.and_more)(3),
             "ScreenWords::and_more"
         );
         assert_ne!(
-            (EN.screen.asks_to_check)("x"),
-            (CS.screen.asks_to_check)("x"),
+            (en.screen.asks_to_check)("x"),
+            (cs.screen.asks_to_check)("x"),
             "ScreenWords::asks_to_check"
         );
         assert_ne!(
-            (EN.screen.sent_to_company)("x"),
-            (CS.screen.sent_to_company)("x"),
+            (en.screen.sent_to_company)("x"),
+            (cs.screen.sent_to_company)("x"),
             "ScreenWords::sent_to_company"
         );
         assert_ne!(
-            (EN.screen.needs_admin_body)("x"),
-            (CS.screen.needs_admin_body)("x"),
+            (en.screen.needs_admin_body)("x"),
+            (cs.screen.needs_admin_body)("x"),
             "ScreenWords::needs_admin_body"
         );
         assert_ne!(
-            (EN.screen.device_code)("x"),
-            (CS.screen.device_code)("x"),
+            (en.screen.device_code)("x"),
+            (cs.screen.device_code)("x"),
             "ScreenWords::device_code"
         );
         assert_ne!(
-            (EN.screen.package_tool_missing)("x"),
-            (CS.screen.package_tool_missing)("x"),
+            (en.screen.package_tool_missing)("x"),
+            (cs.screen.package_tool_missing)("x"),
             "ScreenWords::package_tool_missing"
         );
         for step in ALL_STEPS {
             assert_ne!(
-                (EN.screen.open_step)(step),
-                (CS.screen.open_step)(step),
+                (en.screen.open_step)(step),
+                (cs.screen.open_step)(step),
                 "ScreenWords::open_step {step:?}"
             );
         }
         assert_ne!(
-            (EN.chrome.runtime_failed)("x"),
-            (CS.chrome.runtime_failed)("x"),
+            (en.chrome.runtime_failed)("x"),
+            (cs.chrome.runtime_failed)("x"),
             "ChromeWords::runtime_failed"
         );
         assert_ne!(
-            (EN.engine.tool_replaced)("/x", "y"),
-            (CS.engine.tool_replaced)("/x", "y"),
+            (en.engine.tool_replaced)("/x", "y"),
+            (cs.engine.tool_replaced)("/x", "y"),
             "EngineWords::tool_replaced"
         );
         for reason in [
@@ -1857,73 +1862,73 @@ pub(crate) mod wording_checks {
             Some("existing_file"),
         ] {
             assert_ne!(
-                (EN.engine.device_key_file)("/x", reason),
-                (CS.engine.device_key_file)("/x", reason),
+                (en.engine.device_key_file)("/x", reason),
+                (cs.engine.device_key_file)("/x", reason),
                 "EngineWords::device_key_file {reason:?}"
             );
         }
         assert!(
-            (EN.engine.device_key_file)("/x", Some("no_usable_tpm"))
-                .contains((EN.engine.device_key_file)("/x", None).as_str()),
+            (en.engine.device_key_file)("/x", Some("no_usable_tpm"))
+                .contains((en.engine.device_key_file)("/x", None).as_str()),
             "the reason follows the line that names the file"
         );
         assert_ne!(
-            (EN.engine.device_key_file)("/x", None),
-            (EN.engine.device_key_file)("/x", Some("no_usable_tpm")),
+            (en.engine.device_key_file)("/x", None),
+            (en.engine.device_key_file)("/x", Some("no_usable_tpm")),
         );
         assert_ne!(
-            (EN.engine.opened)("x", 2),
-            (CS.engine.opened)("x", 2),
+            (en.engine.opened)("x", 2),
+            (cs.engine.opened)("x", 2),
             "EngineWords::opened"
         );
         assert_ne!(
-            (EN.engine.preview)("x", true),
-            (CS.engine.preview)("x", true),
+            (en.engine.preview)("x", true),
+            (cs.engine.preview)("x", true),
             "EngineWords::preview"
         );
         assert_ne!(
-            (EN.engine.preview)("x", false),
-            (CS.engine.preview)("x", false),
+            (en.engine.preview)("x", false),
+            (cs.engine.preview)("x", false),
             "EngineWords::preview, key differs"
         );
         assert_ne!(
-            (EN.engine.denied)("x"),
-            (CS.engine.denied)("x"),
+            (en.engine.denied)("x"),
+            (cs.engine.denied)("x"),
             "EngineWords::denied"
         );
         assert_ne!(
-            (EN.engine.check_failed)("x"),
-            (CS.engine.check_failed)("x"),
+            (en.engine.check_failed)("x"),
+            (cs.engine.check_failed)("x"),
             "EngineWords::check_failed"
         );
         assert_ne!(
-            (EN.engine.changes)(3),
-            (CS.engine.changes)(3),
+            (en.engine.changes)(3),
+            (cs.engine.changes)(3),
             "EngineWords::changes"
         );
         assert_ne!(
-            (EN.engine.steps_notes)(1, 2),
-            (CS.engine.steps_notes)(1, 2),
+            (en.engine.steps_notes)(1, 2),
+            (cs.engine.steps_notes)(1, 2),
             "EngineWords::steps_notes"
         );
         assert_ne!(
-            (EN.engine.steps_done_left)(1, 2),
-            (CS.engine.steps_done_left)(1, 2),
+            (en.engine.steps_done_left)(1, 2),
+            (cs.engine.steps_done_left)(1, 2),
             "EngineWords::steps_done_left"
         );
         assert_ne!(
-            (EN.engine.failed)("x"),
-            (CS.engine.failed)("x"),
+            (en.engine.failed)("x"),
+            (cs.engine.failed)("x"),
             "EngineWords::failed"
         );
         assert_ne!(
-            (EN.engine.waits_for_approval)(3),
-            (CS.engine.waits_for_approval)(3),
+            (en.engine.waits_for_approval)(3),
+            (cs.engine.waits_for_approval)(3),
             "EngineWords::waits_for_approval"
         );
         assert_ne!(
-            (EN.engine.unknown)("x"),
-            (CS.engine.unknown)("x"),
+            (en.engine.unknown)("x"),
+            (cs.engine.unknown)("x"),
             "EngineWords::unknown"
         );
     }
