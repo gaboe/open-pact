@@ -1,4 +1,4 @@
-FROM rust:1-slim-bookworm AS tools
+FROM rust:1.100.0-slim-bookworm AS tools
 RUN rustup component add rustfmt clippy
 
 FROM tools AS build
