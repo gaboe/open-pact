@@ -4393,12 +4393,12 @@ fn snapshots(output: PathBuf) {
                     if name.starts_with("client-t-sent-expanded") || name == "client-t-sent-raw" {
                         app.sent
                             .open
-                            .insert(samples::sent_data().sends[0].sent_sha256.clone());
+                            .insert(samples::sent_data().sends[0].id);
                     }
                     if name == "client-t-sent-raw" {
                         app.sent
                             .raw_open
-                            .insert(samples::sent_data().sends[0].sent_sha256.clone());
+                            .insert(samples::sent_data().sends[0].id);
                     }
                     if name == "client-d2-old-zip-copy" {
                         app.old_copy = Some("/Users/fictional/Applications/open-pact.app".into());

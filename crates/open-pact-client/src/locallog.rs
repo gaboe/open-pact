@@ -136,6 +136,20 @@ thread_local! {
 /// `limit`, only the newest `limit` records are kept: the file is read one line at a time, so the
 /// memory it takes does not grow with the log. Every line still counts as readable or damaged.
 pub fn read_newest(path: &Path, limit: Option<usize>) -> io::Result<(Vec<Record>, usize)> {
+    let (numbered, damaged) = read_newest_numbered(path, limit)?;
+    Ok((
+        numbered.into_iter().map(|(_, record)| record).collect(),
+        damaged,
+    ))
+}
+
+/// `read_newest`, with the line number of each record: its 0-based index among all the lines of
+/// the file, blank and damaged ones included. Appends never move a line, so a number names one
+/// record for the life of the log.
+pub fn read_newest_numbered(
+    path: &Path,
+    limit: Option<usize>,
+) -> io::Result<(Vec<(usize, Record)>, usize)> {
     use std::collections::VecDeque;
     let file = match crate::home_fs::open_read(path) {
         Ok(file) => file,
@@ -146,11 +160,14 @@ pub fn read_newest(path: &Path, limit: Option<usize>) -> io::Result<(Vec<Record>
     let mut line = Vec::new();
     let mut records = VecDeque::new();
     let mut damaged = 0;
+    let mut number = 0;
     loop {
         line.clear();
         if reader.read_until(b'\n', &mut line)? == 0 {
             break;
         }
+        let line_number = number;
+        number += 1;
         if line.iter().all(u8::is_ascii_whitespace) {
             continue;
         }
@@ -165,7 +182,7 @@ pub fn read_newest(path: &Path, limit: Option<usize>) -> io::Result<(Vec<Record>
             records.pop_front();
         }
         if limit != Some(0) {
-            records.push_back(record);
+            records.push_back((line_number, record));
         }
         #[cfg(test)]
         HELD_MOST.with(|most| most.set(most.get().max(records.len())));

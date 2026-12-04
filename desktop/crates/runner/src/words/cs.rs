@@ -52,7 +52,7 @@ pub const WORDS: Words = Words {
         show_older: "Zobrazit starší",
         unknown_destination: "neznámý",
         foreign_claim: "Výsledek v tomto odeslání nepochází z identity tohoto zařízení, a proto se nezobrazuje. Jeho původní podoba je níže.",
-        earlier_identity: "Odesláno před novou registrací tohoto počítače.",
+        earlier_identity: "Podepsáno jiným klíčem zařízení, než je teď zaregistrovaný.",
         no_enrolment: "Tento počítač není registrovaný, a proto se výsledek v tomto odeslání k němu nepřiřazuje a nezobrazuje se. Jeho původní podoba je níže.",
     },
     menu: MenuWords {

@@ -1142,6 +1142,7 @@ pub fn changes_vpn_schedule() -> (AcceptPreview, bool) {
 /// One fictional send for the Sent data screen. `claim` is the claim that its JWS carries; the raw
 /// text is what went on the wire: the JWS and the certificate request.
 fn sent_item(
+    id: usize,
     time: &str,
     result: Option<open_pact_client::SendResult>,
     claim: Option<serde_json::Value>,
@@ -1163,6 +1164,7 @@ fn sent_item(
         .as_ref()
         .map(|_| open_pact_client::ClaimOrigin::ThisDevice);
     open_pact_client::Sent {
+        id,
         time: time.into(),
         sent_sha256: format!("{digits:0<64}"),
         destination: destination.map(str::to_owned),
@@ -1204,6 +1206,7 @@ pub fn sent_data() -> open_pact_client::SentData {
     open_pact_client::SentData {
         sends: vec![
             sent_item(
+                2,
                 "2026-11-16T14:30:12Z",
                 Some(SendResult::Accepted),
                 Some(sent_claim("2026-11-16T14:30:11Z", "n-0003", "on")),
@@ -1218,6 +1221,7 @@ pub fn sent_data() -> open_pact_client::SentData {
                 Some("https://pact.example.com"),
             ),
             sent_item(
+                1,
                 "2026-11-15T09:02:40Z",
                 Some(SendResult::Denied),
                 Some(sent_claim("2026-11-15T09:02:39Z", "n-0002", "off")),
@@ -1229,6 +1233,7 @@ pub fn sent_data() -> open_pact_client::SentData {
                 Some("https://pact.example.com"),
             ),
             sent_item(
+                0,
                 "2026-11-14T08:15:03Z",
                 None,
                 Some(sent_claim("2026-11-14T08:15:02Z", "n-0001", "on")),
@@ -1281,6 +1286,7 @@ pub fn sent_data_long(count: usize) -> open_pact_client::SentData {
                 index % 60
             );
             send.sent_sha256 = format!("{index:0>64x}");
+            send.id = index;
             send
         })
         .collect();

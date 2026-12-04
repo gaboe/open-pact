@@ -40,6 +40,10 @@ pub enum ClaimOrigin {
 /// One send.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Sent {
+    /// The line number of this send in `claims.jsonl`: 0-based, counting every line of the file.
+    /// Appends never move a line, so the number names one record for good, also when two sends
+    /// have the same `sent_sha256`.
+    pub id: usize,
     /// When the client logged the answer (RFC 3339).
     pub time: String,
     /// The SHA-256 of the sent bytes, as the log keeps it.
@@ -95,13 +99,13 @@ thread_local! {
 /// Reads the sends of `home`, newest first. `limit` keeps the newest ones only: the log is read one
 /// line at a time, and only the sends that are kept are decoded and verified.
 pub(crate) fn read(home: &Home, limit: Option<usize>) -> Result<SentData> {
-    let (records, damaged) = locallog::read_newest(&home.file("claims.jsonl"), limit)?;
+    let (records, damaged) = locallog::read_newest_numbered(&home.file("claims.jsonl"), limit)?;
     // The identity this device enrolled with now. It decides for a record that has no pseudonym.
     let identity = home.enrolment().ok().map(|enrolment| enrolment.device);
     let sends = records
         .iter()
         .rev()
-        .map(|record| send_of(record, identity.as_ref()))
+        .map(|(id, record)| send_of(*id, record, identity.as_ref()))
         .collect::<Result<Vec<_>>>()?;
     Ok(SentData {
         sends,
@@ -129,6 +133,7 @@ fn origin_of_claim(
 }
 
 fn send_of(
+    id: usize,
     record: &locallog::Record,
     identity: Option<&open_pact_core::Pseudonym>,
 ) -> Result<Sent> {
@@ -158,6 +163,7 @@ fn send_of(
         _ => None,
     };
     Ok(Sent {
+        id,
         time: record.time.clone(),
         sent_sha256: record.sent_sha256.clone(),
         destination: record.destination.as_deref().and_then(origin_of),
@@ -285,6 +291,7 @@ mod tests {
             panic!("one send expected: {data:?}");
         };
         assert_eq!(one.result, Some(SendResult::Accepted));
+        assert_eq!(one.id, 0);
         assert_eq!(one.checks, Some(3));
         assert_eq!(one.destination.as_deref(), Some("https://pact.example.com"));
         assert_eq!(one.claim_origin, Some(ClaimOrigin::ThisDevice));
@@ -419,6 +426,31 @@ mod tests {
     }
 
     #[test]
+    fn two_records_of_the_same_bytes_are_two_sends_with_their_own_lines_and_answers() {
+        let (_dir, home) = home();
+        let key = dev_key::generate();
+        enrol(&home, &key, "https://pact.example.com");
+        let sent = signed_send_by(&key, 2);
+        // A damaged line comes first: the numbers count it, so the first record is line 1.
+        std::fs::write(home.file("claims.jsonl"), b"{\"time\":\n").unwrap();
+        append(&home, &sent, &accepted(), None);
+        let denied =
+            serde_json::to_vec(&json!({"status":"denied","reasons":["fictional reason"]})).unwrap();
+        append(&home, &sent, &denied, None);
+
+        let data = read(&home, None).unwrap();
+
+        assert!(data.damaged);
+        let [newer, older] = data.sends.as_slice() else {
+            panic!("two sends expected: {data:?}");
+        };
+        assert_eq!((newer.id, older.id), (2, 1));
+        assert_eq!(newer.sent_sha256, older.sent_sha256);
+        assert_eq!(newer.response["status"], "denied");
+        assert_eq!(older.response["status"], "accepted");
+    }
+
+    #[test]
     fn a_claim_of_this_device_is_shown_whether_its_record_names_the_pseudonym_or_not() {
         let (_dir, home) = home();
         let own = dev_key::generate();
@@ -548,6 +580,7 @@ mod tests {
         let document = serde_json::to_value(read(&home, None).unwrap()).unwrap();
 
         assert_eq!(document["sends"][0]["claim_origin"], Value::Null);
+        assert_eq!(document["sends"][0]["id"], 1);
         assert_eq!(document["sends"][1]["claim_origin"], "earlier_identity");
         assert!(document["sends"][0].get("claim_mismatch").is_none());
     }

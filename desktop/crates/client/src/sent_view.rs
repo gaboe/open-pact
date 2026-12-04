@@ -18,30 +18,30 @@ pub(super) const PAGE: usize = 50;
 /// What the Sent data screen keeps while it is open: the rows that are unfolded, how many sends
 /// show, and which Copy button was pressed last. A new screen starts from [`SentView::new`].
 ///
-/// A row is known by the fingerprint of its send (`sent_sha256`), never by its place: a send that
+/// A row is known by the id of its send (its line in `claims.jsonl`), never by its place: a send that
 /// arrives before the page reads again moves every row down, and each keeps its own state.
 pub(super) struct SentView {
-    pub(super) open: std::collections::BTreeSet<String>,
-    pub(super) raw_open: std::collections::BTreeSet<String>,
+    pub(super) open: std::collections::BTreeSet<usize>,
+    pub(super) raw_open: std::collections::BTreeSet<usize>,
     pub(super) shown: usize,
     pub(super) copy: CopyNote,
-    /// The Copy button pressed last: the fingerprint of its send and the block it copies.
+    /// The Copy button pressed last: the id of its send and the block it copies.
     pub(super) copied: Option<SharedString>,
     /// The text of each row that was opened, built when the row first opens and kept until the
     /// sends are read again. A folded row has none.
-    pub(super) texts: std::cell::RefCell<std::collections::BTreeMap<String, std::rc::Rc<RowTexts>>>,
+    pub(super) texts: std::cell::RefCell<std::collections::BTreeMap<usize, std::rc::Rc<RowTexts>>>,
 }
 
 /// Opens a closed row and closes an open one.
-fn toggle_row(set: &mut std::collections::BTreeSet<String>, sha: &str) {
-    if !set.remove(sha) {
-        set.insert(sha.to_owned());
+fn toggle_row(set: &mut std::collections::BTreeSet<usize>, id: usize) {
+    if !set.remove(&id) {
+        set.insert(id);
     }
 }
 
 /// The identity of a Copy button: the send it belongs to and the block it copies.
-fn copy_identity(sha: &str, block: &str) -> SharedString {
-    format!("{sha}-{block}").into()
+fn copy_identity(id: usize, block: &str) -> SharedString {
+    format!("{id}-{block}").into()
 }
 
 /// The text that an open row shows: the formatted claim, the formatted answer, the fingerprint
@@ -195,8 +195,8 @@ impl AppView {
         }
         let mut list = column().gap_0();
         for (index, send) in data.sends.iter().take(self.sent.shown).enumerate() {
-            let sha = send.sent_sha256.clone();
-            let open = self.sent.open.contains(&sha);
+            let id = send.id;
+            let open = self.sent.open.contains(&id);
             let elsewhere = newest.is_some_and(|newest| newest != send.destination.as_deref());
             let header = self.sent_header(w, index, send, elsewhere);
             // The text of a row is built when the row is open, and only then.
@@ -210,7 +210,7 @@ impl AppView {
                 open,
                 header,
                 body,
-                move |view| toggle_row(&mut view.sent.open, &sha),
+                move |view| toggle_row(&mut view.sent.open, id),
                 cx,
             ));
         }
@@ -297,7 +297,7 @@ impl AppView {
             .sent
             .texts
             .borrow_mut()
-            .entry(send.sent_sha256.clone())
+            .entry(send.id)
             .or_insert_with(|| std::rc::Rc::new(RowTexts::of(send)))
             .clone();
         let mut body = column().gap(px(12.)).pt(px(2.)).pb(px(4.));
@@ -306,7 +306,7 @@ impl AppView {
                 body = body.child(self.sent_section(
                     w,
                     format!("sent-{index}-claim"),
-                    copy_identity(&send.sent_sha256, "claim"),
+                    copy_identity(send.id, "claim"),
                     w.sent.what_sent,
                     claim.clone(),
                     cx,
@@ -335,7 +335,7 @@ impl AppView {
         body.child(self.sent_section(
             w,
             format!("sent-{index}-answer"),
-            copy_identity(&send.sent_sha256, "answer"),
+            copy_identity(send.id, "answer"),
             w.sent.gateway_answer,
             texts.answer.clone(),
             cx,
@@ -349,14 +349,14 @@ impl AppView {
         .child(
             self.disclosure(
                 format!("sent-raw-{index}"),
-                self.sent.raw_open.contains(&send.sent_sha256),
+                self.sent.raw_open.contains(&send.id),
                 div()
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(w.sent.raw_form),
                 block(format!("sent-{index}-raw"), texts.raw.clone()),
                 {
-                    let sha = send.sent_sha256.clone();
-                    move |view| toggle_row(&mut view.sent.raw_open, &sha)
+                    let id = send.id;
+                    move |view| toggle_row(&mut view.sent.raw_open, id)
                 },
                 cx,
             ),
@@ -433,17 +433,17 @@ mod tests {
         window_with(cx, data, Vec::new())
     }
 
-    /// The fingerprint of the send at `row` of the page that `view` shows.
-    fn sha(view: &gpui::Entity<AppView>, cx: &mut gpui::VisualTestContext, row: usize) -> String {
+    /// The id of the send at `row` of the page that `view` shows.
+    fn id_of(view: &gpui::Entity<AppView>, cx: &mut gpui::VisualTestContext, row: usize) -> usize {
         view.read_with(cx, |view, _| match &view.screen {
-            Screen::Sent(data) => data.sends[row].sent_sha256.clone(),
+            Screen::Sent(data) => data.sends[row].id,
             _ => panic!("the Sent data page is not open"),
         })
     }
 
     fn is_open(view: &gpui::Entity<AppView>, cx: &mut gpui::VisualTestContext, row: usize) -> bool {
-        let sha = sha(view, cx, row);
-        view.read_with(cx, |view, _| view.sent.open.contains(&sha))
+        let id = id_of(view, cx, row);
+        view.read_with(cx, |view, _| view.sent.open.contains(&id))
     }
 
     fn window_with(
@@ -451,10 +451,7 @@ mod tests {
         data: SentData,
         open: Vec<usize>,
     ) -> (gpui::Entity<AppView>, &mut gpui::VisualTestContext) {
-        let open: Vec<String> = open
-            .into_iter()
-            .map(|row| data.sends[row].sent_sha256.clone())
-            .collect();
+        let open: Vec<usize> = open.into_iter().map(|row| data.sends[row].id).collect();
         cx.update(runner::desktop::init);
         let (view, cx) = cx.add_window_view(|window, cx| {
             let mut app = AppView::new(
@@ -526,9 +523,9 @@ mod tests {
     }
 
     fn open_row(view: &gpui::Entity<AppView>, cx: &mut gpui::VisualTestContext, row: usize) {
-        let sha = sha(view, cx, row);
+        let id = id_of(view, cx, row);
         view.update_in(cx, |view, _, cx| {
-            view.sent.open.insert(sha);
+            view.sent.open.insert(id);
             cx.notify();
         });
         cx.run_until_parked();
@@ -585,7 +582,7 @@ mod tests {
             assert!(drawn(cx, open), "{open}");
         }
         assert!(!drawn(cx, "sent-0-raw"), "the raw form stays folded");
-        let first = sha(&view, cx, 0);
+        let first = id_of(&view, cx, 0);
         view.update_in(cx, |view, _, cx| {
             view.sent.raw_open.insert(first);
             cx.notify();
@@ -669,7 +666,7 @@ mod tests {
         assert!(!has_header(&view, cx, "sent-row-50"));
         assert!(drawn(cx, "sent-older"));
         open_row(&view, cx, 3);
-        let third = sha(&view, cx, 3);
+        let third = id_of(&view, cx, 3);
         click(cx, "sent-older");
         view.update_in(cx, |view, _, cx| {
             assert_eq!(
@@ -741,7 +738,7 @@ mod tests {
                 view.sent.texts.borrow().keys().cloned().collect::<Vec<_>>()
             })
         };
-        let (four, seven) = (sha(&view, cx, 4), sha(&view, cx, 7));
+        let (four, seven) = (id_of(&view, cx, 4), id_of(&view, cx, 7));
         assert!(
             built(&view, cx).is_empty(),
             "fifty folded rows built no text"
@@ -750,7 +747,7 @@ mod tests {
         assert_eq!(built(&view, cx), std::slice::from_ref(&four));
         let first = view.read_with(cx, |view, _| view.sent.texts.borrow()[&four].clone());
         open_row(&view, cx, 7);
-        let mut both = vec![four.clone(), seven];
+        let mut both = vec![four, seven];
         both.sort();
         assert_eq!(built(&view, cx), both);
         let again = view.read_with(cx, |view, _| view.sent.texts.borrow()[&four].clone());
@@ -805,9 +802,9 @@ mod tests {
         let first = samples::sent_data();
         let (view, cx) = window(cx, first.clone());
         open_row(&view, cx, 0);
-        let old = sha(&view, cx, 0);
+        let old = id_of(&view, cx, 0);
         view.update_in(cx, |view, _, cx| {
-            view.sent.raw_open.insert(old.clone());
+            view.sent.raw_open.insert(old);
             cx.notify();
         });
         draw(cx);
@@ -816,6 +813,7 @@ mod tests {
         let mut newer = first;
         let mut arrived = newer.sends[0].clone();
         arrived.sent_sha256 = format!("{:0>64}", "beef");
+        arrived.id = newer.sends.iter().map(|send| send.id).max().unwrap_or(0) + 1;
         newer.sends.insert(0, arrived);
         view.update_in(cx, |view, _, cx| {
             view.on_reply(Ok(Outcome::SentData(newer, PAGE)), cx);
@@ -830,11 +828,63 @@ mod tests {
         assert!(!drawn(cx, "sent-0-raw"));
         view.read_with(cx, |view, _| {
             let copied = view.sent.copied.as_ref().expect("the copy marker stays");
-            assert!(
-                copied.starts_with(old.as_str()),
-                "the marker follows its send, not its place: {copied}"
+            assert_eq!(
+                copied.to_string(),
+                super::copy_identity(old, "claim").to_string(),
+                "the marker follows its send, not its place"
             );
         });
+    }
+
+    #[gpui::test]
+    fn two_sends_with_the_same_bytes_keep_their_own_answer_and_their_own_row(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        // The log keeps two records of the same bytes: each is a send of its own.
+        let mut data = samples::sent_data();
+        let mut twin = data.sends[0].clone();
+        twin.id = data.sends.iter().map(|send| send.id).max().unwrap_or(0) + 1;
+        twin.response = serde_json::json!("the second answer");
+        data.sends.insert(0, twin);
+        assert_eq!(data.sends[0].sent_sha256, data.sends[1].sent_sha256);
+        let answers = (
+            pretty(&data.sends[0].response),
+            pretty(&data.sends[1].response),
+        );
+        assert_ne!(answers.0, answers.1);
+        let (view, cx) = window_with(cx, data, vec![0]);
+        assert!(drawn(cx, "sent-0-answer"));
+        assert!(!drawn(cx, "sent-1-answer"), "the other row stays folded");
+        open_row(&view, cx, 1);
+        let copied = |cx: &mut gpui::VisualTestContext| {
+            cx.run_until_parked();
+            cx.read_from_clipboard().and_then(|item| item.text())
+        };
+        click(cx, "sent-0-answer-copy");
+        assert_eq!(copied(cx), Some(answers.0.clone()));
+        click(cx, "sent-1-answer-copy");
+        assert_eq!(copied(cx), Some(answers.1.clone()));
+        let first = id_of(&view, cx, 0);
+        view.update_in(cx, |view, _, cx| {
+            view.sent.raw_open.insert(first);
+            cx.notify();
+        });
+        draw(cx);
+        assert!(drawn(cx, "sent-0-raw"));
+        assert!(
+            !drawn(cx, "sent-1-raw"),
+            "the raw form of the other row stays folded"
+        );
+        view.update_in(cx, |view, _, cx| {
+            view.sent.open.remove(&first);
+            cx.notify();
+        });
+        draw(cx);
+        assert!(!is_open(&view, cx, 0));
+        assert!(
+            is_open(&view, cx, 1),
+            "closing one row leaves the other open"
+        );
     }
 
     #[gpui::test]
