@@ -2522,17 +2522,23 @@ impl AppView {
                     )
                     // A link that filled the field leaves no disclosure: the field stays open with its text.
                     .when(typed.is_empty(), |view| {
-                        let header = self.disclosure_header(
-                            &key,
-                            self.invitation_open,
-                            div().child(w.screen.invitation_disclosure),
-                            |view| {
-                                view.invitation_open = !view.invitation_open;
-                                // Opening it moves the keyboard to the field, as the field always did.
-                                view.invitation_focus = view.invitation_open;
-                            },
-                            cx,
-                        );
+                        // The chevron glyph starts 9 px right of the instruction text: the header's 4 px inset,
+                        // its 1 px border, and the glyph's 4 px inside its 14 px box. Dropping the inset (-4 px)
+                        // and moving the header 5 px left puts the glyph on the text's left edge.
+                        let header = self
+                            .disclosure_header(
+                                &key,
+                                self.invitation_open,
+                                div().child(w.screen.invitation_disclosure),
+                                |view| {
+                                    view.invitation_open = !view.invitation_open;
+                                    // Opening it moves the keyboard to the field, as the field always did.
+                                    view.invitation_focus = view.invitation_open;
+                                },
+                                cx,
+                            )
+                            .pl(px(0.))
+                            .ml(px(-5.));
                         view.child(self.in_view(key.clone(), header, cx))
                     })
                     .when(open, |view| {
