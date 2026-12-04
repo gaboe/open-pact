@@ -2596,16 +2596,16 @@ mod tests {
     /// and a newer version replaces it.
     #[test]
     fn a_failure_from_the_outcome_file_stays_when_the_check_finds_the_same_version() {
-        let failed = UpdateState::Failed("0.10.3".into(), "Scoop said no".into());
+        let failed = UpdateState::Failed("99.0.0".into(), "Scoop said no".into());
         assert_eq!(
             failed
                 .clone()
-                .after_background_check_as(Ok(Some("0.10.3".into())), false),
+                .after_background_check_as(Ok(Some("99.0.0".into())), false),
             failed
         );
         assert_eq!(
-            failed.after_background_check_as(Ok(Some("0.10.4".into())), false),
-            UpdateState::Available("0.10.4".into())
+            failed.after_background_check_as(Ok(Some("99.0.1".into())), false),
+            UpdateState::Available("99.0.1".into())
         );
     }
 
@@ -3185,16 +3185,16 @@ mod tests {
     /// other result replaces it. There is no failure of the computer-wide install that outlives it.
     #[test]
     fn a_failure_follows_the_release_checks() {
-        let failed = UpdateState::Failed("0.10.3".into(), "No".into());
+        let failed = UpdateState::Failed("99.0.0".into(), "No".into());
         assert_eq!(
             failed
                 .clone()
-                .after_background_check_as(Ok(Some("0.10.3".into())), false),
+                .after_background_check_as(Ok(Some("99.0.0".into())), false),
             failed
         );
         assert_eq!(
-            failed.clone().after_check_as(Some("0.10.4".into()), false),
-            UpdateState::Available("0.10.4".into())
+            failed.clone().after_check_as(Some("99.0.1".into()), false),
+            UpdateState::Available("99.0.1".into())
         );
         assert_eq!(
             failed
