@@ -736,10 +736,13 @@ RPM_ARCH = {"amd64": "x86_64"}  # nfpm names an amd64 rpm x86_64
 
 # The stdlib has no YAML parser, and client-release.yml runs these tests with a plain python3 that has
 # no PyYAML. So this reads only the top-level "key: value" lines of a file such as packaging/nfpm.yaml,
-# with the quotes removed. A top-level line it cannot read raises instead of being skipped.
+# with the quotes removed. A top-level line it cannot read raises instead of being skipped. So does a value
+# with a backslash, or one that starts with a YAML flow, block, anchor, alias, tag or directive indicator:
+# nFPM decodes those, so reading them as written would give a wrong name without any failure.
 TOP_LEVEL_LINE = re.compile(
     r"""^([A-Za-z_][A-Za-z0-9_-]*):[ \t]*(?:"([^"]*)"|'([^']*)'|([^\s#"'][^#]*?))?[ \t]*(?:#.*)?$"""
 )
+UNMODELED_START = "[]{}|>&*!%@\x60"
 
 
 def top_level_scalars(text: str) -> dict[str, str | None]:
@@ -750,30 +753,58 @@ def top_level_scalars(text: str) -> dict[str, str | None]:
         match = TOP_LEVEL_LINE.match(line)
         if not match:
             raise AssertionError(f"cannot read this top-level line: {line!r}")
-        scalars[match.group(1)] = next((g for g in match.groups()[1:] if g is not None), None)
+        value = next((g for g in match.groups()[1:] if g is not None), None)
+        plain_start = match.group(4) or ""
+        if (value is not None and "\\" in value) or (plain_start and plain_start[0] in UNMODELED_START):
+            raise AssertionError(f"this reader does not model the YAML escape or syntax in this line: {line!r}")
+        scalars[match.group(1)] = value
     return scalars
+
+
+def expand_env(value: str, env: dict[str, str]) -> str:
+    """Go's os.Expand, which nFPM runs on the name, version, release and arch of its config.
+
+    The workflow gives nfpm only VERSION, so the model gives only VERSION. An unset name becomes "".
+    """
+    return re.sub(
+        r"\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))",
+        lambda m: env.get(m.group(1) or m.group(2), ""),
+        value,
+    )
 
 
 def nfpm_outputs(root: Path, version: str) -> dict[str, Path]:
     """Where the nfpm commands of client-release.yml write the deb and the rpm, relative to the working folder.
 
-    A --target that ends in the packager's extension is the file itself. Any other --target is a folder,
-    and nfpm writes its own file name there: the version with "~" for a prerelease, and the rpm release,
-    which defaults to 1 when the config has none.
+    version is the tag without "v", which the workflow passes to nfpm as VERSION. The config's name, version,
+    release and arch are expanded as nfpm expands them: a literal stays as written, and ${VERSION} takes the tag.
+    The deb name adds "-<release>" only when the release is set. The rpm release defaults to 1.
     """
     commands = re.findall(r"nfpm package --config (\S+) --packager (deb|rpm) --target (\S+)", (root / WORKFLOW_REL).read_text())
     if sorted(packager for _, packager, _ in commands) != ["deb", "rpm"]:
         raise AssertionError(f"expected one deb and one rpm nfpm command, found {commands}")
     outputs = {}
+    env = {"VERSION": version}
     for config_path, packager, target in commands:
         config = top_level_scalars((root / config_path).read_text())
-        nfpm_version = version.replace("-", "~", 1)
+        for key in ("name", "version", "arch"):
+            if not config.get(key):
+                raise AssertionError(f"{config_path} has no top-level {key}")
+        name = expand_env(config["name"], env)
+        arch = expand_env(config["arch"], env)
+        nfpm_version = expand_env(config["version"], env).replace("-", "~", 1)
+        release = expand_env(config.get("release") or "", env)
         if packager == "deb":
-            name = f"{config['name']}_{nfpm_version}_{config['arch']}.deb"
+            suffix = f"-{release}" if release else ""
+            file_name = f"{name}_{nfpm_version}{suffix}_{arch}.deb"
         else:
-            release = config.get("release") or "1"
-            name = f"{config['name']}-{nfpm_version}-{release}.{RPM_ARCH[config['arch']]}.rpm"
-        outputs[packager] = Path(target) if target.endswith(f".{packager}") else Path(target) / name
+            file_name = f"{name}-{nfpm_version}-{release or '1'}.{RPM_ARCH[arch]}.rpm"
+        # nfpm's own rule (internal/cmd/package.go) takes a --target as a folder only when that path is an existing
+        # directory, and as the file itself otherwise. This model reads the extension instead. The two rules agree
+        # for every --target of client-release.yml: dist/, a folder that download-artifact fills before nfpm runs,
+        # and a name with the packager's extension. A new target that is neither would need this rule changed to
+        # stat the path.
+        outputs[packager] = Path(target) if target.endswith(f".{packager}") else Path(target) / file_name
     return outputs
 
 
@@ -791,25 +822,38 @@ def rename_loop(root: Path) -> str:
     return textwrap.dedent("\n".join(lines[start : end + 1])) + "\n"
 
 
+# The shells the rename loop runs under. The package step has no shell key, so GitHub runs it as bash -e {0} on
+# Ubuntu. The explicit shell: bash form is bash --noprofile --norc -eo pipefail {0}. Both must stop at a failing command.
+RUN_SHELLS = (
+    ["bash", "-e", "-c"],
+    ["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c"],
+)
+
+
 def renamed_linux_names(root: Path, version: str) -> dict[str, str]:
     """The deb and rpm names the release job publishes: nfpm's files, run through the workflow's rename loop."""
     outputs = nfpm_outputs(root, version)
-    names = {}
-    with tempfile.TemporaryDirectory() as tmp:
-        base = Path(tmp)
-        for path in outputs.values():
-            (base / path).parent.mkdir(parents=True, exist_ok=True)
-            (base / path).touch()
-        subprocess.run(["bash", "-c", rename_loop(root)], cwd=base, check=True)
-        for packager, path in outputs.items():
-            if (base / path).exists():
-                names[packager] = path.name  # the loop left the "~" in place, so the check fails
-                continue
-            renamed = path.with_name(path.name.replace("~", "-"))
-            if not (base / renamed).exists():
-                raise AssertionError(f"the rename loop lost {path}")
-            names[packager] = renamed.name
-    return names
+    results = []
+    for shell in RUN_SHELLS:
+        names = {}
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            for path in outputs.values():
+                (base / path).parent.mkdir(parents=True, exist_ok=True)
+                (base / path).touch()
+            subprocess.run([*shell, rename_loop(root)], cwd=base, check=True)
+            for packager, path in outputs.items():
+                if (base / path).exists():
+                    names[packager] = path.name  # the loop left the "~" in place, so the check fails
+                    continue
+                renamed = path.with_name(path.name.replace("~", "-"))
+                if not (base / renamed).exists():
+                    raise AssertionError(f"the rename loop lost {path}")
+                names[packager] = renamed.name
+        results.append(names)
+    if any(names != results[0] for names in results):
+        raise AssertionError(f"the rename loop names differ by shell: {results}")
+    return results[0]
 
 
 def macos_pkg_templates(root: Path) -> list[str]:
@@ -911,6 +955,42 @@ class MutatedCopiesTest(unittest.TestCase):
     def test_a_quoted_yaml_name_is_the_same_name_and_passes(self):
         root = self.copy_with({"packaging/nfpm.yaml": [("name: open-pact-client\n", 'name: "open-pact-client"\n')]})
         self.assertEqual(release_link_problems(root, "v1.2.3-rc.1"), [])
+
+    def test_a_literal_version_in_the_config_is_used_as_is(self):
+        root = self.copy_with({"packaging/nfpm.yaml": [("version: ${VERSION}\n", "version: 9.9.9\n")]})
+        problems = release_link_problems(root, "v1.2.3")
+        self.assertTrue(any("9.9.9" in p for p in problems), problems)
+
+    def test_a_release_in_the_config_renames_the_deb_as_well_as_the_rpm(self):
+        root = self.copy_with({"packaging/nfpm.yaml": [("version: ${VERSION}\n", 'version: ${VERSION}\nrelease: "2"\n')]})
+        problems = release_link_problems(root, "v1.2.3")
+        self.assertTrue(any("open-pact-client_1.2.3-2_amd64.deb" in p for p in problems), problems)
+        self.assertTrue(any("open-pact-client-1.2.3-2.x86_64.rpm" in p for p in problems), problems)
+
+    def test_a_failing_step_before_the_move_fails_the_rename_like_actions(self):
+        root = self.copy_with({WORKFLOW_REL: [('then mv "$path"', 'then false; mv "$path"')]})
+        with self.assertRaises(subprocess.CalledProcessError):
+            release_link_problems(root, "v1.2.3-rc.1")
+
+    def test_a_yaml_escape_in_the_config_name_fails_loudly_instead_of_passing(self):
+        root = self.copy_with({"packaging/nfpm.yaml": [("name: open-pact-client\n", 'name: "\x5cu006fpen-pact-client"\n')]})
+        with self.assertRaises(AssertionError):
+            release_link_problems(root, "v1.2.3-rc.1")
+
+
+class TopLevelScalarsTest(unittest.TestCase):
+    def test_a_plain_or_quoted_value_is_read_without_its_quotes(self):
+        scalars = top_level_scalars('name: "open-pact-client"\nversion: ${VERSION}\n')
+        self.assertEqual(scalars, {"name": "open-pact-client", "version": "${VERSION}"})
+
+    def test_a_backslash_escape_raises(self):
+        with self.assertRaises(AssertionError):
+            top_level_scalars('name: "\x5cu006fpen-pact-client"\n')
+
+    def test_a_flow_anchor_or_alias_value_raises(self):
+        for line in ("name: [open-pact-client]\n", "name: {a: b}\n", "name: &n open-pact-client\n", "name: *n\n"):
+            with self.subTest(line=line), self.assertRaises(AssertionError):
+                top_level_scalars(line)
 
 
 if __name__ == "__main__":
