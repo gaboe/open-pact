@@ -3,8 +3,8 @@
 use super::{CONNECT_WAIT_MINUTES, Clause, Policy, Probe};
 use super::{
     CheckWords, ChromeWords, EngineWords, EntraWords, FailingWords, FleetWords, IssueWords,
-    LinkWords, MenuWords, NoteWords, OpenStep, RemoveWords, ScheduleWords, ScreenWords, SetupWords,
-    StatusWords, ThemeWords, TimeWords, UpdateWords, Words,
+    LinkWords, MenuWords, NoteWords, OpenStep, RemoveWords, ScheduleWords, ScreenWords, SentWords,
+    SetupWords, StatusWords, ThemeWords, TimeWords, UpdateWords, Words,
 };
 use crate::lang::Lang;
 use time::macros::format_description;
@@ -23,6 +23,26 @@ pub const WORDS: Words = Words {
         off: "Company sign-in: off",
         unknown: "Company sign-in: unknown (gateway does not report it)",
         copy_join_link: "Copy join link",
+    },
+    sent: SentWords {
+        link: "Show what was sent",
+        title: "Sent data",
+        sent_to: |gateway: &str| format!("Sent to: {gateway}"),
+        empty: "Nothing was sent yet.",
+        damaged: "Part of the log could not be read. The sends below are the ones that could be read.",
+        checks: |count: usize| match count {
+            1 => "1 check".to_owned(),
+            count => format!("{count} checks"),
+        },
+        accepted: "Accepted",
+        denied: "Denied",
+        no_verdict: "Answer not confirmed",
+        what_sent: "What was sent",
+        gateway_answer: "Gateway answer",
+        raw_form: "Raw form",
+        fingerprint: "Fingerprint (sha256)",
+        unreadable: "The result in this send could not be verified. Its raw form is below.",
+        show_older: "Show older",
     },
     menu: MenuWords {
         check_updates: "Check for Updates…",

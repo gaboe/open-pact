@@ -260,6 +260,12 @@ impl Session {
         .await
     }
 
+    /// What this device sent and where, newest first: the document of `log show --json`. `limit`
+    /// keeps the newest sends only. Reads the log and writes no file.
+    pub fn sent_data(&self, limit: Option<usize>) -> Result<crate::SentData> {
+        crate::sent_data::read(&self.home, limit)
+    }
+
     /// Whether agreeing to this manifest turns automatic sending on, as `accept` decides it: the
     /// manifest has a schedule, sending is off, and the owner did not choose off.
     pub fn agreeing_turns_sending_on(&self, preview: &AcceptPreview) -> bool {

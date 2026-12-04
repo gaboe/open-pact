@@ -828,7 +828,7 @@ fn timestamp(time: OffsetDateTime) -> String {
 
 type Outcome = (&'static str, Vec<String>, Vec<String>);
 
-fn outcome_of(record: &locallog::Record) -> Result<Outcome> {
+pub(crate) fn outcome_of(record: &locallog::Record) -> Result<Outcome> {
     let response = if record.response_incomplete {
         None
     } else {

@@ -54,6 +54,33 @@ pub struct Words {
     pub engine: EngineWords,
     pub schedule: ScheduleWords,
     pub entra: EntraWords,
+    pub sent: SentWords,
+}
+
+/// The Sent data page: what this device sent to the company, and the answers.
+pub struct SentWords {
+    /// The link on the status screen that opens the page.
+    pub link: &'static str,
+    pub title: &'static str,
+    /// The line that names the gateway; the argument is its address.
+    pub sent_to: fn(&str) -> String,
+    pub empty: &'static str,
+    /// Some lines of the log could not be read; the sends that could be read are shown.
+    pub damaged: &'static str,
+    /// "21 checks": how many checks one send holds.
+    pub checks: fn(usize) -> String,
+    /// What the gateway decided about a send.
+    pub accepted: &'static str,
+    pub denied: &'static str,
+    /// A send whose answer is lost or unusable: the log holds no verdict.
+    pub no_verdict: &'static str,
+    pub what_sent: &'static str,
+    pub gateway_answer: &'static str,
+    pub raw_form: &'static str,
+    pub fingerprint: &'static str,
+    /// A send that holds no claim that verifies: only its raw form can be shown.
+    pub unreadable: &'static str,
+    pub show_older: &'static str,
 }
 
 /// The company sign-in line of the administrator app's Devices screen.
@@ -1203,12 +1230,42 @@ pub(crate) mod wording_checks {
             EN.engine.restarted,
             EN.engine.manifest_changed,
         ];
+        texts.extend(sent_static_texts().map(|(english, _)| english));
         texts.extend(ALL_STEPS.map(|step| (EN.screen.open_step)(step)));
         texts.extend(EN.issue.control_names.iter().map(|(_, name)| *name));
         texts.extend(CS.check.names.iter().map(|(english, _)| *english));
         texts.extend(CS.check.values.iter().map(|(english, _)| *english));
         texts.extend(CS.check.lines.iter().map(|(english, _)| *english));
         texts
+    }
+
+    /// The static texts of the Sent data page, in English and in Czech. A small table of its own:
+    /// the one of `every_czech_static_text_differs_from_its_english_text` is at the stack limit of a
+    /// debug test already.
+    fn sent_static_texts() -> [(&'static str, &'static str); 13] {
+        [
+            (EN.sent.link, CS.sent.link),
+            (EN.sent.title, CS.sent.title),
+            (EN.sent.empty, CS.sent.empty),
+            (EN.sent.damaged, CS.sent.damaged),
+            (EN.sent.accepted, CS.sent.accepted),
+            (EN.sent.denied, CS.sent.denied),
+            (EN.sent.no_verdict, CS.sent.no_verdict),
+            (EN.sent.what_sent, CS.sent.what_sent),
+            (EN.sent.gateway_answer, CS.sent.gateway_answer),
+            (EN.sent.raw_form, CS.sent.raw_form),
+            (EN.sent.fingerprint, CS.sent.fingerprint),
+            (EN.sent.unreadable, CS.sent.unreadable),
+            (EN.sent.show_older, CS.sent.show_older),
+        ]
+    }
+
+    #[test]
+    fn every_czech_sent_text_differs_from_its_english_text_and_is_not_empty() {
+        for (english, czech) in sent_static_texts() {
+            assert!(!english.is_empty() && !czech.is_empty());
+            assert_ne!(english, czech);
+        }
     }
 
     #[test]
@@ -1506,6 +1563,18 @@ pub(crate) mod wording_checks {
             (CS.status.machine_copy)("/x"),
             "StatusWords::machine_copy"
         );
+        assert_ne!(
+            (EN.sent.sent_to)("pact.example.com"),
+            (CS.sent.sent_to)("pact.example.com"),
+            "SentWords::sent_to"
+        );
+        for count in [1, 2, 5] {
+            assert_ne!(
+                (EN.sent.checks)(count),
+                (CS.sent.checks)(count),
+                "SentWords::checks"
+            );
+        }
         for (english, czech, name) in [
             (
                 (EN.status.check_accepted)("14:32"),
@@ -1960,6 +2029,10 @@ mod tests {
             (CS.engine.denied)("fictional reason"),
             (CS.engine.check_failed)("fictional error"),
             (CS.engine.changes)(2),
+            (CS.sent.sent_to)("pact.example.com"),
+            (CS.sent.checks)(1),
+            (CS.sent.checks)(3),
+            (CS.sent.checks)(21),
             (CS.engine.steps_notes)(1, 2),
             (CS.engine.steps_done_left)(1, 2),
             (CS.engine.failed)("fictional error"),

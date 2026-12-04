@@ -4882,6 +4882,7 @@ name = "open-pact-app"
 version = "0.10.3"
 dependencies = [
  "anyhow",
+ "gpui-base",
  "gpui-component",
  "gpui-kit-assets",
  "gpui-pre",

@@ -36,6 +36,7 @@ use std::{
 };
 
 mod rules_view;
+mod sent_view;
 mod status_view;
 
 /// The app name in the window title, the menus and the launch.
@@ -68,6 +69,8 @@ enum Screen {
     /// The company rules: the signed manifest, its controls, and each stored version checked against
     /// the log.
     Rules(Arc<open_pact_client::CompanyRules>),
+    /// What this device sent to the company, newest first, read from its own log. Reads only.
+    Sent(Arc<open_pact_client::SentData>),
     /// The list of what removing open-pact does: the client library's steps, and the notes of the
     /// app: how the owner removes the app and the command line tool copy by hand.
     Uninstall(Arc<(UninstallPlan, Vec<RemovalNote>)>),
@@ -245,6 +248,8 @@ enum Operation {
     Changes,
     /// The company rules and their history. Reads only; writes no file.
     Rules,
+    /// What this device sent and where, read from its log. Reads only; writes no file.
+    SentData,
     /// The manifest the owner read in the preview: only that one is signed.
     Accept(open_pact_core::ManifestHash),
     Schedule(bool),
@@ -413,6 +418,8 @@ enum Outcome {
     Changes(AcceptPreview, bool),
     /// The company rules, read without a write.
     Rules(open_pact_client::CompanyRules),
+    /// What the log of this device holds about its sends.
+    SentData(open_pact_client::SentData),
     /// The accept signed and moved the device, and the check ran at once. `warning`: automatic
     /// sending did not turn on (the failure and the command to retry). `check`: the claim of the
     /// check, or why the check failed.
@@ -575,6 +582,7 @@ impl Outcome {
             Self::Rechecked(check, _, _, _) => (e.denied)(&check.reasons.join("; ")),
             Self::Changes(changes, _) => (e.changes)(changes.changes.len()),
             Self::Rules(_) => w.status.company_rules.into(),
+            Self::SentData(_) => w.sent.title.into(),
             Self::Accepted { status, check, .. } => match check {
                 Ok(_) => verdict_text(w, status.verdict),
                 Err(error) => format!(
@@ -910,6 +918,8 @@ struct AppView {
     /// The generation of the number. A new status with other hashes, a read that starts, and a
     /// history without a number each count it up; the answer of an older read is dropped.
     version_load: u64,
+    /// The Sent data screen: the rows that are open, how many sends show, and the Copy buttons.
+    sent: sent_view::SentView,
     /// The systems and the versions of the Company rules screen that are open, by their place in
     /// the list.
     open_systems: std::collections::BTreeSet<usize>,
@@ -1015,6 +1025,7 @@ impl AppView {
             #[cfg(not(test))]
             version_source: std::rc::Rc::new(read_rules_version),
             version_load: 0,
+            sent: sent_view::SentView::new(),
             open_systems: Default::default(),
             open_versions: Default::default(),
             language_choice: {
@@ -1324,6 +1335,11 @@ impl AppView {
                     .await
                     .map_err(|e| format!("{e:#}"))?;
                 Ok(Outcome::Rules(rules))
+            }),
+            Operation::SentData => engine.call("Sent data", Outcome::summary, async move {
+                let session = session_of(&installed)?;
+                let sent = session.sent_data(None).map_err(|e| format!("{e:#}"))?;
+                Ok(Outcome::SentData(sent))
             }),
             Operation::Accept(shown) => engine.call("Accept", Outcome::summary, async move {
                 let session = session_of(&installed)?;
@@ -1770,6 +1786,12 @@ impl AppView {
                 // The page scroll is shared by every screen: the rules start at their top.
                 self.page_scroll.set_offset(gpui::point(px(0.), px(0.)));
                 self.screen = Screen::Rules(Arc::new(rules));
+            }
+            Ok(Outcome::SentData(sent)) => {
+                self.reset_sent_view();
+                // The page scroll is shared by every screen: the page starts at its top.
+                self.page_scroll.set_offset(gpui::point(px(0.), px(0.)));
+                self.screen = Screen::Sent(Arc::new(sent));
             }
             Ok(Outcome::Accepted {
                 status,
@@ -2814,6 +2836,7 @@ impl AppView {
                         )),
                 ),
             Screen::Rules(rules) => self.rules_screen(&rules, cx),
+            Screen::Sent(sent) => self.sent_screen(&sent, cx),
             Screen::Changed(preview) => {
                 let (changes, turns_on) = (&preview.0, preview.1);
                 let shown = changes.published_hash.clone();
@@ -4041,6 +4064,15 @@ fn snapshots(output: PathBuf) {
             "client-r-rules-alarm",
             Screen::Rules(Arc::new(samples::rules_alarm())),
         ),
+        ("client-t-sent-empty", Screen::Sent(Arc::new(samples::sent_data_empty()))),
+        ("client-t-sent-empty-cs", Screen::Sent(Arc::new(samples::sent_data_empty()))),
+        ("client-t-sent-folded", Screen::Sent(Arc::new(samples::sent_data()))),
+        ("client-t-sent-expanded", Screen::Sent(Arc::new(samples::sent_data()))),
+        ("client-t-sent-expanded-cs", Screen::Sent(Arc::new(samples::sent_data()))),
+        ("client-t-sent-expanded-420", Screen::Sent(Arc::new(samples::sent_data()))),
+        ("client-t-sent-raw", Screen::Sent(Arc::new(samples::sent_data()))),
+        ("client-t-sent-damaged", Screen::Sent(Arc::new(samples::sent_data_damaged()))),
+        ("client-t-sent-older", Screen::Sent(Arc::new(samples::sent_data_long(60)))),
         (
             "client-6-changed",
             Screen::Changed(Arc::new((samples::changes(), false))),
@@ -4168,8 +4200,10 @@ fn snapshots(output: PathBuf) {
             Screen::UninstallLost("The job org.open-pact.report.0123456789abcdef is not in the list you approved. Nothing was removed. Run uninstall again for a new list.".into()),
         ),
     ] {
-        // OPEN_PACT_SHOTS_ONLY=client-r draws only the pictures whose name starts so.
+        // OPEN_PACT_SHOTS_ONLY=client-r draws only the pictures whose name starts so. The runner of
+        // the pictures passes only names that end in _SHOTS, so OPEN_PACT_ONLY_SHOTS says the same.
         if let Ok(only) = std::env::var("OPEN_PACT_SHOTS_ONLY")
+            .or_else(|_| std::env::var("OPEN_PACT_ONLY_SHOTS"))
             && !name.starts_with(&only)
         {
             continue;
@@ -4180,6 +4214,9 @@ fn snapshots(output: PathBuf) {
             _ if name.starts_with("client-s-") => (520., 560.),
             _ if name.contains("-420") => (420., 1500.),
             _ if name.contains("-460") => (460., 1100.),
+            _ if name.starts_with("client-t-sent-expanded") || name == "client-t-sent-raw" => {
+                (520., 1700.)
+            }
             "client-9-actions" | "client-9-actions-cs" | "client-a-vpn-only" => (1100., 980.),
             "client-2-review" | "client-2-review-cs" => (520., 1240.),
             _ if name.starts_with("client-g") => (520., 1240.),
@@ -4337,6 +4374,12 @@ fn snapshots(output: PathBuf) {
                     if name.starts_with("client-8-denied") {
                         app.last_check = Some(samples::denied_check());
                         app.all_controls = true;
+                    }
+                    if name.starts_with("client-t-sent-expanded") || name == "client-t-sent-raw" {
+                        app.sent.open.insert(0);
+                    }
+                    if name == "client-t-sent-raw" {
+                        app.sent.raw_open.insert(0);
                     }
                     if name == "client-d2-old-zip-copy" {
                         app.old_copy = Some("/Users/fictional/Applications/open-pact.app".into());
@@ -6001,6 +6044,23 @@ mod tests {
             seen.iter().all(|inside| *inside),
             "Tab keeps the control in view"
         );
+        // On to the Check now button, wherever the 40 steps ended in the cycle of tab stops: the page
+        // shows the footer once the focus is there.
+        let check = view
+            .read_with(cx, |view, _| {
+                view.zones
+                    .borrow()
+                    .get("check")
+                    .map(|zone| zone.handle.clone())
+            })
+            .expect("the footer has the Check now button");
+        for _ in 0..40 {
+            if cx.update(|window, cx| check.contains_focused(window, cx)) {
+                break;
+            }
+            cx.update(|window, cx| window.focus_next(cx));
+            settle(cx);
+        }
         assert!(
             shown(cx, "check") || shown(cx, "checks"),
             "the footer is in view at the end"

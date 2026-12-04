@@ -65,6 +65,7 @@ mod rules;
 mod schedule;
 #[cfg(target_os = "macos")]
 mod secure_enclave;
+mod sent_data;
 mod session;
 pub mod status;
 mod timings;
@@ -127,6 +128,7 @@ pub use schedule::CONNECT_REUSE_SECS;
 pub use schedule::Command as ScheduleCommand;
 pub use schedule::JobStatus;
 pub use schedule::Retarget;
+pub use sent_data::{SendResult, Sent, SentData};
 pub use session::{Cancelled, JoinChoices, Session};
 pub use status::{EnrolmentChanged, Options as StatusOptions};
 pub use uninstall::{Enrolled, Plan as UninstallPlan, Run as UninstallRun, Step as UninstallStep};
@@ -160,6 +162,9 @@ pub fn prints_json(command: &Command) -> bool {
                     command: ManifestCommand::Check { json: true }
                 }
                 | Command::Uninstall { json: true, .. }
+                | Command::Log {
+                    command: LogCommand::Show { json: true, .. }
+                }
         ),
     }
 }
@@ -226,8 +231,15 @@ pub enum ManifestCommand {
 #[derive(Clone, Debug)]
 pub enum LogCommand {
     Head,
-    Prove { index: Option<u64> },
-    Show,
+    Prove {
+        index: Option<u64>,
+    },
+    /// `json`: print the sends as one document ([`SentData`]), newest first; `limit` keeps the
+    /// newest ones only (`--json` only).
+    Show {
+        json: bool,
+        limit: Option<usize>,
+    },
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -6374,6 +6386,23 @@ async fn log_prove(home: &Home, index: Option<u64>, insecure_dev: bool) -> Resul
     Ok(ExitCode::SUCCESS)
 }
 
+/// Runs `log show --json`: one document with the sends, or the error document.
+async fn log_show_json(home: &Home, limit: Option<usize>) -> ExitCode {
+    json_out::scope(
+        json_out::Json::new(std::io::stdout(), json_out::Answers::default()),
+        async {
+            match sent_data::read(home, limit) {
+                Ok(data) => {
+                    json_out::document(&data);
+                    json_out::settle(ExitCode::SUCCESS)
+                }
+                Err(error) => json_out::settle(json_out::failed(&format!("{error:#}"))),
+            }
+        },
+    )
+    .await
+}
+
 fn log_show(path: &Path) -> Result<()> {
     let records = locallog::read(path)?;
     if records.is_empty() {
@@ -6436,7 +6465,7 @@ pub(crate) fn home_access(command: &Command) -> HomeAccess {
             schedule::Command::Run { system: false, .. } => HomeAccess::Tick,
         },
         Command::Log { command } => match command {
-            LogCommand::Head | LogCommand::Show => HomeAccess::Reads,
+            LogCommand::Head | LogCommand::Show { .. } => HomeAccess::Reads,
             LogCommand::Prove { .. } => HomeAccess::Writes,
         },
         Command::Uninstall { dry_run: true, .. } => HomeAccess::Reads,
@@ -6680,8 +6709,11 @@ async fn dispatch(
             command: LogCommand::Prove { index },
         } => log_prove(home, index, insecure_dev).await,
         Command::Log {
-            command: LogCommand::Show,
+            command: LogCommand::Show { json: false, .. },
         } => log_show(&home.file("claims.jsonl")).map(|()| ExitCode::SUCCESS),
+        Command::Log {
+            command: LogCommand::Show { json: true, limit },
+        } => Ok(log_show_json(home, limit).await),
         Command::DeleteDeviceKey => {
             DeviceKey::delete(&home.0)?;
             println!("Device key deleted.");
@@ -13436,7 +13468,20 @@ grace = "1d"
             (run_tick(false), HomeAccess::Tick),
             (run_tick(true), HomeAccess::Own),
             (log(LogCommand::Head), HomeAccess::Reads),
-            (log(LogCommand::Show), HomeAccess::Reads),
+            (
+                log(LogCommand::Show {
+                    json: false,
+                    limit: None,
+                }),
+                HomeAccess::Reads,
+            ),
+            (
+                log(LogCommand::Show {
+                    json: true,
+                    limit: Some(5),
+                }),
+                HomeAccess::Reads,
+            ),
             (log(LogCommand::Prove { index: None }), HomeAccess::Writes),
             (Command::DeleteDeviceKey, HomeAccess::Writes),
             (
@@ -15423,7 +15468,16 @@ grace = "1d"
                 command: LogCommand::Head,
             },
             Command::Log {
-                command: LogCommand::Show,
+                command: LogCommand::Show {
+                    json: true,
+                    limit: None,
+                },
+            },
+            Command::Log {
+                command: LogCommand::Show {
+                    json: false,
+                    limit: None,
+                },
             },
             Command::Uninstall {
                 dry_run: true,

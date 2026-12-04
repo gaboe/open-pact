@@ -297,7 +297,7 @@ The first sync verifies the gateway signature with the pinned log key and enforc
 
 If private log access is denied, `check` asks for this device's status. A pending device gets an IT approval message. A revoked device gets a revocation message. Both return exit code 1 without sending a claim.
 
-Run `open-pact-client log head` to show the last verified checkpoint. Run `open-pact-client log prove` to verify the inclusion proof for this device's enrolment. Run `open-pact-client log show` to print claims and gateway responses.
+Run `open-pact-client log head` to show the last verified checkpoint. Run `open-pact-client log prove` to verify the inclusion proof for this device's enrolment. Run `open-pact-client log show` to print claims and gateway responses. Run `open-pact-client log show --json [--limit N]` to print one document, `{"sends": [...], "damaged": bool}`, newest send first: each send has `time`, `sent_sha256`, `destination` (the gateway of this device's enrolment), `result` (`accepted`, `denied`, or `null` when the answer is lost or unusable), `checks`, `claim` (the verified claim, or `null`), `raw` (the sent text) and `response` (the gateway's answer, as JSON when it is JSON). `damaged` is true when some lines of the log could not be read; the sends that could be read are still printed. The desktop app shows the same document on its Sent data page. The sends go only to the company gateway: witnesses get nothing from the device.
 
 ## Check a manifest draft
 

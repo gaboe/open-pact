@@ -490,8 +490,28 @@ impl AppView {
                 .pb(px(18.))
                 .child(
                     div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_x_3()
                         .min_w_0()
-                        .when_some(checked, |left, text| left.child(note(text))),
+                        .when_some(checked, |left, text| left.child(note(text)))
+                        // The log of this device, shown as it is: what was sent and where.
+                        .child(
+                            self.in_view(
+                                "sent-data",
+                                self.button(
+                                    "sent-data",
+                                    w.sent.link,
+                                    |_, _| Operation::SentData,
+                                    false,
+                                    cx,
+                                )
+                                .ghost()
+                                .small(),
+                                cx,
+                            ),
+                        ),
                 )
                 .child(
                     column()

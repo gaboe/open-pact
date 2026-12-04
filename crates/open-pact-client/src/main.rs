@@ -166,7 +166,15 @@ enum LogCommand {
     /// Fetch and verify the inclusion proof of one log entry [default: this device's enrolment]
     Prove { index: Option<u64> },
     /// Print every claim this device sent and the gateway's response
-    Show,
+    Show {
+        /// Print one JSON document: the sends, newest first, each with the claim, the sent bytes
+        /// and the answer, and whether some of the log could not be read
+        #[arg(long)]
+        json: bool,
+        /// Print only the newest N sends
+        #[arg(long, requires = "json", value_name = "N")]
+        limit: Option<usize>,
+    },
 }
 
 /// The options of `status`.
@@ -301,7 +309,7 @@ impl From<Command> for client::Command {
                 command: match command {
                     LogCommand::Head => client::LogCommand::Head,
                     LogCommand::Prove { index } => client::LogCommand::Prove { index },
-                    LogCommand::Show => client::LogCommand::Show,
+                    LogCommand::Show { json, limit } => client::LogCommand::Show { json, limit },
                 },
             },
             Command::Uninstall { dry_run, yes, json } => {
@@ -513,6 +521,14 @@ mod tests {
         assert!(parse(&["accept", "--preview", "--yes"]).is_err());
         assert!(parse(&["manifest", "history", "--json"]).is_ok());
         assert!(parse(&["manifest", "history", "--yes"]).is_err());
+        assert!(parse(&["log", "show"]).is_ok());
+        assert!(parse(&["log", "show", "--json"]).is_ok());
+        assert!(parse(&["log", "show", "--json", "--limit", "5"]).is_ok());
+        assert!(
+            parse(&["log", "show", "--limit", "5"]).is_err(),
+            "a limit belongs to the JSON document"
+        );
+        assert!(parse(&["log", "show", "--json", "--limit", "many"]).is_err());
     }
     #[test]
     fn startup_vpn_recovery_runs_only_for_the_commands_that_hold_the_home_lock() {

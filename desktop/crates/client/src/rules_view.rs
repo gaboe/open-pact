@@ -12,7 +12,12 @@ use open_pact_client::{
 use runner::text::Tone;
 
 /// A rounded label with an optional icon, in the colours of its tone.
-fn tag(icon: Option<IconName>, text: impl Into<SharedString>, tone: Tone, small: bool) -> Div {
+pub(super) fn tag(
+    icon: Option<IconName>,
+    text: impl Into<SharedString>,
+    tone: Tone,
+    small: bool,
+) -> Div {
     let (ink, _, wash) = tone_colors(tone);
     // The label may be long, so it shrinks to the width of its row and wraps there, never past it.
     div()
@@ -41,7 +46,7 @@ fn tag(icon: Option<IconName>, text: impl Into<SharedString>, tone: Tone, small:
 }
 
 /// The heading of a card: an icon and a name.
-fn card_heading(icon: IconName, text: &str) -> Div {
+pub(super) fn card_heading(icon: IconName, text: &str) -> Div {
     div()
         .flex()
         .items_center()
@@ -687,7 +692,7 @@ impl AppView {
     /// A section that opens and folds. Its header is a tab stop with a visible focus: Tab reaches
     /// it, Enter and Space toggle it (GPUI turns them into a click for a focused element), and the
     /// page scrolls to it when the focus lands.
-    fn disclosure(
+    pub(super) fn disclosure(
         &self,
         key: String,
         open: bool,
@@ -922,7 +927,7 @@ impl AppView {
 }
 
 /// Opens `index` when it is folded, and folds it when it is open.
-fn toggle(set: &mut std::collections::BTreeSet<usize>, index: usize) {
+pub(super) fn toggle(set: &mut std::collections::BTreeSet<usize>, index: usize) {
     if !set.remove(&index) {
         set.insert(index);
     }

@@ -1139,6 +1139,136 @@ pub fn changes_vpn_schedule() -> (AcceptPreview, bool) {
     (preview, false)
 }
 
+/// One fictional send for the Sent data screen. `claim` is the claim that its JWS carries; the raw
+/// text is what went on the wire: the JWS and the certificate request.
+fn sent_item(
+    time: &str,
+    result: Option<open_pact_client::SendResult>,
+    claim: Option<serde_json::Value>,
+    response: serde_json::Value,
+    digits: &str,
+) -> open_pact_client::Sent {
+    let jws = format!(
+        "{}.{}.{}",
+        "eyJhbGciOiJFUzI1NiIsInR5cCI6Im9wZW4tcGFjdC1jbGFpbStqd3MifQ",
+        "ZmljdGlvbmFsLWNsYWltLXBheWxvYWQtZm9yLXRoZS1waWN0dXJlcw".repeat(6),
+        "ZmljdGlvbmFsLXNpZ25hdHVyZQ",
+    );
+    let raw = serde_json::json!({
+        "jws": jws,
+        "csr_pem": "-----BEGIN CERTIFICATE REQUEST-----\nZmljdGlvbmFsIHJlcXVlc3Q=\n-----END CERTIFICATE REQUEST-----\n",
+    });
+    open_pact_client::Sent {
+        time: time.into(),
+        sent_sha256: format!("{digits:0<64}"),
+        destination: Some("https://pact.example.com".into()),
+        result,
+        checks: claim
+            .as_ref()
+            .and_then(|claim| claim["results"].as_object())
+            .map(|results| results.len()),
+        claim,
+        raw: raw.to_string(),
+        response,
+    }
+}
+
+fn sent_claim(time: &str, nonce: &str, firewall: &str) -> serde_json::Value {
+    serde_json::json!({
+        "client": "open-pact-client 0.10.3",
+        "device": "p-3f9c1a7e5b2d",
+        "device_key": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEfictional",
+        "manifest": hash("a1").as_str(),
+        "nonce": nonce,
+        "os": "macos",
+        "results": {
+            "disk_encryption": "on",
+            "firewall": firewall,
+            "os_updates": "current",
+            "screen_lock": 300,
+            "vpn_client": "installed",
+        },
+        "time": time,
+        "trust_level": "L1",
+    })
+}
+
+/// Three sends, newest first: an accepted one, a denied one, and one whose answer was lost.
+pub fn sent_data() -> open_pact_client::SentData {
+    use open_pact_client::SendResult;
+    open_pact_client::SentData {
+        sends: vec![
+            sent_item(
+                "2026-11-16T14:30:12Z",
+                Some(SendResult::Accepted),
+                Some(sent_claim("2026-11-16T14:30:11Z", "n-0003", "on")),
+                serde_json::json!({
+                    "status": "accepted",
+                    "warnings": [],
+                    "certificate_pem": "-----BEGIN CERTIFICATE-----\nZmljdGlvbmFsIGNlcnRpZmljYXRl\n-----END CERTIFICATE-----\n",
+                    "ca_pem": "-----BEGIN CERTIFICATE-----\nZmljdGlvbmFsIGNh\n-----END CERTIFICATE-----\n",
+                    "log_checkpoint": "pact.example.com/log\n41\nZmljdGlvbmFsIHJvb3Q=\n",
+                }),
+                "9f2c",
+            ),
+            sent_item(
+                "2026-11-15T09:02:40Z",
+                Some(SendResult::Denied),
+                Some(sent_claim("2026-11-15T09:02:39Z", "n-0002", "off")),
+                serde_json::json!({
+                    "status": "denied",
+                    "reasons": ["firewall = off, on required, grace 1d ended"],
+                }),
+                "4b7e",
+            ),
+            sent_item(
+                "2026-11-14T08:15:03Z",
+                None,
+                Some(sent_claim("2026-11-14T08:15:02Z", "n-0001", "on")),
+                serde_json::Value::String("upstream unavailable".into()),
+                "c01d",
+            ),
+        ],
+        damaged: false,
+    }
+}
+
+/// A log that holds no send.
+pub fn sent_data_empty() -> open_pact_client::SentData {
+    open_pact_client::SentData {
+        sends: Vec::new(),
+        damaged: false,
+    }
+}
+
+/// The sends that could be read, and the note that part of the log could not be.
+pub fn sent_data_damaged() -> open_pact_client::SentData {
+    let mut data = sent_data();
+    data.sends.truncate(2);
+    data.damaged = true;
+    data
+}
+
+/// A send of this many hours before `now`, for a list of more than one page.
+pub fn sent_data_long(count: usize) -> open_pact_client::SentData {
+    let mut data = sent_data();
+    let template = data.sends[0].clone();
+    data.sends = (0..count)
+        .map(|index| {
+            let mut send = template.clone();
+            send.time = format!(
+                "2026-10-{:02}T08:{:02}:00Z",
+                1 + index / 60 % 28,
+                index % 60
+            );
+            send.sent_sha256 = format!("{index:0>64x}");
+            send
+        })
+        .collect();
+    data.sends.reverse();
+    data
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

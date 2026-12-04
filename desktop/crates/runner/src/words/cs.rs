@@ -3,8 +3,8 @@
 use super::{CONNECT_WAIT_MINUTES, Clause, Policy, Probe};
 use super::{
     CheckWords, ChromeWords, EngineWords, EntraWords, FailingWords, FleetWords, IssueWords,
-    LinkWords, MenuWords, NoteWords, OpenStep, RemoveWords, ScheduleWords, ScreenWords, SetupWords,
-    StatusWords, ThemeWords, TimeWords, UpdateWords, Words,
+    LinkWords, MenuWords, NoteWords, OpenStep, RemoveWords, ScheduleWords, ScreenWords, SentWords,
+    SetupWords, StatusWords, ThemeWords, TimeWords, UpdateWords, Words,
 };
 use crate::lang::Lang;
 use time::macros::format_description;
@@ -23,6 +23,33 @@ pub const WORDS: Words = Words {
         off: "Firemní přihlášení: vypnuto",
         unknown: "Firemní přihlášení: stav neznámý (brána ho nehlásí)",
         copy_join_link: "Kopírovat odkaz pro připojení",
+    },
+    sent: SentWords {
+        link: "Zobrazit, co se odeslalo",
+        title: "Odeslaná data",
+        sent_to: |gateway: &str| format!("Odesláno na: {gateway}"),
+        empty: "Zatím se nic neodeslalo.",
+        damaged: "Část záznamu se nepodařilo přečíst. Níže jsou odeslání, která se přečíst podařilo.",
+        checks: |count: usize| {
+            format!(
+                "{count} {}",
+                plural(
+                    i64::try_from(count).unwrap_or(i64::MAX),
+                    "kontrola",
+                    "kontroly",
+                    "kontrol"
+                )
+            )
+        },
+        accepted: "Přijato",
+        denied: "Odmítnuto",
+        no_verdict: "Odpověď nepotvrzena",
+        what_sent: "Co se odeslalo",
+        gateway_answer: "Odpověď brány",
+        raw_form: "Původní podoba",
+        fingerprint: "Otisk (sha256)",
+        unreadable: "Výsledek v tomto odeslání se nepodařilo ověřit. Jeho původní podoba je níže.",
+        show_older: "Zobrazit starší",
     },
     menu: MenuWords {
         check_updates: "Vyhledat aktualizace…",
