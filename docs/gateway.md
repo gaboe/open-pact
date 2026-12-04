@@ -139,6 +139,14 @@ entra:
   clientId: 00000000-0000-4000-8000-000000000002
   clientSecret: { name: pact-entra, key: client-secret }
   autoApprove: false
+  downloadUrl: https://example.com/releases
+```
+
+With Helm, set the same address on the command line:
+
+```sh
+helm upgrade --install pact deploy/helm/open-pact -f gateway-values.yaml \
+  --set-string entra.downloadUrl=https://example.com/releases
 ```
 
 The Entra portal steps, secret rotation, access limits, offboarding and troubleshooting are in [docs/entra.md](entra.md).

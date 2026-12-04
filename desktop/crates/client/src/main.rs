@@ -772,6 +772,8 @@ struct AppView {
     link: Option<String>,
     /// Whether the invitation field is open. The field is also open while it holds text, for example after a link.
     invitation_open: bool,
+    /// The disclosure opened the invitation field: the keyboard goes to it at the next draw.
+    invitation_focus: bool,
     also_terminal: bool,
     busy: bool,
     /// The number of the operation in flight, or the last one. Each operation's progress loop
@@ -953,6 +955,7 @@ impl AppView {
             invitation: cx.new(|cx| InputState::new(window, cx).placeholder("opi1:…")),
             link: None,
             invitation_open: false,
+            invitation_focus: false,
             also_terminal: true,
             busy: false,
             operation: 0,
@@ -2470,8 +2473,10 @@ impl AppView {
                     .child(runs(w.screen.install_runs, "open-pact-client --version"))
             }
             Screen::Invitation => {
-                let open =
-                    invitation_field_open(self.invitation_open, &self.invitation.read(cx).value());
+                // The field shows when the disclosure opened it, or when it holds text (a link fills it).
+                let typed = self.invitation.read(cx).value();
+                let open = invitation_field_open(self.invitation_open, &typed);
+                let key = SharedString::from("invitation-open");
                 column()
                     .child(title(w.screen.join_title))
                     .child(
@@ -2479,22 +2484,27 @@ impl AppView {
                             .text_color(rgb(pal().ink_2))
                             .child(w.link.invitation_instruction),
                     )
-                    .when(!open, |view| {
-                        view.child(
-                            ghost("invitation-open", w.screen.invitation_disclosure).on_click(
-                                cx.listener(|this, _, window, cx| {
-                                    this.invitation_open = true;
-                                    let focus = this.invitation.read(cx).focus_handle(cx);
-                                    window.focus(&focus, cx);
-                                    cx.notify();
-                                }),
-                            ),
-                        )
+                    // A link that filled the field leaves no disclosure: the field stays open with its text.
+                    .when(typed.is_empty(), |view| {
+                        let header = self.disclosure_header(
+                            &key,
+                            self.invitation_open,
+                            div().child(w.screen.invitation_disclosure),
+                            |view| {
+                                view.invitation_open = !view.invitation_open;
+                                // Opening it moves the keyboard to the field, as the field always did.
+                                view.invitation_focus = view.invitation_open;
+                            },
+                            cx,
+                        );
+                        view.child(self.in_view(key.clone(), header, cx))
                     })
                     .when(open, |view| {
                         view.child(
                             column()
                                 .gap_1p5()
+                                .px(px(4.))
+                                .pb(px(8.))
                                 .child(label(w.screen.invitation_label))
                                 .child(Input::new(&self.invitation)),
                         )
@@ -3531,6 +3541,11 @@ impl Render for AppView {
                 .log
                 .record("Title bar colour", Err::<String, _>(failure));
         }
+        // The disclosure opened the invitation field: the keyboard goes to it.
+        if std::mem::take(&mut self.invitation_focus) && self.invitation_open {
+            let focus = self.invitation.read(cx).focus_handle(cx);
+            window.focus(&focus, cx);
+        }
         let content = self.content(cx);
         // The status button took the flag if it was drawn; on another screen it lapses.
         self.refocus_check = false;
@@ -3872,6 +3887,7 @@ fn snapshots(output: PathBuf) {
         ("client-0-install-460", Screen::Install),
         ("client-0-loading-420", Screen::Loading),
         ("client-1-invitation-420", Screen::Invitation),
+        ("client-1-invitation-open-420", Screen::Invitation),
         (
             "client-2-review-420",
             Screen::Review(Arc::new(samples::preview()), "opi1:fictional".into()),
@@ -3952,6 +3968,7 @@ fn snapshots(output: PathBuf) {
         ("client-n-lock-ups", Screen::Status(Arc::new(samples::report_screen_lock()))),
         ("client-1-invitation", Screen::Invitation),
         ("client-1-invitation-link", Screen::Invitation),
+        ("client-1-invitation-open", Screen::Invitation),
         ("client-1-invitation-cs", Screen::Invitation),
         (
             "client-2-review",
@@ -4276,6 +4293,10 @@ fn snapshots(output: PathBuf) {
                                 .placeholder("opi1:…")
                                 .default_value(opi1)
                         });
+                    }
+                    if name.starts_with("client-1-invitation-open") {
+                        // The disclosure is open: the field shows.
+                        app.invitation_open = true;
                     }
                     if name == "client-1-invitation-link" {
                         // What a join link leaves in the input before the review.

@@ -96,6 +96,10 @@ spec:
               value: {{ .Values.entra.join.maxPerWindow | quote }}
             - name: ENTRA_JOIN_WINDOW_SECS
               value: {{ .Values.entra.join.windowSecs | quote }}
+            {{- if .Values.entra.downloadUrl }}
+            - name: GATEWAY_DOWNLOAD_URL
+              value: {{ .Values.entra.downloadUrl | quote }}
+            {{- end }}
             {{- end }}
             - name: WITNESS_URLS
               value: {{ join "," .Values.log.witnessUrls | quote }}

@@ -157,4 +157,11 @@ tuned="$(helm template t "$chart" "${entra[@]}" --set entra.clientSecret.name=pa
 grep -A1 'name: ENTRA_JOIN_MAX_PER_WINDOW' <<< "$tuned" | grep -q 'value: "2500"' \
   && grep -A1 'name: ENTRA_JOIN_WINDOW_SECS' <<< "$tuned" | grep -q 'value: "30"' \
   || { echo "FAIL: the Entra join limit values do not reach the pod"; exit 1; }
+# The download link is optional. It reaches the pod only when entra.downloadUrl is set.
+! grep -q 'GATEWAY_DOWNLOAD_URL' <<< "$(helm template t "$chart" "${entra[@]}" --set entra.clientSecret.name=pact-entra)" \
+  || { echo "FAIL: rendered GATEWAY_DOWNLOAD_URL without entra.downloadUrl"; exit 1; }
+helm template t "$chart" "${entra[@]}" --set entra.clientSecret.name=pact-entra --set-string entra.downloadUrl=https://example.com/releases \
+  | grep -A1 'name: GATEWAY_DOWNLOAD_URL' | grep -q 'value: "https://example.com/releases"' \
+  || { echo "FAIL: entra.downloadUrl does not reach the pod"; exit 1; }
+echo "renders GATEWAY_DOWNLOAD_URL only when entra.downloadUrl is set"
 echo "the Entra sign-in is off by default; on, it needs the tenant, the client and a Secret, and the client secret never appears as a value"

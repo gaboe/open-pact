@@ -307,13 +307,27 @@ fn is_loopback(url: &reqwest::Url) -> bool {
 
 /// `GATEWAY_DOWNLOAD_URL`: the https address of the page with the installers. Unset or blank means no download section.
 pub fn download_url_from_env() -> anyhow::Result<Option<reqwest::Url>> {
-    parse_download_url(std::env::var("GATEWAY_DOWNLOAD_URL").ok().as_deref())
+    parse_download_url(std::env::var("GATEWAY_DOWNLOAD_URL"))
 }
 
-pub(crate) fn parse_download_url(text: Option<&str>) -> anyhow::Result<Option<reqwest::Url>> {
-    let Some(text) = text.map(str::trim).filter(|v| !v.is_empty()) else {
-        return Ok(None);
+/// Reads the result of `std::env::var` for `GATEWAY_DOWNLOAD_URL`. Only an unset variable means no
+/// download section. A value that is not UTF-8 is an error that names the variable.
+pub(crate) fn parse_download_url(
+    value: Result<String, std::env::VarError>,
+) -> anyhow::Result<Option<reqwest::Url>> {
+    let text = match value {
+        Ok(text) => text,
+        Err(std::env::VarError::NotPresent) => return Ok(None),
+        Err(std::env::VarError::NotUnicode(_)) => {
+            anyhow::bail!(
+                "GATEWAY_DOWNLOAD_URL must be UTF-8 text, an https URL such as https://example.com/open-pact/releases"
+            )
+        }
     };
+    let text = text.trim();
+    if text.is_empty() {
+        return Ok(None);
+    }
     reqwest::Url::parse(text)
         .ok()
         .filter(|url| url.scheme() == "https" && url.host_str().is_some())
@@ -1486,10 +1500,11 @@ mod tests {
 
     #[test]
     fn the_download_url_must_be_https() {
-        assert_eq!(parse_download_url(None).unwrap(), None);
-        assert_eq!(parse_download_url(Some("  ")).unwrap(), None);
+        use std::env::VarError;
+        assert_eq!(parse_download_url(Err(VarError::NotPresent)).unwrap(), None);
+        assert_eq!(parse_download_url(Ok("  ".to_owned())).unwrap(), None);
         assert!(
-            parse_download_url(Some("https://example.com/open-pact/releases"))
+            parse_download_url(Ok("https://example.com/open-pact/releases".to_owned()))
                 .unwrap()
                 .is_some()
         );
@@ -1499,9 +1514,19 @@ mod tests {
             "example.com/open-pact",
             "https://",
         ] {
-            let err = parse_download_url(Some(bad)).expect_err("refused");
+            let err = parse_download_url(Ok(bad.to_owned())).expect_err("refused");
             assert!(err.to_string().contains("GATEWAY_DOWNLOAD_URL"), "{err}");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_download_url_that_is_not_utf8_is_refused_by_name() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+        let raw = std::env::VarError::NotUnicode(OsString::from_vec(vec![b'h', b't', 0xff]));
+        let err = parse_download_url(Err(raw)).expect_err("refused");
+        assert!(err.to_string().contains("GATEWAY_DOWNLOAD_URL"), "{err}");
     }
 
     #[test]
