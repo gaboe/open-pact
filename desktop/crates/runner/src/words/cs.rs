@@ -1557,8 +1557,8 @@ const LIBRARY: &[(&str, &str)] = &[
         "Aktualizujte databázi ClamAV příkazem freshclam.",
     ),
     (
-        "Enable Safe Browsing in every installed Chrome, Edge, Brave, or Firefox browser. Safari is not checked because its settings need Full Disk Access. On macOS the scheduled check reuses the value of your last Check now in the app. It does so only when no company policy decides and only while that value is younger than the time that results stay valid.",
-        "Zapněte Bezpečné procházení v každém nainstalovaném prohlížeči Chrome, Edge, Brave nebo Firefox. Safari se nekontroluje, protože jeho nastavení vyžaduje Úplný přístup k disku. Plánovaná kontrola v macOS znovu použije hodnotu z vašeho posledního Zkontrolovat teď v aplikaci. Učiní tak jen tehdy, když nerozhoduje firemní politika, a jen dokud je hodnota mladší než doba platnosti výsledku.",
+        "Enable Safe Browsing in every installed Chrome, Edge, Brave, or Firefox browser. Safari is not checked because its settings need Full Disk Access. On macOS the scheduled check reuses the value of the last accepted check run in the foreground, such as Check now in the app. It does so only when no company policy decides and only while that value is younger than the time that results stay valid.",
+        "Zapněte Bezpečné procházení v každém nainstalovaném prohlížeči Chrome, Edge, Brave nebo Firefox. Safari se nekontroluje, protože jeho nastavení vyžaduje Úplný přístup k disku. Plánovaná kontrola v macOS znovu použije hodnotu z poslední přijaté kontroly spuštěné na popředí, například Zkontrolovat teď. Učiní tak jen tehdy, když nerozhoduje firemní politika, a jen dokud je hodnota mladší než doba platnosti výsledku.",
     ),
     (
         "Update Microsoft Defender security intelligence in Windows Security > Virus & threat protection.",
