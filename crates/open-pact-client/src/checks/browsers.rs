@@ -208,20 +208,42 @@ fn profiles(root: &Path, firefox: bool) -> Result<Vec<PathBuf>, ()> {
     Ok(found)
 }
 
+/// Where a Mac keeps its settings: the folder of the user, the system folder and the name of the
+/// user. A test points all three at a temporary folder, so that the settings of the real Mac
+/// change no result.
 #[cfg(any(target_os = "macos", test))]
-fn managed(domain: &str, home: &Path) -> Result<Value, ()> {
-    let mut result = Map::new();
-    let mut files = vec![PathBuf::from(format!(
-        "/Library/Managed Preferences/{domain}.plist"
-    ))];
-    if let Some(user) = std::env::var_os("USER") {
-        files.push(
-            Path::new("/Library/Managed Preferences")
-                .join(user)
-                .join(format!("{domain}.plist")),
-        );
+#[derive(Clone, Copy)]
+struct Machine<'a> {
+    home: &'a Path,
+    root: &'a Path,
+    user: Option<&'a std::ffi::OsStr>,
+}
+
+#[cfg(test)]
+impl<'a> Machine<'a> {
+    /// A machine with no system folder and no user name, for a test of one browser.
+    fn isolated(home: &'a Path) -> Machine<'a> {
+        Machine {
+            home,
+            root: Path::new("/nonexistent-system-root"),
+            user: None,
+        }
     }
-    files.push(home.join(format!("Library/Managed Preferences/{domain}.plist")));
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn managed(domain: &str, machine: Machine<'_>) -> Result<Value, ()> {
+    let mut result = Map::new();
+    let system = machine.root.join("Library/Managed Preferences");
+    let mut files = vec![system.join(format!("{domain}.plist"))];
+    if let Some(user) = machine.user {
+        files.push(system.join(user).join(format!("{domain}.plist")));
+    }
+    files.push(
+        machine
+            .home
+            .join(format!("Library/Managed Preferences/{domain}.plist")),
+    );
     for path in files {
         let value = optional_json(&path, true)?;
         for (key, value) in value.as_object().ok_or(())? {
@@ -235,13 +257,17 @@ fn managed(domain: &str, home: &Path) -> Result<Value, ()> {
 }
 
 #[cfg(any(target_os = "macos", test))]
-fn recommended(domain: &str, home: &Path) -> Result<Value, ()> {
+fn recommended(domain: &str, machine: Machine<'_>) -> Result<Value, ()> {
     let mut result = optional_json(
-        &PathBuf::from(format!("/Library/Preferences/{domain}.plist")),
+        &machine
+            .root
+            .join(format!("Library/Preferences/{domain}.plist")),
         true,
     )?;
     let user = optional_json(
-        &home.join(format!("Library/Preferences/{domain}.plist")),
+        &machine
+            .home
+            .join(format!("Library/Preferences/{domain}.plist")),
         true,
     )?;
     for (key, value) in user.as_object().ok_or(())? {
@@ -254,11 +280,11 @@ fn recommended(domain: &str, home: &Path) -> Result<Value, ()> {
 /// as the second part: the policy says nothing, so the profile of the user decides.
 #[cfg(any(target_os = "macos", test))]
 fn chromium_managed(
-    home: &Path,
+    machine: Machine<'_>,
     domain: &str,
     edge: bool,
 ) -> Result<(Value, Option<Protection>), ()> {
-    let policy = managed(domain, home)?;
+    let policy = managed(domain, machine)?;
     let decided = chromium_policy(&policy, edge)
         .is_some()
         .then(|| chromium_with_recommendation(&Value::Object(Map::new()), &policy, None, edge));
@@ -266,16 +292,19 @@ fn chromium_managed(
 }
 
 #[cfg(any(target_os = "macos", test))]
-fn chromium_browser(home: &Path, data: &str, domain: &str, edge: bool) -> Protection {
-    let (policy, decided) = match chromium_managed(home, domain, edge) {
+fn chromium_browser(machine: Machine<'_>, data: &str, domain: &str, edge: bool) -> Protection {
+    let (policy, decided) = match chromium_managed(machine, domain, edge) {
         Ok(managed) => managed,
         Err(()) => return Protection::Unknown,
     };
     if let Some(mandatory) = decided {
         return mandatory;
     }
-    let recommended = recommended(domain, home);
-    let Ok(dirs) = profiles(&home.join("Library/Application Support").join(data), false) else {
+    let recommended = recommended(domain, machine);
+    let Ok(dirs) = profiles(
+        &machine.home.join("Library/Application Support").join(data),
+        false,
+    ) else {
         return Protection::Unknown;
     };
     if dirs.is_empty() {
@@ -378,12 +407,12 @@ fn standard_firefox_profiles(ini: &str) -> bool {
 /// The Firefox policy of a Mac: the file in the app and the managed preferences. `Err`: they
 /// cannot be read or they conflict.
 #[cfg(any(target_os = "macos", test))]
-fn firefox_policy(home: &Path, app: &Path) -> Result<Value, ()> {
+fn firefox_policy(machine: Machine<'_>, app: &Path) -> Result<Value, ()> {
     let mut policy = optional_json(
         &app.join("Contents/Resources/distribution/policies.json"),
         false,
     )?;
-    let plist_policy = managed("org.mozilla.firefox", home)?;
+    let plist_policy = managed("org.mozilla.firefox", machine)?;
     if !plist_policy.as_object().is_some_and(Map::is_empty) {
         // Conflicting policy providers need the browser to resolve precedence.
         if policy.get("policies").is_some() {
@@ -431,18 +460,23 @@ fn firefox_decided_by_policy(policy: &Value) -> Option<Protection> {
     if states.contains(&Some(Protection::Off)) {
         return Some(Protection::Off);
     }
+    // An invalid mandatory value decides: it is unknown, and no remembered value covers it.
+    if states.contains(&Some(Protection::Unknown)) {
+        return Some(Protection::Unknown);
+    }
     let states = states.into_iter().collect::<Option<Vec<_>>>()?;
     Some(merge(&states))
 }
 
 #[cfg(any(target_os = "macos", test))]
-fn firefox(home: &Path, app: &Path) -> Protection {
+fn firefox(machine: Machine<'_>, app: &Path) -> Protection {
+    let home = machine.home;
     match fs::read_to_string(home.join("Library/Application Support/Firefox/profiles.ini")) {
         Ok(ini) if !standard_firefox_profiles(&ini) => return Protection::Unknown,
         Err(e) if e.kind() != ErrorKind::NotFound => return Protection::Unknown,
         _ => (),
     }
-    let Ok(policy) = firefox_policy(home, app) else {
+    let Ok(policy) = firefox_policy(machine, app) else {
         return Protection::Unknown;
     };
     let Ok(dirs) = profiles(
@@ -705,18 +739,18 @@ fn remembered_state(value: &str) -> Protection {
 #[cfg(any(target_os = "macos", test))]
 fn background_state(
     name: &str,
-    home: &Path,
+    machine: Machine<'_>,
     app: &Path,
     domain: &str,
     edge: bool,
 ) -> Option<Protection> {
     if name == "Firefox" {
-        match firefox_policy(home, app) {
+        match firefox_policy(machine, app) {
             Ok(policy) => firefox_decided_by_policy(&policy),
             Err(()) => Some(Protection::Unknown),
         }
     } else {
-        match chromium_managed(home, domain, edge) {
+        match chromium_managed(machine, domain, edge) {
             Ok((_, decided)) => decided,
             Err(()) => Some(Protection::Unknown),
         }
@@ -732,12 +766,19 @@ pub fn macos(run: Run<'_>) -> &'static str {
     let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
         return "unknown";
     };
-    macos_at(&home, Path::new("/"), run)
+    let user = std::env::var_os("USER");
+    let machine = Machine {
+        home: &home,
+        root: Path::new("/"),
+        user: user.as_deref(),
+    };
+    macos_at(machine, run)
 }
 
-/// `macos` for the user folder `home` and the system folder `root`.
+/// `macos` for the folders and the user name of `machine`.
 #[cfg(any(target_os = "macos", test))]
-fn macos_at(home: &Path, root: &Path, run: Run<'_>) -> &'static str {
+fn macos_at(machine: Machine<'_>, run: Run<'_>) -> &'static str {
+    let Machine { home, root, .. } = machine;
     let mut states = vec![];
     // Browsers that only their profile can decide, in the background job.
     let mut left_to_profile = vec![];
@@ -772,9 +813,9 @@ fn macos_at(home: &Path, root: &Path, run: Run<'_>) -> &'static str {
                 Ok(_) => (),
             }
             let state = match run {
-                Run::Foreground if name == "Firefox" => Some(firefox(home, &app)),
-                Run::Foreground => Some(chromium_browser(home, data, domain, edge)),
-                Run::Background { .. } => background_state(name, home, &app, domain, edge),
+                Run::Foreground if name == "Firefox" => Some(firefox(machine, &app)),
+                Run::Foreground => Some(chromium_browser(machine, data, domain, edge)),
+                Run::Background { .. } => background_state(name, machine, &app, domain, edge),
             };
             match state {
                 Some(state) => {
@@ -979,7 +1020,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             chromium_browser(
-                home.path(),
+                Machine::isolated(home.path()),
                 "FictionalBrowser",
                 "org.openpact.fictional-precedence",
                 false
@@ -1023,7 +1064,12 @@ mod tests {
         fs::create_dir_all(&default).unwrap();
         fs::write(default.join("Preferences"), "{}").unwrap();
         assert_eq!(
-            chromium_browser(home.path(), "FictionalBrowser", domain, false),
+            chromium_browser(
+                Machine::isolated(home.path()),
+                "FictionalBrowser",
+                domain,
+                false
+            ),
             Protection::On
         );
 
@@ -1031,7 +1077,12 @@ mod tests {
         fs::create_dir_all(&second).unwrap();
         fs::write(second.join("Preferences"), "invalid JSON").unwrap();
         assert_eq!(
-            chromium_browser(home.path(), "FictionalBrowser", domain, false),
+            chromium_browser(
+                Machine::isolated(home.path()),
+                "FictionalBrowser",
+                domain,
+                false
+            ),
             Protection::On
         );
 
@@ -1041,14 +1092,24 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            chromium_browser(home.path(), "FictionalBrowser", domain, false),
+            chromium_browser(
+                Machine::isolated(home.path()),
+                "FictionalBrowser",
+                domain,
+                false
+            ),
             Protection::Off
         );
 
         fs::write(default.join("Preferences"), "invalid JSON").unwrap();
         fs::write(second.join("Preferences"), "invalid JSON").unwrap();
         assert_eq!(
-            chromium_browser(home.path(), "FictionalBrowser", domain, false),
+            chromium_browser(
+                Machine::isolated(home.path()),
+                "FictionalBrowser",
+                domain,
+                false
+            ),
             Protection::Unknown
         );
     }
@@ -1069,7 +1130,12 @@ mod tests {
         symlink(root.join("SingletonCookie"), root.join("SingletonCookie")).unwrap();
 
         assert_eq!(
-            chromium_browser(home.path(), "FictionalBrowser", domain, false),
+            chromium_browser(
+                Machine::isolated(home.path()),
+                "FictionalBrowser",
+                domain,
+                false
+            ),
             Protection::On
         );
     }
@@ -1092,7 +1158,12 @@ mod tests {
         symlink(file, root.join("Profile 9")).unwrap();
 
         assert_eq!(
-            chromium_browser(home.path(), "FictionalBrowser", domain, false),
+            chromium_browser(
+                Machine::isolated(home.path()),
+                "FictionalBrowser",
+                domain,
+                false
+            ),
             Protection::On
         );
     }
@@ -1107,7 +1178,12 @@ mod tests {
         fs::create_dir_all(&profile).unwrap();
 
         assert_eq!(
-            chromium_browser(home.path(), "FictionalBrowser", domain, false),
+            chromium_browser(
+                Machine::isolated(home.path()),
+                "FictionalBrowser",
+                domain,
+                false
+            ),
             Protection::Unknown
         );
     }
@@ -1392,7 +1468,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             chromium_browser(
-                home.path(),
+                Machine::isolated(home.path()),
                 "FictionalBrowser",
                 "org.openpact.fictional-lock-links",
                 false
@@ -1402,7 +1478,7 @@ mod tests {
         std::os::unix::fs::symlink(&profile, root.join("Profile 1")).unwrap();
         assert_eq!(
             chromium_browser(
-                home.path(),
+                Machine::isolated(home.path()),
                 "FictionalBrowser",
                 "org.openpact.fictional-lock-links",
                 false
@@ -1440,7 +1516,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             chromium_browser(
-                home.path(),
+                Machine::isolated(home.path()),
                 "FictionalBrowser",
                 "org.openpact.fictional-browser",
                 false,
@@ -1459,7 +1535,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             chromium_browser(
-                home.path(),
+                Machine::isolated(home.path()),
                 "FictionalBrowser",
                 "org.openpact.fictional-browser",
                 false,
@@ -1880,7 +1956,13 @@ mod background_tests {
         }
 
         fn at(&self, run: Run<'_>) -> &'static str {
-            macos_at(&self.home(), self.root.path(), run)
+            let home = self.home();
+            let machine = Machine {
+                home: &home,
+                root: self.root.path(),
+                user: Some(std::ffi::OsStr::new("fictional")),
+            };
+            macos_at(machine, run)
         }
 
         fn install(&self, name: &str) -> PathBuf {
@@ -2041,6 +2123,56 @@ mod background_tests {
         assert_eq!(mac.at(Run::Foreground), "n/a");
         assert_eq!(mac.at(REMEMBERED_ON), "n/a");
         assert_eq!(mac.at(NOTHING_REMEMBERED), "n/a");
+    }
+
+    /// An invalid mandatory value is unknown, whatever the app remembers.
+    #[test]
+    fn an_invalid_mandatory_value_is_unknown_whatever_is_remembered() {
+        let mac = Mac::new();
+        let app = mac.install("Firefox");
+        let file = app.join("Contents/Resources/distribution/policies.json");
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        // One key is invalid and locked. The other key is left to the profile.
+        fs::write(
+            &file,
+            json!({"policies": {"Preferences": {
+                "browser.safebrowsing.malware.enabled": {"Value": "invalid", "Status": "locked"},
+            }}})
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(mac.at(REMEMBERED_ON), "unknown");
+        assert_eq!(mac.at(NOTHING_REMEMBERED), "unknown");
+        // The same value for both keys was unknown before.
+        let entry = json!({"Value": "invalid", "Status": "locked"});
+        fs::write(
+            &file,
+            json!({"policies": {"Preferences": {
+                "browser.safebrowsing.malware.enabled": entry,
+                "browser.safebrowsing.phishing.enabled": entry,
+            }}})
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(mac.at(REMEMBERED_ON), "unknown");
+    }
+
+    #[test]
+    fn a_disabling_policy_still_wins_over_an_invalid_value_for_another_key() {
+        let mac = Mac::new();
+        let app = mac.install("Firefox");
+        let file = app.join("Contents/Resources/distribution/policies.json");
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(
+            &file,
+            json!({"policies": {"Preferences": {
+                "browser.safebrowsing.malware.enabled": {"Value": "invalid", "Status": "locked"},
+                "browser.safebrowsing.phishing.enabled": {"Value": false, "Status": "locked"},
+            }}})
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(mac.at(REMEMBERED_ON), "off");
     }
 
     #[test]

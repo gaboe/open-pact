@@ -9769,6 +9769,103 @@ mod tests {
         assert!(!fixture.home.file("report-state.json").exists());
     }
 
+    /// A control for the fixture's manifest. TOML lets a control table follow `[log]`, so the
+    /// fixture takes it where it puts a schedule.
+    #[cfg(target_os = "macos")]
+    const WEB_PROTECTION_CONTROL: &str = "[[control]]\nid = \"web_protection\"\nsource = \"company_policy\"\ncheck = \"builtin:web_protection@1\"\noutput = [\"on\", \"off\", \"unknown\"]\nrequired = {}\ngrace = \"1d\"";
+
+    #[cfg(target_os = "macos")]
+    async fn web_protection_fixture(reply: Option<&str>) -> ClaimFixture {
+        claim_fixture_replying(
+            reply,
+            unchanged,
+            grown_checkpoint,
+            valid_pair,
+            None,
+            Some(WEB_PROTECTION_CONTROL),
+        )
+        .await
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn an_accepted_foreground_check_keeps_its_value_for_the_job() {
+        let fixture = web_protection_fixture(None).await;
+        let executable = std::env::current_exe().unwrap();
+        let outcome = check_run(&fixture.home, false, &executable, false)
+            .await
+            .unwrap();
+        assert!(outcome.delivered());
+        assert!(fixture.home.file(foreground_value::FILE).exists());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn a_denied_foreground_check_keeps_no_value_for_the_job() {
+        let reply = r#"{"status":"denied","reasons":["a fictional reason"]}"#;
+        let fixture = web_protection_fixture(Some(reply)).await;
+        let executable = std::env::current_exe().unwrap();
+        check_run(&fixture.home, false, &executable, false)
+            .await
+            .unwrap();
+        assert_eq!(claim_posts(&fixture), 1);
+        assert!(!fixture.home.file(foreground_value::FILE).exists());
+    }
+
+    /// The nonce came, and the check failed before the claim went out: the gateway heard of no
+    /// claim, so the job keeps the value it had.
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn a_foreground_check_that_fails_before_the_send_keeps_no_value_for_the_job() {
+        let fixture = web_protection_fixture(None).await;
+        foreground_value::store(&fixture.home, "on", 1_000).unwrap();
+        let before = std::fs::read(fixture.home.file(foreground_value::FILE)).unwrap();
+        std::fs::write(fixture.home.file("vpn-key.pem"), "not a key").unwrap();
+        let executable = std::env::current_exe().unwrap();
+        check_run(&fixture.home, false, &executable, false)
+            .await
+            .err()
+            .expect("an unusable VPN key stops the check");
+        assert_eq!(claim_posts(&fixture), 0);
+        assert!(
+            fixture
+                .gateway
+                .posts()
+                .contains(&"POST /v1/nonce".to_owned()),
+            "the failure comes after the nonce"
+        );
+        assert_eq!(
+            std::fs::read(fixture.home.file(foreground_value::FILE)).unwrap(),
+            before
+        );
+    }
+
+    /// The value ages from the checks, not from the send that waited for the gateway.
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn the_kept_value_carries_the_time_of_the_checks() {
+        let fixture = web_protection_fixture(None).await;
+        let prepared = claim::prepare(&fixture.home, false, false, device_config::Surface::Check)
+            .await
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(2100));
+        let before_send = time::OffsetDateTime::now_utc().unix_timestamp();
+        prepared
+            .send(&fixture.home, || std::future::ready(true))
+            .await
+            .unwrap();
+        let kept: Value = fixture
+            .home
+            .read_json(foreground_value::FILE)
+            .unwrap()
+            .expect("the accepted send kept its value");
+        let measured_at = kept["measured_at"].as_i64().unwrap();
+        assert!(
+            measured_at <= before_send - 2,
+            "{measured_at} is not from before the wait ({before_send})"
+        );
+    }
+
     #[tokio::test]
     async fn a_manual_check_leaves_a_state_that_does_not_read_as_it_is() {
         let fixture = scheduled_fixture(None, unchanged, grown_checkpoint).await;

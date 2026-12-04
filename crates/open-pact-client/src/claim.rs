@@ -128,6 +128,9 @@ pub(crate) struct Prepared {
     compliance: BTreeMap<String, bool>,
     /// Where the checks ran.
     surface: device_config::Surface,
+    /// When the checks ran, in seconds since 1970. A value kept for the job ages from here, not
+    /// from the send: the gateway can make the send wait.
+    measured_at: i64,
 }
 
 /// Runs the manifest's checks. A `preview` writes nothing to the home. `surface` tells where the
@@ -194,6 +197,7 @@ pub(crate) async fn prepare(
         .await
         .context("control collection task stopped")?
     };
+    let measured_at = time::OffsetDateTime::now_utc().unix_timestamp();
     let compliance = open_pact_core::control_compliance(&manifest, os, &results);
     Ok(Prepared {
         enrolment,
@@ -205,6 +209,7 @@ pub(crate) async fn prepare(
         virtualized,
         compliance,
         surface,
+        measured_at,
     })
 }
 
@@ -226,8 +231,9 @@ fn remembered_for_job(
     }
 }
 
-/// Keeps the `web_protection` value of a foreground run on macOS for the scheduled job. A failed
-/// write only costs the job its value, so it does not fail the run.
+/// Keeps the `web_protection` value of a foreground run on macOS for the scheduled job, with the
+/// time `measured_at` of the checks. The caller keeps it only for a claim that the gateway
+/// accepted. A failed write only costs the job its value, so it does not fail the run.
 fn keep_for_job(
     home: &Home,
     surface: device_config::Surface,
@@ -489,14 +495,6 @@ impl Prepared {
             .error_for_status()?
             .json()
             .await?;
-        // The log verified and the claim goes out: a foreground run keeps its value for the job.
-        keep_for_job(
-            home,
-            self.surface,
-            os,
-            &self.results,
-            time::OffsetDateTime::now_utc().unix_timestamp(),
-        );
         let (csr_pem, csr_der) = crate::vpn_csr(home)?;
         // The claim keeps whole seconds. The report keeps the fraction, so that a reader of the
         // device can order a check against another reading made in the same second.
@@ -595,6 +593,9 @@ impl Prepared {
                         return Ok(Outcome::Alarm(text));
                     }
                 }
+                // The gateway accepted the claim and its response verified: only now does a
+                // foreground run keep its value for the job, with the time of the checks.
+                keep_for_job(home, self.surface, os, &self.results, self.measured_at);
                 println!("{}", crate::ui::bold("ACCEPTED", crate::ui::styled()));
                 for w in &warnings {
                     println!("  warning: {w}");
