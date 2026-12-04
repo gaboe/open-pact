@@ -5,8 +5,10 @@
 //! first one to the front and ends with the exit code 0, before it opens a window or reads any
 //! outcome file. A second process that was given a join link leaves it in the data folder first, in
 //! a file of its own; the open window takes every such file from there (see `take_pending_links`).
-//! The name of that file holds the Windows session too, because the mutex is per session and the
-//! data folder is not: a link is left for the window of the session of the process that was given it.
+//! The name of that file holds the Windows session and its logon too, because the mutex is per
+//! session and the data folder is not: a link is left for the window of the session of the process
+//! that was given it. It holds a link number as well, given while the writer holds a short mutex, so
+//! the window delivers the links in the order they were left.
 //! Two windows of one app are the premise of most races between the readers of the update outcome
 //! and of the restart: with one window no second reader exists.
 
@@ -101,13 +103,19 @@ pub fn claim_or_exit(app: App, title: &str) {
             return;
         }
         let links = link_arguments();
-        if let Err(error) = hand_over(
-            crate::update::outcome_dir().as_deref(),
-            app,
-            &link_key(&key, windows::session_id()),
-            &crate::update::ProcessId::this().tag(),
-            &links,
-        ) {
+        let key = link_key(&key, session());
+        // The number of the link and its rename to the pending name are one step: a second process
+        // that is slower between the two never publishes after one that started later.
+        let handed = windows::with_links_lock(&links_mutex_name(app, &key), || {
+            hand_over(
+                crate::update::outcome_dir().as_deref(),
+                app,
+                &key,
+                &crate::update::ProcessId::this().tag(),
+                &links,
+            )
+        });
+        if let Err(error) = handed {
             let text = write_failure_text(&links, &error);
             eprintln!("{text}");
             windows::message(title, &text);
@@ -220,26 +228,50 @@ pub fn link_arguments() -> Vec<String> {
         .collect()
 }
 
-/// The key of the pending files of one window: the install and the Windows session. The mutex is
-/// `Local\\`, so each session has its own window of an install; the pending files lie in the data
-/// folder of the account, which two sessions of one account share (a remote session beside the
-/// console). With the session in the name, a link never reaches the window of another session, and a
-/// window never waits for a link that was left for another one. The `-s<n>` ends in a number and is
-/// followed by a dot in the file name, so `-s1.` and `-s10.` never match each other.
-pub fn link_key(install: &str, session: u32) -> String {
-    format!("{install}-s{session}")
+/// The Windows session of a process and the moment its user logged on. Windows hands out a session
+/// number again after the session ended, so the number alone names a past logon as well as the
+/// present one; the logon time (a FILETIME) tells them apart. Off Windows both are 0.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Session {
+    pub id: u32,
+    pub logon: u64,
+}
+
+/// The key of the pending files of one window: the install and the Windows session with its logon.
+/// The mutex is `Local\\`, so each session has its own window of an install; the pending files lie in
+/// the data folder of the account, which two sessions of one account share (a remote session beside
+/// the console), and which outlives a session. With the session and the logon in the name, a link
+/// never reaches the window of another session, nor of a later logon that got the same session
+/// number, and a window never waits for a link that was left for another one. Both numbers are
+/// followed by a dot in the file name, so `-s1-l5.` and `-s1-l50.` never match each other.
+pub fn link_key(install: &str, session: Session) -> String {
+    format!("{install}-s{}-l{}", session.id, session.logon)
 }
 
 /// The Windows session of this process. Off Windows there is one.
-pub fn session_id() -> u32 {
-    #[cfg(windows)]
-    {
-        windows::session_id()
-    }
-    #[cfg(not(windows))]
-    {
-        0
-    }
+pub fn session() -> Session {
+    static SESSION: std::sync::OnceLock<Session> = std::sync::OnceLock::new();
+    *SESSION.get_or_init(|| {
+        #[cfg(windows)]
+        {
+            windows::session()
+        }
+        #[cfg(not(windows))]
+        {
+            Session { id: 0, logon: 0 }
+        }
+    })
+}
+
+/// The logon time in a `WTSINFOW` that `WTSQuerySessionInformationW` gave for `WTSSessionInfo`: the
+/// fourth time after `State`, `SessionId`, six counters, `WinStationName[32]`, `Domain[17]` and
+/// `UserName[21]` (all UTF-16), which is offset 200. A time of 0 is no time.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn logon_time_of(info: &[u8]) -> Option<u64> {
+    const LOGON_TIME: usize = 200;
+    let bytes = info.get(LOGON_TIME..LOGON_TIME + 8)?;
+    let time = i64::from_le_bytes(bytes.try_into().ok()?);
+    u64::try_from(time).ok().filter(|time| *time != 0)
 }
 
 /// The start of the name of every file that holds join links for the window of `app` for the
@@ -248,15 +280,56 @@ fn pending_prefix(app: App, key: &str) -> String {
     format!("pending-link-{}-{key}.", app.name())
 }
 
-/// The file in `folder` that one second process (`unique`: its number and its start time) leaves.
-/// Each process has its own file, so two links never replace each other.
-pub fn pending_link_file(folder: &Path, app: App, key: &str, unique: &str) -> PathBuf {
-    folder.join(format!("{}{unique}.txt", pending_prefix(app, key)))
+/// The name of the mutex that a second process holds while it publishes a link (see `leave_links`).
+/// It is `Local\\` and holds the key, so it is per session and per window.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn links_mutex_name(app: App, key: &str) -> String {
+    format!("Local\\open-pact-{}-links-{key}", app.name())
+}
+
+/// The file in `folder` that one second process (`unique`: its number and its start time) leaves
+/// as the link number `seq`. Each process has its own file, so two links never replace each other.
+pub fn pending_link_file(folder: &Path, app: App, key: &str, seq: u64, unique: &str) -> PathBuf {
+    folder.join(format!("{}{seq}.{unique}.txt", pending_prefix(app, key)))
+}
+
+/// The file that holds the last link number of one window. It is read and written only while the
+/// writer holds the mutex of `links_mutex_name`; it ends in `.seq`, so no look reads it as a link.
+fn counter_file(folder: &Path, prefix: &str) -> PathBuf {
+    folder.join(format!("{prefix}seq"))
+}
+
+/// The next link number of the window with `prefix`: above the counter and above every number a
+/// file in the folder holds, so a lost or torn counter file never makes a number go back. The number
+/// is written to the counter before the link file exists, so a crash leaves a gap, not a repeat.
+fn reserve_sequence(folder: &Path, prefix: &str) -> std::io::Result<u64> {
+    let counted = std::fs::read_to_string(counter_file(folder, prefix))
+        .ok()
+        .and_then(|text| text.trim().parse::<u64>().ok())
+        .unwrap_or(0);
+    let listed = std::fs::read_dir(folder)?
+        .flatten()
+        .filter_map(
+            |entry| match classify(prefix, &entry.file_name().to_string_lossy()) {
+                Some(Found::Pending(pending)) => Some(pending.seq),
+                Some(Found::Taking(Some(claimed))) => Some(claimed.pending.seq),
+                _ => None,
+            },
+        )
+        .max()
+        .unwrap_or(0);
+    let next = counted.max(listed).saturating_add(1);
+    std::fs::write(counter_file(folder, prefix), next.to_string())?;
+    Ok(next)
 }
 
 /// Leaves `links` for the open window of `app` in `folder`, one per line, in the file of `unique`.
-/// Nothing is written when no usable link is given. The text goes to a temp file that is renamed to
-/// the pending file, so the window reads either no file or all of it.
+/// Nothing is written when no usable link is given. The file name holds a number that counts the
+/// links of the window in the order they are left, and the window reads in that order: neither the
+/// time of the write nor the name of the process says which link came first. The caller holds the
+/// mutex `links_mutex_name` from here to the end of this call, so the number and the rename that
+/// makes the file visible happen as one step. The text goes to a temp file that is renamed to the
+/// pending file, so the window reads either no file or all of it.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub fn leave_links(
     folder: &Path,
@@ -274,7 +347,8 @@ pub fn leave_links(
         return Ok(());
     }
     std::fs::create_dir_all(folder)?;
-    let target = pending_link_file(folder, app, key, unique);
+    let seq = reserve_sequence(folder, &pending_prefix(app, key))?;
+    let target = pending_link_file(folder, app, key, seq, unique);
     let temp = target.with_extension("tmp");
     std::fs::write(&temp, text)?;
     let renamed = std::fs::rename(&temp, &target);
@@ -284,11 +358,18 @@ pub fn leave_links(
     renamed
 }
 
-/// The file name that a reader gives a pending file while it reads it: the pending name, the reader
-/// and a count. It ends in `.taking`, not `.txt`, so no look reads it as a pending file; a reader that
-/// ended in between leaves a file that `clear_taking` takes again.
-fn claimed_name(name: &str, reader: ProcessId, serial: u64) -> String {
-    format!("{name}.{}.{serial}.taking", reader.tag())
+/// The file name that a reader gives a pending file while it reads it: the pending name, the reader,
+/// a count and the second (Unix time) it claimed the file. It ends in `.taking`, not `.txt`, so no look
+/// reads it as a pending file; a reader that ended in between leaves a file that the next look takes
+/// again. The time is in the name because a rename does not change the time of the write.
+fn claimed_name(name: &str, reader: ProcessId, serial: u64, claimed_at: u64) -> String {
+    format!("{name}.{}.{serial}.{claimed_at}.taking", reader.tag())
+}
+
+/// What a reader that delivered a file leaves when it could not delete it: a name that no look reads
+/// as a link, and that every look deletes.
+fn done_name(original: &str) -> String {
+    format!("{original}.done")
 }
 
 /// Leaves `links` for the open window like `leave_links`. Without a data folder (LOCALAPPDATA is not
@@ -312,17 +393,54 @@ fn hand_over(
 }
 
 /// How long a file that a reader renamed to its own name (`.taking`) may lie before it is deleted
-/// instead of taken again: a link that has waited this long for a window is no longer wanted.
+/// instead of taken again, counted from the moment it was claimed: a link that a window could not
+/// take for this long is no longer wanted. A file that this very process claimed is never deleted.
 const TAKING_KEPT: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+
+/// How long a file of the format of the older versions (no session in the name) may lie before a
+/// look deletes it. A window of an older version, which may still run in another session, takes its
+/// files within seconds.
+const LEGACY_KEPT: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+
+/// The name of a pending file after the prefix: `<seq>.<unique>.txt`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PendingName {
+    seq: u64,
+    unique: String,
+}
+
+/// A file that a reader renamed: `<pending name>.<reader>.<count>.<claimed at>.taking`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Claimed {
+    reader: ProcessId,
+    /// The second (Unix time) the reader claimed it.
+    claimed_at: u64,
+    /// The pending name the file had.
+    original: String,
+    pending: PendingName,
+}
 
 /// What a file in the data folder is, by its name, for the window of one app, install and session.
 #[derive(Debug, PartialEq, Eq)]
 enum Found {
-    /// `<prefix><pid>-<start>.txt`: links that a second process left.
-    Pending,
-    /// `<pending name>.<pid>-<start>.<count>.taking`: a file that a reader renamed to read it. The
-    /// parts are that reader and the pending name the file had. `None` is a name that fits no reader.
-    Taking(Option<(ProcessId, String)>),
+    /// `<prefix><seq>.<pid>-<start>.txt`: links that a second process left.
+    Pending(PendingName),
+    /// A file that a reader renamed to read it. `None` is a name that fits no reader.
+    Taking(Option<Claimed>),
+    /// `<pending name>.done`: a file that was delivered and could not be deleted.
+    Done,
+}
+
+fn parse_pending(prefix: &str, name: &str) -> Option<PendingName> {
+    let (seq, unique) = name
+        .strip_prefix(prefix)?
+        .strip_suffix(".txt")?
+        .split_once('.')?;
+    (!unique.is_empty()).then_some(())?;
+    Some(PendingName {
+        seq: seq.parse().ok()?,
+        unique: unique.to_owned(),
+    })
 }
 
 fn classify(prefix: &str, name: &str) -> Option<Found> {
@@ -331,183 +449,258 @@ fn classify(prefix: &str, name: &str) -> Option<Found> {
     }
     if let Some(claimed) = name.strip_suffix(".taking") {
         let parsed = (|| {
-            let (before, count) = claimed.rsplit_once('.')?;
-            count.parse::<u64>().ok()?;
-            let (original, reader) = before.rsplit_once('.')?;
-            let reader = ProcessId::parse(reader)?;
-            (original.starts_with(prefix) && original.ends_with(".txt"))
-                .then(|| (reader, original.to_owned()))
+            let (rest, claimed_at) = claimed.rsplit_once('.')?;
+            let claimed_at = claimed_at.parse::<u64>().ok()?;
+            let (rest, serial) = rest.rsplit_once('.')?;
+            serial.parse::<u64>().ok()?;
+            let (original, reader) = rest.rsplit_once('.')?;
+            Some(Claimed {
+                reader: ProcessId::parse(reader)?,
+                claimed_at,
+                original: original.to_owned(),
+                pending: parse_pending(prefix, original)?,
+            })
         })();
         return Some(Found::Taking(parsed));
     }
-    name.ends_with(".txt").then_some(Found::Pending)
+    if name.ends_with(".done") {
+        return Some(Found::Done);
+    }
+    parse_pending(prefix, name).map(Found::Pending)
 }
 
-/// Whether `written` is further back than `TAKING_KEPT` from `now`. A file with no time is not old.
-fn is_stale(written: Option<std::time::SystemTime>, now: std::time::SystemTime) -> bool {
+fn unix_secs(time: std::time::SystemTime) -> u64 {
+    time.duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs())
+}
+
+/// Whether `written` is further back than `kept` from `now`. A file with no time is not old.
+fn is_older(
+    written: Option<std::time::SystemTime>,
+    now: std::time::SystemTime,
+    kept: std::time::Duration,
+) -> bool {
     written
         .and_then(|written| now.duration_since(written).ok())
-        .is_some_and(|age| age > TAKING_KEPT)
+        .is_some_and(|age| age > kept)
 }
 
-/// Cleans up the files that a reader left under its own name (`.taking`) when it ended between the
-/// rename and the delete. The file of a reader that is gone, or of this very process (it renamed the
-/// file and could not rename it back), goes back to its pending name, so the next step takes it in
-/// its place by the time it was written; one older than `TAKING_KEPT`, or one whose name names no
-/// reader, is deleted. A file of a reader that runs is left alone: that reader still reads it.
-fn clear_taking(
-    folder: &Path,
-    prefix: &str,
-    alive: &dyn Fn(ProcessId) -> bool,
+/// Whether a file that fits no pending name of this window is a leftover that a look deletes: a file
+/// of the format of the older versions (`pending-link-<app>-<install>.…`, no session in the name,
+/// so it cannot go to the right window), a file of an earlier logon that had the same session
+/// number as this one, and a temp file that a writer left. A look delivers none of them.
+fn is_left_over(
+    app: App,
+    key: &str,
+    name: &str,
+    written: Option<std::time::SystemTime>,
     now: std::time::SystemTime,
-) {
-    let Ok(entries) = std::fs::read_dir(folder) else {
-        return;
+) -> bool {
+    let Some((install, session)) = key.split_once("-s") else {
+        return false;
     };
-    let mut me = None;
-    for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        let Some(Found::Taking(owner)) = classify(prefix, &name) else {
-            continue;
-        };
-        let stale = is_stale(entry.metadata().and_then(|data| data.modified()).ok(), now);
-        match owner {
-            Some((reader, original)) => {
-                let me = *me.get_or_insert_with(ProcessId::this);
-                if reader != me && alive(reader) {
-                    continue;
-                }
-                if stale {
-                    let _ = std::fs::remove_file(entry.path());
-                } else {
-                    let _ = std::fs::rename(entry.path(), folder.join(original));
-                }
-            }
-            None if stale => {
-                let _ = std::fs::remove_file(entry.path());
-            }
-            None => {}
-        }
+    let prefix = pending_prefix(app, key);
+    if name.starts_with(&prefix) {
+        return name.ends_with(".tmp") && is_older(written, now, TAKING_KEPT);
     }
+    if name.starts_with(&format!("pending-link-{}-{install}.", app.name())) {
+        return is_older(written, now, LEGACY_KEPT);
+    }
+    let earlier = session.split_once("-l").is_some_and(|(id, _)| {
+        name.starts_with(&format!("pending-link-{}-{install}-s{id}-l", app.name()))
+    });
+    earlier && is_older(written, now, TAKING_KEPT)
+}
+
+/// What a reader does to files: the process check, the clock, and the file operations are given, so a
+/// test needs no second process, no real time and no file that Windows refuses to read, rename or
+/// delete.
+struct Io<'a> {
+    alive: &'a dyn Fn(ProcessId) -> bool,
+    now: std::time::SystemTime,
+    read: &'a dyn Fn(&Path) -> std::io::Result<Vec<u8>>,
+    rename: &'a dyn Fn(&Path, &Path) -> std::io::Result<()>,
+    remove: &'a dyn Fn(&Path) -> std::io::Result<()>,
 }
 
 /// Takes every join link that second processes left for the window of `app` of the key `key` (see
-/// `link_key`), the oldest file first, each file in its order. A file is first renamed to a name of this
-/// reader (so no second look reads it too), then read, and deleted only after a read that worked. A file
-/// that cannot be read goes back to its name, and the next look tries again.
+/// `link_key`), in the order they were left. A file is first renamed to a name of this reader (so
+/// no second look reads it too), then read, and deleted only after a read that worked. A file that
+/// cannot be read goes back to its name, and the next look tries again.
 pub fn take_pending_links(folder: &Path, app: App, key: &str) -> Vec<String> {
     take_pending_links_up_to(folder, app, key, usize::MAX)
 }
+
+/// The names of the files this reader delivered and could not delete yet, for the life of the
+/// process. A file in it is never read again, whatever name it ends up with.
+static DELIVERED: std::sync::Mutex<std::collections::BTreeSet<PathBuf>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
 
 /// Like `take_pending_links`, but takes at most `room` links. A file whose links do not fit in the room
 /// that is left stays on disk, with every file after it, so the next look takes it and a full queue
 /// drops none. A file with more links than the queue holds could never fit: it is taken when the
 /// queue is empty (`room` is `PENDING_MAX`), and the queue then keeps its newest links.
 pub fn take_pending_links_up_to(folder: &Path, app: App, key: &str, room: usize) -> Vec<String> {
-    take_links(
-        folder,
-        app,
-        key,
-        room,
-        &crate::update::process_running,
-        std::time::SystemTime::now(),
-        &|path| std::fs::read(path),
-    )
+    let io = Io {
+        alive: &crate::update::process_running,
+        now: std::time::SystemTime::now(),
+        read: &|path| std::fs::read(path),
+        rename: &|from, to| std::fs::rename(from, to),
+        remove: &|path| std::fs::remove_file(path),
+    };
+    let mut delivered = DELIVERED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    take_links(folder, app, key, room, &io, &mut delivered)
 }
 
-/// The work of `take_pending_links_up_to`, with the process check, the clock and the read given, so
-/// a test needs no second process, no real time and no file that Windows refuses to read.
+/// A file that waits for a reader: a pending file, or a `.taking` file that a look may take again.
+struct Waiting {
+    pending: PendingName,
+    /// The pending name that the file has or had.
+    original: String,
+    path: PathBuf,
+}
+
+/// The work of `take_pending_links_up_to`.
 ///
-/// The links come in the order the files were written. A file that cannot be read goes back to its
-/// name and ends this look: the files after it wait for the next look, so a link never overtakes an
-/// older one, and the next look reads the failed file again first.
+/// Every file that waits goes into one list, ordered by its link number (the number of the process
+/// breaks a tie): a pending file, the `.taking` file of a reader that is gone, and the `.taking` file
+/// of this very process (it claimed the file and could not give it back). So a link never overtakes
+/// an older one that is still on disk. A file that cannot be claimed or read ends the look: the files
+/// after it wait for the next look, and the next look takes the failed file first.
+///
+/// A file whose links were delivered is never delivered again, also when the delete failed
+/// (`delivered` holds it): a file that cannot be deleted is renamed to `.done`, which no look reads
+/// and every look deletes.
 fn take_links(
     folder: &Path,
     app: App,
     key: &str,
     room: usize,
-    alive: &dyn Fn(ProcessId) -> bool,
-    now: std::time::SystemTime,
-    read: &dyn Fn(&Path) -> std::io::Result<Vec<u8>>,
+    io: &Io,
+    delivered: &mut std::collections::BTreeSet<PathBuf>,
 ) -> Vec<String> {
     static TAKES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let prefix = pending_prefix(app, key);
-    clear_taking(folder, &prefix, alive, now);
     let Ok(entries) = std::fs::read_dir(folder) else {
         return Vec::new();
     };
-    let mut files: Vec<(Option<std::time::SystemTime>, PathBuf)> = entries
-        .flatten()
-        .filter(|entry| {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            entry.file_type().is_ok_and(|kind| kind.is_file())
-                && classify(&prefix, &name) == Some(Found::Pending)
-        })
-        .map(|entry| {
-            let written = entry.metadata().and_then(|data| data.modified()).ok();
-            (written, entry.path())
-        })
-        .collect();
-    files.sort();
-    let mut links = Vec::new();
-    if files.is_empty() {
-        return links;
-    }
     let me = ProcessId::this();
-    for (_, path) in files {
+    let now = unix_secs(io.now);
+    let mut waiting: Vec<Waiting> = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let path = entry.path();
+        let written = entry.metadata().and_then(|data| data.modified()).ok();
+        let is_file = entry.file_type().is_ok_and(|kind| kind.is_file());
+        let (pending, original) = match classify(&prefix, &name) {
+            Some(Found::Pending(pending)) if is_file => (pending, name),
+            Some(Found::Taking(Some(claimed))) if is_file => {
+                if claimed.reader != me {
+                    if (io.alive)(claimed.reader) {
+                        continue;
+                    }
+                    if now.saturating_sub(claimed.claimed_at) > TAKING_KEPT.as_secs() {
+                        let _ = (io.remove)(&path);
+                        continue;
+                    }
+                }
+                (claimed.pending, claimed.original)
+            }
+            Some(Found::Taking(None)) => {
+                if is_older(written, io.now, TAKING_KEPT) {
+                    let _ = (io.remove)(&path);
+                }
+                continue;
+            }
+            Some(Found::Done) => {
+                let _ = (io.remove)(&path);
+                continue;
+            }
+            None if is_left_over(app, key, &name, written, io.now) => {
+                let _ = (io.remove)(&path);
+                continue;
+            }
+            _ => continue,
+        };
+        let original_path = folder.join(&original);
+        if delivered.contains(&original_path) {
+            if dispose(io, folder, &original, &path) {
+                delivered.remove(&original_path);
+            }
+            continue;
+        }
+        waiting.push(Waiting {
+            pending,
+            original,
+            path,
+        });
+    }
+    waiting.sort_by(|a, b| {
+        (a.pending.seq, &a.pending.unique, &a.original).cmp(&(
+            b.pending.seq,
+            &b.pending.unique,
+            &b.original,
+        ))
+    });
+    let mut links = Vec::new();
+    for file in waiting {
         if links.len() >= room {
             break;
         }
-        let name = path
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .into_owned();
-        let claimed = path.with_file_name(claimed_name(
-            &name,
+        let original_path = folder.join(&file.original);
+        let claimed = folder.join(claimed_name(
+            &file.original,
             me,
             TAKES.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            now,
         ));
-        if std::fs::rename(&path, &claimed).is_err() {
-            if path.exists() {
+        if (io.rename)(&file.path, &claimed).is_err() {
+            if file.path.exists() {
                 // The file is there and cannot be claimed now: a later file must not pass it.
                 break;
             }
             // Gone: another reader took it.
             continue;
         }
-        match read(&claimed) {
-            Ok(bytes) => {
-                // Bytes that are no text are a file that was read: a line that is no link is dropped
-                // by the queue, and the file does not block the ones after it.
-                let text = String::from_utf8_lossy(&bytes);
-                let lines: Vec<String> = text
-                    .lines()
-                    .filter(|line| !line.trim().is_empty())
-                    .map(str::to_owned)
-                    .collect();
-                let oversized = lines.len() > PENDING_MAX && room == PENDING_MAX;
-                if lines.len() > room - links.len() && !oversized {
-                    let _ = std::fs::rename(&claimed, &path);
-                    break;
-                }
-                let _ = std::fs::remove_file(&claimed);
-                links.extend(lines);
-            }
-            Err(_) => {
-                let _ = std::fs::rename(&claimed, &path);
-                break;
-            }
+        let Ok(bytes) = (io.read)(&claimed) else {
+            let _ = (io.rename)(&claimed, &original_path);
+            break;
+        };
+        // Bytes that are no text are a file that was read: a line that is no link is dropped by the
+        // queue, and the file does not block the ones after it.
+        let text = String::from_utf8_lossy(&bytes);
+        let lines: Vec<String> = text
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .map(str::to_owned)
+            .collect();
+        let oversized = lines.len() > PENDING_MAX && room == PENDING_MAX;
+        if lines.len() > room - links.len() && !oversized {
+            let _ = (io.rename)(&claimed, &original_path);
+            break;
+        }
+        delivered.insert(original_path.clone());
+        links.extend(lines);
+        if dispose(io, folder, &file.original, &claimed) {
+            delivered.remove(&original_path);
         }
     }
     links
+}
+
+/// Gets a delivered file out of the way: deletes it, or renames it to `.done` when it cannot be
+/// deleted (a program that reads it without sharing the delete). False when neither worked.
+fn dispose(io: &Io, folder: &Path, original: &str, path: &Path) -> bool {
+    (io.remove)(path).is_ok() || (io.rename)(path, &folder.join(done_name(original))).is_ok()
 }
 
 /// One look of the open window: the links that second processes left go into `queue`, where a link
 /// given at start goes too, so both start the same flow.
 pub fn pass_pending_links(folder: &Path, app: App, queue: &LinkQueue) {
     let install = install_key(&std::env::current_exe().unwrap_or_default());
-    pass_pending_links_of(folder, app, &link_key(&install, session_id()), queue);
+    pass_pending_links_of(folder, app, &link_key(&install, session()), queue);
 }
 
 /// Takes only as many links as the queue has free slots, so none is pushed out of it.
@@ -533,6 +726,8 @@ mod windows {
         fn GetLastError() -> u32;
         fn GetCurrentProcessId() -> u32;
         fn ProcessIdToSessionId(pid: u32, session: *mut u32) -> i32;
+        fn WaitForSingleObject(handle: isize, milliseconds: u32) -> u32;
+        fn ReleaseMutex(handle: isize) -> i32;
         fn OpenMutexW(access: u32, inherit: i32, name: *const u16) -> isize;
         fn K32EnumProcesses(pids: *mut u32, size: u32, needed: *mut u32) -> i32;
         fn OpenProcess(access: u32, inherit: i32, pid: u32) -> isize;
@@ -543,6 +738,17 @@ mod windows {
             name: *mut u16,
             size: *mut u32,
         ) -> i32;
+    }
+    #[link(name = "wtsapi32")]
+    unsafe extern "system" {
+        fn WTSQuerySessionInformationW(
+            server: isize,
+            session: u32,
+            class: i32,
+            buffer: *mut *mut u8,
+            bytes: *mut u32,
+        ) -> i32;
+        fn WTSFreeMemory(memory: *mut u8);
     }
     #[link(name = "user32")]
     unsafe extern "system" {
@@ -566,8 +772,64 @@ mod windows {
             .collect()
     }
 
+    /// The session of this process and the time of its logon (0 for what Windows does not say).
+    pub fn session() -> super::Session {
+        let id = session_id();
+        super::Session {
+            id,
+            logon: logon_time(id).unwrap_or(0),
+        }
+    }
+
+    /// The logon time of the session `id`, from the session information of Windows.
+    fn logon_time(id: u32) -> Option<u64> {
+        // `WTSSessionInfo` of `WTS_INFO_CLASS`; the server handle 0 is this computer.
+        const WTS_SESSION_INFO: i32 = 24;
+        let mut buffer: *mut u8 = std::ptr::null_mut();
+        let mut bytes = 0u32;
+        // SAFETY: Windows sets `buffer` to `bytes` bytes that it owns until `WTSFreeMemory`; the
+        // bytes are copied before that and never used after.
+        unsafe {
+            if WTSQuerySessionInformationW(0, id, WTS_SESSION_INFO, &mut buffer, &mut bytes) == 0
+                || buffer.is_null()
+            {
+                return None;
+            }
+            let info = std::slice::from_raw_parts(buffer, bytes as usize).to_vec();
+            WTSFreeMemory(buffer);
+            super::logon_time_of(&info)
+        }
+    }
+
+    /// Runs `work` while this process holds the mutex `name`. A mutex that cannot be made or taken
+    /// within 10 seconds does not stop the work: a link is better left out of order than lost.
+    pub fn with_links_lock<T>(name: &str, work: impl FnOnce() -> T) -> T {
+        const WAIT_OBJECT_0: u32 = 0;
+        const WAIT_ABANDONED: u32 = 0x80;
+        const LOCK_WAIT_MS: u32 = 10_000;
+        let name = wide(name);
+        // SAFETY: `name` ends with a zero; the handle is closed once, and the mutex is released only
+        // after this thread took it.
+        unsafe {
+            let handle = CreateMutexW(std::ptr::null::<u8>(), 0, name.as_ptr());
+            if handle == 0 {
+                return work();
+            }
+            let taken = matches!(
+                WaitForSingleObject(handle, LOCK_WAIT_MS),
+                WAIT_OBJECT_0 | WAIT_ABANDONED
+            );
+            let result = work();
+            if taken {
+                ReleaseMutex(handle);
+            }
+            CloseHandle(handle);
+            result
+        }
+    }
+
     /// The session of this process (0 when Windows does not say).
-    pub fn session_id() -> u32 {
+    fn session_id() -> u32 {
         let mut session = 0u32;
         // SAFETY: `session` is a valid place for one number.
         unsafe {
@@ -734,7 +996,9 @@ mod tests {
     use super::*;
     use crate::link::Incoming;
 
-    const KEY: &str = "0123456789abcdef";
+    const INSTALL: &str = "0123456789abcdef";
+    /// The key of the window of the tests: the install, session 1, logon 77.
+    const KEY: &str = "0123456789abcdef-s1-l77";
 
     /// A second start waits for the first window while its owner runs or cannot be checked, up to 30
     /// seconds, and opens its own window at once when no owner runs (verify11 P3-4). Time and owner
@@ -828,42 +1092,211 @@ mod tests {
         );
     }
 
-    /// Two second processes leave two links before the window looks once: both arrive, in the order
-    /// they were left (verify10 A-P2-1, B-P2).
-    #[test]
-    fn two_links_left_before_one_look_both_arrive_in_order() {
-        let folder = tempfile::tempdir().unwrap();
-        let (first, second) = (
-            "open-pact://join?invitation=opi1-a",
-            "open-pact://join?invitation=opi1-b",
-        );
-        leave_links(
-            folder.path(),
-            App::Client,
-            KEY,
-            "9-100",
-            &[first.to_owned()],
-        )
-        .unwrap();
-        leave_links(
-            folder.path(),
-            App::Client,
-            KEY,
-            "3-200",
-            &[second.to_owned()],
-        )
-        .unwrap();
-        // The file names sort the other way round: the order is the order of writing.
-        let earlier = std::time::SystemTime::now() - std::time::Duration::from_secs(10);
+    fn link(n: u8) -> String {
+        format!("open-pact://join?invitation=opi1-{n}")
+    }
+
+    /// Leaves the link `link` as the process `unique`.
+    fn leave(folder: &Path, key: &str, unique: &str, link: &str) {
+        leave_links(folder, App::Client, key, unique, &[link.to_owned()]).unwrap();
+    }
+
+    /// The pending file of the process `unique` (the one that the writer gave a number).
+    fn file_of(folder: &Path, unique: &str) -> PathBuf {
+        let end = format!(".{unique}.txt");
+        std::fs::read_dir(folder)
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.path())
+            .find(|path| path.to_string_lossy().ends_with(&end))
+            .expect("the file is there")
+    }
+
+    fn set_age(path: &Path, age: u64, now: SystemTime) {
         std::fs::File::options()
             .write(true)
-            .open(pending_link_file(folder.path(), App::Client, KEY, "9-100"))
+            .open(path)
             .unwrap()
-            .set_modified(earlier)
+            .set_modified(now - std::time::Duration::from_secs(age))
             .unwrap();
+    }
+
+    use std::cell::Cell;
+    use std::collections::BTreeSet;
+    use std::time::SystemTime;
+
+    /// The name of a pending file of the window `key` with the number `seq`.
+    fn pending_name(key: &str, seq: u64, unique: &str) -> String {
+        format!("{}{seq}.{unique}.txt", pending_prefix(App::Client, key))
+    }
+
+    /// The names in the folder, without the counter file.
+    fn files_in(folder: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(folder)
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| !name.ends_with(".seq"))
+            .collect();
+        names.sort();
+        names
+    }
+
+    fn sorted(mut names: Vec<String>) -> Vec<String> {
+        names.sort();
+        names
+    }
+
+    fn now_secs() -> u64 {
+        unix_secs(SystemTime::now())
+    }
+
+    /// A reader of the tests: files that Windows would refuse to read, to rename or to delete are
+    /// set by the flags. A rename is judged by the name it goes to: a claim goes to `.taking` (a new
+    /// claim of a file that is `.taking` already is `no_claim`), a return to `.txt`, and a file that
+    /// could not be deleted goes to `.done`.
+    #[derive(Default)]
+    struct Probe {
+        no_read: Cell<bool>,
+        no_remove: Cell<bool>,
+        no_claim: Cell<bool>,
+        no_restore: Cell<bool>,
+        no_done: Cell<bool>,
+        delivered: std::cell::RefCell<BTreeSet<PathBuf>>,
+    }
+
+    impl Probe {
+        /// One look. Every reader but this process is gone.
+        fn look(&self, folder: &Path, key: &str) -> Vec<String> {
+            self.look_with(folder, key, usize::MAX, &|_| false)
+        }
+
+        fn look_with(
+            &self,
+            folder: &Path,
+            key: &str,
+            room: usize,
+            alive: &dyn Fn(ProcessId) -> bool,
+        ) -> Vec<String> {
+            fn refused<T>() -> std::io::Result<T> {
+                Err(std::io::Error::other("sharing violation"))
+            }
+            let read = |path: &Path| {
+                if self.no_read.get() {
+                    return refused();
+                }
+                std::fs::read(path)
+            };
+            let rename = |from: &Path, to: &Path| {
+                let to_name = to.file_name().unwrap().to_string_lossy().into_owned();
+                let from_name = from.file_name().unwrap().to_string_lossy().into_owned();
+                let refuse = (self.no_claim.get()
+                    && from_name.ends_with(".taking")
+                    && to_name.ends_with(".taking"))
+                    || (self.no_restore.get() && to_name.ends_with(".txt"))
+                    || (self.no_done.get() && to_name.ends_with(".done"));
+                if refuse {
+                    return refused();
+                }
+                std::fs::rename(from, to)
+            };
+            let remove = |path: &Path| {
+                if self.no_remove.get() {
+                    return refused();
+                }
+                std::fs::remove_file(path)
+            };
+            let io = Io {
+                alive,
+                now: SystemTime::now(),
+                read: &read,
+                rename: &rename,
+                remove: &remove,
+            };
+            take_links(
+                folder,
+                App::Client,
+                key,
+                room,
+                &io,
+                &mut self.delivered.borrow_mut(),
+            )
+        }
+    }
+
+    /// Two links left before one look: both arrive in the order they were left. The names of the
+    /// files and the times of their writes say the opposite (the first file is the newest one, and
+    /// its process name sorts last), so only the number of the link decides.
+    #[test]
+    fn links_arrive_in_the_order_they_were_left_not_by_time_or_name() {
+        let folder = tempfile::tempdir().unwrap();
+        leave(folder.path(), KEY, "9-100", &link(1));
+        leave(folder.path(), KEY, "3-200", &link(2));
+        set_age(
+            &file_of(folder.path(), "3-200"),
+            10,
+            SystemTime::now() + std::time::Duration::from_secs(20),
+        );
         assert_eq!(
             take_pending_links(folder.path(), App::Client, KEY),
-            vec![first.to_owned(), second.to_owned()]
+            vec![link(1), link(2)]
+        );
+    }
+
+    /// The number of a link is the next one after every number that is in use, also when the counter
+    /// file is gone, and it never goes back after the files were taken.
+    #[test]
+    fn the_number_of_a_link_counts_up_and_never_goes_back() {
+        let folder = tempfile::tempdir().unwrap();
+        let prefix = pending_prefix(App::Client, KEY);
+        let numbers = |folder: &Path| -> Vec<u64> {
+            let mut numbers: Vec<u64> = files_in(folder)
+                .iter()
+                .filter_map(|name| match classify(&prefix, name) {
+                    Some(Found::Pending(pending)) => Some(pending.seq),
+                    _ => None,
+                })
+                .collect();
+            numbers.sort_unstable();
+            numbers
+        };
+        for (n, unique) in ["9-1", "1-1", "5-1"].into_iter().enumerate() {
+            leave(folder.path(), KEY, unique, &link(n as u8));
+        }
+        assert_eq!(numbers(folder.path()), vec![1, 2, 3]);
+        assert_eq!(take_pending_links(folder.path(), App::Client, KEY).len(), 3);
+        leave(folder.path(), KEY, "2-2", &link(4));
+        assert_eq!(
+            numbers(folder.path()),
+            vec![4],
+            "the counter outlives the files"
+        );
+        // A lost counter does not give a number that a file holds.
+        std::fs::remove_file(counter_file(folder.path(), &prefix)).unwrap();
+        leave(folder.path(), KEY, "3-3", &link(5));
+        assert_eq!(numbers(folder.path()), vec![4, 5]);
+        // A torn counter does not either.
+        std::fs::write(counter_file(folder.path(), &prefix), "garb").unwrap();
+        leave(folder.path(), KEY, "4-4", &link(6));
+        assert_eq!(numbers(folder.path()), vec![4, 5, 6]);
+    }
+
+    /// Two files with one number (a counter that was lost with the older file gone) are read in an
+    /// order that does not change: by the name of the process.
+    #[test]
+    fn files_with_one_number_are_read_in_a_fixed_order() {
+        let folder = tempfile::tempdir().unwrap();
+        for (unique, n) in [("2-1", 1), ("1-9", 2), ("10-1", 3)] {
+            std::fs::write(
+                folder.path().join(pending_name(KEY, 5, unique)),
+                format!("{}\n", link(n)),
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            take_pending_links(folder.path(), App::Client, KEY),
+            vec![link(2), link(3), link(1)],
+            "by the text of the name: 1-9, 10-1, 2-1"
         );
     }
 
@@ -872,21 +1305,13 @@ mod tests {
     #[test]
     fn a_file_that_cannot_be_read_stays_for_the_next_look() {
         let folder = tempfile::tempdir().unwrap();
-        // A folder in the place of the file: it renames, and a read of it fails.
-        let blocked = pending_link_file(folder.path(), App::Client, KEY, "1-1");
-        std::fs::create_dir(&blocked).unwrap();
-        assert!(take_pending_links(folder.path(), App::Client, KEY).is_empty());
-        assert!(blocked.is_dir(), "the file is back under its own name");
-        std::fs::remove_dir(&blocked).unwrap();
-        leave_links(
-            folder.path(),
-            App::Client,
-            KEY,
-            "1-1",
-            &["open-pact://join?invitation=opi1-c".to_owned()],
-        )
-        .unwrap();
-        assert_eq!(take_pending_links(folder.path(), App::Client, KEY).len(), 1);
+        leave(folder.path(), KEY, "1-1", &link(1));
+        let probe = Probe::default();
+        probe.no_read.set(true);
+        assert!(probe.look(folder.path(), KEY).is_empty());
+        assert_eq!(files_in(folder.path()), vec![pending_name(KEY, 1, "1-1")]);
+        probe.no_read.set(false);
+        assert_eq!(probe.look(folder.path(), KEY), vec![link(1)]);
     }
 
     #[test]
@@ -911,7 +1336,7 @@ mod tests {
     fn a_second_process_without_a_link_leaves_no_file() {
         let folder = tempfile::tempdir().unwrap();
         leave_links(folder.path(), App::Client, KEY, "1-1", &[]).unwrap();
-        assert!(!pending_link_file(folder.path(), App::Client, KEY, "1-1").exists());
+        assert!(std::fs::read_dir(folder.path()).unwrap().next().is_none());
     }
 
     #[test]
@@ -956,15 +1381,12 @@ mod tests {
             mutex_name(App::Client, &install_key(msi))
         );
         let folder = tempfile::tempdir().unwrap();
-        let (a, b) = (install_key(scoop), install_key(msi));
-        leave_links(
-            folder.path(),
-            App::Client,
-            &a,
-            "1-1",
-            &["open-pact://join?invitation=opi1-d".to_owned()],
-        )
-        .unwrap();
+        let session = Session { id: 1, logon: 5 };
+        let (a, b) = (
+            link_key(&install_key(scoop), session),
+            link_key(&install_key(msi), session),
+        );
+        leave(folder.path(), &a, "1-1", &link(4));
         assert!(take_pending_links(folder.path(), App::Client, &b).is_empty());
         assert_eq!(take_pending_links(folder.path(), App::Client, &a).len(), 1);
     }
@@ -997,122 +1419,72 @@ mod tests {
         assert_eq!(drain(), vec![Incoming::Link(links[4].clone())]);
     }
 
-    /// Writes the pending file of `unique` with one link and sets the time it was written, so the
-    /// order of the files is the order of the numbers `age` (seconds back from `now`), not of the names.
-    fn leave_aged(folder: &Path, key: &str, unique: &str, link: &str, age: u64, now: SystemTime) {
-        leave_links(folder, App::Client, key, unique, &[link.to_owned()]).unwrap();
-        set_age(
-            &pending_link_file(folder, App::Client, key, unique),
-            age,
-            now,
-        );
-    }
-
-    fn set_age(path: &Path, age: u64, now: SystemTime) {
-        std::fs::File::options()
-            .write(true)
-            .open(path)
-            .unwrap()
-            .set_modified(now - std::time::Duration::from_secs(age))
-            .unwrap();
-    }
-
-    use std::time::SystemTime;
-
-    fn pending_name(folder: &Path, key: &str, unique: &str) -> String {
-        pending_link_file(folder, App::Client, key, unique)
-            .file_name()
-            .unwrap()
-            .to_string_lossy()
-            .into_owned()
-    }
-
-    fn files_in(folder: &Path) -> Vec<String> {
-        let mut names: Vec<String> = std::fs::read_dir(folder)
-            .unwrap()
-            .flatten()
-            .map(|entry| entry.file_name().to_string_lossy().into_owned())
-            .collect();
-        names.sort();
-        names
-    }
-
-    fn take(
-        folder: &Path,
-        key: &str,
-        alive: &dyn Fn(ProcessId) -> bool,
-        read: &dyn Fn(&Path) -> std::io::Result<Vec<u8>>,
-    ) -> Vec<String> {
-        take_links(
-            folder,
-            App::Client,
-            key,
-            usize::MAX,
-            alive,
-            SystemTime::now(),
-            read,
-        )
-    }
-
     /// Each Windows session has its own window, so the files of one session are never taken by the
-    /// window of another session of the same install, and `-s1` is not `-s10`.
+    /// window of another session of the same install, and `-s1` is not `-s10`. A later logon that got
+    /// the same session number is another window too.
     #[test]
     fn a_link_left_in_one_session_is_taken_only_by_the_window_of_that_session() {
-        let (console, remote, tenth) = (link_key(KEY, 1), link_key(KEY, 2), link_key(KEY, 10));
+        let key = |id, logon| link_key(INSTALL, Session { id, logon });
+        let (console, remote, tenth, later) = (key(1, 5), key(2, 5), key(10, 5), key(1, 6));
         assert_ne!(console, remote);
+        assert_ne!(console, later);
         assert_ne!(
             pending_prefix(App::Client, &console),
             pending_prefix(App::Client, &tenth)
         );
+        assert_ne!(
+            pending_prefix(App::Client, &console),
+            pending_prefix(App::Client, &key(1, 50))
+        );
         // The mutex of a session is per session already: it keeps its name.
         assert_eq!(
-            mutex_name(App::Client, KEY),
+            mutex_name(App::Client, INSTALL),
             r"Local\open-pact-client-0123456789abcdef-window"
         );
         let folder = tempfile::tempdir().unwrap();
-        let (one, two) = (
-            "open-pact://join?invitation=opi1-s1",
-            "open-pact://join?invitation=opi1-s2",
-        );
-        leave_links(
-            folder.path(),
-            App::Client,
-            &console,
-            "1-1",
-            &[one.to_owned()],
-        )
-        .unwrap();
-        leave_links(
-            folder.path(),
-            App::Client,
-            &remote,
-            "1-1",
-            &[two.to_owned()],
-        )
-        .unwrap();
-        leave_links(
-            folder.path(),
-            App::Client,
-            &tenth,
-            "1-1",
-            &["open-pact://join?invitation=opi1-s10".to_owned()],
-        )
-        .unwrap();
+        for (n, key) in [&console, &remote, &tenth].into_iter().enumerate() {
+            leave(folder.path(), key, "1-1", &link(n as u8));
+        }
+        assert!(take_pending_links(folder.path(), App::Client, &later).is_empty());
         assert_eq!(
             take_pending_links(folder.path(), App::Client, &remote),
-            vec![two.to_owned()]
+            vec![link(1)]
         );
         assert_eq!(
             take_pending_links(folder.path(), App::Client, &console),
-            vec![one.to_owned()]
+            vec![link(0)]
         );
         assert!(take_pending_links(folder.path(), App::Client, &console).is_empty());
         assert_eq!(
-            take_pending_links(folder.path(), App::Client, &tenth).len(),
-            1
+            take_pending_links(folder.path(), App::Client, &tenth),
+            vec![link(2)]
         );
-        // A process without a Windows session (off Windows) uses session 0 every time.
-        assert_eq!(link_key(KEY, session_id()), link_key(KEY, session_id()));
+        // The same process asks twice and gets one key. Off Windows the session is 0, logon 0.
+        assert_eq!(session(), session());
+        #[cfg(not(windows))]
+        assert_eq!(session(), Session { id: 0, logon: 0 });
+    }
+
+    /// The logon time is read from the session information of Windows at a fixed place.
+    #[test]
+    fn the_logon_time_is_read_from_the_session_information() {
+        let mut info = vec![0u8; 216];
+        assert_eq!(logon_time_of(&info), None, "no time");
+        info[200..208].copy_from_slice(&133_800_000_000_000_000i64.to_le_bytes());
+        assert_eq!(logon_time_of(&info), Some(133_800_000_000_000_000));
+        assert_eq!(logon_time_of(&info[..207]), None, "too short");
+    }
+
+    #[test]
+    fn the_mutex_of_a_publish_is_per_app_and_per_window() {
+        assert_eq!(
+            links_mutex_name(App::Client, KEY),
+            r"Local\open-pact-client-links-0123456789abcdef-s1-l77"
+        );
+        assert_ne!(
+            links_mutex_name(App::Admin, KEY),
+            links_mutex_name(App::Client, KEY)
+        );
     }
 
     /// The first file cannot be read now: the links after it wait, and the next look delivers all of
@@ -1120,36 +1492,25 @@ mod tests {
     #[test]
     fn a_read_error_keeps_the_order_and_the_failed_link_is_tried_again() {
         let folder = tempfile::tempdir().unwrap();
-        let now = SystemTime::now();
-        let link = |n: u8| format!("open-pact://join?invitation=opi1-{n}");
-        // The names sort the other way round to the order of writing.
-        leave_aged(folder.path(), KEY, "3-1", &link(1), 30, now);
-        leave_aged(folder.path(), KEY, "2-1", &link(2), 20, now);
-        leave_aged(folder.path(), KEY, "1-1", &link(3), 10, now);
-        let failing = std::cell::Cell::new(2u8);
-        let read_failing_first = |path: &Path| {
-            let name = path.file_name().unwrap().to_string_lossy();
-            if name.contains(".3-1.txt") && failing.get() > 0 {
-                failing.set(failing.get() - 1);
-                return Err(std::io::Error::other("sharing violation"));
-            }
-            std::fs::read(path)
-        };
-        let dead = |_: ProcessId| false;
+        // The names of the processes sort the other way round to the order of the links.
+        leave(folder.path(), KEY, "3-1", &link(1));
+        leave(folder.path(), KEY, "2-1", &link(2));
+        leave(folder.path(), KEY, "1-1", &link(3));
+        let expected = sorted(vec![
+            pending_name(KEY, 1, "3-1"),
+            pending_name(KEY, 2, "2-1"),
+            pending_name(KEY, 3, "1-1"),
+        ]);
+        let probe = Probe::default();
+        probe.no_read.set(true);
         // Two looks that fail: nothing is delivered, nothing is lost, nothing is renamed away.
         for _ in 0..2 {
-            assert!(take(folder.path(), KEY, &dead, &read_failing_first).is_empty());
-            assert_eq!(
-                files_in(folder.path()),
-                vec![
-                    pending_name(folder.path(), KEY, "1-1"),
-                    pending_name(folder.path(), KEY, "2-1"),
-                    pending_name(folder.path(), KEY, "3-1"),
-                ]
-            );
+            assert!(probe.look(folder.path(), KEY).is_empty());
+            assert_eq!(files_in(folder.path()), expected);
         }
+        probe.no_read.set(false);
         assert_eq!(
-            take(folder.path(), KEY, &dead, &read_failing_first),
+            probe.look(folder.path(), KEY),
             vec![link(1), link(2), link(3)]
         );
         assert!(files_in(folder.path()).is_empty());
@@ -1159,42 +1520,103 @@ mod tests {
     #[test]
     fn a_file_with_bytes_that_are_no_text_does_not_block_the_next_one() {
         let folder = tempfile::tempdir().unwrap();
-        let now = SystemTime::now();
         let good = "open-pact://join?invitation=opi1-good";
         std::fs::write(
-            pending_link_file(folder.path(), App::Client, KEY, "1-1"),
+            folder.path().join(pending_name(KEY, 1, "1-1")),
             [0xff, 0xfe, b'\n'],
         )
         .unwrap();
-        set_age(
-            &pending_link_file(folder.path(), App::Client, KEY, "1-1"),
-            20,
-            now,
-        );
-        leave_aged(folder.path(), KEY, "2-1", good, 10, now);
+        leave(folder.path(), KEY, "2-1", good);
         let links = take_pending_links(folder.path(), App::Client, KEY);
         assert_eq!(links.last().map(String::as_str), Some(good));
         assert!(files_in(folder.path()).is_empty());
     }
 
+    /// The read worked and the delete did not (a program holds the file without sharing the delete,
+    /// verify P2-1). The link is delivered once: the file is renamed to a name that no look reads
+    /// and a later look deletes.
+    #[test]
+    fn a_file_that_cannot_be_deleted_is_renamed_and_its_link_is_delivered_once() {
+        let folder = tempfile::tempdir().unwrap();
+        leave(folder.path(), KEY, "1-1", &link(1));
+        let probe = Probe::default();
+        probe.no_remove.set(true);
+        assert_eq!(probe.look(folder.path(), KEY), vec![link(1)]);
+        let done = format!("{}.done", pending_name(KEY, 1, "1-1"));
+        assert_eq!(files_in(folder.path()), vec![done]);
+        assert!(probe.look(folder.path(), KEY).is_empty(), "not again");
+        probe.no_remove.set(false);
+        assert!(probe.look(folder.path(), KEY).is_empty());
+        assert!(
+            files_in(folder.path()).is_empty(),
+            "the next look deletes it"
+        );
+        assert!(probe.delivered.borrow().is_empty());
+    }
+
+    /// Neither the delete nor the rename works: the file stays under the name of this reader, and
+    /// this reader never delivers it again, however many looks pass, until it can delete it.
+    #[test]
+    fn a_file_that_can_be_neither_deleted_nor_renamed_is_still_delivered_once() {
+        let folder = tempfile::tempdir().unwrap();
+        leave(folder.path(), KEY, "1-1", &link(1));
+        let probe = Probe::default();
+        probe.no_remove.set(true);
+        probe.no_done.set(true);
+        assert_eq!(probe.look(folder.path(), KEY), vec![link(1)]);
+        for _ in 0..3 {
+            assert!(probe.look(folder.path(), KEY).is_empty());
+        }
+        assert_eq!(files_in(folder.path()).len(), 1);
+        probe.no_remove.set(false);
+        probe.no_done.set(false);
+        assert!(probe.look(folder.path(), KEY).is_empty());
+        assert!(files_in(folder.path()).is_empty());
+        assert!(probe.delivered.borrow().is_empty());
+    }
+
+    /// A file that was read and cannot be given back (a read error, then a rename error) keeps its
+    /// place: a newer link does not pass it, and both arrive in order once it can be taken again.
+    #[test]
+    fn a_file_that_cannot_be_given_back_keeps_its_place_in_the_order() {
+        let folder = tempfile::tempdir().unwrap();
+        leave(folder.path(), KEY, "1-1", &link(1));
+        leave(folder.path(), KEY, "2-1", &link(2));
+        let probe = Probe::default();
+        probe.no_read.set(true);
+        probe.no_restore.set(true);
+        assert!(probe.look(folder.path(), KEY).is_empty());
+        // The first file now has the name of this reader; the second one is still pending.
+        assert_eq!(files_in(folder.path()).len(), 2);
+        probe.no_read.set(false);
+        probe.no_restore.set(false);
+        // It cannot be claimed again now, so the newer link waits behind it.
+        probe.no_claim.set(true);
+        for _ in 0..2 {
+            assert!(probe.look(folder.path(), KEY).is_empty());
+        }
+        probe.no_claim.set(false);
+        assert_eq!(probe.look(folder.path(), KEY), vec![link(1), link(2)]);
+        assert!(files_in(folder.path()).is_empty());
+    }
+
     /// A reader that ended between the rename and the delete leaves a `.taking` file. When that reader
-    /// is gone, the next look takes the file again, in the place of its time among the others.
+    /// is gone, the next look takes the file again, in the place of its number among the others.
     #[test]
     fn a_taking_file_of_a_reader_that_is_gone_is_taken_again_in_order() {
         let folder = tempfile::tempdir().unwrap();
-        let now = SystemTime::now();
-        let link = |n: u8| format!("open-pact://join?invitation=opi1-{n}");
         let crashed = ProcessId { pid: 7, start: 99 };
-        let original = pending_name(folder.path(), KEY, "5-5");
-        let left = folder.path().join(claimed_name(&original, crashed, 0));
+        let left = folder.path().join(claimed_name(
+            &pending_name(KEY, 1, "5-5"),
+            crashed,
+            0,
+            now_secs(),
+        ));
         std::fs::write(&left, format!("{}\n", link(1))).unwrap();
-        set_age(&left, 100, now);
-        leave_aged(folder.path(), KEY, "6-6", &link(2), 50, now);
-        let alive = |who: ProcessId| who != crashed;
-        assert_eq!(
-            take(folder.path(), KEY, &alive, &|path| std::fs::read(path)),
-            vec![link(1), link(2)]
-        );
+        leave(folder.path(), KEY, "6-6", &link(2));
+        // The leave took the next number after the one that the taking file holds.
+        let probe = Probe::default();
+        assert_eq!(probe.look(folder.path(), KEY), vec![link(1), link(2)]);
         assert!(files_in(folder.path()).is_empty());
     }
 
@@ -1204,103 +1626,172 @@ mod tests {
     fn a_taking_file_of_a_running_reader_or_of_another_window_is_left_alone() {
         let folder = tempfile::tempdir().unwrap();
         let running = ProcessId { pid: 8, start: 1 };
-        let original = pending_name(folder.path(), KEY, "5-5");
-        let theirs = claimed_name(&original, running, 0);
-        std::fs::write(
-            folder.path().join(&theirs),
-            "open-pact://join?invitation=opi1-x\n",
-        )
-        .unwrap();
+        let theirs = claimed_name(&pending_name(KEY, 5, "5-5"), running, 0, now_secs());
+        std::fs::write(folder.path().join(&theirs), format!("{}\n", link(1))).unwrap();
         let other = claimed_name(
-            &pending_name(folder.path(), "ffffffffffffffff-s1", "5-5"),
+            &pending_name("ffffffffffffffff-s1-l77", 5, "5-5"),
             ProcessId { pid: 9, start: 1 },
             0,
+            now_secs(),
         );
-        std::fs::write(
-            folder.path().join(&other),
-            "open-pact://join?invitation=opi1-y\n",
-        )
-        .unwrap();
-        let alive = |_: ProcessId| true;
-        assert!(take(folder.path(), KEY, &alive, &|path| std::fs::read(path)).is_empty());
-        assert_eq!(files_in(folder.path()), {
-            let mut v = vec![theirs, other];
-            v.sort();
-            v
-        });
+        std::fs::write(folder.path().join(&other), format!("{}\n", link(2))).unwrap();
+        let probe = Probe::default();
+        assert!(
+            probe
+                .look_with(folder.path(), KEY, usize::MAX, &|_| true)
+                .is_empty()
+        );
+        assert_eq!(files_in(folder.path()), sorted(vec![theirs, other]));
     }
 
-    /// A `.taking` file older than the bound is deleted, not delivered: a reader that is gone, and a
-    /// name that names no reader, both.
+    /// A `.taking` file is deleted when it was claimed more than the bound ago, by the time in its
+    /// name (a rename does not change the time of the write), and not when only the link is old.
+    /// A name that names no reader goes by the time of the write.
     #[test]
-    fn a_taking_file_older_than_the_bound_is_deleted() {
+    fn the_bound_of_a_taking_file_counts_from_the_claim_not_from_the_write() {
         let folder = tempfile::tempdir().unwrap();
         let now = SystemTime::now();
         let gone = ProcessId { pid: 7, start: 99 };
-        let original = pending_name(folder.path(), KEY, "5-5");
-        let old = folder.path().join(claimed_name(&original, gone, 0));
-        std::fs::write(&old, "open-pact://join?invitation=opi1-old\n").unwrap();
-        set_age(&old, 2 * 60 * 60, now);
-        let nameless = folder.path().join(format!("{original}.junk.taking"));
-        std::fs::write(&nameless, "open-pact://join?invitation=opi1-junk\n").unwrap();
-        set_age(&nameless, 2 * 60 * 60, now);
-        let fresh_junk = folder.path().join(format!(
-            "{}.junk.taking",
-            pending_name(folder.path(), KEY, "6-6")
+        let hours = |n: u64| now_secs() - n * 60 * 60;
+        // Claimed two hours ago: deleted.
+        let stale = folder.path().join(claimed_name(
+            &pending_name(KEY, 1, "5-5"),
+            gone,
+            0,
+            hours(2),
         ));
-        std::fs::write(&fresh_junk, "x\n").unwrap();
-        let none_alive = |_: ProcessId| false;
-        assert!(take(folder.path(), KEY, &none_alive, &|path| std::fs::read(path)).is_empty());
+        std::fs::write(&stale, format!("{}\n", link(1))).unwrap();
+        // The link was written two hours ago, the claim is new: delivered.
+        let old_link = folder.path().join(claimed_name(
+            &pending_name(KEY, 2, "5-5"),
+            gone,
+            1,
+            now_secs(),
+        ));
+        std::fs::write(&old_link, format!("{}\n", link(2))).unwrap();
+        set_age(&old_link, 2 * 60 * 60, now);
+        let nameless = folder
+            .path()
+            .join(format!("{}.junk.taking", pending_name(KEY, 3, "5-5")));
+        std::fs::write(&nameless, "x\n").unwrap();
+        set_age(&nameless, 2 * 60 * 60, now);
+        let fresh_junk = format!("{}.junk.taking", pending_name(KEY, 4, "5-5"));
+        std::fs::write(folder.path().join(&fresh_junk), "x\n").unwrap();
+        let probe = Probe::default();
+        assert_eq!(probe.look(folder.path(), KEY), vec![link(2)]);
         assert_eq!(
             files_in(folder.path()),
-            vec![
-                fresh_junk
-                    .file_name()
-                    .unwrap()
-                    .to_string_lossy()
-                    .into_owned()
-            ],
+            vec![fresh_junk],
             "only the new file that fits no reader stays"
         );
     }
 
-    /// A file that this process renamed and could not rename back (a read that failed, then a rename
-    /// that failed) is taken again by the next look of this process.
+    /// A file that this process claimed is never deleted for its age: it was claimed by this live
+    /// reader, which has not given up on it.
     #[test]
-    fn a_taking_file_of_this_very_process_is_taken_again() {
+    fn a_taking_file_of_this_very_process_is_never_deleted_and_is_taken_again() {
         let folder = tempfile::tempdir().unwrap();
-        let link = "open-pact://join?invitation=opi1-mine".to_owned();
-        let original = pending_name(folder.path(), KEY, "5-5");
-        std::fs::write(
-            folder
-                .path()
-                .join(claimed_name(&original, ProcessId::this(), 0)),
-            format!("{link}\n"),
-        )
-        .unwrap();
-        let alive = |_: ProcessId| true;
+        let mine = folder.path().join(claimed_name(
+            &pending_name(KEY, 5, "5-5"),
+            ProcessId::this(),
+            0,
+            now_secs() - 3 * 60 * 60,
+        ));
+        std::fs::write(&mine, format!("{}\n", link(1))).unwrap();
+        let probe = Probe::default();
         assert_eq!(
-            take(folder.path(), KEY, &alive, &|path| std::fs::read(path)),
-            vec![link]
+            probe.look_with(folder.path(), KEY, usize::MAX, &|_| true),
+            vec![link(1)]
         );
     }
 
-    /// The name of a claimed file reads back into its reader and its pending name.
+    /// A look deletes the files of the older format (no session in the name) once they are older than
+    /// five minutes, the files of an earlier logon of the same session number and the temp files that a
+    /// writer left once they are older than an hour, and delivers none of them. Younger ones stay.
+    #[test]
+    fn files_of_the_older_formats_and_of_earlier_logons_are_deleted_and_never_delivered() {
+        let folder = tempfile::tempdir().unwrap();
+        let now = SystemTime::now();
+        let put = |name: &str, age: u64| {
+            let path = folder.path().join(name);
+            std::fs::write(&path, format!("{}\n", link(9))).unwrap();
+            set_age(&path, age, now);
+        };
+        let minutes = |n: u64| n * 60;
+        let hours = |n: u64| n * 60 * 60;
+        // The format of the versions before sessions: no session in the name.
+        put("pending-link-client-0123456789abcdef.7-8.txt", minutes(10));
+        put(
+            "pending-link-client-0123456789abcdef.7-8.0.taking.txt",
+            minutes(10),
+        );
+        put("pending-link-client-0123456789abcdef.9-9.txt", minutes(1));
+        // An earlier logon with the same session number; a window of another session.
+        put(
+            "pending-link-client-0123456789abcdef-s1-l5.1.3-4.txt",
+            hours(2),
+        );
+        put(
+            "pending-link-client-0123456789abcdef-s1-l5.2.3-4.txt",
+            minutes(1),
+        );
+        put(
+            "pending-link-client-0123456789abcdef-s2-l5.1.3-4.txt",
+            hours(2),
+        );
+        // A temp file of this window that a writer left.
+        put(
+            &format!("{}1.3-4.tmp", pending_prefix(App::Client, KEY)),
+            hours(2),
+        );
+        leave(folder.path(), KEY, "1-1", &link(1));
+        let probe = Probe::default();
+        assert_eq!(probe.look(folder.path(), KEY), vec![link(1)]);
+        assert_eq!(
+            files_in(folder.path()),
+            vec![
+                "pending-link-client-0123456789abcdef-s1-l5.2.3-4.txt".to_owned(),
+                "pending-link-client-0123456789abcdef-s2-l5.1.3-4.txt".to_owned(),
+                "pending-link-client-0123456789abcdef.9-9.txt".to_owned(),
+            ],
+            "a fresh file waits for a window of an older version, which may run in another session"
+        );
+    }
+
+    /// The name of a claimed file reads back into its reader, its time and its pending name.
     #[test]
     fn a_claimed_name_reads_back_into_its_reader_and_its_pending_name() {
         let prefix = pending_prefix(App::Client, KEY);
         let reader = ProcessId { pid: 12, start: 34 };
-        let original = format!("{prefix}5-6.txt");
+        let original = pending_name(KEY, 5, "5-6");
         assert_eq!(
-            classify(&prefix, &claimed_name(&original, reader, 3)),
-            Some(Found::Taking(Some((reader, original.clone()))))
+            classify(&prefix, &claimed_name(&original, reader, 3, 1_700_000_000)),
+            Some(Found::Taking(Some(Claimed {
+                reader,
+                claimed_at: 1_700_000_000,
+                original: original.clone(),
+                pending: PendingName {
+                    seq: 5,
+                    unique: "5-6".to_owned()
+                },
+            })))
         );
-        assert_eq!(classify(&prefix, &original), Some(Found::Pending));
+        assert_eq!(
+            classify(&prefix, &original),
+            Some(Found::Pending(PendingName {
+                seq: 5,
+                unique: "5-6".to_owned()
+            }))
+        );
+        assert_eq!(classify(&prefix, &done_name(&original)), Some(Found::Done));
         assert_eq!(classify(&prefix, "update-outcome-client.json"), None);
+        assert_eq!(classify(&prefix, &format!("{prefix}seq")), None);
         assert_eq!(
             classify(&prefix, &format!("{original}.x.taking")),
             Some(Found::Taking(None))
         );
+        // A name without a number is no pending file of this format.
+        assert_eq!(classify(&prefix, &format!("{prefix}5-6.txt")), None);
     }
 
     /// Without a data folder (LOCALAPPDATA is not set) the links cannot be left, and the error
@@ -1330,11 +1821,11 @@ mod tests {
     #[test]
     fn each_app_has_its_own_session_mutex() {
         assert_eq!(
-            mutex_name(App::Client, KEY),
+            mutex_name(App::Client, INSTALL),
             r"Local\open-pact-client-0123456789abcdef-window"
         );
         assert_eq!(
-            mutex_name(App::Admin, KEY),
+            mutex_name(App::Admin, INSTALL),
             r"Local\open-pact-admin-0123456789abcdef-window"
         );
     }
