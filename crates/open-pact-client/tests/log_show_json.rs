@@ -153,5 +153,6 @@ fn each_send_names_its_destination_and_never_prints_credentials() {
             .to_string()
             .contains("password")
     );
-    assert_eq!(document["sends"][0]["claim_mismatch"], false);
+    assert!(document["sends"][0].get("claim_mismatch").is_none());
+    assert_eq!(document["sends"][0]["claim_origin"], Value::Null);
 }

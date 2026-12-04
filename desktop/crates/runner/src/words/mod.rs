@@ -87,6 +87,11 @@ pub struct SentWords {
     /// A send whose claim verifies but is not from the identity of this device: the claim is not
     /// shown. Its raw form is.
     pub foreign_claim: &'static str,
+    /// A send whose claim names another pseudonym than this home has now, and whose record names
+    /// none: an own send from before a new registration. The claim is shown, with this note.
+    pub earlier_identity: &'static str,
+    /// This computer has no registration, so no claim is matched to it: the claim is not shown.
+    pub no_enrolment: &'static str,
 }
 
 /// The company sign-in line of the administrator app's Devices screen.
@@ -1252,6 +1257,8 @@ pub(crate) mod wording_checks {
             EN.sent.show_older,
             EN.sent.unknown_destination,
             EN.sent.foreign_claim,
+            EN.sent.earlier_identity,
+            EN.sent.no_enrolment,
         ]);
         texts.extend(ALL_STEPS.map(|step| (EN.screen.open_step)(step)));
         texts.extend(EN.issue.control_names.iter().map(|(_, name)| *name));
@@ -1515,6 +1522,8 @@ pub(crate) mod wording_checks {
             (EN.sent.show_older, CS.sent.show_older),
             (EN.sent.unknown_destination, CS.sent.unknown_destination),
             (EN.sent.foreign_claim, CS.sent.foreign_claim),
+            (EN.sent.earlier_identity, CS.sent.earlier_identity),
+            (EN.sent.no_enrolment, CS.sent.no_enrolment),
         ];
         for (english, czech) in PAIRS {
             assert!(!english.is_empty() && !czech.is_empty(), "{english}");

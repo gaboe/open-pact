@@ -128,7 +128,7 @@ pub use schedule::CONNECT_REUSE_SECS;
 pub use schedule::Command as ScheduleCommand;
 pub use schedule::JobStatus;
 pub use schedule::Retarget;
-pub use sent_data::{SendResult, Sent, SentData};
+pub use sent_data::{ClaimOrigin, SendResult, Sent, SentData};
 pub use session::{Cancelled, JoinChoices, Session};
 pub use status::{EnrolmentChanged, Options as StatusOptions};
 pub use uninstall::{Enrolled, Plan as UninstallPlan, Run as UninstallRun, Step as UninstallStep};
@@ -9540,6 +9540,11 @@ mod tests {
             records[0].destination,
             sent_data::origin_of(&gateway),
             "the log records the gateway the claim went to"
+        );
+        assert_eq!(
+            records[0].device.as_deref(),
+            Some(fixture.home.enrolment().unwrap().device.as_str()),
+            "the log records the pseudonym that signed the claim"
         );
         let [ca, cert] = earlier_pair(&fixture);
         assert_eq!(ca, fixture.pair.ca.as_bytes());

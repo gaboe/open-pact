@@ -20,6 +20,23 @@ pub enum SendResult {
     Denied,
 }
 
+/// Whose claim a send carries, once its signature verifies.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClaimOrigin {
+    /// The claim names the pseudonym that the log recorded for this send, or, for a record
+    /// without one, the one this home is enrolled with now.
+    ThisDevice,
+    /// The record has no pseudonym, and the claim names another one than this home is enrolled
+    /// with now: an own send from before a new enrolment, which cannot be verified as this
+    /// device's.
+    EarlierIdentity,
+    /// The claim names another pseudonym than the one the log recorded for this send.
+    Mismatch,
+    /// This home has no enrolment, and the record has no pseudonym: there is nothing to match.
+    NoEnrolment,
+}
+
 /// One send.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Sent {
@@ -34,12 +51,12 @@ pub struct Sent {
     pub result: Option<SendResult>,
     /// How many checks the claim holds. `None` when there is no claim to show.
     pub checks: Option<usize>,
-    /// The claim that the sent JWS carries, decoded and verified, when it is from this device.
-    /// `None` when it does not verify, or when it is not from this device (`claim_mismatch`).
+    /// The claim that the sent JWS carries, decoded and verified, when it is from this device or
+    /// from an earlier identity of it. `None` when it does not verify, or when it is a mismatch or
+    /// there is no enrolment to match it with (`claim_origin`).
     pub claim: Option<Value>,
-    /// The sent claim verifies, but its device is not the one this home enrolled, so it is not
-    /// shown as this device's claim.
-    pub claim_mismatch: bool,
+    /// Whose claim the send carries. `None` when no claim verifies.
+    pub claim_origin: Option<ClaimOrigin>,
     /// The sent bytes as text.
     pub raw: String,
     /// The gateway's answer: JSON when it parses, else the text.
@@ -79,7 +96,7 @@ thread_local! {
 /// line at a time, and only the sends that are kept are decoded and verified.
 pub(crate) fn read(home: &Home, limit: Option<usize>) -> Result<SentData> {
     let (records, damaged) = locallog::read_newest(&home.file("claims.jsonl"), limit)?;
-    // The identity this device enrolled with. A claim is this device's only when it names it.
+    // The identity this device enrolled with now. It decides for a record that has no pseudonym.
     let identity = home.enrolment().ok().map(|enrolment| enrolment.device);
     let sends = records
         .iter()
@@ -90,6 +107,25 @@ pub(crate) fn read(home: &Home, limit: Option<usize>) -> Result<SentData> {
         sends,
         damaged: damaged > 0,
     })
+}
+
+/// Whose claim this is, for a claim whose signature verified. The record knows which pseudonym
+/// signed its send: the claim must name it. A record without one is from before the log kept it,
+/// so only the enrolment of now can say, and a claim of another pseudonym is an earlier identity.
+fn origin_of_claim(
+    claimed: &open_pact_core::Pseudonym,
+    record: &locallog::Record,
+    identity: Option<&open_pact_core::Pseudonym>,
+) -> ClaimOrigin {
+    let Some(identity) = identity else {
+        return ClaimOrigin::NoEnrolment;
+    };
+    match record.device.as_deref() {
+        Some(recorded) if recorded == claimed.as_str() => ClaimOrigin::ThisDevice,
+        Some(_) => ClaimOrigin::Mismatch,
+        None if identity == claimed => ClaimOrigin::ThisDevice,
+        None => ClaimOrigin::EarlierIdentity,
+    }
 }
 
 fn send_of(
@@ -107,9 +143,15 @@ fn send_of(
         .ok()
         .and_then(|value| value["jws"].as_str().map(str::to_owned))
         .and_then(|jws| open_pact_core::verify_claim(&jws).ok());
-    let own = verified
+    let origin = verified
         .as_ref()
-        .filter(|verified| identity == Some(&verified.claim().device));
+        .map(|verified| origin_of_claim(&verified.claim().device, record, identity));
+    let shown = verified.as_ref().filter(|_| {
+        matches!(
+            origin,
+            Some(ClaimOrigin::ThisDevice | ClaimOrigin::EarlierIdentity)
+        )
+    });
     let result = match status::outcome_of(record) {
         Ok(("accepted", ..)) => Some(SendResult::Accepted),
         Ok(("denied", ..)) => Some(SendResult::Denied),
@@ -120,11 +162,11 @@ fn send_of(
         sent_sha256: record.sent_sha256.clone(),
         destination: record.destination.as_deref().and_then(origin_of),
         result,
-        checks: own.map(|verified| verified.claim().results.len()),
-        claim: own
+        checks: shown.map(|verified| verified.claim().results.len()),
+        claim: shown
             .map(|verified| serde_json::to_value(verified.claim()))
             .transpose()?,
-        claim_mismatch: verified.is_some() && own.is_none(),
+        claim_origin: origin,
         raw: String::from_utf8_lossy(&sent).into_owned(),
         response: serde_json::from_slice(&response)
             .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&response).into_owned())),
@@ -191,12 +233,24 @@ mod tests {
     }
 
     fn append(home: &Home, sent: &[u8], response: &[u8], destination: Option<&str>) {
+        append_by(home, sent, response, destination, None);
+    }
+
+    /// A send as a new client writes it: the record names the pseudonym that signed it.
+    fn append_by(
+        home: &Home,
+        sent: &[u8],
+        response: &[u8],
+        destination: Option<&str>,
+        signer: Option<&open_pact_core::SigningKey>,
+    ) {
         locallog::append_to(
             &home.file("claims.jsonl"),
             sent,
             response,
             Some(200),
             destination.map(str::to_owned),
+            signer.map(|key| Pseudonym::of(&PublicKey::from(key)).to_string()),
         )
         .unwrap();
     }
@@ -233,7 +287,7 @@ mod tests {
         assert_eq!(one.result, Some(SendResult::Accepted));
         assert_eq!(one.checks, Some(3));
         assert_eq!(one.destination.as_deref(), Some("https://pact.example.com"));
-        assert!(!one.claim_mismatch);
+        assert_eq!(one.claim_origin, Some(ClaimOrigin::ThisDevice));
         assert_eq!(one.raw.as_bytes(), sent);
         assert_eq!(one.response["status"], "accepted");
         let claim = one.claim.as_ref().unwrap();
@@ -266,7 +320,7 @@ mod tests {
             lost.claim, None,
             "bytes that are no claim decode to nothing"
         );
-        assert!(!lost.claim_mismatch, "no claim is no foreign claim");
+        assert_eq!(lost.claim_origin, None, "no claim has no origin");
         assert_eq!(lost.checks, None);
         assert_eq!(lost.raw, "not json");
         assert_eq!(lost.response, json!("upstream unavailable"));
@@ -365,31 +419,137 @@ mod tests {
     }
 
     #[test]
-    fn a_claim_is_shown_only_when_it_is_from_the_enrolled_device() {
+    fn a_claim_of_this_device_is_shown_whether_its_record_names_the_pseudonym_or_not() {
+        let (_dir, home) = home();
+        let own = dev_key::generate();
+        enrol(&home, &own, "https://pact.example.com");
+        append(&home, &signed_send_by(&own, 2), &accepted(), None);
+        append_by(
+            &home,
+            &signed_send_by(&own, 3),
+            &accepted(),
+            None,
+            Some(&own),
+        );
+
+        let data = read(&home, None).unwrap();
+
+        for (send, checks) in data.sends.iter().zip([3, 2]) {
+            assert_eq!(send.claim_origin, Some(ClaimOrigin::ThisDevice));
+            assert_eq!(send.checks, Some(checks));
+            assert!(send.claim.is_some());
+        }
+    }
+
+    #[test]
+    fn a_send_from_before_a_new_enrolment_stays_this_devices_when_its_record_names_the_pseudonym() {
+        let (_dir, home) = home();
+        let before = dev_key::generate();
+        let after = dev_key::generate();
+        enrol(&home, &before, "https://pact.example.com");
+        append_by(
+            &home,
+            &signed_send_by(&before, 2),
+            &accepted(),
+            None,
+            Some(&before),
+        );
+        // The record of an older client has no pseudonym.
+        append(&home, &signed_send_by(&before, 4), &accepted(), None);
+        enrol(&home, &after, "https://pact.example.com");
+        append_by(
+            &home,
+            &signed_send_by(&after, 1),
+            &accepted(),
+            None,
+            Some(&after),
+        );
+
+        let data = read(&home, None).unwrap();
+
+        let origins: Vec<_> = data.sends.iter().map(|send| send.claim_origin).collect();
+        assert_eq!(
+            origins,
+            [
+                Some(ClaimOrigin::ThisDevice),
+                Some(ClaimOrigin::EarlierIdentity),
+                Some(ClaimOrigin::ThisDevice),
+            ]
+        );
+        let earlier = &data.sends[1];
+        assert_eq!(earlier.checks, Some(4), "the decoded claim is shown");
+        assert!(earlier.claim.is_some());
+        let before_the_join = &data.sends[2];
+        assert_eq!(before_the_join.checks, Some(2));
+        assert!(before_the_join.claim.is_some());
+    }
+
+    #[test]
+    fn a_claim_that_names_another_pseudonym_than_its_record_is_a_mismatch_and_is_not_shown() {
         let (_dir, home) = home();
         let own = dev_key::generate();
         let other = dev_key::generate();
         enrol(&home, &own, "https://pact.example.com");
-        append(&home, &signed_send_by(&own, 2), &accepted(), None);
-        append(&home, &signed_send_by(&other, 4), &accepted(), None);
+        // The record says that this device signed it, the claim says that another one did.
+        append_by(
+            &home,
+            &signed_send_by(&other, 4),
+            &accepted(),
+            None,
+            Some(&own),
+        );
 
         let data = read(&home, None).unwrap();
 
         let foreign = &data.sends[0];
+        assert_eq!(foreign.claim_origin, Some(ClaimOrigin::Mismatch));
         assert_eq!(foreign.claim, None);
         assert_eq!(foreign.checks, None);
-        assert!(foreign.claim_mismatch);
         assert!(foreign.raw.contains("jws"), "the raw form stays");
-        let mine = &data.sends[1];
-        assert_eq!(mine.checks, Some(2));
-        assert!(mine.claim.is_some());
-        assert!(!mine.claim_mismatch);
+        assert_eq!(
+            serde_json::to_value(&data).unwrap()["sends"][0]["claim_origin"],
+            "mismatch"
+        );
+    }
 
-        // Without an enrolment there is no identity to match: no claim is shown as this device's.
+    #[test]
+    fn without_an_enrolment_no_claim_is_shown_and_the_origin_says_so() {
+        let (_dir, home) = home();
+        let own = dev_key::generate();
+        enrol(&home, &own, "https://pact.example.com");
+        append(&home, &signed_send_by(&own, 2), &accepted(), None);
+        append_by(
+            &home,
+            &signed_send_by(&own, 2),
+            &accepted(),
+            None,
+            Some(&own),
+        );
         std::fs::remove_file(home.file("enrolment.json")).unwrap();
+
         let data = read(&home, None).unwrap();
-        assert!(data.sends.iter().all(|send| send.claim.is_none()));
-        assert!(data.sends.iter().all(|send| send.claim_mismatch));
+
+        for send in &data.sends {
+            assert_eq!(send.claim_origin, Some(ClaimOrigin::NoEnrolment));
+            assert_eq!(send.claim, None);
+            assert_eq!(send.checks, None);
+        }
+    }
+
+    #[test]
+    fn the_origin_is_written_as_its_snake_case_word_and_no_claim_is_null() {
+        let (_dir, home) = home();
+        let own = dev_key::generate();
+        let other = dev_key::generate();
+        enrol(&home, &own, "https://pact.example.com");
+        append(&home, &signed_send_by(&other, 1), &accepted(), None);
+        append(&home, b"not json", b"{}", None);
+
+        let document = serde_json::to_value(read(&home, None).unwrap()).unwrap();
+
+        assert_eq!(document["sends"][0]["claim_origin"], Value::Null);
+        assert_eq!(document["sends"][1]["claim_origin"], "earlier_identity");
+        assert!(document["sends"][0].get("claim_mismatch").is_none());
     }
 
     #[test]
@@ -409,6 +569,7 @@ mod tests {
                 &response,
                 Some(200),
                 Some("https://pact.example.com".into()),
+                None,
             );
             text.extend(serde_json::to_vec(&record).unwrap());
             text.push(b'\n');

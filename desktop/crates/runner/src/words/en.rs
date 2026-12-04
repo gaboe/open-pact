@@ -45,6 +45,8 @@ pub const WORDS: Words = Words {
         show_older: "Show older",
         unknown_destination: "unknown",
         foreign_claim: "The result in this send is not from this device's identity, so it is not shown. Its raw form is below.",
+        earlier_identity: "Sent before this computer joined again.",
+        no_enrolment: "This computer is not registered, so the result in this send is not matched to it and is not shown. Its raw form is below.",
     },
     menu: MenuWords {
         check_updates: "Check for Updates…",

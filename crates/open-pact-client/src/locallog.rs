@@ -21,6 +21,10 @@ pub struct Record {
     /// credentials). Records from before this field have none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub destination: Option<String>,
+    /// The pseudonym of the device key that signed the claim of this send. Records from before
+    /// this field have none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device: Option<String>,
 }
 
 impl Record {
@@ -59,21 +63,23 @@ pub fn append_with_status(
     response_bytes: &[u8],
     status: Option<u16>,
 ) -> io::Result<()> {
-    append_to(path, sent_bytes, response_bytes, status, None)
+    append_to(path, sent_bytes, response_bytes, status, None, None)
 }
 
-/// Appends one record. `destination` is the origin of the gateway the bytes went to.
+/// Appends one record. `destination` is the origin of the gateway the bytes went to, and `device`
+/// the pseudonym of the key that signed the claim in the bytes.
 pub fn append_to(
     path: &Path,
     sent_bytes: &[u8],
     response_bytes: &[u8],
     status: Option<u16>,
     destination: Option<String>,
+    device: Option<String>,
 ) -> io::Result<()> {
     if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
         crate::home_fs::create_dir_all(dir)?;
     }
-    let record = make_record(sent_bytes, response_bytes, status, destination);
+    let record = make_record(sent_bytes, response_bytes, status, destination, device);
     let mut line = serde_json::to_vec(&record).map_err(io::Error::other)?;
     line.push(b'\n');
     let mut file = crate::home_fs::open(path, crate::home_fs::Open::Append)?;
@@ -94,6 +100,7 @@ pub(crate) fn make_record(
     response_bytes: &[u8],
     status: Option<u16>,
     destination: Option<String>,
+    device: Option<String>,
 ) -> Record {
     Record {
         time: open_pact_core::timestamp::rfc3339_secs(time::OffsetDateTime::now_utc()),
@@ -104,6 +111,7 @@ pub(crate) fn make_record(
         status,
         response_incomplete: false,
         destination,
+        device,
     }
 }
 
@@ -316,6 +324,7 @@ mod tests {
                 b"{}",
                 Some(200),
                 Some("https://pact.example.com".into()),
+                None,
             );
             text.extend(serde_json::to_vec(&record).unwrap());
             text.push(b'\n');
@@ -334,12 +343,15 @@ mod tests {
             b"{}",
             Some(200),
             Some("https://a.example:8443".into()),
+            Some("pseudonym:fictional".into()),
         )
         .unwrap();
 
         let records = read(&path).unwrap();
 
         assert_eq!(records[0].destination, None);
+        assert_eq!(records[0].device, None);
+        assert_eq!(records[1].device.as_deref(), Some("pseudonym:fictional"));
         assert_eq!(
             records[1].destination.as_deref(),
             Some("https://a.example:8443")
@@ -349,6 +361,11 @@ mod tests {
             text.lines().next().unwrap().matches("destination").count(),
             0,
             "an absent destination is not written"
+        );
+        assert_eq!(
+            text.lines().next().unwrap().matches("device").count(),
+            0,
+            "an absent device is not written"
         );
     }
 
@@ -386,7 +403,7 @@ mod timestamp_pins {
 
     #[test]
     fn record_time_is_whole_seconds_in_utc() {
-        let time = make_record(b"", b"", None, None).time;
+        let time = make_record(b"", b"", None, None, None).time;
         assert_eq!(time.len(), 20, "{time}");
         assert!(
             time.bytes().enumerate().all(|(i, b)| match i {

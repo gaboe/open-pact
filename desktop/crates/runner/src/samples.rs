@@ -1159,6 +1159,9 @@ fn sent_item(
         "jws": jws,
         "csr_pem": "-----BEGIN CERTIFICATE REQUEST-----\nZmljdGlvbmFsIHJlcXVlc3Q=\n-----END CERTIFICATE REQUEST-----\n",
     });
+    let claim_origin = claim
+        .as_ref()
+        .map(|_| open_pact_client::ClaimOrigin::ThisDevice);
     open_pact_client::Sent {
         time: time.into(),
         sent_sha256: format!("{digits:0<64}"),
@@ -1169,7 +1172,7 @@ fn sent_item(
             .and_then(|claim| claim["results"].as_object())
             .map(|results| results.len()),
         claim,
-        claim_mismatch: false,
+        claim_origin,
         raw: raw.to_string(),
         response,
     }
@@ -1244,7 +1247,7 @@ pub fn sent_data_foreign() -> open_pact_client::SentData {
     let mut data = sent_data();
     data.sends[0].claim = None;
     data.sends[0].checks = None;
-    data.sends[0].claim_mismatch = true;
+    data.sends[0].claim_origin = Some(open_pact_client::ClaimOrigin::Mismatch);
     data.sends[1].destination = None;
     data
 }

@@ -453,13 +453,15 @@ impl Prepared {
         let status = resp.status();
         let received = resp.bytes().await?;
         // The log keeps where this send went: the gateway of this enrolment, as an origin, with no
-        // path and no credentials.
+        // path and no credentials. It also keeps the pseudonym that signed the claim, so a re-join
+        // later does not make this send look foreign.
         crate::locallog::append_to(
             &home.file("claims.jsonl"),
             &sent,
             &received,
             Some(status.as_u16()),
             crate::sent_data::origin_of(&enrolment.gateway),
+            Some(claim.device.to_string()),
         )?;
 
         println!(
