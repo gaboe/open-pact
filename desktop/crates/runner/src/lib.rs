@@ -234,6 +234,9 @@ pub struct Runner {
     env: Vec<(String, String)>,
     /// The command gets no variable of this process, only `env`.
     clean_env: bool,
+    /// A command that is still running at the deadline is left running, not stopped: the call
+    /// returns its log with [`End::Running`], and the command's own record says how it ended later.
+    keep_running: bool,
     /// The arguments that the log records in place of the real ones, for a command whose
     /// arguments hold a secret. The process still gets the real arguments.
     shown_args: Option<Vec<String>>,
@@ -310,7 +313,18 @@ impl Runner {
             timeout: Some(timeout),
             env: self.env.clone(),
             clean_env: self.clean_env,
+            keep_running: self.keep_running,
             shown_args: self.shown_args.clone(),
+        }
+    }
+
+    /// A runner that shares this one's log and leaves a command that is still running at the
+    /// deadline running (see [`End::Running`]) instead of stopping it. The call returns at the deadline
+    /// and no longer reads the output.
+    pub fn keeping_running(&self) -> Self {
+        Self {
+            keep_running: true,
+            ..self.clone()
         }
     }
 
@@ -322,6 +336,7 @@ impl Runner {
             timeout: self.timeout,
             env: self.env.clone(),
             clean_env: self.clean_env,
+            keep_running: self.keep_running,
             shown_args: Some(shown),
         }
     }
@@ -333,6 +348,7 @@ impl Runner {
             timeout: self.timeout,
             env: self.env.iter().chain(env.iter()).cloned().collect(),
             clean_env: self.clean_env,
+            keep_running: self.keep_running,
             shown_args: self.shown_args.clone(),
         }
     }
@@ -346,6 +362,7 @@ impl Runner {
             timeout: self.timeout,
             env: env.to_vec(),
             clean_env: true,
+            keep_running: self.keep_running,
             shown_args: self.shown_args.clone(),
         }
     }
@@ -576,7 +593,7 @@ impl Runner {
                     Err(RecvTimeoutError::Timeout) => {}
                 }
             };
-            if timed_out || read_result.is_err() {
+            if (timed_out && !self.keep_running) || read_result.is_err() {
                 kill_tree(&mut child);
             }
             // The output is complete, but the process, the stderr reader and the stdin writer can
@@ -600,27 +617,47 @@ impl Runner {
                 if status.is_some() && (drained || timed_out) {
                     break;
                 }
+                // A kept command is left alone at the deadline: no grace, no kill.
+                if timed_out && self.keep_running {
+                    break;
+                }
                 if wait_end.is_some_and(|end| Instant::now() >= end) {
                     if timed_out || read_result.is_err() {
                         break;
                     }
                     timed_out = true;
-                    kill_tree(&mut child);
+                    if !self.keep_running {
+                        kill_tree(&mut child);
+                    }
                     wait_end = Some(Instant::now() + PIPE_GRACE);
                     continue;
                 }
                 std::thread::sleep(Duration::from_millis(5));
             }
             entry.exit = status.and_then(|status| status.code());
-            entry.end = if timed_out || read_result.is_err() {
+            // A kept command that is still running at the deadline is not stopped: its process goes
+            // on, and a thread reaps it when it ends.
+            let left_running =
+                timed_out && self.keep_running && status.is_none() && read_result.is_ok();
+            let stopped = (timed_out && !self.keep_running) || read_result.is_err();
+            entry.end = if stopped {
                 End::Killed
+            } else if left_running {
+                End::Running
             } else {
                 End::Ended
             };
             // The pipes may still be open in a process that left the group: take what the reader
             // has so far and leave it behind.
             entry.stderr = errors.lock().unwrap_or_else(|e| e.into_inner()).freeze();
-            if timed_out {
+            if left_running {
+                std::thread::spawn(move || {
+                    let mut child = child;
+                    let _ = child.wait();
+                });
+                return Ok(());
+            }
+            if stopped && timed_out {
                 return Err(format!(
                     "{} did not finish within {} seconds and was stopped.",
                     program.display(),

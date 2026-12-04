@@ -1627,6 +1627,65 @@ fn the_deadline_holds_when_a_background_process_keeps_stderr_open_after_the_tool
     assert_eq!(runner.logs()[0].end, runner::End::Killed);
 }
 
+/// A runner that keeps its command running returns at the deadline with no error: the log says the
+/// command still runs, and the command goes on to its own end.
+#[test]
+#[cfg(unix)]
+fn a_kept_command_is_left_running_at_the_deadline() {
+    let temp = tempfile::tempdir().unwrap();
+    let done = temp.path().join("done");
+    let script = format!(
+        "echo started; sleep 2; echo finished > '{}'",
+        done.display()
+    );
+    let timeout = std::time::Duration::from_millis(300);
+    let runner = Runner::default().with_timeout(timeout).keeping_running();
+    let before = std::time::Instant::now();
+    let log = runner
+        .stream_any(
+            std::path::Path::new("/bin/sh"),
+            &runner::args(&["-c", &script]),
+            |_| {},
+        )
+        .unwrap();
+    let waited = before.elapsed();
+    assert_eq!(log.end, runner::End::Running);
+    assert_eq!(log.exit, None);
+    assert!(
+        waited >= timeout && waited < std::time::Duration::from_millis(1800),
+        "the call waited {waited:?}"
+    );
+    assert_eq!(runner.logs()[0].end, runner::End::Running);
+    // Nobody stopped it: it reaches its own end.
+    let mut finished = false;
+    for _ in 0..100 {
+        if done.exists() {
+            finished = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    assert!(finished, "the command was stopped at the deadline");
+}
+
+/// A command that ends before the deadline is the same with a kept runner: its exit code is there.
+#[test]
+#[cfg(unix)]
+fn a_kept_command_that_ends_in_time_reports_its_exit() {
+    let runner = Runner::default()
+        .with_timeout(std::time::Duration::from_secs(10))
+        .keeping_running();
+    let log = runner
+        .run(
+            std::path::Path::new("/bin/sh"),
+            &runner::args(&["-c", "echo done"]),
+        )
+        .unwrap();
+    assert_eq!(log.end, runner::End::Ended);
+    assert_eq!(log.exit, Some(0));
+    assert_eq!(log.stdout, "done\n");
+}
+
 /// A process that left the group of the command and floods stdout cannot be ended by the
 /// timeout, and it must not hold the call either.
 #[test]

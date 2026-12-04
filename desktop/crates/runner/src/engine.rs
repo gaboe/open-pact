@@ -474,7 +474,16 @@ pub fn install_for_computer_as(
     }
     let place = log.begin("Install open-pact for the whole computer (administrator)");
     let call = call();
-    let result = update::run(runner, &call);
+    // A script that still runs after the wait is neither done nor failed, but this call needs a
+    // result: the task of the computer must not start against a helper program that may not be in
+    // place. The cause says so, and the outcome file of the script is read at the next start.
+    let result = update::run(runner, &call).and_then(|finished| {
+        if finished.still_running {
+            Err(update::CAUSE_STILL_RUNNING.to_owned())
+        } else {
+            Ok(finished)
+        }
+    });
     log.finish(
         place,
         result.clone().map(|finished| {

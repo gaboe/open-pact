@@ -675,7 +675,7 @@ fn scoop_update_script(exe: &str, version: &str, app_pid: u32, outcome: Option<&
         .unwrap_or_else(|| "$null".to_owned());
     format!(
         "$ErrorActionPreference = 'Stop'; \
-         $appId = {app_pid}; $exe = {exe}; $want = {want}; $outcome = {outcome}; $package = {package}; \
+         $appId = {app_pid}; $exe = {exe}; $want = {want}; $was = {was}; $outcome = {outcome}; $package = {package}; \
          function Save($kind, $text) {{ if (-not $outcome) {{ return }}; try {{ \
          [void](New-Item -ItemType Directory -Force -Path (Split-Path -Parent $outcome)); \
          $json = ConvertTo-Json -Compress @{{ outcome = $kind; version = $want; error = $text }}; \
@@ -701,13 +701,17 @@ fn scoop_update_script(exe: &str, version: &str, app_pid: u32, outcome: Option<&
          $manifest = Join-Path (Split-Path -Parent $exe) 'manifest.json'; \
          if (-not (Test-Path -LiteralPath $manifest)) {{ $manifest = Join-Path (Split-Path -Parent $exe) 'scoop-manifest.json' }}; \
          $have = (Get-Content -Raw -LiteralPath $manifest | ConvertFrom-Json).version; \
-         if ($have -eq $want) {{ $kind = 'updated' }} else {{ $text = 'Scoop installed ' + $have + ', not ' + $want + '. ' + $log.Trim() }} \
+         if ($have -eq $want) {{ $kind = 'updated' }} \
+         elseif ($have -eq $was) {{ $text = {not_published} }} \
+         else {{ $text = 'Scoop installed ' + $have + ', not ' + $want + '. ' + $log.Trim() }} \
          }} catch {{ $text = $_.Exception.Message }}; \
          if ($lock) {{ $lock.Dispose() }}; \
          Save $kind $text; \
          Start-Process -FilePath $exe",
         exe = literal(&exe),
         want = literal(version),
+        was = literal(CURRENT),
+        not_published = literal(CAUSE_NOT_PUBLISHED),
         name = SCOOP_PACKAGE,
     )
 }
@@ -729,6 +733,9 @@ pub enum UpdateState {
     None,
     Available(String),
     Running(String),
+    /// The install script runs longer than the app waited for it (see [`INSTALL_WAIT`]). The app
+    /// shows no failure: it reads the outcome file of its own script, and shows how the script ended.
+    StillRunning(String),
     Failed(String, String),
     Done(String),
     /// Installed, and Windows has to restart before the new version is in place (msiexec ended
@@ -770,7 +777,13 @@ impl UpdateState {
     /// `after_check`, for an app that runs elevated or not.
     pub fn after_check_as(self, found: Option<String>, elevated: bool) -> Self {
         match (self, found) {
-            (state @ (Self::Running(_) | Self::Done(_) | Self::RestartWindows(_)), _) => state,
+            (
+                state @ (Self::Running(_)
+                | Self::StillRunning(_)
+                | Self::Done(_)
+                | Self::RestartWindows(_)),
+                _,
+            ) => state,
             (_, Some(found)) if elevated => Self::Elevated(found),
             (_, Some(found)) => Self::Available(found),
             (_, None) => Self::None,
@@ -783,6 +796,7 @@ impl UpdateState {
             Self::None => None,
             Self::Available(version) => Some((update.available)(version)),
             Self::Running(version) => Some((update.running)(version)),
+            Self::StillRunning(version) => Some((update.still_running)(version)),
             Self::Failed(version, error) => Some((update.failed)(version, &failure_text(w, error))),
             Self::Done(version) => Some((update.done)(version)),
             Self::RestartWindows(version) => Some((update.restart_windows)(version)),
@@ -799,8 +813,9 @@ impl UpdateState {
         }
     }
 
+    /// An update runs, or its script still runs after the app stopped waiting for it.
     pub fn running(&self) -> bool {
-        matches!(self, Self::Running(_))
+        matches!(self, Self::Running(_) | Self::StillRunning(_))
     }
 
     /// The state after a click that the restart of Windows refuses. A restart that our restart file
@@ -809,7 +824,7 @@ impl UpdateState {
     /// app stay as they are.
     pub fn after_restart_click(self, version: &str, recorded: bool) -> Self {
         match self {
-            Self::Running(_) | Self::Done(_) => self,
+            Self::Running(_) | Self::StillRunning(_) | Self::Done(_) => self,
             _ if recorded => Self::RestartWindows(version.to_owned()),
             state => state,
         }
@@ -843,7 +858,7 @@ impl UpdateState {
     pub fn may_start(&self) -> bool {
         !matches!(
             self,
-            Self::Running(_) | Self::Done(_) | Self::RestartWindows(_)
+            Self::Running(_) | Self::StillRunning(_) | Self::Done(_) | Self::RestartWindows(_)
         )
     }
 
@@ -879,6 +894,12 @@ impl UpdateState {
         booted: Option<SystemTime>,
         alive: &dyn Fn(ProcessId) -> bool,
     ) -> (Self, Option<Self>) {
+        if matches!(self, Self::StillRunning(_)) {
+            return self.clone().after_still_running(
+                still_running_end(dir, app),
+                restart_file_at(restart, booted),
+            );
+        }
         if matches!(
             self,
             Self::Running(_) | Self::Done(_) | Self::RestartWindows(_)
@@ -888,9 +909,39 @@ impl UpdateState {
         self.after_outcome(pending_state_at(dir, restart, app, current, booted, alive))
     }
 
+    /// The state of an update whose script still ran when the app stopped waiting: the outcome that
+    /// the script wrote to the file of this process (`own`), or a restart of Windows that its restart
+    /// file holds. With neither, the script still runs, and so does the state. The outcome files of
+    /// other windows stay alone: nothing here shows them.
+    #[must_use]
+    fn after_still_running(
+        self,
+        own: Option<UpdateState>,
+        restart: Option<String>,
+    ) -> (Self, Option<Self>) {
+        match (own, restart) {
+            (Some(state), _) => (state, None),
+            (None, Some(version)) => (Self::RestartWindows(version), None),
+            (None, None) => (self, None),
+        }
+    }
+
     /// `after_poll_at` for the files of this app.
     #[must_use]
     pub fn after_poll(self) -> (Self, Option<Self>) {
+        if matches!(self, Self::StillRunning(_)) {
+            return match outcome_dir() {
+                Some(dir) => self.after_poll_at(
+                    &dir,
+                    restart_pending_path().as_deref(),
+                    this_app(),
+                    CURRENT,
+                    system_boot_time(),
+                    &process_running,
+                ),
+                None => (self, None),
+            };
+        }
         if matches!(
             self,
             Self::Running(_) | Self::Done(_) | Self::RestartWindows(_)
@@ -909,7 +960,11 @@ impl UpdateState {
     #[must_use]
     pub fn after_outcome(self, pending: UpdateState) -> (Self, Option<Self>) {
         let replaces = match (&self, &pending) {
-            (Self::Running(_) | Self::Done(_) | Self::RestartWindows(_), _) => false,
+            (Self::StillRunning(_), Self::RestartWindows(_)) => true,
+            (
+                Self::Running(_) | Self::StillRunning(_) | Self::Done(_) | Self::RestartWindows(_),
+                _,
+            ) => false,
             (_, Self::RestartWindows(_)) => true,
             (Self::None | Self::Failed(..), Self::Failed(..)) => true,
             (
@@ -941,6 +996,10 @@ fn failure_text(w: &Words, error: &str) -> String {
         w.update.uac_cancelled_task.to_owned()
     } else if error == CAUSE_NOT_RECORDED {
         w.update.not_recorded.to_owned()
+    } else if error == CAUSE_NOT_PUBLISHED {
+        w.update.not_published.to_owned()
+    } else if error == CAUSE_STILL_RUNNING {
+        w.update.still_running_cause.to_owned()
     } else {
         error.to_owned()
     }
@@ -1052,13 +1111,28 @@ fn process_token_elevated() -> bool {
 }
 
 /// How an update that did not fail ended.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Finished {
     /// The installer asks for a restart of Windows before the new version is in place.
     pub restart_windows: bool,
     /// The update goes on after this app quits: the app has to quit now.
     pub quit: bool,
+    /// The install script still runs after `INSTALL_WAIT`: it is no failure and no success. The
+    /// script goes on, and its outcome file says later how it ended (see
+    /// [`UpdateState::StillRunning`]).
+    pub still_running: bool,
 }
+
+/// How long the app waits for an install script that records an outcome (the MSI and the zip update).
+/// A slow download, a prompt that waits for the owner and a slow `msiexec` fit in it. When it is
+/// over and the script still runs, the app does not stop it and does not call it a failure.
+pub const INSTALL_WAIT: Duration = Duration::from_secs(30 * 60);
+/// How long any other command of an update (the shell line of a package manager) is waited for. It is
+/// stopped after that.
+const COMMAND_WAIT: Duration = Duration::from_secs(600);
+/// The cause that `run` gives when the install script still runs after `INSTALL_WAIT` and the call
+/// needs a result now (the install for the whole computer): the app words it.
+pub const CAUSE_STILL_RUNNING: &str = "installer-still-running";
 
 /// The exit code of msiexec, and of the install script, when Windows has to restart.
 pub const EXIT_RESTART: i32 = 3010;
@@ -1066,19 +1140,33 @@ pub const EXIT_RESTART: i32 = 3010;
 pub const EXIT_NOT_RECORDED: i32 = 4002;
 /// The cause that `run` gives for [`EXIT_NOT_RECORDED`]: the app words it.
 pub const CAUSE_NOT_RECORDED: &str = "result-not-recorded";
+/// The cause that the Scoop update script records when `scoop update` ended with the version that ran
+/// before: the bucket lists the release before the package is published. The app words it.
+pub const CAUSE_NOT_PUBLISHED: &str = "package-not-published";
 
 /// Runs the update. A command that outlives the app starts and is not waited for. Any other runs to
 /// its end. The operation reads only its own outcome file, the one that the call names in
 /// `OPEN_PACT_UPDATE_OUTCOME`: no other window takes it. Windows has to restart when the command
 /// ends with [`EXIT_RESTART`], whether or not its restart file could be written.
 pub fn run(runner: &Runner, call: &Invocation) -> Result<Finished, String> {
+    run_waiting(runner, call, INSTALL_WAIT, COMMAND_WAIT)
+}
+
+/// `run`, with the two waits given: `install_wait` for a script that records an outcome (it is left
+/// running when the wait is over), `command_wait` for any other command (it is stopped). A test sets them.
+fn run_waiting(
+    runner: &Runner,
+    call: &Invocation,
+    install_wait: Duration,
+    command_wait: Duration,
+) -> Result<Finished, String> {
     if call.detached {
         runner
             .with_env(&call.env)
             .start_detached(Path::new(&call.program), &call.args)?;
         return Ok(Finished {
-            restart_windows: false,
             quit: true,
+            ..Finished::default()
         });
     }
     let own = call
@@ -1091,13 +1179,26 @@ pub fn run(runner: &Runner, call: &Invocation) -> Result<Finished, String> {
     if let Some(stale) = &own {
         let _ = std::fs::remove_file(stale);
     }
-    let log = runner
-        .with_timeout(Duration::from_secs(600))
-        .with_env(&call.env)
-        .stream_any(Path::new(&call.program), &call.args, |_| {});
+    // A script that records an outcome is left running at the deadline: it is no failure yet, and
+    // the outcome file decides later. Any other command is stopped, as before.
+    let waiting = if own.is_some() {
+        runner.with_timeout(install_wait).keeping_running()
+    } else {
+        runner.with_timeout(command_wait)
+    };
+    let log =
+        waiting
+            .with_env(&call.env)
+            .stream_any(Path::new(&call.program), &call.args, |_| {})?;
+    if log.end == crate::End::Running {
+        return Ok(Finished {
+            still_running: true,
+            ..Finished::default()
+        });
+    }
     // The script wrote how it ended. This read removes the file, so nothing else finds it.
     let outcome = own.and_then(|path| take_own(&path, None));
-    after_exit(&log?, outcome)
+    after_exit(&log, outcome)
 }
 
 /// How the command ended, from its exit code and the outcome that it recorded.
@@ -1110,7 +1211,7 @@ fn after_exit(
         Some(EXIT_RESTART) => {
             return Ok(Finished {
                 restart_windows: true,
-                quit: false,
+                ..Finished::default()
             });
         }
         code => {
@@ -1129,16 +1230,15 @@ fn after_exit(
             return Err(crate::command_error(log));
         }
     }
-    Ok(Finished {
-        restart_windows: false,
-        quit: false,
-    })
+    Ok(Finished::default())
 }
 
 impl Finished {
-    /// The state of the banner after the update to `version` ended well.
+    /// The state of the banner after the update to `version` ended well, or has not ended yet.
     pub fn state(self, version: String) -> UpdateState {
-        if self.restart_windows {
+        if self.still_running {
+            UpdateState::StillRunning(version)
+        } else if self.restart_windows {
             UpdateState::RestartWindows(version)
         } else {
             UpdateState::Done(version)
@@ -1666,7 +1766,9 @@ fn restart_file_at(path: Option<&Path>, booted: Option<SystemTime>) -> Option<St
     path.and_then(|path| restart_marker(path, booted))
 }
 
-/// The version in the restart file at `path`, when the file is not older than the last boot.
+/// The version in the restart file at `path`, when the file is not older than the last boot. A change
+/// of the clock after the boot moves neither time (see [`boot_time_from`]), so it neither hides a
+/// restart that is due nor keeps one that Windows has done.
 fn restart_marker(path: &Path, booted: Option<SystemTime>) -> Option<String> {
     let text = std::fs::read_to_string(path).ok()?;
     let value: Value = serde_json::from_str(text.trim_start_matches('\u{feff}')).ok()?;
@@ -1703,7 +1805,36 @@ pub fn restart_pending() -> Option<String> {
     )
 }
 
-/// When Windows started, from the time it has run. `None` off Windows.
+/// The process number of the System process of Windows: the kernel creates it once at each boot.
+const SYSTEM_PROCESS: u32 = 4;
+
+/// The 100 ns steps between 1601 (the start of a FILETIME) and 1970 (the Unix epoch).
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+const FILETIME_UNIX_EPOCH: u64 = 116_444_736_000_000_000;
+
+/// A FILETIME as a system time. A stamp of 0 or from before 1970 is no time.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+fn filetime_time(filetime: u64) -> Option<SystemTime> {
+    let since_epoch = filetime
+        .checked_sub(FILETIME_UNIX_EPOCH)
+        .filter(|steps| *steps > 0)?;
+    SystemTime::UNIX_EPOCH.checked_add(Duration::from_nanos(since_epoch.checked_mul(100)?))
+}
+
+/// When Windows started. The start of the System process is a stamp that the kernel wrote at the
+/// boot: a later change of the clock (a manual change, an NTP jump) does not move it, and it is
+/// compared with the write time of the restart file, which no change moves either. Only when Windows
+/// does not say it, the time that the computer has run (`uptime_boot`) is counted back from the clock
+/// of now; a change of the clock moves that time.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+fn boot_time_from(
+    system_started: Option<u64>,
+    uptime_boot: Option<SystemTime>,
+) -> Option<SystemTime> {
+    system_started.and_then(filetime_time).or(uptime_boot)
+}
+
+/// When Windows started (see [`boot_time_from`]). `None` off Windows.
 pub fn system_boot_time() -> Option<SystemTime> {
     #[cfg(windows)]
     {
@@ -1713,10 +1844,14 @@ pub fn system_boot_time() -> Option<SystemTime> {
         }
         // SAFETY: the call takes no argument and only reads the tick count.
         let ticks = unsafe { GetTickCount64() };
-        SystemTime::now().checked_sub(Duration::from_millis(ticks))
+        boot_time_from(
+            process_start(SYSTEM_PROCESS),
+            SystemTime::now().checked_sub(Duration::from_millis(ticks)),
+        )
     }
     #[cfg(not(windows))]
     {
+        let _ = SYSTEM_PROCESS;
         None
     }
 }
@@ -1732,6 +1867,17 @@ pub fn outcome_state(outcome: Outcome, machine: bool, current: &str) -> UpdateSt
         Outcome::Failed(version, error) if open(&version) => UpdateState::Failed(version, error),
         Outcome::Failed(..) => UpdateState::None,
     }
+}
+
+/// How the script of this process ended, when it wrote its outcome file in `dir` after the app
+/// stopped waiting for it (see [`UpdateState::StillRunning`]). The read removes the file. An update
+/// that is in place shows as installed, and waits for a reopen like any finished update.
+fn still_running_end(dir: &Path, app: App) -> Option<UpdateState> {
+    let (outcome, _) = take_own(&dir.join(app.outcome_file(ProcessId::this())), None)?;
+    Some(match outcome {
+        Outcome::Updated(version) => UpdateState::Done(version),
+        Outcome::Failed(version, error) => UpdateState::Failed(version, error),
+    })
 }
 
 /// The state of the orphaned outcome files and the restart of Windows (see [`pending_state_at`]).
@@ -1883,16 +2029,12 @@ mod tests {
     #[test]
     fn a_finished_update_names_a_restart_of_windows() {
         assert_eq!(
-            Finished {
-                restart_windows: false,
-                quit: false
-            }
-            .state("0.10.3".into()),
+            Finished::default().state("0.10.3".into()),
             UpdateState::Done("0.10.3".into())
         );
         let restart = Finished {
             restart_windows: true,
-            quit: false,
+            ..Finished::default()
         }
         .state("0.10.3".into());
         assert_eq!(restart, UpdateState::RestartWindows("0.10.3".into()));
@@ -2060,6 +2202,95 @@ mod tests {
         let tricky = scoop_update_script(r"C:\it's\open-pact.exe", "0.10.3", 1, None);
         assert!(tricky.contains("'C:\\it''s\\open-pact.exe'"));
         assert!(tricky.contains("$outcome = $null;"));
+    }
+
+    /// The bucket lists a release before its package is published, so `scoop update` can end with the
+    /// version that ran before. The script records a cause that the app words ("not published yet"),
+    /// not the log of Scoop, and keeps the old text for any other version that Scoop installed.
+    #[test]
+    fn a_scoop_update_that_ends_with_the_old_version_says_the_package_is_not_published() {
+        let script = scoop_update_script(SCOOP, "0.10.4", 4242, None);
+        assert!(script.contains(&format!("$was = '{CURRENT}';")), "{script}");
+        let same = script.find("$have -eq $want").unwrap();
+        let was = script.find("$have -eq $was").unwrap();
+        let other = script.find("'Scoop installed ' + $have").unwrap();
+        assert!(same < was && was < other, "{script}");
+        assert!(
+            script.contains(&format!("$text = '{CAUSE_NOT_PUBLISHED}'")),
+            "{script}"
+        );
+        // The Scoop source of the check asks the bucket: no offer before the manifest has the version.
+        assert_eq!(
+            check_source(Platform::Windows, SCOOP),
+            CheckSource::ScoopBucket
+        );
+        let state = UpdateState::Failed("0.10.4".into(), CAUSE_NOT_PUBLISHED.into());
+        for words in [&EN, &CS] {
+            assert_eq!(
+                crate::words::library_text(words, CAUSE_NOT_PUBLISHED),
+                words.update.not_published
+            );
+            let text = state.text(words).unwrap();
+            assert!(text.contains(words.update.not_published), "{text}");
+            assert!(!text.contains(CAUSE_NOT_PUBLISHED), "{text}");
+        }
+        assert_ne!(EN.update.not_published, CS.update.not_published);
+        // It is a retry of a newer version: the button stays, so the owner tries again later.
+        assert_eq!(state.startable(), Some("0.10.4"));
+    }
+
+    /// The boot time is the stamp of the System process, which no later change of the clock moves; the
+    /// time that the computer has run, counted back from the clock of now, is only the fallback. A
+    /// restart file written after the boot counts, whatever the clock says now.
+    #[test]
+    fn the_boot_time_is_a_stamp_that_a_clock_change_does_not_move() {
+        // A FILETIME is 100 ns steps from 1601: the Unix epoch and one second later.
+        assert_eq!(
+            filetime_time(FILETIME_UNIX_EPOCH),
+            None,
+            "the epoch itself is no stamp"
+        );
+        assert_eq!(
+            filetime_time(FILETIME_UNIX_EPOCH + 10_000_000),
+            Some(SystemTime::UNIX_EPOCH + Duration::from_secs(1))
+        );
+        assert_eq!(filetime_time(0), None);
+        assert_eq!(filetime_time(10_000_000), None, "before 1970");
+        let stamp = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        let steps = FILETIME_UNIX_EPOCH + 1_800_000_000 * 10_000_000;
+        // The clock jumped forward by two hours after the boot: the time counted back from now moved
+        // with it, and the stamp did not.
+        let jumped = stamp + Duration::from_secs(2 * 3600);
+        assert_eq!(boot_time_from(Some(steps), Some(jumped)), Some(stamp));
+        assert_eq!(boot_time_from(None, Some(jumped)), Some(jumped));
+        assert_eq!(boot_time_from(Some(0), Some(jumped)), Some(jumped));
+        assert_eq!(boot_time_from(None, None), None);
+        // A restart file written one hour after the boot still counts after a jump forward of three
+        // hours (the old way read it as written before the boot) and after a jump back of a day, and
+        // a boot after the file's write makes it stale.
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("restart-pending-client.json");
+        std::fs::write(&path, r#"{"version":"0.10.3","time":"t"}"#).unwrap();
+        let written = std::fs::metadata(&path).unwrap().modified().unwrap();
+        let boot = written - Duration::from_secs(3600);
+        assert_eq!(
+            restart_marker(&path, boot_time_from(Some(filetime_of(boot)), None)),
+            Some("0.10.3".into())
+        );
+        assert_eq!(
+            restart_marker(
+                &path,
+                boot_time_from(Some(filetime_of(written + Duration::from_secs(60))), None)
+            ),
+            None,
+            "Windows started after the file was written"
+        );
+    }
+
+    /// A time as a FILETIME, for a test.
+    fn filetime_of(time: SystemTime) -> u64 {
+        let since = time.duration_since(SystemTime::UNIX_EPOCH).unwrap();
+        FILETIME_UNIX_EPOCH + (since.as_nanos() / 100) as u64
     }
 
     #[test]
@@ -3458,14 +3689,123 @@ mod tests {
             r#"printf '%s' '{"outcome":"updated","version":"0.10.3"}' > "$OPEN_PACT_UPDATE_OUTCOME""#,
             &mine,
         );
-        assert_eq!(
-            run(&Runner::default(), &call).unwrap(),
-            Finished {
-                restart_windows: false,
-                quit: false
-            }
-        );
+        assert_eq!(run(&Runner::default(), &call).unwrap(), Finished::default());
         assert!(!mine.exists() && theirs.exists());
+    }
+
+    /// A script that records an outcome and runs longer than the wait is no failure: the app says it
+    /// still runs, does not stop it, and reads its outcome file when the script writes it. A command
+    /// with no outcome file is stopped at its wait, as before.
+    #[test]
+    fn an_install_script_that_outlives_the_wait_is_still_running_and_not_a_failure() {
+        let folder = tempfile::tempdir().unwrap();
+        let dir = folder.path();
+        let restart = dir.join("restart-pending-client.json");
+        let mine = dir.join(App::Client.outcome_file(ProcessId::this()));
+        let theirs = orphan(dir, "update-outcome-client.7002-7.json", FAILED_OUTCOME);
+        let runner = Runner::default();
+        let call = script_call(
+            r#"sleep 1; printf '%s' '{"outcome":"updated","version":"0.10.3"}' > "$OPEN_PACT_UPDATE_OUTCOME""#,
+            &mine,
+        );
+        let wait = Duration::from_millis(200);
+        let finished = run_waiting(&runner, &call, wait, wait).unwrap();
+        assert!(finished.still_running && !finished.restart_windows && !finished.quit);
+        assert_eq!(
+            runner.logs()[0].end,
+            crate::End::Running,
+            "nobody stopped it"
+        );
+        let state = finished.state("0.10.3".into());
+        assert_eq!(state, UpdateState::StillRunning("0.10.3".into()));
+        assert!(state.running() && !state.may_start() && state.startable().is_none());
+        for words in [&EN, &CS] {
+            let text = state.text(words).unwrap();
+            assert!(text.contains("0.10.3") && !text.contains(words.update.not_recorded));
+        }
+        // A check keeps the state, and so does a tick before the script ends.
+        assert_eq!(
+            state.clone().after_check_as(Some("0.11.0".into()), false),
+            state
+        );
+        let tick = |state: UpdateState| {
+            state
+                .after_poll_at(dir, Some(&restart), App::Client, "0.10.0", None, &|_| false)
+                .0
+        };
+        let mut seen = tick(state.clone());
+        // The script writes its outcome a moment later: the poll shows it, once.
+        for _ in 0..100 {
+            if seen != state {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+            seen = tick(state.clone());
+        }
+        assert_eq!(seen, UpdateState::Done("0.10.3".into()));
+        assert!(!mine.exists(), "the outcome was read once");
+        assert!(theirs.exists(), "the file of another window is not read");
+        // A command with no outcome file is stopped at its wait.
+        let plain = Invocation {
+            env: Vec::new(),
+            ..script_call("sleep 5", &mine)
+        };
+        let error = run_waiting(&Runner::default(), &plain, wait, wait).unwrap_err();
+        assert!(error.contains("did not finish within"), "{error}");
+    }
+
+    /// The state of a script that still ran takes the outcome of its own file, and a restart of
+    /// Windows that its restart file holds. A failure shows its cause. With neither file the state
+    /// stays, and no file of another window is read.
+    #[test]
+    fn a_still_running_update_takes_its_own_outcome_or_the_restart() {
+        let folder = tempfile::tempdir().unwrap();
+        let dir = folder.path();
+        let restart = dir.join("restart-pending-client.json");
+        let mine = dir.join(App::Client.outcome_file(ProcessId::this()));
+        let state = UpdateState::StillRunning("0.10.3".into());
+        let tick = || {
+            state
+                .clone()
+                .after_poll_at(dir, Some(&restart), App::Client, "0.10.0", None, &|_| false)
+        };
+        let theirs = orphan(dir, "update-outcome-client.7002-7.json", FAILED_OUTCOME);
+        assert_eq!(tick(), (state.clone(), None));
+        assert!(theirs.exists());
+        std::fs::write(
+            &mine,
+            r#"{"outcome":"failed","version":"0.10.3","error":"No"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            tick(),
+            (UpdateState::Failed("0.10.3".into(), "No".into()), None)
+        );
+        assert!(!mine.exists());
+        std::fs::write(&restart, r#"{"version":"0.10.3","time":"t"}"#).unwrap();
+        assert_eq!(tick(), (UpdateState::RestartWindows("0.10.3".into()), None));
+        // An outcome beats a restart file: it is the newer word of the script of this app.
+        std::fs::write(&mine, r#"{"outcome":"updated","version":"0.10.3"}"#).unwrap();
+        assert_eq!(tick(), (UpdateState::Done("0.10.3".into()), None));
+        // The pending state of another window never replaces it, but a restart does.
+        assert_eq!(
+            state
+                .clone()
+                .after_outcome(UpdateState::Failed("0.10.3".into(), "No".into())),
+            (state.clone(), None)
+        );
+        assert_eq!(
+            state.after_outcome(UpdateState::RestartWindows("0.10.3".into())),
+            (UpdateState::RestartWindows("0.10.3".into()), None)
+        );
+        // The install for the whole computer needs a result now: the cause is worded, no failure text.
+        for words in [&EN, &CS] {
+            assert_eq!(
+                crate::words::library_text(words, CAUSE_STILL_RUNNING),
+                words.update.still_running_cause
+            );
+        }
+        assert_ne!(EN.update.still_running_cause, CS.update.still_running_cause);
     }
 
     /// The exit code 3010 is a restart of Windows even when no file could be written (S2), and the

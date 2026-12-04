@@ -195,6 +195,9 @@ pub struct ChromeWords {
 pub struct UpdateWords {
     pub available: fn(&str) -> String,
     pub running: fn(&str) -> String,
+    /// The installer runs longer than the app waited for it. It is no failure: the app shows the
+    /// result when the script writes it. The argument is the version.
+    pub still_running: fn(&str) -> String,
     pub failed: fn(&str, &str) -> String,
     pub done: fn(&str) -> String,
     /// Installed, and Windows has to restart before the new version is in place. The argument is the version.
@@ -233,6 +236,11 @@ pub struct UpdateWords {
     pub not_recorded: &'static str,
     /// The prompt of the second step (the SYSTEM task) was cancelled: the MSI may be installed.
     pub uac_cancelled_task: &'static str,
+    /// The cause of a Scoop update that ended with the old version: the bucket lists the release
+    /// before its package is published.
+    pub not_published: &'static str,
+    /// The install for the whole computer waited as long as it could and the installer still runs.
+    pub still_running_cause: &'static str,
 }
 
 /// The texts of the join link and of the screens that go with it: what a link that the app refuses
@@ -976,6 +984,12 @@ pub fn library_text(w: &Words, english: &str) -> String {
     if english == crate::update::CAUSE_NOT_RECORDED {
         return w.update.not_recorded.to_owned();
     }
+    if english == crate::update::CAUSE_NOT_PUBLISHED {
+        return w.update.not_published.to_owned();
+    }
+    if english == crate::update::CAUSE_STILL_RUNNING {
+        return w.update.still_running_cause.to_owned();
+    }
     let with = |mark, part: &str| match mark {
         Mark::Kept => part.to_owned(),
         Mark::Schedule => schedule_sentence(w, part),
@@ -1229,6 +1243,8 @@ pub(crate) mod wording_checks {
             EN.update.uac_cancelled,
             EN.update.not_recorded,
             EN.update.uac_cancelled_task,
+            EN.update.not_published,
+            EN.update.still_running_cause,
             EN.status.install_for_computer_administrator,
             EN.status.press_install_for_computer,
             EN.status.update_through_msi,
@@ -1491,6 +1507,8 @@ pub(crate) mod wording_checks {
             (EN.update.uac_cancelled, CS.update.uac_cancelled),
             (EN.update.not_recorded, CS.update.not_recorded),
             (EN.update.uac_cancelled_task, CS.update.uac_cancelled_task),
+            (EN.update.not_published, CS.update.not_published),
+            (EN.update.still_running_cause, CS.update.still_running_cause),
             (
                 EN.status.install_for_computer_administrator,
                 CS.status.install_for_computer_administrator,
@@ -2076,6 +2094,7 @@ mod tests {
             (CS.chrome.old_zip_copy)("/fictional/open-pact.app"),
             (CS.update.available)("0.1.1"),
             (CS.update.running)("0.1.1"),
+            (CS.update.still_running)("0.1.1"),
             (CS.update.failed)("0.1.1", "fictional error"),
             (CS.update.done)("0.1.1"),
             (CS.update.restart_windows)("0.1.1"),

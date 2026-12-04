@@ -158,6 +158,11 @@ pub const WORDS: Words = Words {
     update: UpdateWords {
         available: |version: &str| format!("Je k dispozici nová verze open-pact ({version})"),
         running: |version: &str| format!("Aktualizuje se open-pact na verzi {version}…"),
+        still_running: |version: &str| {
+            format!(
+                "Instalátor open-pact {version} stále běží. Může to trvat několik minut. Aplikace ukáže výsledek, až skončí."
+            )
+        },
         failed: |version: &str, error: &str| {
             format!("Aktualizace na verzi {version} se nezdařila: {error}")
         },
@@ -200,6 +205,8 @@ pub const WORDS: Words = Words {
         uac_cancelled: "potvrzení správce bylo zrušeno, a nic se tedy nenainstalovalo",
         not_recorded: "výsledek se nepodařilo zaznamenat",
         uac_cancelled_task: "potvrzení správce bylo zrušeno, a úloha pro celý počítač se tedy nenastavila",
+        not_published: "Scoop ponechal starou verzi, pravděpodobně proto, že balíček ještě není zveřejněn. Zkuste to později",
+        still_running_cause: "instalátor stále běží, výsledek tedy zatím není znám. Zkontrolujte to za několik minut",
     },
     link: LinkWords {
         not_join: "Tento odkaz není pozvánka open-pact.",
