@@ -7,10 +7,15 @@
 //!
 //! A second process that was given a join link hands it to the open window with a message, never
 //! through a file. The open window owns a hidden window of its own class (`open-pact-<app>-<install>-links`).
-//! The second process finds it with `FindWindowW`, which sees only the windows of its own desktop,
-//! so a link never reaches another session. It sends the link with `WM_COPYDATA`
+//! The second process looks for it among the windows of its own desktop, so a link never reaches
+//! another session, and sends a link only to a window that a process of its own exe owns: a class
+//! name is no proof, any process may register one. It sends the link with `WM_COPYDATA`
 //! (`SendMessageTimeoutW`). The send is synchronous: the window has taken the link, or refused it,
-//! when the call returns, so a link arrives once, and links arrive in the order they were sent.
+//! when the call returns, so a link that was answered arrives once, and links arrive in the order
+//! they were sent. The window refuses a link when its queue is full, so no link is accepted and then
+//! dropped. The window lets no message of a process of a lower integrity level through (Windows
+//! blocks it), so an app that runs as administrator takes no link from a normal process: the
+//! sender shows the link in a message box.
 //! Two windows of one app are the premise of most races between the readers of the update outcome
 //! and of the restart: with one window no second reader exists.
 
@@ -95,14 +100,16 @@ pub fn claim_or_exit(app: App, title: &str) {
         let key = install_key(&exe);
         if decide(windows::claim(&mutex_name(app, &key))) != Start::HandOver {
             if let Some(folder) = crate::update::outcome_dir() {
-                remove_legacy_link_files(&folder);
+                remove_legacy_link_files(&folder, app, &key, std::time::SystemTime::now());
             }
             return;
         }
         let identity = exe_identity(&exe);
+        let class = link_window_class(app, &key);
         let started = std::time::Instant::now();
         if !wait_for_window(
             || windows::bring_to_front(title, &identity),
+            || windows::find_link_window(&class, &identity).is_some(),
             || windows::owner_state(&identity),
             || started.elapsed(),
             || std::thread::sleep(std::time::Duration::from_millis(100)),
@@ -111,10 +118,9 @@ pub fn claim_or_exit(app: App, title: &str) {
         }
         let links = link_arguments();
         if !links.is_empty() {
-            let class = link_window_class(app, &key);
             let failed = hand_links(
                 &links,
-                || windows::find_link_window(&class),
+                || windows::find_link_window(&class, &identity),
                 |window, payload| windows::send_link(*window, payload),
                 || windows::owner_state(&identity),
                 || started.elapsed(),
@@ -136,21 +142,22 @@ pub fn claim_or_exit(app: App, title: &str) {
 
 /// Opens the hidden window that takes the join links of second processes into `queue`, where a link
 /// given at start goes too, so both start the same flow. The window lives on a thread of its own
-/// until the process ends. Call it once, in the process that holds the window of `app`.
+/// until the process ends. It takes a link only when the queue has a free slot, so the sender
+/// learns of a link that would be dropped. Call it once, in the process that holds the window of
+/// `app`.
 #[cfg(windows)]
 pub fn receive_links(app: App, queue: crate::link::LinkQueue) -> Result<String, String> {
     let key = install_key(&std::env::current_exe().unwrap_or_default());
     let class = link_window_class(app, &key);
-    windows::open_link_window(
-        &class,
-        Box::new(move |link| {
-            queue.push(link);
-            true
-        }),
-    )?;
+    receive_links_in(&class, queue)?;
     Ok(format!(
         "A second start hands its link to this window ({class})"
     ))
+}
+
+#[cfg(windows)]
+fn receive_links_in(class: &str, queue: crate::link::LinkQueue) -> Result<isize, String> {
+    windows::open_link_window(class, Box::new(move |link| queue.try_push(link)))
 }
 
 /// What a look at the mutex of the Scoop update said.
@@ -209,17 +216,20 @@ pub fn keep_waiting(waited: std::time::Duration, owner: impl FnOnce() -> Owner) 
     }
 }
 
-/// Looks for the window with `front` until it is in front, or until `keep_waiting` says to stop.
-/// The clock and the pause are given, so a test needs no real time.
+/// Waits until the window of the first process is in front (`front`) or its hidden window of links
+/// is there (`receiver`, already checked for its owner): the hidden window comes first at start,
+/// and a link needs only it. Stops when `keep_waiting` says to. The clock and the pause are given,
+/// so a test needs no real time.
 #[cfg_attr(not(windows), allow(dead_code))]
 fn wait_for_window(
     mut front: impl FnMut() -> bool,
+    mut receiver: impl FnMut() -> bool,
     mut owner: impl FnMut() -> Owner,
     mut elapsed: impl FnMut() -> std::time::Duration,
     mut pause: impl FnMut(),
 ) -> bool {
     loop {
-        if front() {
+        if front() || receiver() {
             return true;
         }
         if !keep_waiting(elapsed(), &mut owner) {
@@ -275,7 +285,8 @@ pub fn accept_payload(message: usize, bytes: &[u8]) -> Option<String> {
 pub enum Delivery {
     /// The window took the link (it returned 1).
     Accepted,
-    /// The window refused the link, or Windows refused the message (a window of a higher integrity).
+    /// The window refused the link (it is not a link, or its queue is full), or Windows refused
+    /// the message (a window of a higher integrity level).
     Rejected,
     /// The call timed out, or the window hangs. The window may still take the message later, so
     /// the sender never sends it again.
@@ -291,16 +302,21 @@ pub enum NotHanded {
     NotFound,
     /// The window or Windows refused the link.
     Rejected,
-    /// The window did not answer in time.
+    /// The window did not answer in time: it may still have taken the link.
     TimedOut,
+    /// Not sent, because the link before it was not confirmed.
+    NotSent,
 }
 
 impl NotHanded {
     fn why(self) -> &'static str {
         match self {
             NotHanded::NotFound => "the open window did not answer to links",
-            NotHanded::Rejected => "the open window refused it",
-            NotHanded::TimedOut => "the open window did not answer in time",
+            NotHanded::Rejected => {
+                "the open window refused it (its queue may be full, or it runs with higher rights)"
+            }
+            NotHanded::TimedOut => "the open window did not confirm it in time",
+            NotHanded::NotSent => "it was not sent, because the link before it was not confirmed",
         }
     }
 }
@@ -310,8 +326,9 @@ impl NotHanded {
 /// payload to it; both are given, so a test needs no window. A link is sent only after the one
 /// before it was answered, so the order is kept. When no window is found, or it is gone, `find`
 /// is asked again while `keep_waiting` allows (the first process is still starting). A refusal is
-/// final for that link. A timeout is final for it and for every link after it, and no message is
-/// sent again, because the window may still take the first one: a link is never taken twice.
+/// final for that link. A timeout is final for it, and no message is sent again, because the window
+/// may still take it: a link is never taken twice. Every link after it is `NotSent`, so none
+/// overtakes it and none is blamed for a timeout it did not have.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub fn hand_links<W>(
     links: &[String],
@@ -325,7 +342,7 @@ pub fn hand_links<W>(
     let mut timed_out = false;
     for link in links {
         if timed_out {
-            failed.push((link.clone(), NotHanded::TimedOut));
+            failed.push((link.clone(), NotHanded::NotSent));
             continue;
         }
         let result = loop {
@@ -353,7 +370,8 @@ pub fn hand_links<W>(
 }
 
 /// What a second process says when a link did not reach the open window: the link is in the text,
-/// so the owner can open it again.
+/// so the owner can open it again. A link that was not confirmed may be open in the window already,
+/// and the text says to look there first.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub fn not_handed_text(failed: &[(String, NotHanded)]) -> String {
     let mut reasons: Vec<&str> = Vec::new();
@@ -363,9 +381,15 @@ pub fn not_handed_text(failed: &[(String, NotHanded)]) -> String {
         }
     }
     let mut text = format!(
-        "open-pact is open already, and the invitation link could not be handed to it ({}). Open the link again, or paste it into the open window:",
+        "open-pact is open already, and an invitation link could not be handed to it ({}).",
         reasons.join("; ")
     );
+    if failed.iter().any(|(_, why)| *why == NotHanded::TimedOut) {
+        text.push_str(
+            " The window may have taken a link that was not confirmed: look there first.",
+        );
+    }
+    text.push_str(" Open the link again, or paste it into the open window:");
     for (link, _) in failed {
         text.push('\n');
         text.push_str(link);
@@ -373,22 +397,43 @@ pub fn not_handed_text(failed: &[(String, NotHanded)]) -> String {
     text
 }
 
-/// Deletes the files that the versions before the message handoff left in `folder`: every file
-/// whose name starts with `pending-link-` (a pending link, its temp, `.taking` and `.done` forms,
-/// and the `.seq` counter). It is best effort: a file that cannot be deleted stays. Returns how many
-/// files it deleted.
-pub fn remove_legacy_link_files(folder: &Path) -> usize {
+/// A leftover file younger than this may belong to a version that still runs.
+const LEGACY_LINK_AGE: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+
+/// Whether `name` is a file of the versions before the message handoff for `app` of the install
+/// `key`: `pending-link-<app>-<key>` and then `.` or `-` (a pending link, its temp, `.taking` and
+/// `.done` forms, and the `.seq` counter). The key ends the match, so no other install matches.
+fn is_legacy_link_file(name: &str, app: App, key: &str) -> bool {
+    name.strip_prefix(&format!("pending-link-{}-{key}", app.name()))
+        .is_some_and(|rest| rest.starts_with(['.', '-']))
+}
+
+/// Deletes the files that the versions before the message handoff left in `folder` for `app` of
+/// the install `key`, when they were last written more than an hour before `now`: a younger file
+/// may be a link that an older version of this install still reads. A file of another app or of
+/// another install is never touched, because its version may still run. It is best effort: a file
+/// that cannot be deleted stays. Returns how many files it deleted.
+pub fn remove_legacy_link_files(
+    folder: &Path,
+    app: App,
+    key: &str,
+    now: std::time::SystemTime,
+) -> usize {
     let Ok(entries) = std::fs::read_dir(folder) else {
         return 0;
     };
     entries
         .flatten()
         .filter(|entry| {
-            entry
-                .file_name()
-                .to_string_lossy()
-                .starts_with("pending-link-")
-                && entry.file_type().is_ok_and(|kind| kind.is_file())
+            is_legacy_link_file(&entry.file_name().to_string_lossy(), app, key)
+                && entry.metadata().is_ok_and(|meta| {
+                    meta.is_file()
+                        && meta
+                            .modified()
+                            .ok()
+                            .and_then(|written| now.duration_since(written).ok())
+                            .is_some_and(|age| age >= LEGACY_LINK_AGE)
+                })
         })
         .filter(|entry| std::fs::remove_file(entry.path()).is_ok())
         .count()
@@ -430,7 +475,7 @@ mod windows {
         fn GetWindowThreadProcessId(window: isize, pid: *mut u32) -> u32;
         fn SetForegroundWindow(window: isize) -> i32;
         fn IsIconic(window: isize) -> i32;
-        fn ShowWindow(window: isize, command: i32) -> i32;
+        fn ShowWindowAsync(window: isize, command: i32) -> i32;
         fn MessageBoxW(owner: isize, text: *const u16, caption: *const u16, kind: u32) -> i32;
     }
 
@@ -570,8 +615,10 @@ mod windows {
                     if pid != std::process::id()
                         && image_identity(pid).is_some_and(|image| image == identity)
                     {
+                        // Async: a restore that waits for a window that does not answer would
+                        // stop the handover before its own time limit starts.
                         if IsIconic(window) != 0 {
-                            ShowWindow(window, SW_RESTORE);
+                            ShowWindowAsync(window, SW_RESTORE);
                         }
                         SetForegroundWindow(window);
                         return true;
@@ -583,6 +630,7 @@ mod windows {
     }
 
     const WM_COPYDATA: u32 = 0x004a;
+    const WM_CLOSE: u32 = 0x0010;
     const WM_DESTROY: u32 = 0x0002;
     const WM_NCDESTROY: u32 = 0x0082;
     const WS_POPUP: u32 = 0x8000_0000;
@@ -590,7 +638,6 @@ mod windows {
     const GWLP_USERDATA: i32 = -21;
     const SMTO_BLOCK: u32 = 0x1;
     const SMTO_ABORTIFHUNG: u32 = 0x2;
-    const MSGFLT_ALLOW: u32 = 1;
     const ERROR_INVALID_WINDOW_HANDLE: u32 = 1400;
     const ERROR_CLASS_ALREADY_EXISTS: u32 = 1410;
     const ERROR_TIMEOUT: u32 = 1460;
@@ -663,15 +710,8 @@ mod windows {
         fn GetMessageW(message: *mut Message, window: isize, min: u32, max: u32) -> i32;
         fn DispatchMessageW(message: *const Message) -> isize;
         fn PostQuitMessage(code: i32);
-        fn FindWindowW(class: *const u16, title: *const u16) -> isize;
         fn SetWindowLongPtrW(window: isize, index: i32, value: isize) -> isize;
         fn GetWindowLongPtrW(window: isize, index: i32) -> isize;
-        fn ChangeWindowMessageFilterEx(
-            window: isize,
-            message: u32,
-            action: u32,
-            change: *mut u8,
-        ) -> i32;
         fn SendMessageTimeoutW(
             window: isize,
             message: u32,
@@ -715,6 +755,9 @@ mod windows {
                     }
                 }
             }
+            // The window lives as long as the process: a request to close it (from any process of
+            // the account) must not destroy it, or the receiver would end while the app runs.
+            WM_CLOSE => 0,
             WM_DESTROY => {
                 // SAFETY: ends the message loop of the thread that owns the window.
                 unsafe { PostQuitMessage(0) };
@@ -737,10 +780,9 @@ mod windows {
 
     /// Creates the hidden window of class `class` on a thread of its own, which runs its message
     /// loop until the window is destroyed (that is, until the process ends). The window is a top-level
-    /// window that is never shown, because `FindWindowW` does not see message-only windows. It lets
-    /// `WM_COPYDATA` through from a process of a lower integrity level (an app that runs as
-    /// administrator still gets the link of a browser click); the payload is checked the same way.
-    /// Returns the window handle.
+    /// window that is never shown, because `FindWindowExW` does not see message-only windows. It
+    /// takes no `WM_COPYDATA` from a process of a lower integrity level: Windows blocks it, and
+    /// this code does not lift the block. It ignores `WM_CLOSE`. Returns the window handle.
     pub fn open_link_window(class: &str, sink: LinkSink) -> Result<isize, String> {
         let class = wide(class);
         let (done, answer) = std::sync::mpsc::channel();
@@ -795,12 +837,6 @@ mod windows {
                         GWLP_USERDATA,
                         Box::into_raw(Box::new(sink)) as isize,
                     );
-                    ChangeWindowMessageFilterEx(
-                        window,
-                        WM_COPYDATA,
-                        MSGFLT_ALLOW,
-                        std::ptr::null_mut(),
-                    );
                     let _ = done.send(Ok(window));
                     let mut message: Message = std::mem::zeroed();
                     while GetMessageW(&mut message, 0, 0, 0) > 0 {
@@ -814,12 +850,48 @@ mod windows {
             .map_err(|_| "the window thread ended before it made the window".to_owned())?
     }
 
-    /// The hidden window of class `class` of this desktop, if one is open.
-    pub fn find_link_window(class: &str) -> Option<isize> {
+    /// Whether a process of the exe `identity` owns `window`.
+    fn owned_by(window: isize, identity: &str) -> bool {
+        let mut pid = 0u32;
+        // SAFETY: `pid` is written once; the handle is only passed back to Windows.
+        unsafe { GetWindowThreadProcessId(window, &mut pid) };
+        pid != 0 && image_identity(pid).is_some_and(|image| image == identity)
+    }
+
+    /// The hidden window of class `class` of this desktop that a process of the exe `identity`
+    /// owns, if one is open. A window of the class that another process owns is skipped: any process
+    /// may register the name, so the name alone proves neither the install nor the process.
+    pub fn find_link_window(class: &str, identity: &str) -> Option<isize> {
         let class = wide(class);
-        // SAFETY: `class` ends with a zero.
-        let window = unsafe { FindWindowW(class.as_ptr(), std::ptr::null()) };
-        (window != 0).then_some(window)
+        let mut window = 0;
+        loop {
+            // SAFETY: `class` ends with a zero; the handle is only passed back to Windows.
+            window = unsafe { FindWindowExW(0, window, class.as_ptr(), std::ptr::null()) };
+            if window == 0 {
+                return None;
+            }
+            if owned_by(window, identity) {
+                return Some(window);
+            }
+        }
+    }
+
+    /// Asks `window` to close, as another process may. True when the call returned.
+    #[cfg(test)]
+    pub fn request_close(window: isize) -> bool {
+        let mut result = 0usize;
+        // SAFETY: no data is passed; `result` is written once.
+        unsafe {
+            SendMessageTimeoutW(
+                window,
+                WM_CLOSE,
+                0,
+                0,
+                SMTO_ABORTIFHUNG | SMTO_BLOCK,
+                SEND_TIMEOUT_MS,
+                &mut result,
+            ) != 0
+        }
     }
 
     /// Sends one link to `window` and waits for its answer, up to 10 seconds. The call is
@@ -915,6 +987,7 @@ mod tests {
         // The window shows up after twelve seconds.
         let found = wait_for_window(
             || clock.get() >= Duration::from_secs(12),
+            || false,
             || Owner::Alive,
             || clock.get(),
             pause,
@@ -922,9 +995,28 @@ mod tests {
         assert!(found);
         // No window ever: it ends at 30 seconds, not at 5.
         clock.set(Duration::ZERO);
-        let found = wait_for_window(|| false, || Owner::Unknown, || clock.get(), pause);
+        let found = wait_for_window(|| false, || false, || Owner::Unknown, || clock.get(), pause);
         assert!(!found);
         assert_eq!(clock.get(), Duration::from_secs(30));
+    }
+
+    /// The hidden window of links comes before the main window: a second start hands its link over
+    /// as soon as it is there, and never opens a window of its own while the first one starts.
+    #[test]
+    fn the_wait_ends_when_the_window_of_links_is_there_before_the_main_window() {
+        use std::cell::Cell;
+        use std::time::Duration;
+        let clock = Cell::new(Duration::ZERO);
+        let pause = || clock.set(clock.get() + Duration::from_millis(100));
+        let found = wait_for_window(
+            || false,
+            || clock.get() >= Duration::from_secs(20),
+            || Owner::Alive,
+            || clock.get(),
+            pause,
+        );
+        assert!(found);
+        assert!(clock.get() < Duration::from_secs(21));
     }
 
     /// An app does not open while the Scoop update script holds its mutex (verify11 P3-5).
@@ -1144,7 +1236,8 @@ mod tests {
         assert_eq!(sent.borrow().len(), 2);
     }
 
-    /// A timeout may still be taken later, so nothing is sent again, and no later link overtakes it.
+    /// A timeout may still be taken later, so nothing is sent again, and no later link overtakes it
+    /// or is blamed for a timeout it did not have.
     #[test]
     fn a_timeout_is_never_sent_again_and_stops_the_links_after_it() {
         let clock = Clock::new();
@@ -1165,9 +1258,26 @@ mod tests {
             failed,
             vec![
                 (LINK_A.to_owned(), NotHanded::TimedOut),
-                (LINK_B.to_owned(), NotHanded::TimedOut)
+                (LINK_B.to_owned(), NotHanded::NotSent)
             ]
         );
+    }
+
+    /// A link that was not confirmed may be open already: the text says so, and does not tell the
+    /// owner a link failed that was never sent for that reason.
+    #[test]
+    fn the_message_tells_an_unconfirmed_link_from_a_refused_one() {
+        let text = not_handed_text(&[
+            (LINK_A.to_owned(), NotHanded::TimedOut),
+            (LINK_B.to_owned(), NotHanded::NotSent),
+        ]);
+        assert!(text.contains("did not confirm it in time"));
+        assert!(text.contains("it was not sent, because the link before it was not confirmed"));
+        assert!(text.contains("look there first"));
+        assert!(!text.contains("refused"));
+        let refused = not_handed_text(&[(LINK_A.to_owned(), NotHanded::Rejected)]);
+        assert!(refused.contains("refused it"));
+        assert!(!refused.contains("look there first"));
     }
 
     /// A window that is gone took nothing: the sender looks for the new one and sends again.
@@ -1208,8 +1318,20 @@ mod tests {
         assert!(text.ends_with(&format!("\n{LINK_A}\n{LINK_B}")));
     }
 
+    fn age(path: &std::path::Path, hours: u64) {
+        let written = std::time::SystemTime::now() - Duration::from_secs(hours * 60 * 60);
+        std::fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(written)
+            .unwrap();
+    }
+
+    /// Only an old file of this app and this install is deleted: a younger file, another install's
+    /// file or another app's file may belong to a version that still runs.
     #[test]
-    fn leftover_pending_link_files_of_every_older_format_are_deleted() {
+    fn leftover_pending_link_files_of_this_app_and_install_are_deleted_when_old() {
         let folder = tempfile::tempdir().unwrap();
         let old = [
             "pending-link-client-0123456789abcdef.1-2.txt",
@@ -1218,28 +1340,63 @@ mod tests {
             "pending-link-client-0123456789abcdef-s1-l5.7.1-2.txt",
             "pending-link-client-0123456789abcdef-s1-l5.7.1-2.txt.3.4.9.taking",
             "pending-link-client-0123456789abcdef-s1-l5.7.1-2.txt.done",
-            "pending-link-admin-0123456789abcdef-s1-l5.seq",
+            "pending-link-client-0123456789abcdef-s1-l5.seq",
         ];
-        let keep = [
+        let keep_old = [
+            // another install, another app, a longer key that starts with this one
+            "pending-link-client-fedcba9876543210.1-2.txt",
+            "pending-link-admin-0123456789abcdef.1-2.txt",
+            "pending-link-client-0123456789abcdef0.1-2.txt",
+            "pending-link-client-0123456789abcde.1-2.txt",
             "update-outcome-client.1-2.json",
             "restart-pending-client.json",
             "settings.toml",
         ];
-        for name in old.iter().chain(&keep) {
+        let young = ["pending-link-client-0123456789abcdef.9-9.txt"];
+        for name in old.iter().chain(&keep_old) {
+            let path = folder.path().join(name);
+            std::fs::write(&path, "x").unwrap();
+            age(&path, 2);
+        }
+        for name in young {
             std::fs::write(folder.path().join(name), "x").unwrap();
         }
-        assert_eq!(remove_legacy_link_files(folder.path()), old.len());
+        let now = std::time::SystemTime::now();
+        assert_eq!(
+            remove_legacy_link_files(folder.path(), App::Client, KEY, now),
+            old.len()
+        );
         let mut left: Vec<String> = std::fs::read_dir(folder.path())
             .unwrap()
             .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
         left.sort();
-        let mut want: Vec<String> = keep.iter().map(|name| (*name).to_owned()).collect();
+        let mut want: Vec<String> = keep_old
+            .iter()
+            .chain(&young)
+            .map(|name| (*name).to_owned())
+            .collect();
         want.sort();
         assert_eq!(left, want);
         // A second look finds nothing, and a missing folder is no error.
-        assert_eq!(remove_legacy_link_files(folder.path()), 0);
-        assert_eq!(remove_legacy_link_files(&folder.path().join("none")), 0);
+        assert_eq!(
+            remove_legacy_link_files(folder.path(), App::Client, KEY, now),
+            0
+        );
+        assert_eq!(
+            remove_legacy_link_files(&folder.path().join("none"), App::Client, KEY, now),
+            0
+        );
+        // The same file is old enough an hour later, and the app is told apart by its name.
+        let later = now + Duration::from_secs(60 * 60 + 1);
+        assert_eq!(
+            remove_legacy_link_files(folder.path(), App::Client, KEY, later),
+            young.len()
+        );
+        assert_eq!(
+            remove_legacy_link_files(folder.path(), App::Admin, KEY, later),
+            1
+        );
     }
 }
 
@@ -1247,7 +1404,7 @@ mod tests {
 /// Windows runner of CI has.
 #[cfg(all(test, windows))]
 mod window_tests {
-    use super::windows::{find_link_window, open_link_window, send_link};
+    use super::windows::{find_link_window, open_link_window, request_close, send_link};
     use super::*;
     use crate::link::LinkQueue;
 
@@ -1255,53 +1412,68 @@ mod window_tests {
         format!("open-pact-test-{}-{name}-links", std::process::id())
     }
 
+    /// The exe of this test process: the owner of every window these tests open.
+    fn identity() -> String {
+        exe_identity(&std::env::current_exe().unwrap())
+    }
+
+    fn find(class: &str) -> Option<isize> {
+        find_link_window(class, &identity())
+    }
+
+    fn link(n: usize) -> String {
+        format!("open-pact://join?invitation=opi1-{n}")
+    }
+
     #[test]
     fn a_link_sent_to_the_hidden_window_reaches_the_queue_once_and_in_order() {
         let queue = LinkQueue::default();
-        let into = queue.clone();
         let class = unique_class("order");
-        assert!(find_link_window(&class).is_none());
-        open_link_window(
-            &class,
-            Box::new(move |link| {
-                into.push(link);
-                true
-            }),
-        )
-        .unwrap();
-        let window = find_link_window(&class).expect("the window is there");
-        let (a, b) = (
-            "open-pact://join?invitation=opi1-a",
-            "open-pact://join?invitation=opi1-b",
-        );
+        assert!(find(&class).is_none());
+        receive_links_in(&class, queue.clone()).unwrap();
+        let window = find(&class).expect("the window is there");
+        let (a, b) = (link(1), link(2));
         assert_eq!(send_link(window, a.as_bytes()), Delivery::Accepted);
         assert_eq!(send_link(window, b.as_bytes()), Delivery::Accepted);
         let receiver = queue.receiver();
-        assert_eq!(
-            receiver.try_recv().unwrap(),
-            crate::link::Incoming::Link(a.to_owned())
+        assert_eq!(receiver.try_recv().unwrap(), crate::link::Incoming::Link(a));
+        assert_eq!(receiver.try_recv().unwrap(), crate::link::Incoming::Link(b));
+        assert!(receiver.try_recv().is_err());
+    }
+
+    /// Five links to a queue of four that nobody reads: the fifth is refused and reported, and no
+    /// accepted link is dropped (verdict 160c, P2 1).
+    #[test]
+    fn a_full_queue_refuses_the_fifth_link_and_the_sender_reports_it() {
+        let queue = LinkQueue::default();
+        let class = unique_class("full");
+        receive_links_in(&class, queue.clone()).unwrap();
+        let links: Vec<String> = (0..5).map(link).collect();
+        let failed = hand_links(
+            &links,
+            || find(&class),
+            |window, payload| send_link(*window, payload),
+            || Owner::Alive,
+            || std::time::Duration::ZERO,
+            || (),
         );
-        assert_eq!(
-            receiver.try_recv().unwrap(),
-            crate::link::Incoming::Link(b.to_owned())
-        );
+        assert_eq!(failed, vec![(links[4].clone(), NotHanded::Rejected)]);
+        let receiver = queue.receiver();
+        for expected in &links[..4] {
+            assert_eq!(
+                receiver.try_recv().unwrap(),
+                crate::link::Incoming::Link(expected.clone())
+            );
+        }
         assert!(receiver.try_recv().is_err());
     }
 
     #[test]
     fn the_hidden_window_refuses_what_is_not_a_link() {
         let queue = LinkQueue::default();
-        let into = queue.clone();
         let class = unique_class("refuse");
-        open_link_window(
-            &class,
-            Box::new(move |link| {
-                into.push(link);
-                true
-            }),
-        )
-        .unwrap();
-        let window = find_link_window(&class).unwrap();
+        receive_links_in(&class, queue.clone()).unwrap();
+        let window = find(&class).unwrap();
         assert_eq!(
             send_link(window, b"https://example.test/"),
             Delivery::Rejected
@@ -1314,36 +1486,62 @@ mod window_tests {
     fn a_window_that_the_sink_refuses_answers_rejected() {
         let class = unique_class("sink");
         open_link_window(&class, Box::new(|_| false)).unwrap();
-        let window = find_link_window(&class).unwrap();
-        assert_eq!(
-            send_link(window, b"open-pact://join?invitation=opi1-a"),
-            Delivery::Rejected
-        );
+        let window = find(&class).unwrap();
+        assert_eq!(send_link(window, link(1).as_bytes()), Delivery::Rejected);
     }
 
     #[test]
     fn a_class_that_no_window_owns_is_not_found() {
-        assert!(find_link_window(&unique_class("nobody")).is_none());
+        assert!(find(&unique_class("nobody")).is_none());
+    }
+
+    /// A window of the right class that another exe owns gets no link (verdict 160c, P2 2).
+    #[test]
+    fn a_window_of_the_class_that_another_exe_owns_is_not_found() {
+        let queue = LinkQueue::default();
+        let class = unique_class("owner");
+        receive_links_in(&class, queue.clone()).unwrap();
+        assert!(find(&class).is_some());
+        assert!(find_link_window(&class, r"c:\somewhere\else\open-pact.exe").is_none());
+        let failed = hand_links(
+            &[link(1)],
+            || find_link_window(&class, r"c:\somewhere\else\open-pact.exe"),
+            |_: &isize, _| unreachable!("a window of another exe gets no link"),
+            || Owner::Gone,
+            || std::time::Duration::from_secs(6),
+            || (),
+        );
+        assert_eq!(failed, vec![(link(1), NotHanded::NotFound)]);
+        assert!(queue.receiver().try_recv().is_err());
+    }
+
+    /// A request to close the hidden window does not end it: the receiver lives with the process
+    /// (verdict 160c, P3 1).
+    #[test]
+    fn a_request_to_close_does_not_end_the_hidden_window() {
+        let queue = LinkQueue::default();
+        let class = unique_class("close");
+        receive_links_in(&class, queue.clone()).unwrap();
+        let window = find(&class).unwrap();
+        assert!(request_close(window));
+        assert_eq!(find(&class), Some(window));
+        assert_eq!(send_link(window, link(1).as_bytes()), Delivery::Accepted);
+        assert_eq!(
+            queue.receiver().try_recv().unwrap(),
+            crate::link::Incoming::Link(link(1))
+        );
     }
 
     /// The same pieces as a second process uses: find, send with `hand_links`, nothing left over.
     #[test]
     fn hand_links_delivers_to_a_real_window() {
         let queue = LinkQueue::default();
-        let into = queue.clone();
         let class = unique_class("hand");
-        open_link_window(
-            &class,
-            Box::new(move |link| {
-                into.push(link);
-                true
-            }),
-        )
-        .unwrap();
-        let link = "open-pact://join?invitation=opi1-a".to_owned();
+        receive_links_in(&class, queue.clone()).unwrap();
+        let link = link(1);
         let failed = hand_links(
             std::slice::from_ref(&link),
-            || find_link_window(&class),
+            || find(&class),
             |window, payload| send_link(*window, payload),
             || Owner::Alive,
             || std::time::Duration::ZERO,

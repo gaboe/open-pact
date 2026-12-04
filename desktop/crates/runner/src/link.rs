@@ -41,21 +41,28 @@ impl Default for LinkQueue {
 }
 
 impl LinkQueue {
-    pub fn push(&self, link: String) {
-        let mut item = if link.len() > MAX_LINK {
+    fn incoming(link: String) -> Incoming {
+        if link.len() > MAX_LINK {
             Incoming::TooLong
         } else {
             Incoming::Link(link)
-        };
+        }
+    }
+
+    /// Keeps `link`; when the queue is full the oldest link goes. For a link that nobody waits
+    /// for an answer to (the command line, the system).
+    pub fn push(&self, link: String) {
+        let mut item = Self::incoming(link);
         while let Err(async_channel::TrySendError::Full(back)) = self.sender.try_send(item) {
             let _ = self.receiver.try_recv();
             item = back;
         }
     }
 
-    /// How many more links the queue takes before it drops its oldest one.
-    pub fn free_slots(&self) -> usize {
-        PENDING_MAX.saturating_sub(self.sender.len())
+    /// Keeps `link` only when a slot is free, and says whether it did. No link is dropped for it:
+    /// a sender that is told `false` still has the link and can show it to the owner.
+    pub fn try_push(&self, link: String) -> bool {
+        self.sender.try_send(Self::incoming(link)).is_ok()
     }
 
     /// The reading end. Every clone reads from the same queue.
@@ -385,6 +392,28 @@ mod tests {
         // The link that the app hands on is built from it and holds no space.
         assert!(!link(&kept).contains("%20") && !link(&kept).contains(' '));
         assert_eq!(invitation(&link(&kept)).unwrap(), text);
+    }
+
+    /// A link that has no free slot is refused, never taken in place of an older one.
+    #[test]
+    fn a_full_queue_refuses_a_link_and_keeps_every_link_it_holds() {
+        let queue = LinkQueue::default();
+        let reader = queue.receiver();
+        let link = |n: usize| format!("open-pact://join?n={n}");
+        for n in 0..PENDING_MAX {
+            assert!(queue.try_push(link(n)), "slot {n} is free");
+        }
+        assert!(!queue.try_push(link(PENDING_MAX)));
+        assert!(!queue.try_push(link(PENDING_MAX + 1)));
+        let kept: Vec<Incoming> = std::iter::from_fn(|| reader.try_recv().ok()).collect();
+        let wanted: Vec<Incoming> = (0..PENDING_MAX).map(|n| Incoming::Link(link(n))).collect();
+        assert_eq!(kept, wanted);
+        // A read frees a slot.
+        assert!(queue.try_push(link(9)));
+        // A long link takes a slot as a note.
+        let long = LinkQueue::default();
+        assert!(long.try_push("a".repeat(MAX_LINK + 1)));
+        assert_eq!(long.receiver().try_recv().unwrap(), Incoming::TooLong);
     }
 
     #[test]
