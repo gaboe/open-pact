@@ -16,7 +16,6 @@ import stat
 import subprocess
 import sys
 import tempfile
-import textwrap
 import unittest
 from pathlib import Path
 
@@ -669,328 +668,170 @@ class VerifyClientReleaseTest(unittest.TestCase):
 RELEASE_NOTES = HERE / "release-notes.py"
 
 
-def release_notes(tag: str, repo: str = "owner/repo") -> subprocess.CompletedProcess[str]:
-    return subprocess.run([sys.executable, str(RELEASE_NOTES), tag, repo], capture_output=True, text=True)
+def installers(tag: str) -> list[str]:
+    """Sample release file names. The test picks them freely: release-notes.py must link whatever dist holds."""
+    version = tag[1:]
+    return [
+        f"open-pact-desktop-{version}-macos.pkg",
+        f"open-pact-desktop-admin-{version}-macos.pkg",
+        "open-pact-client-x86_64-pc-windows-msvc.msi",
+        f"open-pact-desktop-{version}-windows-x64.zip",
+        f"open-pact-client_{version}_amd64.deb",
+        f"open-pact-client-{version}-1.x86_64.rpm",
+    ]
+
+
+# Files of a real dist folder that no installer rule may pick.
+OTHER_FILES = [
+    "NOTICE",
+    "SHA256SUMS",
+    "SHA256SUMS.sigstore.json",
+    "open-pact-client-x86_64-unknown-linux-musl",
+    "open-pact-client-x86_64-pc-windows-msvc.msi.sigstore.json",
+    "open-pact-client-job-x86_64-pc-windows-msvc.exe",
+    "open-pact-desktop-1.2.3-macos.pkg.sigstore.json",
+    "open-pact-desktop-admin-1.2.3-macos.pkg.sigstore.json",
+    "open-pact-client_1.2.3_amd64.deb.sigstore.json",
+]
+
+
+def release_notes(tag: str, dist: Path | None, repo: str = "owner/repo") -> subprocess.CompletedProcess[str]:
+    args = [sys.executable, str(RELEASE_NOTES), tag, repo]
+    if dist is not None:
+        args += ["--dist", str(dist)]
+    return subprocess.run(args, capture_output=True, text=True)
 
 
 class ReleaseNotesTest(unittest.TestCase):
-    def test_the_table_links_the_six_installers_under_their_uploaded_names(self):
+    def dist(self, names: list[str]) -> Path:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        for name in names:
+            (Path(tmp.name) / name).touch()
+        return Path(tmp.name)
+
+    def test_the_table_links_the_six_installers_under_the_names_dist_holds(self):
         for tag in ("v1.2.3", "v1.2.3-rc.1"):
-            version = tag[1:]
-            result = release_notes(tag)
+            names = installers(tag)
+            result = release_notes(tag, self.dist([*names, *OTHER_FILES]))
             self.assertEqual(result.returncode, 0, result.stderr)
             base = f"https://github.com/owner/repo/releases/download/{tag}/"
-            names = [
-                f"open-pact-desktop-{version}-macos.pkg",
-                f"open-pact-desktop-admin-{version}-macos.pkg",
-                "open-pact-client-x86_64-pc-windows-msvc.msi",
-                f"open-pact-desktop-{version}-windows-x64.zip",
-                f"open-pact-client_{version}_amd64.deb",
-                f"open-pact-client-{version}-1.x86_64.rpm",
-            ]
             for name in names:
                 self.assertIn(f"[{name}]({base}{name})", result.stdout)
-        workflow = (WORKFLOWS / "client-release.yml").read_text()
-        for name in (
-            "open-pact-desktop-$version-macos.pkg",
-            "open-pact-desktop-admin-$version-macos.pkg",
+
+    def test_a_name_that_does_not_carry_the_tag_version_is_linked_as_it_is(self):
+        names = [
+            "open-pact-desktop-7.0.0-macos.pkg",
+            "open-pact-desktop-admin-7.0.0-macos.pkg",
             "open-pact-client-x86_64-pc-windows-msvc.msi",
-            "-windows-x64.zip",
-        ):
-            self.assertIn(name, workflow)
-        verify = (ROOT / "scripts" / "verify-client-release.sh").read_text()
-        for pattern in ("open-pact-client_*.deb", "open-pact-client-*.rpm"):
-            self.assertIn(pattern, verify)
+            "open-pact-desktop-7.0.0-windows-x64.zip",
+            "open-pact-client_7.0.0-rc1_amd64.deb",
+            "open-pact-client-7.0.0-2.x86_64.rpm",
+        ]
+        result = release_notes("v1.2.3", self.dist(names))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for name in names:
+            self.assertIn(f"/releases/download/v1.2.3/{name})", result.stdout)
+        self.assertIn(f"sudo apt install ./{names[4]}", result.stdout)
+        self.assertIn(f"sudo dnf install ./{names[5]}", result.stdout)
+
+    def test_each_missing_installer_exits_non_zero_and_is_named(self):
+        names = installers("v1.2.3")
+        expected = {
+            names[0]: "open-pact-desktop-*-macos.pkg",
+            names[1]: "open-pact-desktop-admin-*-macos.pkg",
+            names[2]: "open-pact-client-x86_64-pc-windows-msvc.msi",
+            names[3]: "open-pact-desktop-*-windows-x64.zip",
+            names[4]: "*.deb",
+            names[5]: "*.rpm",
+        }
+        for missing, pattern in expected.items():
+            with self.subTest(missing=missing):
+                result = release_notes("v1.2.3", self.dist([n for n in names if n != missing]))
+                self.assertEqual(result.returncode, 1)
+                self.assertIn("missing", result.stderr)
+                self.assertIn(pattern, result.stderr)
+                self.assertEqual(result.stdout, "")
+
+    def test_every_missing_installer_is_named_at_once(self):
+        result = release_notes("v1.2.3", self.dist(OTHER_FILES))
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stderr.count("missing"), 6, result.stderr)
+
+    def test_the_admin_package_is_not_taken_for_the_employee_package(self):
+        names = installers("v1.2.3")
+        result = release_notes("v1.2.3", self.dist([n for n in names if "admin" not in n]))
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("open-pact-desktop-admin-*-macos.pkg", result.stderr)
+
+    def test_two_files_for_one_installer_exit_non_zero_and_name_both(self):
+        names = installers("v1.2.3")
+        extra = {
+            "deb": "open-pact-client_1.2.4_amd64.deb",
+            "rpm": "open-pact-client-1.2.4-1.x86_64.rpm",
+            "msi": None,
+            "zip": "open-pact-desktop-1.2.4-windows-x64.zip",
+            "pkg": "open-pact-desktop-1.2.4-macos.pkg",
+            "pkg_admin": "open-pact-desktop-admin-1.2.4-macos.pkg",
+        }
+        for key, other in extra.items():
+            if other is None:
+                continue
+            with self.subTest(installer=key):
+                result = release_notes("v1.2.3", self.dist([*names, other]))
+                self.assertEqual(result.returncode, 1)
+                self.assertIn("ambiguous", result.stderr)
+                self.assertIn(other, result.stderr)
+
+    def test_a_name_github_would_rewrite_exits_non_zero(self):
+        names = [n for n in installers("v1.2.3") if not n.endswith(".deb")]
+        result = release_notes("v1.2.3", self.dist([*names, "open-pact-client_1.2.3~rc1_amd64.deb"]))
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("1.2.3~rc1", result.stderr)
 
     def test_a_release_candidate_says_so_and_a_release_does_not(self):
-        self.assertIn("This is a release candidate for testing.", release_notes("v1.2.3-rc.1").stdout)
-        self.assertNotIn("release candidate", release_notes("v1.2.3").stdout)
+        for tag, says in (("v1.2.3-rc.1", True), ("v1.2.3", False)):
+            result = release_notes(tag, self.dist(installers(tag)))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual("This is a release candidate for testing." in result.stdout, says, tag)
+            self.assertEqual("release candidate" in result.stdout, says, tag)
 
-    def test_a_bad_tag_or_repository_exits_2_with_a_message(self):
+    def test_a_bad_tag_repository_or_folder_exits_2_with_a_message(self):
+        dist = self.dist(installers("v1.2.3"))
         for tag in ("1.2.3", "v1.2", "v1.2.3-", "v1.2.3;echo", "v1.2.3\n"):
-            result = release_notes(tag)
+            result = release_notes(tag, dist)
             self.assertEqual(result.returncode, 2, tag)
             self.assertTrue(result.stderr, tag)
         for repo in ("owner", "owner/repo/extra", "own er/repo", "owner/repo;x"):
-            result = release_notes("v1.2.3", repo)
+            result = release_notes("v1.2.3", dist, repo)
             self.assertEqual(result.returncode, 2, repo)
             self.assertTrue(result.stderr, repo)
+        for bad in (None, dist / "absent"):
+            result = release_notes("v1.2.3", bad)
+            self.assertEqual(result.returncode, 2, bad)
+            self.assertTrue(result.stderr, bad)
 
 
 class ReleaseNotesWiringTest(unittest.TestCase):
-    def test_the_release_is_created_with_the_generated_notes(self):
+    def test_the_release_is_created_with_the_notes_built_from_dist(self):
         text = (WORKFLOWS / "client-release.yml").read_text()
         create_lines = [line for line in text.splitlines() if "gh release create" in line]
         self.assertEqual(len(create_lines), 1)
         self.assertNotIn('--notes ""', create_lines[0])
         self.assertIn('--notes-file "$notes"', create_lines[0])
-        generate = 'notes=$(mktemp)\n            python3 scripts/packaging/release-notes.py "$TAG" "$GH_REPO" > "$notes"'
+        generate = 'notes=$(mktemp)\n            python3 scripts/packaging/release-notes.py "$TAG" "$GH_REPO" --dist dist > "$notes"'
         self.assertEqual(text.count(generate), 1)
         self.assertLess(text.index(generate), text.index("gh release create"))
 
-
-WORKFLOW_REL = ".github/workflows/client-release.yml"
-PKG_REL = "desktop/scripts/build-macos-pkg.sh"
-SIGN_REL = "desktop/scripts/sign-macos.sh"
-RPM_ARCH = {"amd64": "x86_64"}  # nfpm names an amd64 rpm x86_64
-
-# The stdlib has no YAML parser, and client-release.yml runs these tests with a plain python3 that has
-# no PyYAML. So this reads only the top-level "key: value" lines of a file such as packaging/nfpm.yaml,
-# with the quotes removed. A top-level line it cannot read raises instead of being skipped. So does a value
-# with a backslash, or one that starts with a YAML flow, block, anchor, alias, tag or directive indicator:
-# nFPM decodes those, so reading them as written would give a wrong name without any failure.
-TOP_LEVEL_LINE = re.compile(
-    r"""^([A-Za-z_][A-Za-z0-9_-]*):[ \t]*(?:"([^"]*)"|'([^']*)'|([^\s#"'][^#]*?))?[ \t]*(?:#.*)?$"""
-)
-UNMODELED_START = "[]{}|>&*!%@\x60"
-
-
-def top_level_scalars(text: str) -> dict[str, str | None]:
-    scalars: dict[str, str | None] = {}
-    for line in text.splitlines():
-        if not line.strip() or line.lstrip().startswith("#") or line[0].isspace():
-            continue
-        match = TOP_LEVEL_LINE.match(line)
-        if not match:
-            raise AssertionError(f"cannot read this top-level line: {line!r}")
-        value = next((g for g in match.groups()[1:] if g is not None), None)
-        plain_start = match.group(4) or ""
-        if (value is not None and "\\" in value) or (plain_start and plain_start[0] in UNMODELED_START):
-            raise AssertionError(f"this reader does not model the YAML escape or syntax in this line: {line!r}")
-        scalars[match.group(1)] = value
-    return scalars
-
-
-def expand_env(value: str, env: dict[str, str]) -> str:
-    """Go's os.Expand, which nFPM runs on the name, version, release and arch of its config.
-
-    The workflow gives nfpm only VERSION, so the model gives only VERSION. An unset name becomes "".
-    """
-    return re.sub(
-        r"\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))",
-        lambda m: env.get(m.group(1) or m.group(2), ""),
-        value,
-    )
-
-
-def nfpm_outputs(root: Path, version: str) -> dict[str, Path]:
-    """Where the nfpm commands of client-release.yml write the deb and the rpm, relative to the working folder.
-
-    version is the tag without "v", which the workflow passes to nfpm as VERSION. The config's name, version,
-    release and arch are expanded as nfpm expands them: a literal stays as written, and ${VERSION} takes the tag.
-    The deb name adds "-<release>" only when the release is set. The rpm release defaults to 1.
-    """
-    commands = re.findall(r"nfpm package --config (\S+) --packager (deb|rpm) --target (\S+)", (root / WORKFLOW_REL).read_text())
-    if sorted(packager for _, packager, _ in commands) != ["deb", "rpm"]:
-        raise AssertionError(f"expected one deb and one rpm nfpm command, found {commands}")
-    outputs = {}
-    env = {"VERSION": version}
-    for config_path, packager, target in commands:
-        config = top_level_scalars((root / config_path).read_text())
-        for key in ("name", "version", "arch"):
-            if not config.get(key):
-                raise AssertionError(f"{config_path} has no top-level {key}")
-        name = expand_env(config["name"], env)
-        arch = expand_env(config["arch"], env)
-        nfpm_version = expand_env(config["version"], env).replace("-", "~", 1)
-        release = expand_env(config.get("release") or "", env)
-        if packager == "deb":
-            suffix = f"-{release}" if release else ""
-            file_name = f"{name}_{nfpm_version}{suffix}_{arch}.deb"
-        else:
-            file_name = f"{name}-{nfpm_version}-{release or '1'}.{RPM_ARCH[arch]}.rpm"
-        # nfpm's own rule (internal/cmd/package.go) takes a --target as a folder only when that path is an existing
-        # directory, and as the file itself otherwise. This model reads the extension instead. The two rules agree
-        # for every --target of client-release.yml: dist/, a folder that download-artifact fills before nfpm runs,
-        # and a name with the packager's extension. A new target that is neither would need this rule changed to
-        # stat the path.
-        outputs[packager] = Path(target) if target.endswith(f".{packager}") else Path(target) / file_name
-    return outputs
-
-
-def rename_loop(root: Path) -> str:
-    """The for loop that renames "~" to "-" in the Linux packages, as client-release.yml runs it after nfpm."""
-    lines = (root / WORKFLOW_REL).read_text().splitlines()
-    last_nfpm = max(i for i, line in enumerate(lines) if "nfpm package" in line)
-    start = next(i for i in range(last_nfpm + 1, len(lines)) if lines[i].lstrip().startswith("for "))
-    indent = len(lines[start]) - len(lines[start].lstrip())
-    end = next(
-        i
-        for i in range(start + 1, len(lines))
-        if lines[i].strip() == "done" and len(lines[i]) - len(lines[i].lstrip()) == indent
-    )
-    return textwrap.dedent("\n".join(lines[start : end + 1])) + "\n"
-
-
-# The shells the rename loop runs under. The package step has no shell key, so GitHub runs it as bash -e {0} on
-# Ubuntu. The explicit shell: bash form is bash --noprofile --norc -eo pipefail {0}. Both must stop at a failing command.
-RUN_SHELLS = (
-    ["bash", "-e", "-c"],
-    ["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c"],
-)
-
-
-def renamed_linux_names(root: Path, version: str) -> dict[str, str]:
-    """The deb and rpm names the release job publishes: nfpm's files, run through the workflow's rename loop."""
-    outputs = nfpm_outputs(root, version)
-    results = []
-    for shell in RUN_SHELLS:
-        names = {}
-        with tempfile.TemporaryDirectory() as tmp:
-            base = Path(tmp)
-            for path in outputs.values():
-                (base / path).parent.mkdir(parents=True, exist_ok=True)
-                (base / path).touch()
-            subprocess.run([*shell, rename_loop(root)], cwd=base, check=True)
-            for packager, path in outputs.items():
-                if (base / path).exists():
-                    names[packager] = path.name  # the loop left the "~" in place, so the check fails
-                    continue
-                renamed = path.with_name(path.name.replace("~", "-"))
-                if not (base / renamed).exists():
-                    raise AssertionError(f"the rename loop lost {path}")
-                names[packager] = renamed.name
-        results.append(names)
-    if any(names != results[0] for names in results):
-        raise AssertionError(f"the rename loop names differ by shell: {results}")
-    return results[0]
-
-
-def macos_pkg_templates(root: Path) -> list[str]:
-    """The .pkg names build-macos-pkg.sh gives its products, with $version still in them."""
-    return re.findall(r'^build \S+ "([^"]+\.pkg)"', (root / PKG_REL).read_text(), flags=re.M)
-
-
-def release_link_problems(root: Path, tag: str) -> list[str]:
-    """What stops the release notes for tag from linking the Linux and macOS packages under their published names.
-
-    The names come from the packaging files under root, so a copy with one change shows that change.
-    An empty list means every link is right.
-    """
-    notes = release_notes(tag)
-    if notes.returncode != 0:
-        return [notes.stderr.strip()]
-    version = tag[1:]
-    templates = macos_pkg_templates(root)
-    problems = []
-    if len(templates) != 2:
-        problems.append(f"build-macos-pkg.sh names {len(templates)} packages, expected 2")
-    sign = (root / SIGN_REL).read_text()
-    names = list(renamed_linux_names(root, version).values())
-    for template in templates:
-        if template not in sign:
-            problems.append(f"sign-macos.sh does not name {template}")
-        names.append(template.replace("$version", version))
-    link = f"https://github.com/owner/repo/releases/download/{tag}/"
-    for name in names:
-        if "~" in name or f"[{name}]({link}{name})" not in notes.stdout:
-            problems.append(f"{name} is not linked under its published name")
-    return problems
-
-
-class ReleaseLinkNamesTest(unittest.TestCase):
-    def test_the_release_notes_link_each_package_under_the_name_the_release_job_publishes(self):
-        for tag in ("v1.2.3", "v1.2.3-rc.1"):
-            with self.subTest(tag=tag):
-                self.assertEqual(release_link_problems(ROOT, tag), [])
-
-    def test_the_windows_zip_and_the_signing_call_name_the_files_the_release_job_writes(self):
-        workflow = (WORKFLOWS / "client-release.yml").read_text()
-        sign = (ROOT / SIGN_REL).read_text()
-        self.assertIn('sign-macos.sh "$RUNNER_TEMP/apps" "${TAG#v}"', workflow)
-        self.assertIn("version=${2:?$usage}", sign)
-        self.assertIn('"open-pact-desktop-$($env:TAG.Substring(1))-windows-x64.zip"', workflow)
-        for tag in ("v1.2.3", "v1.2.3-rc.1"):
-            result = release_notes(tag)
-            self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertIn(f"[open-pact-desktop-{tag[1:]}-windows-x64.zip]", result.stdout)
-
-
-class MutatedCopiesTest(unittest.TestCase):
-    """Each change the review made must make the link check fail. The check runs on copies with one change each.
-
-    A copy that gets a change the check cannot see is a passing test, so the mutation itself must apply.
-    """
-
-    FILES = ("packaging/nfpm.yaml", WORKFLOW_REL, PKG_REL, SIGN_REL)
-
-    def copy_with(self, edits):
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        root = Path(tmp.name)
-        for rel in self.FILES:
-            text = (ROOT / rel).read_text()
-            for old, new in edits.get(rel, []):
-                self.assertIn(old, text, f"the mutation does not apply to {rel}")
-                text = text.replace(old, new, 1)
-            (root / rel).parent.mkdir(parents=True, exist_ok=True)
-            (root / rel).write_text(text)
-        return root
-
-    def test_an_unchanged_copy_has_no_problem(self):
-        self.assertEqual(release_link_problems(self.copy_with({}), "v1.2.3-rc.1"), [])
-
-    def test_a_release_other_than_1_fails_the_rpm_link(self):
-        root = self.copy_with({"packaging/nfpm.yaml": [("version: ${VERSION}\n", 'version: ${VERSION}\nrelease: "2"\n')]})
-        problems = release_link_problems(root, "v1.2.3")
-        self.assertTrue(any("1.2.3-2.x86_64.rpm" in p for p in problems), problems)
-
-    def test_an_rpm_target_that_names_a_file_fails_the_rpm_link(self):
-        root = self.copy_with({WORKFLOW_REL: [("--packager rpm --target dist/\n", "--packager rpm --target dist/open-pact-client-fedora.rpm\n")]})
-        problems = release_link_problems(root, "v1.2.3")
-        self.assertTrue(any("open-pact-client-fedora.rpm" in p for p in problems), problems)
-
-    def test_a_rename_loop_that_matches_no_file_fails_the_linux_links(self):
-        root = self.copy_with({WORKFLOW_REL: [("for path in dist/*~*; do", "for path in dist/nonexistent/*~*; do")]})
-        problems = release_link_problems(root, "v1.2.3-rc.1")
-        self.assertTrue(any("~" in p for p in problems), problems)
-
-    def test_a_changed_pkg_name_fails_the_pkg_link_and_the_signing_check(self):
-        old = 'build open-pact "open-pact-desktop-$version-macos.pkg"'
-        root = self.copy_with({PKG_REL: [(old, old.replace("-macos.pkg", "-mac.pkg"))]})
-        problems = release_link_problems(root, "v1.2.3")
-        self.assertTrue(any("open-pact-desktop-1.2.3-mac.pkg is not linked" in p for p in problems), problems)
-        self.assertIn("sign-macos.sh does not name open-pact-desktop-$version-mac.pkg", problems)
-
-    def test_a_quoted_yaml_name_is_the_same_name_and_passes(self):
-        root = self.copy_with({"packaging/nfpm.yaml": [("name: open-pact-client\n", 'name: "open-pact-client"\n')]})
-        self.assertEqual(release_link_problems(root, "v1.2.3-rc.1"), [])
-
-    def test_a_literal_version_in_the_config_is_used_as_is(self):
-        root = self.copy_with({"packaging/nfpm.yaml": [("version: ${VERSION}\n", "version: 9.9.9\n")]})
-        problems = release_link_problems(root, "v1.2.3")
-        self.assertTrue(any("9.9.9" in p for p in problems), problems)
-
-    def test_a_release_in_the_config_renames_the_deb_as_well_as_the_rpm(self):
-        root = self.copy_with({"packaging/nfpm.yaml": [("version: ${VERSION}\n", 'version: ${VERSION}\nrelease: "2"\n')]})
-        problems = release_link_problems(root, "v1.2.3")
-        self.assertTrue(any("open-pact-client_1.2.3-2_amd64.deb" in p for p in problems), problems)
-        self.assertTrue(any("open-pact-client-1.2.3-2.x86_64.rpm" in p for p in problems), problems)
-
-    def test_a_failing_step_before_the_move_fails_the_rename_like_actions(self):
-        root = self.copy_with({WORKFLOW_REL: [('then mv "$path"', 'then false; mv "$path"')]})
-        with self.assertRaises(subprocess.CalledProcessError):
-            release_link_problems(root, "v1.2.3-rc.1")
-
-    def test_a_yaml_escape_in_the_config_name_fails_loudly_instead_of_passing(self):
-        root = self.copy_with({"packaging/nfpm.yaml": [("name: open-pact-client\n", 'name: "\x5cu006fpen-pact-client"\n')]})
-        with self.assertRaises(AssertionError):
-            release_link_problems(root, "v1.2.3-rc.1")
-
-
-class TopLevelScalarsTest(unittest.TestCase):
-    def test_a_plain_or_quoted_value_is_read_without_its_quotes(self):
-        scalars = top_level_scalars('name: "open-pact-client"\nversion: ${VERSION}\n')
-        self.assertEqual(scalars, {"name": "open-pact-client", "version": "${VERSION}"})
-
-    def test_a_backslash_escape_raises(self):
-        with self.assertRaises(AssertionError):
-            top_level_scalars('name: "\x5cu006fpen-pact-client"\n')
-
-    def test_a_flow_anchor_or_alias_value_raises(self):
-        for line in ("name: [open-pact-client]\n", "name: {a: b}\n", "name: &n open-pact-client\n", "name: *n\n"):
-            with self.subTest(line=line), self.assertRaises(AssertionError):
-                top_level_scalars(line)
+    def test_the_notes_are_built_after_the_release_files_are_complete_in_dist(self):
+        release = jobs("client-release.yml")["release"]
+        calls = release.index("release-notes.py")
+        for step in (
+            "name: release-dist",
+            "name: release-signatures",
+            "Check the machine package, the job program and the macOS packages are in the release set",
+        ):
+            self.assertLess(release.index(step), calls, step)
 
 
 if __name__ == "__main__":
