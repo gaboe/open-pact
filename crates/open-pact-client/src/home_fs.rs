@@ -283,27 +283,27 @@ pub(crate) enum Open {
     Truncate,
 }
 
-/// Reads a whole file of the home.
-pub(crate) fn read(path: &Path) -> io::Result<Vec<u8>> {
+/// Opens a file of the home for reading only. It never creates the file.
+pub(crate) fn open_read(path: &Path) -> io::Result<File> {
     #[cfg(windows)]
     if let Some(target) = protected(path) {
-        use std::io::Read;
         let (root, names) = target?;
-        let mut file = sys::open_file(&root, &names, sys::Access::Read)?;
-        let mut bytes = Vec::new();
-        file.read_to_end(&mut bytes)?;
-        return Ok(bytes);
+        return sys::open_file(&root, &names, sys::Access::Read);
     }
     #[cfg(unix)]
     if let Some(target) = protected(path) {
-        use std::io::Read;
         let (root, names) = target?;
-        let mut file = sys::open_file(&root, &names, sys::Access::Read)?;
-        let mut bytes = Vec::new();
-        file.read_to_end(&mut bytes)?;
-        return Ok(bytes);
+        return sys::open_file(&root, &names, sys::Access::Read);
     }
-    std::fs::read(path)
+    File::open(path)
+}
+
+/// Reads a whole file of the home.
+pub(crate) fn read(path: &Path) -> io::Result<Vec<u8>> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    open_read(path)?.read_to_end(&mut bytes)?;
+    Ok(bytes)
 }
 
 /// One name in a folder, and whether it is a folder. A link is no folder.

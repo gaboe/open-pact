@@ -23,6 +23,29 @@ pub(super) struct SentView {
     pub(super) shown: usize,
     pub(super) copy: CopyNote,
     pub(super) copied: Option<SharedString>,
+    /// The text of each row that was opened, built when the row first opens and kept until the
+    /// sends are read again. A folded row has none.
+    pub(super) texts: std::cell::RefCell<std::collections::BTreeMap<usize, std::rc::Rc<RowTexts>>>,
+}
+
+/// The text that an open row shows: the formatted claim, the formatted answer, the fingerprint
+/// and the raw form.
+pub(super) struct RowTexts {
+    claim: Option<SharedString>,
+    answer: SharedString,
+    sha: SharedString,
+    raw: SharedString,
+}
+
+impl RowTexts {
+    fn of(send: &Sent) -> Self {
+        RowTexts {
+            claim: send.claim.as_ref().map(|claim| pretty(claim).into()),
+            answer: pretty(&send.response).into(),
+            sha: send.sent_sha256.clone().into(),
+            raw: send.raw.clone().into(),
+        }
+    }
 }
 
 impl SentView {
@@ -33,8 +56,17 @@ impl SentView {
             shown: PAGE,
             copy: CopyNote::default(),
             copied: None,
+            texts: Default::default(),
         }
     }
+}
+
+/// Where a send went, as the page words it: the host and port of the recorded origin, or the word
+/// for an unknown destination. An address that does not read is never shown as it is.
+fn destination_text(w: &Words, destination: Option<&str>) -> String {
+    destination
+        .and_then(runner::link::gateway_host)
+        .unwrap_or_else(|| w.sent.unknown_destination.to_owned())
 }
 
 /// A JSON value as the page shows it: formatted, or the text itself when the value is text.
@@ -46,7 +78,7 @@ fn pretty(value: &Value) -> String {
 }
 
 /// Monospace text in a quiet box. It wraps inside the page and the mouse selects it.
-fn block(id: impl Into<SharedString>, text: &str) -> Div {
+fn block(id: impl Into<SharedString>, text: SharedString) -> Div {
     let id: SharedString = id.into();
     let selector = id.to_string();
     div()
@@ -60,7 +92,7 @@ fn block(id: impl Into<SharedString>, text: &str) -> Div {
         .font_family(mono())
         .text_size(px(12.))
         .text_color(rgb(pal().ink))
-        .child(SelectableText::new(id, SharedString::from(text.to_owned())))
+        .child(SelectableText::new(id, text))
 }
 
 impl AppView {
@@ -89,12 +121,10 @@ impl AppView {
                 ),
             )
             .child(title(w.sent.title));
-        if let Some(gateway) = data
-            .sends
-            .iter()
-            .find_map(|send| send.destination.as_deref())
-        {
-            let host = runner::link::gateway_host(gateway).unwrap_or_else(|| gateway.to_owned());
+        // The newest send names the page. A row that went elsewhere says so itself.
+        let newest = data.sends.first().map(|send| send.destination.as_deref());
+        if let Some(destination) = newest {
+            let host = destination_text(w, destination);
             page = page.child(
                 div()
                     .id("sent-to")
@@ -149,10 +179,18 @@ impl AppView {
         }
         let mut list = column().gap_0();
         for (index, send) in data.sends.iter().take(self.sent.shown).enumerate() {
-            let (header, body) = self.sent_row(w, index, send, cx);
+            let open = self.sent.open.contains(&index);
+            let elsewhere = newest.is_some_and(|newest| newest != send.destination.as_deref());
+            let header = self.sent_header(w, index, send, elsewhere);
+            // The text of a row is built when the row is open, and only then.
+            let body = if open {
+                self.sent_body(w, index, send, cx)
+            } else {
+                div()
+            };
             list = list.child(self.disclosure(
                 format!("sent-row-{index}"),
-                self.sent.open.contains(&index),
+                open,
                 header,
                 body,
                 move |view| toggle(&mut view.sent.open, index),
@@ -160,6 +198,7 @@ impl AppView {
             ));
         }
         page = page.child(card().child(list));
+        // The read asked for one send more than the page shows: it is the sign of an older send.
         if data.sends.len() > self.sent.shown {
             page = page.child(
                 div().flex().items_center().child(
@@ -171,8 +210,8 @@ impl AppView {
                             .small()
                             .debug_selector(|| "sent-older".to_owned())
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.sent.shown += PAGE;
-                                cx.notify();
+                                let shown = this.sent.shown + PAGE;
+                                this.run(Operation::SentData(shown), cx);
                             })),
                         cx,
                     ),
@@ -182,8 +221,8 @@ impl AppView {
         page
     }
 
-    /// One send: the header that stays visible (time, checks, result) and the content that opens.
-    fn sent_row(&self, w: &Words, index: usize, send: &Sent, cx: &mut Context<Self>) -> (Div, Div) {
+    /// One send, folded: time, checks, where it went when that differs from the page, and result.
+    fn sent_header(&self, w: &Words, index: usize, send: &Sent, elsewhere: bool) -> Div {
         let (label, tone, icon) = match send.result {
             Some(SendResult::Accepted) => {
                 (w.sent.accepted, Tone::Good, Some(IconName::ShieldCheck))
@@ -191,7 +230,7 @@ impl AppView {
             Some(SendResult::Denied) => (w.sent.denied, Tone::Bad, Some(IconName::CircleX)),
             None => (w.sent.no_verdict, Tone::Warn, Some(IconName::TriangleAlert)),
         };
-        let header = div()
+        div()
             .flex()
             .flex_wrap()
             .items_center()
@@ -217,50 +256,82 @@ impl AppView {
                                 .text_color(rgb(pal().muted))
                                 .child((w.sent.checks)(checks)),
                         )
+                    })
+                    .when(elsewhere, |line| {
+                        line.child(
+                            div()
+                                .debug_selector(move || format!("sent-row-{index}-to"))
+                                .text_size(px(13.))
+                                .text_color(rgb(pal().muted))
+                                .child((w.sent.sent_to)(&destination_text(
+                                    w,
+                                    send.destination.as_deref(),
+                                ))),
+                        )
                     }),
             )
             .child(div().flex_1().min_w(px(8.)))
-            .child(tag(icon, label, tone, true));
+            .child(tag(icon, label, tone, true))
+    }
+
+    /// What an open send shows: what was sent, the answer, the fingerprint, and the raw form.
+    fn sent_body(&self, w: &Words, index: usize, send: &Sent, cx: &mut Context<Self>) -> Div {
+        let texts = self
+            .sent
+            .texts
+            .borrow_mut()
+            .entry(index)
+            .or_insert_with(|| std::rc::Rc::new(RowTexts::of(send)))
+            .clone();
         let mut body = column().gap(px(12.)).pt(px(2.)).pb(px(4.));
-        match &send.claim {
+        match &texts.claim {
             Some(claim) => {
                 body = body.child(self.sent_section(
                     w,
                     format!("sent-{index}-claim"),
                     w.sent.what_sent,
-                    pretty(claim),
+                    claim.clone(),
                     cx,
                 ));
             }
-            None => body = body.child(note(w.sent.unreadable)),
-        }
-        body = body
-            .child(self.sent_section(
-                w,
-                format!("sent-{index}-answer"),
-                w.sent.gateway_answer,
-                pretty(&send.response),
-                cx,
-            ))
-            .child(
-                column()
-                    .gap(px(6.))
-                    .child(label_row(w.sent.fingerprint))
-                    .child(block(format!("sent-{index}-sha"), &send.sent_sha256)),
-            )
-            .child(
-                self.disclosure(
-                    format!("sent-raw-{index}"),
-                    self.sent.raw_open.contains(&index),
+            None => {
+                let (key, text) = if send.claim_mismatch {
+                    ("foreign", w.sent.foreign_claim)
+                } else {
+                    ("unreadable", w.sent.unreadable)
+                };
+                body = body.child(
                     div()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(w.sent.raw_form),
-                    block(format!("sent-{index}-raw"), &send.raw),
-                    move |view| toggle(&mut view.sent.raw_open, index),
-                    cx,
-                ),
-            );
-        (header, body)
+                        .debug_selector(move || format!("sent-{index}-{key}"))
+                        .child(note(text)),
+                );
+            }
+        }
+        body.child(self.sent_section(
+            w,
+            format!("sent-{index}-answer"),
+            w.sent.gateway_answer,
+            texts.answer.clone(),
+            cx,
+        ))
+        .child(
+            column()
+                .gap(px(6.))
+                .child(label_row(w.sent.fingerprint))
+                .child(block(format!("sent-{index}-sha"), texts.sha.clone())),
+        )
+        .child(
+            self.disclosure(
+                format!("sent-raw-{index}"),
+                self.sent.raw_open.contains(&index),
+                div()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(w.sent.raw_form),
+                block(format!("sent-{index}-raw"), texts.raw.clone()),
+                move |view| toggle(&mut view.sent.raw_open, index),
+                cx,
+            ),
+        )
     }
 
     /// A heading with its Copy button, and the block of text it copies.
@@ -269,7 +340,7 @@ impl AppView {
         w: &Words,
         key: String,
         heading: &str,
-        text: String,
+        text: SharedString,
         cx: &mut Context<Self>,
     ) -> Div {
         let key = SharedString::from(key);
@@ -293,7 +364,7 @@ impl AppView {
                 let copy_key = copy_key.clone();
                 cx.listener(move |this, _, _, cx| {
                     this.sent.copied = Some(copy_key.clone());
-                    copy_text(this, cx, text.clone(), |view| &mut view.sent.copy);
+                    copy_text(this, cx, text.to_string(), |view| &mut view.sent.copy);
                 })
             });
         column()
@@ -306,7 +377,7 @@ impl AppView {
                     .child(div().flex_1().min_w_0().child(label_row(heading)))
                     .child(self.in_view(copy_key.to_string(), button, cx)),
             )
-            .child(block(key, &shown))
+            .child(block(key, shown))
     }
 }
 
@@ -427,6 +498,21 @@ mod tests {
         assert_eq!(pretty(&sent.sends[2].response), "upstream unavailable");
     }
 
+    #[test]
+    fn a_destination_shows_as_host_and_port_and_never_as_the_address_it_came_from() {
+        let w = &runner::words::EN;
+        assert_eq!(
+            super::destination_text(w, Some("https://gw.example:8443")),
+            "gw.example:8443"
+        );
+        for unreadable in [None, Some("::not a url::"), Some("")] {
+            assert_eq!(super::destination_text(w, unreadable), "unknown");
+        }
+        let with_credentials = super::destination_text(w, Some("https://user:password@gw.example"));
+        assert_eq!(with_credentials, "gw.example");
+        assert_eq!(super::destination_text(&runner::words::CS, None), "neznámý");
+    }
+
     #[gpui::test]
     fn an_empty_log_says_that_nothing_was_sent_and_shows_no_row(cx: &mut gpui::TestAppContext) {
         let (view, cx) = window(cx, samples::sent_data_empty());
@@ -526,16 +612,110 @@ mod tests {
     }
 
     #[gpui::test]
-    fn the_page_shows_fifty_sends_and_show_older_adds_the_next_page(cx: &mut gpui::TestAppContext) {
-        let (view, cx) = window(cx, samples::sent_data_long(120));
+    fn the_page_shows_fifty_sends_and_show_older_reads_the_next_page(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        // The read asked for 51: fifty show, and the one more is the sign of an older send.
+        let (view, cx) = window(cx, samples::sent_data_long(PAGE + 1));
         assert!(has_header(&view, cx, "sent-row-49"));
         assert!(!has_header(&view, cx, "sent-row-50"));
+        assert!(drawn(cx, "sent-older"));
+        open_row(&view, cx, 3);
         click(cx, "sent-older");
+        view.update_in(cx, |view, _, cx| {
+            assert_eq!(
+                view.last_started,
+                Some(std::mem::discriminant(&Operation::SentData(2 * PAGE))),
+                "the page asks the log again"
+            );
+            // The reply holds 101 sends: a hundred show, one is left.
+            view.on_reply(
+                Ok(Outcome::SentData(
+                    samples::sent_data_long(2 * PAGE + 1),
+                    2 * PAGE,
+                )),
+                cx,
+            );
+            assert_eq!(view.sent.shown, 2 * PAGE);
+            assert!(view.sent.open.contains(&3), "an open row stays open");
+        });
+        draw(cx);
         assert!(has_header(&view, cx, "sent-row-99"));
         assert!(!has_header(&view, cx, "sent-row-100"));
-        click(cx, "sent-older");
+        assert!(drawn(cx, "sent-older"));
+        view.update_in(cx, |view, _, cx| {
+            view.on_reply(
+                Ok(Outcome::SentData(samples::sent_data_long(120), 3 * PAGE)),
+                cx,
+            );
+        });
+        draw(cx);
         assert!(has_header(&view, cx, "sent-row-119"));
         assert!(!drawn(cx, "sent-older"), "no older send is left");
+    }
+
+    #[gpui::test]
+    fn a_row_that_went_elsewhere_names_its_destination_and_the_others_do_not(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        // The newest two went to the gateway of the page, the oldest to another.
+        let (_view, cx) = window(cx, samples::sent_data());
+        assert!(drawn(cx, "sent-to"));
+        assert!(!drawn(cx, "sent-row-0-to"));
+        assert!(!drawn(cx, "sent-row-1-to"));
+        assert!(drawn(cx, "sent-row-2-to"));
+    }
+
+    #[gpui::test]
+    fn an_unknown_destination_is_named_on_the_page_and_on_a_row_that_differs(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        // The newest has none, so the page says unknown, the second names its gateway, and the
+        // oldest names its own.
+        let mut data = samples::sent_data();
+        data.sends[0].destination = None;
+        let (_view, cx) = window(cx, data);
+        assert!(
+            drawn(cx, "sent-to"),
+            "the page says where the newest went, even unknown"
+        );
+        assert!(!drawn(cx, "sent-row-0-to"));
+        assert!(drawn(cx, "sent-row-1-to"));
+        assert!(drawn(cx, "sent-row-2-to"));
+    }
+
+    #[gpui::test]
+    fn the_text_of_a_row_is_built_when_the_row_opens_and_kept(cx: &mut gpui::TestAppContext) {
+        let (view, cx) = window(cx, samples::sent_data_long(PAGE));
+        let built = |view: &gpui::Entity<AppView>, cx: &mut gpui::VisualTestContext| {
+            view.read_with(cx, |view, _| {
+                view.sent.texts.borrow().keys().copied().collect::<Vec<_>>()
+            })
+        };
+        assert!(
+            built(&view, cx).is_empty(),
+            "fifty folded rows built no text"
+        );
+        open_row(&view, cx, 4);
+        assert_eq!(built(&view, cx), [4]);
+        let first = view.read_with(cx, |view, _| view.sent.texts.borrow()[&4].clone());
+        open_row(&view, cx, 7);
+        assert_eq!(built(&view, cx), [4, 7]);
+        let again = view.read_with(cx, |view, _| view.sent.texts.borrow()[&4].clone());
+        assert!(
+            std::rc::Rc::ptr_eq(&first, &again),
+            "an open row keeps its text"
+        );
+    }
+
+    #[gpui::test]
+    fn a_claim_from_another_device_is_not_shown_and_says_so(cx: &mut gpui::TestAppContext) {
+        let (_view, cx) = window_with(cx, samples::sent_data_foreign(), vec![0, 1]);
+        assert!(!drawn(cx, "sent-0-claim"));
+        assert!(drawn(cx, "sent-0-foreign"));
+        assert!(!drawn(cx, "sent-0-unreadable"));
+        assert!(drawn(cx, "sent-0-answer"));
+        assert!(drawn(cx, "sent-1-claim"), "a claim of this device shows");
     }
 
     #[gpui::test]
@@ -546,10 +726,10 @@ mod tests {
         view.update_in(cx, |view, _, cx| {
             assert_eq!(
                 view.last_started,
-                Some(std::mem::discriminant(&Operation::SentData))
+                Some(std::mem::discriminant(&Operation::SentData(PAGE)))
             );
             view.sent.shown = 7;
-            view.on_reply(Ok(Outcome::SentData(samples::sent_data())), cx);
+            view.on_reply(Ok(Outcome::SentData(samples::sent_data(), PAGE)), cx);
             assert!(matches!(view.screen, Screen::Sent(_)));
             assert_eq!(
                 view.sent.shown, PAGE,
@@ -562,7 +742,7 @@ mod tests {
     fn a_failed_read_leaves_the_status_with_the_error_text(cx: &mut gpui::TestAppContext) {
         let (view, cx) = status_window(cx);
         view.update_in(cx, |view, _, cx| {
-            view.run(Operation::SentData, cx);
+            view.run(Operation::SentData(PAGE), cx);
             view.on_reply(Err("fictional read error".into()), cx);
             assert!(matches!(view.screen, Screen::Status(_)));
             assert_eq!(

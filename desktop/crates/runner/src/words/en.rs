@@ -43,6 +43,8 @@ pub const WORDS: Words = Words {
         fingerprint: "Fingerprint (sha256)",
         unreadable: "The result in this send could not be verified. Its raw form is below.",
         show_older: "Show older",
+        unknown_destination: "unknown",
+        foreign_claim: "The result in this send is not from this device's identity, so it is not shown. Its raw form is below.",
     },
     menu: MenuWords {
         check_updates: "Check for Updates…",

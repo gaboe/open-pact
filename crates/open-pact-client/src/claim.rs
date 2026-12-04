@@ -452,11 +452,14 @@ impl Prepared {
             .await?;
         let status = resp.status();
         let received = resp.bytes().await?;
-        crate::locallog::append_with_status(
+        // The log keeps where this send went: the gateway of this enrolment, as an origin, with no
+        // path and no credentials.
+        crate::locallog::append_to(
             &home.file("claims.jsonl"),
             &sent,
             &received,
             Some(status.as_u16()),
+            crate::sent_data::origin_of(&enrolment.gateway),
         )?;
 
         println!(

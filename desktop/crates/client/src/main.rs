@@ -248,8 +248,10 @@ enum Operation {
     Changes,
     /// The company rules and their history. Reads only; writes no file.
     Rules,
-    /// What this device sent and where, read from its log. Reads only; writes no file.
-    SentData,
+    /// What this device sent and where, read from its log. Reads only; writes no file. The number
+    /// is how many of the newest sends the page shows: the read asks for one more, to know whether
+    /// an older send is left.
+    SentData(usize),
     /// The manifest the owner read in the preview: only that one is signed.
     Accept(open_pact_core::ManifestHash),
     Schedule(bool),
@@ -418,8 +420,9 @@ enum Outcome {
     Changes(AcceptPreview, bool),
     /// The company rules, read without a write.
     Rules(open_pact_client::CompanyRules),
-    /// What the log of this device holds about its sends.
-    SentData(open_pact_client::SentData),
+    /// What the log of this device holds about its newest sends, and how many of them the page
+    /// shows.
+    SentData(open_pact_client::SentData, usize),
     /// The accept signed and moved the device, and the check ran at once. `warning`: automatic
     /// sending did not turn on (the failure and the command to retry). `check`: the claim of the
     /// check, or why the check failed.
@@ -582,7 +585,7 @@ impl Outcome {
             Self::Rechecked(check, _, _, _) => (e.denied)(&check.reasons.join("; ")),
             Self::Changes(changes, _) => (e.changes)(changes.changes.len()),
             Self::Rules(_) => w.status.company_rules.into(),
-            Self::SentData(_) => w.sent.title.into(),
+            Self::SentData(..) => w.sent.title.into(),
             Self::Accepted { status, check, .. } => match check {
                 Ok(_) => verdict_text(w, status.verdict),
                 Err(error) => format!(
@@ -1336,11 +1339,16 @@ impl AppView {
                     .map_err(|e| format!("{e:#}"))?;
                 Ok(Outcome::Rules(rules))
             }),
-            Operation::SentData => engine.call("Sent data", Outcome::summary, async move {
-                let session = session_of(&installed)?;
-                let sent = session.sent_data(None).map_err(|e| format!("{e:#}"))?;
-                Ok(Outcome::SentData(sent))
-            }),
+            Operation::SentData(shown) => {
+                engine.call("Sent data", Outcome::summary, async move {
+                    let session = session_of(&installed)?;
+                    // Only the newest sends are read, and one more than the page shows.
+                    let sent = session
+                        .sent_data(Some(shown + 1))
+                        .map_err(|e| format!("{e:#}"))?;
+                    Ok(Outcome::SentData(sent, shown))
+                })
+            }
             Operation::Accept(shown) => engine.call("Accept", Outcome::summary, async move {
                 let session = session_of(&installed)?;
                 // The check runs at once under the same lock, so that the screen shows the result
@@ -1787,10 +1795,16 @@ impl AppView {
                 self.page_scroll.set_offset(gpui::point(px(0.), px(0.)));
                 self.screen = Screen::Rules(Arc::new(rules));
             }
-            Ok(Outcome::SentData(sent)) => {
-                self.reset_sent_view();
-                // The page scroll is shared by every screen: the page starts at its top.
-                self.page_scroll.set_offset(gpui::point(px(0.), px(0.)));
+            Ok(Outcome::SentData(sent, shown)) => {
+                if matches!(self.screen, Screen::Sent(_)) {
+                    // "Show older" read more: the rows that are open and the place on the page stay.
+                    self.sent.shown = shown;
+                    self.sent.texts.get_mut().clear();
+                } else {
+                    self.reset_sent_view();
+                    // The page scroll is shared by every screen: the page starts at its top.
+                    self.page_scroll.set_offset(gpui::point(px(0.), px(0.)));
+                }
                 self.screen = Screen::Sent(Arc::new(sent));
             }
             Ok(Outcome::Accepted {
@@ -4070,6 +4084,7 @@ fn snapshots(output: PathBuf) {
         ("client-t-sent-expanded", Screen::Sent(Arc::new(samples::sent_data()))),
         ("client-t-sent-expanded-cs", Screen::Sent(Arc::new(samples::sent_data()))),
         ("client-t-sent-expanded-420", Screen::Sent(Arc::new(samples::sent_data()))),
+        ("client-t-sent-expanded-foreign", Screen::Sent(Arc::new(samples::sent_data_foreign()))),
         ("client-t-sent-raw", Screen::Sent(Arc::new(samples::sent_data()))),
         ("client-t-sent-damaged", Screen::Sent(Arc::new(samples::sent_data_damaged()))),
         ("client-t-sent-older", Screen::Sent(Arc::new(samples::sent_data_long(60)))),
@@ -6031,12 +6046,36 @@ mod tests {
                     inside
                 })
         };
+        // The zone that holds the focus, by name: the focus handle is the identity of a control.
+        let focused = |cx: &mut gpui::VisualTestContext| -> Option<String> {
+            let zones: Vec<_> = view.read_with(cx, |view, _| {
+                view.zones
+                    .borrow()
+                    .iter()
+                    .map(|(name, zone)| (name.clone(), zone.handle.clone()))
+                    .collect()
+            });
+            zones
+                .into_iter()
+                .find(|(_, handle)| cx.update(|window, cx| handle.contains_focused(window, cx)))
+                .map(|(name, _)| name)
+        };
         let mut seen = Vec::new();
+        let mut reached = std::collections::BTreeSet::new();
         for _ in 0..40 {
             cx.update(|window, cx| window.focus_next(cx));
             settle(cx);
             if let Some(inside) = in_view(cx) {
                 seen.push(inside);
+            }
+            if let Some(name) = focused(cx) {
+                if name == "check" {
+                    assert!(
+                        shown(cx, "check") || shown(cx, "checks"),
+                        "the footer is in view while the focus is on Check now"
+                    );
+                }
+                reached.insert(name);
             }
         }
         assert!(seen.len() >= 3, "Tab reaches the controls of the page");
@@ -6044,27 +6083,12 @@ mod tests {
             seen.iter().all(|inside| *inside),
             "Tab keeps the control in view"
         );
-        // On to the Check now button, wherever the 40 steps ended in the cycle of tab stops: the page
-        // shows the footer once the focus is there.
-        let check = view
-            .read_with(cx, |view, _| {
-                view.zones
-                    .borrow()
-                    .get("check")
-                    .map(|zone| zone.handle.clone())
-            })
-            .expect("the footer has the Check now button");
-        for _ in 0..40 {
-            if cx.update(|window, cx| check.contains_focused(window, cx)) {
-                break;
-            }
-            cx.update(|window, cx| window.focus_next(cx));
-            settle(cx);
+        for name in ["check", "sent-data"] {
+            assert!(
+                reached.contains(name),
+                "Tab reaches {name}; it reached {reached:?}"
+            );
         }
-        assert!(
-            shown(cx, "check") || shown(cx, "checks"),
-            "the footer is in view at the end"
-        );
         // The switches are fixed above the page: still in view with the page scrolled to its end.
         assert!(
             shown(cx, "switches"),

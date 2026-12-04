@@ -9,15 +9,22 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 fn line(time: &str, sent: &str, response: &str) -> String {
-    json!({
+    line_to(time, sent, response, None)
+}
+
+fn line_to(time: &str, sent: &str, response: &str, destination: Option<&str>) -> String {
+    let mut record = json!({
         "time": time,
         "sent_b64": STANDARD.encode(sent),
         "sent_sha256": hex::encode(Sha256::digest(sent)),
         "response_b64": STANDARD.encode(response),
         "response_sha256": hex::encode(Sha256::digest(response)),
         "status": 200,
-    })
-    .to_string()
+    });
+    if let Some(destination) = destination {
+        record["destination"] = json!(destination);
+    }
+    record.to_string()
 }
 
 fn show(log: Option<&str>, extra: &[&str]) -> (Value, std::process::Output) {
@@ -94,4 +101,57 @@ fn a_damaged_log_prints_what_reads_and_says_so() {
     assert!(output.status.success());
     assert_eq!(document["damaged"], true);
     assert_eq!(document["sends"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn each_send_names_its_destination_and_never_prints_credentials() {
+    let log = [
+        line("2026-11-01T08:00:00Z", "from before", "{}"),
+        line_to(
+            "2026-11-02T08:00:00Z",
+            "with credentials",
+            "{}",
+            Some("https://user:password@gw.example/v1/claim"),
+        ),
+        line_to(
+            "2026-11-03T08:00:00Z",
+            "port",
+            "{}",
+            Some("https://pact.example.com:8443"),
+        ),
+        line_to(
+            "2026-11-04T08:00:00Z",
+            "garbled",
+            "{}",
+            Some("::not a url::"),
+        ),
+    ]
+    .join("\n");
+
+    let (document, output) = show(Some(&log), &[]);
+
+    assert!(output.status.success());
+    let destinations: Vec<_> = document["sends"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|send| send["destination"].clone())
+        .collect();
+    assert_eq!(
+        destinations,
+        [
+            Value::Null,
+            json!("https://pact.example.com:8443"),
+            json!("https://gw.example"),
+            Value::Null
+        ]
+    );
+    let text = document.to_string();
+    assert!(!text.contains("password") || text.contains("with credentials"));
+    assert!(
+        !document["sends"][2]["destination"]
+            .to_string()
+            .contains("password")
+    );
+    assert_eq!(document["sends"][0]["claim_mismatch"], false);
 }

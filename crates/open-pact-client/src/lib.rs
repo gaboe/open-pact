@@ -9532,11 +9532,14 @@ mod tests {
         let (_probe, address) = open_probe();
         tick_once(&fixture, &address).await.unwrap();
         assert_eq!(claim_posts(&fixture), 1);
+        let records = locallog::read(&fixture.home.file("claims.jsonl")).unwrap();
+        assert_eq!(records.len(), 1);
+        let gateway = fixture.home.enrolment().unwrap().gateway;
+        assert!(records[0].destination.is_some());
         assert_eq!(
-            locallog::read(&fixture.home.file("claims.jsonl"))
-                .unwrap()
-                .len(),
-            1
+            records[0].destination,
+            sent_data::origin_of(&gateway),
+            "the log records the gateway the claim went to"
         );
         let [ca, cert] = earlier_pair(&fixture);
         assert_eq!(ca, fixture.pair.ca.as_bytes());

@@ -50,6 +50,8 @@ pub const WORDS: Words = Words {
         fingerprint: "Otisk (sha256)",
         unreadable: "Výsledek v tomto odeslání se nepodařilo ověřit. Jeho původní podoba je níže.",
         show_older: "Zobrazit starší",
+        unknown_destination: "neznámý",
+        foreign_claim: "Výsledek v tomto odeslání nepochází z identity tohoto zařízení, a proto se nezobrazuje. Jeho původní podoba je níže.",
     },
     menu: MenuWords {
         check_updates: "Vyhledat aktualizace…",

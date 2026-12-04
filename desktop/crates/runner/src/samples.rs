@@ -1147,6 +1147,7 @@ fn sent_item(
     claim: Option<serde_json::Value>,
     response: serde_json::Value,
     digits: &str,
+    destination: Option<&str>,
 ) -> open_pact_client::Sent {
     let jws = format!(
         "{}.{}.{}",
@@ -1161,13 +1162,14 @@ fn sent_item(
     open_pact_client::Sent {
         time: time.into(),
         sent_sha256: format!("{digits:0<64}"),
-        destination: Some("https://pact.example.com".into()),
+        destination: destination.map(str::to_owned),
         result,
         checks: claim
             .as_ref()
             .and_then(|claim| claim["results"].as_object())
             .map(|results| results.len()),
         claim,
+        claim_mismatch: false,
         raw: raw.to_string(),
         response,
     }
@@ -1210,6 +1212,7 @@ pub fn sent_data() -> open_pact_client::SentData {
                     "log_checkpoint": "pact.example.com/log\n41\nZmljdGlvbmFsIHJvb3Q=\n",
                 }),
                 "9f2c",
+                Some("https://pact.example.com"),
             ),
             sent_item(
                 "2026-11-15T09:02:40Z",
@@ -1220,6 +1223,7 @@ pub fn sent_data() -> open_pact_client::SentData {
                     "reasons": ["firewall = off, on required, grace 1d ended"],
                 }),
                 "4b7e",
+                Some("https://pact.example.com"),
             ),
             sent_item(
                 "2026-11-14T08:15:03Z",
@@ -1227,10 +1231,22 @@ pub fn sent_data() -> open_pact_client::SentData {
                 Some(sent_claim("2026-11-14T08:15:02Z", "n-0001", "on")),
                 serde_json::Value::String("upstream unavailable".into()),
                 "c01d",
+                Some("https://old-gateway.example.com:8443"),
             ),
         ],
         damaged: false,
     }
+}
+
+/// Sends with a claim that is not from this device on the newest, and no recorded destination on
+/// the one after it.
+pub fn sent_data_foreign() -> open_pact_client::SentData {
+    let mut data = sent_data();
+    data.sends[0].claim = None;
+    data.sends[0].checks = None;
+    data.sends[0].claim_mismatch = true;
+    data.sends[1].destination = None;
+    data
 }
 
 /// A log that holds no send.

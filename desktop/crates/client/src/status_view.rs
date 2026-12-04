@@ -503,7 +503,7 @@ impl AppView {
                                 self.button(
                                     "sent-data",
                                     w.sent.link,
-                                    |_, _| Operation::SentData,
+                                    |_, _| Operation::SentData(crate::sent_view::PAGE),
                                     false,
                                     cx,
                                 )

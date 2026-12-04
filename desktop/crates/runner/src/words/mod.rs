@@ -81,6 +81,12 @@ pub struct SentWords {
     /// A send that holds no claim that verifies: only its raw form can be shown.
     pub unreadable: &'static str,
     pub show_older: &'static str,
+    /// The destination of a send whose record names none, as with a send from before the log kept
+    /// one. It stands in the place of the address.
+    pub unknown_destination: &'static str,
+    /// A send whose claim verifies but is not from the identity of this device: the claim is not
+    /// shown. Its raw form is.
+    pub foreign_claim: &'static str,
 }
 
 /// The company sign-in line of the administrator app's Devices screen.
@@ -1242,7 +1248,7 @@ pub(crate) mod wording_checks {
     /// The static texts of the Sent data page, in English and in Czech. A small table of its own:
     /// the one of `every_czech_static_text_differs_from_its_english_text` is at the stack limit of a
     /// debug test already.
-    fn sent_static_texts() -> [(&'static str, &'static str); 13] {
+    fn sent_static_texts() -> [(&'static str, &'static str); 15] {
         [
             (EN.sent.link, CS.sent.link),
             (EN.sent.title, CS.sent.title),
@@ -1257,6 +1263,8 @@ pub(crate) mod wording_checks {
             (EN.sent.fingerprint, CS.sent.fingerprint),
             (EN.sent.unreadable, CS.sent.unreadable),
             (EN.sent.show_older, CS.sent.show_older),
+            (EN.sent.unknown_destination, CS.sent.unknown_destination),
+            (EN.sent.foreign_claim, CS.sent.foreign_claim),
         ]
     }
 

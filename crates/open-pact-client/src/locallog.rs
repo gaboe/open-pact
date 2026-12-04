@@ -1,4 +1,4 @@
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufRead, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
 use base64::Engine;
@@ -17,6 +17,10 @@ pub struct Record {
     pub status: Option<u16>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub response_incomplete: bool,
+    /// The gateway this send went to, as an origin (`scheme://host[:port]`: no path and no
+    /// credentials). Records from before this field have none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub destination: Option<String>,
 }
 
 impl Record {
@@ -48,16 +52,28 @@ pub fn append(path: &Path, sent_bytes: &[u8], response_bytes: &[u8]) -> io::Resu
     append_with_status(path, sent_bytes, response_bytes, None)
 }
 
+#[cfg(test)]
 pub fn append_with_status(
     path: &Path,
     sent_bytes: &[u8],
     response_bytes: &[u8],
     status: Option<u16>,
 ) -> io::Result<()> {
+    append_to(path, sent_bytes, response_bytes, status, None)
+}
+
+/// Appends one record. `destination` is the origin of the gateway the bytes went to.
+pub fn append_to(
+    path: &Path,
+    sent_bytes: &[u8],
+    response_bytes: &[u8],
+    status: Option<u16>,
+    destination: Option<String>,
+) -> io::Result<()> {
     if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
         crate::home_fs::create_dir_all(dir)?;
     }
-    let record = make_record(sent_bytes, response_bytes, status);
+    let record = make_record(sent_bytes, response_bytes, status, destination);
     let mut line = serde_json::to_vec(&record).map_err(io::Error::other)?;
     line.push(b'\n');
     let mut file = crate::home_fs::open(path, crate::home_fs::Open::Append)?;
@@ -73,7 +89,12 @@ pub fn append_with_status(
     file.sync_all()
 }
 
-fn make_record(sent_bytes: &[u8], response_bytes: &[u8], status: Option<u16>) -> Record {
+pub(crate) fn make_record(
+    sent_bytes: &[u8],
+    response_bytes: &[u8],
+    status: Option<u16>,
+    destination: Option<String>,
+) -> Record {
     Record {
         time: open_pact_core::timestamp::rfc3339_secs(time::OffsetDateTime::now_utc()),
         sent_b64: STANDARD.encode(sent_bytes),
@@ -82,6 +103,7 @@ fn make_record(sent_bytes: &[u8], response_bytes: &[u8], status: Option<u16>) ->
         response_sha256: hex::encode(Sha256::digest(response_bytes)),
         status,
         response_incomplete: false,
+        destination,
     }
 }
 
@@ -93,26 +115,54 @@ pub fn read(path: &Path) -> io::Result<Vec<Record>> {
 }
 
 pub fn read_lenient(path: &Path) -> io::Result<(Vec<Record>, usize)> {
-    let bytes = match crate::home_fs::read(path) {
-        Ok(bytes) => bytes,
+    read_newest(path, None)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The most records `read_newest` held at one time on this thread.
+    static HELD_MOST: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The readable records of the log, oldest first, and how many lines could not be read. With
+/// `limit`, only the newest `limit` records are kept: the file is read one line at a time, so the
+/// memory it takes does not grow with the log. Every line still counts as readable or damaged.
+pub fn read_newest(path: &Path, limit: Option<usize>) -> io::Result<(Vec<Record>, usize)> {
+    use std::collections::VecDeque;
+    let file = match crate::home_fs::open_read(path) {
+        Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok((Vec::new(), 0)),
         Err(error) => return Err(error),
     };
-    let mut records = Vec::new();
+    let mut reader = io::BufReader::new(file);
+    let mut line = Vec::new();
+    let mut records = VecDeque::new();
     let mut damaged = 0;
-    for line in bytes
-        .split(|byte| *byte == b'\n')
-        .filter(|line| !line.iter().all(u8::is_ascii_whitespace))
-    {
-        let record = serde_json::from_slice::<Record>(line)
+    loop {
+        line.clear();
+        if reader.read_until(b'\n', &mut line)? == 0 {
+            break;
+        }
+        if line.iter().all(u8::is_ascii_whitespace) {
+            continue;
+        }
+        let record = serde_json::from_slice::<Record>(&line)
             .ok()
             .filter(|record| record.sent().is_ok() && record.response().is_ok());
-        match record {
-            Some(record) => records.push(record),
-            None => damaged += 1,
+        let Some(record) = record else {
+            damaged += 1;
+            continue;
+        };
+        if limit.is_some_and(|limit| records.len() >= limit) {
+            records.pop_front();
         }
+        if limit != Some(0) {
+            records.push_back(record);
+        }
+        #[cfg(test)]
+        HELD_MOST.with(|most| most.set(most.get().max(records.len())));
     }
-    Ok((records, damaged))
+    Ok((records.into(), damaged))
 }
 
 pub fn read_with_lines(path: &Path) -> io::Result<Vec<(usize, Record)>> {
@@ -258,6 +308,76 @@ mod tests {
         fs::write(&path, serde_json::to_vec(&record).unwrap()).unwrap();
         assert_eq!(read(&path).unwrap()[0].status, Some(200));
     }
+    fn lines_of(count: usize) -> Vec<u8> {
+        let mut text = Vec::new();
+        for number in 0..count {
+            let record = make_record(
+                format!("sent {number}").as_bytes(),
+                b"{}",
+                Some(200),
+                Some("https://pact.example.com".into()),
+            );
+            text.extend(serde_json::to_vec(&record).unwrap());
+            text.push(b'\n');
+        }
+        text
+    }
+
+    #[test]
+    fn a_destination_is_kept_in_its_record_and_an_older_record_has_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("claims.jsonl");
+        append(&path, b"older", b"{}").unwrap();
+        append_to(
+            &path,
+            b"newer",
+            b"{}",
+            Some(200),
+            Some("https://a.example:8443".into()),
+        )
+        .unwrap();
+
+        let records = read(&path).unwrap();
+
+        assert_eq!(records[0].destination, None);
+        assert_eq!(
+            records[1].destination.as_deref(),
+            Some("https://a.example:8443")
+        );
+        let text = fs::read_to_string(&path).unwrap();
+        assert_eq!(
+            text.lines().next().unwrap().matches("destination").count(),
+            0,
+            "an absent destination is not written"
+        );
+    }
+
+    #[test]
+    fn the_newest_records_are_kept_while_the_whole_log_is_read_a_line_at_a_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("claims.jsonl");
+        let mut text = lines_of(500);
+        text.extend_from_slice(b"{\"time\":\n");
+        text.extend(lines_of(500));
+        fs::write(&path, text).unwrap();
+        HELD_MOST.with(|most| most.set(0));
+
+        let (records, damaged) = read_newest(&path, Some(20)).unwrap();
+
+        assert_eq!(records.len(), 20);
+        assert_eq!(damaged, 1, "a damaged line is counted wherever it lies");
+        assert_eq!(records[19].sent().unwrap(), b"sent 499");
+        assert_eq!(records[0].sent().unwrap(), b"sent 480");
+        assert_eq!(
+            HELD_MOST.with(|most| most.get()),
+            20,
+            "no more than the limit was held"
+        );
+        let (none, damaged) = read_newest(&path, Some(0)).unwrap();
+        assert!(none.is_empty());
+        assert_eq!(damaged, 1);
+        assert_eq!(read_newest(&path, None).unwrap().0.len(), 1000);
+    }
 }
 
 #[cfg(test)]
@@ -266,7 +386,7 @@ mod timestamp_pins {
 
     #[test]
     fn record_time_is_whole_seconds_in_utc() {
-        let time = make_record(b"", b"", None).time;
+        let time = make_record(b"", b"", None, None).time;
         assert_eq!(time.len(), 20, "{time}");
         assert!(
             time.bytes().enumerate().all(|(i, b)| match i {
