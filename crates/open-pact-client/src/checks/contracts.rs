@@ -260,7 +260,11 @@ fn run_case(id: &str, case: &Case) -> ControlValue {
 #[test]
 fn registered_contract_coverage() {
     let contracts = load();
-    assert_eq!(contracts.len(), usize::MAX, "planted failure for CI proof, do not merge");
+    assert_eq!(
+        contracts.len(),
+        usize::MAX,
+        "planted failure for CI proof, do not merge"
+    );
     let manifest = Manifest::parse(include_bytes!("../../../../examples/manifest.toml")).unwrap();
     let registered: BTreeSet<_> = BUILTINS.iter().map(|(id, _)| *id).collect();
     assert_eq!(
