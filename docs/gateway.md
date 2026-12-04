@@ -130,6 +130,8 @@ With Microsoft Entra ID, people join through one company link, `https://<gateway
 
 Both routes (`GET /join` and `GET /v1/entra/callback`) answer 404 unless `ENTRA_TENANT_ID`, `ENTRA_CLIENT_ID` and `ENTRA_CLIENT_SECRET` are set. `PUBLIC_URL` is then required, because the redirect URI is `PUBLIC_URL` plus `/v1/entra/callback`. `ENTRA_AUTHORITY` defaults to `https://login.microsoftonline.com`; set it for a sovereign cloud such as `https://login.microsoftonline.us`. `ENTRA_AUTO_APPROVE=true` approves each device whose invitation came from an Entra sign-in, without IT; manual invitations stay pending while `AUTO_APPROVE=false`, and the default is `false`.
 
+`GATEWAY_DOWNLOAD_URL` is optional. Set it to an `https://` address of the page with the open-pact installers, for example a GitHub release page, such as `https://example.com/open-pact/releases`. When it is set, the page after sign-in first shows a "Download open-pact" button, then the "Open in open-pact" button for the invitation. Unset means no download section. A value that is not an `https://` address stops the gateway at start.
+
 ```yaml
 entra:
   enabled: true

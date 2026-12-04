@@ -770,6 +770,8 @@ struct AppView {
     /// The invitation of the last join link that filled the input. A restart as administrator
     /// hands the link on, while the input still holds this text.
     link: Option<String>,
+    /// Whether the invitation field is open. The field is also open while it holds text, for example after a link.
+    invitation_open: bool,
     also_terminal: bool,
     busy: bool,
     /// The number of the operation in flight, or the last one. Each operation's progress loop
@@ -950,6 +952,7 @@ impl AppView {
             screen,
             invitation: cx.new(|cx| InputState::new(window, cx).placeholder("opi1:…")),
             link: None,
+            invitation_open: false,
             also_terminal: true,
             busy: false,
             operation: 0,
@@ -2466,42 +2469,64 @@ impl AppView {
                     )
                     .child(runs(w.screen.install_runs, "open-pact-client --version"))
             }
-            Screen::Invitation => column()
-                .child(title(w.screen.join_title))
-                .child(
-                    div()
-                        .text_color(rgb(pal().ink_2))
-                        .child(w.link.invitation_instruction),
-                )
-                .child(
-                    column()
-                        .gap_1p5()
-                        .child(label(w.screen.invitation_label))
-                        .child(Input::new(&self.invitation)),
-                )
-                .child(
-                    actions()
-                        .when(self.removable, |actions| {
-                            actions.child(
-                                self.button(
-                                    "uninstall-from-invitation",
-                                    w.remove.button,
-                                    |_, _| Operation::UninstallPreview,
-                                    false,
-                                    cx,
+            Screen::Invitation => {
+                let open =
+                    invitation_field_open(self.invitation_open, &self.invitation.read(cx).value());
+                column()
+                    .child(title(w.screen.join_title))
+                    .child(
+                        div()
+                            .text_color(rgb(pal().ink_2))
+                            .child(w.link.invitation_instruction),
+                    )
+                    .when(!open, |view| {
+                        view.child(
+                            ghost("invitation-open", w.screen.invitation_disclosure).on_click(
+                                cx.listener(|this, _, window, cx| {
+                                    this.invitation_open = true;
+                                    let focus = this.invitation.read(cx).focus_handle(cx);
+                                    window.focus(&focus, cx);
+                                    cx.notify();
+                                }),
+                            ),
+                        )
+                    })
+                    .when(open, |view| {
+                        view.child(
+                            column()
+                                .gap_1p5()
+                                .child(label(w.screen.invitation_label))
+                                .child(Input::new(&self.invitation)),
+                        )
+                    })
+                    .child(
+                        actions()
+                            .when(self.removable, |actions| {
+                                actions.child(
+                                    self.button(
+                                        "uninstall-from-invitation",
+                                        w.remove.button,
+                                        |_, _| Operation::UninstallPreview,
+                                        false,
+                                        cx,
+                                    )
+                                    .ghost(),
                                 )
-                                .ghost(),
-                            )
-                        })
-                        .child(self.action(
-                            "continue",
-                            w.screen.continue_button,
-                            |this, cx| {
-                                Operation::Preview(this.invitation.read(cx).value().to_string())
-                            },
-                            cx,
-                        )),
-                ),
+                            })
+                            .when(open, |actions| {
+                                actions.child(self.action(
+                                    "continue",
+                                    w.screen.continue_button,
+                                    |this, cx| {
+                                        Operation::Preview(
+                                            this.invitation.read(cx).value().to_string(),
+                                        )
+                                    },
+                                    cx,
+                                ))
+                            }),
+                    )
+            }
             Screen::Unreadable => column()
                 .gap(px(14.))
                 .child(title(w.link.unreadable_title))
@@ -3047,6 +3072,11 @@ fn schedule_text(w: &Words, schedule: &Schedule) -> String {
 /// The device status with the online parts, as the status screen shows it.
 /// A join that stopped for lack of administrator rights, before it sent anything, is a screen with
 /// a restart button. Any other failure is a text.
+/// Whether the invitation field shows: the disclosure opened it, or it holds text, for example after a link.
+fn invitation_field_open(open: bool, text: &str) -> bool {
+    open || !text.is_empty()
+}
+
 fn join_failure(error: &anyhow::Error, invitation: &str) -> Result<Outcome, String> {
     if error.is::<open_pact_client::NeedsElevation>() {
         Ok(Outcome::NeedsElevation)
@@ -4660,6 +4690,14 @@ mod tests {
 
     fn unread() -> Enrolment {
         Enrolment::Unknown(Reason::Failed("enrolment.json is damaged".into()))
+    }
+
+    #[test]
+    fn the_invitation_field_is_collapsed_until_opened_or_filled() {
+        use crate::invitation_field_open;
+        assert!(!invitation_field_open(false, ""));
+        assert!(invitation_field_open(true, ""));
+        assert!(invitation_field_open(false, "opi1:abc"));
     }
 
     #[test]

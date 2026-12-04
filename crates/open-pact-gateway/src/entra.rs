@@ -55,6 +55,8 @@ pub struct Entra {
     authority: reqwest::Url,
     /// The address of the gateway: no path, no query, no fragment.
     public_url: reqwest::Url,
+    /// The https address of the page with the installers, from `GATEWAY_DOWNLOAD_URL`. None: no download section.
+    download_url: Option<reqwest::Url>,
     pub auto_approve: bool,
     /// Counts `/join` requests per address, so one client cannot fill the login table.
     join_limiter: Limiter,
@@ -303,6 +305,26 @@ fn is_loopback(url: &reqwest::Url) -> bool {
     }
 }
 
+/// `GATEWAY_DOWNLOAD_URL`: the https address of the page with the installers. Unset or blank means no download section.
+pub fn download_url_from_env() -> anyhow::Result<Option<reqwest::Url>> {
+    parse_download_url(std::env::var("GATEWAY_DOWNLOAD_URL").ok().as_deref())
+}
+
+pub(crate) fn parse_download_url(text: Option<&str>) -> anyhow::Result<Option<reqwest::Url>> {
+    let Some(text) = text.map(str::trim).filter(|v| !v.is_empty()) else {
+        return Ok(None);
+    };
+    reqwest::Url::parse(text)
+        .ok()
+        .filter(|url| url.scheme() == "https" && url.host_str().is_some())
+        .map(Some)
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "GATEWAY_DOWNLOAD_URL must be an https URL, for example https://example.com/open-pact/releases"
+            )
+        })
+}
+
 fn number(get: &impl Fn(&str) -> Option<String>, name: &str, default: u64) -> anyhow::Result<u64> {
     match get(name).filter(|v| !v.trim().is_empty()) {
         None => Ok(default),
@@ -414,7 +436,14 @@ impl Entra {
             join_limiter,
             http,
             keys: tokio::sync::Mutex::new(None),
+            download_url: None,
         }))
+    }
+
+    /// Sets the download address that the sign-in pages show. Called once at start.
+    pub fn with_download_url(mut self, download_url: Option<reqwest::Url>) -> Self {
+        self.download_url = download_url;
+        self
     }
 
     /// The startup line.
@@ -556,10 +585,20 @@ fn deep_link(opi1: &str) -> String {
     format!("open-pact://join?invitation={}", opi1.replace(':', "%3A"))
 }
 
-fn success_page(email: &str, opi1: &str) -> Html<String> {
+fn success_page(email: &str, opi1: &str, download: Option<&reqwest::Url>) -> Html<String> {
+    let install = download.map_or_else(String::new, |url| {
+        format!(
+            r#"<h2>1. Install open-pact</h2>
+<p>Don't have open-pact yet? Download it, install it, then come back to this page. Keep this page open: the invitation below works once, for {INVITATION_MINUTES} minutes.</p>
+<p><a class="button" href="{href}" target="_blank" rel="noopener">Download open-pact</a></p>
+<h2>2. Open the invitation</h2>
+"#,
+            href = escape(url.as_str()),
+        )
+    });
     let body = format!(
         r#"<p>Signed in as <strong>{email}</strong>.</p>
-<p><a class="button" href="{link}">Open in open-pact</a></p>
+{install}<p><a class="button" href="{link}">Open in open-pact</a></p>
 <p class="muted">The button opens the open-pact app. This invitation works once, for {INVITATION_MINUTES} minutes.</p>
 <details>
 <summary>The app does not open</summary>
@@ -570,6 +609,7 @@ fn success_page(email: &str, opi1: &str) -> Html<String> {
 <pre>open-pact-client join '{opi1}'</pre>
 </details>"#,
         email = escape(email),
+        install = install,
         link = escape(&deep_link(opi1)),
         opi1 = escape(opi1),
     );
@@ -1034,7 +1074,7 @@ pub async fn callback(
     );
     page(
         StatusCode::OK,
-        success_page(&user.email, &opi1),
+        success_page(&user.email, &opi1, entra.download_url.as_ref()),
         Some(cookie(entra, "", 0)),
     )
 }
@@ -1412,7 +1452,7 @@ mod tests {
             escape(r#"<script>"x"&'y'</script>"#),
             "&lt;script&gt;&quot;x&quot;&amp;&#39;y&#39;&lt;/script&gt;"
         );
-        let page = success_page("<b>a@example.com</b>", "opi1:abc_-DEF").0;
+        let page = success_page("<b>a@example.com</b>", "opi1:abc_-DEF", None).0;
         assert!(!page.contains("<b>a@example.com"));
         assert!(page.contains("&lt;b&gt;a@example.com"));
         assert!(page.contains(r#"href="open-pact://join?invitation=opi1%3Aabc_-DEF""#));
@@ -1422,6 +1462,46 @@ mod tests {
                 .0
                 .contains("&lt;i&gt;no&lt;/i&gt;")
         );
+    }
+
+    #[test]
+    fn the_download_section_appears_only_with_a_url() {
+        let without = success_page("a@example.com", "opi1:abc", None).0;
+        assert!(!without.contains("Install open-pact"), "{without}");
+        assert!(!without.contains("Download open-pact"), "{without}");
+        let url = reqwest::Url::parse("https://example.com/open-pact/releases?tag=latest&lang=en")
+            .unwrap();
+        let with = success_page("a@example.com", "opi1:abc", Some(&url)).0;
+        let install = with.find("1. Install open-pact").expect("install heading");
+        let open = with.find("2. Open the invitation").expect("open heading");
+        let button = with.find("Open in open-pact").expect("open button");
+        assert!(install < open && open < button, "{with}");
+        assert!(
+            with.contains("Keep this page open: the invitation below works once, for 15 minutes.")
+        );
+        assert!(with.contains(
+            r#"<a class="button" href="https://example.com/open-pact/releases?tag=latest&amp;lang=en" target="_blank" rel="noopener">Download open-pact</a>"#
+        ));
+    }
+
+    #[test]
+    fn the_download_url_must_be_https() {
+        assert_eq!(parse_download_url(None).unwrap(), None);
+        assert_eq!(parse_download_url(Some("  ")).unwrap(), None);
+        assert!(
+            parse_download_url(Some("https://example.com/open-pact/releases"))
+                .unwrap()
+                .is_some()
+        );
+        for bad in [
+            "http://example.com/open-pact",
+            "ftp://example.com/open-pact",
+            "example.com/open-pact",
+            "https://",
+        ] {
+            let err = parse_download_url(Some(bad)).expect_err("refused");
+            assert!(err.to_string().contains("GATEWAY_DOWNLOAD_URL"), "{err}");
+        }
     }
 
     #[test]

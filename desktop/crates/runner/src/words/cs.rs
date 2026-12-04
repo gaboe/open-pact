@@ -189,7 +189,7 @@ pub const WORDS: Words = Words {
             )
         },
         reopens_with_invitation: "Aplikace se znovu otevře s vaší pozvánkou.",
-        invitation_instruction: "Vložte řádek s pozvánkou, který vám poslalo IT. Začíná na opi1: a platí jednou.",
+        invitation_instruction: "Otevřete v prohlížeči odkaz na registraci, který vám poslalo IT, a přihlaste se. Stránka otevře open-pact i s pozvánkou.",
     },
     failing: FailingWords {
         label: "Selhávající kontroly",
@@ -879,6 +879,7 @@ pub const WORDS: Words = Words {
         install_runs: "zkopíruje pomocný program a potom spustí",
         join_title: "Registrace u firmy",
         invitation_label: "Pozvánka",
+        invitation_disclosure: "Mám řádek s pozvánkou",
         continue_button: "Pokračovat",
         and_more: |count: usize| format!("a dalších {count}"),
         show_all: "Zobrazit vše",

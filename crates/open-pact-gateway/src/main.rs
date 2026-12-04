@@ -2569,7 +2569,9 @@ async fn serve(db: PgPool, read_connections: u32) -> anyhow::Result<()> {
     if auto_approve {
         eprintln!("AUTO_APPROVE=true: enrolled devices are approved without IT");
     }
-    let entra = entra::Entra::from_env()?.map(Arc::new);
+    let download_url = entra::download_url_from_env()?;
+    let entra =
+        entra::Entra::from_env()?.map(|sign_in| Arc::new(sign_in.with_download_url(download_url)));
     if let Some(entra) = &entra {
         eprintln!("{}", entra.describe());
     }

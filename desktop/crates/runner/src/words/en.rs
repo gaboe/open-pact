@@ -174,7 +174,7 @@ pub const WORDS: Words = Words {
             )
         },
         reopens_with_invitation: "The app opens again with your invitation.",
-        invitation_instruction: "Paste the invitation line that IT sent you. It starts with opi1: and works once.",
+        invitation_instruction: "Open the join link that IT sent you in your browser and sign in. The page opens open-pact with your invitation.",
     },
     failing: FailingWords {
         label: "Failing controls",
@@ -714,6 +714,7 @@ pub const WORDS: Words = Words {
         install_runs: "copies the helper program, then runs",
         join_title: "Join your company",
         invitation_label: "Invitation",
+        invitation_disclosure: "I have an invitation line",
         continue_button: "Continue",
         and_more: |count: usize| format!("and {count} more"),
         show_all: "Show all",
