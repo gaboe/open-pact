@@ -1955,7 +1955,9 @@ mod tests {
 
     #[test]
     fn czech_wording_differs_from_english_where_the_words_differ() {
-        let pairs = [
+        // A const table, as in every_czech_static_text_differs_from_its_english_text: its pairs
+        // are read at compile time, so no pair takes stack in the test thread.
+        const PAIRS: &[(&str, &str)] = &[
             (EN.menu.check_updates, CS.menu.check_updates),
             (EN.menu.window, CS.menu.window),
             (EN.menu.minimize, CS.menu.minimize),
@@ -2041,7 +2043,7 @@ mod tests {
                 CS.update.app_update_brings_cli,
             ),
         ];
-        for (english, czech) in pairs {
+        for (english, czech) in PAIRS {
             assert_ne!(english, czech);
         }
     }
