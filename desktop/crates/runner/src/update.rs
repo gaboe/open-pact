@@ -1221,7 +1221,7 @@ impl ProcessId {
         format!("{}-{}", self.pid, self.start)
     }
 
-    pub(crate) fn parse(tag: &str) -> Option<Self> {
+    fn parse(tag: &str) -> Option<Self> {
         let (pid, start) = tag.split_once('-')?;
         Some(Self {
             pid: pid.parse().ok()?,

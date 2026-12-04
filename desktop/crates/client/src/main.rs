@@ -3798,6 +3798,13 @@ fn main() {
         "Register the restart after an upgrade",
         runner::restart::at_start(runner::restart::register_application_restart),
     );
+    // A second process that was given a link hands it to this window with a message; the link goes
+    // into the same queue as a link of the command line.
+    #[cfg(windows)]
+    engine.log.record(
+        "Receive links of a second start",
+        runner::single_window::receive_links(runner::update::App::Client, queue.clone()),
+    );
     for argument in std::env::args().skip(1) {
         if argument.to_ascii_lowercase().starts_with("open-pact:") {
             queue.push(argument);
@@ -3817,7 +3824,6 @@ fn main() {
         _ => client::installed_path().unwrap_or_else(|_| bundled.clone()),
     };
     let old_copy = client::old_zip_copy_here(kind);
-    let pending_links = queue.clone();
     let open_urls = move |urls: Vec<String>| {
         for url in urls {
             queue.push(url);
@@ -3883,11 +3889,6 @@ fn main() {
                     |view: &mut AppView| &mut view.update,
                     |view: &AppView| view.busy,
                     |view: &mut AppView, failure: UpdateState| view.note_update_failure(failure),
-                );
-                runner::desktop::watch_pending_links(
-                    cx,
-                    runner::update::App::Client,
-                    pending_links,
                 );
                 handle_check_for_updates(
                     cx,

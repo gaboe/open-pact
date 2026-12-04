@@ -487,31 +487,6 @@ pub fn watch_updates<V: 'static>(
     .detach();
 }
 
-/// How often the open window looks for a join link that a second process left in the data folder.
-pub const LINK_POLL: Duration = Duration::from_secs(1);
-
-/// Passes the join links that a second process of `app` left for this window into `queue`, once a
-/// second. Without a data folder (off Windows) nothing runs.
-pub fn watch_pending_links<V: 'static>(
-    cx: &mut Context<V>,
-    app: crate::update::App,
-    queue: crate::link::LinkQueue,
-) {
-    let Some(folder) = crate::update::outcome_dir() else {
-        return;
-    };
-    cx.spawn(async move |this, cx| {
-        loop {
-            cx.background_executor().timer(LINK_POLL).await;
-            if this.update(cx, |_, _| ()).is_err() {
-                break;
-            }
-            crate::single_window::pass_pending_links(&folder, app, &queue);
-        }
-    })
-    .detach();
-}
-
 /// How often a running app looks for the outcome file of an update script.
 pub const OUTCOME_POLL: Duration = Duration::from_secs(30);
 

@@ -3,19 +3,21 @@
 //! path of the exe, so the exe of another install (a Scoop copy beside an MSI copy) is another app
 //! and opens its own window. A process that finds the mutex already there brings the window of the
 //! first one to the front and ends with the exit code 0, before it opens a window or reads any
-//! outcome file. A second process that was given a join link leaves it in the data folder first, in
-//! a file of its own; the open window takes every such file from there (see `take_pending_links`).
-//! The name of that file holds the Windows session and its logon too, because the mutex is per
-//! session and the data folder is not: a link is left for the window of the session of the process
-//! that was given it. It holds a link number as well, given while the writer holds a short mutex, so
-//! the window delivers the links in the order they were left.
+//! outcome file.
+//!
+//! A second process that was given a join link hands it to the open window with a message, never
+//! through a file. The open window owns a hidden window of its own class (`open-pact-<app>-<install>-links`).
+//! The second process finds it with `FindWindowW`, which sees only the windows of its own desktop,
+//! so a link never reaches another session. It sends the link with `WM_COPYDATA`
+//! (`SendMessageTimeoutW`). The send is synchronous: the window has taken the link, or refused it,
+//! when the call returns, so a link arrives once, and links arrive in the order they were sent.
 //! Two windows of one app are the premise of most races between the readers of the update outcome
 //! and of the restart: with one window no second reader exists.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-use crate::link::{LinkQueue, PENDING_MAX, SCHEME};
-use crate::update::{App, ProcessId};
+use crate::link::SCHEME;
+use crate::update::App;
 
 /// What a starting process does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -76,10 +78,12 @@ pub fn mutex_name(app: App, key: &str) -> String {
 }
 
 /// Claims the window of `app` for this process. When another process of this session holds it for
-/// this exe, the window with `title` comes to the front, and this process ends with the exit code
-/// 0. A window that does not show up in a few seconds (the first process is still starting, or is
-/// gone) is no reason to end: this process opens its own, with its own link. Off Windows nothing is
-/// claimed.
+/// this exe, the window with `title` comes to the front, the join links of the command line go to
+/// it (see the module text), and this process ends with the exit code 0. A window that does not
+/// show up in a few seconds (the first process is still starting, or is gone) is no reason to end:
+/// this process opens its own, with its own link. A link that could not be handed over is shown in
+/// a message box, never written to a file. Off Windows nothing is claimed: macOS hands a link to the
+/// running app itself (see `Application::on_open_urls`), and Linux is not supported.
 pub fn claim_or_exit(app: App, title: &str) {
     #[cfg(windows)]
     {
@@ -90,6 +94,9 @@ pub fn claim_or_exit(app: App, title: &str) {
         let exe = std::env::current_exe().unwrap_or_default();
         let key = install_key(&exe);
         if decide(windows::claim(&mutex_name(app, &key))) != Start::HandOver {
+            if let Some(folder) = crate::update::outcome_dir() {
+                remove_legacy_link_files(&folder);
+            }
             return;
         }
         let identity = exe_identity(&exe);
@@ -103,22 +110,21 @@ pub fn claim_or_exit(app: App, title: &str) {
             return;
         }
         let links = link_arguments();
-        let key = link_key(&key, session());
-        // The number of the link and its rename to the pending name are one step: a second process
-        // that is slower between the two never publishes after one that started later.
-        let handed = windows::with_links_lock(&links_mutex_name(app, &key), || {
-            hand_over(
-                crate::update::outcome_dir().as_deref(),
-                app,
-                &key,
-                &crate::update::ProcessId::this().tag(),
+        if !links.is_empty() {
+            let class = link_window_class(app, &key);
+            let failed = hand_links(
                 &links,
-            )
-        });
-        if let Err(error) = handed {
-            let text = write_failure_text(&links, &error);
-            eprintln!("{text}");
-            windows::message(title, &text);
+                || windows::find_link_window(&class),
+                |window, payload| windows::send_link(*window, payload),
+                || windows::owner_state(&identity),
+                || started.elapsed(),
+                || std::thread::sleep(std::time::Duration::from_millis(100)),
+            );
+            if !failed.is_empty() {
+                let text = not_handed_text(&failed);
+                eprintln!("{text}");
+                windows::message(title, &text);
+            }
         }
         std::process::exit(0);
     }
@@ -126,6 +132,25 @@ pub fn claim_or_exit(app: App, title: &str) {
     {
         let _ = (app, title);
     }
+}
+
+/// Opens the hidden window that takes the join links of second processes into `queue`, where a link
+/// given at start goes too, so both start the same flow. The window lives on a thread of its own
+/// until the process ends. Call it once, in the process that holds the window of `app`.
+#[cfg(windows)]
+pub fn receive_links(app: App, queue: crate::link::LinkQueue) -> Result<String, String> {
+    let key = install_key(&std::env::current_exe().unwrap_or_default());
+    let class = link_window_class(app, &key);
+    windows::open_link_window(
+        &class,
+        Box::new(move |link| {
+            queue.push(link);
+            true
+        }),
+    )?;
+    Ok(format!(
+        "A second start hands its link to this window ({class})"
+    ))
 }
 
 /// What a look at the mutex of the Scoop update said.
@@ -204,20 +229,6 @@ fn wait_for_window(
     }
 }
 
-/// What a second process says when it could not leave a link for the open window: the link is in
-/// the text, so the owner can open it again.
-#[cfg_attr(not(windows), allow(dead_code))]
-pub fn write_failure_text(links: &[String], error: &std::io::Error) -> String {
-    let mut text = format!(
-        "open-pact is open already, and the invitation link could not be handed to it ({error}). Open the link again, or paste it into the open window:"
-    );
-    for link in links {
-        text.push('\n');
-        text.push_str(link);
-    }
-    text
-}
-
 /// The join links given on the command line: the same arguments the client reads at its start.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub fn link_arguments() -> Vec<String> {
@@ -228,486 +239,159 @@ pub fn link_arguments() -> Vec<String> {
         .collect()
 }
 
-/// The Windows session of a process and the moment its user logged on. Windows hands out a session
-/// number again after the session ended, so the number alone names a past logon as well as the
-/// present one; the logon time (a FILETIME) tells them apart. Off Windows both are 0.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Session {
-    pub id: u32,
-    pub logon: u64,
+/// The class name of the hidden window that the open window of `app` of the install `key` owns. It
+/// holds the same key as the mutex, so a second process finds the window of its own install only.
+pub fn link_window_class(app: App, key: &str) -> String {
+    format!("open-pact-{}-{key}-links", app.name())
 }
 
-/// The key of the pending files of one window: the install and the Windows session with its logon.
-/// The mutex is `Local\\`, so each session has its own window of an install; the pending files lie in
-/// the data folder of the account, which two sessions of one account share (a remote session beside
-/// the console), and which outlives a session. With the session and the logon in the name, a link
-/// never reaches the window of another session, nor of a later logon that got the same session
-/// number, and a window never waits for a link that was left for another one. Both numbers are
-/// followed by a dot in the file name, so `-s1-l5.` and `-s1-l50.` never match each other.
-pub fn link_key(install: &str, session: Session) -> String {
-    format!("{install}-s{}-l{}", session.id, session.logon)
-}
+/// `dwData` of the `WM_COPYDATA` message that carries one join link (the bytes "oplk"). A message
+/// with another value is not a link.
+pub const LINK_MESSAGE: usize = 0x6f70_6c6b;
 
-/// The Windows session of this process. Off Windows there is one.
-pub fn session() -> Session {
-    static SESSION: std::sync::OnceLock<Session> = std::sync::OnceLock::new();
-    *SESSION.get_or_init(|| {
-        #[cfg(windows)]
-        {
-            windows::session()
-        }
-        #[cfg(not(windows))]
-        {
-            Session { id: 0, logon: 0 }
-        }
-    })
-}
+/// The most bytes of one payload that the window reads. A link longer than the limit of the link
+/// reader (`link::invitation`) is still taken, so the window can say "The link is too long."; a
+/// payload longer than this is not a link.
+pub const PAYLOAD_MAX: usize = 64 * 1024;
 
-/// The logon time in a `WTSINFOW` that `WTSQuerySessionInformationW` gave for `WTSSessionInfo`: the
-/// fourth time after `State`, `SessionId`, six counters, `WinStationName[32]`, `Domain[17]` and
-/// `UserName[21]` (all UTF-16), which is offset 200. A time of 0 is no time.
-#[cfg_attr(not(windows), allow(dead_code))]
-fn logon_time_of(info: &[u8]) -> Option<u64> {
-    const LOGON_TIME: usize = 200;
-    let bytes = info.get(LOGON_TIME..LOGON_TIME + 8)?;
-    let time = i64::from_le_bytes(bytes.try_into().ok()?);
-    u64::try_from(time).ok().filter(|time| *time != 0)
-}
-
-/// The start of the name of every file that holds join links for the window of `app` for the
-/// key `key` (see `link_key`).
-fn pending_prefix(app: App, key: &str) -> String {
-    format!("pending-link-{}-{key}.", app.name())
-}
-
-/// The name of the mutex that a second process holds while it publishes a link (see `leave_links`).
-/// It is `Local\\` and holds the key, so it is per session and per window.
-#[cfg_attr(not(windows), allow(dead_code))]
-pub fn links_mutex_name(app: App, key: &str) -> String {
-    format!("Local\\open-pact-{}-links-{key}", app.name())
-}
-
-/// The file in `folder` that one second process (`unique`: its number and its start time) leaves
-/// as the link number `seq`. Each process has its own file, so two links never replace each other.
-pub fn pending_link_file(folder: &Path, app: App, key: &str, seq: u64, unique: &str) -> PathBuf {
-    folder.join(format!("{}{seq}.{unique}.txt", pending_prefix(app, key)))
-}
-
-/// The file that holds the last link number of one window. It is read and written only while the
-/// writer holds the mutex of `links_mutex_name`; it ends in `.seq`, so no look reads it as a link.
-fn counter_file(folder: &Path, prefix: &str) -> PathBuf {
-    folder.join(format!("{prefix}seq"))
-}
-
-/// The next link number of the window with `prefix`: above the counter and above every number a
-/// file in the folder holds, so a lost or torn counter file never makes a number go back. The number
-/// is written to the counter before the link file exists, so a crash leaves a gap, not a repeat.
-fn reserve_sequence(folder: &Path, prefix: &str) -> std::io::Result<u64> {
-    let counted = std::fs::read_to_string(counter_file(folder, prefix))
-        .ok()
-        .and_then(|text| text.trim().parse::<u64>().ok())
-        .unwrap_or(0);
-    let listed = std::fs::read_dir(folder)?
-        .flatten()
-        .filter_map(
-            |entry| match classify(prefix, &entry.file_name().to_string_lossy()) {
-                Some(Found::Pending(pending)) => Some(pending.seq),
-                Some(Found::Taking(Some(claimed))) => Some(claimed.pending.seq),
-                _ => None,
-            },
-        )
-        .max()
-        .unwrap_or(0);
-    let next = counted.max(listed).saturating_add(1);
-    std::fs::write(counter_file(folder, prefix), next.to_string())?;
-    Ok(next)
-}
-
-/// Leaves `links` for the open window of `app` in `folder`, one per line, in the file of `unique`.
-/// Nothing is written when no usable link is given. The file name holds a number that counts the
-/// links of the window in the order they are left, and the window reads in that order: neither the
-/// time of the write nor the name of the process says which link came first. The caller holds the
-/// mutex `links_mutex_name` from here to the end of this call, so the number and the rename that
-/// makes the file visible happen as one step. The text goes to a temp file that is renamed to the
-/// pending file, so the window reads either no file or all of it.
-#[cfg_attr(not(windows), allow(dead_code))]
-pub fn leave_links(
-    folder: &Path,
-    app: App,
-    key: &str,
-    unique: &str,
-    links: &[String],
-) -> std::io::Result<()> {
-    let text: String = links
-        .iter()
-        .filter(|link| !link.trim().is_empty() && !link.contains(['\n', '\r']))
-        .map(|link| format!("{link}\n"))
-        .collect();
-    if text.is_empty() {
-        return Ok(());
-    }
-    std::fs::create_dir_all(folder)?;
-    let seq = reserve_sequence(folder, &pending_prefix(app, key))?;
-    let target = pending_link_file(folder, app, key, seq, unique);
-    let temp = target.with_extension("tmp");
-    std::fs::write(&temp, text)?;
-    let renamed = std::fs::rename(&temp, &target);
-    if renamed.is_err() {
-        let _ = std::fs::remove_file(&temp);
-    }
-    renamed
-}
-
-/// The file name that a reader gives a pending file while it reads it: the pending name, the reader,
-/// a count and the second (Unix time) it claimed the file. It ends in `.taking`, not `.txt`, so no look
-/// reads it as a pending file; a reader that ended in between leaves a file that the next look takes
-/// again. The time is in the name because a rename does not change the time of the write.
-fn claimed_name(name: &str, reader: ProcessId, serial: u64, claimed_at: u64) -> String {
-    format!("{name}.{}.{serial}.{claimed_at}.taking", reader.tag())
-}
-
-/// What a reader that delivered a file leaves when it could not delete it: a name that no look reads
-/// as a link, and that every look deletes.
-fn done_name(original: &str) -> String {
-    format!("{original}.done")
-}
-
-/// Leaves `links` for the open window like `leave_links`. Without a data folder (LOCALAPPDATA is not
-/// set) nothing can be left: that is an error when there are links to hand on.
-#[cfg_attr(not(windows), allow(dead_code))]
-fn hand_over(
-    folder: Option<&Path>,
-    app: App,
-    key: &str,
-    unique: &str,
-    links: &[String],
-) -> std::io::Result<()> {
-    match folder {
-        Some(folder) => leave_links(folder, app, key, unique, links),
-        None if links.is_empty() => Ok(()),
-        None => Err(std::io::Error::new(
-            std::io::ErrorKind::NotFound,
-            "the data folder (LOCALAPPDATA) is not set",
-        )),
-    }
-}
-
-/// How long a file that a reader renamed to its own name (`.taking`) may lie before it is deleted
-/// instead of taken again, counted from the moment it was claimed: a link that a window could not
-/// take for this long is no longer wanted. A file that this very process claimed is never deleted.
-const TAKING_KEPT: std::time::Duration = std::time::Duration::from_secs(60 * 60);
-
-/// How long a file of the format of the older versions (no session in the name) may lie before a
-/// look deletes it. A window of an older version, which may still run in another session, takes its
-/// files within seconds.
-const LEGACY_KEPT: std::time::Duration = std::time::Duration::from_secs(5 * 60);
-
-/// The name of a pending file after the prefix: `<seq>.<unique>.txt`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct PendingName {
-    seq: u64,
-    unique: String,
-}
-
-/// A file that a reader renamed: `<pending name>.<reader>.<count>.<claimed at>.taking`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct Claimed {
-    reader: ProcessId,
-    /// The second (Unix time) the reader claimed it.
-    claimed_at: u64,
-    /// The pending name the file had.
-    original: String,
-    pending: PendingName,
-}
-
-/// What a file in the data folder is, by its name, for the window of one app, install and session.
-#[derive(Debug, PartialEq, Eq)]
-enum Found {
-    /// `<prefix><seq>.<pid>-<start>.txt`: links that a second process left.
-    Pending(PendingName),
-    /// A file that a reader renamed to read it. `None` is a name that fits no reader.
-    Taking(Option<Claimed>),
-    /// `<pending name>.done`: a file that was delivered and could not be deleted.
-    Done,
-}
-
-fn parse_pending(prefix: &str, name: &str) -> Option<PendingName> {
-    let (seq, unique) = name
-        .strip_prefix(prefix)?
-        .strip_suffix(".txt")?
-        .split_once('.')?;
-    (!unique.is_empty()).then_some(())?;
-    Some(PendingName {
-        seq: seq.parse().ok()?,
-        unique: unique.to_owned(),
-    })
-}
-
-fn classify(prefix: &str, name: &str) -> Option<Found> {
-    if !name.starts_with(prefix) {
+/// The link in a `WM_COPYDATA` payload, or `None` when the window refuses it. The payload is UTF-8
+/// text without a terminator, of 1 to `PAYLOAD_MAX` bytes, with no control character, and it
+/// starts with the scheme `open-pact:` (any case). What else is wrong with a link, the window of
+/// the app says in its own error line, as it does for a link from the system.
+pub fn accept_payload(message: usize, bytes: &[u8]) -> Option<String> {
+    if message != LINK_MESSAGE || bytes.is_empty() || bytes.len() > PAYLOAD_MAX {
         return None;
     }
-    if let Some(claimed) = name.strip_suffix(".taking") {
-        let parsed = (|| {
-            let (rest, claimed_at) = claimed.rsplit_once('.')?;
-            let claimed_at = claimed_at.parse::<u64>().ok()?;
-            let (rest, serial) = rest.rsplit_once('.')?;
-            serial.parse::<u64>().ok()?;
-            let (original, reader) = rest.rsplit_once('.')?;
-            Some(Claimed {
-                reader: ProcessId::parse(reader)?,
-                claimed_at,
-                original: original.to_owned(),
-                pending: parse_pending(prefix, original)?,
-            })
-        })();
-        return Some(Found::Taking(parsed));
+    let text = std::str::from_utf8(bytes).ok()?;
+    if text.chars().any(char::is_control) {
+        return None;
     }
-    if name.ends_with(".done") {
-        return Some(Found::Done);
+    let (scheme, _) = text.split_once(':')?;
+    scheme.eq_ignore_ascii_case(SCHEME).then(|| text.to_owned())
+}
+
+/// What the window said to one link, or what the send call said when the window said nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Delivery {
+    /// The window took the link (it returned 1).
+    Accepted,
+    /// The window refused the link, or Windows refused the message (a window of a higher integrity).
+    Rejected,
+    /// The call timed out, or the window hangs. The window may still take the message later, so
+    /// the sender never sends it again.
+    TimedOut,
+    /// The window is gone: it took nothing, so the sender looks for it again.
+    WindowGone,
+}
+
+/// Why a link did not reach the window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NotHanded {
+    /// No window of the install showed up while the sender waited.
+    NotFound,
+    /// The window or Windows refused the link.
+    Rejected,
+    /// The window did not answer in time.
+    TimedOut,
+}
+
+impl NotHanded {
+    fn why(self) -> &'static str {
+        match self {
+            NotHanded::NotFound => "the open window did not answer to links",
+            NotHanded::Rejected => "the open window refused it",
+            NotHanded::TimedOut => "the open window did not answer in time",
+        }
     }
-    parse_pending(prefix, name).map(Found::Pending)
 }
 
-fn unix_secs(time: std::time::SystemTime) -> u64 {
-    time.duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |since| since.as_secs())
-}
-
-/// Whether `written` is further back than `kept` from `now`. A file with no time is not old.
-fn is_older(
-    written: Option<std::time::SystemTime>,
-    now: std::time::SystemTime,
-    kept: std::time::Duration,
-) -> bool {
-    written
-        .and_then(|written| now.duration_since(written).ok())
-        .is_some_and(|age| age > kept)
-}
-
-/// Whether a file that fits no pending name of this window is a leftover that a look deletes: a file
-/// of the format of the older versions (`pending-link-<app>-<install>.…`, no session in the name,
-/// so it cannot go to the right window), a file of an earlier logon that had the same session
-/// number as this one, and a temp file that a writer left. A look delivers none of them.
-fn is_left_over(
-    app: App,
-    key: &str,
-    name: &str,
-    written: Option<std::time::SystemTime>,
-    now: std::time::SystemTime,
-) -> bool {
-    let Some((install, session)) = key.split_once("-s") else {
-        return false;
-    };
-    let prefix = pending_prefix(app, key);
-    if name.starts_with(&prefix) {
-        return name.ends_with(".tmp") && is_older(written, now, TAKING_KEPT);
+/// Sends `links` to the window in the order they are given, one message each, and returns the links
+/// that did not arrive, each with its reason. `find` looks for the window and `send` sends one
+/// payload to it; both are given, so a test needs no window. A link is sent only after the one
+/// before it was answered, so the order is kept. When no window is found, or it is gone, `find`
+/// is asked again while `keep_waiting` allows (the first process is still starting). A refusal is
+/// final for that link. A timeout is final for it and for every link after it, and no message is
+/// sent again, because the window may still take the first one: a link is never taken twice.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn hand_links<W>(
+    links: &[String],
+    mut find: impl FnMut() -> Option<W>,
+    mut send: impl FnMut(&W, &[u8]) -> Delivery,
+    mut owner: impl FnMut() -> Owner,
+    mut elapsed: impl FnMut() -> std::time::Duration,
+    mut pause: impl FnMut(),
+) -> Vec<(String, NotHanded)> {
+    let mut failed = Vec::new();
+    let mut timed_out = false;
+    for link in links {
+        if timed_out {
+            failed.push((link.clone(), NotHanded::TimedOut));
+            continue;
+        }
+        let result = loop {
+            if let Some(window) = find() {
+                match send(&window, link.as_bytes()) {
+                    Delivery::Accepted => break None,
+                    Delivery::Rejected => break Some(NotHanded::Rejected),
+                    Delivery::TimedOut => {
+                        timed_out = true;
+                        break Some(NotHanded::TimedOut);
+                    }
+                    Delivery::WindowGone => {}
+                }
+            }
+            if !keep_waiting(elapsed(), &mut owner) {
+                break Some(NotHanded::NotFound);
+            }
+            pause();
+        };
+        if let Some(why) = result {
+            failed.push((link.clone(), why));
+        }
     }
-    if name.starts_with(&format!("pending-link-{}-{install}.", app.name())) {
-        return is_older(written, now, LEGACY_KEPT);
+    failed
+}
+
+/// What a second process says when a link did not reach the open window: the link is in the text,
+/// so the owner can open it again.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn not_handed_text(failed: &[(String, NotHanded)]) -> String {
+    let mut reasons: Vec<&str> = Vec::new();
+    for (_, why) in failed {
+        if !reasons.contains(&why.why()) {
+            reasons.push(why.why());
+        }
     }
-    let earlier = session.split_once("-l").is_some_and(|(id, _)| {
-        name.starts_with(&format!("pending-link-{}-{install}-s{id}-l", app.name()))
-    });
-    earlier && is_older(written, now, TAKING_KEPT)
+    let mut text = format!(
+        "open-pact is open already, and the invitation link could not be handed to it ({}). Open the link again, or paste it into the open window:",
+        reasons.join("; ")
+    );
+    for (link, _) in failed {
+        text.push('\n');
+        text.push_str(link);
+    }
+    text
 }
 
-/// What a reader does to files: the process check, the clock, and the file operations are given, so a
-/// test needs no second process, no real time and no file that Windows refuses to read, rename or
-/// delete.
-struct Io<'a> {
-    alive: &'a dyn Fn(ProcessId) -> bool,
-    now: std::time::SystemTime,
-    read: &'a dyn Fn(&Path) -> std::io::Result<Vec<u8>>,
-    rename: &'a dyn Fn(&Path, &Path) -> std::io::Result<()>,
-    remove: &'a dyn Fn(&Path) -> std::io::Result<()>,
-}
-
-/// Takes every join link that second processes left for the window of `app` of the key `key` (see
-/// `link_key`), in the order they were left. A file is first renamed to a name of this reader (so
-/// no second look reads it too), then read, and deleted only after a read that worked. A file that
-/// cannot be read goes back to its name, and the next look tries again.
-pub fn take_pending_links(folder: &Path, app: App, key: &str) -> Vec<String> {
-    take_pending_links_up_to(folder, app, key, usize::MAX)
-}
-
-/// The names of the files this reader delivered and could not delete yet, for the life of the
-/// process. A file in it is never read again, whatever name it ends up with.
-static DELIVERED: std::sync::Mutex<std::collections::BTreeSet<PathBuf>> =
-    std::sync::Mutex::new(std::collections::BTreeSet::new());
-
-/// Like `take_pending_links`, but takes at most `room` links. A file whose links do not fit in the room
-/// that is left stays on disk, with every file after it, so the next look takes it and a full queue
-/// drops none. A file with more links than the queue holds could never fit: it is taken when the
-/// queue is empty (`room` is `PENDING_MAX`), and the queue then keeps its newest links.
-pub fn take_pending_links_up_to(folder: &Path, app: App, key: &str, room: usize) -> Vec<String> {
-    let io = Io {
-        alive: &crate::update::process_running,
-        now: std::time::SystemTime::now(),
-        read: &|path| std::fs::read(path),
-        rename: &|from, to| std::fs::rename(from, to),
-        remove: &|path| std::fs::remove_file(path),
-    };
-    let mut delivered = DELIVERED
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    take_links(folder, app, key, room, &io, &mut delivered)
-}
-
-/// A file that waits for a reader: a pending file, or a `.taking` file that a look may take again.
-struct Waiting {
-    pending: PendingName,
-    /// The pending name that the file has or had.
-    original: String,
-    path: PathBuf,
-}
-
-/// The work of `take_pending_links_up_to`.
-///
-/// Every file that waits goes into one list, ordered by its link number (the number of the process
-/// breaks a tie): a pending file, the `.taking` file of a reader that is gone, and the `.taking` file
-/// of this very process (it claimed the file and could not give it back). So a link never overtakes
-/// an older one that is still on disk. A file that cannot be claimed or read ends the look: the files
-/// after it wait for the next look, and the next look takes the failed file first.
-///
-/// A file whose links were delivered is never delivered again, also when the delete failed
-/// (`delivered` holds it): a file that cannot be deleted is renamed to `.done`, which no look reads
-/// and every look deletes.
-fn take_links(
-    folder: &Path,
-    app: App,
-    key: &str,
-    room: usize,
-    io: &Io,
-    delivered: &mut std::collections::BTreeSet<PathBuf>,
-) -> Vec<String> {
-    static TAKES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let prefix = pending_prefix(app, key);
+/// Deletes the files that the versions before the message handoff left in `folder`: every file
+/// whose name starts with `pending-link-` (a pending link, its temp, `.taking` and `.done` forms,
+/// and the `.seq` counter). It is best effort: a file that cannot be deleted stays. Returns how many
+/// files it deleted.
+pub fn remove_legacy_link_files(folder: &Path) -> usize {
     let Ok(entries) = std::fs::read_dir(folder) else {
-        return Vec::new();
+        return 0;
     };
-    let me = ProcessId::this();
-    let now = unix_secs(io.now);
-    let mut waiting: Vec<Waiting> = Vec::new();
-    for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        let path = entry.path();
-        let written = entry.metadata().and_then(|data| data.modified()).ok();
-        let is_file = entry.file_type().is_ok_and(|kind| kind.is_file());
-        let (pending, original) = match classify(&prefix, &name) {
-            Some(Found::Pending(pending)) if is_file => (pending, name),
-            Some(Found::Taking(Some(claimed))) if is_file => {
-                if claimed.reader != me {
-                    if (io.alive)(claimed.reader) {
-                        continue;
-                    }
-                    if now.saturating_sub(claimed.claimed_at) > TAKING_KEPT.as_secs() {
-                        let _ = (io.remove)(&path);
-                        continue;
-                    }
-                }
-                (claimed.pending, claimed.original)
-            }
-            Some(Found::Taking(None)) => {
-                if is_older(written, io.now, TAKING_KEPT) {
-                    let _ = (io.remove)(&path);
-                }
-                continue;
-            }
-            Some(Found::Done) => {
-                let _ = (io.remove)(&path);
-                continue;
-            }
-            None if is_left_over(app, key, &name, written, io.now) => {
-                let _ = (io.remove)(&path);
-                continue;
-            }
-            _ => continue,
-        };
-        let original_path = folder.join(&original);
-        if delivered.contains(&original_path) {
-            if dispose(io, folder, &original, &path) {
-                delivered.remove(&original_path);
-            }
-            continue;
-        }
-        waiting.push(Waiting {
-            pending,
-            original,
-            path,
-        });
-    }
-    waiting.sort_by(|a, b| {
-        (a.pending.seq, &a.pending.unique, &a.original).cmp(&(
-            b.pending.seq,
-            &b.pending.unique,
-            &b.original,
-        ))
-    });
-    let mut links = Vec::new();
-    for file in waiting {
-        if links.len() >= room {
-            break;
-        }
-        let original_path = folder.join(&file.original);
-        let claimed = folder.join(claimed_name(
-            &file.original,
-            me,
-            TAKES.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
-            now,
-        ));
-        if (io.rename)(&file.path, &claimed).is_err() {
-            if file.path.exists() {
-                // The file is there and cannot be claimed now: a later file must not pass it.
-                break;
-            }
-            // Gone: another reader took it.
-            continue;
-        }
-        let Ok(bytes) = (io.read)(&claimed) else {
-            let _ = (io.rename)(&claimed, &original_path);
-            break;
-        };
-        // Bytes that are no text are a file that was read: a line that is no link is dropped by the
-        // queue, and the file does not block the ones after it.
-        let text = String::from_utf8_lossy(&bytes);
-        let lines: Vec<String> = text
-            .lines()
-            .filter(|line| !line.trim().is_empty())
-            .map(str::to_owned)
-            .collect();
-        let oversized = lines.len() > PENDING_MAX && room == PENDING_MAX;
-        if lines.len() > room - links.len() && !oversized {
-            let _ = (io.rename)(&claimed, &original_path);
-            break;
-        }
-        delivered.insert(original_path.clone());
-        links.extend(lines);
-        if dispose(io, folder, &file.original, &claimed) {
-            delivered.remove(&original_path);
-        }
-    }
-    links
-}
-
-/// Gets a delivered file out of the way: deletes it, or renames it to `.done` when it cannot be
-/// deleted (a program that reads it without sharing the delete). False when neither worked.
-fn dispose(io: &Io, folder: &Path, original: &str, path: &Path) -> bool {
-    (io.remove)(path).is_ok() || (io.rename)(path, &folder.join(done_name(original))).is_ok()
-}
-
-/// One look of the open window: the links that second processes left go into `queue`, where a link
-/// given at start goes too, so both start the same flow.
-pub fn pass_pending_links(folder: &Path, app: App, queue: &LinkQueue) {
-    let install = install_key(&std::env::current_exe().unwrap_or_default());
-    pass_pending_links_of(folder, app, &link_key(&install, session()), queue);
-}
-
-/// Takes only as many links as the queue has free slots, so none is pushed out of it.
-fn pass_pending_links_of(folder: &Path, app: App, key: &str, queue: &LinkQueue) {
-    for link in take_pending_links_up_to(folder, app, key, queue.free_slots()) {
-        queue.push(link);
-    }
+    entries
+        .flatten()
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("pending-link-")
+                && entry.file_type().is_ok_and(|kind| kind.is_file())
+        })
+        .filter(|entry| std::fs::remove_file(entry.path()).is_ok())
+        .count()
 }
 
 #[cfg(windows)]
@@ -724,10 +408,6 @@ mod windows {
     unsafe extern "system" {
         fn CreateMutexW(attributes: *const u8, initial_owner: i32, name: *const u16) -> isize;
         fn GetLastError() -> u32;
-        fn GetCurrentProcessId() -> u32;
-        fn ProcessIdToSessionId(pid: u32, session: *mut u32) -> i32;
-        fn WaitForSingleObject(handle: isize, milliseconds: u32) -> u32;
-        fn ReleaseMutex(handle: isize) -> i32;
         fn OpenMutexW(access: u32, inherit: i32, name: *const u16) -> isize;
         fn K32EnumProcesses(pids: *mut u32, size: u32, needed: *mut u32) -> i32;
         fn OpenProcess(access: u32, inherit: i32, pid: u32) -> isize;
@@ -738,17 +418,6 @@ mod windows {
             name: *mut u16,
             size: *mut u32,
         ) -> i32;
-    }
-    #[link(name = "wtsapi32")]
-    unsafe extern "system" {
-        fn WTSQuerySessionInformationW(
-            server: isize,
-            session: u32,
-            class: i32,
-            buffer: *mut *mut u8,
-            bytes: *mut u32,
-        ) -> i32;
-        fn WTSFreeMemory(memory: *mut u8);
     }
     #[link(name = "user32")]
     unsafe extern "system" {
@@ -770,74 +439,6 @@ mod windows {
             .encode_wide()
             .chain(std::iter::once(0))
             .collect()
-    }
-
-    /// The session of this process and the time of its logon (0 for what Windows does not say).
-    pub fn session() -> super::Session {
-        let id = session_id();
-        super::Session {
-            id,
-            logon: logon_time(id).unwrap_or(0),
-        }
-    }
-
-    /// The logon time of the session `id`, from the session information of Windows.
-    fn logon_time(id: u32) -> Option<u64> {
-        // `WTSSessionInfo` of `WTS_INFO_CLASS`; the server handle 0 is this computer.
-        const WTS_SESSION_INFO: i32 = 24;
-        let mut buffer: *mut u8 = std::ptr::null_mut();
-        let mut bytes = 0u32;
-        // SAFETY: Windows sets `buffer` to `bytes` bytes that it owns until `WTSFreeMemory`; the
-        // bytes are copied before that and never used after.
-        unsafe {
-            if WTSQuerySessionInformationW(0, id, WTS_SESSION_INFO, &mut buffer, &mut bytes) == 0
-                || buffer.is_null()
-            {
-                return None;
-            }
-            let info = std::slice::from_raw_parts(buffer, bytes as usize).to_vec();
-            WTSFreeMemory(buffer);
-            super::logon_time_of(&info)
-        }
-    }
-
-    /// Runs `work` while this process holds the mutex `name`. A mutex that cannot be made or taken
-    /// within 10 seconds does not stop the work: a link is better left out of order than lost.
-    pub fn with_links_lock<T>(name: &str, work: impl FnOnce() -> T) -> T {
-        const WAIT_OBJECT_0: u32 = 0;
-        const WAIT_ABANDONED: u32 = 0x80;
-        const LOCK_WAIT_MS: u32 = 10_000;
-        let name = wide(name);
-        // SAFETY: `name` ends with a zero; the handle is closed once, and the mutex is released only
-        // after this thread took it.
-        unsafe {
-            let handle = CreateMutexW(std::ptr::null::<u8>(), 0, name.as_ptr());
-            if handle == 0 {
-                return work();
-            }
-            let taken = matches!(
-                WaitForSingleObject(handle, LOCK_WAIT_MS),
-                WAIT_OBJECT_0 | WAIT_ABANDONED
-            );
-            let result = work();
-            if taken {
-                ReleaseMutex(handle);
-            }
-            CloseHandle(handle);
-            result
-        }
-    }
-
-    /// The session of this process (0 when Windows does not say).
-    fn session_id() -> u32 {
-        let mut session = 0u32;
-        // SAFETY: `session` is a valid place for one number.
-        unsafe {
-            if ProcessIdToSessionId(GetCurrentProcessId(), &mut session) == 0 {
-                return 0;
-            }
-        }
-        session
     }
 
     /// Whether the mutex `name` exists. It is only opened, so this process never creates it.
@@ -981,6 +582,284 @@ mod windows {
         }
     }
 
+    const WM_COPYDATA: u32 = 0x004a;
+    const WM_DESTROY: u32 = 0x0002;
+    const WM_NCDESTROY: u32 = 0x0082;
+    const WS_POPUP: u32 = 0x8000_0000;
+    const WS_EX_TOOLWINDOW: u32 = 0x0000_0080;
+    const GWLP_USERDATA: i32 = -21;
+    const SMTO_BLOCK: u32 = 0x1;
+    const SMTO_ABORTIFHUNG: u32 = 0x2;
+    const MSGFLT_ALLOW: u32 = 1;
+    const ERROR_INVALID_WINDOW_HANDLE: u32 = 1400;
+    const ERROR_CLASS_ALREADY_EXISTS: u32 = 1410;
+    const ERROR_TIMEOUT: u32 = 1460;
+    /// How long a send waits for the window to answer one link.
+    const SEND_TIMEOUT_MS: u32 = 10_000;
+
+    type WindowProc = unsafe extern "system" fn(isize, u32, usize, isize) -> isize;
+
+    #[repr(C)]
+    struct WindowClass {
+        style: u32,
+        window_proc: WindowProc,
+        class_extra: i32,
+        window_extra: i32,
+        instance: isize,
+        icon: isize,
+        cursor: isize,
+        background: isize,
+        menu_name: *const u16,
+        class_name: *const u16,
+    }
+
+    #[repr(C)]
+    struct Point {
+        x: i32,
+        y: i32,
+    }
+
+    #[repr(C)]
+    struct Message {
+        window: isize,
+        message: u32,
+        wparam: usize,
+        lparam: isize,
+        time: u32,
+        point: Point,
+    }
+
+    /// `COPYDATASTRUCT`.
+    #[repr(C)]
+    struct CopyData {
+        message: usize,
+        size: u32,
+        data: *const u8,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetModuleHandleW(name: *const u16) -> isize;
+        fn SetLastError(code: u32);
+    }
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn RegisterClassW(class: *const WindowClass) -> u16;
+        fn CreateWindowExW(
+            ex_style: u32,
+            class: *const u16,
+            title: *const u16,
+            style: u32,
+            x: i32,
+            y: i32,
+            width: i32,
+            height: i32,
+            parent: isize,
+            menu: isize,
+            instance: isize,
+            param: *const u8,
+        ) -> isize;
+        fn DefWindowProcW(window: isize, message: u32, wparam: usize, lparam: isize) -> isize;
+        fn GetMessageW(message: *mut Message, window: isize, min: u32, max: u32) -> i32;
+        fn DispatchMessageW(message: *const Message) -> isize;
+        fn PostQuitMessage(code: i32);
+        fn FindWindowW(class: *const u16, title: *const u16) -> isize;
+        fn SetWindowLongPtrW(window: isize, index: i32, value: isize) -> isize;
+        fn GetWindowLongPtrW(window: isize, index: i32) -> isize;
+        fn ChangeWindowMessageFilterEx(
+            window: isize,
+            message: u32,
+            action: u32,
+            change: *mut u8,
+        ) -> i32;
+        fn SendMessageTimeoutW(
+            window: isize,
+            message: u32,
+            wparam: usize,
+            lparam: isize,
+            flags: u32,
+            timeout: u32,
+            result: *mut usize,
+        ) -> isize;
+    }
+
+    /// What the hidden window does with a link that passed `accept_payload`: true when it took it.
+    pub type LinkSink = Box<dyn Fn(String) -> bool + Send>;
+
+    /// The window procedure of the hidden window. Only `WM_COPYDATA` does work: it returns 1 when the
+    /// sink took the link, and 0 for a payload that is not a link. The sink sits behind the user
+    /// data of the window and is freed with it.
+    unsafe extern "system" fn link_proc(
+        window: isize,
+        message: u32,
+        wparam: usize,
+        lparam: isize,
+    ) -> isize {
+        match message {
+            WM_COPYDATA => {
+                // SAFETY: Windows passes a `COPYDATASTRUCT` in `lparam` of `WM_COPYDATA`, valid
+                // while this call runs; the user data is the sink that `open_link_window` stored.
+                unsafe {
+                    let sink = GetWindowLongPtrW(window, GWLP_USERDATA) as *const LinkSink;
+                    if sink.is_null() || lparam == 0 {
+                        return 0;
+                    }
+                    let data = &*(lparam as *const CopyData);
+                    if data.data.is_null() || data.size as usize > super::PAYLOAD_MAX {
+                        return 0;
+                    }
+                    let bytes = std::slice::from_raw_parts(data.data, data.size as usize);
+                    match super::accept_payload(data.message, bytes) {
+                        Some(link) => isize::from((*sink)(link)),
+                        None => 0,
+                    }
+                }
+            }
+            WM_DESTROY => {
+                // SAFETY: ends the message loop of the thread that owns the window.
+                unsafe { PostQuitMessage(0) };
+                0
+            }
+            WM_NCDESTROY => {
+                // SAFETY: the user data is the box that `open_link_window` leaked, freed once.
+                unsafe {
+                    let sink = SetWindowLongPtrW(window, GWLP_USERDATA, 0) as *mut LinkSink;
+                    if !sink.is_null() {
+                        drop(Box::from_raw(sink));
+                    }
+                    DefWindowProcW(window, message, wparam, lparam)
+                }
+            }
+            // SAFETY: the default procedure takes the arguments as Windows gave them.
+            _ => unsafe { DefWindowProcW(window, message, wparam, lparam) },
+        }
+    }
+
+    /// Creates the hidden window of class `class` on a thread of its own, which runs its message
+    /// loop until the window is destroyed (that is, until the process ends). The window is a top-level
+    /// window that is never shown, because `FindWindowW` does not see message-only windows. It lets
+    /// `WM_COPYDATA` through from a process of a lower integrity level (an app that runs as
+    /// administrator still gets the link of a browser click); the payload is checked the same way.
+    /// Returns the window handle.
+    pub fn open_link_window(class: &str, sink: LinkSink) -> Result<isize, String> {
+        let class = wide(class);
+        let (done, answer) = std::sync::mpsc::channel();
+        std::thread::Builder::new()
+            .name("open-pact-links".to_owned())
+            .spawn(move || {
+                // SAFETY: `class` ends with a zero and outlives the calls; the class struct holds
+                // only what Windows copies; the sink is leaked into the window and freed by it.
+                unsafe {
+                    let instance = GetModuleHandleW(std::ptr::null());
+                    let kind = WindowClass {
+                        style: 0,
+                        window_proc: link_proc,
+                        class_extra: 0,
+                        window_extra: 0,
+                        instance,
+                        icon: 0,
+                        cursor: 0,
+                        background: 0,
+                        menu_name: std::ptr::null(),
+                        class_name: class.as_ptr(),
+                    };
+                    SetLastError(0);
+                    if RegisterClassW(&kind) == 0 {
+                        let error = GetLastError();
+                        if error != ERROR_CLASS_ALREADY_EXISTS {
+                            let _ = done.send(Err(format!("RegisterClassW failed ({error})")));
+                            return;
+                        }
+                    }
+                    let window = CreateWindowExW(
+                        WS_EX_TOOLWINDOW,
+                        class.as_ptr(),
+                        std::ptr::null(),
+                        WS_POPUP,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        instance,
+                        std::ptr::null(),
+                    );
+                    if window == 0 {
+                        let _ =
+                            done.send(Err(format!("CreateWindowExW failed ({})", GetLastError())));
+                        return;
+                    }
+                    SetWindowLongPtrW(
+                        window,
+                        GWLP_USERDATA,
+                        Box::into_raw(Box::new(sink)) as isize,
+                    );
+                    ChangeWindowMessageFilterEx(
+                        window,
+                        WM_COPYDATA,
+                        MSGFLT_ALLOW,
+                        std::ptr::null_mut(),
+                    );
+                    let _ = done.send(Ok(window));
+                    let mut message: Message = std::mem::zeroed();
+                    while GetMessageW(&mut message, 0, 0, 0) > 0 {
+                        DispatchMessageW(&message);
+                    }
+                }
+            })
+            .map_err(|error| error.to_string())?;
+        answer
+            .recv()
+            .map_err(|_| "the window thread ended before it made the window".to_owned())?
+    }
+
+    /// The hidden window of class `class` of this desktop, if one is open.
+    pub fn find_link_window(class: &str) -> Option<isize> {
+        let class = wide(class);
+        // SAFETY: `class` ends with a zero.
+        let window = unsafe { FindWindowW(class.as_ptr(), std::ptr::null()) };
+        (window != 0).then_some(window)
+    }
+
+    /// Sends one link to `window` and waits for its answer, up to 10 seconds. The call is
+    /// synchronous: when it returns 1, the window has the link.
+    pub fn send_link(window: isize, payload: &[u8]) -> super::Delivery {
+        let data = CopyData {
+            message: super::LINK_MESSAGE,
+            size: payload.len() as u32,
+            data: payload.as_ptr(),
+        };
+        let mut result = 0usize;
+        // SAFETY: `data` and the payload live until the call returns; the call is synchronous, so
+        // the window reads them before that. `result` is written once.
+        let sent = unsafe {
+            SetLastError(0);
+            SendMessageTimeoutW(
+                window,
+                WM_COPYDATA,
+                0,
+                &data as *const CopyData as isize,
+                SMTO_ABORTIFHUNG | SMTO_BLOCK,
+                SEND_TIMEOUT_MS,
+                &mut result,
+            )
+        };
+        if sent != 0 {
+            return if result == 1 {
+                super::Delivery::Accepted
+            } else {
+                super::Delivery::Rejected
+            };
+        }
+        // SAFETY: reads the error of the call above.
+        match unsafe { GetLastError() } {
+            ERROR_INVALID_WINDOW_HANDLE => super::Delivery::WindowGone,
+            ERROR_TIMEOUT | 0 => super::Delivery::TimedOut,
+            _ => super::Delivery::Rejected,
+        }
+    }
+
     /// A message box with `text`. It returns when the owner closes it.
     pub fn message(title: &str, text: &str) {
         let (title, text) = (wide(title), wide(text));
@@ -994,11 +873,10 @@ mod windows {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::link::Incoming;
+    use std::cell::{Cell, RefCell};
+    use std::time::Duration;
 
-    const INSTALL: &str = "0123456789abcdef";
-    /// The key of the window of the tests: the install, session 1, logon 77.
-    const KEY: &str = "0123456789abcdef-s1-l77";
+    const KEY: &str = "0123456789abcdef";
 
     /// A second start waits for the first window while its owner runs or cannot be checked, up to 30
     /// seconds, and opens its own window at once when no owner runs (verify11 P3-4). Time and owner
@@ -1070,302 +948,65 @@ mod tests {
         assert_eq!(decide(Claim::Denied), Start::HandOver);
     }
 
+    const LINK_A: &str = "open-pact://join?invitation=opi1-a";
+    const LINK_B: &str = "open-pact://join?invitation=opi1-b";
+
+    fn links(texts: &[&str]) -> Vec<String> {
+        texts.iter().map(|text| (*text).to_owned()).collect()
+    }
+
+    /// A fake clock and pause, so a test needs no real time: each pause is 100 ms.
+    struct Clock(Cell<Duration>);
+
+    impl Clock {
+        fn new() -> Self {
+            Self(Cell::new(Duration::ZERO))
+        }
+        fn now(&self) -> Duration {
+            self.0.get()
+        }
+        fn pause(&self) {
+            self.0.set(self.0.get() + Duration::from_millis(100));
+        }
+    }
+
     #[test]
-    fn a_second_process_with_a_link_leaves_it_for_the_window_once() {
-        let folder = tempfile::tempdir().unwrap();
-        let link = "open-pact://join?invitation=opi1-test".to_owned();
-        leave_links(
-            folder.path(),
-            App::Client,
-            KEY,
-            "1-2",
-            std::slice::from_ref(&link),
-        )
-        .unwrap();
-        assert_eq!(
-            take_pending_links(folder.path(), App::Client, KEY),
-            vec![link]
-        );
+    fn a_payload_is_taken_only_as_an_open_pact_link_of_bounded_length() {
+        let take = |bytes: &[u8]| accept_payload(LINK_MESSAGE, bytes);
+        assert_eq!(take(LINK_A.as_bytes()).as_deref(), Some(LINK_A));
+        // The scheme is compared without regard to case.
+        assert!(take(b"OPEN-PACT://join?invitation=x").is_some());
+        // A link that the reader of links refuses is still taken: the window says why.
+        assert!(take(b"open-pact://other").is_some());
+        let long = format!("open-pact://join?invitation={}", "a".repeat(5000));
+        assert!(take(long.as_bytes()).is_some());
+        // Not a link: another message, empty, too long, other scheme, no scheme, not UTF-8, control characters.
+        assert!(accept_payload(LINK_MESSAGE + 1, LINK_A.as_bytes()).is_none());
+        assert!(take(b"").is_none());
+        let huge = format!("open-pact:{}", "a".repeat(PAYLOAD_MAX));
+        assert!(take(huge.as_bytes()).is_none());
+        assert!(take(b"https://example.test/join").is_none());
+        assert!(take(b"join?invitation=x").is_none());
         assert!(
-            take_pending_links(folder.path(), App::Client, KEY).is_empty(),
-            "a link is handed on once"
+            take(&[
+                b'o', b'p', b'e', b'n', b'-', b'p', b'a', b'c', b't', b':', 0xff
+            ])
+            .is_none()
         );
+        assert!(take(b"open-pact://join\nopen-pact://join").is_none());
+        assert!(take(b"open-pact://join\0").is_none());
     }
 
-    fn link(n: u8) -> String {
-        format!("open-pact://join?invitation=opi1-{n}")
-    }
-
-    /// Leaves the link `link` as the process `unique`.
-    fn leave(folder: &Path, key: &str, unique: &str, link: &str) {
-        leave_links(folder, App::Client, key, unique, &[link.to_owned()]).unwrap();
-    }
-
-    /// The pending file of the process `unique` (the one that the writer gave a number).
-    fn file_of(folder: &Path, unique: &str) -> PathBuf {
-        let end = format!(".{unique}.txt");
-        std::fs::read_dir(folder)
-            .unwrap()
-            .flatten()
-            .map(|entry| entry.path())
-            .find(|path| path.to_string_lossy().ends_with(&end))
-            .expect("the file is there")
-    }
-
-    fn set_age(path: &Path, age: u64, now: SystemTime) {
-        std::fs::File::options()
-            .write(true)
-            .open(path)
-            .unwrap()
-            .set_modified(now - std::time::Duration::from_secs(age))
-            .unwrap();
-    }
-
-    use std::cell::Cell;
-    use std::collections::BTreeSet;
-    use std::time::SystemTime;
-
-    /// The name of a pending file of the window `key` with the number `seq`.
-    fn pending_name(key: &str, seq: u64, unique: &str) -> String {
-        format!("{}{seq}.{unique}.txt", pending_prefix(App::Client, key))
-    }
-
-    /// The names in the folder, without the counter file.
-    fn files_in(folder: &Path) -> Vec<String> {
-        let mut names: Vec<String> = std::fs::read_dir(folder)
-            .unwrap()
-            .flatten()
-            .map(|entry| entry.file_name().to_string_lossy().into_owned())
-            .filter(|name| !name.ends_with(".seq"))
-            .collect();
-        names.sort();
-        names
-    }
-
-    fn sorted(mut names: Vec<String>) -> Vec<String> {
-        names.sort();
-        names
-    }
-
-    fn now_secs() -> u64 {
-        unix_secs(SystemTime::now())
-    }
-
-    /// A reader of the tests: files that Windows would refuse to read, to rename or to delete are
-    /// set by the flags. A rename is judged by the name it goes to: a claim goes to `.taking` (a new
-    /// claim of a file that is `.taking` already is `no_claim`), a return to `.txt`, and a file that
-    /// could not be deleted goes to `.done`.
-    #[derive(Default)]
-    struct Probe {
-        no_read: Cell<bool>,
-        no_remove: Cell<bool>,
-        no_claim: Cell<bool>,
-        no_restore: Cell<bool>,
-        no_done: Cell<bool>,
-        delivered: std::cell::RefCell<BTreeSet<PathBuf>>,
-    }
-
-    impl Probe {
-        /// One look. Every reader but this process is gone.
-        fn look(&self, folder: &Path, key: &str) -> Vec<String> {
-            self.look_with(folder, key, usize::MAX, &|_| false)
-        }
-
-        fn look_with(
-            &self,
-            folder: &Path,
-            key: &str,
-            room: usize,
-            alive: &dyn Fn(ProcessId) -> bool,
-        ) -> Vec<String> {
-            fn refused<T>() -> std::io::Result<T> {
-                Err(std::io::Error::other("sharing violation"))
-            }
-            let read = |path: &Path| {
-                if self.no_read.get() {
-                    return refused();
-                }
-                std::fs::read(path)
-            };
-            let rename = |from: &Path, to: &Path| {
-                let to_name = to.file_name().unwrap().to_string_lossy().into_owned();
-                let from_name = from.file_name().unwrap().to_string_lossy().into_owned();
-                let refuse = (self.no_claim.get()
-                    && from_name.ends_with(".taking")
-                    && to_name.ends_with(".taking"))
-                    || (self.no_restore.get() && to_name.ends_with(".txt"))
-                    || (self.no_done.get() && to_name.ends_with(".done"));
-                if refuse {
-                    return refused();
-                }
-                std::fs::rename(from, to)
-            };
-            let remove = |path: &Path| {
-                if self.no_remove.get() {
-                    return refused();
-                }
-                std::fs::remove_file(path)
-            };
-            let io = Io {
-                alive,
-                now: SystemTime::now(),
-                read: &read,
-                rename: &rename,
-                remove: &remove,
-            };
-            take_links(
-                folder,
-                App::Client,
-                key,
-                room,
-                &io,
-                &mut self.delivered.borrow_mut(),
-            )
-        }
-    }
-
-    /// Two links left before one look: both arrive in the order they were left. The names of the
-    /// files and the times of their writes say the opposite (the first file is the newest one, and
-    /// its process name sorts last), so only the number of the link decides.
     #[test]
-    fn links_arrive_in_the_order_they_were_left_not_by_time_or_name() {
-        let folder = tempfile::tempdir().unwrap();
-        leave(folder.path(), KEY, "9-100", &link(1));
-        leave(folder.path(), KEY, "3-200", &link(2));
-        set_age(
-            &file_of(folder.path(), "3-200"),
-            10,
-            SystemTime::now() + std::time::Duration::from_secs(20),
-        );
+    fn each_app_and_install_has_its_own_window_class() {
         assert_eq!(
-            take_pending_links(folder.path(), App::Client, KEY),
-            vec![link(1), link(2)]
+            link_window_class(App::Client, KEY),
+            "open-pact-client-0123456789abcdef-links"
         );
-    }
-
-    /// The number of a link is the next one after every number that is in use, also when the counter
-    /// file is gone, and it never goes back after the files were taken.
-    #[test]
-    fn the_number_of_a_link_counts_up_and_never_goes_back() {
-        let folder = tempfile::tempdir().unwrap();
-        let prefix = pending_prefix(App::Client, KEY);
-        let numbers = |folder: &Path| -> Vec<u64> {
-            let mut numbers: Vec<u64> = files_in(folder)
-                .iter()
-                .filter_map(|name| match classify(&prefix, name) {
-                    Some(Found::Pending(pending)) => Some(pending.seq),
-                    _ => None,
-                })
-                .collect();
-            numbers.sort_unstable();
-            numbers
-        };
-        for (n, unique) in ["9-1", "1-1", "5-1"].into_iter().enumerate() {
-            leave(folder.path(), KEY, unique, &link(n as u8));
-        }
-        assert_eq!(numbers(folder.path()), vec![1, 2, 3]);
-        assert_eq!(take_pending_links(folder.path(), App::Client, KEY).len(), 3);
-        leave(folder.path(), KEY, "2-2", &link(4));
-        assert_eq!(
-            numbers(folder.path()),
-            vec![4],
-            "the counter outlives the files"
+        assert_ne!(
+            link_window_class(App::Client, KEY),
+            link_window_class(App::Admin, KEY)
         );
-        // A lost counter does not give a number that a file holds.
-        std::fs::remove_file(counter_file(folder.path(), &prefix)).unwrap();
-        leave(folder.path(), KEY, "3-3", &link(5));
-        assert_eq!(numbers(folder.path()), vec![4, 5]);
-        // A torn counter does not either.
-        std::fs::write(counter_file(folder.path(), &prefix), "garb").unwrap();
-        leave(folder.path(), KEY, "4-4", &link(6));
-        assert_eq!(numbers(folder.path()), vec![4, 5, 6]);
-    }
-
-    /// Two files with one number (a counter that was lost with the older file gone) are read in an
-    /// order that does not change: by the name of the process.
-    #[test]
-    fn files_with_one_number_are_read_in_a_fixed_order() {
-        let folder = tempfile::tempdir().unwrap();
-        for (unique, n) in [("2-1", 1), ("1-9", 2), ("10-1", 3)] {
-            std::fs::write(
-                folder.path().join(pending_name(KEY, 5, unique)),
-                format!("{}\n", link(n)),
-            )
-            .unwrap();
-        }
-        assert_eq!(
-            take_pending_links(folder.path(), App::Client, KEY),
-            vec![link(2), link(3), link(1)],
-            "by the text of the name: 1-9, 10-1, 2-1"
-        );
-    }
-
-    /// A file that cannot be read stays where it was, and the next look gets its link
-    /// (verify10 A-P2-1: a read error was taken for an empty text).
-    #[test]
-    fn a_file_that_cannot_be_read_stays_for_the_next_look() {
-        let folder = tempfile::tempdir().unwrap();
-        leave(folder.path(), KEY, "1-1", &link(1));
-        let probe = Probe::default();
-        probe.no_read.set(true);
-        assert!(probe.look(folder.path(), KEY).is_empty());
-        assert_eq!(files_in(folder.path()), vec![pending_name(KEY, 1, "1-1")]);
-        probe.no_read.set(false);
-        assert_eq!(probe.look(folder.path(), KEY), vec![link(1)]);
-    }
-
-    #[test]
-    fn a_failed_write_is_an_error_and_the_message_holds_the_link() {
-        let folder = tempfile::tempdir().unwrap();
-        let in_the_way = folder.path().join("data");
-        std::fs::write(&in_the_way, "a file, no folder").unwrap();
-        let link = "open-pact://join?invitation=opi1-lost".to_owned();
-        let error = leave_links(
-            &in_the_way,
-            App::Client,
-            KEY,
-            "1-1",
-            std::slice::from_ref(&link),
-        )
-        .expect_err("the folder cannot be made");
-        let text = write_failure_text(std::slice::from_ref(&link), &error);
-        assert!(text.contains(&link), "{text}");
-    }
-
-    #[test]
-    fn a_second_process_without_a_link_leaves_no_file() {
-        let folder = tempfile::tempdir().unwrap();
-        leave_links(folder.path(), App::Client, KEY, "1-1", &[]).unwrap();
-        assert!(std::fs::read_dir(folder.path()).unwrap().next().is_none());
-    }
-
-    #[test]
-    fn the_window_passes_a_left_link_into_the_queue_that_a_start_link_uses() {
-        let folder = tempfile::tempdir().unwrap();
-        let link = "open-pact://join?invitation=opi1-test".to_owned();
-        let window = LinkQueue::default();
-        let reader = window.receiver();
-        pass_pending_links_of(folder.path(), App::Client, KEY, &window);
-        assert!(reader.try_recv().is_err(), "no file, no link");
-        leave_links(
-            folder.path(),
-            App::Client,
-            KEY,
-            "1-1",
-            std::slice::from_ref(&link),
-        )
-        .unwrap();
-        pass_pending_links_of(folder.path(), App::Client, KEY, &window);
-        let start = LinkQueue::default();
-        let start_reader = start.receiver();
-        start.push(link);
-        assert_eq!(reader.try_recv().unwrap(), start_reader.try_recv().unwrap());
-    }
-
-    /// A link for the exe of another install opens the window of that install: the mutex name and
-    /// the pending files hold the path of the exe (verify10 B-P3-3).
-    #[test]
-    fn another_exe_has_its_own_mutex_and_its_own_pending_links() {
         let scoop =
             Path::new(r"C:\Users\fictional\scoop\apps\open-pact-desktop\current\open-pact.exe");
         let msi = Path::new(r"C:\Program Files\open-pact-client\open-pact.exe");
@@ -1380,453 +1021,338 @@ mod tests {
             mutex_name(App::Client, &install_key(scoop)),
             mutex_name(App::Client, &install_key(msi))
         );
-        let folder = tempfile::tempdir().unwrap();
-        let session = Session { id: 1, logon: 5 };
-        let (a, b) = (
-            link_key(&install_key(scoop), session),
-            link_key(&install_key(msi), session),
-        );
-        leave(folder.path(), &a, "1-1", &link(4));
-        assert!(take_pending_links(folder.path(), App::Client, &b).is_empty());
-        assert_eq!(take_pending_links(folder.path(), App::Client, &a).len(), 1);
-    }
-
-    /// The window takes no more links than its queue has room for: the rest wait on disk for the
-    /// next look, so a full queue drops none (verify11 P2-1).
-    #[test]
-    fn the_window_takes_no_more_links_than_its_queue_has_room_for() {
-        let folder = tempfile::tempdir().unwrap();
-        let links: Vec<String> = (1..=5)
-            .map(|n| format!("open-pact://join?invitation=opi1-{n}"))
-            .collect();
-        for (n, link) in links.iter().enumerate() {
-            leave_links(
-                folder.path(),
-                App::Client,
-                KEY,
-                &format!("1-{}", n + 1),
-                std::slice::from_ref(link),
-            )
-            .unwrap();
-        }
-        let window = LinkQueue::default();
-        let reader = window.receiver();
-        let drain = || -> Vec<Incoming> { std::iter::from_fn(|| reader.try_recv().ok()).collect() };
-        pass_pending_links_of(folder.path(), App::Client, KEY, &window);
-        let first: Vec<Incoming> = links[..4].iter().cloned().map(Incoming::Link).collect();
-        assert_eq!(drain(), first);
-        pass_pending_links_of(folder.path(), App::Client, KEY, &window);
-        assert_eq!(drain(), vec![Incoming::Link(links[4].clone())]);
-    }
-
-    /// Each Windows session has its own window, so the files of one session are never taken by the
-    /// window of another session of the same install, and `-s1` is not `-s10`. A later logon that got
-    /// the same session number is another window too.
-    #[test]
-    fn a_link_left_in_one_session_is_taken_only_by_the_window_of_that_session() {
-        let key = |id, logon| link_key(INSTALL, Session { id, logon });
-        let (console, remote, tenth, later) = (key(1, 5), key(2, 5), key(10, 5), key(1, 6));
-        assert_ne!(console, remote);
-        assert_ne!(console, later);
         assert_ne!(
-            pending_prefix(App::Client, &console),
-            pending_prefix(App::Client, &tenth)
-        );
-        assert_ne!(
-            pending_prefix(App::Client, &console),
-            pending_prefix(App::Client, &key(1, 50))
-        );
-        // The mutex of a session is per session already: it keeps its name.
-        assert_eq!(
-            mutex_name(App::Client, INSTALL),
-            r"Local\open-pact-client-0123456789abcdef-window"
-        );
-        let folder = tempfile::tempdir().unwrap();
-        for (n, key) in [&console, &remote, &tenth].into_iter().enumerate() {
-            leave(folder.path(), key, "1-1", &link(n as u8));
-        }
-        assert!(take_pending_links(folder.path(), App::Client, &later).is_empty());
-        assert_eq!(
-            take_pending_links(folder.path(), App::Client, &remote),
-            vec![link(1)]
-        );
-        assert_eq!(
-            take_pending_links(folder.path(), App::Client, &console),
-            vec![link(0)]
-        );
-        assert!(take_pending_links(folder.path(), App::Client, &console).is_empty());
-        assert_eq!(
-            take_pending_links(folder.path(), App::Client, &tenth),
-            vec![link(2)]
-        );
-        // The same process asks twice and gets one key. Off Windows the session is 0, logon 0.
-        assert_eq!(session(), session());
-        #[cfg(not(windows))]
-        assert_eq!(session(), Session { id: 0, logon: 0 });
-    }
-
-    /// The logon time is read from the session information of Windows at a fixed place.
-    #[test]
-    fn the_logon_time_is_read_from_the_session_information() {
-        let mut info = vec![0u8; 216];
-        assert_eq!(logon_time_of(&info), None, "no time");
-        info[200..208].copy_from_slice(&133_800_000_000_000_000i64.to_le_bytes());
-        assert_eq!(logon_time_of(&info), Some(133_800_000_000_000_000));
-        assert_eq!(logon_time_of(&info[..207]), None, "too short");
-    }
-
-    #[test]
-    fn the_mutex_of_a_publish_is_per_app_and_per_window() {
-        assert_eq!(
-            links_mutex_name(App::Client, KEY),
-            r"Local\open-pact-client-links-0123456789abcdef-s1-l77"
-        );
-        assert_ne!(
-            links_mutex_name(App::Admin, KEY),
-            links_mutex_name(App::Client, KEY)
-        );
-    }
-
-    /// The first file cannot be read now: the links after it wait, and the next look delivers all of
-    /// them in the order they were left, the failed one first (not skipped, not last).
-    #[test]
-    fn a_read_error_keeps_the_order_and_the_failed_link_is_tried_again() {
-        let folder = tempfile::tempdir().unwrap();
-        // The names of the processes sort the other way round to the order of the links.
-        leave(folder.path(), KEY, "3-1", &link(1));
-        leave(folder.path(), KEY, "2-1", &link(2));
-        leave(folder.path(), KEY, "1-1", &link(3));
-        let expected = sorted(vec![
-            pending_name(KEY, 1, "3-1"),
-            pending_name(KEY, 2, "2-1"),
-            pending_name(KEY, 3, "1-1"),
-        ]);
-        let probe = Probe::default();
-        probe.no_read.set(true);
-        // Two looks that fail: nothing is delivered, nothing is lost, nothing is renamed away.
-        for _ in 0..2 {
-            assert!(probe.look(folder.path(), KEY).is_empty());
-            assert_eq!(files_in(folder.path()), expected);
-        }
-        probe.no_read.set(false);
-        assert_eq!(
-            probe.look(folder.path(), KEY),
-            vec![link(1), link(2), link(3)]
-        );
-        assert!(files_in(folder.path()).is_empty());
-    }
-
-    /// A file that is no text is read, and it does not stop the links after it.
-    #[test]
-    fn a_file_with_bytes_that_are_no_text_does_not_block_the_next_one() {
-        let folder = tempfile::tempdir().unwrap();
-        let good = "open-pact://join?invitation=opi1-good";
-        std::fs::write(
-            folder.path().join(pending_name(KEY, 1, "1-1")),
-            [0xff, 0xfe, b'\n'],
-        )
-        .unwrap();
-        leave(folder.path(), KEY, "2-1", good);
-        let links = take_pending_links(folder.path(), App::Client, KEY);
-        assert_eq!(links.last().map(String::as_str), Some(good));
-        assert!(files_in(folder.path()).is_empty());
-    }
-
-    /// The read worked and the delete did not (a program holds the file without sharing the delete,
-    /// verify P2-1). The link is delivered once: the file is renamed to a name that no look reads
-    /// and a later look deletes.
-    #[test]
-    fn a_file_that_cannot_be_deleted_is_renamed_and_its_link_is_delivered_once() {
-        let folder = tempfile::tempdir().unwrap();
-        leave(folder.path(), KEY, "1-1", &link(1));
-        let probe = Probe::default();
-        probe.no_remove.set(true);
-        assert_eq!(probe.look(folder.path(), KEY), vec![link(1)]);
-        let done = format!("{}.done", pending_name(KEY, 1, "1-1"));
-        assert_eq!(files_in(folder.path()), vec![done]);
-        assert!(probe.look(folder.path(), KEY).is_empty(), "not again");
-        probe.no_remove.set(false);
-        assert!(probe.look(folder.path(), KEY).is_empty());
-        assert!(
-            files_in(folder.path()).is_empty(),
-            "the next look deletes it"
-        );
-        assert!(probe.delivered.borrow().is_empty());
-    }
-
-    /// Neither the delete nor the rename works: the file stays under the name of this reader, and
-    /// this reader never delivers it again, however many looks pass, until it can delete it.
-    #[test]
-    fn a_file_that_can_be_neither_deleted_nor_renamed_is_still_delivered_once() {
-        let folder = tempfile::tempdir().unwrap();
-        leave(folder.path(), KEY, "1-1", &link(1));
-        let probe = Probe::default();
-        probe.no_remove.set(true);
-        probe.no_done.set(true);
-        assert_eq!(probe.look(folder.path(), KEY), vec![link(1)]);
-        for _ in 0..3 {
-            assert!(probe.look(folder.path(), KEY).is_empty());
-        }
-        assert_eq!(files_in(folder.path()).len(), 1);
-        probe.no_remove.set(false);
-        probe.no_done.set(false);
-        assert!(probe.look(folder.path(), KEY).is_empty());
-        assert!(files_in(folder.path()).is_empty());
-        assert!(probe.delivered.borrow().is_empty());
-    }
-
-    /// A file that was read and cannot be given back (a read error, then a rename error) keeps its
-    /// place: a newer link does not pass it, and both arrive in order once it can be taken again.
-    #[test]
-    fn a_file_that_cannot_be_given_back_keeps_its_place_in_the_order() {
-        let folder = tempfile::tempdir().unwrap();
-        leave(folder.path(), KEY, "1-1", &link(1));
-        leave(folder.path(), KEY, "2-1", &link(2));
-        let probe = Probe::default();
-        probe.no_read.set(true);
-        probe.no_restore.set(true);
-        assert!(probe.look(folder.path(), KEY).is_empty());
-        // The first file now has the name of this reader; the second one is still pending.
-        assert_eq!(files_in(folder.path()).len(), 2);
-        probe.no_read.set(false);
-        probe.no_restore.set(false);
-        // It cannot be claimed again now, so the newer link waits behind it.
-        probe.no_claim.set(true);
-        for _ in 0..2 {
-            assert!(probe.look(folder.path(), KEY).is_empty());
-        }
-        probe.no_claim.set(false);
-        assert_eq!(probe.look(folder.path(), KEY), vec![link(1), link(2)]);
-        assert!(files_in(folder.path()).is_empty());
-    }
-
-    /// A reader that ended between the rename and the delete leaves a `.taking` file. When that reader
-    /// is gone, the next look takes the file again, in the place of its number among the others.
-    #[test]
-    fn a_taking_file_of_a_reader_that_is_gone_is_taken_again_in_order() {
-        let folder = tempfile::tempdir().unwrap();
-        let crashed = ProcessId { pid: 7, start: 99 };
-        let left = folder.path().join(claimed_name(
-            &pending_name(KEY, 1, "5-5"),
-            crashed,
-            0,
-            now_secs(),
-        ));
-        std::fs::write(&left, format!("{}\n", link(1))).unwrap();
-        leave(folder.path(), KEY, "6-6", &link(2));
-        // The leave took the next number after the one that the taking file holds.
-        let probe = Probe::default();
-        assert_eq!(probe.look(folder.path(), KEY), vec![link(1), link(2)]);
-        assert!(files_in(folder.path()).is_empty());
-    }
-
-    /// The file of a reader that still runs is not touched, and neither is the file of another
-    /// app or install.
-    #[test]
-    fn a_taking_file_of_a_running_reader_or_of_another_window_is_left_alone() {
-        let folder = tempfile::tempdir().unwrap();
-        let running = ProcessId { pid: 8, start: 1 };
-        let theirs = claimed_name(&pending_name(KEY, 5, "5-5"), running, 0, now_secs());
-        std::fs::write(folder.path().join(&theirs), format!("{}\n", link(1))).unwrap();
-        let other = claimed_name(
-            &pending_name("ffffffffffffffff-s1-l77", 5, "5-5"),
-            ProcessId { pid: 9, start: 1 },
-            0,
-            now_secs(),
-        );
-        std::fs::write(folder.path().join(&other), format!("{}\n", link(2))).unwrap();
-        let probe = Probe::default();
-        assert!(
-            probe
-                .look_with(folder.path(), KEY, usize::MAX, &|_| true)
-                .is_empty()
-        );
-        assert_eq!(files_in(folder.path()), sorted(vec![theirs, other]));
-    }
-
-    /// A `.taking` file is deleted when it was claimed more than the bound ago, by the time in its
-    /// name (a rename does not change the time of the write), and not when only the link is old.
-    /// A name that names no reader goes by the time of the write.
-    #[test]
-    fn the_bound_of_a_taking_file_counts_from_the_claim_not_from_the_write() {
-        let folder = tempfile::tempdir().unwrap();
-        let now = SystemTime::now();
-        let gone = ProcessId { pid: 7, start: 99 };
-        let hours = |n: u64| now_secs() - n * 60 * 60;
-        // Claimed two hours ago: deleted.
-        let stale = folder.path().join(claimed_name(
-            &pending_name(KEY, 1, "5-5"),
-            gone,
-            0,
-            hours(2),
-        ));
-        std::fs::write(&stale, format!("{}\n", link(1))).unwrap();
-        // The link was written two hours ago, the claim is new: delivered.
-        let old_link = folder.path().join(claimed_name(
-            &pending_name(KEY, 2, "5-5"),
-            gone,
-            1,
-            now_secs(),
-        ));
-        std::fs::write(&old_link, format!("{}\n", link(2))).unwrap();
-        set_age(&old_link, 2 * 60 * 60, now);
-        let nameless = folder
-            .path()
-            .join(format!("{}.junk.taking", pending_name(KEY, 3, "5-5")));
-        std::fs::write(&nameless, "x\n").unwrap();
-        set_age(&nameless, 2 * 60 * 60, now);
-        let fresh_junk = format!("{}.junk.taking", pending_name(KEY, 4, "5-5"));
-        std::fs::write(folder.path().join(&fresh_junk), "x\n").unwrap();
-        let probe = Probe::default();
-        assert_eq!(probe.look(folder.path(), KEY), vec![link(2)]);
-        assert_eq!(
-            files_in(folder.path()),
-            vec![fresh_junk],
-            "only the new file that fits no reader stays"
-        );
-    }
-
-    /// A file that this process claimed is never deleted for its age: it was claimed by this live
-    /// reader, which has not given up on it.
-    #[test]
-    fn a_taking_file_of_this_very_process_is_never_deleted_and_is_taken_again() {
-        let folder = tempfile::tempdir().unwrap();
-        let mine = folder.path().join(claimed_name(
-            &pending_name(KEY, 5, "5-5"),
-            ProcessId::this(),
-            0,
-            now_secs() - 3 * 60 * 60,
-        ));
-        std::fs::write(&mine, format!("{}\n", link(1))).unwrap();
-        let probe = Probe::default();
-        assert_eq!(
-            probe.look_with(folder.path(), KEY, usize::MAX, &|_| true),
-            vec![link(1)]
-        );
-    }
-
-    /// A look deletes the files of the older format (no session in the name) once they are older than
-    /// five minutes, the files of an earlier logon of the same session number and the temp files that a
-    /// writer left once they are older than an hour, and delivers none of them. Younger ones stay.
-    #[test]
-    fn files_of_the_older_formats_and_of_earlier_logons_are_deleted_and_never_delivered() {
-        let folder = tempfile::tempdir().unwrap();
-        let now = SystemTime::now();
-        let put = |name: &str, age: u64| {
-            let path = folder.path().join(name);
-            std::fs::write(&path, format!("{}\n", link(9))).unwrap();
-            set_age(&path, age, now);
-        };
-        let minutes = |n: u64| n * 60;
-        let hours = |n: u64| n * 60 * 60;
-        // The format of the versions before sessions: no session in the name.
-        put("pending-link-client-0123456789abcdef.7-8.txt", minutes(10));
-        put(
-            "pending-link-client-0123456789abcdef.7-8.0.taking.txt",
-            minutes(10),
-        );
-        put("pending-link-client-0123456789abcdef.9-9.txt", minutes(1));
-        // An earlier logon with the same session number; a window of another session.
-        put(
-            "pending-link-client-0123456789abcdef-s1-l5.1.3-4.txt",
-            hours(2),
-        );
-        put(
-            "pending-link-client-0123456789abcdef-s1-l5.2.3-4.txt",
-            minutes(1),
-        );
-        put(
-            "pending-link-client-0123456789abcdef-s2-l5.1.3-4.txt",
-            hours(2),
-        );
-        // A temp file of this window that a writer left.
-        put(
-            &format!("{}1.3-4.tmp", pending_prefix(App::Client, KEY)),
-            hours(2),
-        );
-        leave(folder.path(), KEY, "1-1", &link(1));
-        let probe = Probe::default();
-        assert_eq!(probe.look(folder.path(), KEY), vec![link(1)]);
-        assert_eq!(
-            files_in(folder.path()),
-            vec![
-                "pending-link-client-0123456789abcdef-s1-l5.2.3-4.txt".to_owned(),
-                "pending-link-client-0123456789abcdef-s2-l5.1.3-4.txt".to_owned(),
-                "pending-link-client-0123456789abcdef.9-9.txt".to_owned(),
-            ],
-            "a fresh file waits for a window of an older version, which may run in another session"
-        );
-    }
-
-    /// The name of a claimed file reads back into its reader, its time and its pending name.
-    #[test]
-    fn a_claimed_name_reads_back_into_its_reader_and_its_pending_name() {
-        let prefix = pending_prefix(App::Client, KEY);
-        let reader = ProcessId { pid: 12, start: 34 };
-        let original = pending_name(KEY, 5, "5-6");
-        assert_eq!(
-            classify(&prefix, &claimed_name(&original, reader, 3, 1_700_000_000)),
-            Some(Found::Taking(Some(Claimed {
-                reader,
-                claimed_at: 1_700_000_000,
-                original: original.clone(),
-                pending: PendingName {
-                    seq: 5,
-                    unique: "5-6".to_owned()
-                },
-            })))
-        );
-        assert_eq!(
-            classify(&prefix, &original),
-            Some(Found::Pending(PendingName {
-                seq: 5,
-                unique: "5-6".to_owned()
-            }))
-        );
-        assert_eq!(classify(&prefix, &done_name(&original)), Some(Found::Done));
-        assert_eq!(classify(&prefix, "update-outcome-client.json"), None);
-        assert_eq!(classify(&prefix, &format!("{prefix}seq")), None);
-        assert_eq!(
-            classify(&prefix, &format!("{original}.x.taking")),
-            Some(Found::Taking(None))
-        );
-        // A name without a number is no pending file of this format.
-        assert_eq!(classify(&prefix, &format!("{prefix}5-6.txt")), None);
-    }
-
-    /// Without a data folder (LOCALAPPDATA is not set) the links cannot be left, and the error
-    /// says so, so the caller can show them (verify11 P3-3).
-    #[test]
-    fn without_a_data_folder_the_links_are_reported_not_dropped() {
-        let link = "open-pact://join?invitation=opi1-nofolder".to_owned();
-        assert!(hand_over(None, App::Client, KEY, "1-1", std::slice::from_ref(&link)).is_err());
-        assert!(hand_over(None, App::Client, KEY, "1-1", &[]).is_ok());
-        let folder = tempfile::tempdir().unwrap();
-        assert!(
-            hand_over(
-                Some(folder.path()),
-                App::Client,
-                KEY,
-                "1-1",
-                std::slice::from_ref(&link)
-            )
-            .is_ok()
-        );
-        assert_eq!(
-            take_pending_links(folder.path(), App::Client, KEY),
-            vec![link]
+            link_window_class(App::Client, &install_key(scoop)),
+            link_window_class(App::Client, &install_key(msi))
         );
     }
 
     #[test]
     fn each_app_has_its_own_session_mutex() {
         assert_eq!(
-            mutex_name(App::Client, INSTALL),
+            mutex_name(App::Client, KEY),
             r"Local\open-pact-client-0123456789abcdef-window"
         );
         assert_eq!(
-            mutex_name(App::Admin, INSTALL),
+            mutex_name(App::Admin, KEY),
             r"Local\open-pact-admin-0123456789abcdef-window"
+        );
+    }
+
+    /// Every link goes once, in the order given, and nothing is reported.
+    #[test]
+    fn every_link_is_sent_once_and_in_order() {
+        let clock = Clock::new();
+        let sent = RefCell::new(Vec::new());
+        let failed = hand_links(
+            &links(&[LINK_A, LINK_B]),
+            || Some(7),
+            |window: &i32, payload| {
+                assert_eq!(*window, 7);
+                sent.borrow_mut()
+                    .push(String::from_utf8(payload.to_vec()).unwrap());
+                Delivery::Accepted
+            },
+            || Owner::Alive,
+            || clock.now(),
+            || clock.pause(),
+        );
+        assert!(failed.is_empty());
+        assert_eq!(*sent.borrow(), links(&[LINK_A, LINK_B]));
+        assert_eq!(clock.now(), Duration::ZERO);
+    }
+
+    /// The first window is still starting: the sender looks again and sends when the window is there.
+    #[test]
+    fn a_window_that_shows_up_while_the_sender_waits_gets_the_link() {
+        let clock = Clock::new();
+        let sent = Cell::new(0);
+        let failed = hand_links(
+            &links(&[LINK_A]),
+            || (clock.now() >= Duration::from_secs(8)).then_some(1),
+            |_: &i32, _| {
+                sent.set(sent.get() + 1);
+                Delivery::Accepted
+            },
+            || Owner::Alive,
+            || clock.now(),
+            || clock.pause(),
+        );
+        assert!(failed.is_empty());
+        assert_eq!(sent.get(), 1);
+    }
+
+    /// No window in the whole wait: the link is reported, and nothing is sent.
+    #[test]
+    fn a_window_that_never_shows_up_leaves_the_links_reported() {
+        let clock = Clock::new();
+        let failed = hand_links(
+            &links(&[LINK_A, LINK_B]),
+            || None::<i32>,
+            |_, _| unreachable!("there is no window to send to"),
+            || Owner::Alive,
+            || clock.now(),
+            || clock.pause(),
+        );
+        assert_eq!(
+            failed,
+            vec![
+                (LINK_A.to_owned(), NotHanded::NotFound),
+                (LINK_B.to_owned(), NotHanded::NotFound)
+            ]
+        );
+        assert!(clock.now() >= Duration::from_secs(30));
+    }
+
+    /// An owner that is gone ends the wait once the grace time is over.
+    #[test]
+    fn a_gone_owner_ends_the_search_for_the_window() {
+        let clock = Clock::new();
+        let failed = hand_links(
+            &links(&[LINK_A]),
+            || None::<i32>,
+            |_, _| unreachable!("there is no window to send to"),
+            || Owner::Gone,
+            || clock.now(),
+            || clock.pause(),
+        );
+        assert_eq!(failed, vec![(LINK_A.to_owned(), NotHanded::NotFound)]);
+        assert!(clock.now() < Duration::from_secs(10));
+    }
+
+    /// A refused link is final for that link only: it is not sent again, and the next one goes.
+    #[test]
+    fn a_refused_link_is_reported_and_the_next_link_still_goes() {
+        let clock = Clock::new();
+        let sent = RefCell::new(Vec::new());
+        let failed = hand_links(
+            &links(&[LINK_A, LINK_B]),
+            || Some(1),
+            |_: &i32, payload| {
+                sent.borrow_mut().push(payload.to_vec());
+                if payload == LINK_A.as_bytes() {
+                    Delivery::Rejected
+                } else {
+                    Delivery::Accepted
+                }
+            },
+            || Owner::Alive,
+            || clock.now(),
+            || clock.pause(),
+        );
+        assert_eq!(failed, vec![(LINK_A.to_owned(), NotHanded::Rejected)]);
+        assert_eq!(sent.borrow().len(), 2);
+    }
+
+    /// A timeout may still be taken later, so nothing is sent again, and no later link overtakes it.
+    #[test]
+    fn a_timeout_is_never_sent_again_and_stops_the_links_after_it() {
+        let clock = Clock::new();
+        let sent = Cell::new(0);
+        let failed = hand_links(
+            &links(&[LINK_A, LINK_B]),
+            || Some(1),
+            |_: &i32, _| {
+                sent.set(sent.get() + 1);
+                Delivery::TimedOut
+            },
+            || Owner::Alive,
+            || clock.now(),
+            || clock.pause(),
+        );
+        assert_eq!(sent.get(), 1);
+        assert_eq!(
+            failed,
+            vec![
+                (LINK_A.to_owned(), NotHanded::TimedOut),
+                (LINK_B.to_owned(), NotHanded::TimedOut)
+            ]
+        );
+    }
+
+    /// A window that is gone took nothing: the sender looks for the new one and sends again.
+    #[test]
+    fn a_window_that_is_gone_is_looked_for_again() {
+        let clock = Clock::new();
+        let windows = RefCell::new(vec![1, 2]);
+        let sent = RefCell::new(Vec::new());
+        let failed = hand_links(
+            &links(&[LINK_A]),
+            || {
+                let mut open = windows.borrow_mut();
+                (!open.is_empty()).then(|| open.remove(0))
+            },
+            |window: &i32, _| {
+                sent.borrow_mut().push(*window);
+                if *window == 1 {
+                    Delivery::WindowGone
+                } else {
+                    Delivery::Accepted
+                }
+            },
+            || Owner::Alive,
+            || clock.now(),
+            || clock.pause(),
+        );
+        assert!(failed.is_empty());
+        assert_eq!(*sent.borrow(), vec![1, 2]);
+    }
+
+    #[test]
+    fn the_message_for_a_link_that_was_not_handed_over_holds_the_link_and_the_reason() {
+        let text = not_handed_text(&[
+            (LINK_A.to_owned(), NotHanded::Rejected),
+            (LINK_B.to_owned(), NotHanded::Rejected),
+        ]);
+        assert!(text.contains("the open window refused it"));
+        assert!(text.ends_with(&format!("\n{LINK_A}\n{LINK_B}")));
+    }
+
+    #[test]
+    fn leftover_pending_link_files_of_every_older_format_are_deleted() {
+        let folder = tempfile::tempdir().unwrap();
+        let old = [
+            "pending-link-client-0123456789abcdef.1-2.txt",
+            "pending-link-client-0123456789abcdef.1-2.tmp",
+            "pending-link-client-0123456789abcdef.1-2.txt.3.4.taking.txt",
+            "pending-link-client-0123456789abcdef-s1-l5.7.1-2.txt",
+            "pending-link-client-0123456789abcdef-s1-l5.7.1-2.txt.3.4.9.taking",
+            "pending-link-client-0123456789abcdef-s1-l5.7.1-2.txt.done",
+            "pending-link-admin-0123456789abcdef-s1-l5.seq",
+        ];
+        let keep = [
+            "update-outcome-client.1-2.json",
+            "restart-pending-client.json",
+            "settings.toml",
+        ];
+        for name in old.iter().chain(&keep) {
+            std::fs::write(folder.path().join(name), "x").unwrap();
+        }
+        assert_eq!(remove_legacy_link_files(folder.path()), old.len());
+        let mut left: Vec<String> = std::fs::read_dir(folder.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        left.sort();
+        let mut want: Vec<String> = keep.iter().map(|name| (*name).to_owned()).collect();
+        want.sort();
+        assert_eq!(left, want);
+        // A second look finds nothing, and a missing folder is no error.
+        assert_eq!(remove_legacy_link_files(folder.path()), 0);
+        assert_eq!(remove_legacy_link_files(&folder.path().join("none")), 0);
+    }
+}
+
+/// The Win32 calls, with a real hidden window of this process. They need a desktop, which the
+/// Windows runner of CI has.
+#[cfg(all(test, windows))]
+mod window_tests {
+    use super::windows::{find_link_window, open_link_window, send_link};
+    use super::*;
+    use crate::link::LinkQueue;
+
+    fn unique_class(name: &str) -> String {
+        format!("open-pact-test-{}-{name}-links", std::process::id())
+    }
+
+    #[test]
+    fn a_link_sent_to_the_hidden_window_reaches_the_queue_once_and_in_order() {
+        let queue = LinkQueue::default();
+        let into = queue.clone();
+        let class = unique_class("order");
+        assert!(find_link_window(&class).is_none());
+        open_link_window(
+            &class,
+            Box::new(move |link| {
+                into.push(link);
+                true
+            }),
+        )
+        .unwrap();
+        let window = find_link_window(&class).expect("the window is there");
+        let (a, b) = (
+            "open-pact://join?invitation=opi1-a",
+            "open-pact://join?invitation=opi1-b",
+        );
+        assert_eq!(send_link(window, a.as_bytes()), Delivery::Accepted);
+        assert_eq!(send_link(window, b.as_bytes()), Delivery::Accepted);
+        let receiver = queue.receiver();
+        assert_eq!(
+            receiver.try_recv().unwrap(),
+            crate::link::Incoming::Link(a.to_owned())
+        );
+        assert_eq!(
+            receiver.try_recv().unwrap(),
+            crate::link::Incoming::Link(b.to_owned())
+        );
+        assert!(receiver.try_recv().is_err());
+    }
+
+    #[test]
+    fn the_hidden_window_refuses_what_is_not_a_link() {
+        let queue = LinkQueue::default();
+        let into = queue.clone();
+        let class = unique_class("refuse");
+        open_link_window(
+            &class,
+            Box::new(move |link| {
+                into.push(link);
+                true
+            }),
+        )
+        .unwrap();
+        let window = find_link_window(&class).unwrap();
+        assert_eq!(
+            send_link(window, b"https://example.test/"),
+            Delivery::Rejected
+        );
+        assert_eq!(send_link(window, b""), Delivery::Rejected);
+        assert!(queue.receiver().try_recv().is_err());
+    }
+
+    #[test]
+    fn a_window_that_the_sink_refuses_answers_rejected() {
+        let class = unique_class("sink");
+        open_link_window(&class, Box::new(|_| false)).unwrap();
+        let window = find_link_window(&class).unwrap();
+        assert_eq!(
+            send_link(window, b"open-pact://join?invitation=opi1-a"),
+            Delivery::Rejected
+        );
+    }
+
+    #[test]
+    fn a_class_that_no_window_owns_is_not_found() {
+        assert!(find_link_window(&unique_class("nobody")).is_none());
+    }
+
+    /// The same pieces as a second process uses: find, send with `hand_links`, nothing left over.
+    #[test]
+    fn hand_links_delivers_to_a_real_window() {
+        let queue = LinkQueue::default();
+        let into = queue.clone();
+        let class = unique_class("hand");
+        open_link_window(
+            &class,
+            Box::new(move |link| {
+                into.push(link);
+                true
+            }),
+        )
+        .unwrap();
+        let link = "open-pact://join?invitation=opi1-a".to_owned();
+        let failed = hand_links(
+            std::slice::from_ref(&link),
+            || find_link_window(&class),
+            |window, payload| send_link(*window, payload),
+            || Owner::Alive,
+            || std::time::Duration::ZERO,
+            || (),
+        );
+        assert!(failed.is_empty());
+        assert_eq!(
+            queue.receiver().try_recv().unwrap(),
+            crate::link::Incoming::Link(link)
         );
     }
 }
