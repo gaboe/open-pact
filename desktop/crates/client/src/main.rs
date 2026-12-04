@@ -1173,7 +1173,10 @@ impl AppView {
         let steps_after = steps.clone();
         let on_step = move || {
             let steps = steps.clone();
-            move |step: JoinStep| steps.lock().unwrap_or_else(|e| e.into_inner()).push(step)
+            move |step: JoinStep| {
+                let mut rows = steps.lock().unwrap_or_else(|e| e.into_inner());
+                record_step(&mut rows, step);
+            }
         };
         let system_route = self.system_route;
         match operation {
@@ -2946,6 +2949,16 @@ fn rejection_panel(w: &Words, check: &ClaimReport) -> Div {
         .children(rows)
 }
 
+/// Puts a step event into the rows of the join window: one row per step. The gateway sends a
+/// start, then an end (or a wait) for the same step, so a later event of a step takes the row that
+/// the earlier one made, and the list keeps the order in which the steps began.
+fn record_step(rows: &mut Vec<JoinStep>, event: JoinStep) {
+    match rows.iter_mut().find(|row| row.step == event.step) {
+        Some(row) => *row = event,
+        None => rows.push(event),
+    }
+}
+
 /// Whether the note says the screen waits for the scheduled job. It does while the last lock
 /// step is a wait; the end step that follows a wait stops it.
 fn waiting_for_job_note(steps: &[JoinStep]) -> bool {
@@ -4500,6 +4513,34 @@ mod tests {
             wait(StepState::Done),
             other,
         ]));
+    }
+
+    /// The join window shows one row per step: a step that starts, waits or ends again takes the
+    /// row of its own step, and a finished step shows no second row.
+    #[test]
+    fn each_join_step_has_one_row_that_takes_its_latest_state() {
+        use super::record_step;
+        use open_pact_client::{JoinStep, StepState};
+        let event = |step: u8, state: StepState| JoinStep {
+            step,
+            title: format!("Step {step}"),
+            state,
+            detail: None,
+        };
+        let mut rows = Vec::new();
+        record_step(&mut rows, event(1, StepState::Started));
+        record_step(&mut rows, event(1, StepState::Done));
+        record_step(&mut rows, event(2, StepState::Started));
+        record_step(&mut rows, event(2, StepState::Done));
+        record_step(&mut rows, event(3, StepState::Started));
+        assert_eq!(
+            rows,
+            vec![
+                event(1, StepState::Done),
+                event(2, StepState::Done),
+                event(3, StepState::Started),
+            ]
+        );
     }
 
     #[cfg(feature = "snapshot")]
