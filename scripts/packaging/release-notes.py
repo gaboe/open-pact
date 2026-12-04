@@ -27,8 +27,8 @@ RC_LINE = "This is a release candidate for testing."
 
 # key -> (pattern, pattern the file must not match)
 INSTALLERS = {
-    "deb": ("*.deb", None),
-    "rpm": ("*.rpm", None),
+    "deb": ("open-pact-client*.deb", None),
+    "rpm": ("open-pact-client*.rpm", None),
     "msi": ("open-pact-client-x86_64-pc-windows-msvc.msi", None),
     "zip": ("open-pact-desktop-*-windows-x64.zip", None),
     "pkg": ("open-pact-desktop-*-macos.pkg", "open-pact-desktop-admin-*"),

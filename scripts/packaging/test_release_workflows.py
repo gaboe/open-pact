@@ -742,8 +742,8 @@ class ReleaseNotesTest(unittest.TestCase):
             names[1]: "open-pact-desktop-admin-*-macos.pkg",
             names[2]: "open-pact-client-x86_64-pc-windows-msvc.msi",
             names[3]: "open-pact-desktop-*-windows-x64.zip",
-            names[4]: "*.deb",
-            names[5]: "*.rpm",
+            names[4]: "open-pact-client*.deb",
+            names[5]: "open-pact-client*.rpm",
         }
         for missing, pattern in expected.items():
             with self.subTest(missing=missing):
@@ -751,6 +751,19 @@ class ReleaseNotesTest(unittest.TestCase):
                 self.assertEqual(result.returncode, 1)
                 self.assertIn("missing", result.stderr)
                 self.assertIn(pattern, result.stderr)
+                self.assertEqual(result.stdout, "")
+
+    def test_a_deb_or_rpm_with_another_name_is_missing(self):
+        names = installers("v1.2.3")
+        cases = {
+            "open-pact-agent_1.2.3_amd64.deb": (names[:4] + [names[5]], "open-pact-client*.deb"),
+            "open-pact-agent-1.2.3-1.x86_64.rpm": (names[:5], "open-pact-client*.rpm"),
+        }
+        for other, (kept, pattern) in cases.items():
+            with self.subTest(other=other):
+                result = release_notes("v1.2.3", self.dist([*kept, other]))
+                self.assertEqual(result.returncode, 1)
+                self.assertIn(f"missing: no file matches {pattern}", result.stderr)
                 self.assertEqual(result.stdout, "")
 
     def test_every_missing_installer_is_named_at_once(self):
@@ -819,9 +832,11 @@ class ReleaseNotesWiringTest(unittest.TestCase):
         self.assertEqual(len(create_lines), 1)
         self.assertNotIn('--notes ""', create_lines[0])
         self.assertIn('--notes-file "$notes"', create_lines[0])
-        generate = 'notes=$(mktemp)\n            python3 scripts/packaging/release-notes.py "$TAG" "$GH_REPO" --dist dist > "$notes"'
+        generate = 'notes=$(mktemp)\n          python3 scripts/packaging/release-notes.py "$TAG" "$GH_REPO" --dist dist > "$notes"'
         self.assertEqual(text.count(generate), 1)
         self.assertLess(text.index(generate), text.index("gh release create"))
+        self.assertLess(text.index(generate), text.index('if ! gh release view "$TAG"'))
+        self.assertEqual(text.count('gh release edit "$TAG" --notes-file "$notes"'), 1)
 
     def test_the_notes_are_built_after_the_release_files_are_complete_in_dist(self):
         release = jobs("client-release.yml")["release"]
