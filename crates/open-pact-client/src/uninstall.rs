@@ -27,7 +27,7 @@ use serde::{Serialize, Serializer};
 
 use crate::device_config;
 use crate::device_key::{DeviceKey, KeyStore, MarkerIdentity};
-use crate::{Enrolment, Home, home_fs, home_lock, schedule, vpn_names};
+use crate::{Enrolment, Home, foreground_value, home_fs, home_lock, schedule, vpn_names};
 
 /// The files of the client home that open-pact wrote, besides the device key. Nothing else in the
 /// home is removed: the owner may keep their own files there.
@@ -50,6 +50,7 @@ const KNOWN_FILES: &[&str] = &[
     // An older client wrote repo-scan.json and its temp file, so uninstall still removes them.
     "repo-scan.json",
     device_config::FILE,
+    foreground_value::FILE,
     schedule::APPLIED,
     "report-schedule.lock",
     "vpn-removal-pending",

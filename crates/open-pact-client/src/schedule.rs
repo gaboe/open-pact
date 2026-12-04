@@ -2224,7 +2224,7 @@ pub(crate) async fn tick(
         return Ok(());
     }
     state.begin_check(manifest.hash());
-    let prepared = claim::prepare(home, false, false).await?;
+    let prepared = claim::prepare(home, false, false, device_config::Surface::Job).await?;
     let events = read_events();
     let compliance = prepared.compliance().clone();
     let now = time::OffsetDateTime::now_utc().unix_timestamp();

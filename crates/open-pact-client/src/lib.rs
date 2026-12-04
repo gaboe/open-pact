@@ -52,6 +52,7 @@ mod device_config;
 mod device_key;
 #[cfg(test)]
 mod fake_gateway;
+mod foreground_value;
 mod home_fs;
 mod home_lock;
 mod host;
@@ -1190,11 +1191,12 @@ fn collect_results(
     manifest: &Manifest,
     os: Os,
     device_config: Option<&device_config::DeviceConfig>,
+    run: checks::Run<'_>,
 ) -> BTreeMap<String, open_pact_core::ControlValue> {
     disclosable(
         manifest,
         os,
-        checks::run(os, &manifest.body().controls, device_config),
+        checks::run(os, &manifest.body().controls, device_config, run),
     )
 }
 
@@ -4988,7 +4990,7 @@ async fn check_dry_run(home: &Home, insecure_dev: bool) -> Result<ExitCode> {
 }
 
 async fn check_preview(home: &Home, insecure_dev: bool) -> Result<claim::Preview> {
-    claim::prepare(home, true, insecure_dev)
+    claim::prepare(home, true, insecure_dev, device_config::Surface::Check)
         .await?
         .dry_run(home)
         .await
@@ -5055,7 +5057,7 @@ async fn check_run(
     show_resume_hint: bool,
 ) -> Result<claim::Outcome> {
     let _claim_lock = claim::lock(home).await?;
-    let prepared = claim::prepare(home, false, insecure_dev).await?;
+    let prepared = claim::prepare(home, false, insecure_dev, device_config::Surface::Check).await?;
     if let Some(notice) = device_config::legacy_notice(
         home,
         device_config::Surface::Check,

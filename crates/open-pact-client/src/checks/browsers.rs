@@ -7,6 +7,8 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value};
 
+#[cfg(any(target_os = "macos", test))]
+use super::Run;
 #[cfg(any(target_os = "macos", target_os = "linux", test))]
 use super::exec::run_status;
 
@@ -248,14 +250,28 @@ fn recommended(domain: &str, home: &Path) -> Result<Value, ()> {
     Ok(result)
 }
 
+/// The managed policy of a Chromium browser, and the state that this policy decides alone. `None`
+/// as the second part: the policy says nothing, so the profile of the user decides.
+#[cfg(any(target_os = "macos", test))]
+fn chromium_managed(
+    home: &Path,
+    domain: &str,
+    edge: bool,
+) -> Result<(Value, Option<Protection>), ()> {
+    let policy = managed(domain, home)?;
+    let decided = chromium_policy(&policy, edge)
+        .is_some()
+        .then(|| chromium_with_recommendation(&Value::Object(Map::new()), &policy, None, edge));
+    Ok((policy, decided))
+}
+
 #[cfg(any(target_os = "macos", test))]
 fn chromium_browser(home: &Path, data: &str, domain: &str, edge: bool) -> Protection {
-    let Ok(policy) = managed(domain, home) else {
-        return Protection::Unknown;
+    let (policy, decided) = match chromium_managed(home, domain, edge) {
+        Ok(managed) => managed,
+        Err(()) => return Protection::Unknown,
     };
-    let empty = Value::Object(Map::new());
-    let mandatory = chromium_with_recommendation(&empty, &policy, None, edge);
-    if chromium_policy(&policy, edge).is_some() {
+    if let Some(mandatory) = decided {
         return mandatory;
     }
     let recommended = recommended(domain, home);
@@ -359,6 +375,66 @@ fn standard_firefox_profiles(ini: &str) -> bool {
         .all(|path| path.starts_with("Profiles/") && !path.split('/').any(|part| part == ".."))
 }
 
+/// The Firefox policy of a Mac: the file in the app and the managed preferences. `Err`: they
+/// cannot be read or they conflict.
+#[cfg(any(target_os = "macos", test))]
+fn firefox_policy(home: &Path, app: &Path) -> Result<Value, ()> {
+    let mut policy = optional_json(
+        &app.join("Contents/Resources/distribution/policies.json"),
+        false,
+    )?;
+    let plist_policy = managed("org.mozilla.firefox", home)?;
+    if !plist_policy.as_object().is_some_and(Map::is_empty) {
+        // Conflicting policy providers need the browser to resolve precedence.
+        if policy.get("policies").is_some() {
+            return Err(());
+        }
+        policy = serde_json::json!({"policies": plist_policy});
+    }
+    Ok(policy)
+}
+
+/// What the policy alone says about one Firefox key. `None`: the profile of the user decides.
+#[cfg(any(target_os = "macos", test))]
+fn firefox_policy_state(policy: &Value, key: &str) -> Option<Protection> {
+    match policy
+        .pointer("/policies/Preferences")
+        .and_then(|p| p.get(key))
+    {
+        Some(Value::Object(entry)) => {
+            let Some(value) = entry.get("Value") else {
+                return Some(Protection::Unknown);
+            };
+            match entry
+                .get("Status")
+                .and_then(Value::as_str)
+                .unwrap_or("default")
+            {
+                "locked" => Some(firefox_flag(Some(value))),
+                "user" | "default" => None,
+                _ => Some(Protection::Unknown),
+            }
+        }
+        Some(other) => Some(firefox_flag(Some(other))),
+        None => None,
+    }
+}
+
+/// The state that the policy decides alone for Firefox. `None`: a key is left to the profile, and
+/// no key is off by policy.
+#[cfg(any(target_os = "macos", test))]
+fn firefox_decided_by_policy(policy: &Value) -> Option<Protection> {
+    let states: Vec<_> = FIREFOX_KEYS
+        .iter()
+        .map(|key| firefox_policy_state(policy, key))
+        .collect();
+    if states.contains(&Some(Protection::Off)) {
+        return Some(Protection::Off);
+    }
+    let states = states.into_iter().collect::<Option<Vec<_>>>()?;
+    Some(merge(&states))
+}
+
 #[cfg(any(target_os = "macos", test))]
 fn firefox(home: &Path, app: &Path) -> Protection {
     match fs::read_to_string(home.join("Library/Application Support/Firefox/profiles.ini")) {
@@ -366,22 +442,9 @@ fn firefox(home: &Path, app: &Path) -> Protection {
         Err(e) if e.kind() != ErrorKind::NotFound => return Protection::Unknown,
         _ => (),
     }
-    let Ok(mut policy) = optional_json(
-        &app.join("Contents/Resources/distribution/policies.json"),
-        false,
-    ) else {
+    let Ok(policy) = firefox_policy(home, app) else {
         return Protection::Unknown;
     };
-    let Ok(plist_policy) = managed("org.mozilla.firefox", home) else {
-        return Protection::Unknown;
-    };
-    if !plist_policy.as_object().is_some_and(Map::is_empty) {
-        // Conflicting policy providers need the browser to resolve precedence.
-        if policy.get("policies").is_some() {
-            return Protection::Unknown;
-        }
-        policy = serde_json::json!({"policies": plist_policy});
-    }
     let Ok(dirs) = profiles(
         &home.join("Library/Application Support/Firefox/Profiles"),
         true,
@@ -626,12 +689,58 @@ fn linux_at(home: &Path, config: &Path, root: &Path) -> &'static str {
     }
 }
 
+/// The state of an earlier foreground run, as a state of this one. A value that says nothing
+/// about the browsers now, such as `n/a`, is unknown.
 #[cfg(any(target_os = "macos", test))]
-pub fn macos() -> &'static str {
+fn remembered_state(value: &str) -> Protection {
+    match value {
+        "on" => Protection::On,
+        "off" => Protection::Off,
+        _ => Protection::Unknown,
+    }
+}
+
+/// What the policy files alone say about one installed browser in the background job. `None`: the
+/// profile of the user would decide, and macOS blocks a job that reads the data of other apps.
+#[cfg(any(target_os = "macos", test))]
+fn background_state(
+    name: &str,
+    home: &Path,
+    app: &Path,
+    domain: &str,
+    edge: bool,
+) -> Option<Protection> {
+    if name == "Firefox" {
+        match firefox_policy(home, app) {
+            Ok(policy) => firefox_decided_by_policy(&policy),
+            Err(()) => Some(Protection::Unknown),
+        }
+    } else {
+        match chromium_managed(home, domain, edge) {
+            Ok((_, decided)) => decided,
+            Err(()) => Some(Protection::Unknown),
+        }
+    }
+}
+
+/// `web_protection` on a Mac. A foreground run reads the profiles of the browsers. The background
+/// job reads only the company policy: macOS shows "tried to access your data from other apps"
+/// when a job reads the data folder of another app. Where the policy does not decide, the job
+/// reports the value that the app measured last (`Run::Background`), or unknown.
+#[cfg(any(target_os = "macos", test))]
+pub fn macos(run: Run<'_>) -> &'static str {
     let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
         return "unknown";
     };
+    macos_at(&home, Path::new("/"), run)
+}
+
+/// `macos` for the user folder `home` and the system folder `root`.
+#[cfg(any(target_os = "macos", test))]
+fn macos_at(home: &Path, root: &Path, run: Run<'_>) -> &'static str {
     let mut states = vec![];
+    // Browsers that only their profile can decide, in the background job.
+    let mut left_to_profile = vec![];
     for (name, data, domain, edge) in [
         ("Google Chrome", "Google/Chrome", "com.google.Chrome", false),
         (
@@ -649,9 +758,9 @@ pub fn macos() -> &'static str {
         ("Firefox", "", "", false),
     ] {
         let candidates = [
-            PathBuf::from(format!("/Applications/{name}.app")),
+            root.join(format!("Applications/{name}.app")),
             home.join(format!("Applications/{name}.app")),
-            PathBuf::from(format!("/System/Applications/{name}.app")),
+            root.join(format!("System/Applications/{name}.app")),
         ];
         for app in candidates {
             match fs::metadata(&app) {
@@ -662,16 +771,36 @@ pub fn macos() -> &'static str {
                 }
                 Ok(_) => (),
             }
-            let state = if name == "Firefox" {
-                firefox(&home, &app)
-            } else {
-                chromium_browser(&home, data, domain, edge)
+            let state = match run {
+                Run::Foreground if name == "Firefox" => Some(firefox(home, &app)),
+                Run::Foreground => Some(chromium_browser(home, data, domain, edge)),
+                Run::Background { .. } => background_state(name, home, &app, domain, edge),
             };
-            if state == Protection::Unknown {
-                eprintln!("web_protection: {name} settings are unreadable or unsupported");
+            match state {
+                Some(state) => {
+                    if state == Protection::Unknown {
+                        eprintln!("web_protection: {name} settings are unreadable or unsupported");
+                    }
+                    states.push(state);
+                }
+                None => left_to_profile.push(name),
             }
-            states.push(state);
         }
+    }
+    if !left_to_profile.is_empty() {
+        let remembered = match run {
+            Run::Background { web_protection } => web_protection,
+            Run::Foreground => None,
+        };
+        let state = remembered.map_or(Protection::Unknown, remembered_state);
+        if state == Protection::Unknown {
+            for name in left_to_profile {
+                eprintln!(
+                    "web_protection: {name} settings are not read in the background, and the app has no recent value"
+                );
+            }
+        }
+        states.push(state);
     }
     web_protection(&states)
 }
@@ -1721,5 +1850,251 @@ mod missed_mutant_tests {
             fs::create_dir_all(root.path().join(marker)).unwrap();
             assert_eq!(linux_at(&home, &config, root.path()), "unknown");
         }
+    }
+}
+
+#[cfg(test)]
+mod background_tests {
+    use super::*;
+
+    const REMEMBERED_ON: Run<'static> = Run::Background {
+        web_protection: Some("on"),
+    };
+    const NOTHING_REMEMBERED: Run<'static> = Run::Background {
+        web_protection: None,
+    };
+
+    struct Mac {
+        root: tempfile::TempDir,
+    }
+
+    impl Mac {
+        fn new() -> Mac {
+            Mac {
+                root: tempfile::tempdir().unwrap(),
+            }
+        }
+
+        fn home(&self) -> PathBuf {
+            self.root.path().join("Users/fictional")
+        }
+
+        fn at(&self, run: Run<'_>) -> &'static str {
+            macos_at(&self.home(), self.root.path(), run)
+        }
+
+        fn install(&self, name: &str) -> PathBuf {
+            let app = self.root.path().join(format!("Applications/{name}.app"));
+            fs::create_dir_all(&app).unwrap();
+            app
+        }
+
+        /// A Chrome profile that switches Safe Browsing off.
+        fn chrome_profile_off(&self) {
+            let preferences = self
+                .home()
+                .join("Library/Application Support/Google/Chrome/Default/Preferences");
+            fs::create_dir_all(preferences.parent().unwrap()).unwrap();
+            fs::write(preferences, r#"{"safebrowsing":{"enabled":false}}"#).unwrap();
+        }
+
+        /// A Firefox profile that switches Safe Browsing off.
+        fn firefox_profile_off(&self) {
+            let support = self.home().join("Library/Application Support/Firefox");
+            fs::create_dir_all(support.join("Profiles/fictional.default")).unwrap();
+            fs::write(
+                support.join("profiles.ini"),
+                "[Profile0]\nPath=Profiles/fictional.default\n",
+            )
+            .unwrap();
+            fs::write(
+                support.join("Profiles/fictional.default/prefs.js"),
+                "user_pref(\"browser.safebrowsing.malware.enabled\", false);\nuser_pref(\"browser.safebrowsing.phishing.enabled\", false);\n",
+            )
+            .unwrap();
+        }
+
+        /// The policy file of the Firefox app: both Safe Browsing keys with `status`.
+        fn firefox_policy(&self, app: &Path, value: bool, status: &str) {
+            let file = app.join("Contents/Resources/distribution/policies.json");
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            let entry = json!({"Value": value, "Status": status});
+            fs::write(
+                file,
+                json!({"policies": {"Preferences": {
+                    "browser.safebrowsing.malware.enabled": entry,
+                    "browser.safebrowsing.phishing.enabled": entry,
+                }}})
+                .to_string(),
+            )
+            .unwrap();
+        }
+    }
+
+    use serde_json::json;
+
+    #[test]
+    fn the_foreground_reads_the_profiles() {
+        let mac = Mac::new();
+        mac.install("Google Chrome");
+        mac.chrome_profile_off();
+        assert_eq!(mac.at(Run::Foreground), "off");
+    }
+
+    #[test]
+    fn the_background_never_reads_a_chromium_profile() {
+        let mac = Mac::new();
+        mac.install("Google Chrome");
+        mac.chrome_profile_off();
+        // The profile says off. A run that read it could not report on or unknown.
+        assert_eq!(mac.at(REMEMBERED_ON), "on");
+        assert_eq!(mac.at(NOTHING_REMEMBERED), "unknown");
+    }
+
+    #[test]
+    fn the_background_never_reads_a_firefox_profile() {
+        let mac = Mac::new();
+        mac.install("Firefox");
+        mac.firefox_profile_off();
+        assert_eq!(mac.at(Run::Foreground), "off");
+        assert_eq!(mac.at(REMEMBERED_ON), "on");
+        assert_eq!(mac.at(NOTHING_REMEMBERED), "unknown");
+    }
+
+    #[test]
+    fn the_background_does_not_look_for_a_profile_folder() {
+        let mac = Mac::new();
+        mac.install("Google Chrome");
+        // A file where the data folder of Chrome would be: a read of the folder fails, and the
+        // foreground reports unknown for it. The background reports what it remembers.
+        let data = mac.home().join("Library/Application Support/Google");
+        fs::create_dir_all(&data).unwrap();
+        fs::write(data.join("Chrome"), "not a folder").unwrap();
+        assert_eq!(mac.at(Run::Foreground), "unknown");
+        assert_eq!(mac.at(REMEMBERED_ON), "on");
+    }
+
+    #[test]
+    fn a_policy_decides_in_the_background_whatever_is_remembered() {
+        let mac = Mac::new();
+        let app = mac.install("Firefox");
+        mac.firefox_profile_off();
+        mac.firefox_policy(&app, true, "locked");
+        let off = Run::Background {
+            web_protection: Some("off"),
+        };
+        assert_eq!(mac.at(REMEMBERED_ON), "on");
+        assert_eq!(mac.at(NOTHING_REMEMBERED), "on");
+        assert_eq!(mac.at(off), "on");
+        mac.firefox_policy(&app, false, "locked");
+        assert_eq!(mac.at(REMEMBERED_ON), "off");
+        assert_eq!(mac.at(NOTHING_REMEMBERED), "off");
+    }
+
+    #[test]
+    fn a_policy_that_leaves_the_choice_to_the_user_does_not_decide() {
+        let mac = Mac::new();
+        let app = mac.install("Firefox");
+        mac.firefox_policy(&app, true, "default");
+        assert_eq!(mac.at(REMEMBERED_ON), "on");
+        assert_eq!(mac.at(NOTHING_REMEMBERED), "unknown");
+    }
+
+    #[test]
+    fn a_disabling_policy_wins_over_a_remembered_value_for_another_browser() {
+        let mac = Mac::new();
+        mac.install("Google Chrome");
+        let firefox = mac.install("Firefox");
+        mac.firefox_policy(&firefox, false, "locked");
+        assert_eq!(mac.at(REMEMBERED_ON), "off");
+    }
+
+    #[test]
+    fn a_remembered_value_covers_the_browsers_that_a_policy_leaves_open() {
+        let mac = Mac::new();
+        mac.install("Google Chrome");
+        let firefox = mac.install("Firefox");
+        mac.firefox_policy(&firefox, true, "locked");
+        assert_eq!(mac.at(REMEMBERED_ON), "on");
+        assert_eq!(mac.at(NOTHING_REMEMBERED), "unknown");
+        let off = Run::Background {
+            web_protection: Some("off"),
+        };
+        assert_eq!(mac.at(off), "off");
+    }
+
+    #[test]
+    fn a_remembered_value_that_names_no_browser_is_unknown() {
+        let mac = Mac::new();
+        mac.install("Google Chrome");
+        for value in ["n/a", "unknown", "other"] {
+            let run = Run::Background {
+                web_protection: Some(value),
+            };
+            assert_eq!(mac.at(run), "unknown", "{value}");
+        }
+    }
+
+    #[test]
+    fn no_browser_is_not_applicable_in_every_run() {
+        let mac = Mac::new();
+        assert_eq!(mac.at(Run::Foreground), "n/a");
+        assert_eq!(mac.at(REMEMBERED_ON), "n/a");
+        assert_eq!(mac.at(NOTHING_REMEMBERED), "n/a");
+    }
+
+    #[test]
+    fn a_policy_that_cannot_be_read_is_unknown_in_the_background() {
+        let mac = Mac::new();
+        let app = mac.install("Firefox");
+        let file = app.join("Contents/Resources/distribution/policies.json");
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, "not json").unwrap();
+        assert_eq!(mac.at(REMEMBERED_ON), "unknown");
+    }
+
+    #[test]
+    fn what_a_firefox_policy_decides_alone_matches_the_full_reading() {
+        let both_keys = |entry: &Value| {
+            let mut preferences = Map::new();
+            for key in FIREFOX_KEYS {
+                preferences.insert((*key).into(), entry.clone());
+            }
+            json!({"policies": {"Preferences": preferences}})
+        };
+        let profile = |enabled: bool| -> Map<String, Value> {
+            FIREFOX_KEYS
+                .iter()
+                .map(|key| ((*key).into(), Value::Bool(enabled)))
+                .collect()
+        };
+        for entry in [
+            json!({"Value": true, "Status": "locked"}),
+            json!({"Value": false, "Status": "locked"}),
+            json!({"Value": 0, "Status": "locked"}),
+            json!({"Value": true, "Status": "other"}),
+            json!({"Status": "locked"}),
+            json!(false),
+            json!(1),
+            json!({"Value": true}),
+            json!({"Value": true, "Status": "user"}),
+        ] {
+            let policy = both_keys(&entry);
+            match firefox_decided_by_policy(&policy) {
+                // The policy decides alone: the profile changes nothing.
+                Some(state) => {
+                    assert_eq!(firefox_state(&Map::new(), &policy), state, "{entry}");
+                    assert_eq!(firefox_state(&profile(false), &policy), state, "{entry}");
+                    assert_eq!(firefox_state(&profile(true), &policy), state, "{entry}");
+                }
+                // The policy leaves the key to the profile: a profile that says off turns it off.
+                None => assert_eq!(
+                    firefox_state(&profile(false), &policy),
+                    Protection::Off,
+                    "{entry}"
+                ),
+            }
+        }
+        assert_eq!(firefox_decided_by_policy(&json!({})), None);
     }
 }

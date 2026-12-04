@@ -1557,8 +1557,8 @@ const LIBRARY: &[(&str, &str)] = &[
         "Aktualizujte databázi ClamAV příkazem freshclam.",
     ),
     (
-        "Enable Safe Browsing in every installed Chrome, Edge, Brave, or Firefox browser. Safari is not checked because its settings need Full Disk Access.",
-        "Zapněte Bezpečné procházení v každém nainstalovaném prohlížeči Chrome, Edge, Brave nebo Firefox. Safari se nekontroluje, protože jeho nastavení vyžaduje Úplný přístup k disku.",
+        "Enable Safe Browsing in every installed Chrome, Edge, Brave, or Firefox browser. Safari is not checked because its settings need Full Disk Access. On macOS the automatic check reuses the value that the app measured. Open the app to refresh it.",
+        "Zapněte Bezpečné procházení v každém nainstalovaném prohlížeči Chrome, Edge, Brave nebo Firefox. Safari se nekontroluje, protože jeho nastavení vyžaduje Úplný přístup k disku. Automatická kontrola v macOS znovu použije hodnotu, kterou naměřila aplikace. Otevřením aplikace ji obnovíte.",
     ),
     (
         "Update Microsoft Defender security intelligence in Windows Security > Virus & threat protection.",

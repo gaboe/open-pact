@@ -126,10 +126,19 @@ pub(crate) struct Prepared {
     results: BTreeMap<String, ControlValue>,
     virtualized: Option<Virtualized>,
     compliance: BTreeMap<String, bool>,
+    /// Where the checks ran.
+    surface: device_config::Surface,
 }
 
-/// Runs the manifest's checks. A `preview` writes nothing to the home.
-pub(crate) async fn prepare(home: &Home, preview: bool, insecure_dev: bool) -> Result<Prepared> {
+/// Runs the manifest's checks. A `preview` writes nothing to the home. `surface` tells where the
+/// run happens: the scheduled job must not read the data of other apps (see `foreground_value`),
+/// and a run in the foreground keeps what it measured for the job when it sends its claim.
+pub(crate) async fn prepare(
+    home: &Home,
+    preview: bool,
+    insecure_dev: bool,
+    surface: device_config::Surface,
+) -> Result<Prepared> {
     let device_config = match DeviceConfig::load_or_migrate(home, !preview) {
         Ok(config) => Some(config),
         Err(error) => {
@@ -161,11 +170,24 @@ pub(crate) async fn prepare(home: &Home, preview: bool, insecure_dev: bool) -> R
         bail!("device key does not match enrolment");
     }
     let os = crate::current_os()?;
+    let remembered = remembered_for_job(
+        home,
+        surface,
+        os,
+        &manifest,
+        time::OffsetDateTime::now_utc().unix_timestamp(),
+    );
     let (results, virtualized) = {
         let manifest = manifest.clone();
         let config = device_config;
         tokio::task::spawn_blocking(move || {
-            let results = crate::collect_results(&manifest, os, config.as_ref());
+            let run = match surface {
+                device_config::Surface::Check => crate::checks::Run::Foreground,
+                device_config::Surface::Job => crate::checks::Run::Background {
+                    web_protection: remembered.as_deref(),
+                },
+            };
+            let results = crate::collect_results(&manifest, os, config.as_ref(), run);
             let virtualized = crate::disclosable_virtualized(&manifest, crate::virtualized);
             (results, virtualized)
         })
@@ -182,7 +204,47 @@ pub(crate) async fn prepare(home: &Home, preview: bool, insecure_dev: bool) -> R
         results,
         virtualized,
         compliance,
+        surface,
     })
+}
+
+/// What the scheduled job reports for `web_protection` where macOS blocks its own read: the value
+/// of the last foreground run, while it is younger than the manifest's `claim_max_age`. Only the
+/// job on macOS reuses a value.
+fn remembered_for_job(
+    home: &Home,
+    surface: device_config::Surface,
+    os: Os,
+    manifest: &Manifest,
+    now: i64,
+) -> Option<String> {
+    match surface {
+        device_config::Surface::Job if os == Os::Macos => {
+            crate::foreground_value::recent(home, manifest.body().claim_max_age.min_duration(), now)
+        }
+        _ => None,
+    }
+}
+
+/// Keeps the `web_protection` value of a foreground run on macOS for the scheduled job. A failed
+/// write only costs the job its value, so it does not fail the run.
+fn keep_for_job(
+    home: &Home,
+    surface: device_config::Surface,
+    os: Os,
+    results: &BTreeMap<String, ControlValue>,
+    now: i64,
+) {
+    if !matches!(surface, device_config::Surface::Check) || os != Os::Macos {
+        return;
+    }
+    if let Some(ControlValue::Text(value)) = results.get("web_protection")
+        && let Err(error) = crate::foreground_value::store(home, value, now)
+    {
+        eprintln!(
+            "warning: could not keep the web_protection value for the scheduled job: {error:#}"
+        );
+    }
 }
 
 /// How a claim went, after the pipeline printed what happened.
@@ -427,6 +489,14 @@ impl Prepared {
             .error_for_status()?
             .json()
             .await?;
+        // The log verified and the claim goes out: a foreground run keeps its value for the job.
+        keep_for_job(
+            home,
+            self.surface,
+            os,
+            &self.results,
+            time::OffsetDateTime::now_utc().unix_timestamp(),
+        );
         let (csr_pem, csr_der) = crate::vpn_csr(home)?;
         // The claim keeps whole seconds. The report keeps the fraction, so that a reader of the
         // device can order a check against another reading made in the same second.
@@ -725,6 +795,136 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(waits, 0);
+    }
+
+    fn demo_manifest() -> Manifest {
+        Manifest::parse(include_bytes!("../../../examples/manifest.toml")).unwrap()
+    }
+
+    fn measured(value: &str) -> BTreeMap<String, ControlValue> {
+        BTreeMap::from([("web_protection".to_owned(), ControlValue::from(value))])
+    }
+
+    #[test]
+    fn a_foreground_run_keeps_its_value_for_the_job_on_macos() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home(dir.path().to_path_buf());
+        let manifest = demo_manifest();
+        keep_for_job(
+            &home,
+            device_config::Surface::Check,
+            Os::Macos,
+            &measured("off"),
+            1_000,
+        );
+        assert_eq!(
+            remembered_for_job(
+                &home,
+                device_config::Surface::Job,
+                Os::Macos,
+                &manifest,
+                1_060
+            )
+            .as_deref(),
+            Some("off")
+        );
+    }
+
+    #[test]
+    fn only_a_foreground_run_on_macos_keeps_a_value() {
+        let manifest = demo_manifest();
+        for (surface, os) in [
+            (device_config::Surface::Job, Os::Macos),
+            (device_config::Surface::Check, Os::Linux),
+            (device_config::Surface::Check, Os::Windows),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let home = Home(dir.path().to_path_buf());
+            keep_for_job(&home, surface, os, &measured("on"), 1_000);
+            assert_eq!(
+                remembered_for_job(
+                    &home,
+                    device_config::Surface::Job,
+                    Os::Macos,
+                    &manifest,
+                    1_001
+                ),
+                None,
+                "{surface:?} {os:?}"
+            );
+            assert!(!dir.path().join(crate::foreground_value::FILE).exists());
+        }
+    }
+
+    #[test]
+    fn a_run_without_a_text_value_keeps_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home(dir.path().to_path_buf());
+        let results = BTreeMap::from([("web_protection".to_owned(), ControlValue::Integer(1))]);
+        keep_for_job(
+            &home,
+            device_config::Surface::Check,
+            Os::Macos,
+            &results,
+            1_000,
+        );
+        keep_for_job(
+            &home,
+            device_config::Surface::Check,
+            Os::Macos,
+            &BTreeMap::new(),
+            1_000,
+        );
+        assert!(!dir.path().join(crate::foreground_value::FILE).exists());
+    }
+
+    #[test]
+    fn the_job_reuses_a_value_only_while_it_is_younger_than_claim_max_age() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home(dir.path().to_path_buf());
+        let manifest = demo_manifest();
+        // The demo manifest allows a claim of one day.
+        assert_eq!(
+            manifest.body().claim_max_age.min_duration(),
+            Some(time::Duration::hours(24))
+        );
+        keep_for_job(
+            &home,
+            device_config::Surface::Check,
+            Os::Macos,
+            &measured("on"),
+            1_000,
+        );
+        let job = |now| {
+            remembered_for_job(
+                &home,
+                device_config::Surface::Job,
+                Os::Macos,
+                &manifest,
+                now,
+            )
+        };
+        assert_eq!(job(1_000 + 86_399).as_deref(), Some("on"));
+        assert_eq!(job(1_000 + 86_400), None);
+    }
+
+    #[test]
+    fn a_run_off_macos_or_in_the_foreground_reuses_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home(dir.path().to_path_buf());
+        let manifest = demo_manifest();
+        crate::foreground_value::store(&home, "on", 1_000).unwrap();
+        for (surface, os) in [
+            (device_config::Surface::Check, Os::Macos),
+            (device_config::Surface::Job, Os::Linux),
+            (device_config::Surface::Job, Os::Windows),
+        ] {
+            assert_eq!(
+                remembered_for_job(&home, surface, os, &manifest, 1_001),
+                None,
+                "{surface:?} {os:?}"
+            );
+        }
     }
 
     #[tokio::test]

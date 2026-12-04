@@ -97,10 +97,26 @@ pub(crate) fn can_check(os: Os, id: &str) -> bool {
         && !registry.not_applicable.contains(&id)
 }
 
+/// Where a run of checks happens.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Run<'a> {
+    /// The app or a command that a person started. macOS may ask that person, so a check may read
+    /// the data of other apps.
+    Foreground,
+    /// The scheduled job. macOS blocks a job that reads the data of other apps and tells the user
+    /// so, so the checks leave that data alone.
+    Background {
+        /// What a foreground run measured last for `web_protection`, when it is recent enough to
+        /// report again. `None`: there is no such value.
+        web_protection: Option<&'a str>,
+    },
+}
+
 #[allow(dead_code)]
 pub(crate) struct CheckInput<'a> {
     pub(crate) control: &'a Control,
     pub(crate) device_config: Option<&'a DeviceConfig>,
+    pub(crate) run: Run<'a>,
 }
 
 type CheckFn = for<'a> fn(&CheckInput<'a>) -> ControlValue;
@@ -175,7 +191,9 @@ const MACOS: Registry = &[
             _ => common::not_applicable(),
         },
     ),
-    ("web_protection", ignore_input!(macos_v3::web_protection)),
+    ("web_protection", |input| {
+        macos_v3::web_protection(input.run)
+    }),
     ("log_oldest_record_days", |input| {
         match check_version(input, "log_oldest_record_days") {
             2 | 3 => macos_v3::log_oldest_record_days(),
@@ -385,7 +403,9 @@ fn legacy_registry(os: Os) -> LegacyRegistry {
             macos_v3::antimalware_signature_age_days,
         ),
         ("antimalware_full_scan_age_days", common::not_applicable),
-        ("web_protection", macos_v3::web_protection),
+        ("web_protection", || {
+            macos_v3::web_protection(Run::Foreground)
+        }),
         ("log_oldest_record_days", common::not_applicable),
         ("process_audit", common::not_applicable),
         ("remote_wipe", macos_v3::remote_wipe),
@@ -469,10 +489,11 @@ fn legacy_registry(os: Os) -> LegacyRegistry {
 }
 
 /// Runs the registered checks whose id is in `ids`, and no other.
-pub fn run(
+pub(crate) fn run(
     os: Os,
     controls: &[Control],
     device_config: Option<&DeviceConfig>,
+    run: Run<'_>,
 ) -> BTreeMap<String, ControlValue> {
     registry(os)
         .checks
@@ -482,6 +503,7 @@ pub fn run(
             let input = CheckInput {
                 control,
                 device_config,
+                run,
             };
             let value =
                 std::panic::catch_unwind(|| check(&input)).unwrap_or_else(|_| "unknown".into());
@@ -506,7 +528,7 @@ mod tests {
                 controls.push(control);
             }
         }
-        run(os, &controls, None)
+        run(os, &controls, None, Run::Foreground)
     }
 
     #[test]
@@ -570,7 +592,7 @@ mod tests {
             .filter(|control| control.id == "firewall")
             .cloned()
             .collect::<Vec<_>>();
-        let ran = run(Os::Windows, &controls, None);
+        let ran = run(Os::Windows, &controls, None, Run::Foreground);
         assert_eq!(ran.into_keys().collect::<Vec<_>>(), ["firewall"]);
     }
 
@@ -596,7 +618,7 @@ mod tests {
                     )
                 })
                 .collect::<BTreeMap<_, _>>();
-            assert_eq!(run(os, &controls, None), expected, "{os}");
+            assert_eq!(run(os, &controls, None, Run::Foreground), expected, "{os}");
         }
     }
 
@@ -613,7 +635,7 @@ mod tests {
         assert_eq!(control.check, "builtin:screen_lock@2");
         // Off its own OS every check reads unknown; the value is the same for both versions there.
         for os in Os::ALL {
-            let value = run(os, std::slice::from_ref(control), None);
+            let value = run(os, std::slice::from_ref(control), None, Run::Foreground);
             assert!(value.contains_key("screen_lock"), "{os}");
         }
         assert_eq!(
@@ -621,6 +643,8 @@ mod tests {
                 &CheckInput {
                     control,
                     device_config: None,
+
+                    run: Run::Foreground,
                 },
                 "screen_lock"
             ),
@@ -665,21 +689,31 @@ mod tests {
             // read `unknown` from the unreadable one.
             let v2 = |text: &str| {
                 macos_v3::with_log_fixture(text, || {
-                    run(Os::Macos, std::slice::from_ref(&later), None)
+                    run(
+                        Os::Macos,
+                        std::slice::from_ref(&later),
+                        None,
+                        Run::Foreground,
+                    )
                 })
             };
             assert_eq!(v2(&complete)[id], expected, "{id}");
             assert_eq!(v2(&unreadable)[id], "unknown", "{id}");
             // Version 1 stays not applicable on macOS, whatever the log holds.
             let v1 = macos_v3::with_log_fixture(&complete, || {
-                run(Os::Macos, std::slice::from_ref(&first), None)
+                run(
+                    Os::Macos,
+                    std::slice::from_ref(&first),
+                    None,
+                    Run::Foreground,
+                )
             });
             assert_eq!(v1[id], "n/a", "{id}");
             // Off macOS both versions run the same check.
             for os in [Os::Linux, Os::Windows] {
                 assert_eq!(
-                    run(os, std::slice::from_ref(&first), None),
-                    run(os, std::slice::from_ref(&later), None),
+                    run(os, std::slice::from_ref(&first), None, Run::Foreground),
+                    run(os, std::slice::from_ref(&later), None, Run::Foreground),
                     "{id} {os}"
                 );
             }
@@ -717,7 +751,14 @@ mod tests {
             record(3)
         );
         let on_macos = |control: &Control, text: &str| {
-            macos_v3::with_log_fixture(text, || run(Os::Macos, std::slice::from_ref(control), None))
+            macos_v3::with_log_fixture(text, || {
+                run(
+                    Os::Macos,
+                    std::slice::from_ref(control),
+                    None,
+                    Run::Foreground,
+                )
+            })
         };
         assert_eq!(on_macos(&later, &text)[id], ControlValue::Integer(12));
         assert_eq!(on_macos(&later, "not json")[id], "unknown");
@@ -726,8 +767,8 @@ mod tests {
         // Off macOS both versions run the same check.
         for os in [Os::Linux, Os::Windows] {
             assert_eq!(
-                run(os, std::slice::from_ref(&first), None),
-                run(os, std::slice::from_ref(&later), None),
+                run(os, std::slice::from_ref(&first), None, Run::Foreground),
+                run(os, std::slice::from_ref(&later), None, Run::Foreground),
                 "{os}"
             );
         }
@@ -747,6 +788,8 @@ mod tests {
             declares_since_install(&CheckInput {
                 control,
                 device_config,
+
+                run: Run::Foreground,
             })
         };
         // The demo output lists n/a only.

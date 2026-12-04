@@ -691,8 +691,8 @@ pub fn antimalware_full_scan_age_days() -> ControlValue {
     )
 }
 
-pub fn web_protection() -> ControlValue {
-    super::browsers::macos().into()
+pub(super) fn web_protection(run: super::Run<'_>) -> ControlValue {
+    super::browsers::macos(run).into()
 }
 
 #[cfg(test)]

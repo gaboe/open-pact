@@ -228,7 +228,7 @@ fn fix_hint_text(check: &str, value: &str, os: Os, version: u32) -> Option<&'sta
             Some("Update the ClamAV daily database with freshclam.")
         }
         ("web_protection", Os::Macos) => Some(
-            "Enable Safe Browsing in every installed Chrome, Edge, Brave, or Firefox browser. Safari is not checked because its settings need Full Disk Access.",
+            "Enable Safe Browsing in every installed Chrome, Edge, Brave, or Firefox browser. Safari is not checked because its settings need Full Disk Access. On macOS the automatic check reuses the value that the app measured. Open the app to refresh it.",
         ),
         ("antimalware_signature_age_days", Os::Windows) => Some(
             "Update Microsoft Defender security intelligence in Windows Security > Virus & threat protection.",
