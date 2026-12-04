@@ -41,6 +41,11 @@
             </RegistryKey>
           </RegistryKey>
         </Component>
+        <!-- The app reads this folder from the registry to find out that it runs from the package. -->
+        <Component Id="InstallRecord" Guid="*" Bitness="always64">
+          <RegistryValue Root="HKLM" Key="SOFTWARE\open-pact\open-pact-client" Name="InstallLocation"
+                         Type="string" Value="[InstallFolder]" KeyPath="yes" />
+        </Component>
       </Directory>
     </StandardDirectory>
     <StandardDirectory Id="ProgramMenuFolder" />
@@ -48,6 +53,7 @@
       <ComponentRef Id="Client" />
       <ComponentRef Id="ClientJob" />
       <ComponentRef Id="App" />
+      <ComponentRef Id="InstallRecord" />
     </Feature>
   </Package>
 </Wix>

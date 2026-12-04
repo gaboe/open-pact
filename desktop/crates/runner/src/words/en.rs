@@ -118,6 +118,19 @@ pub const WORDS: Words = Words {
         done: |version: &str| {
             format!("open-pact {version} is installed. Quit the app and open it again to use it.")
         },
+        restart_windows: |version: &str| {
+            format!("open-pact {version} is installed. Restart Windows to finish the update.")
+        },
+        elevated: |version: &str| {
+            format!(
+                "open-pact {version} is available. This app runs as administrator and does not update itself. Close it and open it again without administrator rights."
+            )
+        },
+        scoop_global: |version: &str| {
+            format!(
+                "open-pact {version} is available. This is a global Scoop install, so the app cannot update it. Run \"scoop update open-pact-desktop --global\" in PowerShell as administrator."
+            )
+        },
         update_button: "Update",
         retry_button: "Try again",
         check_newer: |version: &str| format!("open-pact {version} is available."),
@@ -136,6 +149,9 @@ pub const WORDS: Words = Words {
         app_update_brings_cli: ". Update the app to get it.",
         no_usable_version: "No update was found. Try again later.",
         no_installer: "This computer cannot be updated from the app. Ask IT for the new version.",
+        uac_cancelled: "the administrator confirmation was cancelled, so nothing was installed",
+        not_recorded: "the result could not be recorded",
+        uac_cancelled_task: "the administrator confirmation was cancelled, so the task for the whole computer was not set up",
     },
     link: LinkWords {
         not_join: "This link is not an open-pact invitation.",
@@ -325,6 +341,11 @@ pub const WORDS: Words = Words {
                 "Another copy of the open-pact helper program is on this computer: {copy}. The background task uses only {runs_only}. Remove the other copy."
             )
         },
+        install_for_computer_administrator: "Install for the whole computer (needs administrator)",
+        press_install_for_computer: "Press Install for the whole computer (needs administrator) in the Background task row. Windows can ask for an administrator twice: once for the installer and once for the computer-wide task.",
+        update_through_msi: "The helper program for the whole computer comes from the open-pact installer (MSI). Update open-pact through the installer.",
+        client_by_it: "The helper program for the whole computer is not ready. IT can set it up. The exact steps are in the details for IT.",
+        administrator_by_it: "This change needs administrator rights. The script for IT is in the details.",
         machine_copy: |path: &str| format!("Computer-wide copy, managed by IT: {path}"),
         output_of_removal: "What removing did",
         revoked_title: "IT removed this computer",
@@ -765,6 +786,8 @@ pub const WORDS: Words = Words {
             .to_owned()
         },
         system_job_finished: "The administrator step finished. The main screen shows if the computer-wide task is working.",
+        computer_installed: "open-pact is installed for the whole computer. The main screen shows if the computer-wide task can be set up now.",
+        computer_install_restart: "open-pact is installed for the whole computer. Restart Windows to finish it.",
         verdicts: &[("alarm", "serious problem")],
         not_installed: "the helper program is not set up yet",
         accepted: "accepted",
@@ -1356,6 +1379,10 @@ const LIBRARY: &[(&str, &str)] = &[
         "The app could not find your user profile, so it cannot set up the computer-wide task. Tell IT.",
     ),
     (
+        "This app runs as administrator, so it does not install anything for the whole computer. Close it and open it again without administrator rights.",
+        "This app runs as administrator, so it does not set up the whole computer. Close it and open it again without administrator rights.",
+    ),
+    (
         "{} is the copy that the scheduled job runs, so it is not removed.",
         "{} is the copy that the background task uses, so it stays.",
     ),
@@ -1373,7 +1400,11 @@ const LIBRARY: &[(&str, &str)] = &[
     ),
     (
         "Run the client as a SYSTEM scheduled task or an administrator. Check that the Windows security provider and event logs are available.",
-        "The app could not check this without administrator rights. Tell IT.",
+        "This check needs the computer-wide task. Press Set up (needs administrator) in the Background task row: Windows asks for an administrator once. If there is no such button, ask IT.",
+    ),
+    (
+        "Run the client as a SYSTEM scheduled task or an administrator, by installing it for the whole computer. Check that the Windows security provider and event logs are available.",
+        "This check needs the computer-wide task. Press Install for the whole computer (needs administrator) in the Background task row: Windows can ask for an administrator twice, once for the installer and once for the computer-wide task. If there is no such button, ask IT.",
     ),
     (
         "This platform does not provide a built-in remote erase check.",

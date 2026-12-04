@@ -230,6 +230,13 @@ pub enum CheckOutcome {
     Newer(String),
     /// The newer release is already installed and waits for a reopen.
     Installed(String),
+    /// The newer release is installed, and Windows has to restart before it is in place.
+    RestartWindows(String),
+    /// A newer release exists, and this app runs as administrator, which does not update itself.
+    Elevated(String),
+    /// A newer release exists, and this app is a global Scoop install: the administrator updates it
+    /// with Scoop.
+    ScoopGlobal(String),
     Current,
     Failed(CheckError),
 }
@@ -240,14 +247,36 @@ pub fn check_outcome(
     before: &UpdateState,
     result: Result<Option<String>, CheckError>,
 ) -> Option<CheckOutcome> {
+    match check_outcome_as(before, result, update::running_elevated()) {
+        Some(CheckOutcome::Newer(version) | CheckOutcome::Elevated(version))
+            if update::scoop_global_here() =>
+        {
+            Some(CheckOutcome::ScoopGlobal(version))
+        }
+        outcome => outcome,
+    }
+}
+
+/// `check_outcome` for an app that runs elevated or not.
+pub fn check_outcome_as(
+    before: &UpdateState,
+    result: Result<Option<String>, CheckError>,
+    elevated: bool,
+) -> Option<CheckOutcome> {
     if before.running() {
         return None;
     }
     Some(match result {
-        // After an install the app asks for a reopen, whatever the check found.
+        // After an install the app asks for a reopen, or for a restart of Windows, whatever the
+        // check found.
+        Ok(_) if matches!(before, UpdateState::RestartWindows(_)) => {
+            CheckOutcome::RestartWindows(before.installed().unwrap_or_default().to_owned())
+        }
         Ok(_) if before.installed().is_some() => {
             CheckOutcome::Installed(before.installed().unwrap_or_default().to_owned())
         }
+        // An app that runs as administrator does not update itself.
+        Ok(Some(version)) if elevated => CheckOutcome::Elevated(version),
         Ok(Some(version)) => CheckOutcome::Newer(version),
         Ok(None) => CheckOutcome::Current,
         Err(error) => CheckOutcome::Failed(error),
@@ -281,6 +310,24 @@ pub fn check_prompt(words: &Words, outcome: &CheckOutcome, current: &str) -> Che
             level: PromptLevel::Info,
             title: (w.check_installed)(version),
             detail: (w.check_current_detail)(current),
+            buttons: vec![PromptButton::ok(w.check_ok_button)],
+        },
+        CheckOutcome::RestartWindows(version) => CheckPrompt {
+            level: PromptLevel::Info,
+            title: (w.restart_windows)(version),
+            detail: (w.check_current_detail)(current),
+            buttons: vec![PromptButton::ok(w.check_ok_button)],
+        },
+        CheckOutcome::Elevated(version) => CheckPrompt {
+            level: PromptLevel::Info,
+            title: (w.check_newer)(version),
+            detail: (w.elevated)(version),
+            buttons: vec![PromptButton::ok(w.check_ok_button)],
+        },
+        CheckOutcome::ScoopGlobal(version) => CheckPrompt {
+            level: PromptLevel::Info,
+            title: (w.check_newer)(version),
+            detail: (w.scoop_global)(version),
             buttons: vec![PromptButton::ok(w.check_ok_button)],
         },
         CheckOutcome::Current => CheckPrompt {
@@ -419,6 +466,9 @@ pub fn watch_updates<V: 'static>(
     cx.spawn(async move |this, cx| {
         loop {
             let runner = runner.with_timeout(Duration::from_secs(10));
+            // The outcome file is not read here: [`watch_outcome`] polls it, and an operation of the
+            // window reads it when it ends. A read in the middle of an operation would take a file
+            // that the operation waits for.
             let found = cx
                 .background_executor()
                 .spawn(async move { update::check(&runner) })
@@ -432,6 +482,74 @@ pub fn watch_updates<V: 'static>(
                 break;
             }
             cx.background_executor().timer(update::CHECK_EVERY).await;
+        }
+    })
+    .detach();
+}
+
+/// How often the open window looks for a join link that a second process left in the data folder.
+pub const LINK_POLL: Duration = Duration::from_secs(1);
+
+/// Passes the join links that a second process of `app` left for this window into `queue`, once a
+/// second. Without a data folder (off Windows) nothing runs.
+pub fn watch_pending_links<V: 'static>(
+    cx: &mut Context<V>,
+    app: crate::update::App,
+    queue: crate::link::LinkQueue,
+) {
+    let Some(folder) = crate::update::outcome_dir() else {
+        return;
+    };
+    cx.spawn(async move |this, cx| {
+        loop {
+            cx.background_executor().timer(LINK_POLL).await;
+            if this.update(cx, |_, _| ()).is_err() {
+                break;
+            }
+            crate::single_window::pass_pending_links(&folder, app, &queue);
+        }
+    })
+    .detach();
+}
+
+/// How often a running app looks for the outcome file of an update script.
+pub const OUTCOME_POLL: Duration = Duration::from_secs(30);
+
+/// Looks for an outcome file every 30 seconds while the window is open (a metadata check; the file
+/// is read only when it is there), so an update script that ends later shows its outcome soon, not
+/// with the check of the next day. `busy` says that an operation of the window runs: it reads the
+/// file itself when it ends, so a tick leaves the file alone.
+///
+/// A failure that arrives while a newer offer is shown does not replace the offer: `note` gets it, so
+/// the app shows its cause as a notice.
+pub fn watch_outcome<V: 'static>(
+    cx: &mut Context<V>,
+    state: fn(&mut V) -> &mut UpdateState,
+    busy: fn(&V) -> bool,
+    note: fn(&mut V, UpdateState),
+) {
+    cx.spawn(async move |this, cx| {
+        loop {
+            cx.background_executor().timer(OUTCOME_POLL).await;
+            let alive = this.update(cx, |view, cx| {
+                if busy(view) {
+                    return;
+                }
+                let before = state(view).clone();
+                let (after, unseen) = before.clone().after_poll();
+                let mut changed = after != before;
+                *state(view) = after;
+                if let Some(failure) = unseen {
+                    note(view, failure);
+                    changed = true;
+                }
+                if changed {
+                    cx.notify();
+                }
+            });
+            if alive.is_err() {
+                break;
+            }
         }
     })
     .detach();
@@ -462,7 +580,9 @@ fn begin_update<V: 'static>(
     words: &'static Words,
     state: fn(&mut V) -> &mut UpdateState,
 ) {
-    if !current.may_start() {
+    // An app that runs as administrator does not update itself: the update would run in the account
+    // of whoever approved the prompt, and the app files belong to the user.
+    if !current.may_start() || update::running_elevated() {
         return;
     }
     let exe = std::env::current_exe().unwrap_or_default();
@@ -490,11 +610,16 @@ fn begin_update<V: 'static>(
             })
             .await;
         let _ = this.update(cx, |view, cx| {
-            *state(view) = match result {
-                Ok(()) => UpdateState::Done(version),
-                Err(error) => UpdateState::Failed(version, error),
+            *state(view) = match &result {
+                // The update goes on in a process that waits for this app to quit.
+                Ok(finished) if finished.quit => UpdateState::Running(version),
+                Ok(finished) => finished.state(version),
+                Err(error) => UpdateState::Failed(version, error.clone()),
             };
             cx.notify();
+            if matches!(result, Ok(finished) if finished.quit) {
+                cx.quit();
+            }
         });
     })
     .detach();
@@ -1982,7 +2107,7 @@ fn shoot<V: Render + 'static>(
 mod tests {
     use super::{
         CheckOutcome, CheckPrompt, RingArc, SIDEBAR_MIN, SIDEBAR_WIDTH, app_menu,
-        appearance_is_dark, check_outcome, check_prompt, exit_line, may_check_now,
+        appearance_is_dark, check_outcome_as, check_prompt, exit_line, may_check_now,
         record_frame_failure, ring_arcs, sidebar_max_for, take_frame_failure, weighted_arcs,
     };
     use crate::update::{CheckError, UpdateState};
@@ -2057,28 +2182,56 @@ mod tests {
         let found = || Ok(Some("0.9.0".to_owned()));
         let done = UpdateState::Done("0.9.0".into());
         assert_eq!(
-            check_outcome(&done, found()),
+            check_outcome_as(&done, found(), false),
             Some(CheckOutcome::Installed("0.9.0".into()))
         );
         let running = UpdateState::Running("0.9.0".into());
-        assert_eq!(check_outcome(&running, found()), None);
+        assert_eq!(check_outcome_as(&running, found(), false), None);
         assert_eq!(
-            check_outcome(&UpdateState::None, found()),
+            check_outcome_as(&UpdateState::None, found(), false),
             Some(CheckOutcome::Newer("0.9.0".into()))
         );
         // Done stays the answer for an older, the same, a missing or any other version.
         let other = UpdateState::Done("0.8.5".into());
         assert_eq!(
-            check_outcome(&other, found()),
+            check_outcome_as(&other, found(), false),
             Some(CheckOutcome::Installed("0.8.5".into()))
         );
         assert_eq!(
-            check_outcome(&done, Ok(Some("0.8.0".to_owned()))),
+            check_outcome_as(&done, Ok(Some("0.8.0".to_owned())), false),
             Some(CheckOutcome::Installed("0.9.0".into()))
         );
         assert_eq!(
-            check_outcome(&done, Ok(None)),
+            check_outcome_as(&done, Ok(None), false),
             Some(CheckOutcome::Installed("0.9.0".into()))
+        );
+    }
+
+    #[test]
+    fn a_restart_of_windows_and_an_elevated_app_each_get_their_own_dialog() {
+        let restart = UpdateState::RestartWindows("0.9.0".into());
+        assert_eq!(
+            check_outcome_as(&restart, Ok(Some("0.9.1".to_owned())), false),
+            Some(CheckOutcome::RestartWindows("0.9.0".into()))
+        );
+        let en = check_prompt(&EN, &CheckOutcome::RestartWindows("0.9.0".into()), "0.8.0");
+        assert!(en.title.contains("Restart Windows"), "{}", en.title);
+        assert_eq!(labels(&en), ["OK"]);
+        assert_eq!(
+            check_outcome_as(&UpdateState::None, Ok(Some("0.9.0".to_owned())), true),
+            Some(CheckOutcome::Elevated("0.9.0".into()))
+        );
+        assert_eq!(
+            check_outcome_as(&UpdateState::None, Ok(Some("0.9.0".to_owned())), false),
+            Some(CheckOutcome::Newer("0.9.0".into()))
+        );
+        let elevated = check_prompt(&EN, &CheckOutcome::Elevated("0.9.0".into()), "0.8.0");
+        assert_eq!(elevated.title, "open-pact 0.9.0 is available.");
+        assert_eq!(elevated.detail, (EN.update.elevated)("0.9.0"));
+        assert_eq!(
+            labels(&elevated),
+            ["OK"],
+            "no Update button for an elevated app"
         );
     }
 

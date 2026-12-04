@@ -10,7 +10,7 @@ Install the client with the package manager for your platform:
 brew install gaboe/tap/open-pact
 ```
 
-On Windows, the release MSI installs the desktop app and the client for all users. See [Install the machine client](#install-the-machine-client-for-the-system-job). To install the client alone, add the Scoop bucket and install it:
+On Windows, install the release MSI (`open-pact-client-x86_64-pc-windows-msvc.msi`). It installs the desktop app and the client for all users in Program Files, lists them in Windows Settings, and holds the machine client that the computer-wide task needs. See [Install the machine client](#install-the-machine-client-for-the-system-job). The zip and Scoop installs stay supported for a computer where nobody can approve an administrator prompt, and the app treats them as described in [Windows installs and updates](#windows-installs-and-updates). To install the client alone, add the Scoop bucket and install it:
 
 ```powershell
 scoop bucket add gaboe https://github.com/gaboe/scoop-bucket
@@ -30,6 +30,20 @@ sudo dnf install ./open-pact-client-0.8.5-1.x86_64.rpm
 ```
 
 Homebrew and Scoop check the SHA-256 value recorded in their formula or manifest. They do not verify the Cosign signature. The Linux commands install local files, so verify them with the release steps below before you install them. Run `brew upgrade` or `scoop update open-pact` to update an installed client. For APT or DNF, download and install each new release when you choose to update.
+
+## Windows installs and updates
+
+The desktop app finds out how it was installed: it is the MSI only when its exe is inside the install folder of an open-pact MSI product that Windows Installer has registered (the MSI records it under `HKLM\SOFTWARE\open-pact\open-pact-client` as `InstallLocation`), under `apps\open-pact-desktop` it is Scoop, and anywhere else it is the zip. A zip under Program Files is a zip. The guide to a subcontractor recommends the MSI.
+
+| Install | Update button | Computer-wide task |
+| --- | --- | --- |
+| MSI | Downloads the release MSI, checks it against `SHA256SUMS`, copies it into a folder that only administrators write, checks it again there and runs `msiexec /i <msi> /qn /norestart`. One UAC prompt. Windows Installer closes the app and opens it again. | The MSI holds the machine client. |
+| Scoop | `scoop update open-pact-desktop`. | Like the zip. |
+| Zip | Replaces its files in its own folder. No prompt. | Needs the machine client in `%ProgramFiles%\open-pact-client`: see below. |
+
+The script `desktop/scripts/install-desktop.ps1` of the release tag reads `OPEN_PACT_INSTALL_KIND` (`msi`, `msi-machine` or `zip`) from the app. Without it the script treats the app as a zip, with one exception: an app of v0.10.2 or older names only its folder, and when the registry of Windows Installer registers the MSI for exactly that folder, the script takes the MSI path (it also writes the restart file for both apps and ends with 3010 for such an app); a folder under Program Files alone decides nothing. A Scoop app updates through a hidden PowerShell that waits for the app to close, stops the other app of the package that still runs from the package folder, and runs `scoop update open-pact-desktop`; both ways write `%LOCALAPPDATA%\open-pact\update-outcome-client.<pid>-<start>.json` (the admin app: `update-outcome-admin.<pid>-<start>.json`), named after the process id and the start time of the app that started the script; the operation reads its own file, and the next start of the app, or the poll of another window, takes the files of processes that are gone. The Scoop script finds the app through the `current` folder of the package. An app that runs as administrator does not update itself. msiexec exit code 3010 means that Windows has to restart: the script writes `restart-pending-client.json` (`restart-pending-admin.json`) and ends with the exit code 3010, and the app says so at each start until Windows has restarted. The SYSTEM task step waits for that restart. An app under the global Scoop root is not updated from the app: it shows `scoop update open-pact-desktop --global` for an administrator.
+
+A zip or Scoop install has no machine client. The app never copies its own tool into Program Files. The one button **Install for the whole computer (needs administrator)** downloads the release MSI of the app's own version, checks it against the `SHA256SUMS` of the release, checks the hash again in a folder that only administrators write, and runs it with one UAC prompt. Then the computer-wide task follows through its own prompt, and an administrator who joins from that app needs no script. A device on the per-user task gets the same button: the install of the SYSTEM task prints the old task as XML, deletes it, creates the SYSTEM task, and registers the old XML again when that fails. After a zip or Scoop update, a machine client older than the app shows as outdated with the same button. A user who is no administrator keeps the per-user task. The checks that only an administrator can read stay `unknown` and say so, with the button that fixes it. An MSI app updates through the MSI; the status says so.
 
 ## Install the macOS packages
 

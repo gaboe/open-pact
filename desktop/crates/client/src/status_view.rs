@@ -409,24 +409,29 @@ impl AppView {
                 // A narrow window puts the button under the state.
                 .when(self.narrow, |value| value.flex_col().items_end().gap_1())
                 .child(job_text(w, &raw))
-                .when(install_button_shown(&status.schedule, &raw), |value| {
-                    value.child(
-                        self.in_view(
-                            "install-job",
-                            Button::new("install-job")
-                                .label(if self.system_route {
-                                    w.status.install_job_administrator
-                                } else {
-                                    w.issue.install_job
-                                })
-                                .small()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.run(Operation::Schedule(true), cx)
-                                })),
-                            cx,
-                        ),
-                    )
-                })
+                .when(
+                    install_button_shown_with(&status.schedule, &raw, self.machine()),
+                    |value| {
+                        value.child(
+                            self.in_view(
+                                "install-job",
+                                Button::new("install-job")
+                                    .label(if self.machine_msi {
+                                        w.status.install_for_computer_administrator
+                                    } else if self.system_route {
+                                        w.status.install_job_administrator
+                                    } else {
+                                        w.issue.install_job
+                                    })
+                                    .small()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.run(install_job_operation(this.machine_msi), cx)
+                                    })),
+                                cx,
+                            ),
+                        )
+                    },
+                )
                 .into_any_element()
         }));
         for (label, text) in schedule_fix_rows(w, &status.schedule, &status.issues) {
@@ -852,6 +857,7 @@ impl AppView {
         let w = self.lang.words();
         // The strip at the top of the screen carries the button that reviews a waiting manifest.
         let waiting = review_pending(status);
+        let machine_msi = self.machine_msi;
         let shown = issue_action_shown(&status.schedule, item.action)
             .filter(|action| !(waiting && matches!(action, IssueAction::Review)));
         let button = shown.map(|action| {
@@ -861,7 +867,7 @@ impl AppView {
             let view = cx.entity();
             let on_click = move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
                 let operation = match action {
-                    IssueAction::InstallJob => Operation::Schedule(true),
+                    IssueAction::InstallJob => install_job_operation(machine_msi),
                     IssueAction::TurnOffJob => Operation::Schedule(false),
                     IssueAction::Retry => Operation::Status,
                     IssueAction::CheckNow => Operation::Check,
@@ -873,6 +879,8 @@ impl AppView {
             let button = Button::new(("issue-action", index))
                 .label(if is_check {
                     check_now.label.to_string()
+                } else if machine_msi && matches!(action, IssueAction::InstallJob) {
+                    w.status.install_for_computer_administrator.to_string()
                 } else {
                     action.label(w)
                 })
@@ -1005,11 +1013,23 @@ impl AppView {
     }
 }
 
+/// What "install or update the job" does for a task of the user: the release MSI of the computer
+/// when the status says the helper program of the computer is missing (`machine_msi`), else the
+/// plain schedule call. The row of the task and the card that fixes it both call this.
+fn install_job_operation(machine_msi: bool) -> Operation {
+    if machine_msi {
+        Operation::InstallForComputer
+    } else {
+        Operation::Schedule(true)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     // Named imports: a glob would bring in the `#[gpui::test]` macro in place of `#[test]`.
     use super::{
-        Centre, centre_of, is_unmapped_rejection, pal, review_pending, ring_colors, ring_shape,
+        Centre, Operation, centre_of, install_job_operation, is_unmapped_rejection, pal,
+        review_pending, ring_colors, ring_shape,
     };
     use open_pact_client::status::{Issue, Urgency};
     use runner::lang::Lang;
@@ -1017,6 +1037,20 @@ mod tests {
     use runner::status_text::headline_fixed;
     use runner::status_text::{Device, IssueView, issue_view_local};
     use runner::text::Tone;
+
+    /// A ZIP or Scoop app with a stale task of the user and no client for the computer: the row and
+    /// the fix card both send the MSI call, not the schedule call that ends at the missing client.
+    #[test]
+    fn the_job_card_installs_for_the_computer_when_the_client_is_missing() {
+        assert!(matches!(
+            install_job_operation(true),
+            Operation::InstallForComputer
+        ));
+        assert!(matches!(
+            install_job_operation(false),
+            Operation::Schedule(true)
+        ));
+    }
 
     #[test]
     fn the_review_button_shows_only_for_a_manifest_the_device_has_not_signed() {

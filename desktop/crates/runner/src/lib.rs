@@ -20,6 +20,7 @@ pub mod restart;
 pub mod results;
 #[cfg(all(feature = "client", any(test, feature = "snapshot")))]
 pub mod samples;
+pub mod single_window;
 #[cfg(feature = "client")]
 pub mod status_text;
 pub mod text;
@@ -362,6 +363,46 @@ impl Runner {
                 end: End::Ended,
                 ..Default::default()
             });
+    }
+
+    /// Starts a command that outlives this app and does not wait for it: its output goes nowhere,
+    /// and no console window shows. The log holds the command, with no result.
+    pub fn start_detached(&self, program: &Path, args: &[String]) -> Result<(), String> {
+        let mut command = command(program);
+        command
+            .args(args)
+            .envs(self.env.iter().map(|(key, value)| (key, value)))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        // A new process group, so that nothing that ends this app's group ends the command.
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(0x0800_0000 | 0x0000_0200);
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            command.process_group(0);
+        }
+        let child = command
+            .spawn()
+            .map_err(|e| format!("{}: {e}. Install the command and retry.", program.display()))?;
+        self.log
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(CommandLog {
+                program: program.display().to_string(),
+                args: self.shown_args.clone().unwrap_or_else(|| args.to_vec()),
+                ..Default::default()
+            });
+        // Reap it if it ends while this app still runs.
+        std::thread::spawn(move || {
+            let mut child = child;
+            let _ = child.wait();
+        });
+        Ok(())
     }
 
     pub fn logs(&self) -> Vec<CommandLog> {

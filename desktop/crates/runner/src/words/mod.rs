@@ -159,6 +159,14 @@ pub struct UpdateWords {
     pub running: fn(&str) -> String,
     pub failed: fn(&str, &str) -> String,
     pub done: fn(&str) -> String,
+    /// Installed, and Windows has to restart before the new version is in place. The argument is the version.
+    pub restart_windows: fn(&str) -> String,
+    /// A newer version exists, and this app runs as administrator, which does not update itself.
+    /// The argument is the version.
+    pub elevated: fn(&str) -> String,
+    /// A newer version exists, and the app is a global Scoop install: Scoop needs administrator
+    /// rights for it, so the app does not update it. The text says the command. The argument is the version.
+    pub scoop_global: fn(&str) -> String,
     pub update_button: &'static str,
     pub retry_button: &'static str,
     /// The dialog of "Check for Updates…": a newer release exists. The argument is the version.
@@ -181,6 +189,12 @@ pub struct UpdateWords {
     pub no_usable_version: &'static str,
     /// The system has no installer command for the update.
     pub no_installer: &'static str,
+    /// The cause of a failed update when the owner cancelled the administrator prompt.
+    pub uac_cancelled: &'static str,
+    /// The cause of an update that ran, but whose result the script could not record.
+    pub not_recorded: &'static str,
+    /// The prompt of the second step (the SYSTEM task) was cancelled: the MSI may be installed.
+    pub uac_cancelled_task: &'static str,
 }
 
 /// The texts of the join link and of the screens that go with it: what a link that the app refuses
@@ -378,6 +392,17 @@ pub struct StatusWords {
     pub stays_while_job_runs: &'static str,
     pub all_users_machine_client: &'static str,
     pub other_copy: fn(&str, &str) -> String,
+    /// The administrator button that installs the release MSI for the whole computer.
+    pub install_for_computer_administrator: &'static str,
+    /// The line that points at that button.
+    pub press_install_for_computer: &'static str,
+    /// The helper program of the computer belongs to the MSI, and the MSI updates it.
+    pub update_through_msi: &'static str,
+    /// The computer-wide helper program needs IT, and the steps are in the details for IT.
+    pub client_by_it: &'static str,
+    /// A change of the computer-wide task was refused for want of administrator rights, and the
+    /// script for IT is in the details.
+    pub administrator_by_it: &'static str,
     pub machine_copy: fn(&str) -> String,
     pub output_of_removal: &'static str,
     pub revoked_title: &'static str,
@@ -693,6 +718,10 @@ pub struct EngineWords {
     #[cfg(feature = "client")]
     pub retarget_done: fn(open_pact_client::Retarget) -> String,
     pub system_job_finished: &'static str,
+    /// The release MSI is installed for the whole computer.
+    pub computer_installed: &'static str,
+    /// The same, and Windows has to restart before the install is in place.
+    pub computer_install_restart: &'static str,
     /// The verdicts of a status as (English, text). See `status_text::verdict_word`.
     pub verdicts: &'static [(&'static str, &'static str)],
     pub not_installed: &'static str,
@@ -897,6 +926,17 @@ pub fn policy_text(w: &Words, english: &str) -> String {
 /// sentences that fit are worded on their own. What no entry fits stays as the library wrote it: a
 /// path, a command or a name stays too.
 pub fn library_text(w: &Words, english: &str) -> String {
+    // The code that the install script gives for a cancelled administrator prompt is no English
+    // sentence: the words of the language name the cause.
+    if english == crate::update::CAUSE_UAC_CANCELLED {
+        return w.update.uac_cancelled.to_owned();
+    }
+    if english == crate::update::CAUSE_UAC_CANCELLED_TASK {
+        return w.update.uac_cancelled_task.to_owned();
+    }
+    if english == crate::update::CAUSE_NOT_RECORDED {
+        return w.update.not_recorded.to_owned();
+    }
     let with = |mark, part: &str| match mark {
         Mark::Kept => part.to_owned(),
         Mark::Schedule => schedule_sentence(w, part),
@@ -1146,7 +1186,17 @@ pub(crate) mod wording_checks {
             EN.chrome.background_stopped,
             EN.update.no_usable_version,
             EN.update.no_installer,
+            EN.update.uac_cancelled,
+            EN.update.not_recorded,
+            EN.update.uac_cancelled_task,
+            EN.status.install_for_computer_administrator,
+            EN.status.press_install_for_computer,
+            EN.status.update_through_msi,
+            EN.status.client_by_it,
+            EN.status.administrator_by_it,
             EN.engine.system_job_finished,
+            EN.engine.computer_installed,
+            EN.engine.computer_install_restart,
             EN.engine.not_installed,
             EN.engine.accepted,
             EN.engine.needs_admin,
@@ -1373,7 +1423,26 @@ pub(crate) mod wording_checks {
             (EN.chrome.background_stopped, CS.chrome.background_stopped),
             (EN.update.no_usable_version, CS.update.no_usable_version),
             (EN.update.no_installer, CS.update.no_installer),
+            (EN.update.uac_cancelled, CS.update.uac_cancelled),
+            (EN.update.not_recorded, CS.update.not_recorded),
+            (EN.update.uac_cancelled_task, CS.update.uac_cancelled_task),
+            (
+                EN.status.install_for_computer_administrator,
+                CS.status.install_for_computer_administrator,
+            ),
+            (
+                EN.status.press_install_for_computer,
+                CS.status.press_install_for_computer,
+            ),
+            (EN.status.update_through_msi, CS.status.update_through_msi),
+            (EN.status.client_by_it, CS.status.client_by_it),
+            (EN.status.administrator_by_it, CS.status.administrator_by_it),
             (EN.engine.system_job_finished, CS.engine.system_job_finished),
+            (EN.engine.computer_installed, CS.engine.computer_installed),
+            (
+                EN.engine.computer_install_restart,
+                CS.engine.computer_install_restart,
+            ),
             (EN.engine.not_installed, CS.engine.not_installed),
             (EN.engine.accepted, CS.engine.accepted),
             (EN.engine.needs_admin, CS.engine.needs_admin),
@@ -1908,6 +1977,9 @@ mod tests {
             (CS.update.running)("0.1.1"),
             (CS.update.failed)("0.1.1", "fictional error"),
             (CS.update.done)("0.1.1"),
+            (CS.update.restart_windows)("0.1.1"),
+            (CS.update.elevated)("0.1.1"),
+            (CS.update.scoop_global)("0.1.1"),
             (CS.update.cli_available)("0.6.1"),
             (CS.link.invalid)("fictional reason"),
             (CS.link.gateway)("pact.example.com"),
@@ -1974,7 +2046,7 @@ mod tests {
         include_str!("../../../../../crates/open-pact-client/src/status.rs");
     const HINTS_SOURCE: &str =
         include_str!("../../../../../crates/open-pact-client/src/checks/hints.rs");
-    const SOURCES: [&str; 15] = [
+    const SOURCES: [&str; 16] = [
         STATUS_SOURCE,
         HINTS_SOURCE,
         include_str!("../../../../../crates/open-pact-client/src/uninstall.rs"),
@@ -1989,6 +2061,8 @@ mod tests {
         include_str!("../engine.rs"),
         include_str!("../samples.rs"),
         include_str!("../restart.rs"),
+        // The app words the hint of a check for the button that its own row shows.
+        include_str!("../status_text.rs"),
         include_str!("../../../client/src/main.rs"),
     ];
     /// Pieces that the sources write by their format and not as one text: the debug form of an

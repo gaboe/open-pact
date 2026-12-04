@@ -55,6 +55,7 @@ mod fake_gateway;
 mod home_fs;
 mod home_lock;
 mod host;
+mod it_text;
 mod json_out;
 mod locallog;
 pub mod machine;
@@ -118,6 +119,9 @@ use sha2::{Digest, Sha256};
 
 pub use checks::fix_hint_for_rule_requiring;
 pub use host::{Host, InputSource, InterruptFuture, Interrupted, with_host};
+pub use it_text::{
+    AdministratorNeeded, Failure, ItError, ItText, failure_of, is_administrator_needed,
+};
 pub use json_out::{ClaimReport, ControlReport, JoinStep, StepState, WAITING_FOR_JOB};
 pub use schedule::CONNECT_REUSE_SECS;
 pub use schedule::Command as ScheduleCommand;
@@ -1891,13 +1895,37 @@ fn setup_answers(context: &SetupContext, answers: &json_out::Answers) -> SetupCh
 /// What the wizard says when the job did not install. A failed SYSTEM install leaves a pending marker
 /// that `status` reports. A failed user install leaves nothing, so the retry is named here. The
 /// choices that the owner approved stay, so `join` does them again.
-fn install_failure_text(error: &anyhow::Error, system: bool, command: &str) -> String {
+fn install_failure(error: &anyhow::Error, system: bool, command: &str) -> SetupFailed {
     let next = if system {
         "Status shows what is left to fix.".to_owned()
     } else {
         format!("Run `{command} join` to try again.")
     };
-    format!("The job was not installed: {error:#}\nWhat you approved stays. {next}")
+    let (cause, scripts) = failure_parts(error);
+    SetupFailed(
+        format!("The job was not installed: {cause}\nWhat you approved stays. {next}"),
+        scripts,
+    )
+}
+
+/// The text of `error` and the scripts for IT that it holds. A session that an app runs shows the
+/// cause and gives the scripts apart; the command line shows all of the text.
+fn failure_parts(error: &anyhow::Error) -> (String, Vec<String>) {
+    if json_out::keeps_scripts_aside() {
+        let failure = failure_of(error);
+        (failure.cause, failure.scripts)
+    } else {
+        (format!("{error:#}"), Vec::new())
+    }
+}
+
+/// A step 5 failure whose text has parts, see [`failure_parts`].
+fn setup_failed(text: &ItText) -> SetupFailed {
+    if json_out::keeps_scripts_aside() {
+        SetupFailed(text.cause(), text.scripts())
+    } else {
+        SetupFailed(text.to_string(), Vec::new())
+    }
 }
 
 #[cfg(test)]
@@ -1936,9 +1964,13 @@ async fn turn_job_on(
 
 /// What the wizard says when the job did not go. What the owner approved stays, so `join` stops
 /// it again.
-fn removal_failure_text(error: &anyhow::Error, command: &str) -> String {
-    format!(
-        "The job was not removed: {error:#}\nWhat you approved stays. Run `{command} join` to try again."
+fn removal_failure(error: &anyhow::Error, command: &str) -> SetupFailed {
+    let (cause, scripts) = failure_parts(error);
+    SetupFailed(
+        format!(
+            "The job was not removed: {cause}\nWhat you approved stays. Run `{command} join` to try again."
+        ),
+        scripts,
     )
 }
 
@@ -2046,12 +2078,16 @@ async fn apply_setup(home: &Home, choices: SetupChoices, executable: &Path) -> R
                 && job.system
                 && job.identity.is_none()
             {
-                return Err(SetupFailed(format!(
-                    "The SYSTEM job {} runs for this device. This account cannot read it, so it cannot check that it is the job you approved, and it did not touch it. Ask IT to verify it and remove it from an elevated prompt: {}\nWhat you approved stays.",
-                    job.id,
-                    schedule::system_stop_text(&home.0)
+                let text = ItText::say(format!(
+                    "The SYSTEM job {} runs for this device. This account cannot read it, so it cannot check that it is the job you approved, and it did not touch it.",
+                    job.id
                 ))
-                .into());
+                .then_script(
+                    "Ask IT to verify it and remove it from an elevated prompt:",
+                    schedule::system_stop_text(&home.0),
+                )
+                .then_say("What you approved stays.");
+                return Err(setup_failed(&text).into());
             }
             to_stop = now;
         }
@@ -2068,11 +2104,11 @@ async fn apply_setup(home: &Home, choices: SetupChoices, executable: &Path) -> R
     }
     if choices.auto_send {
         if let Err(error) = turn_job_on(home, Some(choices.run_as), executable).await {
-            return Err(SetupFailed(install_failure_text(
+            return Err(install_failure(
                 &error,
                 choices.run_as == device_config::RunAs::System,
                 &client_command(&home.0),
-            ))
+            )
             .into());
         }
     } else if let Some(stop) = &to_stop
@@ -2083,7 +2119,7 @@ async fn apply_setup(home: &Home, choices: SetupChoices, executable: &Path) -> R
         if error.is::<JobChanged>() {
             return Err(error);
         }
-        return Err(SetupFailed(removal_failure_text(&error, &client_command(&home.0))).into());
+        return Err(removal_failure(&error, &client_command(&home.0)).into());
     }
     let _claim_lock = claim::lock(home).await?;
     let mut config = device_config::DeviceConfig::load_or_migrate(home, true)?;
@@ -2296,9 +2332,10 @@ impl std::fmt::Display for PlanChanged {
 impl std::error::Error for PlanChanged {}
 
 /// Step 5 did not finish: the job was not installed or removed. What the owner approved stays, so
-/// that `join` does it again.
+/// that `join` does it again. The first field is the text. The second holds the scripts for IT that
+/// the text left out, which only a session of an app gives: the command line keeps them in the text.
 #[derive(Debug)]
-pub struct SetupFailed(pub String);
+pub struct SetupFailed(pub String, pub Vec<String>);
 
 impl std::fmt::Display for SetupFailed {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -7063,7 +7100,7 @@ mod tests {
     #[test]
     fn a_failed_user_job_install_names_the_retry_and_a_failed_system_install_names_status() {
         let error = anyhow::anyhow!("access is denied");
-        let user = install_failure_text(&error, false, "open-pact-client");
+        let user = install_failure(&error, false, "open-pact-client").0;
         assert!(
             user.starts_with("The job was not installed: access is denied\n"),
             "{user}"
@@ -7073,12 +7110,46 @@ mod tests {
             "{user}"
         );
         assert!(!user.contains("Status shows"), "{user}");
-        let system = install_failure_text(&error, true, "open-pact-client");
+        let system = install_failure(&error, true, "open-pact-client").0;
         assert!(
             system.ends_with("Status shows what is left to fix."),
             "{system}"
         );
         assert!(!system.contains("join"), "{system}");
+    }
+
+    /// The command line prints the whole text. A session that an app runs gets the cause, and the
+    /// scripts for IT apart.
+    #[tokio::test]
+    async fn a_failed_step_gives_an_app_the_cause_and_the_scripts_apart() {
+        let error = ItText::say("The machine client is not installed.")
+            .then_script_inline("Install it from an elevated prompt:", "& {\nBLOCK\n}")
+            .into_error();
+        let cli = install_failure(&error, true, "open-pact-client");
+        assert!(cli.0.contains("BLOCK"), "{}", cli.0);
+        assert!(cli.1.is_empty());
+        let app = json_out::scope(
+            json_out::Json::observed(json_out::Answers::default(), |_| {}),
+            async { Ok::<_, anyhow::Error>(install_failure(&error, true, "open-pact-client")) },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            app.0,
+            "The job was not installed: The machine client is not installed.\nWhat you approved stays. Status shows what is left to fix."
+        );
+        assert_eq!(
+            app.1,
+            ["Install it from an elevated prompt:\n& {\nBLOCK\n}"]
+        );
+        let removal = json_out::scope(
+            json_out::Json::observed(json_out::Answers::default(), |_| {}),
+            async { Ok::<_, anyhow::Error>(removal_failure(&error, "open-pact-client")) },
+        )
+        .await
+        .unwrap();
+        assert!(!removal.0.contains("BLOCK"), "{}", removal.0);
+        assert_eq!(removal.1.len(), 1);
     }
 
     #[test]

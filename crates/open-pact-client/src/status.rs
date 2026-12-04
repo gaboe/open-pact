@@ -7,6 +7,7 @@ use open_pact_core::{DeviceStatus, Manifest, ManifestHash, verify_claim};
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 
+use crate::ItText;
 use crate::device_config::{DeviceConfig, RunAs};
 use crate::machine::MachineState;
 use crate::schedule::{JobInspection, JobStatus};
@@ -42,7 +43,9 @@ pub enum Urgency {
 pub struct Issue {
     pub urgency: Urgency,
     pub message: String,
-    pub fix: Option<String>,
+    /// What to do. It holds the plain words and any script for IT apart (see [`ItText`]); the
+    /// command line and the JSON show the whole text.
+    pub fix: Option<ItText>,
     pub command: Option<String>,
     pub stop_job_command: Option<String>,
     pub deadline: String,
@@ -90,9 +93,9 @@ pub struct ScheduleEvidence {
     /// The machine client of a SYSTEM job, which is a fact of its own beside the task.
     pub machine_client: Option<MachineState>,
     /// The exact text that fixes the machine client, for the desktop to show.
-    pub machine_fix: Option<String>,
+    pub machine_fix: Option<ItText>,
     /// The exact text that fixes the task, for the desktop to show.
-    pub job_fix: Option<String>,
+    pub job_fix: Option<ItText>,
     pub vpn: String,
     pub last_scheduled_claim: Option<ScheduledClaim>,
     pub last_job_note: Option<String>,
@@ -1148,14 +1151,14 @@ impl Report {
                 self.schedule
                     .job_fix
                     .clone()
-                    .unwrap_or_else(|| "SYSTEM job installation is unconfirmed. Ask IT to inspect the task from an elevated PowerShell prompt.".into()),
+                    .map_or_else(|| "SYSTEM job installation is unconfirmed. Ask IT to inspect the task from an elevated PowerShell prompt.".to_owned(), |fix| fix.to_string()),
             ),
             _ => (),
         }
     }
 
     /// An issue whose fix is a text, such as a block to paste, with no command of its own.
-    fn issue_text(&mut self, urgency: Urgency, message: &str, fix: String, deadline: &str) {
+    fn issue_text(&mut self, urgency: Urgency, message: &str, fix: ItText, deadline: &str) {
         self.issues.push(Issue {
             urgency,
             message: message.into(),
@@ -1190,9 +1193,9 @@ impl Report {
         } else if online {
             crate::schedule::system_on_text(&home.0)
         } else {
-            format!(
+            ItText::say(format!(
                 "Run `{command} status --online` to check the machine client. Install or repair it first when it is missing. Then run its `schedule on --system` from an elevated PowerShell prompt."
-            )
+            ))
         };
         self.issue_text(
             Urgency::Action,

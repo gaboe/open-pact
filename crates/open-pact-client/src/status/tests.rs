@@ -1276,7 +1276,7 @@ async fn a_package_problem_and_a_foreign_task_show_the_package_fix_once() {
             issue
                 .fix
                 .as_deref()
-                .is_some_and(|fix| fix.contains(&machine))
+                .is_some_and(|fix| fix.contains(&*machine))
         })
         .count();
     assert_eq!(shown, 1, "{:?}", report.issues);

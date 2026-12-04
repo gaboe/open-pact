@@ -147,6 +147,7 @@ pub fn removal(copy: &OtherCopy, platform: Platform) -> Option<Removal> {
                     program,
                     args: vec!["uninstall".into(), PACKAGE.into()],
                     env: Vec::new(),
+                    detached: false,
                 },
             }
         }
@@ -338,7 +339,7 @@ pub fn job_needs_rewrite(
 
 /// A PowerShell single-quoted string. PowerShell reads the typographic single quotes as quotes
 /// too, so each of them doubles like the plain one.
-fn powershell_literal(text: &str) -> String {
+pub(crate) fn powershell_literal(text: &str) -> String {
     let mut quoted = String::from("'");
     for letter in text.chars() {
         quoted.push(letter);
@@ -376,7 +377,9 @@ fn windows_arg(raw: &str) -> String {
 /// client at `machine` runs with the `runas` verb and the job's arguments: the device home, and the
 /// profile that the job uses. The client checks each argument and its own protection
 /// when it registers the job. The wrapper ends with the client's exit code. A cancelled prompt, a
-/// launch that fails and a child without an exit code all end it with a nonzero exit code.
+/// launch that fails and a child without an exit code all end it with a nonzero exit code. A
+/// cancelled prompt (Win32 error 1223) says the code `uac-cancelled-task` on stderr, which the app
+/// words: this is the second step of the install for the whole computer, and the MSI may be in place.
 pub fn elevated_system_schedule(machine: &Path, home: &Path, profile: &Path) -> Invocation {
     let arguments = format!(
         "--home {} schedule on --system --user-home {}",
@@ -385,15 +388,126 @@ pub fn elevated_system_schedule(machine: &Path, home: &Path, profile: &Path) -> 
     );
     let line = format!(
         "$ErrorActionPreference = 'Stop'; \
-         try {{ $run = Start-Process -FilePath {exe} -ArgumentList {arguments} -Verb RunAs -Wait -PassThru }} \
-         catch {{ [Console]::Error.WriteLine('The administrator process did not start: ' + $_.Exception.Message); exit 1 }}; \
+         $info = New-Object System.Diagnostics.ProcessStartInfo; \
+         $info.FileName = {exe}; $info.Arguments = {arguments}; $info.Verb = 'runas'; $info.UseShellExecute = $true; \
+         try {{ $run = [System.Diagnostics.Process]::Start($info); $null = $run.Handle; $run.WaitForExit() }} \
+         catch {{ $e = $_.Exception; while ($e -and $e -isnot [System.ComponentModel.Win32Exception]) {{ $e = $e.InnerException }}; \
+         if ($e -and $e.NativeErrorCode -eq 1223) {{ [Console]::Error.WriteLine('{cancelled}'); exit 1 }}; \
+         [Console]::Error.WriteLine('The administrator process did not start: ' + $_.Exception.Message); exit 1 }}; \
          if ($null -eq $run -or $null -eq $run.ExitCode) {{ [Console]::Error.WriteLine('The administrator process gave no exit code.'); exit 1 }}; \
          exit $run.ExitCode",
         exe = powershell_literal(&machine.to_string_lossy()),
         arguments = powershell_literal(&arguments),
+        cancelled = crate::update::CAUSE_UAC_CANCELLED_TASK,
     );
     shell_invocation(Platform::Windows, &line)
 }
+
+/// The UpgradeCode of the release MSI (`packaging/windows/open-pact-client.wxs`), in the form that
+/// Windows Installer keeps it in under `HKLM\SOFTWARE\Classes\Installer\UpgradeCodes`: the first three
+/// groups of the GUID read backwards, and the two last groups with the two characters of each byte
+/// swapped. The key exists while a product with this UpgradeCode is installed.
+pub const MSI_UPGRADE_CODE: &str = "{E1B7C572-13D3-4628-AFF3-453C870603F6}";
+
+/// `MSI_UPGRADE_CODE` as the name of its key under `Installer\UpgradeCodes`.
+pub fn packed_upgrade_code(guid: &str) -> Option<String> {
+    let digits: Vec<char> = guid
+        .trim_matches(|c| c == '{' || c == '}')
+        .chars()
+        .filter(|c| *c != '-')
+        .collect();
+    if digits.len() != 32 || !digits.iter().all(char::is_ascii_hexdigit) {
+        return None;
+    }
+    let reversed = |from: usize, to: usize| digits[from..to].iter().rev().collect::<String>();
+    let swapped = |from: usize, to: usize| {
+        digits[from..to]
+            .chunks(2)
+            .map(|pair| pair.iter().rev().collect::<String>())
+            .collect::<String>()
+    };
+    Some(
+        [
+            reversed(0, 8),
+            reversed(8, 12),
+            reversed(12, 16),
+            swapped(16, 20),
+            swapped(20, 32),
+        ]
+        .concat()
+        .to_ascii_uppercase(),
+    )
+}
+
+/// Where the open-pact MSI of this computer is installed: the folder that the MSI records under
+/// [`INSTALL_RECORD_KEY`]. The record is read only when the product of our UpgradeCode is installed.
+/// A package of a release before the record installs to the fixed folder `%ProgramFiles%\open-pact-client`.
+/// Empty off Windows, and when the registry says nothing.
+pub fn msi_install_locations() -> Vec<String> {
+    #[cfg(windows)]
+    {
+        use winreg::RegKey;
+        use winreg::enums::{HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_32KEY, KEY_WOW64_64KEY};
+        let Some(packed) = packed_upgrade_code(MSI_UPGRADE_CODE) else {
+            return Vec::new();
+        };
+        let machine = RegKey::predef(HKEY_LOCAL_MACHINE);
+        let installed = machine
+            .open_subkey_with_flags(
+                format!(r"SOFTWARE\Classes\Installer\UpgradeCodes\{packed}"),
+                KEY_READ | KEY_WOW64_64KEY,
+            )
+            .is_ok_and(|products| products.enum_values().flatten().next().is_some());
+        if !installed {
+            return Vec::new();
+        }
+        let recorded = [KEY_WOW64_64KEY, KEY_WOW64_32KEY]
+            .into_iter()
+            .find_map(|view| {
+                machine
+                    .open_subkey_with_flags(INSTALL_RECORD_KEY, KEY_READ | view)
+                    .ok()?
+                    .get_value::<String, _>("InstallLocation")
+                    .ok()
+                    .filter(|location| !location.trim().is_empty())
+            });
+        let default_folder = std::env::var("ProgramW6432")
+            .or_else(|_| std::env::var("ProgramFiles"))
+            .map(|folder| format!(r"{}\{MSI_FOLDER}", folder.trim_end_matches('\\')))
+            .ok();
+        recorded.or(default_folder).into_iter().collect()
+    }
+    #[cfg(not(windows))]
+    {
+        Vec::new()
+    }
+}
+
+/// True when one of `locations` (see [`msi_install_locations`]) holds `open-pact-client.exe`: the
+/// registry alone does not make the helper program of the computer usable. `exists` says whether a
+/// file is there, so a test sets it.
+pub fn msi_client_present_in(locations: &[String], exists: &dyn Fn(&Path) -> bool) -> bool {
+    locations
+        .iter()
+        .any(|folder| exists(&Path::new(folder).join(MSI_CLIENT_FILE)))
+}
+
+/// True when the registered MSI folder of this computer holds the client program.
+pub fn msi_client_present() -> bool {
+    msi_client_present_in(&msi_install_locations(), &|path| path.is_file())
+}
+
+/// The program of the client that the MSI installs.
+const MSI_CLIENT_FILE: &str = "open-pact-client.exe";
+
+/// The folder that the MSI installs to, under Program Files.
+#[cfg(windows)]
+const MSI_FOLDER: &str = "open-pact-client";
+
+/// The registry key where the MSI records the folder it installs to, for both registry views. The
+/// wxs file of the package writes it, and the app reads it.
+#[cfg(any(windows, test))]
+const INSTALL_RECORD_KEY: &str = r"SOFTWARE\open-pact\open-pact-client";
 
 /// Starts `exe` again with the `runas` verb, which shows the UAC prompt. The wrapper ends with 0
 /// once the process started, and with 1 when the user cancelled the prompt or the launch failed.
@@ -425,6 +539,41 @@ mod tests {
 
     fn copy(path: &str, source: Source) -> OtherCopy {
         OtherCopy::new(PathBuf::from(path), source)
+    }
+
+    #[test]
+    fn the_msi_product_is_found_by_the_upgrade_code_of_the_package() {
+        assert_eq!(
+            packed_upgrade_code(MSI_UPGRADE_CODE).as_deref(),
+            Some("275C7B1E3D318264FA3F54C37860306F")
+        );
+        assert_eq!(packed_upgrade_code("not a guid"), None);
+        let wxs = include_str!("../../../../packaging/windows/open-pact-client.wxs");
+        assert!(wxs.contains(&format!("UpgradeCode=\"{MSI_UPGRADE_CODE}\"")));
+        // The folder of the package is recorded in the registry, and this code reads it.
+        assert!(wxs.contains(&format!("Key=\"{INSTALL_RECORD_KEY}\"")));
+        assert!(wxs.contains("Name=\"InstallLocation\""));
+        assert!(wxs.contains("Value=\"[InstallFolder]\""));
+        assert!(wxs.contains("Name=\"open-pact-client\""));
+        // Off Windows no product is registered.
+        if !cfg!(windows) {
+            assert!(msi_install_locations().is_empty());
+        }
+    }
+
+    /// The helper program of the computer counts as present only when the registered MSI folder
+    /// holds the client program (verify8 C-P2-4): a registry entry of a removed install is not enough.
+    #[test]
+    fn the_computer_client_is_present_only_when_its_registered_folder_holds_the_program() {
+        let folder = vec![r"C:\Program Files\open-pact-client".to_owned()];
+        let wanted = Path::new(&folder[0]).join("open-pact-client.exe");
+        assert!(!msi_client_present_in(&[], &|_| true), "no registry entry");
+        assert!(
+            !msi_client_present_in(&folder, &|_| false),
+            "no program in the folder"
+        );
+        assert!(msi_client_present_in(&folder, &|path| path == wanted));
+        assert!(!msi_client_present_in(&folder, &|path| path == Path::new("elsewhere.exe")));
     }
 
     #[test]
@@ -474,7 +623,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(scoop.shown, "scoop uninstall open-pact");
-        assert_eq!(scoop.call.program, "powershell");
+        assert_eq!(scoop.call.program, crate::update::windows_powershell());
         assert_eq!(
             scoop.call.args.last().map(String::as_str),
             Some("scoop uninstall open-pact")
@@ -539,7 +688,7 @@ mod tests {
         );
         let line = call.args.last().unwrap();
         assert!(line.contains(
-            r"-FilePath 'C:\Program Files\open-pact-client\open-pact-client.exe' -ArgumentList '--home "
+            r"$info.FileName = 'C:\Program Files\open-pact-client\open-pact-client.exe'; $info.Arguments = '--home "
         ));
         assert!(line.contains(&powershell_literal(&format!(
             r#"--home "{HOME}" schedule on --system --user-home "{PROFILE}""#
@@ -566,12 +715,24 @@ mod tests {
         );
         let line = call.args.last().unwrap();
         assert!(line.starts_with("$ErrorActionPreference = 'Stop'"));
-        assert!(line.contains("-Verb RunAs -Wait -PassThru"));
+        // Process.Start keeps the Win32Exception of a cancelled prompt; Start-Process wraps it in
+        // Windows PowerShell 5.1 and loses the code (verify9 C-P3-1).
+        assert!(line.contains("[System.Diagnostics.Process]::Start($info)"));
+        assert!(line.contains("$info.Verb = 'runas'; $info.UseShellExecute = $true"));
+        assert!(!line.contains("Start-Process"));
         // A cancelled UAC prompt throws: the wrapper reports it and exits with 1, not 0.
-        assert!(line.contains(
-            "catch { [Console]::Error.WriteLine('The administrator process did not start: '"
-        ));
+        assert!(
+            line.contains("[Console]::Error.WriteLine('The administrator process did not start: '")
+        );
         assert!(line.contains("exit 1 }"));
+        // The cancelled prompt (Win32 error 1223) says the code that the app words (verify8 C-P3-2),
+        // and any other launch failure keeps its own sentence.
+        assert!(line.contains("$e -and $e.NativeErrorCode -eq 1223) { [Console]::Error.WriteLine('uac-cancelled-task'); exit 1 }"));
+        assert!(line.contains("$e -isnot [System.ComponentModel.Win32Exception]"));
+        assert_eq!(
+            crate::update::CAUSE_UAC_CANCELLED_TASK,
+            "uac-cancelled-task"
+        );
         // No process or no exit code is a failure too, never a silent `exit $null`.
         assert!(line.contains("if ($null -eq $run -or $null -eq $run.ExitCode)"));
         assert!(line.ends_with("exit $run.ExitCode"));
@@ -790,7 +951,7 @@ mod tests {
     #[test]
     fn the_restart_starts_the_app_with_the_runas_verb_and_fails_when_it_does_not_start() {
         let call = elevated_restart(Path::new(r"C:\Users\O'Fictional\open-pact.exe"), None);
-        assert_eq!(call.program, "powershell");
+        assert_eq!(call.program, crate::update::windows_powershell());
         assert_eq!(&call.args[..2], ["-NoProfile", "-Command"]);
         let expected = concat!(
             "$ErrorActionPreference = 'Stop'; ",

@@ -14,7 +14,7 @@ pub const SCHEME: &str = "open-pact";
 const MAX_LINK: usize = 4096;
 
 /// How many links wait while the app opens or waits for the command line tool.
-const PENDING_MAX: usize = 4;
+pub const PENDING_MAX: usize = 4;
 
 /// What the system gave the app. A link longer than `MAX_LINK` is not kept: only the fact that it
 /// came, so that the window can say "The link is too long."
@@ -51,6 +51,11 @@ impl LinkQueue {
             let _ = self.receiver.try_recv();
             item = back;
         }
+    }
+
+    /// How many more links the queue takes before it drops its oldest one.
+    pub fn free_slots(&self) -> usize {
+        PENDING_MAX.saturating_sub(self.sender.len())
     }
 
     /// The reading end. Every clone reads from the same queue.

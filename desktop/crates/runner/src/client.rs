@@ -683,19 +683,30 @@ pub enum AppInstall {
 
 /// The kind of install of the app at `app`. `kind` says whether a macOS package installed it.
 pub fn app_install(app: &Path, windows: bool, kind: InstallKind) -> AppInstall {
+    let locations = if windows {
+        crate::ownership::msi_install_locations()
+    } else {
+        Vec::new()
+    };
+    app_install_in(app, windows, kind, &locations)
+}
+
+/// `app_install` with the install folders of the MSI products that Windows Installer has registered.
+fn app_install_in(
+    app: &Path,
+    windows: bool,
+    kind: InstallKind,
+    msi_locations: &[String],
+) -> AppInstall {
     if windows {
-        let lowered = app
-            .to_string_lossy()
-            .to_ascii_lowercase()
-            .replace('\\', "/");
-        if lowered.contains("/scoop/apps/open-pact-desktop/") {
-            AppInstall::Scoop
-        } else if lowered.contains("/program files") {
-            AppInstall::WindowsInstaller
-        } else if let Some(folder) = app.parent() {
-            AppInstall::WindowsFolder(folder.to_path_buf())
-        } else {
-            AppInstall::Other(app.to_path_buf())
+        // The same recognition as the update uses: one function says how the app was installed.
+        match crate::update::windows_install(&app.to_string_lossy(), msi_locations) {
+            crate::update::WindowsInstall::Scoop => AppInstall::Scoop,
+            crate::update::WindowsInstall::Msi => AppInstall::WindowsInstaller,
+            crate::update::WindowsInstall::Zip => match app.parent() {
+                Some(folder) => AppInstall::WindowsFolder(folder.to_path_buf()),
+                None => AppInstall::Other(app.to_path_buf()),
+            },
         }
     } else if kind == InstallKind::MacPackage(Package::Client) {
         AppInstall::MacosPackage
@@ -1249,8 +1260,32 @@ mod tests {
         assert_eq!(path_line_profiles(dir.path(), folder), [profile]);
     }
 
+    /// The install folder that Windows Installer has registered, as the tests see it.
+    const MSI_FOLDER: &[&str] = &["C:/Program Files/open-pact-client"];
+
     fn app_text(app: &str, windows: bool, kind: InstallKind, w: &Words) -> String {
-        RemovalNote::App(app_install(Path::new(app), windows, kind)).text(w)
+        let locations: Vec<String> = MSI_FOLDER.iter().map(|f| (*f).to_owned()).collect();
+        RemovalNote::App(app_install_in(Path::new(app), windows, kind, &locations)).text(w)
+    }
+
+    /// The uninstall and the update tell the installs apart with one function: a Scoop root with
+    /// another name, and a folder next to Program Files, are the same install for both.
+    #[test]
+    fn the_uninstall_knows_a_scoop_root_with_any_name_like_the_update_does() {
+        let custom = r"D:\Tools\Packages\apps\open-pact-desktop\current\open-pact.exe";
+        assert_eq!(
+            app_install(Path::new(custom), true, InstallKind::Direct),
+            AppInstall::Scoop
+        );
+        assert_eq!(
+            crate::update::windows_install_here(custom),
+            crate::update::WindowsInstall::Scoop
+        );
+        let beside = "C:/Program Files Tools/open-pact/open-pact.exe";
+        assert_eq!(
+            app_install(Path::new(beside), true, InstallKind::Direct),
+            AppInstall::WindowsFolder(PathBuf::from("C:/Program Files Tools/open-pact"))
+        );
     }
 
     #[test]

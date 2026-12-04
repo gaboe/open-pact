@@ -35,6 +35,9 @@ use runner::{
 use std::path::PathBuf;
 use std::time::Duration;
 
+/// The title of the window, which a second process finds the first window by.
+const ADMIN_TITLE: &str = "open-pact admin";
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Screen {
     Setup,
@@ -159,6 +162,22 @@ impl Listing {
             Self::Listed(list) if !list.is_empty() => Some(list),
             _ => None,
         }
+    }
+}
+
+/// True when a step may not start: one runs, or an update of the app runs (its script and a step
+/// of the window would race for the same files).
+fn step_blocked(busy: bool, update: &UpdateState) -> bool {
+    busy || update.running()
+}
+
+/// The error line after a failed update was noted: the line that is shown stays, and the cause of
+/// the failure goes beside it, so a notice that is shown does not hide why the update failed.
+fn with_failure(shown: Option<String>, cause: String) -> String {
+    match shown {
+        None => cause,
+        Some(shown) if shown.contains(&cause) => shown,
+        Some(shown) => format!("{shown}\n{cause}"),
     }
 }
 
@@ -588,7 +607,7 @@ impl AppView {
     }
 
     fn run(&mut self, operation: Operation, window: &mut Window, cx: &mut Context<Self>) {
-        if self.busy {
+        if step_blocked(self.busy, &self.update) {
             return;
         }
         self.busy = true;
@@ -1344,6 +1363,10 @@ impl Render for AppView {
                 &words::ADMIN,
                 &self.update,
                 cx.listener(|this, _, _, cx| {
+                    // The update does not start beside a step that loads or saves (verify10 A-P3-1).
+                    if this.busy {
+                        return;
+                    }
                     let runner = this.admin.runner.clone();
                     start_update(&mut this.update, cx, runner, &words::ADMIN, |view| {
                         &mut view.update
@@ -1407,6 +1430,9 @@ impl Render for AppView {
 }
 
 fn main() {
+    // One window per session: a second process brings the first window to the front and ends, before
+    // it reads any outcome file or opens a window of its own.
+    runner::single_window::claim_or_exit(runner::update::App::Admin, ADMIN_TITLE);
     runner::zone::read_start_offset();
     #[cfg(all(feature = "snapshot", target_os = "macos"))]
     if let Some(output) = std::env::var_os("OPEN_PACT_SHOTS") {
@@ -1416,7 +1442,7 @@ fn main() {
     runner::tool_path();
     let settings = Settings::load();
     launch(
-        "open-pact admin",
+        ADMIN_TITLE,
         1360.,
         860.,
         None,
@@ -1430,9 +1456,22 @@ fn main() {
         move |window, cx| {
             cx.new(|cx| {
                 let mut app = AppView::new(settings.clone().unwrap_or_default(), window, cx);
+                // What an update that ran before the app closed said, as the client app reads it
+                // from its own file.
+                app.update = runner::update::pending_state();
                 app.load_contexts(window, cx);
                 let runner = app.admin.runner.clone();
                 watch_updates(cx, runner.clone(), |view: &mut AppView| &mut view.update);
+                runner::desktop::watch_outcome(
+                    cx,
+                    |view: &mut AppView| &mut view.update,
+                    |_: &AppView| false,
+                    |view: &mut AppView, failure: UpdateState| {
+                        if let Some(text) = failure.text(&words::ADMIN) {
+                            view.error = Some(with_failure(view.error.take(), text));
+                        }
+                    },
+                );
                 handle_check_for_updates(
                     cx,
                     runner,
@@ -1711,7 +1750,7 @@ mod tests {
     use super::{AppView, Overview, Panel, Screen};
     use super::{
         Device, DeviceKey, Listing, RefreshStep, can_save, device_state_label, in_tab,
-        listed_device, refresh_step, standing_label,
+        listed_device, refresh_step, standing_label, step_blocked, with_failure,
     };
     use gpui::{TestAppContext, TestDispatcher};
     use runner::Runner;
@@ -1719,6 +1758,35 @@ mod tests {
     use runner::admin::Settings;
     use std::borrow::Cow;
     use std::sync::{Arc, Mutex};
+
+    /// A step of the window does not start beside a running update, and the update does not start
+    /// beside a step (verify10 A-P3-1).
+    #[test]
+    fn a_step_and_an_update_never_run_beside_each_other() {
+        use runner::update::UpdateState;
+        assert!(!step_blocked(false, &UpdateState::None));
+        assert!(!step_blocked(
+            false,
+            &UpdateState::Available("0.1.1".into())
+        ));
+        assert!(step_blocked(true, &UpdateState::None));
+        assert!(step_blocked(false, &UpdateState::Running("0.1.1".into())));
+    }
+
+    /// The cause of a failed update is not dropped when another error is shown (verify10 A-P3-8).
+    #[test]
+    fn a_failed_update_keeps_its_cause_beside_a_shown_error() {
+        assert_eq!(with_failure(None, "cause".into()), "cause");
+        assert_eq!(
+            with_failure(Some("kubectl: forbidden".into()), "cause".into()),
+            "kubectl: forbidden\ncause"
+        );
+        assert_eq!(
+            with_failure(Some("x\ncause".into()), "cause".into()),
+            "x\ncause",
+            "the same cause is not added twice"
+        );
+    }
 
     /// The Terminal strip of the admin app alone, with one command in its log.
     struct CopyProbe {

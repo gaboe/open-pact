@@ -8,6 +8,7 @@ use open_pact_core::{CheckPeriod, Manifest, ManifestHash, OnConnect, Place, Prob
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::ItText;
 use crate::claim::{self, NotSent, Outcome};
 use crate::device_config::{self, DeviceConfig, RunAs};
 use crate::machine::{MachineClient, MachineState, same_windows_path};
@@ -1373,14 +1374,24 @@ fn register(job: &Job, action: RegistrationAction) -> Result<()> {
                 let args = job.schtasks_install(run_as);
                 match run_as {
                     TaskRunAs::System => {
-                        windows_powershell_write(&windows_clear_for_system_script(
-                            job,
-                            &crate::machine::machine_path(),
-                        ))?;
                         let schtasks = crate::machine::system_schtasks();
-                        execute(
-                            &schtasks.to_string_lossy(),
-                            &args.iter().map(String::as_str).collect::<Vec<_>>(),
+                        replace_with_system_task(
+                            || {
+                                windows_powershell_write(&windows_clear_for_system_script(
+                                    job,
+                                    &crate::machine::machine_path(),
+                                ))
+                            },
+                            || {
+                                execute(
+                                    &schtasks.to_string_lossy(),
+                                    &args.iter().map(String::as_str).collect::<Vec<_>>(),
+                                )
+                            },
+                            |xml| {
+                                windows_powershell_write(&windows_restore_task_script(job, xml))
+                                    .map(|_| ())
+                            },
                         )?;
                     }
                     // The check and the create run in one PowerShell call.
@@ -1863,6 +1874,57 @@ throw 'scheduled task remains: {name}'
     )
 }
 
+/// The line that the clearing script prints before it deletes a task: the task XML as Base64, so
+/// that a failed create can put the task back.
+const REMOVED_TASK_MARKER: &str = "open-pact-task-xml:";
+
+/// The Base64 task XML that the clearing script printed, when it deleted a task.
+fn removed_task(output: &str) -> Option<&str> {
+    output
+        .lines()
+        .find_map(|line| line.trim().strip_prefix(REMOVED_TASK_MARKER))
+        .filter(|xml| !xml.is_empty())
+}
+
+/// Puts a SYSTEM task in the place of the task of this id. `clear` deletes the task that is there
+/// and prints it; `create` makes the SYSTEM task; `restore` registers the printed task again. A
+/// failed `create` leaves the task that ran before, so a device on the per-user task does not end
+/// with no task at all.
+fn replace_with_system_task(
+    clear: impl FnOnce() -> Result<String>,
+    create: impl FnOnce() -> Result<()>,
+    restore: impl FnOnce(&str) -> Result<()>,
+) -> Result<()> {
+    let output = clear()?;
+    let removed = removed_task(&output);
+    let Err(error) = create() else {
+        return Ok(());
+    };
+    let Some(removed) = removed else {
+        return Err(error);
+    };
+    match restore(removed) {
+        Ok(()) => Err(anyhow::anyhow!(
+            "{error:#}\nThe job that ran before is back in place."
+        )),
+        Err(restore) => Err(anyhow::anyhow!(
+            "{error:#}\nThe job that ran before could not be put back ({restore:#}); a task with this name may exist now. Turn the job on again."
+        )),
+    }
+}
+
+/// The script that registers a task that the clearing script printed.
+fn windows_restore_task_script(job: &Job, task_xml_base64: &str) -> String {
+    format!(
+        r#"$ErrorActionPreference = 'Stop'
+$xml = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String({xml}))
+[void](Register-ScheduledTask -TaskName {id} -Xml $xml)
+"#,
+        xml = powershell_literal(task_xml_base64),
+        id = powershell_literal(&job.id),
+    )
+}
+
 /// The script that makes room for a new SYSTEM task: it deletes the task with this id when it is a
 /// user's (a planted one) or the machine client's own, and stops when it is another SYSTEM task. The
 /// install then creates the task without `/F`, so a task that appears after this check fails the
@@ -1875,11 +1937,13 @@ fn windows_clear_for_system_script(job: &Job, machine: &Path) -> String {
 $machine = {machine}
 if ($null -ne $task) {{
     if ((IsSystemTask $task) -and -not (IsOurs $task $machine)) {{ throw 'a SYSTEM task for this home does not run the machine client alone, so open-pact does not change it' }}
+    Write-Output ('{marker}' + [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes([string]$task.Xml)))
     $folder.DeleteTask({id},0)
 }}
 "#,
         id = powershell_literal(&job.id),
         machine = powershell_literal(&machine.to_string_lossy()),
+        marker = REMOVED_TASK_MARKER,
     )
 }
 
@@ -2956,6 +3020,23 @@ fn needs_system_cleanup(requested_system: bool, removing: bool, observed: &Obser
     requested_system || observed.system || (removing && observed.protected_leftovers)
 }
 
+/// The refusal of a change of the computer-wide task without administrator rights: a sentence for
+/// the owner that names the cause, and the command for IT. The cause is never empty, so an app that
+/// shows only the cause says why the change stopped.
+fn administrator_needed(wanted: Wanted, command: ItText) -> anyhow::Error {
+    let cause = match wanted {
+        Wanted::Off => "Turning off the computer-wide task needs administrator rights.",
+        Wanted::On(_) => "Changing the computer-wide task needs administrator rights.",
+    };
+    let text = ItText::say(cause).then(
+        "Run this exact command from an elevated PowerShell prompt:",
+        command,
+    );
+    anyhow::Error::new(crate::it_text::AdministratorNeeded(
+        crate::it_text::ItError(text),
+    ))
+}
+
 /// What the owner wants the job to be.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Wanted {
@@ -3031,35 +3112,40 @@ fn system_retry_text(
     machine_client: &MachineClient,
     profile: Option<&Path>,
     ours: bool,
-) -> String {
+) -> ItText {
     let machine = crate::machine::machine_path();
     let running = crate::machine::running_version();
     let state = crate::machine::machine_state(machine_client, &running);
     match wanted {
         Wanted::On(RunAs::System) => {
-            let command =
-                crate::machine::machine_command(home, wanted.command(), &machine, profile);
+            let command = ItText::script(
+                "",
+                crate::machine::machine_command(home, wanted.command(), &machine, profile),
+            );
             match crate::machine::machine_fix(machine_client, state, &machine, &running) {
                 _ if state.usable() => command,
-                Some(fix) if state.usable_after_fix() => format!("{fix}\nThen run:\n{command}"),
+                Some(fix) if state.usable_after_fix() => fix.then("Then run:", command),
                 Some(fix) => fix,
                 None => command,
             }
         }
         Wanted::On(RunAs::User) | Wanted::Off => {
             if state.usable() {
-                crate::machine::machine_command(home, "schedule off", &machine, None)
+                ItText::script(
+                    "",
+                    crate::machine::machine_command(home, "schedule off", &machine, None),
+                )
             } else if wanted == Wanted::Off && ours {
                 // Only a removal of a task that inspection found to be the machine client's own
                 // gets the block. Else the owner has no task to remove, or a task of another
                 // kind, and a block that removes it would be the wrong advice.
                 os_job_id(home).map_or_else(
-                    |error| format!("{error:#}"),
-                    |id| crate::machine::removal_block(home, &id, None),
+                    |error| ItText::say(format!("{error:#}")),
+                    |id| ItText::script("", crate::machine::removal_block(home, &id, None)),
                 )
             } else {
                 crate::machine::machine_fix(machine_client, state, &machine, &running)
-                    .unwrap_or_else(|| "The machine client cannot be used.".into())
+                    .unwrap_or_else(|| ItText::say("The machine client cannot be used."))
             }
         }
     }
@@ -3076,29 +3162,33 @@ fn not_ours_text(
     action: &str,
     machine_client: &MachineClient,
     profile: Option<&Path>,
-) -> String {
+) -> ItText {
     let machine = crate::machine::machine_path();
     let running = crate::machine::running_version();
     let state = crate::machine::machine_state(machine_client, &running);
     let id = task_id(home).unwrap_or_default();
-    let mut text = format!(
-        "A SYSTEM task {id} for this home runs {action}, not the machine client at {}. open-pact does not change it.\nRemove it from an elevated PowerShell prompt:\n{}",
-        machine.display(),
-        crate::machine::removal_block(home, &id, state.usable().then_some(machine.as_path()))
+    let mut text = ItText::say(format!(
+        "A SYSTEM task {id} for this home runs {action}, not the machine client at {}. open-pact does not change it.",
+        machine.display()
+    ))
+    .then_script(
+        "Remove it from an elevated PowerShell prompt:",
+        crate::machine::removal_block(home, &id, state.usable().then_some(machine.as_path())),
     );
     if wanted == Wanted::On(RunAs::System) {
         if let Some(fix) = crate::machine::machine_fix(machine_client, state, &machine, &running)
             && !state.usable()
         {
-            text.push_str(&format!(
-                "\nThen install or repair the machine client:\n{fix}"
-            ));
+            text = text.then("Then install or repair the machine client:", fix);
         }
         if state.usable_after_fix() {
-            text.push_str(&format!(
-                "\nThen run:\n{}",
-                crate::machine::machine_command(home, wanted.command(), &machine, profile)
-            ));
+            text = text.then(
+                "Then run:",
+                ItText::script(
+                    "",
+                    crate::machine::machine_command(home, wanted.command(), &machine, profile),
+                ),
+            );
         }
     }
     text
@@ -3125,16 +3215,14 @@ fn refuse_not_ours(
     profile: Option<&Path>,
 ) -> Result<()> {
     if let SystemTask::NotOurs { action } = task {
-        bail!(
-            "{}",
-            not_ours_text(
-                home,
-                wanted,
-                action,
-                &crate::machine::read_machine_client(),
-                profile
-            )
-        );
+        return Err(not_ours_text(
+            home,
+            wanted,
+            action,
+            &crate::machine::read_machine_client(),
+            profile,
+        )
+        .into_error());
     }
     Ok(())
 }
@@ -3157,40 +3245,45 @@ fn inspect_failure_text(
     machine_client: &MachineClient,
     system_install: bool,
     error: &anyhow::Error,
-) -> String {
+) -> ItText {
     let id = os_job_id(home).unwrap_or_default();
     let step = match os {
-        open_pact_core::Os::Windows if !system_install => format!(
-            "Look at the job from PowerShell:\nGet-ScheduledTask -TaskName '{id}' | Get-ScheduledTaskInfo"
+        open_pact_core::Os::Windows if !system_install => ItText::script(
+            "Look at the job from PowerShell:",
+            format!("Get-ScheduledTask -TaskName '{id}' | Get-ScheduledTaskInfo"),
         ),
         open_pact_core::Os::Windows => {
             let machine = crate::machine::machine_path();
             let running = crate::machine::running_version();
             let state = crate::machine::machine_state(machine_client, &running);
-            let command = crate::machine::machine_command(home, "schedule status", &machine, None);
+            let line = crate::machine::machine_command(home, "schedule status", &machine, None);
+            let command = ItText::script("", line.clone());
             match crate::machine::machine_fix(machine_client, state, &machine, &running) {
-                _ if state.usable() => {
-                    format!(
-                        "If access is denied, run this from an elevated PowerShell prompt to read the job:\n{command}"
-                    )
-                }
-                Some(fix) if state.usable_after_fix() => format!(
-                    "Install the machine client first:\n{fix}\nThen run this from an elevated PowerShell prompt to read the job:\n{command}"
+                _ if state.usable() => ItText::script(
+                    "If access is denied, run this from an elevated PowerShell prompt to read the job:",
+                    line,
                 ),
+                Some(fix) if state.usable_after_fix() => ItText::default()
+                    .then("Install the machine client first:", fix)
+                    .then(
+                        "Then run this from an elevated PowerShell prompt to read the job:",
+                        command,
+                    ),
                 Some(fix) => fix,
                 None => command,
             }
         }
-        open_pact_core::Os::Macos => {
-            format!("Look at the job with:\nlaunchctl print gui/$(id -u)/{id}")
-        }
-        open_pact_core::Os::Linux => {
-            format!("Look at the job with:\nsystemctl --user status {id}.timer")
-        }
+        open_pact_core::Os::Macos => ItText::say(format!(
+            "Look at the job with:\nlaunchctl print gui/$(id -u)/{id}"
+        )),
+        open_pact_core::Os::Linux => ItText::say(format!(
+            "Look at the job with:\nsystemctl --user status {id}.timer"
+        )),
     };
-    format!(
-        "Cannot inspect the scheduled job: {error:#}\nThe state of the job is unknown, so open-pact changed nothing.\n{step}"
-    )
+    ItText::say(format!(
+        "Cannot inspect the scheduled job: {error:#}\nThe state of the job is unknown, so open-pact changed nothing."
+    ))
+    .and(step)
 }
 
 /// The validated `--user-home`, and the validated profile that a printed command carries: that one
@@ -3269,10 +3362,10 @@ async fn change_job_approved(
     {
         let running = crate::machine::running_version();
         let state = crate::machine::machine_state(machine_client, &running);
-        bail!(
-            "{}",
+        return Err(
             crate::machine::machine_fix(machine_client, state, &machine, &running)
-                .unwrap_or_else(|| "The machine client cannot be used.".into())
+                .unwrap_or_else(|| ItText::say("The machine client cannot be used."))
+                .into_error(),
         );
     }
     let elevated = crate::current_os()? == open_pact_core::Os::Windows
@@ -3288,16 +3381,16 @@ async fn change_job_approved(
     if let Some(machine_client) = &machine_client
         && !elevated
     {
-        bail!(
-            "Run this exact command from an elevated PowerShell prompt:\n{}",
+        return Err(administrator_needed(
+            wanted,
             system_retry_text(
                 &home.0,
                 wanted,
                 machine_client,
                 caller_profile.as_deref(),
                 false,
-            )
-        );
+            ),
+        ));
     }
     // The first look finds who owns the task and which profile it carries. Its expected
     // arguments use the profile that is known so far.
@@ -3321,13 +3414,7 @@ async fn change_job_approved(
         };
         // Only a SYSTEM install reads the package, so a user job or a removal starts no probe.
         let machine_client = machine_client.clone().unwrap_or(MachineClient::Missing);
-        anyhow::anyhow!(inspect_failure_text(
-            &home.0,
-            os,
-            &machine_client,
-            requested_system,
-            &error
-        ))
+        inspect_failure_text(&home.0, os, &machine_client, requested_system, &error).into_error()
     })?;
     let task = observed.system_task(&machine, &home.0, None);
     if dry_run && requested_system && matches!(task, SystemTask::NotOurs { .. }) {
@@ -3336,16 +3423,16 @@ async fn change_job_approved(
     refuse_not_ours(&home.0, wanted, &task, explicit_profile.as_deref())?;
     let system = needs_system_cleanup(requested_system, wanted == Wanted::Off, &observed);
     if system && !elevated {
-        bail!(
-            "Run this exact command from an elevated PowerShell prompt:\n{}",
+        return Err(administrator_needed(
+            wanted,
             system_retry_text(
                 &home.0,
                 wanted,
                 &crate::machine::read_machine_client(),
                 explicit_profile.as_deref(),
                 matches!(task, SystemTask::Ours { .. }),
-            )
-        );
+            ),
+        ));
     }
     let profile = if requested_system {
         let from_task = match &task {
@@ -4097,7 +4184,7 @@ impl JobInspection {
     }
 
     /// The fix for the machine client, with the install block first. Nothing when it is current.
-    pub(crate) fn machine_fix(&self) -> Option<String> {
+    pub(crate) fn machine_fix(&self) -> Option<ItText> {
         let system = self.system.as_ref()?;
         crate::machine::machine_fix(
             &system.machine,
@@ -4110,7 +4197,7 @@ impl JobInspection {
     /// What the owner does to put the SYSTEM job that a pending choice waits for in place: the
     /// removal block when a task that is not ours is in the way, else the machine client's command
     /// with the install block first. `None` for a job that is not a SYSTEM inspection.
-    pub(crate) fn pending_fix(&self, home: &Path) -> Option<String> {
+    pub(crate) fn pending_fix(&self, home: &Path) -> Option<ItText> {
         let system = self.system.as_ref()?;
         if matches!(system.task, Some(SystemTask::NotOurs { .. })) {
             self.job_fix(home)
@@ -4122,19 +4209,19 @@ impl JobInspection {
     /// The fix for the task. For a SYSTEM job it is the machine client's command, or the removal
     /// block for a task that is not ours, or what a standard user cannot confirm. For a user job it
     /// is the line `check` prints for an outdated job.
-    pub(crate) fn job_fix(&self, home: &Path) -> Option<String> {
+    pub(crate) fn job_fix(&self, home: &Path) -> Option<ItText> {
         self.task_fix(home, true)
     }
 
     /// `job_fix` for a screen that shows `machine_fix` on its own: the removal block of a task
     /// that is not ours then leaves out the package fix it would repeat.
-    pub(crate) fn task_fix(&self, home: &Path, with_package_fix: bool) -> Option<String> {
+    pub(crate) fn task_fix(&self, home: &Path, with_package_fix: bool) -> Option<ItText> {
         let Some(system) = &self.system else {
             return (self.job == JobStatus::Outdated).then(|| {
-                format!(
+                ItText::say(format!(
                     "The scheduled job is out of date. Run `{} schedule on`.",
                     crate::client_command(home)
-                )
+                ))
             });
         };
         let machine = crate::machine::machine_path();
@@ -4143,13 +4230,21 @@ impl JobInspection {
         // Else the owner installs or repairs the package first, and the package fix says how.
         let on = |profile: Option<&Path>| {
             if usable {
-                crate::machine::machine_command(home, "schedule on --system", &machine, profile)
+                ItText::script(
+                    "",
+                    crate::machine::machine_command(
+                        home,
+                        "schedule on --system",
+                        &machine,
+                        profile,
+                    ),
+                )
             } else {
-                PACKAGE_FIRST.to_owned()
+                ItText::say(PACKAGE_FIRST)
             }
         };
         match &system.task {
-            None => Some(match (&system.query_error, &system.receipt) {
+            None => Some(ItText::say(match (&system.query_error, &system.receipt) {
                 (Some(error), _) => format!(
                     "Task Scheduler could not be read ({error}). The job is unconfirmed. Ask IT to inspect the task from an elevated PowerShell prompt."
                 ),
@@ -4158,26 +4253,32 @@ impl JobInspection {
                     receipt.display()
                 ),
                 _ => "SYSTEM job installation is unconfirmed. Ask IT to inspect the task from an elevated PowerShell prompt.".into(),
-            }),
+            })),
             Some(SystemTask::Missing) => usable.then(|| on(None)),
             Some(SystemTask::User) => Some(on(None)),
             Some(SystemTask::Ours { current: true, .. }) => None,
             Some(SystemTask::Ours { profile, .. }) => Some(on(profile.as_deref())),
             Some(SystemTask::NotOurs { action }) => {
-                let mut text = format!(
-                    "A SYSTEM task {} for this home runs {action}, not the machine client at {}. open-pact does not change it.\nRemove it from an elevated PowerShell prompt:\n{}",
+                let mut text = ItText::say(format!(
+                    "A SYSTEM task {} for this home runs {action}, not the machine client at {}. open-pact does not change it.",
                     system.task_id,
-                    machine.display(),
-                    crate::machine::removal_block(home, &system.task_id, usable.then_some(machine.as_path()))
+                    machine.display()
+                ))
+                .then_script(
+                    "Remove it from an elevated PowerShell prompt:",
+                    crate::machine::removal_block(home, &system.task_id, usable.then_some(machine.as_path())),
                 );
                 if with_package_fix && let Some(fix) = self.machine_fix() {
-                    text.push_str(&format!("\nThen:\n{fix}"));
+                    text = text.then("Then:", fix);
                 }
                 if system.machine_state.usable_after_fix() {
-                    text.push_str(&format!(
-                        "\nThen run:\n{}",
-                        crate::machine::machine_command(home, "schedule on --system", &machine, None)
-                    ));
+                    text = text.then(
+                        "Then run:",
+                        ItText::script(
+                            "",
+                            crate::machine::machine_command(home, "schedule on --system", &machine, None),
+                        ),
+                    );
                 }
                 Some(text)
             }
@@ -4353,25 +4454,28 @@ fn stop_text_for(home: &Path, state: MachineState, not_ours: bool) -> String {
 
 /// The text that tells the owner how to turn a SYSTEM job on: the machine client's command when
 /// it is usable, else the install block and then that command.
-pub(crate) fn system_on_text(home: &Path) -> String {
+pub(crate) fn system_on_text(home: &Path) -> ItText {
     system_on_text_for(home, &crate::machine::read_machine_client())
 }
 
 /// `system_on_text` for a machine client that was read already.
-pub(crate) fn system_on_text_for(home: &Path, machine_client: &MachineClient) -> String {
+pub(crate) fn system_on_text_for(home: &Path, machine_client: &MachineClient) -> ItText {
     let profile = crate::machine::default_user_home()
         .and_then(|profile| crate::machine::validate_user_home(&profile).ok());
     on_text_for(home, machine_client, profile.as_deref())
 }
 
-fn on_text_for(home: &Path, machine_client: &MachineClient, profile: Option<&Path>) -> String {
+fn on_text_for(home: &Path, machine_client: &MachineClient, profile: Option<&Path>) -> ItText {
     let running = crate::machine::running_version();
     let state = crate::machine::machine_state(machine_client, &running);
     let machine = crate::machine::machine_path();
-    let command = crate::machine::machine_command(home, "schedule on --system", &machine, profile);
+    let command = ItText::script(
+        "",
+        crate::machine::machine_command(home, "schedule on --system", &machine, profile),
+    );
     match crate::machine::machine_fix(machine_client, state, &machine, &running) {
         _ if state.usable() => command,
-        Some(fix) if state.usable_after_fix() => format!("{fix}\nThen run:\n{command}"),
+        Some(fix) if state.usable_after_fix() => fix.then("Then run:", command),
         // An unprotected or unreadable machine client stays unusable after a fix that only
         // describes it, so no line runs it.
         Some(fix) => fix,
@@ -4447,7 +4551,12 @@ pub(crate) fn outdated_job_notice(
     let task = matches!(inspection.job, JobStatus::Outdated | JobStatus::NotOurs)
         .then(|| inspection.task_fix(&home.0, false))
         .flatten();
-    let lines: Vec<String> = inspection.machine_fix().into_iter().chain(task).collect();
+    let lines: Vec<String> = inspection
+        .machine_fix()
+        .into_iter()
+        .chain(task)
+        .map(|fix| fix.to_string())
+        .collect();
     (!lines.is_empty()).then(|| lines.join("\n"))
 }
 
@@ -5196,6 +5305,30 @@ async fn operate(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The refusal of a change of the SYSTEM task without administrator rights names its cause, so
+    /// an app that shows only the cause never shows an empty one.
+    #[test]
+    fn the_refusal_without_administrator_rights_names_its_cause() {
+        for (wanted, cause) in [
+            (
+                Wanted::Off,
+                "Turning off the computer-wide task needs administrator rights.",
+            ),
+            (
+                Wanted::On(RunAs::System),
+                "Changing the computer-wide task needs administrator rights.",
+            ),
+        ] {
+            let error = administrator_needed(wanted, ItText::script("Run it:", "echo run"));
+            let failure = crate::it_text::failure_of(&error);
+            assert_eq!(failure.cause, cause);
+            assert!(crate::it_text::is_administrator_needed(&error));
+        }
+        assert!(!crate::it_text::is_administrator_needed(&anyhow::anyhow!(
+            "no"
+        )));
+    }
 
     #[test]
     fn a_host_without_systemctl_has_no_active_or_enabled_timer() {
@@ -7927,7 +8060,7 @@ esac
         );
         assert_eq!(
             unknown.machine_fix().unwrap(),
-            "Cannot read the machine client: probe failed."
+            ItText::say("Cannot read the machine client: probe failed.")
         );
         // An unprotected one never says to reinstall alone.
         let unprotected = system_inspection(
@@ -7960,6 +8093,114 @@ esac
         assert!(!text.contains(std::env::current_exe().unwrap().to_str().unwrap()));
     }
 
+    /// The user task goes before the SYSTEM task comes. A SYSTEM task that cannot be created puts the
+    /// task back, and a device that had none gets nothing back.
+    #[test]
+    fn a_failed_system_task_puts_the_task_of_the_user_back() {
+        use std::cell::RefCell;
+        let marker = format!("{REMOVED_TASK_MARKER}QUJD");
+        assert_eq!(
+            removed_task(&format!("noise\r\n{marker}\r\n")),
+            Some("QUJD")
+        );
+        assert_eq!(removed_task("noise"), None);
+        assert_eq!(removed_task(REMOVED_TASK_MARKER), None);
+
+        // The create works: nothing is put back.
+        let calls = RefCell::new(Vec::<String>::new());
+        replace_with_system_task(
+            || Ok(format!("{marker}\n")),
+            || {
+                calls.borrow_mut().push("create".into());
+                Ok(())
+            },
+            |_| {
+                calls.borrow_mut().push("restore".into());
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(*calls.borrow(), ["create"]);
+
+        // The create fails after the user task went: it comes back, and the error says so.
+        let calls = RefCell::new(Vec::<String>::new());
+        let error = replace_with_system_task(
+            || Ok(format!("{marker}\n")),
+            || {
+                calls.borrow_mut().push("create".into());
+                bail!("access is denied")
+            },
+            |xml| {
+                calls.borrow_mut().push(format!("restore {xml}"));
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert_eq!(*calls.borrow(), ["create", "restore QUJD"]);
+        let text = format!("{error:#}");
+        assert!(text.contains("access is denied"), "{text}");
+        assert!(
+            text.contains("The job that ran before is back in place."),
+            "{text}"
+        );
+
+        // The task cannot be put back either: both failures are in the text.
+        let error = replace_with_system_task(
+            || Ok(marker.clone()),
+            || bail!("access is denied"),
+            |_| bail!("no rights"),
+        )
+        .unwrap_err();
+        let text = format!("{error:#}");
+        assert!(text.contains("access is denied"), "{text}");
+        assert!(text.contains("could not be put back (no rights)"), "{text}");
+
+        // No task was there: a failed create has nothing to restore.
+        let restored = RefCell::new(false);
+        let error = replace_with_system_task(
+            || Ok(String::new()),
+            || bail!("access is denied"),
+            |_| {
+                *restored.borrow_mut() = true;
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert!(!*restored.borrow());
+        assert_eq!(format!("{error:#}"), "access is denied");
+
+        // A clear that fails stops before any create.
+        let created = RefCell::new(false);
+        assert!(
+            replace_with_system_task(
+                || bail!("a SYSTEM task that is not ours"),
+                || {
+                    *created.borrow_mut() = true;
+                    Ok(())
+                },
+                |_| Ok(()),
+            )
+            .is_err()
+        );
+        assert!(!*created.borrow());
+    }
+
+    #[test]
+    fn the_clearing_script_prints_the_task_before_it_deletes_it_and_the_restore_registers_it() {
+        let job = Job::new(Path::new("client.exe"), Path::new("fixture-home")).unwrap();
+        let clear = windows_clear_for_system_script(&job, Path::new("machine.exe"));
+        assert!(
+            clear.find(REMOVED_TASK_MARKER).unwrap() < clear.find("DeleteTask").unwrap(),
+            "{clear}"
+        );
+        let restore = windows_restore_task_script(&job, "QUJD");
+        assert!(restore.contains("-Xml $xml"), "{restore}");
+        // A task that appeared under this name meanwhile is never overwritten: the register fails.
+        assert!(!restore.contains("-Force"), "{restore}");
+        assert!(restore.contains("'QUJD'"), "{restore}");
+        assert!(restore.contains(&powershell_literal(&job.id)), "{restore}");
+    }
+
     #[test]
     fn a_standard_user_cannot_confirm_the_task_and_the_receipt_is_a_hint() {
         let home = Path::new("fixture-home");
@@ -7975,8 +8216,8 @@ esac
             .unwrap()
         };
         let limitation = "SYSTEM job installation is unconfirmed. Ask IT to inspect the task from an elevated PowerShell prompt.";
-        assert_eq!(unconfirmed(None), limitation);
-        assert_eq!(unconfirmed(machine.to_str()), limitation);
+        assert_eq!(&*unconfirmed(None), limitation);
+        assert_eq!(&*unconfirmed(machine.to_str()), limitation);
         let other = unconfirmed(Some(r"C:\Program Files\open-pact\open-pact-client.exe"));
         assert!(other.contains("which is not the machine package"));
         assert!(other.contains("not confirmed"));

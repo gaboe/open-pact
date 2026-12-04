@@ -1382,12 +1382,88 @@ pub enum JobInstall {
     Blocked,
 }
 
+/// What the app knows about the computer-wide helper program (the machine client) of this device.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Machine {
+    /// Windows: the SYSTEM task exists there.
+    pub windows: bool,
+    /// The app runs from the release MSI, so Windows Installer holds the helper program and the
+    /// update button of the app updates it. Any other app (zip, Scoop) gets the helper program
+    /// from the release MSI through the button of [`machine_msi_needed`].
+    pub msi: bool,
+    /// The open-pact MSI is installed for the whole computer: the HKLM record of its install
+    /// folder says so (`ownership::msi_install_locations`), not the status of the device, which
+    /// holds no state for the computer-wide client when a task of the user runs. A missing or an
+    /// unknown state then asks for the SYSTEM task step, not for a second MSI install.
+    pub msi_present: bool,
+}
+
 /// What `Schedule on` does for this report. A pending SYSTEM choice counts as the choice: the
 /// wizard saved it, and a user job would drop it.
 pub fn job_install(schedule: &ScheduleEvidence) -> JobInstall {
+    job_install_with(schedule, Machine::default())
+}
+
+/// True when the app wants the computer-wide task, and the helper program of the computer is
+/// missing or older than the app, and the app is no MSI app: the administrator button then
+/// installs the release MSI, which holds the helper program. The wish for the computer-wide task
+/// is a SYSTEM task that exists or waits, or a working task of the user that the button replaces.
+pub fn machine_msi_needed(schedule: &ScheduleEvidence, machine: Machine) -> bool {
+    machine.windows
+        && !machine.msi
+        && match schedule.machine_client {
+            // An older helper program needs the newer MSI, whatever the record says.
+            Some(MachineState::Outdated) => {
+                schedule.system_job || schedule.system_job_pending || user_task_working(schedule)
+            }
+            Some(MachineState::Missing) => {
+                !machine.msi_present
+                    && (schedule.system_job
+                        || schedule.system_job_pending
+                        || user_task_working(schedule))
+            }
+            // A working task of the user is made without a look at the computer-wide client, so the
+            // status holds no state for it. The registry says whether the MSI is installed: the
+            // button installs it only when it is not.
+            None => !machine.msi_present && user_task_working(schedule),
+            Some(_) => false,
+        }
+}
+
+/// A task of the user runs and is current, with no SYSTEM task or choice beside it: the one case in
+/// which the app offers the computer-wide task. A task of the user that is out of date has no SYSTEM
+/// choice to serve: `Schedule on` fixes it as before, with no administrator rights.
+fn user_task_working(schedule: &ScheduleEvidence) -> bool {
+    !schedule.system_job
+        && !schedule.system_job_pending
+        && matches!(schedule.job_status, Some(JobStatus::Current))
+}
+
+/// True when the device runs a working task of the user on Windows, and the app offers to replace it
+/// with the computer-wide task through the administrator button.
+pub fn user_task_switch(schedule: &ScheduleEvidence, machine: Machine) -> bool {
+    machine.windows
+        && user_task_working(schedule)
+        // The helper program of the computer must be usable, or the release MSI must be able to
+        // put it in place.
+        && !matches!(
+            schedule.machine_client,
+            Some(MachineState::Unprotected | MachineState::Unknown)
+        )
+        && (schedule.machine_client != Some(MachineState::Missing) || !machine.msi)
+}
+
+/// `job_install`, where an app that is no MSI app counts a missing machine client as usable: the
+/// button installs the release MSI. On Windows a device that runs a working task of the user takes
+/// the SYSTEM route too: its button replaces the task.
+pub fn job_install_with(schedule: &ScheduleEvidence, machine: Machine) -> JobInstall {
     let pending = schedule.system_job_pending;
     if !schedule.system_job && !pending {
-        return JobInstall::User;
+        return if user_task_switch(schedule, machine) {
+            JobInstall::System
+        } else {
+            JobInstall::User
+        };
     }
     let task = if pending {
         schedule.pending_job_status
@@ -1397,7 +1473,9 @@ pub fn job_install(schedule: &ScheduleEvidence) -> JobInstall {
     let usable = matches!(
         schedule.machine_client,
         Some(MachineState::Current | MachineState::Outdated)
-    );
+    ) || (machine.windows
+        && !machine.msi
+        && schedule.machine_client == Some(MachineState::Missing));
     if usable && task != Some(JobStatus::NotOurs) {
         JobInstall::System
     } else {
@@ -1408,15 +1486,30 @@ pub fn job_install(schedule: &ScheduleEvidence) -> JobInstall {
 /// True when the switch for automatic sending cannot turn it on from here: the pending SYSTEM
 /// choice waits for an administrator step that the status screen names.
 pub fn enable_blocked(schedule: &ScheduleEvidence) -> bool {
-    schedule.system_job_pending && job_install(schedule) == JobInstall::Blocked
+    enable_blocked_with(schedule, Machine::default())
+}
+
+/// `enable_blocked` for an app that may install the release MSI.
+pub fn enable_blocked_with(schedule: &ScheduleEvidence, machine: Machine) -> bool {
+    schedule.system_job_pending && job_install_with(schedule, machine) == JobInstall::Blocked
 }
 
 /// True when the "Install job" button shows. A SYSTEM job runs the machine client, so the button
-/// needs a usable machine client (current or outdated), no task of another owner, and either a
-/// pending choice or a job that is missing, out of date or not confirmed. A user job keeps the
-/// rule of its job text.
+/// needs a usable machine client (current or outdated) or an MSI that installs it, no task of
+/// another owner, and either a pending choice, a job that is missing, out of date or not
+/// confirmed, a machine client that the MSI replaces, or a task of the user that the button
+/// replaces. A user job keeps the rule of its job text.
 pub fn install_button_shown(schedule: &ScheduleEvidence, job_text: &str) -> bool {
-    match job_install(schedule) {
+    install_button_shown_with(schedule, job_text, Machine::default())
+}
+
+/// `install_button_shown` for an app that may install the release MSI.
+pub fn install_button_shown_with(
+    schedule: &ScheduleEvidence,
+    job_text: &str,
+    machine: Machine,
+) -> bool {
+    match job_install_with(schedule, machine) {
         JobInstall::User => crate::text::job_needs_install(job_text),
         JobInstall::Blocked => false,
         JobInstall::System => {
@@ -1425,6 +1518,90 @@ pub fn install_button_shown(schedule: &ScheduleEvidence, job_text: &str) -> bool
                     schedule.job_status,
                     Some(JobStatus::Missing | JobStatus::Outdated | JobStatus::SystemUnconfirmed)
                 )
+                || machine_msi_needed(schedule, machine)
+                || user_task_switch(schedule, machine)
+        }
+    }
+}
+
+/// The fix that stands in place of an install script when the button does its work: press the
+/// administrator button. The library knows this sentence, so every language words it.
+pub const PRESS_SET_UP: &str = "From an elevated prompt, install the job for the signed schedule.";
+
+/// Takes every PowerShell script for IT out of the main screen. A script is for IT: an owner presses
+/// a button, or reads a plain line. Every fix that holds a script becomes `replacement`, and the
+/// rows of the machine client and of the task that hold one go. The library built each text from
+/// its parts, so this takes the parts and cuts no text. The scripts come back, so the app can keep
+/// them in the Details for IT (the Terminal strip).
+pub fn move_scripts_aside(report: &mut Report, replacement: &str) -> Vec<String> {
+    let mut scripts: Vec<String> = Vec::new();
+    let mut keep = |found: Vec<String>| {
+        for script in found {
+            if !scripts.contains(&script) {
+                scripts.push(script);
+            }
+        }
+    };
+    // A SYSTEM task that is not ours keeps the sentences that name it (what it runs, and that
+    // open-pact does not change it), the one that is active and the one that waits as a choice: a
+    // line that sends the owner to the installer would hide that the task is in the way, and an
+    // update does not remove it. A machine client that is not protected keeps its reason and the
+    // advice for IT for the same reason: an update does not make it safe. Only the scripts go aside.
+    let not_ours = report.schedule.job_status == Some(JobStatus::NotOurs);
+    let not_ours_pending = report.schedule.system_job_pending
+        && report.schedule.pending_job_status == Some(JobStatus::NotOurs);
+    let unprotected = report.schedule.machine_client == Some(MachineState::Unprotected);
+    let task_fix = report.schedule.job_fix.clone();
+    let machine_fix = report.schedule.machine_fix.clone();
+    for issue in &mut report.issues {
+        if let Some(fix) = issue.fix.clone().filter(|fix| fix.has_script()) {
+            keep(fix.scripts());
+            let advice = fix.advice();
+            let is_machine = machine_fix.as_ref() == Some(&fix);
+            // A pending SYSTEM choice puts the text of the check into its card and leaves
+            // `machine_fix` empty: a script text that is no task fix is then the machine's.
+            let is_machine_card = is_machine
+                || (report.schedule.system_job_pending
+                    && machine_fix.is_none()
+                    && task_fix.as_ref() != Some(&fix));
+            let kept = (not_ours && task_fix.as_ref() == Some(&fix))
+                || (not_ours_pending && !is_machine)
+                || (unprotected && is_machine_card);
+            issue.fix = Some(if kept && !fix.cause().is_empty() {
+                open_pact_client::ItText::say(advice)
+            } else {
+                replacement.into()
+            });
+        }
+    }
+    for fix in [
+        &mut report.schedule.machine_fix,
+        &mut report.schedule.job_fix,
+    ] {
+        if let Some(text) = fix.take_if(|text| text.has_script()) {
+            keep(text.scripts());
+        }
+    }
+    scripts
+}
+
+/// The hint of a Windows check that the task of the user cannot read (the client library writes it).
+pub const SYSTEM_TASK_HINT: &str = "Run the client as a SYSTEM scheduled task or an administrator. Check that the Windows security provider and event logs are available.";
+
+/// The same hint for a status whose Background task row shows the button that installs the MSI
+/// for the whole computer (`machine_msi`): the library table words it with that button.
+pub const SYSTEM_TASK_HINT_MACHINE: &str = "Run the client as a SYSTEM scheduled task or an administrator, by installing it for the whole computer. Check that the Windows security provider and event logs are available.";
+
+/// Makes the hint of a check name the button that the Background task row really shows. With the
+/// MSI button (`machine_msi`) the hint says so; any other state keeps the text of the library,
+/// which names the Set up button.
+pub fn name_task_button(report: &mut Report, machine_msi: bool) {
+    if !machine_msi {
+        return;
+    }
+    for issue in &mut report.issues {
+        if issue.fix.as_deref() == Some(SYSTEM_TASK_HINT) {
+            issue.fix = Some(SYSTEM_TASK_HINT_MACHINE.into());
         }
     }
 }
@@ -1464,6 +1641,7 @@ pub fn schedule_fix_rows<'a>(
 #[cfg(test)]
 mod tests {
     use crate::words::{CS, EN};
+    use open_pact_client::ItText;
 
     #[test]
     fn a_changed_control_shows_only_the_fields_that_differ() {
@@ -1684,6 +1862,380 @@ mod tests {
             "installed and current; OS checked now"
         ));
         assert!(!enable_blocked(&user));
+    }
+
+    const NO_MSI: Machine = Machine {
+        windows: true,
+        msi: false,
+        msi_present: false,
+    };
+    const MSI: Machine = Machine {
+        windows: true,
+        msi: true,
+        msi_present: false,
+    };
+    /// A zip or Scoop app on a computer where the registry holds the open-pact MSI.
+    const NO_MSI_APP_MSI_PRESENT: Machine = Machine {
+        windows: true,
+        msi: false,
+        msi_present: true,
+    };
+
+    /// An app that no MSI installed (a zip or Scoop install) offers the one button for a missing
+    /// machine client: the release MSI holds it. An MSI app, which Windows Installer owns, keeps
+    /// today's rule.
+    #[test]
+    fn an_app_that_no_msi_installed_offers_the_msi_for_a_missing_machine_client() {
+        use JobInstall::*;
+        use MachineState::*;
+        let pending = system_schedule(true, Some(Missing), Some(JobStatus::Missing));
+        assert_eq!(job_install_with(&pending, NO_MSI), System);
+        assert!(install_button_shown_with(&pending, "", NO_MSI));
+        assert!(!enable_blocked_with(&pending, NO_MSI));
+        assert!(machine_msi_needed(&pending, NO_MSI));
+        // The MSI install: the machine client is the package's, so the status stays blocked.
+        assert_eq!(job_install_with(&pending, MSI), Blocked);
+        assert!(!install_button_shown_with(&pending, "", MSI));
+        assert!(enable_blocked_with(&pending, MSI));
+        assert!(!machine_msi_needed(&pending, MSI));
+        // Off Windows there is no MSI.
+        assert!(!machine_msi_needed(&pending, Machine::default()));
+        // An older machine client is replaced by the MSI too; a current one never is.
+        let older = system_schedule(true, Some(Outdated), Some(JobStatus::Missing));
+        assert!(machine_msi_needed(&older, NO_MSI));
+        let current = system_schedule(true, Some(Current), Some(JobStatus::Missing));
+        assert!(!machine_msi_needed(&current, NO_MSI));
+        // A client that is unprotected or unreadable is never overwritten: IT looks at it.
+        for machine in [Unprotected, Unknown] {
+            let schedule = system_schedule(true, Some(machine), Some(JobStatus::Missing));
+            assert!(!machine_msi_needed(&schedule, NO_MSI));
+            assert_eq!(job_install_with(&schedule, NO_MSI), Blocked, "{machine:?}");
+        }
+        // Another owner's task still blocks, MSI or not.
+        let other = system_schedule(true, Some(Missing), Some(JobStatus::NotOurs));
+        assert_eq!(job_install_with(&other, NO_MSI), Blocked);
+        // A user job needs no machine client.
+        let user = system_schedule(false, None, None);
+        assert!(!machine_msi_needed(&user, NO_MSI));
+    }
+
+    fn issue_with(fix: impl Into<ItText>) -> Issue {
+        Issue {
+            urgency: open_pact_client::status::Urgency::Action,
+            message: "m".into(),
+            fix: Some(fix.into()),
+            command: None,
+            stop_job_command: None,
+            deadline: "d".into(),
+        }
+    }
+
+    /// The hint of a Windows check names the button that the Background task row shows: the MSI
+    /// button when the row offers the MSI, the Set up button otherwise.
+    #[test]
+    fn the_hint_of_a_check_names_the_button_the_task_row_shows() {
+        let mut report = crate::samples::report_good();
+        report.issues = vec![issue_with(SYSTEM_TASK_HINT)];
+        name_task_button(&mut report, false);
+        let fix = report.issues[0].fix.as_deref().unwrap();
+        assert_eq!(fix, SYSTEM_TASK_HINT);
+        assert!(library_text(&EN, fix).contains(EN.status.install_job_administrator));
+        name_task_button(&mut report, true);
+        let fix = report.issues[0].fix.as_deref().unwrap();
+        assert_eq!(fix, SYSTEM_TASK_HINT_MACHINE);
+        for words in [&EN, &CS] {
+            let text = library_text(words, fix);
+            assert!(
+                text.contains(words.status.install_for_computer_administrator),
+                "{text}"
+            );
+            assert!(
+                !text.contains(words.status.install_job_administrator),
+                "{text}"
+            );
+        }
+        // Another text stays as it is.
+        report.issues = vec![issue_with("Turn it on.")];
+        name_task_button(&mut report, true);
+        assert_eq!(report.issues[0].fix.as_deref(), Some("Turn it on."));
+    }
+
+    /// A pending SYSTEM choice with a machine client that is not protected keeps the reason and
+    /// the advice for IT in its card, as an active task does: the check puts its text into the card
+    /// and leaves `machine_fix` empty (verify10 B-P3-1).
+    #[test]
+    fn a_pending_system_choice_keeps_the_cause_of_an_unprotected_machine_client() {
+        let fix = ItText::say(
+            "The machine client is not installed at C:\\Fictional\\open-pact-client.exe.",
+        )
+        .then_script_inline(
+            "Install it from an elevated Windows PowerShell 5.1 prompt (powershell.exe, not pwsh):",
+            "& {\n$ErrorActionPreference = 'Stop'\n}",
+        );
+        let mut report = crate::samples::report_good();
+        report.schedule = system_schedule(true, Some(MachineState::Unprotected), None);
+        report.schedule.machine_fix = None;
+        report.issues = vec![issue_with(fix)];
+        let scripts = move_scripts_aside(&mut report, PRESS_SET_UP);
+        let shown = report.issues[0].fix.as_deref().unwrap_or_default();
+        assert!(shown.contains("is not installed at"), "{shown}");
+        assert!(
+            shown.contains("elevated Windows PowerShell 5.1 prompt"),
+            "{shown}"
+        );
+        assert!(!shown.contains("ErrorActionPreference"), "{shown}");
+        assert_ne!(shown, PRESS_SET_UP);
+        assert_eq!(scripts.len(), 1, "the script waits in the Details for IT");
+    }
+
+    #[test]
+    fn the_install_script_leaves_the_main_screen_whatever_state_makes_it() {
+        let fix = ItText::say(
+            "The machine client is not installed at C:\\Fictional\\open-pact-client.exe.",
+        )
+        .then_script_inline(
+            "Install it from an elevated Windows PowerShell 5.1 prompt (powershell.exe, not pwsh):",
+            "& {\n$ErrorActionPreference = 'Stop'\n}",
+        );
+        let command = ItText::script("", "& 'C:\\x.exe' schedule on --system");
+        for state in [
+            MachineState::Missing,
+            MachineState::Outdated,
+            MachineState::Unprotected,
+        ] {
+            let mut report = crate::samples::report_good();
+            report.schedule = system_schedule(true, Some(state), Some(JobStatus::Missing));
+            report.schedule.machine_fix = Some(fix.clone());
+            report.schedule.job_fix = Some(command.clone());
+            report.issues = vec![issue_with(fix.clone()), issue_with("Task fix")];
+            let scripts = move_scripts_aside(&mut report, PRESS_SET_UP);
+            if state == MachineState::Unprotected {
+                // The reason and the advice for IT stay, as on main; only the script goes aside
+                // (verify9 B-P3-3).
+                let shown = report.issues[0].fix.as_deref().unwrap_or_default();
+                assert!(shown.contains("is not installed at"), "{shown}");
+                assert!(
+                    shown.contains("elevated Windows PowerShell 5.1 prompt"),
+                    "{shown}"
+                );
+                assert!(!shown.contains("ErrorActionPreference"), "{shown}");
+                assert_ne!(shown, PRESS_SET_UP);
+            } else {
+                assert_eq!(report.issues[0].fix.as_deref(), Some(PRESS_SET_UP));
+            }
+            assert_eq!(report.issues[1].fix.as_deref(), Some("Task fix"));
+            assert_eq!(report.schedule.machine_fix, None);
+            assert_eq!(report.schedule.job_fix, None);
+            // The scripts stay for the Details for IT, each once, with its lead.
+            assert_eq!(
+                scripts,
+                [
+                    "Install it from an elevated Windows PowerShell 5.1 prompt (powershell.exe, not pwsh):\n& {\n$ErrorActionPreference = 'Stop'\n}".to_owned(),
+                    "& 'C:\\x.exe' schedule on --system".to_owned(),
+                ]
+            );
+        }
+        // A SYSTEM task that is not ours keeps its review text, and only its script goes aside
+        // (verify8 B-P3-2).
+        let not_ours = ItText::say(
+            "A SYSTEM task \\Example\\Task for this home runs C:\\Fictional\\other.exe, not the machine client. open-pact does not change it.",
+        )
+        .then_script(
+            "Remove it from an elevated PowerShell prompt:",
+            "& { schtasks.exe /Delete /TN '\\Example\\Task' /F }",
+        );
+        let mut report = crate::samples::report_good();
+        report.schedule =
+            system_schedule(false, Some(MachineState::Current), Some(JobStatus::NotOurs));
+        report.schedule.system_job = true;
+        report.schedule.job_fix = Some(not_ours.clone());
+        report.issues = vec![issue_with(not_ours.clone())];
+        let scripts = move_scripts_aside(&mut report, PRESS_SET_UP);
+        let shown = report.issues[0]
+            .fix
+            .as_deref()
+            .unwrap_or_default()
+            .to_owned();
+        assert!(
+            shown.contains("not the machine client. open-pact does not change it."),
+            "{shown}"
+        );
+        assert!(!shown.contains("schtasks"), "{shown}");
+        assert_ne!(shown, PRESS_SET_UP);
+        assert_eq!(scripts.len(), 1);
+        // The SYSTEM choice that waits for a task that is not ours keeps the same review text; only
+        // its script goes aside (verify9 B-P3-2).
+        let mut report = crate::samples::report_good();
+        report.schedule = system_schedule(false, Some(MachineState::Current), None);
+        report.schedule.system_job = false;
+        report.schedule.system_job_pending = true;
+        report.schedule.pending_job_status = Some(JobStatus::NotOurs);
+        report.issues = vec![issue_with(not_ours.clone())];
+        let scripts = move_scripts_aside(&mut report, PRESS_SET_UP);
+        let shown = report.issues[0]
+            .fix
+            .as_deref()
+            .unwrap_or_default()
+            .to_owned();
+        assert!(
+            shown.contains("not the machine client. open-pact does not change it."),
+            "{shown}"
+        );
+        assert!(!shown.contains("schtasks"), "{shown}");
+        assert_ne!(shown, PRESS_SET_UP);
+        assert_eq!(scripts.len(), 1);
+        // A fix without a script is left alone.
+        let mut plain = crate::samples::report_good();
+        plain.issues = vec![issue_with("Task fix")];
+        plain.schedule.machine_fix = Some("Cannot read the machine client: x.".into());
+        assert!(move_scripts_aside(&mut plain, PRESS_SET_UP).is_empty());
+        assert_eq!(plain.issues[0].fix.as_deref(), Some("Task fix"));
+        assert!(plain.schedule.machine_fix.is_some());
+        // The button that installs for the whole computer can ask for an administrator twice, once
+        // for the installer and once for the task: no text promises one prompt (verify9 B-P3-1).
+        for (words, twice) in [(&EN, "twice"), (&CS, "dvakrát")] {
+            let hint = library_text(words, SYSTEM_TASK_HINT_MACHINE);
+            assert!(hint.contains(twice), "{hint}");
+            assert!(words.status.press_install_for_computer.contains(twice));
+        }
+        // The button that sets up the task alone asks once.
+        assert!(library_text(&EN, SYSTEM_TASK_HINT).contains("asks for an administrator once"));
+        // The line that replaces a script reads as the button in both languages.
+        assert_eq!(
+            library_text(&EN, PRESS_SET_UP),
+            "Press Set up (needs administrator)."
+        );
+        assert_eq!(
+            library_text(&CS, PRESS_SET_UP),
+            "Stiskněte Nastavit (jako správce)."
+        );
+    }
+
+    /// A task of the user that is out of date, with no SYSTEM task and no SYSTEM choice, is fixed by
+    /// `Schedule on` as on main: the user route, no MSI, no administrator step (verify8 B-P2-1).
+    #[test]
+    fn an_outdated_user_task_is_fixed_by_the_schedule_call_as_on_main() {
+        use MachineState::*;
+        for machine_client in [None, Some(Missing), Some(Outdated), Some(Current)] {
+            for machine in [NO_MSI, MSI, NO_MSI_APP_MSI_PRESENT] {
+                let mut user = system_schedule(false, machine_client, Some(JobStatus::Outdated));
+                user.system_job = false;
+                user.system_job_pending = false;
+                assert!(!user_task_switch(&user, machine), "{machine_client:?}");
+                assert_eq!(job_install_with(&user, machine), JobInstall::User);
+                assert!(!machine_msi_needed(&user, machine), "{machine_client:?}");
+            }
+        }
+        // A SYSTEM choice that waits still takes the SYSTEM path, and an MSI is installed for it.
+        let waiting = system_schedule(true, Some(Missing), Some(JobStatus::Outdated));
+        assert_eq!(job_install_with(&waiting, NO_MSI), JobInstall::System);
+        assert!(machine_msi_needed(&waiting, NO_MSI));
+    }
+
+    #[test]
+    fn a_working_user_task_offers_the_computer_wide_task_on_windows() {
+        use MachineState::*;
+        {
+            let task = JobStatus::Current;
+            let mut user = system_schedule(false, None, Some(task));
+            user.system_job = false;
+            assert!(user_task_switch(&user, MSI));
+            assert_eq!(job_install_with(&user, MSI), JobInstall::System);
+            assert!(install_button_shown_with(
+                &user,
+                "installed and current",
+                MSI
+            ));
+            assert!(!enable_blocked_with(&user, MSI));
+            // Never off Windows, and never when a SYSTEM task runs or waits.
+            assert!(!user_task_switch(&user, Machine::default()));
+            assert_eq!(job_install(&user), JobInstall::User);
+        }
+        let mut user = system_schedule(false, None, Some(JobStatus::Current));
+        user.system_job = false;
+        // A machine client that nobody can use stops the switch; one that the MSI puts in place does not.
+        user.machine_client = Some(Missing);
+        assert!(!user_task_switch(&user, MSI));
+        assert!(user_task_switch(&user, NO_MSI));
+        assert!(machine_msi_needed(&user, NO_MSI));
+        for state in [Unprotected, Unknown] {
+            user.machine_client = Some(state);
+            assert!(!user_task_switch(&user, NO_MSI), "{state:?}");
+        }
+        // A working task of the user holds no state of the computer-wide client (None): no MSI
+        // client is installed there, so an app that no MSI installed offers the MSI install and not
+        // the schedule against a client that is not there. An MSI app is the client.
+        {
+            let task = JobStatus::Current;
+            let mut user = system_schedule(false, None, Some(task));
+            user.system_job = false;
+            assert_eq!(user.machine_client, None);
+            assert!(machine_msi_needed(&user, NO_MSI), "{task:?}");
+            assert!(install_button_shown_with(
+                &user,
+                "installed and current",
+                NO_MSI
+            ));
+            assert_eq!(job_install_with(&user, NO_MSI), JobInstall::System);
+            assert!(!machine_msi_needed(&user, MSI));
+            assert!(!machine_msi_needed(&user, Machine::default()));
+        }
+        // A user task that no longer works gets no MSI offer from the missing state.
+        let mut gone = system_schedule(false, None, Some(JobStatus::Missing));
+        gone.system_job = false;
+        assert!(!machine_msi_needed(&gone, NO_MSI));
+        // A device with no task of its own has nothing to replace.
+        let mut none = system_schedule(false, None, Some(JobStatus::Absent));
+        none.system_job = false;
+        assert!(!user_task_switch(&none, MSI));
+    }
+
+    /// After the second administrator prompt was cancelled, the MSI is in place and the status holds
+    /// no state for the computer-wide client (a task of the user runs). The registry says the MSI is
+    /// there, so the button does the SYSTEM task step and does not install the MSI again.
+    #[test]
+    fn a_registered_msi_is_not_installed_again_after_a_cancelled_second_prompt() {
+        use MachineState::*;
+        let mut user = system_schedule(false, None, Some(JobStatus::Current));
+        user.system_job = false;
+        assert_eq!(user.machine_client, None);
+        assert!(machine_msi_needed(&user, NO_MSI));
+        assert!(!machine_msi_needed(&user, NO_MSI_APP_MSI_PRESENT));
+        assert_eq!(
+            job_install_with(&user, NO_MSI_APP_MSI_PRESENT),
+            JobInstall::System,
+            "the task step stays on offer"
+        );
+        assert!(install_button_shown_with(
+            &user,
+            "installed and current",
+            NO_MSI_APP_MSI_PRESENT
+        ));
+        // A missing state next to a registered MSI asks for no second install either; an older
+        // helper program does.
+        user.machine_client = Some(Missing);
+        assert!(!machine_msi_needed(&user, NO_MSI_APP_MSI_PRESENT));
+        user.machine_client = Some(Outdated);
+        assert!(machine_msi_needed(&user, NO_MSI_APP_MSI_PRESENT));
+    }
+
+    /// After an update of the app, the task keeps running the old copy until the MSI replaces it,
+    /// whatever the task itself says.
+    #[test]
+    fn an_older_machine_client_offers_the_msi_even_when_the_task_is_current() {
+        let schedule = system_schedule(
+            false,
+            Some(MachineState::Outdated),
+            Some(JobStatus::Current),
+        );
+        assert!(machine_msi_needed(&schedule, NO_MSI));
+        assert!(install_button_shown_with(&schedule, "", NO_MSI));
+        // An MSI app never offers it: its update button updates the helper program.
+        assert!(!machine_msi_needed(&schedule, MSI));
+        assert!(!install_button_shown_with(&schedule, "", MSI));
+        // A current machine client and a current task: nothing to offer.
+        let fine = system_schedule(false, Some(MachineState::Current), Some(JobStatus::Current));
+        assert!(!install_button_shown_with(&fine, "", NO_MSI));
     }
 
     #[test]

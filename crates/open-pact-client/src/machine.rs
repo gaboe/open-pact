@@ -3,6 +3,7 @@
 //!
 //! The protection boundary is the administrator-only path, not the package. A protected file at
 //! that path counts, whoever installed it, and every text calls it "the machine client at <path>".
+//! A client never copies itself there: the release MSI installs it.
 
 use std::path::{Path, PathBuf};
 
@@ -10,6 +11,7 @@ use anyhow::{Result, bail};
 use semver::Version;
 use serde::Serialize;
 
+use crate::ItText;
 use crate::schedule::{ASSERT_PROTECTED, apply_command, powershell_literal};
 
 /// The repository whose release workflow signs the package. The release workflow sets
@@ -94,9 +96,45 @@ pub(crate) fn machine_executable_in(program_files: &Path) -> PathBuf {
     program_files.join(MACHINE_FOLDER).join(MACHINE_FILE)
 }
 
+/// Whether this process runs elevated (an administrator token). False off Windows and when Windows
+/// does not say.
+pub fn process_is_elevated() -> bool {
+    crate::device_key::DeviceKey::process_is_elevated()
+}
+
 /// The path of the machine client: Q, under the Program Files folder that Windows names.
 pub fn machine_executable() -> Result<PathBuf> {
     Ok(machine_executable_in(&known_folder(Known::ProgramFiles)?))
+}
+
+/// The machine client at `machine`, after the check that it may be run as administrator: it is
+/// there, an administrator owns Program Files, its folder and the file, and `--version` answers
+/// (`client` is what the check read). Anything else is an error that says why, and nothing is run.
+pub(crate) fn usable_machine_executable_from(
+    machine: PathBuf,
+    client: MachineClient,
+) -> Result<PathBuf> {
+    match client {
+        MachineClient::Present { .. } => Ok(machine),
+        MachineClient::Missing => bail!(
+            "The machine client is not installed at {}, so nothing was started as administrator.",
+            machine.display()
+        ),
+        MachineClient::Unprotected { reason } => bail!(
+            "The machine client at {} is not protected against changes ({reason}), so nothing was started as administrator.",
+            machine.display()
+        ),
+        MachineClient::Unknown { reason } => bail!(
+            "The machine client at {} could not be checked ({reason}), so nothing was started as administrator.",
+            machine.display()
+        ),
+    }
+}
+
+/// The machine client of Program Files, checked now: the app runs this before it starts the client
+/// as administrator, so an elevated process never starts a file that a user can change.
+pub fn usable_machine_executable() -> Result<PathBuf> {
+    usable_machine_executable_from(machine_executable()?, read_machine_client())
 }
 
 /// Q, or an empty path where Windows does not say. An empty path never equals a running image.
@@ -151,23 +189,24 @@ fn known_folder(which: Known) -> Result<PathBuf> {
     bail!("the machine client exists only on Windows")
 }
 
+/// The system folder of Windows (`%SystemRoot%\System32`), from the system and not from the
+/// environment. Every program that an elevated or hash-checking step starts is named by its full
+/// path in it.
+pub fn system_folder() -> PathBuf {
+    known_folder(Known::System).unwrap_or_else(|_| PathBuf::from(r"C:\Windows\System32"))
+}
+
 /// The `schtasks.exe` of the system folder. A bare name would let a copy in the current folder run first.
 pub(crate) fn system_schtasks() -> PathBuf {
-    known_folder(Known::System)
-        .unwrap_or_else(|_| PathBuf::from(r"C:\Windows\System32"))
-        .join("schtasks.exe")
+    system_folder().join("schtasks.exe")
 }
 
 /// The Windows PowerShell of the system folder. Every start of PowerShell uses this path, so a
 /// `powershell.exe` in the current folder or on `PATH` never runs.
 pub(crate) fn system_powershell() -> PathBuf {
     static PATH: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
-    PATH.get_or_init(|| {
-        known_folder(Known::System)
-            .unwrap_or_else(|_| PathBuf::from(r"C:\Windows\System32"))
-            .join(r"WindowsPowerShell\v1.0\powershell.exe")
-    })
-    .clone()
+    PATH.get_or_init(|| system_folder().join(r"WindowsPowerShell\v1.0\powershell.exe"))
+        .clone()
 }
 
 /// Whether two Windows paths name the same file: ignores case and a `\\?\` prefix.
@@ -679,14 +718,14 @@ pub(crate) fn machine_command(
     command
 }
 
-/// The fix for a machine client that is not current, with the install block first. Nothing when
-/// the machine client is current.
+/// The fix for a machine client that is not current: what is wrong in words, and the install
+/// block for IT. Nothing when the machine client is current.
 pub(crate) fn machine_fix(
     machine: &MachineClient,
     state: MachineState,
     path: &Path,
     running: &Version,
-) -> Option<String> {
+) -> Option<ItText> {
     let block = || {
         let mut text = install_block(running);
         if let Some(line) = winget_line() {
@@ -697,24 +736,40 @@ pub(crate) fn machine_fix(
     };
     match (state, machine) {
         (MachineState::Current, _) => None,
-        (MachineState::Missing, _) => Some(format!(
-            "The machine client is not installed at {}. Install it from an elevated Windows PowerShell 5.1 prompt (powershell.exe, not pwsh):\n{}",
-            path.display(),
-            block()
-        )),
-        (MachineState::Unprotected, MachineClient::Unprotected { reason }) => Some(format!(
-            "{} is not protected ({reason}). Ask IT, or uninstall the machine client and install it again with this block:\n{}",
-            path.display(),
-            block()
-        )),
-        (MachineState::Outdated, MachineClient::Present { version }) => Some(format!(
-            "The machine client at {} is version {version}, and this client is version {running}. Upgrade it from an elevated Windows PowerShell 5.1 prompt (powershell.exe, not pwsh):\n{}\nIf you just installed an update, restart Windows.",
-            path.display(),
-            block()
-        )),
-        (_, MachineClient::Unknown { reason }) => {
-            Some(format!("Cannot read the machine client: {reason}."))
-        }
+        (MachineState::Missing, _) => Some(
+            ItText::say(format!(
+                "The machine client is not installed at {}.",
+                path.display()
+            ))
+            .then_script_inline(
+                "Install it from an elevated Windows PowerShell 5.1 prompt (powershell.exe, not pwsh):",
+                block(),
+            ),
+        ),
+        (MachineState::Unprotected, MachineClient::Unprotected { reason }) => Some(
+            ItText::say(format!(
+                "{} is not protected ({reason}).",
+                path.display()
+            ))
+            .then_script_inline(
+                "Ask IT, or uninstall the machine client and install it again with this block:",
+                block(),
+            ),
+        ),
+        (MachineState::Outdated, MachineClient::Present { version }) => Some(
+            ItText::say(format!(
+                "The machine client at {} is version {version}, and this client is version {running}.",
+                path.display()
+            ))
+            .then_script_inline(
+                "Upgrade it from an elevated Windows PowerShell 5.1 prompt (powershell.exe, not pwsh):",
+                block(),
+            )
+            .then_say("If you just installed an update, restart Windows."),
+        ),
+        (_, MachineClient::Unknown { reason }) => Some(ItText::say(format!(
+            "Cannot read the machine client: {reason}."
+        ))),
         _ => None,
     }
 }
@@ -998,6 +1053,35 @@ mod tests {
     }
 
     #[test]
+    fn only_a_checked_machine_client_is_started_as_administrator() {
+        let path = || PathBuf::from(r"C:\Fictional\open-pact-client.exe");
+        let present = MachineClient::Present {
+            version: version("0.9.0"),
+        };
+        assert_eq!(
+            usable_machine_executable_from(path(), present).unwrap(),
+            path()
+        );
+        for client in [
+            MachineClient::Missing,
+            MachineClient::Unprotected {
+                reason: "users can write".into(),
+            },
+            MachineClient::Unknown {
+                reason: "did not start".into(),
+            },
+        ] {
+            let error = usable_machine_executable_from(path(), client).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("nothing was started as administrator"),
+                "{error:#}"
+            );
+        }
+    }
+
+    #[test]
     fn the_install_block_uses_full_path_tools_and_checks_before_it_trusts() {
         let block = install_block(&version("0.9.0"));
         // The folder name comes from a run-time GUID, in an administrator-only folder that is checked
@@ -1227,7 +1311,7 @@ mod tests {
                 reason: "boom".into()
             })
             .unwrap(),
-            "Cannot read the machine client: boom."
+            ItText::say("Cannot read the machine client: boom.")
         );
         // No text names winget until the package is published there.
         assert!(!missing.contains("winget"));

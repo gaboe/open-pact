@@ -105,7 +105,7 @@ On macOS, double-click the package of a release: `open-pact-desktop-<version>-ma
 curl -fsSL https://raw.githubusercontent.com/gaboe/open-pact/v0.8.5/desktop/scripts/install-desktop.sh | sh
 ```
 
-On Windows, use Scoop, or the PowerShell installer when you do not use Scoop. The installer puts the apps in `%LOCALAPPDATA%\open-pact-desktop`:
+On Windows, install the MSI of the release (`open-pact-client-x86_64-pc-windows-msvc.msi`, one administrator prompt). It installs both the client app and the computer-wide client for the background task, and the app updates it with one prompt. Use Scoop, or the PowerShell installer when you do not use Scoop, on a computer where you cannot get administrator rights: both stay supported. The installer puts the apps in `%LOCALAPPDATA%\open-pact-desktop`:
 
 ```powershell
 scoop bucket add gaboe https://github.com/gaboe/scoop-bucket

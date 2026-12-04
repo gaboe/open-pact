@@ -4,6 +4,7 @@
 
 use crate::lang::Lang;
 use crate::ownership::{self, OtherCopy};
+use crate::update;
 use crate::words::{OpenStep, Words};
 use crate::{Runner, args, client, find_on_path, tool_path};
 use open_pact_client::Session;
@@ -443,20 +444,75 @@ pub fn remove_copy(
     })
 }
 
+/// Installs the release MSI for the whole computer, for an app that runs from a zip or Scoop. It is
+/// the call of the MSI update (`update::machine_msi_invocation`): the script of the release tag
+/// downloads the MSI, checks it against `SHA256SUMS` and runs `msiexec` through one UAC prompt. The
+/// MSI holds the helper program that the computer-wide task runs, in Program Files, protected like
+/// any MSI install. The app that runs stays where it is. `Ok(true)` when Windows has to restart
+/// before the install is in place.
+pub fn install_for_computer(runner: &Runner, log: &OperationLog) -> Result<bool, String> {
+    install_for_computer_as(runner, log, update::running_elevated(), || {
+        update::machine_msi_invocation(update::CURRENT)
+    })
+}
+
+/// The text of the refusal of an app that runs as administrator: it starts no installer and no
+/// task, like an update (`desktop::begin_update`). The window shows the same sentence in its own
+/// language before the call comes here.
+pub const ELEVATED_REFUSAL: &str = "This app runs as administrator, so it does not install anything for the whole computer. Close it and open it again without administrator rights.";
+
+/// `install_for_computer` for an app that runs elevated or not. An elevated app builds and runs no
+/// call: the script would start in the account of whoever approved the prompt.
+pub fn install_for_computer_as(
+    runner: &Runner,
+    log: &OperationLog,
+    elevated: bool,
+    call: impl FnOnce() -> update::Invocation,
+) -> Result<bool, String> {
+    if elevated {
+        return Err(ELEVATED_REFUSAL.to_owned());
+    }
+    let place = log.begin("Install open-pact for the whole computer (administrator)");
+    let call = call();
+    let result = update::run(runner, &call);
+    log.finish(
+        place,
+        result.clone().map(|finished| {
+            let restart = finished.restart_windows;
+            Said::of(move |w| {
+                if restart {
+                    w.engine.computer_install_restart.to_owned()
+                } else {
+                    w.engine.computer_installed.to_owned()
+                }
+            })
+        }),
+    );
+    result.map(|finished| finished.restart_windows)
+}
+
 /// Starts the machine client elevated to install the SYSTEM job. The library cannot elevate, so
-/// this is the one place where the app runs the command line tool as a process.
+/// this is the one place where the app runs the command line tool as a process. It runs the machine
+/// client of Program Files, which the MSI installed. It replaces the task of the user: the client
+/// deletes an old task of the same name before it creates the SYSTEM task, and puts it back when
+/// the SYSTEM task cannot be created.
 pub fn install_system_job(runner: &Runner, log: &OperationLog, home: &Path) -> Result<(), String> {
     let place = log.begin("Schedule on --system (administrator)");
-    let result = open_pact_client::machine::machine_executable()
-        .map_err(|error| format!("{error:#}"))
-        .and_then(|machine| {
-            let profile = system_profile(open_pact_client::machine::default_user_home())?;
-            let call = ownership::elevated_system_schedule(&machine, home, &profile);
-            runner
-                .with_timeout(Duration::from_secs(300))
-                .run(Path::new(&call.program), &call.args)
-                .map(|_| ())
-        });
+    let result = system_job_call(
+        update::running_elevated(),
+        || {
+            open_pact_client::machine::usable_machine_executable()
+                .map_err(|error| format!("{error:#}"))
+        },
+        || system_profile(open_pact_client::machine::default_user_home()),
+        home,
+    )
+    .and_then(|call| {
+        runner
+            .with_timeout(Duration::from_secs(300))
+            .run(Path::new(&call.program), &call.args)
+            .map(|_| ())
+    });
     log.finish(
         place,
         result
@@ -464,6 +520,27 @@ pub fn install_system_job(runner: &Runner, log: &OperationLog, home: &Path) -> R
             .map(|()| Said::of(|w| w.engine.system_job_finished.to_owned())),
     );
     result
+}
+
+/// The call that starts the machine client as administrator, or why it must not start. An elevated
+/// app starts nothing. Before the call exists, `checked_machine` runs the protection check on the
+/// client and its folders (Program Files, the folder, the file); a client that is missing, writable
+/// by a user or unreadable stops here with its reason, because the elevated process would run
+/// whatever file stands there.
+pub fn system_job_call(
+    elevated: bool,
+    checked_machine: impl FnOnce() -> Result<PathBuf, String>,
+    profile: impl FnOnce() -> Result<PathBuf, String>,
+    home: &Path,
+) -> Result<update::Invocation, String> {
+    if elevated {
+        return Err(ELEVATED_REFUSAL.to_owned());
+    }
+    let machine = checked_machine()?;
+    let profile = profile()?;
+    Ok(ownership::elevated_system_schedule(
+        &machine, home, &profile,
+    ))
 }
 
 /// Starts this app again through the UAC prompt, for a join that needs administrator rights. The
@@ -1123,6 +1200,80 @@ mod tests {
         assert_eq!(said.text(&crate::words::CS), "3 změny");
         let same: Said = "/opt/fictional/bin".to_owned().into();
         assert_eq!(same.text(&crate::words::CS), "/opt/fictional/bin");
+    }
+
+    /// An app that runs as administrator installs nothing for the whole computer: no call is built
+    /// and no command runs, for the MSI install and for the SYSTEM task.
+    #[test]
+    fn an_elevated_app_builds_and_runs_nothing_for_the_whole_computer() {
+        let built = std::cell::Cell::new(false);
+        let log = OperationLog::default();
+        let error = install_for_computer_as(&Runner::default(), &log, true, || {
+            built.set(true);
+            update::machine_msi_invocation(update::CURRENT)
+        })
+        .unwrap_err();
+        assert_eq!(error, ELEVATED_REFUSAL);
+        assert!(!built.get(), "no invocation is built");
+        assert!(log.entries().is_empty(), "nothing is logged as run");
+        let checked = std::cell::Cell::new(false);
+        let error = system_job_call(
+            true,
+            || {
+                checked.set(true);
+                Ok(PathBuf::from(r"C:\Fictional\open-pact-client.exe"))
+            },
+            || Ok(PathBuf::from(r"C:\Users\Fictional")),
+            Path::new(r"C:\Users\Fictional\.open-pact"),
+        )
+        .unwrap_err();
+        assert_eq!(error, ELEVATED_REFUSAL);
+        assert!(!checked.get(), "the client is not even read");
+        // Both languages say the refusal.
+        use crate::words::{CS, EN, library_text};
+        assert_ne!(library_text(&EN, ELEVATED_REFUSAL), ELEVATED_REFUSAL);
+        assert!(library_text(&CS, ELEVATED_REFUSAL).starts_with("Tato aplikace běží jako správce"));
+    }
+
+    /// The protection check of the machine client comes before the call that starts it as
+    /// administrator. A client that fails it is the error and no call exists.
+    #[test]
+    fn the_machine_client_is_checked_before_it_is_started_as_administrator() {
+        let home = Path::new(r"C:\Users\Fictional\.open-pact");
+        let profile = || Ok(PathBuf::from(r"C:\Users\Fictional"));
+        let order = std::cell::RefCell::new(Vec::new());
+        let call = system_job_call(
+            false,
+            || {
+                order.borrow_mut().push("check");
+                Ok(PathBuf::from(
+                    r"C:\Program Files\open-pact-client\open-pact-client.exe",
+                ))
+            },
+            || {
+                order.borrow_mut().push("profile");
+                profile()
+            },
+            home,
+        )
+        .unwrap();
+        assert_eq!(*order.borrow(), ["check", "profile"]);
+        assert!(call.args.last().unwrap().contains("$info.Verb = 'runas'"));
+        assert!(call.args.last().unwrap().contains("open-pact-client.exe"));
+        // A client that fails the check ends it: no call, and the profile is not read.
+        let read = std::cell::Cell::new(false);
+        let error = system_job_call(
+            false,
+            || Err("The machine client at C:\\x is not protected against changes (users can write).".into()),
+            || {
+                read.set(true);
+                profile()
+            },
+            home,
+        )
+        .unwrap_err();
+        assert!(error.contains("not protected"), "{error}");
+        assert!(!read.get());
     }
 
     /// The error of an operation is stored in English. Each language's words say it when it is

@@ -256,6 +256,12 @@ pub(crate) fn answers() -> Option<Answers> {
     with(|json| json.answers.clone())
 }
 
+/// Whether the caller is an app that shows the cause of a failure and keeps the scripts for IT
+/// apart: a session that hears the steps. The command line keeps the whole text.
+pub(crate) fn keeps_scripts_aside() -> bool {
+    with(|json| json.observer.is_some()).unwrap_or(false)
+}
+
 /// What a `println!` would have printed.
 pub(crate) fn note_line(text: String) {
     with(|json| {

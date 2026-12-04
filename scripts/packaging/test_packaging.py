@@ -517,5 +517,524 @@ class WixSourceTest(unittest.TestCase):
         self.assertTrue(all(line.strip().startswith(("<", "Execute", "Impersonate")) or line.strip() == "" for line in added))
 
 
+class InstallDesktopScriptTest(unittest.TestCase):
+    """The update script of the desktop apps. No PowerShell runs here: the checks read its text."""
+
+    SCRIPT = (HERE.parent.parent / "desktop" / "scripts" / "install-desktop.ps1").read_text()
+
+    def msi_branch(self) -> str:
+        start = self.SCRIPT.index("if ($viaMsi) {\n    #")
+        return self.SCRIPT[start : self.SCRIPT.index("    return\n  }", start)]
+
+    def test_the_release_msi_update_checks_its_download_and_runs_elevated(self):
+        branch = self.msi_branch()
+        # The install kind comes only from the app, which reads the registry of Windows Installer: a
+        # folder under Program Files decides nothing (verify8 B-P3-1).
+        self.assertNotIn("$env:ProgramFiles", self.SCRIPT)
+        self.assertNotIn("Test-UnderFolder", self.SCRIPT)
+        # The default folder of the MSI is read only inside the registry check, which needs the
+        # registration of the product first (verify9 C-P2-1).
+        self.assertEqual(self.SCRIPT.count("$env:ProgramW6432"), 2)
+        self.assertIn("$env:ProgramW6432", self.registered_msi_check(self.SCRIPT))
+        msi = load("generate_release_metadata", "generate-release-metadata.py").MSI_FILE
+        self.assertIn(f"$msiName = '{msi}'", self.SCRIPT)
+        self.assertIn("$startInfo.Verb = 'runas'", branch)
+        self.assertIn("/qn /norestart", branch)
+        self.assertIn("msiexec.exe", branch)
+
+    def test_the_app_names_its_install_kind_and_the_folder_decides_only_without_it(self):
+        self.assertIn("$env:OPEN_PACT_INSTALL_KIND", self.SCRIPT)
+        self.assertIn("@('msi', 'msi-machine', 'zip') -notcontains $kind", self.SCRIPT)
+        # A kind that the app gave wins: a zip under Program Files stays a zip, and an app in Scoop
+        # can ask for the MSI of the whole computer.
+        decision = self.SCRIPT[self.SCRIPT.index("$kind = $env:OPEN_PACT_INSTALL_KIND") : self.SCRIPT.index("$viaMsi = ")]
+        self.assertIn("} else {", decision)
+        self.assertIn("{ 'msi' } else { 'zip' }", decision[decision.index("} else {") :])
+        self.assertIn("$viaMsi = $kind -ne 'zip'", self.SCRIPT)
+        self.assertIn("$forComputer = $kind -eq 'msi-machine'", self.SCRIPT)
+        # The MSI of the whole computer says so, and does not talk about closing the running app.
+        branch = self.msi_branch()
+        self.assertIn("if ($forComputer) {", branch)
+        self.assertIn("Installed for the whole computer.", branch)
+
+    @staticmethod
+    def registered_msi_check(script: str) -> str:
+        """The function that says whether a folder is the registered MSI folder."""
+        start = script.index("function Test-RegisteredMsiFolder")
+        return script[start : script.index("# What the app is:", start)]
+
+    @classmethod
+    def check_old_msi_app_is_detected(cls, script: str) -> None:
+        """An app of v0.10.2 sets OPEN_PACT_INSTALL_DIR and no kind: the MSI folder in the registry decides."""
+        function = cls.registered_msi_check(script)
+        # The same registry facts as the app reads: the install record, and the registration of the
+        # product by its UpgradeCode with the default folder of an MSI that recorded none.
+        assert "SOFTWARE\\open-pact\\open-pact-client" in function
+        assert "'InstallLocation'" in function
+        assert "SOFTWARE\\Classes\\Installer\\UpgradeCodes\\' + $msiPackedUpgradeCode" in function
+        assert "'275C7B1E3D318264FA3F54C37860306F'" in script
+        assert "Join-Path $env:ProgramW6432 'open-pact-client'" in function
+        # The default folder is a candidate whenever the product is registered (verify10 C-P3-6).
+        assert "if ($installed -and $env:ProgramW6432) { $candidates.Add(" in function
+        # Case and a trailing backslash do not matter: -eq and -ieq both compare without case, and
+        # -ceq would not.
+        assert "$folder.TrimEnd('\\')" in function
+        assert re.search(r"\$candidate\.TrimEnd\('\\'\) -i?eq \$want", function), function
+        # A failed read of the registry says no, never an error.
+        assert "} catch { }\n  return $false" in function
+        # The detection decides the kind only when the app named none, and only to msi.
+        decision = script[script.index("$kind = $env:OPEN_PACT_INSTALL_KIND") : script.index("$viaMsi = ")]
+        assert "$kind = if (Test-RegisteredMsiFolder $env:OPEN_PACT_INSTALL_DIR) { 'msi' } else { 'zip' }" in decision
+        assert decision.index("} else {") < decision.index("Test-RegisteredMsiFolder")
+
+    def test_an_old_msi_app_that_names_only_its_folder_takes_the_msi_path(self):
+        self.check_old_msi_app_is_detected(self.SCRIPT)
+        # The check fails when the detection is removed or weakened.
+        removed = self.SCRIPT.replace(
+            "$kind = if (Test-RegisteredMsiFolder $env:OPEN_PACT_INSTALL_DIR) { 'msi' } else { 'zip' }", "$kind = 'zip'"
+        )
+        self.assertNotEqual(removed, self.SCRIPT)
+        with self.assertRaises(AssertionError):
+            self.check_old_msi_app_is_detected(removed)
+        no_registry = self.SCRIPT.replace("'275C7B1E3D318264FA3F54C37860306F'", "'0'")
+        with self.assertRaises(AssertionError):
+            self.check_old_msi_app_is_detected(no_registry)
+        # -eq on strings ignores case like -ieq: it is no defect. -ceq is one.
+        self.check_old_msi_app_is_detected(self.SCRIPT.replace("-ieq $want", "-eq $want"))
+        case_sensitive = self.SCRIPT.replace("-ieq $want", "-ceq $want")
+        self.assertNotEqual(case_sensitive, self.SCRIPT)
+        with self.assertRaises(AssertionError):
+            self.check_old_msi_app_is_detected(case_sensitive)
+        # The default folder of an older MSI is never switched off.
+        no_default = self.SCRIPT.replace("if ($installed -and $env:ProgramW6432)", "if ($false -and $env:ProgramW6432)")
+        self.assertNotEqual(no_default, self.SCRIPT)
+        with self.assertRaises(AssertionError):
+            self.check_old_msi_app_is_detected(no_default)
+
+    def test_the_msi_branch_never_copies_into_program_files_or_stops_the_app(self):
+        branch = self.msi_branch()
+        for forbidden in ("Stop-Process", "Copy-Item -LiteralPath $_.FullName", "Start-Process -FilePath (Join-Path $dir"):
+            self.assertNotIn(forbidden, branch)
+        # Windows Installer closes the app through Restart Manager and opens it again.
+        self.assertNotIn("open-pact.exe", branch)
+
+    def test_the_msi_and_the_zip_pass_the_same_checksum_check(self):
+        self.assertEqual(self.SCRIPT.count("function Get-VerifiedAsset"), 1)
+        self.assertEqual(self.SCRIPT.count("Get-VerifiedAsset $asset"), 1)
+        self.assertEqual(self.SCRIPT.count("Get-FileHash -Algorithm SHA256 -Path"), 1)
+        # The checked copy sits where the user can write: the elevated step copies it into an
+        # administrator-only folder and checks it again before msiexec runs.
+        branch = self.msi_branch()
+        self.assertIn("SetAccessRuleProtection", branch)
+        self.assertLess(branch.index("Get-FileHash -LiteralPath $msi"), branch.index("msiexec.exe"))
+        self.assertIn("$code = 4000", branch)
+
+    def test_a_cancelled_prompt_and_a_cancelled_install_stop_the_update(self):
+        branch = self.msi_branch()
+        # Start-Process loses the Win32 error of a cancelled prompt in Windows PowerShell 5.1:
+        # Process.Start keeps it, and error 1223 is the cancelled prompt (verify9 C-P3-1).
+        self.assertNotIn("Start-Process -FilePath $powershell", branch)
+        self.assertIn("[Diagnostics.Process]::Start($startInfo)", branch)
+        self.assertIn("$startInfo.Verb = 'runas'", branch)
+        self.assertIn("$startInfo.UseShellExecute = $true", branch)
+        self.assertIn("$reason -isnot [ComponentModel.Win32Exception]", branch)
+        self.assertIn("$reason.NativeErrorCode -eq 1223) { $cause = 'uac-cancelled'; Fail 'the update was cancelled", branch)
+        # Any other start failure is a failure with its own words, never a cancelled prompt.
+        self.assertIn('Fail "the administrator process did not start:', branch)
+        self.assertIn("1602 { Fail 'the update was cancelled.' }", branch)
+        self.assertIn("3010 {", branch)
+        # The app words the cancelled prompt itself: the outcome carries a code next to the text.
+        self.assertIn("cause = $cause", self.SCRIPT)
+
+    def test_the_elevated_script_checks_the_work_folder_before_it_writes_or_runs_anything(self):
+        branch = self.msi_branch()
+        made = branch.index("$made = [IO.Directory]::CreateDirectory($folder, $security)")
+        check = branch.index("Test-ProtectedFolder $made.FullName", made)
+        copy = branch.index("Copy-Item -LiteralPath $source", made)
+        msiexec = branch.index("Start-Process -FilePath $msiexec", made)
+        self.assertLess(made, check)
+        self.assertLess(check, copy)
+        self.assertLess(check, msiexec)
+        # A folder that fails the check stops the install with its own code and message.
+        self.assertIn("{ $code = 4001 }", branch)
+        self.assertIn("4001 { Fail 'the work folder of the installer is not protected", branch)
+        # The check: a real folder (no link), an administrator as owner, and no other account that
+        # can write, delete or change the rights.
+        start = branch.index("function Test-ProtectedFolder")
+        body = branch[start : branch.index("$code = 1", start)]
+        self.assertIn("Test-AdminItem $path", body)
+        self.assertIn("PSIsContainer", body)
+        for right in ("WriteData", "AppendData", "Delete", "DeleteSubdirectoriesAndFiles", "ChangePermissions", "TakeOwnership"):
+            self.assertIn(right, body)
+        self.assertIn("(Get-Acl -LiteralPath $path).Access", body)
+        self.assertIn("$admin -notcontains $who", body)
+        # A folder that failed the check is not deleted: only a trusted one is cleaned up.
+        cleanup = branch[branch.index("if ($trusted) {") :]
+        self.assertLess(cleanup.index("if ($trusted) {"), cleanup.index("Remove-Item -LiteralPath $folder -Recurse -Force"))
+
+    QUOTES = "'\u2018\u2019\u201a\u201b"
+
+    @classmethod
+    def literal(cls, text: str) -> str:
+        """ConvertTo-PsLiteral as the script writes it: the pattern and the replacement are read from the script."""
+        found = re.search(r'\[regex\]::Replace\(\$text, "(\[[^"]+\])", \'\$0\$0\'\)', cls.SCRIPT)
+        assert found, "the quoting function is missing"
+        pattern = found.group(1)
+        return "'" + re.sub(pattern, lambda m: m.group(0) * 2, text) + "'"
+
+    @classmethod
+    def read_literal(cls, text: str) -> tuple[str, str]:
+        """Reads one PowerShell single-quoted string: two quotes in a row are one, one alone ends it."""
+        assert text[0] in cls.QUOTES, text
+        out, at = "", 1
+        while at < len(text):
+            letter = text[at]
+            if letter in cls.QUOTES:
+                if at + 1 < len(text) and text[at + 1] in cls.QUOTES:
+                    out += letter
+                    at += 2
+                    continue
+                return out, text[at + 1 :]
+            out += letter
+            at += 1
+        raise AssertionError("the literal does not end: " + text)
+
+    def test_every_text_in_the_administrator_script_goes_through_one_quoting_function(self):
+        self.assertEqual(self.SCRIPT.count("function ConvertTo-PsLiteral"), 1)
+        branch = self.msi_branch()
+        for name in ("SOURCE", "HASH", "NAME", "ATTEMPT"):
+            self.assertIn(f"@{name}@", branch)
+            self.assertIn(f"{name} = (ConvertTo-PsLiteral ", branch)
+        self.assertNotIn(".Replace('@", branch)
+        # No other quoting of a path, and the script goes to PowerShell with -EncodedCommand.
+        self.assertNotIn('.Replace("\'", "\'\'")', self.SCRIPT)
+        self.assertIn("'-NoProfile -EncodedCommand ' + $encoded", branch)
+        self.assertNotIn("'-Command'", branch)
+        # The function holds each quote character as an escape (a script without a byte order mark
+        # is read in the code page of the computer), and the pattern covers all five.
+        self.assertTrue(self.SCRIPT.isascii())
+        for escape in ("\\u2018", "\\u2019", "\\u201A", "\\u201B"):
+            self.assertIn(escape, self.SCRIPT)
+        nasty = "C:\\Users\\O'a\u2018b\u2019c\u201ad\u201be;f$g (x)\\open-pact.msi"
+        value, rest = self.read_literal(self.literal(nasty))
+        self.assertEqual((value, rest), (nasty, ""))
+        # Followed by more script text, a quote at the end of the path stays data.
+        value, rest = self.read_literal(self.literal("end'") + "\n$want = 1")
+        self.assertEqual((value, rest), ("end'", "\n$want = 1"))
+
+    def test_the_markers_are_replaced_in_one_pass_so_a_path_with_a_marker_stays_a_path(self):
+        branch = self.msi_branch()
+        found = re.search(r"\[regex\]::Replace\(\$inner, '(@\([A-Z|]+\)@)', \[Text\.RegularExpressions\.MatchEvaluator\]", branch)
+        self.assertTrue(found, "the template is filled by one regex pass")
+        # Run the same pass on the template text with a temp path that holds a marker.
+        template = branch[branch.index("$inner = @'") + len("$inner = @'") : branch.index("\n'@")]
+        path = "C:\\Temp\\@HASH@\\open-pact-client-x86_64-pc-windows-msvc.msi"
+        values = {
+            "SOURCE": self.literal(path),
+            "HASH": self.literal("abc123"),
+            "NAME": self.literal("open-pact-client-x86_64-pc-windows-msvc.msi"),
+            "ATTEMPT": self.literal("0" * 32),
+        }
+        filled = re.sub(found.group(1), lambda m: values[m.group(1)], template)
+        self.assertIn("$source = " + self.literal(path), filled)
+        self.assertIn("$want = 'abc123'", filled)
+        # The path kept its own marker: it was not replaced by the hash.
+        self.assertNotIn("C:\\Temp\\'abc123'", filled)
+
+    def test_the_state_file_write_is_guarded_like_the_read_and_runs_under_a_named_mutex(self):
+        branch = self.msi_branch()
+        # No plain write over a path that nobody checked.
+        self.assertNotIn("WriteAllText($stateFile", branch)
+        self.assertIn("[IO.FileMode]::CreateNew", branch)
+        # The read, the delete and the write of the state file take turns under one named mutex.
+        self.assertIn("New-Object Threading.Mutex($false, 'Global\\open-pact-msi-state')", branch)
+        self.assertIn("$mutex.WaitOne()", branch)
+        self.assertIn("$mutex.ReleaseMutex()", branch)
+        wait = branch.index("$mutex.WaitOne()")
+        read = branch.index("Get-Content -LiteralPath $stateFile")
+        write = branch.index("[IO.FileMode]::CreateNew")
+        release = branch.index("$mutex.ReleaseMutex()")
+        self.assertLess(wait, read)
+        self.assertLess(read, write)
+        self.assertLess(write, release)
+        # A path that no administrator owns is cleared first (a link goes by its entry), or the write
+        # is skipped and the note says why.
+        guard = branch[branch.index("$existing = Get-Item -LiteralPath $stateFile") : write]
+        self.assertIn("-not (Test-AdminItem $stateFile)", guard)
+        self.assertIn("Remove-Item -LiteralPath $stateFile -Force", guard)
+        self.assertNotIn("-Recurse", guard)
+        self.assertIn("The state file was skipped", guard)
+        self.assertIn("state-note.log", branch)
+
+    def test_the_outcome_names_the_kind_of_install(self):
+        self.assertIn("kind = $kind", self.SCRIPT)
+        runner = (HERE.parent.parent / "desktop" / "crates" / "runner" / "src" / "update.rs").read_text()
+        self.assertIn('"msi-machine"', runner)
+
+    def test_only_msiexec_is_waited_for_and_only_listed_finished_folders_go(self):
+        branch = self.msi_branch()
+        self.assertNotIn(" -Wait", branch)
+        self.assertEqual(branch.count(".WaitForExit()"), 2)
+        # Each attempt has its own folder and its own log, named by a random id that the script of
+        # the user passes in and the administrator script checks.
+        self.assertIn("$attempt = @ATTEMPT@", branch)
+        self.assertIn("-notmatch '^[0-9a-f]{32}$') { exit 1 }", branch)
+        self.assertIn("Join-Path $data ($prefix + $attempt)", branch)
+        self.assertIn("'open-pact-install-failed-' + $attempt + '.log'", branch)
+        self.assertNotIn("open-pact-install-failed.log", self.SCRIPT)
+        # A good install deletes only the folders that the state file of an administrator lists as
+        # finished, never a folder that only has a name of the same shape.
+        self.assertNotIn("-Filter 'open-pact-install-*'", branch)
+        self.assertIn("open-pact-install-state.json", branch)
+        self.assertIn("if (Test-AdminItem $stateFile)", branch)
+        self.assertIn("-notmatch '^open-pact-install-[0-9a-f]{32}$'", branch)
+        self.assertIn("if (Test-AdminItem $path) { Remove-Item -LiteralPath $path", branch)
+        self.assertIn("finished = @($newest)", branch)
+        # A failed attempt deletes only its own folder.
+        self.assertIn("Remove-Item -LiteralPath $folder -Recurse -Force", branch)
+        # Only an item that administrators own, and no link, counts.
+        self.assertIn("ReparsePoint", branch)
+        self.assertIn("$admin -contains $owner", branch)
+
+    def test_the_message_names_the_log_only_when_the_attempt_left_one(self):
+        branch = self.msi_branch()
+        self.assertIn("if (Test-Path -LiteralPath $failedLog)", branch)
+        self.assertIn("Its log is $failedLog.", branch)
+        self.assertLess(branch.index("if (Test-Path -LiteralPath $failedLog)"), branch.index("Its log is $failedLog."))
+
+    @classmethod
+    def check_the_restart_branch_ends_with_its_code(cls, script: str) -> None:
+        """The 3010 branch writes the marker, then sets the exit code 3010, and nothing resets it."""
+        start = script.index("      3010 {")
+        branch = script[start : script.index("      1602 {", start)]
+        assert branch.count("$exitCode") == 1, branch
+        assert "$exitCode = 3010" in branch, branch
+        assert branch.index("[void](Write-RestartPending)") < branch.index("$exitCode = 3010"), branch
+        assert branch.rstrip().endswith("$exitCode = 3010\n      }"), branch
+        # Nothing after the switch resets the code either: between the end of the switch and the
+        # return of the branch the code is set twice at most (the unrecorded result, the restart)
+        # and never to 0 (verify10 C-P3-6).
+        switch = script.index("    switch ($install.ExitCode) {")
+        after = script[switch : script.index("    return\n  }", switch)]
+        assert after.count("$exitCode") == 2, after
+        assert "$exitCode = 0" not in after, after
+
+    def test_a_reset_of_the_restart_code_after_the_marker_is_caught(self):
+        self.check_the_restart_branch_ends_with_its_code(self.SCRIPT)
+        for defect in ("$exitCode = 3010\n        $exitCode = 0", "$exitCode = 3010\n        $exitCode = 4002"):
+            mutant = self.SCRIPT.replace("$exitCode = 3010", defect, 1)
+            self.assertNotEqual(mutant, self.SCRIPT)
+            with self.assertRaises(AssertionError):
+                self.check_the_restart_branch_ends_with_its_code(mutant)
+        after_the_switch = self.SCRIPT.replace("    }\n    return\n  }", "    }\n    $exitCode = 0\n    return\n  }", 1)
+        self.assertNotEqual(after_the_switch, self.SCRIPT)
+        with self.assertRaises(AssertionError):
+            self.check_the_restart_branch_ends_with_its_code(after_the_switch)
+        without = self.SCRIPT.replace("        $exitCode = 3010\n", "", 1)
+        with self.assertRaises((AssertionError, ValueError)):
+            self.check_the_restart_branch_ends_with_its_code(without)
+
+    def test_the_script_writes_how_it_ended_to_the_file_the_app_names(self):
+        branch = self.msi_branch()
+        # The app reads the same file, with the same three outcomes, as its own code.
+        runner = (HERE.parent.parent / "desktop" / "crates" / "runner" / "src" / "update.rs").read_text()
+        self.assertIn('"OPEN_PACT_UPDATE_OUTCOME"', runner)
+        self.assertIn("$env:OPEN_PACT_UPDATE_OUTCOME", self.SCRIPT)
+        for outcome in ("updated", "failed"):
+            self.assertIn(f'"{outcome}" =>', runner)
+            self.assertIn(f"Write-Outcome '{outcome}'", self.SCRIPT)
+        # A restart is no outcome: it is the state in its own file, and the exit code says it too.
+        self.assertNotIn('"restart-windows" =>', runner)
+        self.assertNotIn("Write-Outcome 'restart-windows'", self.SCRIPT)
+        self.assertIn('const RESTART_ENV: &str = "OPEN_PACT_RESTART_PENDING";', runner)
+        self.assertIn("3010 {", branch)
+        self.assertIn("[void](Write-RestartPending)", branch)
+        self.check_the_restart_branch_ends_with_its_code(self.SCRIPT)
+        self.assertIn("EXIT_RESTART: i32 = 3010", runner)
+        self.assertIn("EXIT_NOT_RECORDED: i32 = 4002", runner)
+        self.assertEqual(self.SCRIPT.count("$exitCode = 4002"), 3)
+        self.assertIn("if (-not (Write-Outcome 'failed' $_.Exception.Message)) { $exitCode = 4002 }\n  throw", self.SCRIPT)
+        self.assertIn("if ($exitCode -and $env:OPEN_PACT_UPDATE_OUTCOME) { exit $exitCode }", self.SCRIPT)
+
+    def atomic_writer(self) -> str:
+        start = self.SCRIPT.index("function Write-Atomic")
+        return self.SCRIPT[start : self.SCRIPT.index("# The result of this run", start)]
+
+    def test_the_restart_is_a_state_that_the_script_writes_to_its_own_file(self):
+        start = self.SCRIPT.index("function Write-RestartPending")
+        body = self.SCRIPT[start : self.SCRIPT.index("$exitCode = 0", start)]
+        self.assertIn("$env:OPEN_PACT_RESTART_PENDING", body)
+        self.assertIn("version = $outcomeVersion", body)
+        self.assertIn("time = ", body)
+        # No script reads, keeps or deletes a restart: the outcome writer holds no restart rule.
+        outcome = self.SCRIPT[self.SCRIPT.index("function Write-Outcome") : start]
+        self.assertNotIn("restart-windows", outcome)
+        self.assertNotIn("LastBootUpTime", self.SCRIPT)
+
+    @classmethod
+    def check_the_atomic_writer(cls, script: str) -> None:
+        start = script.index("function Write-Atomic")
+        body = script[start : script.index("# The result of this run", start)]
+        # The writer never writes into the target itself: whole temp file first, in the same folder.
+        assert "WriteAllText($path" not in body
+        temp = body.index("$temp = ")
+        write = body.index("WriteAllText($temp")
+        # The backup argument is [NullString]::Value: a plain $null is an empty string in Windows
+        # PowerShell 5.1, and .NET rejects it as a path (verify9 A-P3-1).
+        replace = body.index("[IO.File]::Replace($temp, $path, [NullString]::Value)")
+        move = body.index("[IO.File]::Move($temp, $path)")
+        assert "$path, $null)" not in body
+        assert temp < write < replace and write < move
+        assert ".tmp" in body[temp:write]
+        # Replace onto a file that is there, Move onto none: the target is never deleted first, by
+        # any call, and a busy file is retried 5 times, 200 ms apart.
+        assert "if (Test-Path -LiteralPath $path)" in body
+        for delete in ("Move-Item", "Delete(", "Remove-Item -LiteralPath $path", "Remove-Item $path", "Remove-Item -Path $path", "Clear-Content"):
+            assert delete not in body, delete
+        # Every removal in the writer removes the temp file and nothing else.
+        removals = [part for part in body.split("Remove-Item")[1:]]
+        assert removals and all(part.startswith(" -LiteralPath $temp") for part in removals)
+        # The aliases of Remove-Item and of the other deleting commands count too: `ri`, `rm`, `del`,
+        # `erase`, `rd`, `rmdir` (verify10 C-P3-6).
+        for found in re.finditer(r"(?<![\w$.-])(ri|rm|rd|del|erase|rmdir|rni|clc)(?![\w.-])", body):
+            assert body[found.end() :].startswith(" -LiteralPath $temp"), found.group(0)
+        assert "$attempt -le 5" in body
+        assert "Start-Sleep -Milliseconds 200" in body
+        # A final failure is logged, and the caller gets $false.
+        assert "could not write" in body
+        assert "return $false" in body
+        assert "return (Write-Atomic $env:OPEN_PACT_UPDATE_OUTCOME $json)" in script
+
+    def test_the_outcome_is_written_whole_to_a_temp_file_and_put_in_place_without_a_delete(self):
+        self.check_the_atomic_writer(self.SCRIPT)
+
+    def test_a_writer_that_deletes_the_target_or_passes_a_plain_null_is_caught(self):
+        for defect in (
+            ("      for ($attempt = 1;", "      [IO.File]::Delete($path)\n      for ($attempt = 1;"),
+            ("[IO.File]::Replace($temp, $path, [NullString]::Value)", "[IO.File]::Replace($temp, $path, $null)"),
+            ("          if (Test-Path -LiteralPath $path) {", "          Remove-Item -LiteralPath $path -Force\n          if (Test-Path -LiteralPath $path) {"),
+            ("      for ($attempt = 1;", "      Clear-Content -LiteralPath $path\n      for ($attempt = 1;"),
+            ("          if (Test-Path -LiteralPath $path) {", "          ri -LiteralPath $path -Force\n          if (Test-Path -LiteralPath $path) {"),
+            ("          if (Test-Path -LiteralPath $path) {", "          del $path\n          if (Test-Path -LiteralPath $path) {"),
+        ):
+            mutant = self.SCRIPT.replace(*defect, 1)
+            self.assertNotEqual(mutant, self.SCRIPT, defect)
+            with self.assertRaises((AssertionError, ValueError), msg=defect):
+                self.check_the_atomic_writer(mutant)
+
+    @classmethod
+    def check_the_release_lookup_writes_the_failed_outcome(cls, script: str) -> None:
+        # The lookup and the download sit in the same try as the install, so their failure is
+        # recorded too (verify8 C-P3-5).
+        try_start = script.index("New-Item -ItemType Directory -Path $work | Out-Null\ntry {")
+        catch = script.index("} catch {\n  if (-not (Write-Outcome 'failed'")
+        for needle in ("Invoke-RestMethod -Uri $api", "Get-VerifiedAsset $asset $zip", "the release has no desktop apps"):
+            position = script.index(needle)
+            assert try_start < position < catch, needle
+        # The lookup's own handler throws at once: any statement before the throw (a return, an
+        # exit) would end the script without the failed outcome.
+        handler = script[script.index("catch { Fail \"no such release") if "catch { Fail \"no such release" in script else script.index("catch {", script.index("Invoke-RestMethod -Uri $api")) :]
+        assert handler.startswith('catch { Fail "no such release on GitHub:'), handler[:80]
+        # Every Fail of the script is the first statement of its block: nothing returns before it.
+        for return_before_fail in ("return; Fail", "return\n  Fail", "exit; Fail", "return Fail"):
+            assert return_before_fail not in script, return_before_fail
+        # The outer handler records the failure before it throws again.
+        outer = script[catch:]
+        assert outer.index("Write-Outcome 'failed'") < outer.index("throw")
+
+    @classmethod
+    def check_the_legacy_app_gets_exit_zero(cls, script: str) -> None:
+        """Only an app that names an outcome file gets the exit code; the marker is written either way."""
+        exits = [line.strip() for line in script.splitlines() if "{ exit $exitCode }" in line]
+        assert exits == ["if ($exitCode -and $env:OPEN_PACT_UPDATE_OUTCOME) { exit $exitCode }"], exits
+        assert "[void](Write-RestartPending)" in script
+
+    def test_an_old_msi_app_gets_its_restart_by_marker_and_exit_code(self):
+        # An app of v0.10.2 passes no outcome file and no restart file: the restart that its MSI
+        # asks for must still reach it and the next start (verify10 B-P3-2, C-P3-4).
+        self.assertIn("$legacyMsiApp = $viaMsi -and -not $env:OPEN_PACT_INSTALL_KIND", self.SCRIPT)
+        start = self.SCRIPT.index("function Write-RestartPending")
+        body = self.SCRIPT[start : self.SCRIPT.index("$exitCode = 0", start)]
+        self.assertIn("elseif ($legacyMsiApp -and $env:LOCALAPPDATA)", body)
+        self.assertIn("'restart-pending-client.json'", body)
+        self.assertIn("'restart-pending-admin.json'", body)
+        self.assertIn("Join-Path $env:LOCALAPPDATA 'open-pact'", body)
+        # The file that the app names wins, and the default is read from the same place as the app.
+        self.assertLess(body.index("if ($env:OPEN_PACT_RESTART_PENDING)"), body.index("elseif ($legacyMsiApp"))
+        runner = (HERE.parent.parent / "desktop" / "crates" / "runner" / "src" / "update.rs").read_text()
+        self.assertIn('"restart-pending-{}.json"', runner)
+        # The exit code reaches only an app that named an outcome file: an old app reads 3010 as an
+        # error, so it gets the marker and the exit code 0 (verify11 P3-7). The one-line command of a
+        # user never closes the window of its user either.
+        self.check_the_legacy_app_gets_exit_zero(self.SCRIPT)
+        for mutant in (
+            "if ($exitCode -and ($env:OPEN_PACT_UPDATE_OUTCOME -or $legacyMsiApp)) { exit $exitCode }",
+            "if ($exitCode) { exit $exitCode }",
+        ):
+            defect = self.SCRIPT.replace("if ($exitCode -and $env:OPEN_PACT_UPDATE_OUTCOME) { exit $exitCode }", mutant, 1)
+            self.assertNotEqual(defect, self.SCRIPT)
+            with self.assertRaises(AssertionError):
+                self.check_the_legacy_app_gets_exit_zero(defect)
+        self.assertLess(self.SCRIPT.index("$legacyMsiApp = "), self.SCRIPT.index("function Write-RestartPending"))
+
+    def test_a_late_older_install_never_deletes_the_source_of_a_newer_one(self):
+        branch = self.msi_branch()
+        # The time of an install is the last write of its log, else the creation of the folder.
+        self.assertIn("function Get-InstallTime", branch)
+        self.assertIn("Join-Path $path 'install.log'", branch)
+        # The folder that ended last stays, whatever the order of the writes of the state file: a
+        # listed folder with a later time takes its place and this one goes.
+        self.assertIn("$newestTime = Get-InstallTime $folder", branch)
+        self.assertIn("if ($time -gt $newestTime) { $older.Add($newest); $newest = $listed; $newestTime = $time } else { $older.Add($listed) }", branch)
+        self.assertIn("finished = @($newest)", branch)
+        # Nothing is deleted inside the loop that reads the list: the folders that go are listed first.
+        loop = branch[branch.index("foreach ($listed in $old)") : branch.index("foreach ($goes in $older)")]
+        self.assertNotIn("Remove-Item", loop)
+        goes = branch[branch.index("foreach ($goes in $older)") :]
+        self.assertLess(
+            goes.index("if (Test-AdminItem $path) { Remove-Item -LiteralPath $path -Recurse -Force"),
+            goes.index("$existing = Get-Item -LiteralPath $stateFile"),
+        )
+
+    def test_the_release_lookup_and_the_download_write_the_failed_outcome(self):
+        self.check_the_release_lookup_writes_the_failed_outcome(self.SCRIPT)
+
+    def test_a_lookup_handler_that_returns_before_it_fails_is_caught(self):
+        mutant = self.SCRIPT.replace('catch { Fail "no such release', 'catch { return; Fail "no such release', 1)
+        self.assertNotEqual(mutant, self.SCRIPT)
+        with self.assertRaises(AssertionError):
+            self.check_the_release_lookup_writes_the_failed_outcome(mutant)
+        mutant = self.SCRIPT.replace("} catch {\n  if (-not (Write-Outcome 'failed' $_.Exception.Message)) { $exitCode = 4002 }\n  throw", "} catch {\n  throw", 1)
+        self.assertNotEqual(mutant, self.SCRIPT)
+        with self.assertRaises(Exception):
+            self.check_the_release_lookup_writes_the_failed_outcome(mutant)
+
+    def test_a_restart_of_windows_and_an_elevated_app_get_their_own_words(self):
+        branch = self.msi_branch()
+        # An app that runs as administrator is not opened again by Restart Manager.
+        self.assertIn("IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)", branch)
+        self.assertIn("Open open-pact again.", branch)
+        self.assertIn("Windows opens open-pact again.", branch)
+
+    def test_the_msi_records_its_install_folder_for_the_app_to_find(self):
+        wxs = (HERE.parent.parent / "packaging" / "windows" / "open-pact-client.wxs").read_text()
+        self.assertNotIn("ARPINSTALLLOCATION", wxs)
+        self.assertIn('Key="SOFTWARE\\open-pact\\open-pact-client" Name="InstallLocation"', wxs)
+        self.assertIn('Type="string" Value="[InstallFolder]" KeyPath="yes" />', wxs)
+        self.assertIn('<ComponentRef Id="InstallRecord" />', wxs)
+        # The app reads HKLM, so the value must sit under the HKLM root, in the package and in the
+        # package that fails late for the tests.
+        for name in ("open-pact-client.wxs", "tests/fail-late.wxs"):
+            text = (HERE.parent.parent / "packaging" / "windows" / name).read_text()
+            record = re.search(r'<RegistryValue\s+Root="(\w+)"\s+Key="SOFTWARE\\open-pact\\open-pact-client"\s+Name="InstallLocation"', text)
+            self.assertTrue(record, f"{name} records InstallLocation")
+            self.assertEqual(record.group(1), "HKLM", name)
+
+    def test_the_zip_path_keeps_stopping_the_app_and_renaming_files_aside(self):
+        rest = self.SCRIPT[self.SCRIPT.index("    return\n  }") :]
+        self.assertIn("Stop-Process -Force", rest)
+        self.assertIn("Move-Item -LiteralPath $destination -Destination $aside", rest)
+
+
 if __name__ == "__main__":
     unittest.main()

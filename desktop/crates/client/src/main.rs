@@ -248,6 +248,9 @@ enum Operation {
     /// The manifest the owner read in the preview: only that one is signed.
     Accept(open_pact_core::ManifestHash),
     Schedule(bool),
+    /// Installs the release MSI for the whole computer through the administrator prompt, then sets
+    /// the computer-wide task up when the status wants it.
+    InstallForComputer,
     UpdateCli(String),
     RemoveCopy(OtherCopy),
     UninstallPreview,
@@ -380,6 +383,14 @@ enum Outcome {
     Status(Report),
     /// A schedule change: the status, and the executable that the user job records now.
     Scheduled(Report, Option<PathBuf>),
+    /// The release MSI is installed for the whole computer. The flag is true when Windows has to
+    /// restart before it is in place.
+    ComputerInstalled(Report, bool),
+    /// The install for the whole computer stopped, or the status read after it failed. The status
+    /// is there when it could be read again (the install button then reflects the installed MSI);
+    /// the flag is true when Windows has to restart before the install is in place, whatever else
+    /// went wrong; the text is the cause.
+    ComputerInstallFailed(Option<Report>, bool, String),
     /// The status, the first claim, and why the device key is a file when the join said so.
     Joined(Report, Option<ClaimReport>, Option<String>),
     /// The join stopped before it sent anything: it needs an elevated process.
@@ -418,8 +429,11 @@ enum Outcome {
     /// the reason, and the failure of a join that came before it.
     Unreadable(Unreadable),
     /// The join failed. The report is the saved state after the failure, and the text is why.
-    /// The status, the error, and why the device key is a file when the join said so before it failed.
-    JoinFailed(Report, String, Option<String>),
+    /// The status, the cause, and the scripts for IT that the cause leaves out.
+    /// The bool is true for a refusal that needs administrator rights, which never takes the
+    /// update advice of an app that comes from the installer. The last field is why the device
+    /// key is a file when the join said so before it failed.
+    JoinFailed(Report, String, Vec<String>, bool, Option<String>),
     UninstallPreview(UninstallPlan, Vec<RemovalNote>),
     /// What the removal did, by its real result.
     Uninstalled(Removed),
@@ -528,6 +542,7 @@ impl Outcome {
     fn failure(&self) -> Option<String> {
         match self {
             Self::RecheckFailed(_, error, _) => Some(error.clone()),
+            Self::ComputerInstallFailed(_, _, error) => Some(error.clone()),
             _ => None,
         }
     }
@@ -544,9 +559,10 @@ impl Outcome {
             Self::Preview(preview, _) => {
                 (e.preview)(&preview.company.name, preview.company.matches_invitation)
             }
-            Self::Status(status) | Self::Scheduled(status, _) | Self::Joined(status, _, _) => {
-                verdict_text(w, status.verdict)
-            }
+            Self::Status(status)
+            | Self::Scheduled(status, _)
+            | Self::ComputerInstalled(status, _)
+            | Self::Joined(status, _, _) => verdict_text(w, status.verdict),
             Self::NeedsElevation => e.needs_admin.into(),
             Self::Restarted => e.restarted.into(),
             Self::Check(check, _) if check.accepted => e.accepted.into(),
@@ -581,7 +597,9 @@ impl Outcome {
             Self::Unreadable(unreadable) => {
                 (e.unknown)(unreadable.text(w).lines().last().unwrap_or_default())
             }
-            Self::JoinFailed(_, why, _) => (e.failed)(&library_text(w, &first(why))),
+            Self::JoinFailed(_, why, ..) | Self::ComputerInstallFailed(_, _, why) => {
+                (e.failed)(&library_text(w, &first(why)))
+            }
         }
     }
 }
@@ -807,9 +825,28 @@ struct AppView {
     /// Turning automatic sending on goes through the machine client and the administrator prompt:
     /// a SYSTEM job, or a SYSTEM choice that is still pending.
     system_route: bool,
+    /// The app runs with an administrator token. Read once, when the app is built: such an app
+    /// starts no computer-wide step.
+    elevated: bool,
     /// The pending SYSTEM choice waits for a step that the status names, so the switch must not
     /// install a user job in its place.
     enable_blocked: bool,
+    /// The administrator button installs the release MSI for the whole computer: the app is no MSI
+    /// app, and the status says the helper program of the computer is missing or older.
+    machine_msi: bool,
+    /// The open-pact MSI is installed for the whole computer: the registry says so
+    /// (`ownership::msi_install_locations`), whatever the last status said about the helper
+    /// program. `show_status` reads it. A test sets it.
+    machine_msi_present: bool,
+    /// The status shows the administrator button of the computer-wide task.
+    install_button: bool,
+    /// The computer-wide task exists on this system. `main` sets it. A test leaves it off.
+    windows: bool,
+    /// The app runs from the release MSI, so Windows Installer owns the helper program of the
+    /// computer. `main` sets it. A test leaves it off.
+    msi: bool,
+    /// The scripts for IT that the screen left out and the Details for IT already hold.
+    noted_scripts: Vec<String>,
     /// Fixtures set this RFC 3339 time. The app uses the real clock.
     clock: Option<String>,
     update: UpdateState,
@@ -939,7 +976,14 @@ impl AppView {
             removal_output: None,
             system_job: false,
             system_route: false,
+            elevated: update::running_elevated(),
             enable_blocked: false,
+            machine_msi: false,
+            machine_msi_present: false,
+            install_button: false,
+            windows: false,
+            msi: false,
+            noted_scripts: Vec::new(),
             clock: None,
             update: UpdateState::None,
             lang: Lang::En,
@@ -1200,7 +1244,12 @@ impl AppView {
                                 }
                                 // The screen shows the saved state, not what the join hoped for. It
                                 // comes from one read, which also gives the reason when it is unknown.
-                                return failed_join(failure, read_status(&session).await, reason);
+                                return failed_join(
+                                    failure,
+                                    join_scripts(&error),
+                                    read_status(&session).await,
+                                    reason,
+                                );
                             }
                         };
                         let status = status_of(&session).await?;
@@ -1310,11 +1359,18 @@ impl AppView {
                         let home = session.home().to_path_buf();
                         engine::blocking(move || engine::install_system_job(&runner, &log, &home))
                             .await?;
-                    } else {
-                        session
-                            .schedule(enabled)
-                            .await
-                            .map_err(|e| format!("{e:#}"))?;
+                    } else if let Err(error) = session.schedule(enabled).await {
+                        // The cause goes on the main screen, the script for IT to the Details, as
+                        // for a join.
+                        let (why, scripts) = schedule_failure(&error);
+                        let administrator = open_pact_client::is_administrator_needed(&error);
+                        return failed_join_as(
+                            Err(why),
+                            scripts,
+                            administrator,
+                            read_status(&session).await,
+                            None,
+                        );
                     }
                     // The job changed: the executable it records is read again, never kept.
                     let status = status_of(&session).await?;
@@ -1322,6 +1378,40 @@ impl AppView {
                         status,
                         session.job_executable().ok().flatten(),
                     ))
+                },
+            ),
+            Operation::InstallForComputer => engine.call(
+                "Install for the whole computer",
+                Outcome::summary,
+                async move {
+                    let session = session_of(&installed)?;
+                    let (run, record) = (runner.clone(), log.clone());
+                    let installed_msi =
+                        engine::blocking(move || engine::install_for_computer(&run, &record)).await;
+                    let (mut restart, mut failure) = match installed_msi {
+                        Ok(restart) => (restart, None),
+                        // The install failed, but a restart that an earlier or this attempt asked
+                        // for stays due.
+                        Err(error) => (update::restart_pending().is_some(), Some(error)),
+                    };
+                    // A restart of Windows that is due comes before the task of the computer: the
+                    // task step would run against a helper program that is not in place yet.
+                    let pending = update::restart_pending().is_some();
+                    restart |= pending;
+                    // The helper program of the computer is in place now. A restart of Windows comes
+                    // first; otherwise the computer-wide task follows through its own prompt.
+                    if failure.is_none() && !restart && !pending && system_route && cfg!(windows) {
+                        let home = session.home().to_path_buf();
+                        failure = engine::blocking(move || {
+                            engine::install_system_job(&runner, &log, &home)
+                        })
+                        .await
+                        .err();
+                        // A change of the task can leave a restart due as well.
+                        restart |= failure.is_some() && update::restart_pending().is_some();
+                    }
+                    let status = status_of(&session).await;
+                    computer_install_outcome(restart, failure, status)
                 },
             ),
             Operation::UpdateCli(line) => engine.call(
@@ -1382,26 +1472,78 @@ impl AppView {
         self.start(operation, cx);
     }
 
+    /// True when an operation of this window runs: the click that asked for another one starts
+    /// nothing. A second click on Check now (`check`) says nothing, because the check it asks for
+    /// already runs; any other click gets the busy note. The update bar goes through here too, so
+    /// no second operation of this window starts beside a running one.
+    fn refused_as_busy(&mut self, check: bool, cx: &mut Context<Self>) -> bool {
+        // An update of the app that runs counts as a running operation: it starts the install script
+        // (or a process that outlives the app), and a step of this window beside it would race the
+        // script for the same files and outcome (verify10 A-P3-1).
+        if !self.busy && !self.update.running() {
+            return false;
+        }
+        // A second click on Check now before the button is drawn as loading starts nothing
+        // and says nothing: the check it asks for already runs.
+        if self.running_check && check {
+            return true;
+        }
+        // A click that arrives during a step is not lost without a word, but the note of
+        // another kind (a changed manifest, an error) stays: the end of the step would clear
+        // this one, and it would take that one with it.
+        if self.error.is_none() {
+            self.error = Some(Notice::Busy);
+        }
+        cx.notify();
+        true
+    }
+
+    /// The click on the update bar: the update of the app starts unless an operation of this
+    /// window runs.
+    fn start_app_update(&mut self, cx: &mut Context<Self>) {
+        if self.refused_as_busy(false, cx) {
+            return;
+        }
+        let runner = self.runner.clone();
+        let words = self.lang.words();
+        start_update(&mut self.update, cx, runner, words, |view| &mut view.update);
+    }
+
     /// Starts `operation`. False when the app refused the click: it is busy, or the operation
     /// waits for the system.
     fn start(&mut self, operation: Operation, cx: &mut Context<Self>) -> bool {
-        if self.busy {
-            // A second click on Check now before the button is drawn as loading starts nothing
-            // and says nothing: the check it asks for already runs.
-            if self.running_check && matches!(operation, Operation::Check) {
-                return false;
-            }
-            // A click that arrives during a step is not lost without a word, but the note of
-            // another kind (a changed manifest, an error) stays: the end of the step would clear
-            // this one, and it would take that one with it.
-            if self.error.is_none() {
-                self.error = Some(Notice::Busy);
-            }
-            cx.notify();
+        // The install for the whole computer and the update of the app read one outcome file each,
+        // and both come from this window: they never run at once, and neither does any other step
+        // beside a running update (see `refused_as_busy`).
+        if self.refused_as_busy(matches!(operation, Operation::Check), cx) {
             return false;
         }
         if matches!(operation, Operation::Schedule(true)) && self.enable_blocked {
             self.error = Some(Notice::SystemWait);
+            cx.notify();
+            return false;
+        }
+        // The task of the computer waits for the restart of Windows that is due: the helper program of
+        // the computer is not in place before it. The click shows the restart text and runs nothing.
+        if (matches!(operation, Operation::InstallForComputer)
+            || (matches!(operation, Operation::Schedule(true)) && self.system_route))
+            && let Some((version, recorded)) = self.restart_due_version()
+        {
+            let text = (self.lang.words().update.restart_windows)(&version);
+            let shown = matches!(self.update, UpdateState::RestartWindows(_));
+            self.update = std::mem::take(&mut self.update).after_restart_click(&version, recorded);
+            // The restart bar says it already: a second copy of the sentence in the error box says
+            // nothing new.
+            if !shown {
+                self.error = Some(Notice::Text(text));
+            }
+            cx.notify();
+            return false;
+        }
+        // An app that runs as administrator starts nothing for the whole computer: the installer and
+        // the task would run in the account of whoever approved the prompt, like an update.
+        if refused_while_elevated(&operation, self.system_route, self.elevated) {
+            self.error = Some(Notice::Text(engine::ELEVATED_REFUSAL.to_owned()));
             cx.notify();
             return false;
         }
@@ -1565,6 +1707,18 @@ impl AppView {
                 self.active = active;
                 self.show_status(status);
             }
+            Ok(Outcome::ComputerInstalled(status, restart)) => {
+                self.show_status(status);
+                self.computer_install_ended(restart);
+            }
+            Ok(Outcome::ComputerInstallFailed(status, restart, why)) => {
+                // The notice comes first: nothing below can lose it.
+                self.computer_install_ended(restart);
+                if let Some(status) = status {
+                    self.show_status(status);
+                }
+                self.error = Some(Notice::Text(why));
+            }
             Ok(Outcome::Joined(status, claim, reason)) => {
                 // The status screen names the key file for as long as the device key is one. The
                 // join knows why, so the reason shows until the app closes.
@@ -1689,18 +1843,69 @@ impl AppView {
                 self.screen = Screen::Unreadable;
                 self.error = Some(Notice::Unreadable(unreadable));
             }
-            Ok(Outcome::JoinFailed(status, why, reason)) => {
+            Ok(Outcome::JoinFailed(status, why, scripts, administrator, reason)) => {
                 // A join that failed after step 3 has its key: the card still says why it is a file.
                 if reason.is_some() {
                     self.key_reason = reason;
                 }
                 self.show_status(status);
+                let why = self.failure_without_scripts(why, scripts, administrator);
                 self.error = Some(Notice::Text(why));
             }
             Err(error) => self.error = Some(Notice::Text(error)),
         }
+        // An update script may have written its outcome while this window ran.
+        self.reread_update(pending_update_outcome());
         self.load_rules_version(cx);
         self.refresh_policy_length(fresh, cx);
+    }
+
+    /// The install for the whole computer ended. A restart of Windows that is due is the state
+    /// `UpdateState::RestartWindows`, the one owner of that notice: no operation clears it, only a
+    /// later boot does.
+    fn computer_install_ended(&mut self, restart: bool) {
+        if restart && !matches!(self.update, UpdateState::RestartWindows(_)) {
+            self.update = UpdateState::RestartWindows(update::CURRENT.to_owned());
+        }
+    }
+
+    /// The version of the restart of Windows that is due: the state of the banner, or the restart
+    /// file. A test reads no file of the user.
+    /// The second part says whether our own restart state holds it (the banner or the restart
+    /// file): a restart that only Windows asks for is no state of the app.
+    fn restart_due_version(&self) -> Option<(String, bool)> {
+        match &self.update {
+            UpdateState::RestartWindows(version) => Some((version.clone(), true)),
+            _ if cfg!(test) => None,
+            _ => update::restart_pending_recorded(),
+        }
+    }
+
+    /// Takes an outcome that an update script wrote after the app started (see
+    /// [`UpdateState::after_outcome`]).
+    fn reread_update(&mut self, pending: UpdateState) {
+        let (update, unseen) = std::mem::take(&mut self.update).after_outcome(pending);
+        self.update = update;
+        if let Some(failure) = unseen {
+            self.note_update_failure(failure);
+        }
+    }
+
+    /// A failed update that the banner cannot show, because a newer offer is there: its cause is a
+    /// notice, so the owner learns why it failed, and the offer stays. A notice that is shown
+    /// already is not replaced: the cause is added to it.
+    fn note_update_failure(&mut self, failure: UpdateState) {
+        let Some(text) = failure.text(self.lang.words()) else {
+            return;
+        };
+        let cause = Notice::Text(text);
+        // A notice that is shown stays, and the cause goes beside it: dropping the cause would
+        // leave the owner without the reason of the failure (verify10 A-P3-8).
+        self.error = Some(match self.error.take() {
+            None | Some(Notice::Busy) => cause,
+            Some(shown) if shown == cause => shown,
+            Some(shown) => Notice::Both(Box::new(shown), Box::new(cause)),
+        });
     }
 
     /// Whether the number of `hash` is the number of the rules in force: the last status reports
@@ -1908,7 +2113,67 @@ impl AppView {
         self.show_status(opened.status);
     }
 
-    fn show_status(&mut self, status: Report) {
+    /// What the app knows about the helper program of the computer, for the status rules.
+    fn machine(&self) -> Machine {
+        Machine {
+            windows: self.windows,
+            msi: self.msi,
+            msi_present: self.machine_msi_present,
+        }
+    }
+
+    /// Keeps a script for IT out of the main screen and in the Details for IT, once.
+    fn note_script(&mut self, script: String) {
+        if !self.noted_scripts.contains(&script) {
+            self.runner.note("Script for IT", &script);
+            self.noted_scripts.push(script);
+        }
+    }
+
+    /// The plain line that stands in place of a script for IT: the button that does its work, or the
+    /// installer, or the person who runs it. Only Windows has such scripts.
+    fn script_replacement(&self) -> &'static str {
+        let w = self.lang.words();
+        if self.machine_msi {
+            w.status.press_install_for_computer
+        } else if self.install_button {
+            PRESS_SET_UP
+        } else if self.msi {
+            w.status.update_through_msi
+        } else {
+            w.status.client_by_it
+        }
+    }
+
+    /// The cause of a failure, with the plain line that stands in place of its scripts, which wait
+    /// in the Details for IT.
+    fn failure_without_scripts(
+        &mut self,
+        why: String,
+        scripts: Vec<String>,
+        administrator: bool,
+    ) -> String {
+        if scripts.is_empty() {
+            return why;
+        }
+        for script in scripts {
+            self.note_script(script);
+        }
+        // A refusal that needs administrator rights names its cause alone: the update advice is for
+        // a missing or stale helper program, which a schedule refusal does not say.
+        let replacement = if administrator {
+            ""
+        } else {
+            self.script_replacement()
+        };
+        failure_line(
+            &why,
+            replacement,
+            self.lang.words().status.administrator_by_it,
+        )
+    }
+
+    fn show_status(&mut self, mut status: Report) {
         // A number read for other hashes is not the number of these rules: a new status with
         // another signed or enforced hash, or with none enforced, drops it and the read in flight.
         let key = status
@@ -1928,10 +2193,29 @@ impl AppView {
         }
         self.manifest = held_manifest_of(&self.installed);
         self.agreement = status_view::agreement_of(&status);
+        // The MSI of the computer comes from the registry, not from the status: the status of a
+        // device with a task of the user has no state for the computer-wide client.
+        if let Some(present) = machine_msi_registered() {
+            self.machine_msi_present = present;
+        }
         self.system_job = status.schedule.system_job;
         self.system_pending = status.schedule.system_job_pending;
-        self.system_route = job_install(&status.schedule) == JobInstall::System;
-        self.enable_blocked = enable_blocked(&status.schedule);
+        let machine = self.machine();
+        self.system_route = job_install_with(&status.schedule, machine) == JobInstall::System;
+        self.enable_blocked = enable_blocked_with(&status.schedule, machine);
+        let shown = install_button_shown_with(&status.schedule, "", machine);
+        // The button installs the release MSI first when the status says the helper program of the
+        // computer is missing or older than the app.
+        self.machine_msi = shown && machine_msi_needed(&status.schedule, machine);
+        self.install_button = shown && self.system_route;
+        // A script for IT never reaches the main screen: the button does its work, a plain line
+        // names the next step, and the script stays in the Details for IT.
+        if self.windows {
+            for script in move_scripts_aside(&mut status, self.script_replacement()) {
+                self.note_script(script);
+            }
+        }
+        name_task_button(&mut status, self.machine_msi);
         self.screen = if is_enrolled(&status) {
             Screen::Status(Arc::new(status))
         } else {
@@ -2781,6 +3065,57 @@ fn join_failure(error: &anyhow::Error, invitation: &str) -> Result<Outcome, Stri
     }
 }
 
+/// True when a click would start an administrator step of the computer-wide install (the release MSI
+/// or the SYSTEM task) from an app that runs as administrator, which starts none (see
+/// `engine::ELEVATED_REFUSAL`).
+fn refused_while_elevated(operation: &Operation, system_route: bool, elevated: bool) -> bool {
+    elevated
+        && match operation {
+            Operation::InstallForComputer => true,
+            Operation::Schedule(true) => system_route && cfg!(windows),
+            _ => false,
+        }
+}
+
+/// The cause of a failure with the plain line that stands in place of its scripts. A cause that is
+/// empty never falls back to `replacement` (the update text, say): it says that the change needs
+/// administrator rights and where the script is.
+fn failure_line(why: &str, replacement: &str, administrator: &str) -> String {
+    if why.is_empty() {
+        return administrator.to_owned();
+    }
+    [why, replacement]
+        .into_iter()
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// What a failed schedule change says on the main screen: its cause, and the scripts for IT apart.
+fn schedule_failure(error: &anyhow::Error) -> (String, Vec<String>) {
+    (
+        open_pact_client::failure_of(error).cause,
+        join_scripts(error),
+    )
+}
+
+/// The scripts for IT that a failed join holds: a failed step of the setup gives them apart from its
+/// text, and any other error that holds a script gives it with its cause cut out.
+fn join_scripts(error: &anyhow::Error) -> Vec<String> {
+    let mut scripts: Vec<String> = Vec::new();
+    for link in error.chain() {
+        if let Some(failed) = link.downcast_ref::<open_pact_client::SetupFailed>() {
+            scripts.extend(failed.1.iter().cloned());
+        }
+    }
+    for script in open_pact_client::failure_of(error).scripts {
+        if !scripts.contains(&script) {
+            scripts.push(script);
+        }
+    }
+    scripts
+}
+
 /// What one read of the saved enrolment says about this device.
 #[derive(Debug, PartialEq)]
 enum Enrolment {
@@ -2899,6 +3234,19 @@ fn join_operation(preview: &open_pact_client::JoinPreview, invitation: &str) -> 
 
 fn failed_join(
     failure: Result<Outcome, String>,
+    scripts: Vec<String>,
+    saved: Result<Outcome, String>,
+    reason: Option<String>,
+) -> Result<Outcome, String> {
+    failed_join_as(failure, scripts, false, saved, reason)
+}
+
+/// `failed_join`, where `administrator` says the failure is a refusal that needs administrator
+/// rights.
+fn failed_join_as(
+    failure: Result<Outcome, String>,
+    scripts: Vec<String>,
+    administrator: bool,
     saved: Result<Outcome, String>,
     reason: Option<String>,
 ) -> Result<Outcome, String> {
@@ -2906,7 +3254,9 @@ fn failed_join(
         return failure;
     };
     Ok(match saved {
-        Ok(Outcome::Status(status)) => Outcome::JoinFailed(status, why, reason),
+        Ok(Outcome::Status(status)) => {
+            Outcome::JoinFailed(status, why, scripts, administrator, reason)
+        }
         Ok(Outcome::Unreadable(unreadable)) => Outcome::Unreadable(Unreadable {
             join_failure: Some(why),
             key_reason: reason,
@@ -3051,8 +3401,46 @@ fn refuse_outside_temp(path: &Path) {
     );
 }
 
+/// Whether the registry says that the open-pact MSI is installed for the whole computer and its
+/// folder holds the client program (a registry entry of a half-removed install is not enough). A test
+/// reads no registry: it sets `machine_msi_present` itself, and this says nothing.
+fn machine_msi_registered() -> Option<bool> {
+    if cfg!(test) || !cfg!(windows) {
+        None
+    } else {
+        Some(ownership::msi_client_present())
+    }
+}
+
+/// The outcome of an update that the script wrote since the last read, as the banner shows it. A
+/// test reads no file of the user.
+fn pending_update_outcome() -> UpdateState {
+    if cfg!(test) {
+        UpdateState::None
+    } else {
+        update::pending_state()
+    }
+}
+
 async fn status_of(session: &Session) -> Result<Report, String> {
     session.status(true).await.map_err(|e| format!("{e:#}"))
+}
+
+/// The outcome of the install for the whole computer, from how its steps ended: `restart` (Windows
+/// has to restart), the `failure` of the install or of the task that followed it, and the status
+/// read after them. A failure or a failed read never loses the restart notice, and a status that
+/// could be read refreshes the install button.
+fn computer_install_outcome(
+    restart: bool,
+    failure: Option<String>,
+    status: Result<Report, String>,
+) -> Result<Outcome, String> {
+    Ok(match (failure, status) {
+        (None, Ok(status)) => Outcome::ComputerInstalled(status, restart),
+        (None, Err(read)) => Outcome::ComputerInstallFailed(None, restart, read),
+        (Some(why), Ok(status)) => Outcome::ComputerInstallFailed(Some(status), restart, why),
+        (Some(why), Err(_)) => Outcome::ComputerInstallFailed(None, restart, why),
+    })
 }
 
 impl Render for AppView {
@@ -3206,11 +3594,7 @@ impl Render for AppView {
         let banner = update_banner(
             w,
             &self.update,
-            cx.listener(|this, _, _, cx| {
-                let runner = this.runner.clone();
-                let words = this.lang.words();
-                start_update(&mut this.update, cx, runner, words, |view| &mut view.update);
-            }),
+            cx.listener(|this, _, _, cx| this.start_app_update(cx)),
         );
         // The cards of the status screen lie on a warm page; every other screen stays white.
         let page_color = match &self.screen {
@@ -3278,6 +3662,9 @@ impl Render for AppView {
 }
 
 fn main() {
+    // One window per session: a second process brings the first window to the front and ends, before
+    // it reads any outcome file or opens a window of its own.
+    runner::single_window::claim_or_exit(runner::update::App::Client, APP_NAME);
     runner::zone::read_start_offset();
     #[cfg(all(feature = "snapshot", target_os = "macos"))]
     if let Some(output) = std::env::var_os("OPEN_PACT_SHOTS") {
@@ -3332,6 +3719,7 @@ fn main() {
         _ => client::installed_path().unwrap_or_else(|_| bundled.clone()),
     };
     let old_copy = client::old_zip_copy_here(kind);
+    let pending_links = queue.clone();
     let open_urls = move |urls: Vec<String>| {
         for url in urls {
             queue.push(url);
@@ -3364,6 +3752,14 @@ fn main() {
                 app.language_load = language_load;
                 app.old_copy = old_copy;
                 app.package = package;
+                let exe = std::env::current_exe().unwrap_or_default();
+                app.windows = cfg!(windows);
+                app.msi = cfg!(windows)
+                    && update::windows_install_here(&exe.to_string_lossy())
+                        == update::WindowsInstall::Msi;
+                // What an update that ran before the app closed said (a failure, or a restart of
+                // Windows that is still due).
+                app.update = update::pending_state();
                 app.run(Operation::Open, cx);
                 // A link that arrives while the app opens waits until the screen can take it.
                 cx.spawn_in(window, async move |this, cx| {
@@ -3384,6 +3780,17 @@ fn main() {
                 .detach();
                 let runner = app.runner.clone();
                 watch_updates(cx, runner.clone(), |view: &mut AppView| &mut view.update);
+                runner::desktop::watch_outcome(
+                    cx,
+                    |view: &mut AppView| &mut view.update,
+                    |view: &AppView| view.busy,
+                    |view: &mut AppView, failure: UpdateState| view.note_update_failure(failure),
+                );
+                runner::desktop::watch_pending_links(
+                    cx,
+                    runner::update::App::Client,
+                    pending_links,
+                );
                 handle_check_for_updates(
                     cx,
                     runner,
@@ -4008,6 +4415,32 @@ fn snapshots(output: PathBuf) {
 
 #[cfg(test)]
 mod tests {
+    /// A refused change of the SYSTEM task has a cause that the library names. With no cause, the
+    /// screen says that the change needs administrator rights, never the update text.
+    #[test]
+    fn a_refused_change_of_the_system_task_never_shows_the_update_text() {
+        let update = "Update open-pact through the installer.";
+        let administrator =
+            "This change needs administrator rights. The script for IT is in the details.";
+        assert_eq!(
+            super::failure_line("", update, administrator),
+            administrator
+        );
+        assert_eq!(
+            super::failure_line(
+                "Turning off the task needs administrator rights.",
+                update,
+                administrator
+            ),
+            format!("Turning off the task needs administrator rights.\n{update}")
+        );
+        for lang in [runner::lang::Lang::En, runner::lang::Lang::Cs] {
+            let text = lang.words().status.administrator_by_it;
+            assert!(!text.is_empty());
+            assert_ne!(text, lang.words().status.update_through_msi);
+        }
+    }
+
     // Named imports: a glob would bring in the `#[gpui::test]` macro in place of `#[test]`.
     #[cfg(feature = "snapshot")]
     use super::AppView;
@@ -4357,6 +4790,7 @@ mod tests {
         ))));
         match failed_join(
             Err("the gateway said no".into()),
+            Vec::new(),
             unknown,
             Some("no_usable_tpm".into()),
         ) {
@@ -4371,6 +4805,7 @@ mod tests {
         // A status that failed to load is unknown too.
         let lost = failed_join(
             Err("the gateway said no".into()),
+            Vec::new(),
             Err("no home".into()),
             Some("software_key_asked".into()),
         );
@@ -4384,7 +4819,12 @@ mod tests {
             _ => panic!("a status that failed to load must leave the Joining screen"),
         }
         // A refusal for lack of elevation is not a failed join: it passes through.
-        let elevation = failed_join(Ok(Outcome::NeedsElevation), Err("ignored".into()), None);
+        let elevation = failed_join(
+            Ok(Outcome::NeedsElevation),
+            Vec::new(),
+            Err("ignored".into()),
+            None,
+        );
         assert!(matches!(elevation, Ok(Outcome::NeedsElevation)));
     }
 
@@ -6046,12 +6486,13 @@ mod tests {
         let joined = samples::report_good();
         let outcome = failed_join(
             Err("the gateway said no".into()),
+            Vec::new(),
             Ok(Outcome::Status(joined)),
             Some("no_usable_tpm".into()),
         );
         assert!(matches!(
             outcome,
-            Ok(Outcome::JoinFailed(_, why, Some(reason)))
+            Ok(Outcome::JoinFailed(_, why, _, _, Some(reason)))
                 if why == "the gateway said no" && reason == "no_usable_tpm"
         ));
     }
@@ -6316,6 +6757,661 @@ mod tests {
             policy_text(&EN, &sample.schedule.policy),
             "every 55 min while you are on the company VPN (vpn.example.test at 192.0.2.1:443), and at once when a result gets worse or a failing rule passes again"
         );
+    }
+
+    /// A PowerShell script for IT never reaches the main screen of a Windows device, whatever made it:
+    /// not in the status, not in the error of a join. The cause and a plain next step stay, and the
+    /// script waits in the Details for IT.
+    mod scripts_for_it {
+        use super::super::{AppView, Notice, Outcome, Screen};
+        use gpui::TestAppContext;
+        use open_pact_client::ItText;
+        use open_pact_client::machine::MachineState;
+        use open_pact_client::status::{Issue, Urgency};
+        use runner::{Runner, engine::Engine, lang::Lang, samples};
+
+        const BLOCK: &str = "& {\nif ($PSVersionTable.PSEdition -eq 'Core') { throw 'x' }\n$ErrorActionPreference = 'Stop'\n}";
+
+        fn missing_client_fix() -> ItText {
+            ItText::say("The machine client is not installed at C:\\Fictional\\open-pact-client.exe.")
+                .then_script(
+                    " Install it from an elevated Windows PowerShell 5.1 prompt (powershell.exe, not pwsh):",
+                    BLOCK,
+                )
+        }
+
+        fn missing_client_report() -> crate::Report {
+            let fix = missing_client_fix();
+            let mut report = samples::report_good();
+            report.schedule.system_job = true;
+            report.schedule.machine_client = Some(MachineState::Missing);
+            report.schedule.machine_fix = Some(fix.clone());
+            report.issues = vec![Issue {
+                urgency: Urgency::Action,
+                message: "The machine client is not installed.".into(),
+                fix: Some(fix),
+                command: None,
+                stop_job_command: None,
+                deadline: "Before the next automatic claim can run.".into(),
+            }];
+            report
+        }
+
+        fn window(
+            cx: &mut TestAppContext,
+        ) -> (gpui::Entity<AppView>, &mut gpui::VisualTestContext, Runner) {
+            cx.update(runner::desktop::init);
+            let runner = Runner::default();
+            let shared = runner.clone();
+            let (view, cx) = cx.add_window_view(|window, cx| {
+                let mut app = AppView::new(
+                    Screen::Install,
+                    Engine::start(&runner::words::EN).expect("the background runtime"),
+                    runner,
+                    crate::test_tool(),
+                    crate::test_tool(),
+                    window,
+                    cx,
+                );
+                app.lang = Lang::En;
+                app.windows = true;
+                app
+            });
+            (view, cx, shared)
+        }
+
+        fn issue_fixes(app: &AppView) -> Vec<ItText> {
+            match &app.screen {
+                Screen::Status(status) => status
+                    .issues
+                    .iter()
+                    .filter_map(|issue| issue.fix.clone())
+                    .chain(status.schedule.machine_fix.clone())
+                    .chain(status.schedule.job_fix.clone())
+                    .collect(),
+                _ => panic!("the status screen"),
+            }
+        }
+
+        /// An app that is no MSI app offers the release MSI through the button; an MSI app updates
+        /// through the installer.
+        #[gpui::test]
+        fn a_missing_client_shows_a_plain_line_and_keeps_its_script_for_it(
+            cx: &mut TestAppContext,
+        ) {
+            for msi in [false, true] {
+                let (view, cx, runner) = window(cx);
+                view.update(cx, |app, _| {
+                    app.msi = msi;
+                    app.show_status(missing_client_report());
+                    let fixes = issue_fixes(app);
+                    assert_eq!(fixes.len(), 1, "{fixes:?}");
+                    assert!(!fixes[0].has_script(), "{fixes:?}");
+                    if msi {
+                        assert!(fixes[0].contains("through the installer"), "{fixes:?}");
+                        assert!(!app.machine_msi);
+                    } else {
+                        assert!(
+                            fixes[0].contains("Install for the whole computer"),
+                            "{fixes:?}"
+                        );
+                        assert!(app.machine_msi, "the button installs the release MSI");
+                    }
+                });
+                // The script is in the Details for IT, once, however often the status is read.
+                view.update(cx, |app, _| app.show_status(missing_client_report()));
+                let notes: Vec<_> = runner
+                    .logs()
+                    .into_iter()
+                    .filter(|log| log.program == "Script for IT")
+                    .collect();
+                assert_eq!(notes.len(), 1);
+                assert!(notes[0].stderr.contains("PSVersionTable"));
+            }
+        }
+
+        /// A refused change of the SYSTEM task shows its cause alone, also in an app that comes from
+        /// the installer: the update advice is for a missing or stale helper program.
+        #[gpui::test]
+        fn a_refused_system_task_change_shows_its_cause_without_the_update_advice(
+            cx: &mut TestAppContext,
+        ) {
+            for lang in [runner::lang::Lang::En, runner::lang::Lang::Cs] {
+                let (view, cx, _runner) = window(cx);
+                let cause = "Turning off the computer-wide task needs administrator rights.";
+                view.update(cx, |app, cx| {
+                    app.lang = lang;
+                    app.msi = true;
+                    app.finish(
+                        Ok(Outcome::JoinFailed(
+                            missing_client_report(),
+                            cause.to_owned(),
+                            missing_client_fix().scripts(),
+                            true,
+                            None,
+                        )),
+                        cx,
+                    );
+                    let Some(Notice::Text(text)) = &app.error else {
+                        panic!("an error text");
+                    };
+                    assert_eq!(text, cause);
+                });
+            }
+        }
+
+        /// A stop of the install for the whole computer keeps the notice to restart Windows, when
+        /// that restart is due, and refreshes the status so the install button reflects the MSI. The
+        /// steps of the install give the outcome: no ready `ComputerInstalled` starts the test.
+        #[gpui::test]
+        fn a_failed_install_for_the_computer_keeps_the_restart_notice_and_the_status(
+            cx: &mut TestAppContext,
+        ) {
+            let (view, cx, _runner) = window(cx);
+            view.update(cx, |app, cx| {
+                // The MSI ended with 3010, then the task step was refused: the install is in place.
+                let outcome = crate::computer_install_outcome(
+                    true,
+                    Some("The task change was refused.".into()),
+                    Ok(missing_client_report()),
+                );
+                app.finish(outcome, cx);
+                assert!(restart_notice(app), "the notice stays after a failure");
+                assert!(
+                    matches!(app.screen, Screen::Status(_)),
+                    "the status is refreshed"
+                );
+                let Some(Notice::Text(text)) = &app.error else {
+                    panic!("the cause");
+                };
+                assert_eq!(text, "The task change was refused.");
+            });
+            // The status read after the install fails: the restart notice is set before the read,
+            // so it shows whatever the read says.
+            let (view, cx, _runner) = window(cx);
+            view.update(cx, |app, cx| {
+                let outcome = crate::computer_install_outcome(true, None, Err("no answer".into()));
+                app.finish(outcome, cx);
+                assert!(restart_notice(app));
+                let Some(Notice::Text(text)) = &app.error else {
+                    panic!("the cause");
+                };
+                assert_eq!(text, "no answer");
+            });
+            // A clean install is the ready outcome as before, and a failure without a restart
+            // sets no notice.
+            assert!(matches!(
+                crate::computer_install_outcome(false, None, Ok(missing_client_report())),
+                Ok(Outcome::ComputerInstalled(_, false))
+            ));
+            let (view, cx, _runner) = window(cx);
+            view.update(cx, |app, cx| {
+                app.finish(
+                    crate::computer_install_outcome(false, Some("stopped".into()), Err("x".into())),
+                    cx,
+                );
+                assert!(!restart_notice(app));
+            });
+        }
+
+        fn restart_notice(app: &AppView) -> bool {
+            matches!(app.update, crate::UpdateState::RestartWindows(_))
+        }
+
+        /// The restart notice has one owner, the update state, and the window draws only that
+        /// banner: a restart that the install reports twice (the result of the operation, then the
+        /// outcome file that stays) makes one notice, not a second one next to the update bar.
+        #[gpui::test]
+        fn a_restart_of_windows_is_one_notice_owned_by_the_update_state(cx: &mut TestAppContext) {
+            let (view, cx, _runner) = window(cx);
+            view.update(cx, |app, cx| {
+                app.update = crate::UpdateState::Available("0.1.1".into());
+                app.finish(
+                    Ok(Outcome::ComputerInstalled(missing_client_report(), true)),
+                    cx,
+                );
+                let first = app.update.clone();
+                assert!(matches!(first, crate::UpdateState::RestartWindows(_)));
+                // The outcome file that stays says the same: nothing changes, and no second field
+                // holds the notice.
+                app.reread_update(crate::UpdateState::RestartWindows("0.1.1".into()));
+                assert_eq!(app.update, first);
+                assert!(app.update.text(app.lang.words()).is_some());
+            });
+        }
+
+        /// A failed install for the whole computer is the plain failure with its cause: the update
+        /// bar offers no retry (the task row is the one place that installs for the computer), and a
+        /// release check does not turn it into another kind of update (verify8 A-P2-3, A-P2-4).
+        #[gpui::test]
+        fn a_failed_install_for_the_computer_is_a_plain_failure_without_a_retry(
+            cx: &mut TestAppContext,
+        ) {
+            let (view, cx, _runner) = window(cx);
+            view.update(cx, |app, _| {
+                let current = runner::update::CURRENT;
+                let words = app.lang.words();
+                app.update = crate::UpdateState::Failed(current.into(), "No".into());
+                assert_eq!(app.update.button(words), None, "no retry button");
+                assert_eq!(app.update.startable(), None, "no update starts from it");
+                let text = app.update.text(words).expect("the notice");
+                assert!(text.contains("No"), "{text}");
+            });
+        }
+
+        /// The SYSTEM task step waits for a restart of Windows that is due: a click on the task row
+        /// or on the switch shows the restart text and starts nothing (verify8 C-P2-2).
+        #[gpui::test]
+        fn a_click_on_the_task_step_shows_the_restart_while_one_is_due(cx: &mut TestAppContext) {
+            for installs in [false, true] {
+                let (view, cx, _runner) = window(cx);
+                view.update(cx, |app, cx| {
+                    app.system_route = true;
+                    app.update = crate::UpdateState::RestartWindows("0.1.0".into());
+                    let operation = if installs {
+                        crate::Operation::InstallForComputer
+                    } else {
+                        crate::Operation::Schedule(true)
+                    };
+                    assert!(!app.start(operation, cx));
+                    assert!(!app.busy, "nothing started");
+                    assert!(app.last_started.is_none());
+                    // The restart bar says it: the refused click adds no second copy of the text
+                    // in the error box (verify9 A-P3-9).
+                    assert_eq!(app.error_text(), None);
+                    let words = app.lang.words();
+                    assert!(
+                        app.update
+                            .text(words)
+                            .is_some_and(|bar| bar == (words.update.restart_windows)("0.1.0"))
+                    );
+                    assert!(matches!(app.update, crate::UpdateState::RestartWindows(_)));
+                });
+            }
+            // Without a restart due, the same click passes the restart rule and stops at the next one,
+            // the elevation rule. A step that really starts here would still run on the engine's
+            // threads when the test ends, and its reply would drop a task of the test scheduler on
+            // a thread that did not spawn it: the test binary aborts.
+            // The task step is refused for an elevated app on Windows only; the install is on every system.
+            for operation in [
+                crate::Operation::InstallForComputer,
+                crate::Operation::Schedule(true),
+            ] {
+                if matches!(operation, crate::Operation::Schedule(_)) && !cfg!(windows) {
+                    continue;
+                }
+                let (view, cx, _runner) = window(cx);
+                view.update(cx, |app, cx| {
+                    app.system_route = true;
+                    app.elevated = true;
+                    assert!(!app.start(operation, cx));
+                    assert!(!app.busy, "nothing started");
+                    assert_eq!(
+                        app.error,
+                        Some(Notice::Text(runner::engine::ELEVATED_REFUSAL.to_owned())),
+                        "the click got past the restart rule"
+                    );
+                    assert!(matches!(app.update, crate::UpdateState::None));
+                });
+            }
+        }
+
+        /// A user task that is out of date is fixed by `Schedule on` as on main, with no administrator
+        /// prompt and no MSI: the row and the card both name the schedule call. The computer-wide
+        /// task is offered only for a task of the user that is current (verify8 B-P2-1).
+        #[gpui::test]
+        fn an_outdated_user_task_is_fixed_without_the_computer_wide_step(cx: &mut TestAppContext) {
+            let report = |status| {
+                let mut report = missing_client_report();
+                report.schedule.system_job = false;
+                report.schedule.system_job_pending = false;
+                report.schedule.machine_client = None;
+                report.schedule.job_status = Some(status);
+                report
+            };
+            for present in [false, true] {
+                let (view, cx, _runner) = window(cx);
+                view.update(cx, |app, _| {
+                    app.windows = true;
+                    app.msi = false;
+                    app.machine_msi_present = present;
+                    app.show_status(report(open_pact_client::JobStatus::Outdated));
+                    assert!(
+                        !app.machine_msi,
+                        "no MSI for a task that only needs its fix"
+                    );
+                    assert!(!app.system_route, "no SYSTEM route: no administrator step");
+                });
+            }
+            let (view, cx, _runner) = window(cx);
+            view.update(cx, |app, _| {
+                app.windows = true;
+                app.msi = false;
+                app.machine_msi_present = false;
+                app.show_status(report(open_pact_client::JobStatus::Current));
+                assert!(app.machine_msi, "a current task can move to the computer");
+            });
+        }
+
+        /// The second administrator prompt was cancelled after the MSI went in: the status of the
+        /// device holds no state for the computer-wide client, but the registry says the MSI is
+        /// there, so the button does the SYSTEM task step and does not install the MSI again.
+        #[gpui::test]
+        fn a_cancelled_second_prompt_offers_the_task_step_not_a_new_msi(cx: &mut TestAppContext) {
+            let (view, cx, _runner) = window(cx);
+            view.update(cx, |app, cx| {
+                let user_task = || {
+                    let mut report = missing_client_report();
+                    report.schedule.system_job = false;
+                    report.schedule.system_job_pending = false;
+                    report.schedule.machine_client = None;
+                    report.schedule.job_status = Some(open_pact_client::JobStatus::Current);
+                    report
+                };
+                // Before: no MSI is known, so the button installs it.
+                app.show_status(user_task());
+                assert!(app.machine_msi);
+                // The MSI went in; the registry says so; the task step was refused.
+                app.machine_msi_present = true;
+                app.finish(
+                    crate::computer_install_outcome(
+                        false,
+                        Some(runner::update::CAUSE_UAC_CANCELLED_TASK.into()),
+                        Ok(user_task()),
+                    ),
+                    cx,
+                );
+                assert!(!app.machine_msi, "the MSI is not installed a second time");
+                assert!(app.install_button, "the task step stays on offer");
+            });
+        }
+
+        /// A cancelled administrator prompt of the task row shows its sentence, in both languages,
+        /// and not the code of the script.
+        #[gpui::test]
+        fn a_cancelled_prompt_in_the_task_row_shows_words_not_the_code(cx: &mut TestAppContext) {
+            for lang in [runner::lang::Lang::En, runner::lang::Lang::Cs] {
+                let (view, cx, _runner) = window(cx);
+                view.update(cx, |app, cx| {
+                    app.lang = lang;
+                    app.finish(
+                        crate::computer_install_outcome(
+                            false,
+                            Some(runner::update::CAUSE_UAC_CANCELLED_TASK.into()),
+                            Err("no status".into()),
+                        ),
+                        cx,
+                    );
+                    let words = lang.words();
+                    let shown = app.error_text().expect("a notice");
+                    assert_eq!(shown, words.update.uac_cancelled_task, "{lang:?}");
+                    assert!(!shown.contains("nothing was installed"), "{shown}");
+                    assert!(!shown.contains("nic se tedy nenainstalovalo"), "{shown}");
+                    assert!(!shown.contains("uac-cancelled"));
+                });
+            }
+        }
+
+        /// An outcome that a script wrote after the app started shows after the next read: a failure
+        /// of the same version replaces the offer.
+        #[gpui::test]
+        fn an_outcome_written_after_the_start_shows_after_the_next_read(cx: &mut TestAppContext) {
+            let (view, cx, _runner) = window(cx);
+            view.update(cx, |app, _| {
+                app.update = crate::UpdateState::Available("0.1.1".into());
+                let folder = std::env::temp_dir().join(format!("open-pact-late-{}", std::process::id()));
+                std::fs::create_dir_all(&folder).unwrap();
+                let path = folder.join("update-outcome-client.12345-7.json");
+                std::fs::write(
+                    &path,
+                    r#"{"outcome":"failed","version":"0.1.1","error":"the installer stopped","kind":"msi"}"#,
+                )
+                .unwrap();
+                app.reread_update(crate::update::pending_state_at(
+                    &folder,
+                    Some(&folder.join("restart-pending-client.json")),
+                    runner::update::App::Client,
+                    "0.1.0",
+                    None,
+                    &|_| false,
+                ));
+                assert_eq!(
+                    app.update,
+                    crate::UpdateState::Failed("0.1.1".into(), "the installer stopped".into())
+                );
+                let _ = std::fs::remove_dir_all(&folder);
+            });
+        }
+
+        /// A failure that arrives while a newer offer is shown is not dropped: the offer stays and
+        /// the cause is a notice (verify9 A-P3-6).
+        #[gpui::test]
+        fn a_failure_that_arrives_beside_a_newer_offer_shows_its_cause_as_a_notice(
+            cx: &mut TestAppContext,
+        ) {
+            let (view, cx, _runner) = window(cx);
+            view.update(cx, |app, _| {
+                app.update = crate::UpdateState::Available("0.1.2".into());
+                app.reread_update(crate::UpdateState::Failed(
+                    "0.1.1".into(),
+                    "the installer stopped".into(),
+                ));
+                assert_eq!(app.update, crate::UpdateState::Available("0.1.2".into()));
+                let shown = app.error_text().expect("the cause");
+                assert!(shown.contains("the installer stopped"), "{shown}");
+                // A notice that is shown already is not replaced by a later failure: the later
+                // cause goes beside it.
+                app.reread_update(crate::UpdateState::Failed("0.1.0".into(), "other".into()));
+                let shown = app.error_text().expect("the first cause stays");
+                assert!(shown.contains("the installer stopped"), "{shown}");
+                assert!(shown.contains("other"), "{shown}");
+            });
+        }
+
+        /// A failure that arrives while another notice is shown keeps its cause: the notice stays,
+        /// and the cause is added (verify10 A-P3-8).
+        #[gpui::test]
+        fn a_failure_beside_a_newer_offer_and_another_notice_keeps_its_cause(
+            cx: &mut TestAppContext,
+        ) {
+            let (view, cx, _runner) = window(cx);
+            view.update(cx, |app, _| {
+                app.update = crate::UpdateState::Available("0.1.2".into());
+                app.error = Some(Notice::Text("another error".into()));
+                app.reread_update(crate::UpdateState::Failed(
+                    "0.1.1".into(),
+                    "the installer stopped".into(),
+                ));
+                assert_eq!(app.update, crate::UpdateState::Available("0.1.2".into()));
+                let shown = app.error_text().expect("both");
+                assert!(shown.contains("another error"), "{shown}");
+                assert!(shown.contains("the installer stopped"), "{shown}");
+            });
+        }
+
+        /// The update bar goes through the busy rule of the window like any other click: while an
+        /// operation runs it starts nothing and says so; and the install for the whole computer does
+        /// not start beside a running update of the app (verify9 A-P3-2).
+        #[gpui::test]
+        fn the_update_bar_and_the_computer_install_never_run_beside_another_operation(
+            cx: &mut TestAppContext,
+        ) {
+            let (view, cx, _runner) = window(cx);
+            view.update(cx, |app, cx| {
+                app.update = crate::UpdateState::Available("0.1.1".into());
+                app.busy = true;
+                app.start_app_update(cx);
+                assert_eq!(
+                    app.update,
+                    crate::UpdateState::Available("0.1.1".into()),
+                    "no update starts during an operation"
+                );
+                assert_eq!(app.error, Some(Notice::Busy));
+            });
+            let (view, cx, _runner) = window(cx);
+            view.update(cx, |app, cx| {
+                app.system_route = true;
+                app.elevated = false;
+                app.update = crate::UpdateState::Running("0.1.1".into());
+                assert!(!app.start(crate::Operation::InstallForComputer, cx));
+                assert!(!app.busy, "nothing started");
+                assert!(app.last_started.is_none());
+                assert_eq!(app.error, Some(Notice::Busy));
+            });
+        }
+
+        /// While an update of the app runs, no other step of the window starts: not the task step
+        /// (which would run the SYSTEM install beside the script) and not a check (verify10 A-P3-1).
+        #[gpui::test]
+        fn no_step_starts_beside_a_running_update(cx: &mut TestAppContext) {
+            for which in 0..3 {
+                let (view, cx, _runner) = window(cx);
+                view.update(cx, |app, cx| {
+                    app.system_route = true;
+                    app.elevated = false;
+                    app.update = crate::UpdateState::Running("0.1.1".into());
+                    let operation = match which {
+                        0 => crate::Operation::Schedule(true),
+                        1 => crate::Operation::Schedule(false),
+                        _ => crate::Operation::Check,
+                    };
+                    assert!(!app.start(operation, cx), "operation {which}");
+                    assert!(!app.busy, "nothing started");
+                    assert!(app.last_started.is_none(), "operation {which}");
+                });
+            }
+        }
+
+        /// The notice to restart Windows stays through every later operation, because no operation
+        /// clears it (each clears `error`).
+        #[gpui::test]
+        fn the_restart_notice_survives_a_status_refresh(cx: &mut TestAppContext) {
+            let (view, cx, _runner) = window(cx);
+            view.update(cx, |app, cx| {
+                app.finish(
+                    Ok(Outcome::ComputerInstalled(missing_client_report(), true)),
+                    cx,
+                );
+                assert!(restart_notice(app));
+                app.finish(Ok(Outcome::Status(missing_client_report())), cx);
+                assert!(restart_notice(app), "a refresh keeps the notice");
+                app.error = None;
+                app.finish(
+                    Ok(Outcome::ComputerInstalled(missing_client_report(), false)),
+                    cx,
+                );
+                assert!(
+                    restart_notice(app),
+                    "a later install without a restart keeps it"
+                );
+            });
+        }
+
+        #[gpui::test]
+        fn a_failed_join_shows_its_cause_without_the_script(cx: &mut TestAppContext) {
+            let (view, cx, runner) = window(cx);
+            let why = "The job was not installed: The machine client is not installed at C:\\Fictional\\open-pact-client.exe. What you approved stays. Status shows what is left to fix.".to_owned();
+            view.update(cx, |app, cx| {
+                app.finish(
+                    Ok(Outcome::JoinFailed(
+                        missing_client_report(),
+                        why.clone(),
+                        missing_client_fix().scripts(),
+                        false,
+                        None,
+                    )),
+                    cx,
+                );
+                let Some(Notice::Text(text)) = &app.error else {
+                    panic!("an error text");
+                };
+                assert!(
+                    text.starts_with(
+                        "The job was not installed: The machine client is not installed"
+                    )
+                );
+                assert!(text.contains("What you approved stays."));
+                assert!(text.contains("Install for the whole computer"), "{text}");
+                assert!(!text.contains("PSVersionTable"), "{text}");
+            });
+            // The script waits in the Details for IT, once, with the one the status held.
+            let notes: Vec<_> = runner
+                .logs()
+                .into_iter()
+                .filter(|log| log.program == "Script for IT")
+                .collect();
+            assert_eq!(notes.len(), 1);
+            assert!(notes[0].stderr.contains("PSVersionTable"));
+        }
+
+        /// A failed schedule change shows its cause on the main screen, and its script only in the
+        /// Details for IT, as a failed join does.
+        #[test]
+        fn a_failed_schedule_change_gives_its_cause_and_its_script_apart() {
+            let held = missing_client_fix().into_error();
+            let (cause, scripts) = super::super::schedule_failure(&held);
+            assert_eq!(scripts, missing_client_fix().scripts());
+            assert!(!cause.is_empty());
+            for script in &scripts {
+                assert!(!cause.contains(script.as_str()), "{cause}");
+            }
+            assert!(!cause.contains("PSVersionTable"), "{cause}");
+            let plain = anyhow::anyhow!("Task Scheduler said no");
+            let (cause, scripts) = super::super::schedule_failure(&plain);
+            assert_eq!(cause, "Task Scheduler said no");
+            assert!(scripts.is_empty());
+        }
+
+        /// An app that runs as administrator starts neither the MSI install nor the SYSTEM task.
+        #[test]
+        fn an_elevated_app_refuses_the_computer_wide_steps() {
+            use super::super::{Operation, refused_while_elevated};
+            assert!(refused_while_elevated(
+                &Operation::InstallForComputer,
+                false,
+                true
+            ));
+            assert!(!refused_while_elevated(
+                &Operation::InstallForComputer,
+                false,
+                false
+            ));
+            assert_eq!(
+                refused_while_elevated(&Operation::Schedule(true), true, true),
+                cfg!(windows)
+            );
+            assert!(!refused_while_elevated(
+                &Operation::Schedule(true),
+                false,
+                true
+            ));
+            assert!(!refused_while_elevated(
+                &Operation::Schedule(false),
+                true,
+                true
+            ));
+            assert!(!refused_while_elevated(&Operation::Check, true, true));
+        }
+
+        #[test]
+        fn a_failed_setup_step_gives_its_scripts_apart_from_its_text() {
+            let failed = anyhow::Error::new(open_pact_client::SetupFailed(
+                "The job was not installed.".into(),
+                missing_client_fix().scripts(),
+            ))
+            .context("Step 5");
+            assert_eq!(
+                super::super::join_scripts(&failed),
+                missing_client_fix().scripts()
+            );
+            let plain = anyhow::anyhow!("the gateway said no");
+            assert!(super::super::join_scripts(&plain).is_empty());
+            let held = missing_client_fix().into_error();
+            assert_eq!(
+                super::super::join_scripts(&held),
+                missing_client_fix().scripts()
+            );
+        }
     }
 
     /// Tests of the Check now button that run in a normal `cargo test`: the dev-dependencies of this

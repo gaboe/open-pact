@@ -133,6 +133,21 @@ pub const WORDS: Words = Words {
         done: |version: &str| {
             format!("open-pact {version} je nainstalován. Ukončete aplikaci a znovu ji otevřete.")
         },
+        restart_windows: |version: &str| {
+            format!(
+                "open-pact {version} je nainstalován. Restartujte Windows, aby se aktualizace dokončila."
+            )
+        },
+        elevated: |version: &str| {
+            format!(
+                "open-pact {version} je k dispozici. Tato aplikace běží jako správce a neaktualizuje se sama. Zavřete ji a otevřete znovu bez práv správce."
+            )
+        },
+        scoop_global: |version: &str| {
+            format!(
+                "open-pact {version} je k dispozici. Toto je globální instalace přes Scoop, aplikace ji proto neaktualizuje. Spusťte v PowerShellu jako správce příkaz \"scoop update open-pact-desktop --global\"."
+            )
+        },
         update_button: "Aktualizovat",
         retry_button: "Zkusit znovu",
         check_newer: |version: &str| format!("open-pact {version} je k dispozici."),
@@ -151,6 +166,9 @@ pub const WORDS: Words = Words {
         app_update_brings_cli: ". Získáte ji aktualizací aplikace.",
         no_usable_version: "Aktualizace nebyla nalezena. Zkuste to později.",
         no_installer: "Tento počítač nelze aktualizovat z aplikace. Požádejte IT o novou verzi.",
+        uac_cancelled: "potvrzení správce bylo zrušeno, a nic se tedy nenainstalovalo",
+        not_recorded: "výsledek se nepodařilo zaznamenat",
+        uac_cancelled_task: "potvrzení správce bylo zrušeno, a úloha pro celý počítač se tedy nenastavila",
     },
     link: LinkWords {
         not_join: "Tento odkaz není pozvánka open-pact.",
@@ -349,6 +367,11 @@ pub const WORDS: Words = Words {
                 "Na tomto počítači je další kopie pomocného programu open-pact: {copy}. Úloha na pozadí používá jen {runs_only}. Odeberte druhou kopii."
             )
         },
+        install_for_computer_administrator: "Nainstalovat pro celý počítač (jako správce)",
+        press_install_for_computer: "Stiskněte Nainstalovat pro celý počítač (jako správce) v řádku Úloha na pozadí. Windows se může zeptat na správce dvakrát: jednou kvůli instalátoru a jednou kvůli úloze pro celý počítač.",
+        update_through_msi: "Pomocný program pro celý počítač pochází z instalačního balíčku open-pact (MSI). Aktualizujte open-pact přes instalační balíček.",
+        client_by_it: "Pomocný program pro celý počítač není připraven. Nastavit ho může IT. Přesné kroky jsou v podrobnostech pro IT.",
+        administrator_by_it: "Tato změna vyžaduje práva správce. Skript pro IT je v podrobnostech.",
         machine_copy: |path: &str| format!("Kopie pro celý počítač, spravuje ji IT: {path}"),
         output_of_removal: "Co odebrání provedlo",
         revoked_title: "IT tento počítač odebralo",
@@ -928,6 +951,8 @@ pub const WORDS: Words = Words {
             .to_owned()
         },
         system_job_finished: "Krok správce skončil. Hlavní obrazovka ukáže, zda úloha pro celý počítač funguje.",
+        computer_installed: "open-pact je nainstalován pro celý počítač. Hlavní obrazovka ukáže, zda lze úlohu pro celý počítač nastavit.",
+        computer_install_restart: "open-pact je nainstalován pro celý počítač. Restartujte Windows, aby se instalace dokončila.",
         verdicts: &[
             ("no known problem", "žádný známý problém"),
             ("action needed", "je třeba zasáhnout"),
@@ -1305,7 +1330,11 @@ const LIBRARY: &[(&str, &str)] = &[
     // The fix that goes with a failing check.
     (
         "Run the client as a SYSTEM scheduled task or an administrator. Check that the Windows security provider and event logs are available.",
-        "Aplikace to bez práv správce nemohla zkontrolovat. Informujte IT.",
+        "Tato kontrola potřebuje úlohu pro celý počítač. Stiskněte Nastavit (jako správce) v řádku Úloha na pozadí: Windows se jednou zeptá na správce. Pokud tlačítko chybí, obraťte se na IT.",
+    ),
+    (
+        "Run the client as a SYSTEM scheduled task or an administrator, by installing it for the whole computer. Check that the Windows security provider and event logs are available.",
+        "Tato kontrola potřebuje úlohu pro celý počítač. Stiskněte Nainstalovat pro celý počítač (jako správce) v řádku Úloha na pozadí: Windows se může zeptat na správce dvakrát, jednou kvůli instalátoru a jednou kvůli úloze pro celý počítač. Pokud tlačítko chybí, obraťte se na IT.",
     ),
     (
         "This check could not read the setting. Run the check again; if it stays unknown, tell IT.",
@@ -1846,6 +1875,14 @@ const LIBRARY: &[(&str, &str)] = &[
     ),
     ("open-pact does not change it.", "open-pact ji nemění."),
     (
+        "Turning off the computer-wide task needs administrator rights.",
+        "Vypnutí úlohy pro celý počítač vyžaduje práva správce.",
+    ),
+    (
+        "Changing the computer-wide task needs administrator rights.",
+        "Změna úlohy pro celý počítač vyžaduje práva správce.",
+    ),
+    (
         "Remove it from an elevated PowerShell prompt:",
         "Odeberte ji z příkazového řádku PowerShell spuštěného jako správce:",
     ),
@@ -1961,6 +1998,10 @@ const LIBRARY: &[(&str, &str)] = &[
     ),
     // The texts that the engine of the app writes: its errors, its warnings and the output of a
     // removal. The engine stores them in English, and the words of the shown language say them.
+    (
+        "This app runs as administrator, so it does not install anything for the whole computer. Close it and open it again without administrator rights.",
+        "Tato aplikace běží jako správce, a proto nenastavuje celý počítač. Zavřete ji a otevřete znovu bez práv správce.",
+    ),
     (
         "{} is the copy that the scheduled job runs, so it is not removed.",
         "{} je kopie, kterou používá úloha na pozadí, proto zůstane.",
