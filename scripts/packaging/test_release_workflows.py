@@ -726,5 +726,64 @@ class ReleaseNotesWiringTest(unittest.TestCase):
         self.assertLess(text.index(generate), text.index("gh release create"))
 
 
+NFPM_CONFIG = ROOT / "packaging" / "nfpm.yaml"
+
+
+def linux_asset_names(version: str) -> dict[str, str]:
+    """The deb and rpm names the release publishes for a version.
+
+    nfpm writes a prerelease with "~" (1.2.3~rc.1). client-release.yml renames every "~"
+    to "-", because GitHub renames "~" in asset names too. The rpm release is 1, as in
+    docs/client.md, and nfpm names an amd64 rpm x86_64.
+    """
+    config = NFPM_CONFIG.read_text()
+    package = re.search(r"^name: (\S+)$", config, flags=re.M).group(1)
+    arch = re.search(r"^arch: (\S+)$", config, flags=re.M).group(1)
+    rpm_arch = {"amd64": "x86_64"}[arch]
+    nfpm_version = version.replace("-", "~", 1)
+    return {
+        "deb": f"{package}_{nfpm_version}_{arch}.deb".replace("~", "-"),
+        "rpm": f"{package}-{nfpm_version}-1.{rpm_arch}.rpm".replace("~", "-"),
+    }
+
+
+class LinuxAndPackageNamesTest(unittest.TestCase):
+    def test_the_workflow_packages_deb_and_rpm_from_the_nfpm_config_and_renames_the_tilde(self):
+        workflow = (WORKFLOWS / "client-release.yml").read_text()
+        for packager in ("deb", "rpm"):
+            self.assertIn(f"nfpm package --config packaging/nfpm.yaml --packager {packager}", workflow)
+        self.assertIn(r'mv "$path" "${path//\~/-}"', workflow)
+
+    def test_the_linux_links_name_the_files_that_nfpm_writes(self):
+        self.assertEqual(linux_asset_names("1.2.3-rc.1")["deb"], "open-pact-client_1.2.3-rc.1_amd64.deb")
+        for version in ("1.2.3", "1.2.3-rc.1"):
+            names = linux_asset_names(version)
+            result = release_notes("v" + version)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn(f"[{names['deb']}]", result.stdout)
+            self.assertIn(f"[{names['rpm']}]", result.stdout)
+            self.assertIn(f"sudo apt install ./{names['deb']}", result.stdout)
+            self.assertIn(f"sudo dnf install ./{names['rpm']}", result.stdout)
+            self.assertNotIn("~", result.stdout)
+
+    def test_the_zip_and_pkg_links_name_the_files_the_release_job_writes(self):
+        workflow = (WORKFLOWS / "client-release.yml").read_text()
+        sign = (ROOT / "desktop" / "scripts" / "sign-macos.sh").read_text()
+        self.assertIn('sign-macos.sh "$RUNNER_TEMP/apps" "${TAG#v}"', workflow)
+        self.assertIn("version=${2:?$usage}", sign)
+        self.assertIn("open-pact-desktop-$version-macos.pkg", sign)
+        self.assertIn("open-pact-desktop-admin-$version-macos.pkg", sign)
+        self.assertIn('"open-pact-desktop-$($env:TAG.Substring(1))-windows-x64.zip"', workflow)
+        for version in ("1.2.3", "1.2.3-rc.1"):
+            result = release_notes("v" + version)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            for name in (
+                f"open-pact-desktop-{version}-macos.pkg",
+                f"open-pact-desktop-admin-{version}-macos.pkg",
+                f"open-pact-desktop-{version}-windows-x64.zip",
+            ):
+                self.assertIn(f"[{name}]", result.stdout)
+
+
 if __name__ == "__main__":
     unittest.main()
