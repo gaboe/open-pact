@@ -478,7 +478,8 @@ jobs:
           if ! gh release view "$TAG" >/dev/null 2>&1; then
             flag=
             if [[ "$TAG" =~ - ]]; then flag=--prerelease; fi
-            notes=$(mktemp) && python3 scripts/packaging/release-notes.py "$TAG" "$GH_REPO" > "$notes"
+            notes=$(mktemp)
+            python3 scripts/packaging/release-notes.py "$TAG" "$GH_REPO" > "$notes"
             gh release create "$TAG" --verify-tag --draft --title "$TAG" --notes-file "$notes" $flag || gh release view "$TAG" >/dev/null
           fi
           assets=(dist/open-pact-client* dist/open-pact-desktop-*.zip dist/open-pact-desktop-*.zip.sigstore.json dist/open-pact-desktop-*.pkg dist/open-pact-desktop-*.pkg.sigstore.json dist/NOTICE dist/NOTICE.sigstore.json dist/SHA256SUMS dist/SHA256SUMS.sigstore.json)

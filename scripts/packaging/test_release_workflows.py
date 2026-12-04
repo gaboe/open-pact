@@ -721,7 +721,7 @@ class ReleaseNotesWiringTest(unittest.TestCase):
         self.assertEqual(len(create_lines), 1)
         self.assertNotIn('--notes ""', create_lines[0])
         self.assertIn('--notes-file "$notes"', create_lines[0])
-        generate = 'notes=$(mktemp) && python3 scripts/packaging/release-notes.py "$TAG" "$GH_REPO" > "$notes"'
+        generate = 'notes=$(mktemp)\n            python3 scripts/packaging/release-notes.py "$TAG" "$GH_REPO" > "$notes"'
         self.assertEqual(text.count(generate), 1)
         self.assertLess(text.index(generate), text.index("gh release create"))
 
