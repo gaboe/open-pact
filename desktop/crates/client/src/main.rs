@@ -1173,10 +1173,7 @@ impl AppView {
         let steps_after = steps.clone();
         let on_step = move || {
             let steps = steps.clone();
-            move |step: JoinStep| {
-                let mut rows = steps.lock().unwrap_or_else(|e| e.into_inner());
-                record_step(&mut rows, step);
-            }
+            move |step: JoinStep| take_step_event(&steps, step)
         };
         let system_route = self.system_route;
         match operation {
@@ -2959,6 +2956,12 @@ fn record_step(rows: &mut Vec<JoinStep>, event: JoinStep) {
     }
 }
 
+/// Hands one step event of a call to the rows that the join window reads while the call runs.
+fn take_step_event(steps: &Mutex<Vec<JoinStep>>, event: JoinStep) {
+    let mut rows = steps.lock().unwrap_or_else(|e| e.into_inner());
+    record_step(&mut rows, event);
+}
+
 /// Whether the note says the screen waits for the scheduled job. It does while the last lock
 /// step is a wait; the end step that follows a wait stops it.
 fn waiting_for_job_note(steps: &[JoinStep]) -> bool {
@@ -4515,30 +4518,35 @@ mod tests {
         ]));
     }
 
-    /// The join window shows one row per step: a step that starts, waits or ends again takes the
-    /// row of its own step, and a finished step shows no second row.
+    /// The join window shows one row per step. The call's events go through the same function as
+    /// the window's intake, so a row takes the latest state of its own step, and the list keeps the
+    /// order in which the steps began, even when the steps overlap.
     #[test]
     fn each_join_step_has_one_row_that_takes_its_latest_state() {
-        use super::record_step;
+        use super::take_step_event;
         use open_pact_client::{JoinStep, StepState};
-        let event = |step: u8, state: StepState| JoinStep {
+        use std::sync::{Arc, Mutex};
+        let event = |step: u8, state: StepState, detail: Option<&str>| JoinStep {
             step,
             title: format!("Step {step}"),
             state,
-            detail: None,
+            detail: detail.map(|text| serde_json::json!(text)),
         };
-        let mut rows = Vec::new();
-        record_step(&mut rows, event(1, StepState::Started));
-        record_step(&mut rows, event(1, StepState::Done));
-        record_step(&mut rows, event(2, StepState::Started));
-        record_step(&mut rows, event(2, StepState::Done));
-        record_step(&mut rows, event(3, StepState::Started));
+        let steps = Arc::new(Mutex::new(Vec::new()));
+        // Step 2 starts before step 1 ends, and step 3 starts while step 2 waits.
+        take_step_event(&steps, event(1, StepState::Started, None));
+        take_step_event(&steps, event(2, StepState::Started, None));
+        take_step_event(&steps, event(1, StepState::Done, Some("first")));
+        take_step_event(&steps, event(3, StepState::Started, None));
+        take_step_event(&steps, event(2, StepState::Waiting, Some("waiting")));
+        take_step_event(&steps, event(2, StepState::Done, Some("second")));
+        let rows = steps.lock().unwrap().clone();
         assert_eq!(
             rows,
             vec![
-                event(1, StepState::Done),
-                event(2, StepState::Done),
-                event(3, StepState::Started),
+                event(1, StepState::Done, Some("first")),
+                event(2, StepState::Done, Some("second")),
+                event(3, StepState::Started, None),
             ]
         );
     }
