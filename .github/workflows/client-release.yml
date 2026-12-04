@@ -191,9 +191,9 @@ jobs:
     steps:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@1.100.0
-      - uses: KyleMayes/install-llvm-action@v2
-        with:
-          version: '20.1'
+      - name: Show the LLVM of the runner image
+        shell: pwsh
+        run: clang --version
       - name: Build both apps
         env:
           OPEN_PACT_REPOSITORY: ${{ github.repository }}
