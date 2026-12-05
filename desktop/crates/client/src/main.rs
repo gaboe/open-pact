@@ -3778,6 +3778,14 @@ fn main() {
     // it runs (macOS). Both go to the window through one channel.
     let queue = runner::link::LinkQueue::default();
     let incoming = queue.receiver();
+    // The link of the command line goes in first, before the receiver of second processes starts:
+    // a link that the receiver has confirmed is never dropped for it. A full queue refuses; it
+    // never evicts.
+    for argument in std::env::args().skip(1) {
+        if argument.to_ascii_lowercase().starts_with("open-pact:") && !queue.try_push(argument) {
+            eprintln!("Too many open-pact:// links on the command line: the rest were not opened.");
+        }
+    }
     #[cfg(windows)]
     engine.log.record(
         "Register open-pact:// links",
@@ -3805,11 +3813,6 @@ fn main() {
         "Receive links of a second start",
         runner::single_window::receive_links(runner::update::App::Client, queue.clone()),
     );
-    for argument in std::env::args().skip(1) {
-        if argument.to_ascii_lowercase().starts_with("open-pact:") {
-            queue.push(argument);
-        }
-    }
     let bundled = std::env::current_exe()
         .map_err(|e| e.to_string())
         .and_then(|path| client::bundled_path(&path))
@@ -3826,7 +3829,9 @@ fn main() {
     let old_copy = client::old_zip_copy_here(kind);
     let open_urls = move |urls: Vec<String>| {
         for url in urls {
-            queue.push(url);
+            if !queue.try_push(url) {
+                eprintln!("Too many open-pact:// links wait: one was not opened.");
+            }
         }
     };
     let package = matches!(

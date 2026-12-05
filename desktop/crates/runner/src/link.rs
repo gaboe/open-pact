@@ -25,8 +25,9 @@ pub enum Incoming {
 }
 
 /// The links that the system gave the app and the window has not read yet. It is bounded: a link
-/// longer than `MAX_LINK` is stored as `Incoming::TooLong` without its text, and when more than
-/// `PENDING_MAX` wait, the oldest go and the newest stay.
+/// longer than `MAX_LINK` is stored as `Incoming::TooLong` without its text. A full queue refuses
+/// the next link and keeps every link it holds: a link that was confirmed to a sender is never
+/// dropped for a newer one.
 #[derive(Clone)]
 pub struct LinkQueue {
     sender: async_channel::Sender<Incoming>,
@@ -49,18 +50,9 @@ impl LinkQueue {
         }
     }
 
-    /// Keeps `link`; when the queue is full the oldest link goes. For a link that nobody waits
-    /// for an answer to (the command line, the system).
-    pub fn push(&self, link: String) {
-        let mut item = Self::incoming(link);
-        while let Err(async_channel::TrySendError::Full(back)) = self.sender.try_send(item) {
-            let _ = self.receiver.try_recv();
-            item = back;
-        }
-    }
-
     /// Keeps `link` only when a slot is free, and says whether it did. No link is dropped for it:
-    /// a sender that is told `false` still has the link and can show it to the owner.
+    /// a sender that is told `false` still has the link and can show it to the owner. The only way
+    /// to add a link: nothing evicts a link that the queue holds.
     pub fn try_push(&self, link: String) -> bool {
         self.sender.try_send(Self::incoming(link)).is_ok()
     }
@@ -416,35 +408,33 @@ mod tests {
         assert_eq!(long.receiver().try_recv().unwrap(), Incoming::TooLong);
     }
 
+    /// The command-line link goes in before the receiver of second processes starts. Four links
+    /// handed over after it fill the queue; the one that does not fit is refused to its sender, and
+    /// no link that was confirmed (the start link and the first three) is dropped.
     #[test]
-    fn the_queue_keeps_the_newest_links_and_drops_a_long_one() {
+    fn four_handed_over_links_and_a_start_link_never_drop_a_confirmed_link() {
         let queue = LinkQueue::default();
         let reader = queue.receiver();
-        queue.push("a".repeat(MAX_LINK + 1));
-        assert_eq!(
-            reader.try_recv().unwrap(),
-            Incoming::TooLong,
-            "a long link is queued as a note, not as its text"
-        );
-        for n in 0..10 {
-            queue.push(format!("open-pact://join?n={n}"));
-        }
+        let link = |n: usize| format!("open-pact://join?n={n}");
+        assert!(queue.try_push(link(0)), "the start link");
+        let confirmed: Vec<bool> = (1..=PENDING_MAX).map(|n| queue.try_push(link(n))).collect();
+        assert_eq!(confirmed, vec![true, true, true, false]);
         let kept: Vec<Incoming> = std::iter::from_fn(|| reader.try_recv().ok()).collect();
-        let wanted: Vec<Incoming> = (6..10)
-            .map(|n| Incoming::Link(format!("open-pact://join?n={n}")))
-            .collect();
+        let wanted: Vec<Incoming> = (0..PENDING_MAX).map(|n| Incoming::Link(link(n))).collect();
         assert_eq!(kept, wanted);
+    }
+
+    #[test]
+    fn a_long_link_is_queued_as_a_note_without_its_text() {
+        let queue = LinkQueue::default();
+        assert!(queue.try_push("a".repeat(MAX_LINK + 1)));
+        assert_eq!(queue.receiver().try_recv().unwrap(), Incoming::TooLong);
         let at_limit = "b".repeat(MAX_LINK);
-        queue.push(at_limit.clone());
-        assert_eq!(reader.try_recv().unwrap(), Incoming::Link(at_limit));
-        // A long link in a full queue takes the place of the oldest, and keeps no text.
-        for n in 0..4 {
-            queue.push(format!("open-pact://join?n={n}"));
-        }
-        queue.push("c".repeat(MAX_LINK + 1));
-        let kept: Vec<Incoming> = std::iter::from_fn(|| reader.try_recv().ok()).collect();
-        assert_eq!(kept.len(), 4);
-        assert_eq!(kept[3], Incoming::TooLong);
+        assert!(queue.try_push(at_limit.clone()));
+        assert_eq!(
+            queue.receiver().try_recv().unwrap(),
+            Incoming::Link(at_limit)
+        );
     }
 
     #[test]

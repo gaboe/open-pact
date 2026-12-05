@@ -58,18 +58,44 @@ pub fn decide(claim: Claim) -> Start {
 
 /// The exe as one name for one file: written in full when the file exists (the 8.3 form and the
 /// long form of a path are the same file), without the `\\?\` prefix, in lower case, with `\` only.
-fn exe_identity(exe: &Path) -> String {
-    let full = std::fs::canonicalize(exe).unwrap_or_else(|_| exe.to_path_buf());
+fn exe_identity(exe: &Path) -> ExeIdentity {
+    let (full, exact) = match std::fs::canonicalize(exe) {
+        Ok(full) => (full, true),
+        Err(_) => (exe.to_path_buf(), false),
+    };
     let text = full.to_string_lossy().replace('/', "\\");
-    text.strip_prefix(r"\\?\")
-        .unwrap_or(&text)
-        .to_ascii_lowercase()
+    ExeIdentity {
+        text: text.strip_prefix(r"\\?\").unwrap_or(&text).to_owned(),
+        exact,
+    }
+}
+
+/// The name of one exe file. `text` keeps the case that the system gave: a folder that tells
+/// `A` from `a` holds two files under two names. When the system could not write the path in full
+/// (`exact` is false), the case of the text is not known to be the file's, and a comparison with
+/// it ignores case.
+#[derive(Clone, Debug)]
+struct ExeIdentity {
+    text: String,
+    exact: bool,
+}
+
+impl ExeIdentity {
+    /// Whether both names stand for the same exe.
+    #[cfg_attr(not(any(windows, test)), allow(dead_code))]
+    fn matches(&self, other: &ExeIdentity) -> bool {
+        if self.exact && other.exact {
+            self.text == other.text
+        } else {
+            self.text.eq_ignore_ascii_case(&other.text)
+        }
+    }
 }
 
 /// A short name of the install that `exe` belongs to: the hash (FNV-1a, 64 bit) of its path.
 pub fn install_key(exe: &Path) -> String {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for byte in exe_identity(exe).bytes() {
+    for byte in exe_identity(exe).text.to_ascii_lowercase().bytes() {
         hash ^= u64::from(byte);
         hash = hash.wrapping_mul(0x0100_0000_01b3);
     }
@@ -374,25 +400,22 @@ pub fn hand_links<W>(
 /// and the text says to look there first.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub fn not_handed_text(failed: &[(String, NotHanded)]) -> String {
-    let mut reasons: Vec<&str> = Vec::new();
-    for (_, why) in failed {
-        if !reasons.contains(&why.why()) {
-            reasons.push(why.why());
-        }
-    }
-    let mut text = format!(
-        "open-pact is open already, and an invitation link could not be handed to it ({}).",
-        reasons.join("; ")
-    );
+    let mut text =
+        "open-pact is open already, and an invitation link could not be handed to it.".to_owned();
     if failed.iter().any(|(_, why)| *why == NotHanded::TimedOut) {
         text.push_str(
             " The window may have taken a link that was not confirmed: look there first.",
         );
     }
-    text.push_str(" Open the link again, or paste it into the open window:");
-    for (link, _) in failed {
+    text.push_str(
+        " Open the link again, or paste it into the open window. Each link has its own reason:",
+    );
+    for (link, why) in failed {
         text.push('\n');
         text.push_str(link);
+        text.push_str("\n    (");
+        text.push_str(why.why());
+        text.push(')');
     }
     text
 }
@@ -536,7 +559,7 @@ mod windows {
         Unknown,
     }
 
-    fn image_identity(pid: u32) -> Option<String> {
+    fn image_identity(pid: u32) -> Option<super::ExeIdentity> {
         match image_of(pid) {
             Image::Path(path) => Some(path),
             _ => None,
@@ -544,7 +567,7 @@ mod windows {
     }
 
     /// Whether a process of the exe `identity` other than this one runs.
-    pub fn owner_state(identity: &str) -> super::Owner {
+    pub fn owner_state(identity: &super::ExeIdentity) -> super::Owner {
         let mut pids = vec![0u32; 8192];
         let mut needed = 0u32;
         // SAFETY: the buffer length in bytes is passed, and Windows sets `needed` to the bytes written.
@@ -559,7 +582,7 @@ mod windows {
                 continue;
             }
             match image_of(pid) {
-                Image::Path(path) if path == identity => return super::Owner::Alive,
+                Image::Path(path) if path.matches(identity) => return super::Owner::Alive,
                 Image::Denied => denied = true,
                 _ => {}
             }
@@ -599,7 +622,7 @@ mod windows {
 
     /// The window with `title` that a process of the exe `identity` owns, to the front. False when
     /// none is there now: the title alone is no proof, an open older version may have the same title.
-    pub fn bring_to_front(title: &str, identity: &str) -> bool {
+    pub fn bring_to_front(title: &str, identity: &super::ExeIdentity) -> bool {
         let title = wide(title);
         {
             // SAFETY: `title` ends with a zero; every window handle is only passed back to Windows.
@@ -613,7 +636,7 @@ mod windows {
                     let mut pid = 0u32;
                     GetWindowThreadProcessId(window, &mut pid);
                     if pid != std::process::id()
-                        && image_identity(pid).is_some_and(|image| image == identity)
+                        && image_identity(pid).is_some_and(|image| image.matches(identity))
                     {
                         // Async: a restore that waits for a window that does not answer would
                         // stop the handover before its own time limit starts.
@@ -851,17 +874,17 @@ mod windows {
     }
 
     /// Whether a process of the exe `identity` owns `window`.
-    fn owned_by(window: isize, identity: &str) -> bool {
+    fn owned_by(window: isize, identity: &super::ExeIdentity) -> bool {
         let mut pid = 0u32;
         // SAFETY: `pid` is written once; the handle is only passed back to Windows.
         unsafe { GetWindowThreadProcessId(window, &mut pid) };
-        pid != 0 && image_identity(pid).is_some_and(|image| image == identity)
+        pid != 0 && image_identity(pid).is_some_and(|image| image.matches(identity))
     }
 
     /// The hidden window of class `class` of this desktop that a process of the exe `identity`
     /// owns, if one is open. A window of the class that another process owns is skipped: any process
     /// may register the name, so the name alone proves neither the install nor the process.
-    pub fn find_link_window(class: &str, identity: &str) -> Option<isize> {
+    pub fn find_link_window(class: &str, identity: &super::ExeIdentity) -> Option<isize> {
         let class = wide(class);
         let mut window = 0;
         loop {
@@ -1038,6 +1061,48 @@ mod tests {
     #[test]
     fn a_mutex_that_windows_refuses_access_to_counts_as_there() {
         assert_eq!(decide(Claim::Denied), Start::HandOver);
+    }
+
+    fn identity_of(text: &str, exact: bool) -> ExeIdentity {
+        ExeIdentity {
+            text: text.to_owned(),
+            exact,
+        }
+    }
+
+    /// Two installs that differ only by case are two exes when the system wrote both paths in full:
+    /// a folder that tells the case apart holds two files.
+    #[test]
+    fn two_full_paths_that_differ_by_case_are_not_one_exe() {
+        let a = identity_of(r"c:\apps\Pact\open-pact.exe", true);
+        let b = identity_of(r"c:\apps\pact\open-pact.exe", true);
+        assert!(a.matches(&a.clone()));
+        assert!(!a.matches(&b));
+    }
+
+    /// A path that could not be written in full is compared without regard to case.
+    #[test]
+    fn a_path_that_could_not_be_written_in_full_is_compared_without_case() {
+        let full = identity_of(r"c:\apps\Pact\open-pact.exe", true);
+        let raw = identity_of(r"C:\Apps\PACT\open-pact.exe", false);
+        assert!(full.matches(&raw) && raw.matches(&full));
+        assert!(!full.matches(&identity_of(r"c:\apps\other\open-pact.exe", false)));
+    }
+
+    #[test]
+    fn the_install_key_ignores_case_as_before() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("Open-Pact.exe");
+        std::fs::write(&exe, b"").unwrap();
+        let key = install_key(&exe);
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for byte in exe_identity(&exe).text.to_ascii_lowercase().bytes() {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x0100_0000_01b3);
+        }
+        assert_eq!(key, format!("{hash:016x}"));
+        assert!(exe_identity(&exe).exact);
+        assert!(exe_identity(&exe).text.contains("Open-Pact.exe"));
     }
 
     const LINK_A: &str = "open-pact://join?invitation=opi1-a";
@@ -1271,8 +1336,12 @@ mod tests {
             (LINK_A.to_owned(), NotHanded::TimedOut),
             (LINK_B.to_owned(), NotHanded::NotSent),
         ]);
-        assert!(text.contains("did not confirm it in time"));
-        assert!(text.contains("it was not sent, because the link before it was not confirmed"));
+        assert!(text.contains(&format!(
+            "{LINK_A}\n    (the open window did not confirm it in time)"
+        )));
+        assert!(text.contains(&format!(
+            "{LINK_B}\n    (it was not sent, because the link before it was not confirmed)"
+        )));
         assert!(text.contains("look there first"));
         assert!(!text.contains("refused"));
         let refused = not_handed_text(&[(LINK_A.to_owned(), NotHanded::Rejected)]);
@@ -1315,7 +1384,23 @@ mod tests {
             (LINK_B.to_owned(), NotHanded::Rejected),
         ]);
         assert!(text.contains("the open window refused it"));
-        assert!(text.ends_with(&format!("\n{LINK_A}\n{LINK_B}")));
+        assert!(text.contains(LINK_A) && text.contains(LINK_B));
+    }
+
+    /// Each link is followed by its own reason, so the owner sees which link to look for first.
+    #[test]
+    fn each_link_in_the_message_has_its_own_reason() {
+        let text = not_handed_text(&[
+            (LINK_A.to_owned(), NotHanded::Rejected),
+            (LINK_B.to_owned(), NotHanded::NotFound),
+        ]);
+        let a = text.find(LINK_A).unwrap();
+        let b = text.find(LINK_B).unwrap();
+        let refused = text.find("the open window refused it").unwrap();
+        let silent = text
+            .find("the open window did not answer to links")
+            .unwrap();
+        assert!(a < refused && refused < b && b < silent);
     }
 
     fn age(path: &std::path::Path, hours: u64) {
@@ -1413,8 +1498,15 @@ mod window_tests {
     }
 
     /// The exe of this test process: the owner of every window these tests open.
-    fn identity() -> String {
+    fn identity() -> ExeIdentity {
         exe_identity(&std::env::current_exe().unwrap())
+    }
+
+    fn elsewhere() -> ExeIdentity {
+        ExeIdentity {
+            text: r"c:\somewhere\else\open-pact.exe".to_owned(),
+            exact: false,
+        }
     }
 
     fn find(class: &str) -> Option<isize> {
@@ -1502,10 +1594,10 @@ mod window_tests {
         let class = unique_class("owner");
         receive_links_in(&class, queue.clone()).unwrap();
         assert!(find(&class).is_some());
-        assert!(find_link_window(&class, r"c:\somewhere\else\open-pact.exe").is_none());
+        assert!(find_link_window(&class, &elsewhere()).is_none());
         let failed = hand_links(
             &[link(1)],
-            || find_link_window(&class, r"c:\somewhere\else\open-pact.exe"),
+            || find_link_window(&class, &elsewhere()),
             |_: &isize, _| unreachable!("a window of another exe gets no link"),
             || Owner::Gone,
             || std::time::Duration::from_secs(6),
