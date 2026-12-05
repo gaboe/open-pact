@@ -3298,6 +3298,7 @@ mod tests {
                 ("OPEN_PACT_REPOSITORY".to_owned(), REPOSITORY.to_owned()),
                 ("OPEN_PACT_DESKTOP_VERSION".to_owned(), "0.8.1".to_owned()),
                 ("OPEN_PACT_INSTALL_KIND".to_owned(), "zip".to_owned()),
+                ("OPEN_PACT_FROM_APP".to_owned(), "1".to_owned()),
             ]
         );
         assert!(
