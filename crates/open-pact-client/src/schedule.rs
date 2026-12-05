@@ -1953,7 +1953,10 @@ const SYSTEM_STOP_WAIT_SECS: u64 = 15;
 fn windows_end_task_script(job: &Job, enabled: bool, machine: &Path) -> String {
     let query = windows_task_query_script(job);
     let body = if enabled {
-        "    try { $task.Enabled = $true } catch {}".to_owned()
+        format!(
+            "    try {{ $task.Enabled = $true }} catch {{ throw ('open-pact could not turn the SYSTEM job on again, so it may stay disabled: {name}. ' + $_.Exception.Message) }}",
+            name = job.id,
+        )
     } else {
         // A tick that the scheduler started before the disable runs on for a moment: it prepares
         // its state folder before it takes the lock. The script returns only when the task is off
@@ -2029,9 +2032,11 @@ fn windows_end_task(job: &Job, machine: &Path) -> Result<bool> {
     Ok(output.lines().any(|line| line.trim() == "enabled"))
 }
 
-/// Undoes `windows_end_task` when the removal did not finish and the task still exists.
-fn windows_resume_task(job: &Job, machine: &Path) {
-    let _ = windows_powershell_write(&windows_end_task_script(job, true, machine));
+/// Undoes `windows_end_task` when the removal did not finish and the task still exists. An error
+/// means that the task may stay disabled, so the removal reports it with its own error.
+fn windows_resume_task(job: &Job, machine: &Path) -> Result<()> {
+    windows_powershell_write(&windows_end_task_script(job, true, machine))?;
+    Ok(())
 }
 
 fn windows_uninstall(job: &Job, system: bool, machine: &Path) -> Result<()> {
@@ -2164,7 +2169,8 @@ trait SystemRemovalSteps {
     fn lock_state(&self, state: &Path) -> Result<Self::Lock>;
     fn remove_task(&self) -> Result<()>;
     fn remove_state(&self, state: &Path) -> std::io::Result<()>;
-    fn resume_task(&self);
+    /// Turns the task on again after a removal that stopped. An error means it may stay disabled.
+    fn resume_task(&self) -> Result<()>;
     /// The task name for the failure message of the removal.
     fn task_label(&self) -> String;
 }
@@ -2201,8 +2207,8 @@ impl SystemRemovalSteps for WindowsSystemRemoval<'_> {
         remove_system_state_directory(state)
     }
 
-    fn resume_task(&self) {
-        windows_resume_task(self.job, self.machine);
+    fn resume_task(&self) -> Result<()> {
+        windows_resume_task(self.job, self.machine)
     }
 
     fn task_label(&self) -> String {
@@ -2212,6 +2218,24 @@ impl SystemRemovalSteps for WindowsSystemRemoval<'_> {
 
 fn windows_system_uninstall_held(job: &Job, home: &Path, machine: &Path) -> Result<()> {
     run_system_removal(&WindowsSystemRemoval { job, home, machine })
+}
+
+/// The error of a removal that stopped, with the resume of the task it had disabled. When the owner
+/// had the task enabled, a resume that fails too joins the error: the SYSTEM task may stay disabled.
+fn with_resume<S: SystemRemovalSteps>(
+    steps: &S,
+    was_enabled: bool,
+    error: anyhow::Error,
+) -> anyhow::Error {
+    if !was_enabled {
+        return error;
+    }
+    match steps.resume_task() {
+        Ok(()) => error,
+        Err(resume) => anyhow::anyhow!(
+            "{error:#}\nThe SYSTEM job could not be turned on again, so it may stay disabled: {resume:#}"
+        ),
+    }
 }
 
 fn run_system_removal<S: SystemRemovalSteps>(steps: &S) -> Result<()> {
@@ -2239,12 +2263,7 @@ fn run_system_removal<S: SystemRemovalSteps>(steps: &S) -> Result<()> {
         .context("SYSTEM uninstall stopped before task or binary cleanup")
     {
         Ok(found) => found,
-        Err(error) => {
-            if was_enabled {
-                steps.resume_task();
-            }
-            return Err(error);
-        }
+        Err(error) => return Err(with_resume(steps, was_enabled, error)),
     };
     let mut failures = Vec::new();
     if let Err(error) = steps.remove_task() {
@@ -2259,10 +2278,8 @@ fn run_system_removal<S: SystemRemovalSteps>(steps: &S) -> Result<()> {
         ));
     }
     if !failures.is_empty() {
-        if was_enabled {
-            steps.resume_task();
-        }
-        bail!("SYSTEM cleanup incomplete:\n{}", failures.join("\n"));
+        let error = anyhow::anyhow!("SYSTEM cleanup incomplete:\n{}", failures.join("\n"));
+        return Err(with_resume(steps, was_enabled, error));
     }
     Ok(())
 }
@@ -11104,6 +11121,8 @@ Write-Output 'refused'
         state: Option<PathBuf>,
         lock: Option<&'static str>,
         remove_task: Option<&'static str>,
+        state_read: Option<&'static str>,
+        resume: Option<&'static str>,
     }
 
     impl RecordedRemoval {
@@ -11115,6 +11134,8 @@ Write-Output 'refused'
                 state: Some(PathBuf::from("state")),
                 lock: None,
                 remove_task: None,
+                state_read: None,
+                resume: None,
             }
         }
 
@@ -11140,7 +11161,10 @@ Write-Output 'refused'
 
         fn existing_state(&self) -> Result<Option<PathBuf>> {
             self.note("lookup");
-            Ok(self.state.clone())
+            match self.state_read {
+                Some(message) => bail!("{message}"),
+                None => Ok(self.state.clone()),
+            }
         }
 
         fn lock_state(&self, _state: &Path) -> Result<()> {
@@ -11164,8 +11188,12 @@ Write-Output 'refused'
             Ok(())
         }
 
-        fn resume_task(&self) {
+        fn resume_task(&self) -> Result<()> {
             self.note("resume");
+            match self.resume {
+                Some(message) => bail!("{message}"),
+                None => Ok(()),
+            }
         }
 
         fn task_label(&self) -> String {
@@ -11216,6 +11244,73 @@ Write-Output 'refused'
             assert!(format!("{error:#}").contains("SYSTEM cleanup incomplete"));
             assert!(format!("{error:#}").contains("task fixture-task: denied"));
         }
+    }
+
+    /// A failed resume after a failed state read reports both errors, so the user learns that the
+    /// SYSTEM job may stay disabled.
+    #[test]
+    fn a_failed_resume_after_a_state_read_failure_reports_both_errors() {
+        let mut steps = RecordedRemoval::new();
+        steps.state_read = Some("the state folder is locked by another user");
+        steps.resume = Some("the SYSTEM job could not be turned on");
+        let error = format!("{:#}", run_system_removal(&steps).unwrap_err());
+        assert_eq!(steps.calls(), ["end", "lookup", "resume"]);
+        assert!(
+            error.contains("the state folder is locked by another user"),
+            "{error}"
+        );
+        assert!(
+            error.contains("the SYSTEM job could not be turned on"),
+            "{error}"
+        );
+        assert!(error.contains("may stay disabled"), "{error}");
+    }
+
+    /// A resume that works after a failed state read reports only the removal error.
+    #[test]
+    fn a_working_resume_after_a_state_read_failure_reports_only_the_removal_error() {
+        let mut steps = RecordedRemoval::new();
+        steps.state_read = Some("the state folder is locked by another user");
+        let error = format!("{:#}", run_system_removal(&steps).unwrap_err());
+        assert_eq!(steps.calls(), ["end", "lookup", "resume"]);
+        assert!(
+            error.contains("the state folder is locked by another user"),
+            "{error}"
+        );
+        assert!(!error.contains("may stay disabled"), "{error}");
+    }
+
+    /// A failed resume after a failed task removal reports both errors too.
+    #[test]
+    fn a_failed_resume_after_an_unregister_failure_reports_both_errors() {
+        let mut steps = RecordedRemoval::new();
+        steps.remove_task = Some("denied");
+        steps.resume = Some("the SYSTEM job could not be turned on");
+        let error = format!("{:#}", run_system_removal(&steps).unwrap_err());
+        assert!(error.contains("task fixture-task: denied"), "{error}");
+        assert!(
+            error.contains("the SYSTEM job could not be turned on"),
+            "{error}"
+        );
+        assert!(error.contains("may stay disabled"), "{error}");
+    }
+
+    /// The resume turns the task on only after the ownership check, and a failure to turn it on
+    /// is an error, not an empty catch.
+    #[test]
+    fn a_resume_script_checks_ownership_and_fails_when_the_enable_fails() {
+        let job = Job::new(Path::new("client.exe"), Path::new("fixture-home")).unwrap();
+        let resume = windows_end_task_script(&job, true, Path::new(MACHINE));
+        assert!(!resume.contains("catch {}"), "{resume}");
+        let owner = resume
+            .find("(IsSystemTask $task) -and (IsOurs $task $machine)) {")
+            .unwrap();
+        let enable = resume.find("$task.Enabled = $true").unwrap();
+        assert!(owner < enable, "{resume}");
+        assert!(
+            resume.contains("open-pact could not turn the SYSTEM job on again"),
+            "{resume}"
+        );
     }
 
     #[test]
