@@ -221,6 +221,22 @@ impl RenderOnce for FocusingButton {
     }
 }
 
+/// True when `operation` installs, updates, removes or re-sets up the program files, or runs the task
+/// step of the whole computer (`system_route`): the steps that an installer which still runs would
+/// race for the same files. A read, a check and a setting are not among them.
+fn changes_the_install(operation: &Operation, system_route: bool) -> bool {
+    match operation {
+        Operation::Install(_)
+        | Operation::InstallForComputer
+        | Operation::UpdateCli(_)
+        | Operation::RemoveCopy(_)
+        | Operation::Uninstall(_)
+        | Operation::Restart(_) => true,
+        Operation::Schedule(enable) => *enable && system_route,
+        _ => false,
+    }
+}
+
 enum Operation {
     Open,
     Install(bool),
@@ -1522,11 +1538,18 @@ impl AppView {
     /// nothing. A second click on Check now (`check`) says nothing, because the check it asks for
     /// already runs; any other click gets the busy note. The update bar goes through here too, so
     /// no second operation of this window starts beside a running one.
-    fn refused_as_busy(&mut self, check: bool, cx: &mut Context<Self>) -> bool {
+    fn refused_as_busy(&mut self, check: bool, installs: bool, cx: &mut Context<Self>) -> bool {
         // An update of the app that runs counts as a running operation: it starts the install script
         // (or a process that outlives the app), and a step of this window beside it would race the
-        // script for the same files and outcome (verify10 A-P3-1).
-        if !self.busy && !self.update.running() {
+        // script for the same files and outcome (verify10 A-P3-1). An installer that still runs after
+        // the wait (`StillRunning`) blocks only what installs or changes the install (`installs`): a
+        // check, a status refresh and the settings stay usable until the script says how it ended.
+        let update_blocks = match self.update {
+            UpdateState::Running(_) => true,
+            UpdateState::StillRunning(..) => installs,
+            _ => false,
+        };
+        if !self.busy && !update_blocks {
             return false;
         }
         // A second click on Check now before the button is drawn as loading starts nothing
@@ -1547,7 +1570,7 @@ impl AppView {
     /// The click on the update bar: the update of the app starts unless an operation of this
     /// window runs.
     fn start_app_update(&mut self, cx: &mut Context<Self>) {
-        if self.refused_as_busy(false, cx) {
+        if self.refused_as_busy(false, true, cx) {
             return;
         }
         let runner = self.runner.clone();
@@ -1561,7 +1584,8 @@ impl AppView {
         // The install for the whole computer and the update of the app read one outcome file each,
         // and both come from this window: they never run at once, and neither does any other step
         // beside a running update (see `refused_as_busy`).
-        if self.refused_as_busy(matches!(operation, Operation::Check), cx) {
+        let installs = changes_the_install(&operation, self.system_route);
+        if self.refused_as_busy(matches!(operation, Operation::Check), installs, cx) {
             return false;
         }
         if matches!(operation, Operation::Schedule(true)) && self.enable_blocked {
@@ -7480,6 +7504,34 @@ mod tests {
             });
         }
 
+        /// While an installer still runs after the wait, a read, a check and a setting stay usable; only
+        /// the steps that install, update, remove or set the task up for the computer are refused.
+        #[test]
+        fn a_running_installer_blocks_only_the_steps_that_change_the_install() {
+            use crate::Operation as Op;
+            for blocked in [
+                (Op::Install(true), false),
+                (Op::InstallForComputer, false),
+                (Op::UpdateCli("0.1.1".into()), false),
+                (Op::Restart(None), false),
+                (Op::Schedule(true), true),
+            ] {
+                assert!(crate::changes_the_install(&blocked.0, blocked.1));
+            }
+            for open in [
+                (Op::Open, false),
+                (Op::Status, false),
+                (Op::Check, false),
+                (Op::Changes, false),
+                (Op::Rules, false),
+                (Op::SentData(10), false),
+                (Op::Schedule(true), false),
+                (Op::Schedule(false), true),
+            ] {
+                assert!(!crate::changes_the_install(&open.0, open.1));
+            }
+        }
+
         /// While an update of the app runs, no other step of the window starts: not the task step
         /// (which would run the SYSTEM install beside the script) and not a check (verify10 A-P3-1).
         #[gpui::test]
@@ -7538,13 +7590,33 @@ mod tests {
                 for operation in [
                     crate::Operation::InstallForComputer,
                     crate::Operation::Schedule(true),
-                    crate::Operation::Check,
                 ] {
                     assert!(!app.start(operation, cx), "no step starts beside it");
                     assert!(!app.busy, "nothing started");
                     assert!(app.last_started.is_none());
+                    assert_eq!(app.error, Some(Notice::Busy));
                     app.error = None;
                 }
+                app.start_app_update(cx);
+                assert_eq!(
+                    app.error,
+                    Some(Notice::Busy),
+                    "the update bar starts nothing"
+                );
+                app.error = None;
+                // A check beside it is safe: it runs, and the state of the installer stays.
+                assert!(app.start(crate::Operation::Check, cx), "a check runs");
+                assert!(app.busy);
+                assert_eq!(
+                    app.last_started,
+                    Some(std::mem::discriminant(&crate::Operation::Check))
+                );
+                app.on_reply(Ok(Outcome::Status(missing_client_report())), cx);
+                assert!(
+                    matches!(app.update, crate::UpdateState::StillRunning(..)),
+                    "the check leaves the running install as it is"
+                );
+                app.last_started = None;
                 // The status read can fail: the state is still kept.
                 app.update = crate::UpdateState::None;
                 app.finish(

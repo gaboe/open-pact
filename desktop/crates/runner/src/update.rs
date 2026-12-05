@@ -688,10 +688,11 @@ fn scoop_update_script(exe: &str, version: &str, app_pid: u32, outcome: Option<&
     // Scoop moves the `current` folder to the new version, so the app of the update is found there.
     // The version folder of the running exe may be gone when the update ends. With the Scoop setting
     // `no_junction` there is no `current` folder: the script then reads the manifest from, and
-    // starts, the folder of the wanted version, or else the newest version folder that holds the app
-    // (the version that Scoop treats as current: Scoop may have installed a newer one than the wanted
-    // one, and keeps the old folders), or the folder of the version that ran before when it is the
-    // only one (the package is not published yet).
+    // starts, the folder that `scoop prefix` reports as installed (Scoop may have installed a newer
+    // version than the wanted one, and keeps the old folders: no folder is picked by its name), or
+    // else the folder of the wanted version, or else the folder of the version that ran before (the
+    // package is not published yet). Any installed version that is not older than the wanted one
+    // is a success.
     let package = scoop_package_dir(exe)
         .map(|folder| literal(&folder))
         .unwrap_or_else(|| "$null".to_owned());
@@ -724,14 +725,20 @@ fn scoop_update_script(exe: &str, version: &str, app_pid: u32, outcome: Option<&
          $ErrorActionPreference = 'Stop'; \
          if (-not (Test-Path -LiteralPath $exe)) {{ \
          $apps = Split-Path -Parent (Split-Path -Parent $exe); $leaf = Split-Path -Leaf $exe; \
-         $exe = Join-Path (Join-Path $apps $want) $leaf; \
-         if (-not (Test-Path -LiteralPath $exe)) {{ \
-         $installed = @(Get-ChildItem -LiteralPath $apps -Directory -ErrorAction SilentlyContinue | Where-Object {{ $_.Name -ne 'current' -and (Test-Path -LiteralPath (Join-Path $_.FullName $leaf)) }} | Sort-Object -Property @{{ Expression = {{ $core = $_.Name -replace '[-+].*$', ''; try {{ [version]$core }} catch {{ try {{ [version]($core + '.0') }} catch {{ [version]'0.0' }} }} }} }}, Name); \
-         if ($installed) {{ $exe = Join-Path $installed[-1].FullName $leaf }} else {{ $exe = Join-Path (Join-Path $apps $was) $leaf }} }} }}; \
+         $reported = $null; \
+         try {{ $ErrorActionPreference = 'Continue'; $prefix = (& scoop prefix {name} 2>$null | Out-String).Trim(); $ErrorActionPreference = 'Stop'; \
+         if ($prefix -and [IO.Path]::IsPathRooted($prefix)) {{ $reported = Join-Path $prefix $leaf }} }} catch {{ $ErrorActionPreference = 'Stop' }}; \
+         if ($reported -and (Test-Path -LiteralPath $reported)) {{ $exe = $reported }} \
+         else {{ $exe = Join-Path (Join-Path $apps $want) $leaf; \
+         if (-not (Test-Path -LiteralPath $exe)) {{ $exe = Join-Path (Join-Path $apps $was) $leaf }} }} }}; \
          $manifest = Join-Path (Split-Path -Parent $exe) 'manifest.json'; \
          if (-not (Test-Path -LiteralPath $manifest)) {{ $manifest = Join-Path (Split-Path -Parent $exe) 'scoop-manifest.json' }}; \
          $have = (Get-Content -Raw -LiteralPath $manifest | ConvertFrom-Json).version; \
-         if ($have -eq $want) {{ $kind = 'updated' }} \
+         $haveCore = $null; $wantCore = $null; \
+         try {{ $haveCore = [version]($have -replace '[-+].*$', '') }} catch {{}}; \
+         try {{ $wantCore = [version]($want -replace '[-+].*$', '') }} catch {{}}; \
+         $atLeast = $haveCore -and $wantCore -and ($haveCore -gt $wantCore -or ($haveCore -eq $wantCore -and ($have -notmatch '-' -or $want -match '-'))); \
+         if ($have -eq $want -or $atLeast) {{ $kind = 'updated' }} \
          elseif ($have -eq $was) {{ $text = {not_published} }} \
          else {{ $text = 'Scoop installed ' + $have + ', not ' + $want + '. ' + $log.Trim() }} \
          }} catch {{ $text = $_.Exception.Message }}; \
@@ -1352,6 +1359,28 @@ struct Slot {
     attempt: Attempt,
     machine: bool,
     ended: Option<crate::CommandLog>,
+    /// When the process ended: a slot that nobody polls goes an hour after it.
+    ended_at: Option<std::time::Instant>,
+}
+
+/// How long the slot of an ended attempt waits for its poll.
+const ENDED_KEEP: Duration = Duration::from_secs(60 * 60);
+/// The slots that stay when attempts end and nobody polls them (a running attempt always stays).
+const ATTEMPTS_KEPT: usize = 4;
+
+/// Drops the slots that nobody polls: an ended slot older than `ENDED_KEEP`, then the oldest ended
+/// ones while more than `ATTEMPTS_KEPT` slots are left. A slot whose process runs is never dropped.
+fn prune_attempts(slots: &mut Vec<Slot>, now: std::time::Instant) {
+    slots.retain(|slot| {
+        slot.ended_at
+            .is_none_or(|at| now.saturating_duration_since(at) <= ENDED_KEEP)
+    });
+    while slots.len() > ATTEMPTS_KEPT {
+        let Some(oldest) = slots.iter().position(|slot| slot.ended.is_some()) else {
+            break;
+        };
+        slots.remove(oldest);
+    }
 }
 
 /// The attempts whose script runs, or has ended and waits for its poll. A slot goes when its attempt
@@ -1365,10 +1394,13 @@ fn attempts() -> std::sync::MutexGuard<'static, Vec<Slot>> {
 /// Starts an attempt: its slot says that its script runs.
 fn begin_attempt(machine: bool) -> Attempt {
     let attempt = Attempt::start();
-    attempts().push(Slot {
+    let mut slots = attempts();
+    prune_attempts(&mut slots, std::time::Instant::now());
+    slots.push(Slot {
         attempt,
         machine,
         ended: None,
+        ended_at: None,
     });
     attempt
 }
@@ -1385,7 +1417,9 @@ fn end_attempt(attempt: Attempt, log: &crate::CommandLog) {
             end: crate::End::Ended,
             ..Default::default()
         });
+        slot.ended_at = Some(std::time::Instant::now());
     }
+    prune_attempts(&mut slots, std::time::Instant::now());
 }
 
 /// The attempt is over, or was never a running one: its slot goes.
@@ -2967,37 +3001,44 @@ mod tests {
         assert!(!script.contains("0.10.2"), "{script}");
         assert!(script.contains("Join-Path (Split-Path -Parent $exe) 'manifest.json'"));
         assert!(script.contains("Start-Process -FilePath $exe"));
-        // With `no_junction` there is no `current` folder: the script falls back to the folder of
-        // the wanted version for the manifest and for the start, before it reads the manifest. When
-        // that folder is missing too, Scoop installed another version than the wanted one: the app
-        // is the newest version folder that holds it (a newer version than the wanted one wins
-        // over the version that ran before, which Scoop keeps). Only when there is none, the folder
-        // of the version that ran before is the last one, so the old-version check below it is
-        // reached (the package is not published yet) and the app opens again.
+        // With `no_junction` there is no `current` folder: the script asks Scoop which folder it
+        // reports as installed (`scoop prefix`), and uses it for the manifest and for the start. Only
+        // when Scoop reports none, the folder of the wanted version is next, and the folder of the
+        // version that ran before is the last one, so the old-version check below it is reached (the
+        // package is not published yet) and the app opens again. No folder is picked by sorting the
+        // names of the version folders: a leftover newer or older folder is not Scoop's choice.
         let fallback = script
             .find("if (-not (Test-Path -LiteralPath $exe))")
+            .expect(&script);
+        let reported = script
+            .find("(& scoop prefix open-pact-desktop 2>$null | Out-String).Trim()")
+            .expect(&script);
+        let used = script
+            .find("if ($reported -and (Test-Path -LiteralPath $reported)) { $exe = $reported }")
             .expect(&script);
         let wanted = script
             .find("$exe = Join-Path (Join-Path $apps $want) $leaf")
             .expect(&script);
-        let installed = script
-            .find("$installed = @(Get-ChildItem -LiteralPath $apps -Directory")
-            .expect(&script);
-        let newest = script
-            .find("$exe = Join-Path $installed[-1].FullName $leaf")
-            .expect(&script);
         let before = script
-            .find("else { $exe = Join-Path (Join-Path $apps $was) $leaf }")
+            .find("$exe = Join-Path (Join-Path $apps $was) $leaf")
             .expect(&script);
         assert!(
-            fallback < wanted && wanted < installed && installed < newest && newest < before,
+            fallback < reported && reported < used && used < wanted && wanted < before,
             "{script}"
         );
-        // Every version folder counts but the `current` link, sorted as versions, the newest last.
-        assert!(script.contains("$_.Name -ne 'current'"), "{script}");
-        assert!(script.contains("[version]$core"), "{script}");
+        assert!(reported > script.find("scoop update").unwrap(), "{script}");
+        for sorted in ["Sort-Object", "Get-ChildItem", "$installed[-1]"] {
+            assert!(!script.contains(sorted), "{sorted}: {script}");
+        }
+        // The version that Scoop installed counts when it is not older than the wanted one (Scoop
+        // may install a newer one than the one the window offered).
+        let success = script
+            .find("if ($have -eq $want -or $atLeast) { $kind = 'updated' }")
+            .expect(&script);
+        assert!(script.contains("$haveCore -gt $wantCore"), "{script}");
         assert!(
-            script.contains("Sort-Object -Property @{ Expression ="),
+            script.find("$atLeast = ").unwrap() < success
+                && success < script.find("elseif ($have -eq $was)").unwrap(),
             "{script}"
         );
         assert!(script.contains("$apps = Split-Path -Parent (Split-Path -Parent $exe)"));
@@ -4101,6 +4142,51 @@ mod tests {
         };
         let finished = run_waiting(&Runner::default(), &no_file, wait, wait).unwrap();
         assert!(finished.still_running);
+        // Nobody polls this attempt: its slot goes now, not at the end of the process.
+        drop_attempt(finished.attempt.expect("a long install has an attempt"));
+    }
+
+    /// The slots of ended attempts that nobody polls do not pile up: an ended slot goes after an
+    /// hour, only a few stay, and the slot of a running process always stays.
+    #[test]
+    fn the_slots_of_unpolled_attempts_are_bounded() {
+        let now = std::time::Instant::now();
+        let ended = |at: std::time::Instant| Slot {
+            attempt: Attempt::start(),
+            machine: false,
+            ended: Some(crate::CommandLog::default()),
+            ended_at: Some(at),
+        };
+        let live = || Slot {
+            attempt: Attempt::start(),
+            machine: false,
+            ended: None,
+            ended_at: None,
+        };
+        let old = now
+            .checked_sub(ENDED_KEEP + Duration::from_secs(1))
+            .expect("the clock has run for an hour");
+        let mut slots = vec![live(), ended(old), ended(now), live()];
+        let (first, kept, last) = (slots[0].attempt, slots[2].attempt, slots[3].attempt);
+        prune_attempts(&mut slots, now);
+        let left: Vec<Attempt> = slots.iter().map(|slot| slot.attempt).collect();
+        assert_eq!(
+            left,
+            vec![first, kept, last],
+            "only the old ended slot goes"
+        );
+        let mut many: Vec<Slot> = (0..ATTEMPTS_KEPT + 3).map(|_| ended(now)).collect();
+        let newest = many.last().unwrap().attempt;
+        many.push(live());
+        let running = many.last().unwrap().attempt;
+        prune_attempts(&mut many, now);
+        assert_eq!(many.len(), ATTEMPTS_KEPT);
+        assert!(many.iter().any(|slot| slot.attempt == newest));
+        assert!(many.iter().any(|slot| slot.attempt == running));
+        // Only running slots: none is dropped, however many.
+        let mut running: Vec<Slot> = (0..ATTEMPTS_KEPT + 2).map(|_| live()).collect();
+        prune_attempts(&mut running, now);
+        assert_eq!(running.len(), ATTEMPTS_KEPT + 2);
     }
 
     /// The state of a script that still ran takes the outcome of its own file, and a restart of

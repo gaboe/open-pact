@@ -59,7 +59,6 @@ $ProgressPreference = 'SilentlyContinue'
 function Fail($message) { throw "open-pact: $message" }
 
 $repo = if ($env:OPEN_PACT_REPOSITORY) { $env:OPEN_PACT_REPOSITORY } else { 'gaboe/open-pact' }
-$dir = if ($env:OPEN_PACT_INSTALL_DIR) { $env:OPEN_PACT_INSTALL_DIR } else { Join-Path $env:LOCALAPPDATA 'open-pact-desktop' }
 $apps = @('open-pact', 'open-pact-admin')
 $msiName = 'open-pact-client-x86_64-pc-windows-msvc.msi'
 
@@ -462,6 +461,9 @@ exit $code
     if (-not (Test-Path (Join-Path $staged $file))) { Fail "the archive has no $file." }
   }
 
+  # Only the ZIP install has a folder of its own to fill: the MSI installs where Windows Installer says,
+  # so a call of the MSI kinds never reads %LOCALAPPDATA% (the computer-wide install runs without it).
+  $dir = if ($env:OPEN_PACT_INSTALL_DIR) { $env:OPEN_PACT_INSTALL_DIR } else { Join-Path $env:LOCALAPPDATA 'open-pact-desktop' }
   $target = [IO.Path]::GetFullPath($dir).TrimEnd('\')
   # One lock for every replacement of client files: the desktop app takes the same mutex when it
   # updates the client, so two installs never swap files of one folder at the same time. A Local name

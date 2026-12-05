@@ -618,6 +618,21 @@ class InstallDesktopScriptTest(unittest.TestCase):
         # Windows Installer closes the app through Restart Manager and opens it again.
         self.assertNotIn("open-pact.exe", branch)
 
+    def test_only_the_zip_branch_reads_the_default_folder_from_localappdata(self):
+        # The computer-wide MSI call runs without LOCALAPPDATA and without OPEN_PACT_INSTALL_DIR: a
+        # Join-Path on the empty variable stops the script (ErrorActionPreference Stop) before the MSI.
+        default = "Join-Path $env:LOCALAPPDATA 'open-pact-desktop'"
+        self.assertEqual(self.SCRIPT.count(default), 1)
+        self.assertEqual(self.SCRIPT.count("$dir = "), 1)
+        at = self.SCRIPT.index(default)
+        self.assertGreater(at, self.SCRIPT.index("Expand-Archive"))
+        self.assertGreater(at, self.SCRIPT.index("if ($viaMsi) {"))
+        self.assertNotIn(default, self.msi_branch())
+        # Before the install kind is chosen, nothing reads the variable without a guard.
+        before = self.SCRIPT[: self.SCRIPT.index("$kind = $env:OPEN_PACT_INSTALL_KIND")]
+        code = "\n".join(line for line in before.splitlines() if not line.lstrip().startswith("#"))
+        self.assertNotIn("LOCALAPPDATA", code)
+
     def test_the_msi_and_the_zip_pass_the_same_checksum_check(self):
         self.assertEqual(self.SCRIPT.count("function Get-VerifiedAsset"), 1)
         self.assertEqual(self.SCRIPT.count("Get-VerifiedAsset $asset"), 1)
