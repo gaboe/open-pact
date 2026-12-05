@@ -1950,11 +1950,23 @@ if ($null -ne $task) {{
 fn windows_end_task_script(job: &Job, enabled: bool, machine: &Path) -> String {
     let query = windows_task_query_script(job);
     let (note, stop) = if enabled {
-        ("", "")
+        (String::new(), String::new())
     } else {
+        // A tick that the scheduler started before the disable runs on for a moment: it prepares
+        // its state folder before it takes the lock. The script returns only when no instance is
+        // left, so the removal that follows reads the state of a task that no longer writes.
         (
-            "\n    Write-Output $(if ($task.Enabled) { 'enabled' } else { 'disabled' })",
-            "\n    try { $task.Stop(0) } catch {}",
+            "\n    Write-Output $(if ($task.Enabled) { 'enabled' } else { 'disabled' })".to_owned(),
+            format!(
+                "\n    try {{ $task.Stop(0) }} catch {{}}\
+                 \n    $deadline = (Get-Date).AddSeconds(15)\
+                 \n    do {{\
+                 \n        try {{ $task = $folder.GetTask({id}) }} catch {{ break }}\
+                 \n        if ([int]$task.GetInstances(0).Count -eq 0 -and [int]$task.State -ne 4) {{ break }}\
+                 \n        Start-Sleep -Milliseconds 250\
+                 \n    }} while ((Get-Date) -lt $deadline)",
+                id = powershell_literal(&job.id)
+            ),
         )
     };
     format!(
@@ -2103,23 +2115,33 @@ fn finish_system_removal(
     end_after_held_interrupt(interrupted, result)
 }
 
-fn windows_system_uninstall_held(job: &Job, state: Option<PathBuf>, machine: &Path) -> Result<()> {
+fn windows_system_uninstall_held(job: &Job, home: &Path, machine: &Path) -> Result<()> {
     let was_enabled = windows_end_task(job, machine);
     println!(
         "Waiting up to {} s for the running SYSTEM tick to end. Ctrl-C waits until the task state is restored.",
         SYSTEM_WAIT.as_secs()
     );
-    let _state_lock = match state
-        .as_ref()
-        .map(|path| {
-            retry_while_state_in_use(SYSTEM_WAIT, SYSTEM_WAIT_STEP, std::thread::sleep, || {
-                lock_system_state(&Home(path.clone()))
-            })
+    // The state folder is looked up only now: a tick that the scheduler started before the disable
+    // can still have made it, and a folder that was not there before the task ended is a folder
+    // that the removal would leave behind.
+    let (state, _state_lock) = match windows_existing_system_state(home)
+        .and_then(|state| {
+            let lock = state
+                .as_ref()
+                .map(|path| {
+                    retry_while_state_in_use(
+                        SYSTEM_WAIT,
+                        SYSTEM_WAIT_STEP,
+                        std::thread::sleep,
+                        || lock_system_state(&Home(path.clone())),
+                    )
+                })
+                .transpose()?;
+            Ok((state, lock))
         })
-        .transpose()
         .context("SYSTEM uninstall stopped before task or binary cleanup")
     {
-        Ok(lock) => lock,
+        Ok(found) => found,
         Err(error) => {
             if was_enabled {
                 windows_resume_task(job, machine);
@@ -5275,9 +5297,8 @@ async fn operate(
         Operation::Uninstall { system } => {
             let job = Job::new(executable, &home.0)?;
             if os == open_pact_core::Os::Windows && system {
-                let state = windows_existing_system_state(&home.0)?;
                 finish_system_removal(&home, home_exists, || {
-                    windows_system_uninstall_held(&job, state, machine)
+                    windows_system_uninstall_held(&job, &home.0, machine)
                 })?;
             } else {
                 if os == open_pact_core::Os::Windows {
@@ -10891,6 +10912,23 @@ Write-Output 'refused'
         assert!(!windows_end_task_script(&job, true, machine).contains("$task.Stop"));
         assert!(end.find("'disabled'").unwrap() < end.find("$task.Enabled = $false").unwrap());
         assert!(!windows_end_task_script(&job, true, machine).contains("'disabled'"));
+    }
+
+    /// The scheduler can start a tick just before the disable. That tick prepares its state folder
+    /// before it takes the lock, so a removal that returns while it still runs can leave the folder.
+    #[test]
+    fn the_system_removal_waits_until_no_tick_of_the_task_is_left() {
+        let job = Job::new(Path::new("client.exe"), Path::new("fixture-home")).unwrap();
+        let machine = Path::new(MACHINE);
+        let end = windows_end_task_script(&job, false, machine);
+        let stop = end.find("$task.Stop(0)").unwrap();
+        let wait = end.find("GetInstances(0).Count -eq 0").unwrap();
+        let sleep = end.find("Start-Sleep -Milliseconds 250").unwrap();
+        assert!(stop < wait && wait < sleep, "{end}");
+        assert!(end.contains("[int]$task.State -ne 4"));
+        // Only a task that is ours is waited for, and a resume does not wait.
+        assert!(end.find("IsOurs $task $machine").unwrap() < wait);
+        assert!(!windows_end_task_script(&job, true, machine).contains("GetInstances"));
     }
 
     #[test]
