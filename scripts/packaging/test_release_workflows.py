@@ -837,6 +837,8 @@ class ReleaseNotesWiringTest(unittest.TestCase):
         self.assertLess(text.index(generate), text.index("gh release create"))
         self.assertLess(text.index(generate), text.index('if ! gh release view "$TAG"'))
         self.assertEqual(text.count('gh release edit "$TAG" --notes-file "$notes"'), 1)
+        guard = 'is_draft=$(gh release view "$TAG" --json isDraft --jq .isDraft)\n            if [[ "$is_draft" == "true" ]]; then\n              gh release edit "$TAG" --notes-file "$notes"'
+        self.assertEqual(text.count(guard), 1)
 
     def test_the_notes_are_built_after_the_release_files_are_complete_in_dist(self):
         release = jobs("client-release.yml")["release"]

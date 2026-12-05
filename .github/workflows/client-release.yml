@@ -482,7 +482,10 @@ jobs:
           if ! gh release view "$TAG" >/dev/null 2>&1; then
             gh release create "$TAG" --verify-tag --draft --title "$TAG" --notes-file "$notes" $flag || gh release view "$TAG" >/dev/null
           else
-            gh release edit "$TAG" --notes-file "$notes"
+            is_draft=$(gh release view "$TAG" --json isDraft --jq .isDraft)
+            if [[ "$is_draft" == "true" ]]; then
+              gh release edit "$TAG" --notes-file "$notes"
+            fi
           fi
           assets=(dist/open-pact-client* dist/open-pact-desktop-*.zip dist/open-pact-desktop-*.zip.sigstore.json dist/open-pact-desktop-*.pkg dist/open-pact-desktop-*.pkg.sigstore.json dist/NOTICE dist/NOTICE.sigstore.json dist/SHA256SUMS dist/SHA256SUMS.sigstore.json)
           if [[ ! "$TAG" =~ - ]]; then
