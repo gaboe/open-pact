@@ -521,12 +521,14 @@ pub const OUTCOME_POLL: Duration = Duration::from_secs(30);
 /// file itself when it ends, so a tick leaves the file alone.
 ///
 /// A failure that arrives while a newer offer is shown does not replace the offer: `note` gets it, so
-/// the app shows its cause as a notice.
+/// the app shows its cause as a notice. `ended` runs when an installer that the window had stopped
+/// waiting for (`UpdateState::StillRunning`) ends without a failure, which leaves the state `None`.
 pub fn watch_outcome<V: 'static>(
     cx: &mut Context<V>,
     state: fn(&mut V) -> &mut UpdateState,
     busy: fn(&V) -> bool,
     note: fn(&mut V, UpdateState),
+    ended: fn(&mut V, &mut Context<V>),
 ) {
     cx.spawn(async move |this, cx| {
         loop {
@@ -538,6 +540,8 @@ pub fn watch_outcome<V: 'static>(
                 let before = state(view).clone();
                 let (after, unseen) = before.clone().after_poll();
                 let mut changed = after != before;
+                let ended_late = matches!(before, UpdateState::StillRunning(..))
+                    && matches!(after, UpdateState::None);
                 *state(view) = after;
                 if let Some(failure) = unseen {
                     note(view, failure);
@@ -545,6 +549,9 @@ pub fn watch_outcome<V: 'static>(
                 }
                 if changed {
                     cx.notify();
+                }
+                if ended_late {
+                    ended(view, cx);
                 }
             });
             if alive.is_err() {

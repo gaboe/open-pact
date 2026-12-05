@@ -1471,6 +1471,8 @@ fn main() {
                             view.error = Some(with_failure(view.error.take(), text));
                         }
                     },
+                    // The admin window starts no computer-wide install, so it never waits for one.
+                    |_: &mut AppView, _: &mut Context<AppView>| {},
                 );
                 handle_check_for_updates(
                     cx,

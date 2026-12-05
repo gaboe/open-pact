@@ -1959,6 +1959,15 @@ impl AppView {
         }
     }
 
+    /// The install for the whole computer that the window had stopped waiting for ended without a
+    /// failure: the state went from `StillRunning` to `None`. The helper program of the computer is
+    /// in place now, but `machine_msi` still holds the reading from before the install. The status is
+    /// read again, and its reply recomputes the flag. The read is a busy operation, so a click on the
+    /// install button before it ends starts nothing (see `refused_as_busy`).
+    fn late_install_ended(&mut self, cx: &mut Context<Self>) {
+        self.run(Operation::Status, cx);
+    }
+
     /// The version of the restart of Windows that is due: the state of the banner, or the restart
     /// file. A test reads no file of the user.
     /// The second part says whether our own restart state holds it (the banner or the restart
@@ -3931,6 +3940,7 @@ fn main() {
                     |view: &mut AppView| &mut view.update,
                     |view: &AppView| view.busy,
                     |view: &mut AppView, failure: UpdateState| view.note_update_failure(failure),
+                    |view: &mut AppView, cx: &mut Context<AppView>| view.late_install_ended(cx),
                 );
                 runner::desktop::watch_pending_links(
                     cx,
@@ -7627,6 +7637,55 @@ mod tests {
                     cx,
                 );
                 assert!(app.update.running());
+            });
+        }
+
+        /// An install for the whole computer that ends without a failure after the wait reads the
+        /// status again. The install button keeps its refusal until that read ends, and then names
+        /// the task, because the MSI is in place.
+        #[gpui::test]
+        fn a_late_computer_install_that_succeeds_reads_the_status_again(cx: &mut TestAppContext) {
+            let (view, cx, _runner) = window(cx);
+            view.update(cx, |app, cx| {
+                app.system_route = true;
+                app.elevated = false;
+                app.show_status(missing_client_report());
+                assert!(app.machine_msi, "the button installs the MSI first");
+                app.finish(
+                    Ok(Outcome::ComputerInstallRunning(
+                        None,
+                        crate::update::Attempt::NONE,
+                    )),
+                    cx,
+                );
+                assert!(matches!(app.update, crate::UpdateState::StillRunning(..)));
+                // The installer ends without a failure: the poll sets the state to None, and the
+                // window reads the status again.
+                app.update = crate::UpdateState::None;
+                app.last_started = None;
+                app.late_install_ended(cx);
+                assert_eq!(
+                    app.last_started,
+                    Some(std::mem::discriminant(&crate::Operation::Status))
+                );
+                assert!(app.busy, "the status read runs");
+                // The install button starts nothing while the read runs.
+                app.last_started = None;
+                assert!(!app.start(crate::Operation::InstallForComputer, cx));
+                assert!(app.last_started.is_none(), "nothing started");
+                assert_eq!(app.error, Some(Notice::Busy));
+                app.error = None;
+                // The read ends with the client in place: the flag follows the status.
+                let mut present = samples::report_good();
+                present.schedule.system_job = true;
+                present.schedule.machine_client = Some(MachineState::Current);
+                app.on_reply(Ok(Outcome::Status(present)), cx);
+                assert!(!app.busy, "the status read ended");
+                assert!(
+                    !app.machine_msi,
+                    "the MSI is in place, so the button does not install it again"
+                );
+                assert_eq!(app.update, crate::UpdateState::None);
             });
         }
 
