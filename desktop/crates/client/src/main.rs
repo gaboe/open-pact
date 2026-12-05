@@ -3827,11 +3827,10 @@ fn main() {
         _ => client::installed_path().unwrap_or_else(|_| bundled.clone()),
     };
     let old_copy = client::old_zip_copy_here(kind);
+    // macOS confirms no link to its sender, so a full queue drops its oldest link for the newest.
     let open_urls = move |urls: Vec<String>| {
         for url in urls {
-            if !queue.try_push(url) {
-                eprintln!("Too many open-pact:// links wait: one was not opened.");
-            }
+            queue.push_newest(url);
         }
     };
     let package = matches!(

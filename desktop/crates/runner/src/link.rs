@@ -25,9 +25,9 @@ pub enum Incoming {
 }
 
 /// The links that the system gave the app and the window has not read yet. It is bounded: a link
-/// longer than `MAX_LINK` is stored as `Incoming::TooLong` without its text. A full queue refuses
-/// the next link and keeps every link it holds: a link that was confirmed to a sender is never
-/// dropped for a newer one.
+/// longer than `MAX_LINK` is stored as `Incoming::TooLong` without its text. Two ways in: `try_push`
+/// refuses the next link when the queue is full and keeps every link it holds; `push_newest` drops
+/// the oldest link to make room. Each method's doc says which path may use it.
 #[derive(Clone)]
 pub struct LinkQueue {
     sender: async_channel::Sender<Incoming>,
@@ -51,10 +51,23 @@ impl LinkQueue {
     }
 
     /// Keeps `link` only when a slot is free, and says whether it did. No link is dropped for it:
-    /// a sender that is told `false` still has the link and can show it to the owner. The only way
-    /// to add a link: nothing evicts a link that the queue holds.
+    /// a sender that is told `false` still has the link and can show it to the owner. Use it for
+    /// every link that a sender is told about (the command line, a second process on Windows): a
+    /// link that the window has confirmed to a sender is never evicted.
     pub fn try_push(&self, link: String) -> bool {
         self.sender.try_send(Self::incoming(link)).is_ok()
+    }
+
+    /// Keeps `link`; when the queue is full the oldest link goes, so the newest link always gets
+    /// in. Use it only for a link that no sender is told about: macOS hands its links to the app
+    /// with no answer to the sender, so a dropped link there cannot be confirmed as lost. Any link
+    /// a sender is told about must go through `try_push`.
+    pub fn push_newest(&self, link: String) {
+        let mut item = Self::incoming(link);
+        while let Err(async_channel::TrySendError::Full(back)) = self.sender.try_send(item) {
+            let _ = self.receiver.try_recv();
+            item = back;
+        }
     }
 
     /// The reading end. Every clone reads from the same queue.
@@ -421,6 +434,21 @@ mod tests {
         assert_eq!(confirmed, vec![true, true, true, false]);
         let kept: Vec<Incoming> = std::iter::from_fn(|| reader.try_recv().ok()).collect();
         let wanted: Vec<Incoming> = (0..PENDING_MAX).map(|n| Incoming::Link(link(n))).collect();
+        assert_eq!(kept, wanted);
+    }
+
+    /// The macOS path: a full queue drops its oldest link, and the newest link gets in.
+    #[test]
+    fn a_full_queue_with_push_newest_keeps_the_newest_link() {
+        let queue = LinkQueue::default();
+        let reader = queue.receiver();
+        let link = |n: usize| format!("open-pact://join?n={n}");
+        for n in 0..PENDING_MAX {
+            queue.push_newest(link(n));
+        }
+        queue.push_newest(link(PENDING_MAX));
+        let kept: Vec<Incoming> = std::iter::from_fn(|| reader.try_recv().ok()).collect();
+        let wanted: Vec<Incoming> = (1..=PENDING_MAX).map(|n| Incoming::Link(link(n))).collect();
         assert_eq!(kept, wanted);
     }
 
