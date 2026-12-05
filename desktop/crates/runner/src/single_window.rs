@@ -552,7 +552,7 @@ mod windows {
     /// What a look at the process `pid` gave.
     enum Image {
         /// The exe that it runs, in the form of `exe_identity`.
-        Path(String),
+        Path(super::ExeIdentity),
         /// Windows refused the question.
         Denied,
         /// The process is gone, or its path cannot be read.
