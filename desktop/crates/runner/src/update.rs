@@ -1365,8 +1365,10 @@ struct Slot {
 
 /// How long the slot of an ended attempt waits for its poll.
 const ENDED_KEEP: Duration = Duration::from_secs(60 * 60);
-/// The slots that stay when attempts end and nobody polls them (a running attempt always stays).
-const ATTEMPTS_KEPT: usize = 4;
+/// The slots that stay when attempts end and nobody polls them (a running attempt always stays). A
+/// window starts one attempt at a time, so the number is a safety net, not a working limit: it is
+/// above what the tests of this module (which share the list and run in parallel) hold at once.
+const ATTEMPTS_KEPT: usize = 16;
 
 /// Drops the slots that nobody polls: an ended slot older than `ENDED_KEEP`, then the oldest ended
 /// ones while more than `ATTEMPTS_KEPT` slots are left. A slot whose process runs is never dropped.
