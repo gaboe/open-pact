@@ -847,6 +847,9 @@ class InstallDesktopScriptTest(unittest.TestCase):
         self.assertNotIn('"restart-windows" =>', runner)
         self.assertNotIn("Write-Outcome 'restart-windows'", self.SCRIPT)
         self.assertIn('const RESTART_ENV: &str = "OPEN_PACT_RESTART_PENDING";', runner)
+        # The app names itself on every call, so the exit code reaches it without an outcome file.
+        self.assertIn('const FROM_APP_ENV: &str = "OPEN_PACT_FROM_APP";', runner)
+        self.assertIn("$env:OPEN_PACT_FROM_APP", self.SCRIPT)
         self.assertIn("3010 {", branch)
         self.assertIn("[void](Write-RestartPending)", branch)
         self.check_the_restart_branch_ends_with_its_code(self.SCRIPT)
@@ -854,7 +857,7 @@ class InstallDesktopScriptTest(unittest.TestCase):
         self.assertIn("EXIT_NOT_RECORDED: i32 = 4002", runner)
         self.assertEqual(self.SCRIPT.count("$exitCode = 4002"), 3)
         self.assertIn("if (-not (Write-Outcome 'failed' $_.Exception.Message)) { $exitCode = 4002 }\n  throw", self.SCRIPT)
-        self.assertIn("if ($exitCode -and $env:OPEN_PACT_UPDATE_OUTCOME) { exit $exitCode }", self.SCRIPT)
+        self.assertIn("if ($exitCode -and ($env:OPEN_PACT_FROM_APP -or $env:OPEN_PACT_UPDATE_OUTCOME)) { exit $exitCode }", self.SCRIPT)
 
     def atomic_writer(self) -> str:
         start = self.SCRIPT.index("function Write-Atomic")
@@ -944,9 +947,10 @@ class InstallDesktopScriptTest(unittest.TestCase):
 
     @classmethod
     def check_the_legacy_app_gets_exit_zero(cls, script: str) -> None:
-        """Only an app that names an outcome file gets the exit code; the marker is written either way."""
+        """Only an app that names itself (OPEN_PACT_FROM_APP) or an outcome file gets the exit code, so a
+        new app that has no place for an outcome file still gets 3010; the marker is written either way."""
         exits = [line.strip() for line in script.splitlines() if "{ exit $exitCode }" in line]
-        assert exits == ["if ($exitCode -and $env:OPEN_PACT_UPDATE_OUTCOME) { exit $exitCode }"], exits
+        assert exits == ["if ($exitCode -and ($env:OPEN_PACT_FROM_APP -or $env:OPEN_PACT_UPDATE_OUTCOME)) { exit $exitCode }"], exits
         assert "[void](Write-RestartPending)" in script
 
     def test_an_old_msi_app_gets_its_restart_by_marker_and_exit_code(self):
@@ -963,15 +967,16 @@ class InstallDesktopScriptTest(unittest.TestCase):
         self.assertLess(body.index("if ($env:OPEN_PACT_RESTART_PENDING)"), body.index("elseif ($legacyMsiApp"))
         runner = (HERE.parent.parent / "desktop" / "crates" / "runner" / "src" / "update.rs").read_text()
         self.assertIn('"restart-pending-{}.json"', runner)
-        # The exit code reaches only an app that named an outcome file: an old app reads 3010 as an
-        # error, so it gets the marker and the exit code 0 (verify11 P3-7). The one-line command of a
-        # user never closes the window of its user either.
+        # The exit code reaches only an app that named itself or an outcome file: an old app reads 3010
+        # as an error, so it gets the marker and the exit code 0 (verify11 P3-7). The one-line command
+        # of a user never closes the window of its user either.
         self.check_the_legacy_app_gets_exit_zero(self.SCRIPT)
         for mutant in (
-            "if ($exitCode -and ($env:OPEN_PACT_UPDATE_OUTCOME -or $legacyMsiApp)) { exit $exitCode }",
+            "if ($exitCode -and ($env:OPEN_PACT_FROM_APP -or $env:OPEN_PACT_UPDATE_OUTCOME -or $legacyMsiApp)) { exit $exitCode }",
+            "if ($exitCode -and $env:OPEN_PACT_UPDATE_OUTCOME) { exit $exitCode }",
             "if ($exitCode) { exit $exitCode }",
         ):
-            defect = self.SCRIPT.replace("if ($exitCode -and $env:OPEN_PACT_UPDATE_OUTCOME) { exit $exitCode }", mutant, 1)
+            defect = self.SCRIPT.replace("if ($exitCode -and ($env:OPEN_PACT_FROM_APP -or $env:OPEN_PACT_UPDATE_OUTCOME)) { exit $exitCode }", mutant, 1)
             self.assertNotEqual(defect, self.SCRIPT)
             with self.assertRaises(AssertionError):
                 self.check_the_legacy_app_gets_exit_zero(defect)

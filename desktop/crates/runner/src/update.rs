@@ -580,6 +580,7 @@ fn windows_update(
                 .to_owned(),
             ));
             env.extend(outcome_env(outcome));
+            env.push(from_app_env());
             Invocation {
                 env,
                 long_wait,
@@ -591,6 +592,15 @@ fn windows_update(
 
 /// The variable that tells the install script what the app is.
 const INSTALL_KIND_ENV: &str = "OPEN_PACT_INSTALL_KIND";
+
+/// The variable that says the install script was called by the app, not run by hand. The script
+/// then ends with its real exit code (3010, 4002), also when the app has no place for an outcome
+/// file (no `LOCALAPPDATA`); a hand-run script never exits, so it never closes the window of its user.
+const FROM_APP_ENV: &str = "OPEN_PACT_FROM_APP";
+
+fn from_app_env() -> (String, String) {
+    (FROM_APP_ENV.to_owned(), "1".to_owned())
+}
 
 /// The call that installs the release MSI of `version` for the whole computer, for an app that
 /// runs from a zip or Scoop. It is the call of the MSI update: the script of the release tag
@@ -608,6 +618,7 @@ pub fn machine_msi_invocation_at(version: &str, outcome: Option<&Path>) -> Invoc
         version_env(version),
     ];
     env.extend(outcome_env(outcome));
+    env.push(from_app_env());
     Invocation {
         env,
         long_wait: true,
@@ -677,8 +688,10 @@ fn scoop_update_script(exe: &str, version: &str, app_pid: u32, outcome: Option<&
     // Scoop moves the `current` folder to the new version, so the app of the update is found there.
     // The version folder of the running exe may be gone when the update ends. With the Scoop setting
     // `no_junction` there is no `current` folder: the script then reads the manifest from, and
-    // starts, the folder of the wanted version, or the folder of the version that ran before when
-    // Scoop kept it (the package is not published yet).
+    // starts, the folder of the wanted version, or else the newest version folder that holds the app
+    // (the version that Scoop treats as current: Scoop may have installed a newer one than the wanted
+    // one, and keeps the old folders), or the folder of the version that ran before when it is the
+    // only one (the package is not published yet).
     let package = scoop_package_dir(exe)
         .map(|folder| literal(&folder))
         .unwrap_or_else(|| "$null".to_owned());
@@ -712,7 +725,9 @@ fn scoop_update_script(exe: &str, version: &str, app_pid: u32, outcome: Option<&
          if (-not (Test-Path -LiteralPath $exe)) {{ \
          $apps = Split-Path -Parent (Split-Path -Parent $exe); $leaf = Split-Path -Leaf $exe; \
          $exe = Join-Path (Join-Path $apps $want) $leaf; \
-         if (-not (Test-Path -LiteralPath $exe)) {{ $exe = Join-Path (Join-Path $apps $was) $leaf }} }}; \
+         if (-not (Test-Path -LiteralPath $exe)) {{ \
+         $installed = @(Get-ChildItem -LiteralPath $apps -Directory -ErrorAction SilentlyContinue | Where-Object {{ $_.Name -ne 'current' -and (Test-Path -LiteralPath (Join-Path $_.FullName $leaf)) }} | Sort-Object -Property @{{ Expression = {{ $core = $_.Name -replace '[-+].*$', ''; try {{ [version]$core }} catch {{ try {{ [version]($core + '.0') }} catch {{ [version]'0.0' }} }} }} }}, Name); \
+         if ($installed) {{ $exe = Join-Path $installed[-1].FullName $leaf }} else {{ $exe = Join-Path (Join-Path $apps $was) $leaf }} }} }}; \
          $manifest = Join-Path (Split-Path -Parent $exe) 'manifest.json'; \
          if (-not (Test-Path -LiteralPath $manifest)) {{ $manifest = Join-Path (Split-Path -Parent $exe) 'scoop-manifest.json' }}; \
          $have = (Get-Content -Raw -LiteralPath $manifest | ConvertFrom-Json).version; \
@@ -749,8 +764,9 @@ pub enum UpdateState {
     Available(String),
     Running(String),
     /// The install script runs longer than the app waited for it (see [`INSTALL_WAIT`]). The app
-    /// shows no failure: it reads the outcome file of its own script, and shows how the script ended.
-    StillRunning(String),
+    /// shows no failure: it shows how the script ended, once its process has ended. The attempt is
+    /// the run of that script: only its own exit code and its own outcome file end this state.
+    StillRunning(String, Attempt),
     Failed(String, String),
     Done(String),
     /// Installed, and Windows has to restart before the new version is in place (msiexec ended
@@ -794,7 +810,7 @@ impl UpdateState {
         match (self, found) {
             (
                 state @ (Self::Running(_)
-                | Self::StillRunning(_)
+                | Self::StillRunning(..)
                 | Self::Done(_)
                 | Self::RestartWindows(_)),
                 _,
@@ -811,7 +827,7 @@ impl UpdateState {
             Self::None => None,
             Self::Available(version) => Some((update.available)(version)),
             Self::Running(version) => Some((update.running)(version)),
-            Self::StillRunning(version) => Some((update.still_running)(version)),
+            Self::StillRunning(version, _) => Some((update.still_running)(version)),
             Self::Failed(version, error) => Some((update.failed)(version, &failure_text(w, error))),
             Self::Done(version) => Some((update.done)(version)),
             Self::RestartWindows(version) => Some((update.restart_windows)(version)),
@@ -830,7 +846,7 @@ impl UpdateState {
 
     /// An update runs, or its script still runs after the app stopped waiting for it.
     pub fn running(&self) -> bool {
-        matches!(self, Self::Running(_) | Self::StillRunning(_))
+        matches!(self, Self::Running(_) | Self::StillRunning(..))
     }
 
     /// The state after a click that the restart of Windows refuses. A restart that our restart file
@@ -839,7 +855,7 @@ impl UpdateState {
     /// app stay as they are.
     pub fn after_restart_click(self, version: &str, recorded: bool) -> Self {
         match self {
-            Self::Running(_) | Self::StillRunning(_) | Self::Done(_) => self,
+            Self::Running(_) | Self::StillRunning(..) | Self::Done(_) => self,
             _ if recorded => Self::RestartWindows(version.to_owned()),
             state => state,
         }
@@ -873,7 +889,7 @@ impl UpdateState {
     pub fn may_start(&self) -> bool {
         !matches!(
             self,
-            Self::Running(_) | Self::StillRunning(_) | Self::Done(_) | Self::RestartWindows(_)
+            Self::Running(_) | Self::StillRunning(..) | Self::Done(_) | Self::RestartWindows(_)
         )
     }
 
@@ -909,13 +925,18 @@ impl UpdateState {
         booted: Boot,
         alive: &dyn Fn(ProcessId) -> bool,
     ) -> (Self, Option<Self>) {
-        if matches!(self, Self::StillRunning(_)) {
-            // The file of this process is read although the process lives: it is the file of the
-            // script that this app started and waits for.
+        if matches!(self, Self::StillRunning(..)) {
+            // While the process of the attempt lives, nothing ends it: its outcome file may be there
+            // already (the script writes it, then cleans up), and it stays unread until the process
+            // has ended. The file of this process is read although the process of the app lives: it
+            // is the file of the script that this app started and waits for.
+            let Some(end) = self.still_running_end() else {
+                return (self, None);
+            };
             let own = dir.join(app.outcome_file(ProcessId::this()));
             return self.after_still_running(
                 take_own(&own, None),
-                take_late_end(Some(&own)),
+                end,
                 restart_file_at(restart, booted),
             );
         }
@@ -928,13 +949,30 @@ impl UpdateState {
         self.after_outcome(pending_state_at(dir, restart, app, current, booted, alive))
     }
 
-    /// The state of an install whose script still ran when the app stopped waiting. The script ends
-    /// it in one of three ways, and the first that is there decides: the exit code of the script
-    /// (`late`, handed over when the process ends: 3010 is a restart of Windows, 4002 a result that
-    /// could not be recorded, any other code a failure, as before the limit), the outcome that the
-    /// script wrote to the file of this process (`own`), or a restart of Windows that its restart
-    /// file holds. With none of them the script still runs, and so does the state. The outcome files
-    /// of other windows stay alone: nothing here shows them.
+    /// Whether the process of the attempt of this state has ended, and how. `None` while it runs,
+    /// whatever its outcome file says: the state keeps its busy lock, so no second attempt starts
+    /// beside the first. `Some(end)` once it has ended, with its exit code when the attempt is known
+    /// (the slot of the attempt goes with this read). An attempt that no slot knows (a state made by
+    /// hand) has no process to wait for.
+    fn still_running_end(&self) -> Option<Option<LateEnd>> {
+        let Self::StillRunning(_, attempt) = self else {
+            return Some(None);
+        };
+        match settle_attempt(*attempt) {
+            Progress::Live => None,
+            Progress::Ended(end) => Some(Some(end)),
+            Progress::Unknown => Some(None),
+        }
+    }
+
+    /// The state of an install whose script ran on when the app stopped waiting, and whose process
+    /// has ended (see [`Self::still_running_end`]). The script ends it in one of three ways, and the
+    /// first that is there decides: the exit code of the script (`late`, handed over when the
+    /// process ends: 3010 is a restart of Windows, 4002 a result that could not be recorded, any
+    /// other code a failure whose cause the file of the attempt gives, as before the limit), the
+    /// outcome that the script wrote to the file of this process (`own`), or a restart of Windows
+    /// that its restart file holds. With none of them the state stays. The outcome files of other
+    /// windows stay alone: nothing here shows them.
     #[must_use]
     fn after_still_running(
         self,
@@ -942,7 +980,7 @@ impl UpdateState {
         late: Option<LateEnd>,
         restart: Option<String>,
     ) -> (Self, Option<Self>) {
-        let Self::StillRunning(version) = &self else {
+        let Self::StillRunning(version, _) = &self else {
             return (self, None);
         };
         let state = match (late, own, restart) {
@@ -967,7 +1005,7 @@ impl UpdateState {
     /// `after_poll_at` for the files of this app.
     #[must_use]
     pub fn after_poll(self) -> (Self, Option<Self>) {
-        if matches!(self, Self::StillRunning(_)) {
+        if matches!(self, Self::StillRunning(..)) {
             return match outcome_dir() {
                 Some(dir) => self.after_poll_at(
                     &dir,
@@ -978,7 +1016,10 @@ impl UpdateState {
                     &process_running,
                 ),
                 // No place for the files: only the exit code of the script can end the state.
-                None => self.after_still_running(None, take_late_end(None), None),
+                None => match self.still_running_end() {
+                    Some(end) => self.after_still_running(None, end, None),
+                    None => (self, None),
+                },
             };
         }
         if matches!(
@@ -999,9 +1040,11 @@ impl UpdateState {
     #[must_use]
     pub fn after_outcome(self, pending: UpdateState) -> (Self, Option<Self>) {
         let replaces = match (&self, &pending) {
-            (Self::StillRunning(_), Self::RestartWindows(_)) => true,
+            // A restart that is due replaces the state of a script that still runs only after the
+            // process has ended: the busy lock holds until then.
+            (Self::StillRunning(_, attempt), Self::RestartWindows(_)) => !attempt_is_live(*attempt),
             (
-                Self::Running(_) | Self::StillRunning(_) | Self::Done(_) | Self::RestartWindows(_),
+                Self::Running(_) | Self::StillRunning(..) | Self::Done(_) | Self::RestartWindows(_),
                 _,
             ) => false,
             (_, Self::RestartWindows(_)) => true,
@@ -1013,6 +1056,9 @@ impl UpdateState {
             _ => false,
         };
         if replaces {
+            if let Self::StillRunning(_, attempt) = &self {
+                drop_attempt(*attempt);
+            }
             return (pending, None);
         }
         // A failure that no state shows is a notice. A running or finished update keeps its own
@@ -1158,6 +1204,9 @@ pub struct Finished {
     /// script goes on, and its outcome file says later how it ended (see
     /// [`UpdateState::StillRunning`]).
     pub still_running: bool,
+    /// The attempt whose script still runs, with `still_running`: the state that shows it holds the
+    /// same attempt (see [`UpdateState::StillRunning`]).
+    pub attempt: Option<Attempt>,
 }
 
 /// How long the app waits for an MSI install script (the MSI update and the install for the whole
@@ -1214,70 +1263,170 @@ fn run_waiting(
     if let Some(stale) = &own {
         let _ = std::fs::remove_file(stale);
     }
-    // An install script is left running at the deadline: it is no failure yet. Its outcome file, or
-    // its exit code that the runner hands over when it ends, decides later (see
-    // [`UpdateState::StillRunning`]). Any other command is stopped, as before.
-    let waiting = if call.long_wait {
-        forget_late_end(own.as_deref());
-        let machine = is_machine_install(&call.env);
-        let key = own.clone();
-        runner
+    // An install script is left running at the deadline: it is no failure yet. Its exit code, that
+    // the runner hands over when its process ends, and then its outcome file decide later (see
+    // [`UpdateState::StillRunning`]). The code goes to the slot of this attempt and to no other: two
+    // attempts that share an outcome file never end each other. Any other command is stopped, as
+    // before.
+    let attempt = call
+        .long_wait
+        .then(|| begin_attempt(is_machine_install(&call.env)));
+    let waiting = match attempt {
+        Some(attempt) => runner
             .with_timeout(install_wait)
             .keeping_running()
-            .reporting_late_end(move |log| {
-                remember_late_end(
-                    key.clone(),
-                    LateEnd {
-                        log: log.clone(),
-                        machine,
-                    },
-                );
-            })
-    } else {
-        runner.with_timeout(command_wait)
+            .reporting_late_end(move |log| end_attempt(attempt, log)),
+        None => runner.with_timeout(command_wait),
     };
     let log =
-        waiting
+        match waiting
             .with_env(&call.env)
-            .stream_any(Path::new(&call.program), &call.args, |_| {})?;
+            .stream_any(Path::new(&call.program), &call.args, |_| {})
+        {
+            Ok(log) => log,
+            Err(error) => {
+                if let Some(attempt) = attempt {
+                    drop_attempt(attempt);
+                }
+                return Err(error);
+            }
+        };
     if log.end == crate::End::Running {
         return Ok(Finished {
             still_running: true,
+            attempt,
             ..Finished::default()
         });
+    }
+    // The command ended by itself, or it was stopped: its attempt is over, and its slot goes.
+    if let Some(attempt) = attempt {
+        drop_attempt(attempt);
     }
     // The script wrote how it ended. This read removes the file, so nothing else finds it.
     let outcome = own.and_then(|path| take_own(&path, None));
     after_exit(&log, outcome)
 }
 
-/// How an install script that the app stopped waiting for ended: its log with the exit code, and
-/// whether it was the install for the whole computer (`msi-machine`).
+/// One run of an install script that the app may stop waiting for. Every run gets its own number
+/// and the time it started, so the exit code and the outcome file of one run are never read as
+/// the end of another, whatever outcome file the two share.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Attempt {
+    number: u64,
+    started_ms: u64,
+}
+
+impl Attempt {
+    /// The attempt that no process of this app runs: the state of a window that holds no running
+    /// script (a state made by hand, in a test). It has no slot, so only the files decide.
+    pub const NONE: Self = Self {
+        number: 0,
+        started_ms: 0,
+    };
+
+    fn start() -> Self {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        Self {
+            number: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            started_ms: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |since| {
+                    u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
+                }),
+        }
+    }
+}
+
+/// How an install script that the app stopped waiting for ended: its exit code and the last bytes of
+/// its output (see [`crate::LATE_TAIL`]), and whether it was the install for the whole computer
+/// (`msi-machine`).
 #[derive(Clone, Debug)]
 struct LateEnd {
     log: crate::CommandLog,
     machine: bool,
 }
 
-/// The late ends that no poll took yet, by the outcome file of the call (`None` for a call that
-/// has none). The poll of a state that still runs takes its own.
-static LATE_ENDS: std::sync::Mutex<Vec<(Option<PathBuf>, LateEnd)>> =
-    std::sync::Mutex::new(Vec::new());
-
-fn remember_late_end(key: Option<PathBuf>, end: LateEnd) {
-    let mut ends = LATE_ENDS.lock().unwrap_or_else(|e| e.into_inner());
-    ends.retain(|(other, _)| *other != key);
-    ends.push((key, end));
+/// What the app holds of an attempt whose script still runs after the wait: whether it is the
+/// install for the whole computer, and, once its process has ended, how it ended.
+struct Slot {
+    attempt: Attempt,
+    machine: bool,
+    ended: Option<crate::CommandLog>,
 }
 
-fn forget_late_end(key: Option<&Path>) {
-    take_late_end(key);
+/// The attempts whose script runs, or has ended and waits for its poll. A slot goes when its attempt
+/// ends (see [`settle_attempt`]), so nothing stays after it.
+static ATTEMPTS: std::sync::Mutex<Vec<Slot>> = std::sync::Mutex::new(Vec::new());
+
+fn attempts() -> std::sync::MutexGuard<'static, Vec<Slot>> {
+    ATTEMPTS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn take_late_end(key: Option<&Path>) -> Option<LateEnd> {
-    let mut ends = LATE_ENDS.lock().unwrap_or_else(|e| e.into_inner());
-    let at = ends.iter().position(|(other, _)| other.as_deref() == key)?;
-    Some(ends.remove(at).1)
+/// Starts an attempt: its slot says that its script runs.
+fn begin_attempt(machine: bool) -> Attempt {
+    let attempt = Attempt::start();
+    attempts().push(Slot {
+        attempt,
+        machine,
+        ended: None,
+    });
+    attempt
+}
+
+/// The process of `attempt` has ended with `log`: the slot keeps the exit code and the bounded tail
+/// of the output, and nothing else of the log. No slot (the attempt was given up) keeps nothing.
+fn end_attempt(attempt: Attempt, log: &crate::CommandLog) {
+    let mut slots = attempts();
+    if let Some(slot) = slots.iter_mut().find(|slot| slot.attempt == attempt) {
+        slot.ended = Some(crate::CommandLog {
+            stdout: crate::tail_of(&log.stdout, crate::LATE_TAIL),
+            stderr: crate::tail_of(&log.stderr, crate::LATE_TAIL),
+            exit: log.exit,
+            end: crate::End::Ended,
+            ..Default::default()
+        });
+    }
+}
+
+/// The attempt is over, or was never a running one: its slot goes.
+fn drop_attempt(attempt: Attempt) {
+    attempts().retain(|slot| slot.attempt != attempt);
+}
+
+/// Whether the process of `attempt` still runs.
+fn attempt_is_live(attempt: Attempt) -> bool {
+    attempts()
+        .iter()
+        .any(|slot| slot.attempt == attempt && slot.ended.is_none())
+}
+
+/// Where an attempt stands.
+enum Progress {
+    /// Its process runs.
+    Live,
+    /// Its process has ended; the slot is gone.
+    Ended(LateEnd),
+    /// No slot holds it.
+    Unknown,
+}
+
+/// Reads the slot of `attempt`, and removes it when the process has ended.
+fn settle_attempt(attempt: Attempt) -> Progress {
+    let mut slots = attempts();
+    let Some(at) = slots.iter().position(|slot| slot.attempt == attempt) else {
+        return Progress::Unknown;
+    };
+    if slots[at].ended.is_none() {
+        return Progress::Live;
+    }
+    let slot = slots.remove(at);
+    match slot.ended {
+        Some(log) => Progress::Ended(LateEnd {
+            log,
+            machine: slot.machine,
+        }),
+        None => Progress::Unknown,
+    }
 }
 
 /// Whether the call installs the release MSI for the whole computer.
@@ -1305,10 +1454,13 @@ fn after_exit(
             if code == Some(EXIT_NOT_RECORDED) {
                 return Err(CAUSE_NOT_RECORDED.to_owned());
             }
-            // The owner cancelled the administrator prompt: the script says so by a code, and the
-            // app words it, so the cause is no English sentence inside a Czech text.
+            // The script wrote why it failed, to the file of this attempt: that is the cause. The
+            // output that the runner kept can end at the limit, long before the failure (a prompt
+            // that was still open). The owner's cancel of the administrator prompt is such a cause
+            // too: the script says it by a code, and the app words it, so it is no English
+            // sentence inside a Czech text.
             if let Some((Outcome::Failed(_, cause), _)) = &outcome
-                && cause == CAUSE_UAC_CANCELLED
+                && !cause.trim().is_empty()
             {
                 return Err(cause.clone());
             }
@@ -1322,7 +1474,7 @@ impl Finished {
     /// The state of the banner after the update to `version` ended well, or has not ended yet.
     pub fn state(self, version: String) -> UpdateState {
         if self.still_running {
-            UpdateState::StillRunning(version)
+            UpdateState::StillRunning(version, self.attempt.unwrap_or(Attempt::NONE))
         } else if self.restart_windows {
             UpdateState::RestartWindows(version)
         } else {
@@ -2817,19 +2969,37 @@ mod tests {
         assert!(script.contains("Start-Process -FilePath $exe"));
         // With `no_junction` there is no `current` folder: the script falls back to the folder of
         // the wanted version for the manifest and for the start, before it reads the manifest. When
-        // Scoop kept the old version, that folder is missing too: the folder of the version that ran
-        // before is the next one, so the old-version check below it is reached (the package is not
-        // published yet) and the app opens again.
+        // that folder is missing too, Scoop installed another version than the wanted one: the app
+        // is the newest version folder that holds it (a newer version than the wanted one wins
+        // over the version that ran before, which Scoop keeps). Only when there is none, the folder
+        // of the version that ran before is the last one, so the old-version check below it is
+        // reached (the package is not published yet) and the app opens again.
         let fallback = script
             .find("if (-not (Test-Path -LiteralPath $exe))")
             .expect(&script);
         let wanted = script
             .find("$exe = Join-Path (Join-Path $apps $want) $leaf")
             .expect(&script);
-        let before = script
-            .find("if (-not (Test-Path -LiteralPath $exe)) { $exe = Join-Path (Join-Path $apps $was) $leaf }")
+        let installed = script
+            .find("$installed = @(Get-ChildItem -LiteralPath $apps -Directory")
             .expect(&script);
-        assert!(fallback < wanted && wanted < before, "{script}");
+        let newest = script
+            .find("$exe = Join-Path $installed[-1].FullName $leaf")
+            .expect(&script);
+        let before = script
+            .find("else { $exe = Join-Path (Join-Path $apps $was) $leaf }")
+            .expect(&script);
+        assert!(
+            fallback < wanted && wanted < installed && installed < newest && newest < before,
+            "{script}"
+        );
+        // Every version folder counts but the `current` link, sorted as versions, the newest last.
+        assert!(script.contains("$_.Name -ne 'current'"), "{script}");
+        assert!(script.contains("[version]$core"), "{script}");
+        assert!(
+            script.contains("Sort-Object -Property @{ Expression ="),
+            "{script}"
+        );
         assert!(script.contains("$apps = Split-Path -Parent (Split-Path -Parent $exe)"));
         assert!(fallback < script.find("$manifest = ").unwrap(), "{script}");
         assert!(fallback > script.find("scoop update").unwrap(), "{script}");
@@ -3873,7 +4043,11 @@ mod tests {
             "nobody stopped it"
         );
         let state = finished.state("0.10.3".into());
-        assert_eq!(state, UpdateState::StillRunning("0.10.3".into()));
+        assert!(
+            matches!(&state, UpdateState::StillRunning(version, attempt)
+                if version == "0.10.3" && *attempt != Attempt::NONE),
+            "{state:?}"
+        );
         assert!(state.running() && !state.may_start() && state.startable().is_none());
         for words in [&EN, &CS] {
             let text = state.text(words).unwrap();
@@ -3937,7 +4111,8 @@ mod tests {
         let dir = folder.path();
         let restart = dir.join("restart-pending-client.json");
         let mine = dir.join(App::Client.outcome_file(ProcessId::this()));
-        let state = UpdateState::StillRunning("0.10.3".into());
+        // No process holds the state: the files alone end it.
+        let state = UpdateState::StillRunning("0.10.3".into(), Attempt::NONE);
         let tick = || {
             state.clone().after_poll_at(
                 dir,
@@ -4062,18 +4237,16 @@ mod tests {
                 assert!(finished.still_running);
                 finished.state(version())
             } else {
-                remember_late_end(
-                    Some(mine.clone()),
-                    LateEnd {
-                        log: crate::CommandLog {
-                            exit: Some(code),
-                            end: crate::End::Ended,
-                            ..Default::default()
-                        },
-                        machine,
+                let attempt = begin_attempt(machine);
+                end_attempt(
+                    attempt,
+                    &crate::CommandLog {
+                        exit: Some(code),
+                        end: crate::End::Ended,
+                        ..Default::default()
                     },
                 );
-                UpdateState::StillRunning(version())
+                UpdateState::StillRunning(version(), attempt)
             };
             assert_eq!(poll_until_ended(dir, &state), expected, "{code} {machine}");
         }
@@ -4089,6 +4262,246 @@ mod tests {
             poll_until_ended(folder.path(), &state),
             UpdateState::Failed(found, _) if found == "0.10.3"
         ));
+    }
+
+    /// The app names itself to the install script in `OPEN_PACT_FROM_APP`, whether or not it has a
+    /// place for the outcome file (no `LOCALAPPDATA`): the script then ends with the real exit code,
+    /// 3010 included, and a hand-run of the script (no variable) never ends the window of its user.
+    #[test]
+    fn every_install_call_of_the_app_names_the_app_with_or_without_an_outcome_file() {
+        let from_app = (FROM_APP_ENV.to_owned(), "1".to_owned());
+        let outcome = Path::new(r"C:\Users\Fictional\AppData\Local\open-pact\update-outcome.json");
+        for outcome in [None, Some(outcome)] {
+            for kind in [WindowsInstall::Msi, WindowsInstall::Zip] {
+                let call = windows_update(SCOOP, "0.10.3", kind, outcome);
+                assert!(
+                    call.env.contains(&from_app),
+                    "{kind:?} {outcome:?}: {:?}",
+                    call.env
+                );
+            }
+            let machine = machine_msi_invocation_at("0.10.3", outcome);
+            assert!(
+                machine.env.contains(&from_app),
+                "{outcome:?}: {:?}",
+                machine.env
+            );
+        }
+        assert!(
+            install_dir_env(Platform::Windows, SCOOP, "0.10.3")
+                .iter()
+                .all(|(name, _)| name != FROM_APP_ENV),
+            "the flag is set by the update call, not by the folder variables"
+        );
+    }
+
+    /// A script that ended late and wrote a failure to the file of its own attempt: the cause of the
+    /// file is the cause that the window shows, not the output that the runner had read at the limit
+    /// (a prompt that was still open). The explicit codes 3010 and 4002 come before it.
+    #[test]
+    fn a_late_failure_keeps_the_cause_that_the_script_wrote() {
+        let failure = |code: i32, stderr: &str, file: Option<(Outcome, bool)>| {
+            let log = crate::CommandLog {
+                exit: Some(code),
+                end: crate::End::Ended,
+                stderr: stderr.into(),
+                ..Default::default()
+            };
+            after_exit(&log, file)
+        };
+        let written = || {
+            Some((
+                Outcome::Failed(
+                    "0.10.3".into(),
+                    "the installer stopped with code 1603.".into(),
+                ),
+                false,
+            ))
+        };
+        assert_eq!(
+            failure(1, "Windows asks for confirmation once.", written()).unwrap_err(),
+            "the installer stopped with code 1603."
+        );
+        // No file: the output of the command is all there is.
+        assert_eq!(failure(1, "boom", None).unwrap_err(), "boom");
+        // A file with no text says nothing.
+        let empty = Some((Outcome::Failed("0.10.3".into(), "  ".into()), false));
+        assert_eq!(failure(1, "boom", empty).unwrap_err(), "boom");
+        // The explicit codes win over the file.
+        assert!(
+            failure(EXIT_RESTART, "", written())
+                .unwrap()
+                .restart_windows
+        );
+        assert_eq!(
+            failure(EXIT_NOT_RECORDED, "", written()).unwrap_err(),
+            CAUSE_NOT_RECORDED
+        );
+    }
+
+    /// The outcome file of a script can be there while its process still runs (the script writes
+    /// it, then cleans up). That ends nothing: the state keeps its busy lock until the process has
+    /// ended, so no second attempt starts beside the first. The file is read after the end, and
+    /// its cause is the cause shown.
+    #[test]
+    fn a_failure_file_does_not_free_the_window_while_the_process_runs() {
+        let folder = tempfile::tempdir().unwrap();
+        let dir = folder.path();
+        let mine = dir.join(App::Client.outcome_file(ProcessId::this()));
+        let call = script_call(
+            r#"printf '%s' '{"outcome":"failed","version":"0.10.3","error":"The installer stopped with code 1603."}' > "$OPEN_PACT_UPDATE_OUTCOME"; sleep 2; exit 1"#,
+            &mine,
+        );
+        let wait = Duration::from_millis(200);
+        let finished = run_waiting(&Runner::default(), &call, wait, wait).unwrap();
+        let state = finished.state("0.10.3".into());
+        assert!(mine.exists(), "the script wrote its failure before the end");
+        let tick = |state: &UpdateState| {
+            state
+                .clone()
+                .after_poll_at(dir, None, App::Client, "0.10.0", Boot::default(), &|_| true)
+                .0
+        };
+        assert_eq!(tick(&state), state, "the process runs, so the state stays");
+        assert!(mine.exists(), "and the file stays unread");
+        assert!(tick(&state).running() && !tick(&state).may_start());
+        // A restart that is due does not free it either.
+        assert_eq!(
+            state
+                .clone()
+                .after_outcome(UpdateState::RestartWindows("0.10.3".into())),
+            (state.clone(), None)
+        );
+        assert_eq!(
+            poll_until_ended(dir, &state),
+            UpdateState::Failed(
+                "0.10.3".into(),
+                "The installer stopped with code 1603.".into()
+            )
+        );
+        assert!(!mine.exists(), "the file was read once, after the end");
+    }
+
+    /// Two attempts that share one outcome file never end each other: each holds its own slot, so
+    /// the late exit of the first is not taken by the poll of the second (and the other way round),
+    /// and a slot goes when its attempt has ended.
+    #[test]
+    fn the_late_exit_of_one_attempt_never_ends_another() {
+        let folder = tempfile::tempdir().unwrap();
+        let dir = folder.path();
+        let mine = dir.join(App::Client.outcome_file(ProcessId::this()));
+        let wait = Duration::from_millis(200);
+        let first = run_waiting(
+            &Runner::default(),
+            &script_call("sleep 1; exit 1", &mine),
+            wait,
+            wait,
+        )
+        .unwrap();
+        let second = run_waiting(
+            &Runner::default(),
+            &script_call("sleep 4; exit 0", &mine),
+            wait,
+            wait,
+        )
+        .unwrap();
+        let (first, second) = (first.state("0.10.3".into()), second.state("0.10.3".into()));
+        let (UpdateState::StillRunning(_, one), UpdateState::StillRunning(_, two)) =
+            (&first, &second)
+        else {
+            panic!("{first:?} {second:?}");
+        };
+        assert_ne!(one, two, "every attempt has its own identity");
+        // The first ends with its code 1: a failure, and the second is not touched.
+        assert!(matches!(
+            poll_until_ended(dir, &first),
+            UpdateState::Failed(version, _) if version == "0.10.3"
+        ));
+        let tick = |state: &UpdateState| {
+            state
+                .clone()
+                .after_poll_at(dir, None, App::Client, "0.10.0", Boot::default(), &|_| true)
+                .0
+        };
+        assert_eq!(tick(&second), second, "the second still runs");
+        assert!(attempt_is_live(*two));
+        // The second ends with its own code 0: it is in place, not a failure of the first.
+        assert_eq!(
+            poll_until_ended(dir, &second),
+            UpdateState::Done("0.10.3".into())
+        );
+        for attempt in [*one, *two] {
+            assert!(!attempt_is_live(attempt));
+            assert!(
+                matches!(settle_attempt(attempt), Progress::Unknown),
+                "the slot of an ended attempt is gone"
+            );
+        }
+    }
+
+    /// What an ended attempt keeps is its exit code and a bounded tail of its output, not the
+    /// capture of the runner (16 MiB per stream), and not the command that ran.
+    #[test]
+    fn an_ended_attempt_keeps_only_its_exit_code_and_a_bounded_tail() {
+        let attempt = begin_attempt(true);
+        let big = format!("{}END\n", "x".repeat(10 * crate::LATE_TAIL));
+        end_attempt(
+            attempt,
+            &crate::CommandLog {
+                program: "powershell.exe".into(),
+                args: vec!["a long script".into()],
+                stdout: big.clone(),
+                stderr: big,
+                exit: Some(1),
+                end: crate::End::Killed,
+                stdin: Some("input".into()),
+            },
+        );
+        assert!(!attempt_is_live(attempt));
+        let Progress::Ended(late) = settle_attempt(attempt) else {
+            panic!("the attempt ended");
+        };
+        assert!(late.machine);
+        assert_eq!(late.log.exit, Some(1));
+        assert_eq!(late.log.end, crate::End::Ended);
+        assert!(late.log.stdout.len() <= crate::LATE_TAIL && late.log.stdout.ends_with("END\n"));
+        assert!(late.log.stderr.len() <= crate::LATE_TAIL && late.log.stderr.ends_with("END\n"));
+        assert!(
+            late.log.program.is_empty() && late.log.args.is_empty() && late.log.stdin.is_none()
+        );
+        // The slot went with that read, and a second end of the same attempt keeps nothing.
+        end_attempt(attempt, &crate::CommandLog::default());
+        assert!(matches!(settle_attempt(attempt), Progress::Unknown));
+    }
+
+    /// A late failure that the script also wrote to the file of its attempt shows the cause of the
+    /// file, not the output that was read at the limit.
+    #[test]
+    fn a_late_failure_with_a_file_shows_the_cause_of_the_file() {
+        let folder = tempfile::tempdir().unwrap();
+        let dir = folder.path();
+        let mine = dir.join(App::Client.outcome_file(ProcessId::this()));
+        std::fs::write(
+            &mine,
+            r#"{"outcome":"failed","version":"0.10.3","error":"the installer stopped with code 1603."}"#,
+        )
+        .unwrap();
+        let attempt = begin_attempt(false);
+        end_attempt(
+            attempt,
+            &crate::CommandLog {
+                stdout: "Windows asks for confirmation once.\n".into(),
+                exit: Some(1),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            poll_until_ended(dir, &UpdateState::StillRunning("0.10.3".into(), attempt)),
+            UpdateState::Failed(
+                "0.10.3".into(),
+                "the installer stopped with code 1603.".into()
+            )
+        );
     }
 
     /// The exit code 3010 is a restart of Windows even when no file could be written (S2), and the

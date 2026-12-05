@@ -401,7 +401,7 @@ enum Outcome {
     /// The installer for the whole computer still runs after the wait: no failure and no success.
     /// The status is there when it could be read. The window keeps the state of a running install
     /// (`UpdateState::StillRunning`), so no second attempt starts and the poll shows how it ended.
-    ComputerInstallRunning(Option<Report>),
+    ComputerInstallRunning(Option<Report>, update::Attempt),
     /// The status, the first claim, and why the device key is a file when the join said so.
     Joined(Report, Option<ClaimReport>, Option<String>),
     /// The join stopped before it sent anything: it needs an elevated process.
@@ -615,7 +615,7 @@ impl Outcome {
             Self::JoinFailed(_, why, ..) | Self::ComputerInstallFailed(_, _, why) => {
                 (e.failed)(&library_text(w, &first(why)))
             }
-            Self::ComputerInstallRunning(_) => (w.update.still_running)(update::CURRENT),
+            Self::ComputerInstallRunning(..) => (w.update.still_running)(update::CURRENT),
         }
     }
 }
@@ -1426,12 +1426,12 @@ impl AppView {
                     // The installer outlives the wait: the task of the computer must not start
                     // against a helper program that may not be in place, and the window keeps the
                     // state of a running install until the script says how it ended.
-                    if installed_msi
-                        .as_ref()
-                        .is_ok_and(|finished| finished.still_running)
+                    if let Ok(finished) = &installed_msi
+                        && finished.still_running
                     {
                         return Ok(Outcome::ComputerInstallRunning(
                             status_of(&session).await.ok(),
+                            finished.attempt.unwrap_or(update::Attempt::NONE),
                         ));
                     }
                     let (mut restart, mut failure) = match installed_msi {
@@ -1757,8 +1757,10 @@ impl AppView {
                 self.show_status(status);
                 self.computer_install_ended(restart);
             }
-            Ok(Outcome::ComputerInstallRunning(status)) => {
-                self.update = UpdateState::StillRunning(update::CURRENT.to_owned());
+            Ok(Outcome::ComputerInstallRunning(status, attempt)) => {
+                // The state holds the attempt of the installer that runs: only its own exit code
+                // and its own file end the state, and the window starts no second attempt before.
+                self.update = UpdateState::StillRunning(update::CURRENT.to_owned(), attempt);
                 if let Some(status) = status {
                     self.show_status(status);
                 }
@@ -7509,7 +7511,10 @@ mod tests {
             view.update(cx, |app, cx| {
                 app.system_route = true;
                 app.elevated = false;
-                let still = Outcome::ComputerInstallRunning(Some(missing_client_report()));
+                let still = Outcome::ComputerInstallRunning(
+                    Some(missing_client_report()),
+                    crate::update::Attempt::NONE,
+                );
                 assert_eq!(still.failure(), None, "it is no failure of the operation");
                 let w = app.lang.words();
                 assert_eq!(
@@ -7519,7 +7524,10 @@ mod tests {
                 app.finish(Ok(still), cx);
                 assert_eq!(
                     app.update,
-                    crate::UpdateState::StillRunning(crate::update::CURRENT.into())
+                    crate::UpdateState::StillRunning(
+                        crate::update::CURRENT.into(),
+                        crate::update::Attempt::NONE
+                    )
                 );
                 assert!(app.update.running(), "it counts as a running install");
                 assert_eq!(app.error, None, "no failure text");
@@ -7539,7 +7547,13 @@ mod tests {
                 }
                 // The status read can fail: the state is still kept.
                 app.update = crate::UpdateState::None;
-                app.finish(Ok(Outcome::ComputerInstallRunning(None)), cx);
+                app.finish(
+                    Ok(Outcome::ComputerInstallRunning(
+                        None,
+                        crate::update::Attempt::NONE,
+                    )),
+                    cx,
+                );
                 assert!(app.update.running());
             });
         }

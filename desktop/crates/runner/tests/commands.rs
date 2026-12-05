@@ -1708,6 +1708,50 @@ fn a_kept_command_writes_on_and_its_late_exit_is_reported() {
     assert_eq!(late, Some((Some(7), runner::End::Ended)));
 }
 
+/// The thread that waits for a kept command holds a bounded tail of each stream, not the capture
+/// (16 MiB a stream): what it hands over at the end is the exit code and the last bytes.
+#[test]
+#[cfg(unix)]
+fn the_late_end_of_a_kept_command_carries_only_a_tail_of_its_output() {
+    let script = "head -c 300000 /dev/zero | tr '\\0' x; printf '\\nEND\\n'; sleep 1; exit 3";
+    let ended = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let seen = ended.clone();
+    let runner = Runner::default()
+        .with_timeout(std::time::Duration::from_millis(600))
+        .keeping_running()
+        .reporting_late_end(move |log| {
+            *seen.lock().unwrap() = Some(log.clone());
+        });
+    let log = runner
+        .stream_any(
+            std::path::Path::new("/bin/sh"),
+            &runner::args(&["-c", script]),
+            |_| {},
+        )
+        .unwrap();
+    assert_eq!(log.end, runner::End::Running);
+    assert!(
+        log.stdout.len() > runner::LATE_TAIL,
+        "the call keeps the capture"
+    );
+    let mut late = None;
+    for _ in 0..100 {
+        late = ended.lock().unwrap().clone();
+        if late.is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    let late = late.expect("the late end arrived");
+    assert_eq!(late.exit, Some(3));
+    assert!(
+        late.stdout.len() <= runner::LATE_TAIL,
+        "{}",
+        late.stdout.len()
+    );
+    assert!(late.stdout.ends_with("END\n"));
+}
+
 /// A command that ends before the deadline is the same with a kept runner: its exit code is there.
 #[test]
 #[cfg(unix)]

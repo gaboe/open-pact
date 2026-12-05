@@ -47,7 +47,11 @@
 # plain $null becomes an empty string, which .NET rejects as a path), [IO.File]::Move onto none, never a delete first. A busy file is tried up to
 # 5 times, 200 ms apart. When the outcome file still could not be written, the script ends with the exit
 # code 4002 and the app says that the result could not be recorded.
-# The two variables are set only by the app. Without them the script writes no file and exits as before.
+# The app also sets $env:OPEN_PACT_FROM_APP = '1' on every call, whether or not it has a place for the outcome
+# file (no %LOCALAPPDATA%): the script then ends with its real exit code (3010 for a restart, 4002 for a
+# result that could not be recorded) in every case, so a restart reaches the app that has no file. A script
+# that is run by hand sets none of the variables: it writes no file and never calls exit, so it never closes
+# the window of its user.
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
@@ -523,5 +527,5 @@ exit $code
   throw
 } finally {
   Remove-Item -Path $work -Recurse -Force -ErrorAction SilentlyContinue
-  if ($exitCode -and $env:OPEN_PACT_UPDATE_OUTCOME) { exit $exitCode }
+  if ($exitCode -and ($env:OPEN_PACT_FROM_APP -or $env:OPEN_PACT_UPDATE_OUTCOME)) { exit $exitCode }
 }

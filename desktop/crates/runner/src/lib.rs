@@ -227,7 +227,25 @@ impl CommandLog {
     }
 }
 
-/// A callback for the end of a command that outlived its deadline, with its log as it ends.
+/// The most bytes of each output stream that the log of a command that outlived its deadline keeps
+/// for its late end: the exit code is what ends it, and the tail of the output is the cause that
+/// is shown when it failed.
+pub const LATE_TAIL: usize = 8 * 1024;
+
+/// The last `max` bytes of `text`, cut at a character boundary.
+pub fn tail_of(text: &str, max: usize) -> String {
+    if text.len() <= max {
+        return text.to_owned();
+    }
+    let mut start = text.len() - max;
+    while !text.is_char_boundary(start) {
+        start += 1;
+    }
+    text[start..].to_owned()
+}
+
+/// A callback for the end of a command that outlived its deadline, with its log as it ends. The
+/// log holds the exit code and the last [`LATE_TAIL`] bytes of each stream.
 type LateEnd = Arc<dyn Fn(&CommandLog) + Send + Sync>;
 
 #[derive(Clone, Default)]
@@ -331,8 +349,9 @@ impl Runner {
     }
 
     /// A runner of a kept command (see [`Self::keeping_running`]) that calls `on_end` when a command
-    /// that was left running at the deadline ends later, with its log: the exit code is in it. The call
-    /// runs on the thread that reaps the command. It does not run for a command that ended in time.
+    /// that was left running at the deadline ends later, with its log: the exit code is in it, and
+    /// each stream is cut to its last [`LATE_TAIL`] bytes. The call runs on the thread that reaps the
+    /// command. It does not run for a command that ended in time.
     pub fn reporting_late_end(&self, on_end: impl Fn(&CommandLog) + Send + Sync + 'static) -> Self {
         Self {
             late_end: Some(Arc::new(on_end)),
@@ -656,7 +675,17 @@ impl Runner {
             entry.stderr = errors.lock().unwrap_or_else(|e| e.into_inner()).freeze();
             if left_running {
                 let late_end = self.late_end.clone();
-                let mut ended = entry.clone();
+                // The thread that waits for the command lives as long as the command, so it keeps no
+                // more than the bounded tail of each stream (see [`LATE_TAIL`]), not the capture.
+                let mut ended = CommandLog {
+                    program: entry.program.clone(),
+                    args: entry.args.clone(),
+                    stdout: tail_of(&entry.stdout, LATE_TAIL),
+                    stderr: tail_of(&entry.stderr, LATE_TAIL),
+                    exit: entry.exit,
+                    end: entry.end,
+                    stdin: None,
+                };
                 std::thread::spawn(move || {
                     let mut child = child;
                     let status = child.wait();
