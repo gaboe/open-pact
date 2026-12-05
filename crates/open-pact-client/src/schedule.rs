@@ -1960,7 +1960,9 @@ fn windows_end_task_script(job: &Job, enabled: bool, machine: &Path) -> String {
         // and no instance is left, so the removal that follows reads the state of a task that no
         // longer writes. Each step is confirmed by reading the task again, and a step that cannot be
         // confirmed ends the script with an error after it enabled the task again, when the task
-        // was enabled before. Only a task that is gone ends the wait without an instance check.
+        // was enabled before. When that enable fails too, the error names both failures, and it
+        // enables nothing that is no longer this machine's own. Only a task that is gone ends the
+        // wait without an instance check.
         // The original state is printed last, so no error can come after it.
         format!(
             r#"    $wasEnabled = [bool]$task.Enabled
@@ -1987,7 +1989,15 @@ fn windows_end_task_script(job: &Job, enabled: bool, machine: &Path) -> String {
         if (-not $gone -and ($running -ne 0 -or [int]$task.State -eq 4)) {{ throw 'the SYSTEM job still runs, so open-pact did not remove it: {name}' }}
     }} catch {{
         $message = $_.Exception.Message
-        if ($wasEnabled) {{ try {{ $restore = $folder.GetTask({id}); $restore.Enabled = $true }} catch {{}} }}
+        if ($wasEnabled) {{
+            try {{
+                $restore = $folder.GetTask({id})
+                if (-not ((IsSystemTask $restore) -and (IsOurs $restore $machine))) {{ throw 'the task is no longer owned by this machine client' }}
+                $restore.Enabled = $true
+            }} catch {{
+                throw ('the stop of the SYSTEM job could not be confirmed: ' + $message + ' The SYSTEM job could not be turned on again, so it may stay disabled: {name}. ' + $_.Exception.Message)
+            }}
+        }}
         throw $message
     }}
     Write-Output $(if ($wasEnabled) {{ 'enabled' }} else {{ 'disabled' }})"#,
@@ -2008,8 +2018,9 @@ if ($null -ne $task -and (IsSystemTask $task) -and (IsOurs $task $machine)) {{
 }
 
 /// Disables the SYSTEM task, so the scheduler starts no new tick, then ends a running tick so it
-/// releases the state lock and the binary. The call fails, with the task enabled again when it was
-/// enabled before, when the task stays on, still has an instance after the wait, or cannot be read.
+/// releases the state lock and the binary. The call fails when the task stays on, still has an
+/// instance after the wait, or cannot be read. It then enables the task again when it was enabled
+/// before; when that enable fails too, the error names both failures.
 /// A task that is not the machine client's own is left alone, checked in the same call. Returns
 /// whether the task was enabled before, so a failed removal later does not enable a task that the
 /// owner had disabled. A task that does not exist gives false: there is nothing to enable again.
@@ -2154,6 +2165,8 @@ trait SystemRemovalSteps {
     fn remove_task(&self) -> Result<()>;
     fn remove_state(&self, state: &Path) -> std::io::Result<()>;
     fn resume_task(&self);
+    /// The task name for the failure message of the removal.
+    fn task_label(&self) -> String;
 }
 
 struct WindowsSystemRemoval<'a> {
@@ -2190,6 +2203,10 @@ impl SystemRemovalSteps for WindowsSystemRemoval<'_> {
 
     fn resume_task(&self) {
         windows_resume_task(self.job, self.machine);
+    }
+
+    fn task_label(&self) -> String {
+        self.job.id.clone()
     }
 }
 
@@ -2231,7 +2248,7 @@ fn run_system_removal<S: SystemRemovalSteps>(steps: &S) -> Result<()> {
     };
     let mut failures = Vec::new();
     if let Err(error) = steps.remove_task() {
-        failures.push(format!("task: {error:#}"));
+        failures.push(format!("task {}: {error:#}", steps.task_label()));
     }
     if let Some(state) = state
         && let Err(error) = steps.remove_state(&state)
@@ -11023,12 +11040,43 @@ Write-Output 'refused'
         assert!(end.contains("$watch.Elapsed.TotalSeconds -lt 15"));
         assert!(!end.contains("Get-Date"));
         // An error enables the task again, only when it was enabled before, then fails the call.
-        let restore = end.find("if ($wasEnabled) { try {").unwrap();
+        let restore = end.find("if ($wasEnabled) {").unwrap();
         let rethrow = end.find("throw $message").unwrap();
         assert!(still_runs < restore && restore < rethrow, "{end}");
         // Nothing can fail after the original state is printed.
         assert!(end.find("Write-Output").unwrap() > rethrow);
         assert!(end.trim_end().ends_with("}"));
+    }
+
+    /// A restore that fails after the stop failed must not hide the restore error. The call names
+    /// both failures, so the user learns that the task may stay disabled.
+    #[test]
+    fn a_failed_restore_is_reported_with_the_stop_failure() {
+        let job = Job::new(Path::new("client.exe"), Path::new("fixture-home")).unwrap();
+        let end = windows_end_task_script(&job, false, Path::new(MACHINE));
+        let catch = end.find("$message = $_.Exception.Message").unwrap();
+        let restore_error = end.find("could not be turned on again").unwrap();
+        assert!(catch < restore_error, "{end}");
+        assert!(end.contains("the stop of the SYSTEM job could not be confirmed: "));
+        assert!(end.contains("+ $_.Exception.Message)"), "{end}");
+        // The restore error is no longer swallowed by an empty catch.
+        assert!(!end.contains("$restore.Enabled = $true } catch {}"));
+        assert!(end.find("throw $message").unwrap() > restore_error);
+    }
+
+    /// The restore enables only the task that it has just loaded, when that task is still this
+    /// machine's SYSTEM job. Any other task is left disabled, and the error says why.
+    #[test]
+    fn the_restore_enables_only_a_task_that_is_still_ours() {
+        let job = Job::new(Path::new("client.exe"), Path::new("fixture-home")).unwrap();
+        let end = windows_end_task_script(&job, false, Path::new(MACHINE));
+        let load = end.find("$restore = $folder.GetTask(").unwrap();
+        let owner = end
+            .find("if (-not ((IsSystemTask $restore) -and (IsOurs $restore $machine)))")
+            .unwrap();
+        let enable = end.find("$restore.Enabled = $true").unwrap();
+        assert!(load < owner && owner < enable, "{end}");
+        assert!(end.contains("the task is no longer owned by this machine client"));
     }
 
     /// The scheduler can start a tick just before the disable. That tick prepares its state folder
@@ -11119,6 +11167,10 @@ Write-Output 'refused'
         fn resume_task(&self) {
             self.note("resume");
         }
+
+        fn task_label(&self) -> String {
+            "fixture-task".to_owned()
+        }
     }
 
     /// The state folder is looked up only after the task end is confirmed: a tick that is still
@@ -11162,6 +11214,7 @@ Write-Output 'refused'
             let error = run_system_removal(&steps).unwrap_err();
             assert_eq!(steps.calls().contains(&"resume"), resumed, "{was_enabled}");
             assert!(format!("{error:#}").contains("SYSTEM cleanup incomplete"));
+            assert!(format!("{error:#}").contains("task fixture-task: denied"));
         }
     }
 
