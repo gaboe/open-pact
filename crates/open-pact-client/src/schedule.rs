@@ -1947,33 +1947,60 @@ if ($null -ne $task) {{
     )
 }
 
+/// Seconds that the end of the SYSTEM tick may take before the removal fails.
+const SYSTEM_STOP_WAIT_SECS: u64 = 15;
+
 fn windows_end_task_script(job: &Job, enabled: bool, machine: &Path) -> String {
     let query = windows_task_query_script(job);
-    let (note, stop) = if enabled {
-        (String::new(), String::new())
+    let body = if enabled {
+        "    try { $task.Enabled = $true } catch {}".to_owned()
     } else {
         // A tick that the scheduler started before the disable runs on for a moment: it prepares
-        // its state folder before it takes the lock. The script returns only when no instance is
-        // left, so the removal that follows reads the state of a task that no longer writes.
-        (
-            "\n    Write-Output $(if ($task.Enabled) { 'enabled' } else { 'disabled' })".to_owned(),
-            format!(
-                "\n    try {{ $task.Stop(0) }} catch {{}}\
-                 \n    $deadline = (Get-Date).AddSeconds(15)\
-                 \n    do {{\
-                 \n        try {{ $task = $folder.GetTask({id}) }} catch {{ break }}\
-                 \n        if ([int]$task.GetInstances(0).Count -eq 0 -and [int]$task.State -ne 4) {{ break }}\
-                 \n        Start-Sleep -Milliseconds 250\
-                 \n    }} while ((Get-Date) -lt $deadline)",
-                id = powershell_literal(&job.id)
-            ),
+        // its state folder before it takes the lock. The script returns only when the task is off
+        // and no instance is left, so the removal that follows reads the state of a task that no
+        // longer writes. Each step is confirmed by reading the task again, and a step that cannot be
+        // confirmed ends the script with an error after it enabled the task again, when the task
+        // was enabled before. Only a task that is gone ends the wait without an instance check.
+        // The original state is printed last, so no error can come after it.
+        format!(
+            r#"    $wasEnabled = [bool]$task.Enabled
+    try {{
+        try {{ $task.Enabled = $false }} catch {{ throw ('open-pact could not turn the SYSTEM job off, so it did not remove it: {name}. ' + $_.Exception.Message) }}
+        $task = $folder.GetTask({id})
+        if ($task.Enabled) {{ throw 'the SYSTEM job is still turned on, so open-pact did not remove it: {name}' }}
+        try {{ $task.Stop(0) }} catch {{}}
+        $watch = [Diagnostics.Stopwatch]::StartNew()
+        $gone = $false
+        $running = 0
+        do {{
+            try {{ $task = $folder.GetTask({id}) }} catch {{
+                $failure = $_.Exception
+                while ($null -ne $failure.InnerException) {{ $failure = $failure.InnerException }}
+                if (($failure.HResult -band 0xffff) -ne 2) {{ throw }}
+                $gone = $true
+                break
+            }}
+            $running = [int]$task.GetInstances(0).Count
+            if ($running -eq 0 -and [int]$task.State -ne 4) {{ break }}
+            Start-Sleep -Milliseconds 250
+        }} while ($watch.Elapsed.TotalSeconds -lt {secs})
+        if (-not $gone -and ($running -ne 0 -or [int]$task.State -eq 4)) {{ throw 'the SYSTEM job still runs, so open-pact did not remove it: {name}' }}
+    }} catch {{
+        $message = $_.Exception.Message
+        if ($wasEnabled) {{ try {{ $restore = $folder.GetTask({id}); $restore.Enabled = $true }} catch {{}} }}
+        throw $message
+    }}
+    Write-Output $(if ($wasEnabled) {{ 'enabled' }} else {{ 'disabled' }})"#,
+            id = powershell_literal(&job.id),
+            name = job.id,
+            secs = SYSTEM_STOP_WAIT_SECS,
         )
     };
     format!(
         r#"{query}
 $machine = {machine}
-if ($null -ne $task -and (IsSystemTask $task) -and (IsOurs $task $machine)) {{{note}
-    try {{ $task.Enabled = ${enabled} }} catch {{}}{stop}
+if ($null -ne $task -and (IsSystemTask $task) -and (IsOurs $task $machine)) {{
+{body}
 }}
 "#,
         machine = powershell_literal(&machine.to_string_lossy())
@@ -1981,13 +2008,14 @@ if ($null -ne $task -and (IsSystemTask $task) -and (IsOurs $task $machine)) {{{n
 }
 
 /// Disables the SYSTEM task, so the scheduler starts no new tick, then ends a running tick so it
-/// releases the state lock and the binary. A task that is not running, or cannot be changed, is
-/// not an error: the lock wait decides. A task that is not the machine client's own is left alone,
-/// checked in the same call. Returns whether the task was enabled before, so a failed removal does
-/// not enable a task that the owner had disabled.
-fn windows_end_task(job: &Job, machine: &Path) -> bool {
-    windows_powershell_write(&windows_end_task_script(job, false, machine))
-        .map_or(true, |output| output.trim() != "disabled")
+/// releases the state lock and the binary. The call fails, with the task enabled again when it was
+/// enabled before, when the task stays on, still has an instance after the wait, or cannot be read.
+/// A task that is not the machine client's own is left alone, checked in the same call. Returns
+/// whether the task was enabled before, so a failed removal later does not enable a task that the
+/// owner had disabled. A task that does not exist gives false: there is nothing to enable again.
+fn windows_end_task(job: &Job, machine: &Path) -> Result<bool> {
+    let output = windows_powershell_write(&windows_end_task_script(job, false, machine))?;
+    Ok(output.lines().any(|line| line.trim() == "enabled"))
 }
 
 /// Undoes `windows_end_task` when the removal did not finish and the task still exists.
@@ -2115,27 +2143,79 @@ fn finish_system_removal(
     end_after_held_interrupt(interrupted, result)
 }
 
+/// The steps of a SYSTEM removal, so a test can run its order without a Windows machine.
+trait SystemRemovalSteps {
+    /// What holds the state folder lock until the removal ends.
+    type Lock;
+    /// Ends the task for sure. Whether it was enabled before; an error when the end is not confirmed.
+    fn end_task(&self) -> Result<bool>;
+    fn existing_state(&self) -> Result<Option<PathBuf>>;
+    fn lock_state(&self, state: &Path) -> Result<Self::Lock>;
+    fn remove_task(&self) -> Result<()>;
+    fn remove_state(&self, state: &Path) -> std::io::Result<()>;
+    fn resume_task(&self);
+}
+
+struct WindowsSystemRemoval<'a> {
+    job: &'a Job,
+    home: &'a Path,
+    machine: &'a Path,
+}
+
+impl SystemRemovalSteps for WindowsSystemRemoval<'_> {
+    type Lock = Option<ScheduleLock>;
+
+    fn end_task(&self) -> Result<bool> {
+        windows_end_task(self.job, self.machine)
+    }
+
+    fn existing_state(&self) -> Result<Option<PathBuf>> {
+        windows_existing_system_state(self.home)
+    }
+
+    fn lock_state(&self, state: &Path) -> Result<Self::Lock> {
+        retry_while_state_in_use(SYSTEM_WAIT, SYSTEM_WAIT_STEP, std::thread::sleep, || {
+            lock_system_state(&Home(state.to_path_buf()))
+        })
+        .map(Some)
+    }
+
+    fn remove_task(&self) -> Result<()> {
+        windows_uninstall(self.job, true, self.machine)
+    }
+
+    fn remove_state(&self, state: &Path) -> std::io::Result<()> {
+        remove_system_state_directory(state)
+    }
+
+    fn resume_task(&self) {
+        windows_resume_task(self.job, self.machine);
+    }
+}
+
 fn windows_system_uninstall_held(job: &Job, home: &Path, machine: &Path) -> Result<()> {
-    let was_enabled = windows_end_task(job, machine);
+    run_system_removal(&WindowsSystemRemoval { job, home, machine })
+}
+
+fn run_system_removal<S: SystemRemovalSteps>(steps: &S) -> Result<()> {
     println!(
-        "Waiting up to {} s for the running SYSTEM tick to end. Ctrl-C waits until the task state is restored.",
+        "Waiting up to {SYSTEM_STOP_WAIT_SECS} s for the running SYSTEM tick to end, then up to {} s for its state. Ctrl-C waits until the task state is restored.",
         SYSTEM_WAIT.as_secs()
     );
+    // The task end is confirmed first: an end that is not confirmed fails the removal here, and the
+    // end step has already enabled the task again when it was enabled before.
+    let was_enabled = steps
+        .end_task()
+        .context("SYSTEM uninstall stopped before task or binary cleanup")?;
     // The state folder is looked up only now: a tick that the scheduler started before the disable
     // can still have made it, and a folder that was not there before the task ended is a folder
     // that the removal would leave behind.
-    let (state, _state_lock) = match windows_existing_system_state(home)
+    let (state, _state_lock) = match steps
+        .existing_state()
         .and_then(|state| {
             let lock = state
                 .as_ref()
-                .map(|path| {
-                    retry_while_state_in_use(
-                        SYSTEM_WAIT,
-                        SYSTEM_WAIT_STEP,
-                        std::thread::sleep,
-                        || lock_system_state(&Home(path.clone())),
-                    )
-                })
+                .map(|path| steps.lock_state(path))
                 .transpose()?;
             Ok((state, lock))
         })
@@ -2144,17 +2224,17 @@ fn windows_system_uninstall_held(job: &Job, home: &Path, machine: &Path) -> Resu
         Ok(found) => found,
         Err(error) => {
             if was_enabled {
-                windows_resume_task(job, machine);
+                steps.resume_task();
             }
             return Err(error);
         }
     };
     let mut failures = Vec::new();
-    if let Err(error) = windows_uninstall(job, true, machine) {
-        failures.push(format!("task {}: {error:#}", job.id));
+    if let Err(error) = steps.remove_task() {
+        failures.push(format!("task: {error:#}"));
     }
     if let Some(state) = state
-        && let Err(error) = remove_system_state_directory(&state)
+        && let Err(error) = steps.remove_state(&state)
     {
         failures.push(format!(
             "SYSTEM job state remains at {}: {error}",
@@ -2163,7 +2243,7 @@ fn windows_system_uninstall_held(job: &Job, home: &Path, machine: &Path) -> Resu
     }
     if !failures.is_empty() {
         if was_enabled {
-            windows_resume_task(job, machine);
+            steps.resume_task();
         }
         bail!("SYSTEM cleanup incomplete:\n{}", failures.join("\n"));
     }
@@ -10910,8 +10990,45 @@ Write-Output 'refused'
         assert!(end.contains("IsSystemTask $task"));
         assert!(end.find("$task.Enabled = $false").unwrap() < end.find("$task.Stop(0)").unwrap());
         assert!(!windows_end_task_script(&job, true, machine).contains("$task.Stop"));
-        assert!(end.find("'disabled'").unwrap() < end.find("$task.Enabled = $false").unwrap());
+        // The original state is printed only after the end of the task is confirmed.
+        assert!(end.find("'disabled'").unwrap() > end.find("still runs").unwrap());
         assert!(!windows_end_task_script(&job, true, machine).contains("'disabled'"));
+    }
+
+    /// An end that is not confirmed fails the removal. Each case of the review: an instance or a
+    /// running state after the wait, a failed read that is not "not found", and an enable flag that
+    /// did not stick. The task is enabled again only when it was enabled before.
+    #[test]
+    fn the_system_task_end_fails_unless_it_is_confirmed() {
+        let job = Job::new(Path::new("client.exe"), Path::new("fixture-home")).unwrap();
+        let end = windows_end_task_script(&job, false, Path::new(MACHINE));
+        // The flag is read again after it is set, and a flag that stays on is an error.
+        let set = end.find("$task.Enabled = $false").unwrap();
+        let confirm = end.find("the SYSTEM job is still turned on").unwrap();
+        assert!(
+            set < confirm && confirm < end.find("$task.Stop(0)").unwrap(),
+            "{end}"
+        );
+        assert!(end.contains("open-pact could not turn the SYSTEM job off"));
+        // The wait ends the removal with an error when an instance or the running state is left.
+        let wait = end.find("Start-Sleep").unwrap();
+        let still_runs = end.find("the SYSTEM job still runs").unwrap();
+        assert!(wait < still_runs, "{end}");
+        assert!(end.contains("$running -ne 0 -or [int]$task.State -eq 4"));
+        // Only "not found" (HRESULT 2) ends the wait quietly; every other read error is rethrown.
+        assert!(end.contains("($failure.HResult -band 0xffff) -ne 2) { throw }"));
+        assert!(!end.contains("catch { break }"));
+        // The wait uses a monotonic stopwatch, not the wall clock.
+        assert!(end.contains("[Diagnostics.Stopwatch]::StartNew()"));
+        assert!(end.contains("$watch.Elapsed.TotalSeconds -lt 15"));
+        assert!(!end.contains("Get-Date"));
+        // An error enables the task again, only when it was enabled before, then fails the call.
+        let restore = end.find("if ($wasEnabled) { try {").unwrap();
+        let rethrow = end.find("throw $message").unwrap();
+        assert!(still_runs < restore && restore < rethrow, "{end}");
+        // Nothing can fail after the original state is printed.
+        assert!(end.find("Write-Output").unwrap() > rethrow);
+        assert!(end.trim_end().ends_with("}"));
     }
 
     /// The scheduler can start a tick just before the disable. That tick prepares its state folder
@@ -10922,13 +11039,130 @@ Write-Output 'refused'
         let machine = Path::new(MACHINE);
         let end = windows_end_task_script(&job, false, machine);
         let stop = end.find("$task.Stop(0)").unwrap();
-        let wait = end.find("GetInstances(0).Count -eq 0").unwrap();
+        let wait = end.find("GetInstances(0).Count").unwrap();
         let sleep = end.find("Start-Sleep -Milliseconds 250").unwrap();
         assert!(stop < wait && wait < sleep, "{end}");
         assert!(end.contains("[int]$task.State -ne 4"));
         // Only a task that is ours is waited for, and a resume does not wait.
         assert!(end.find("IsOurs $task $machine").unwrap() < wait);
         assert!(!windows_end_task_script(&job, true, machine).contains("GetInstances"));
+    }
+
+    /// Records the steps of a SYSTEM removal in the order that they run.
+    struct RecordedRemoval {
+        calls: std::cell::RefCell<Vec<&'static str>>,
+        was_enabled: bool,
+        end: Option<&'static str>,
+        state: Option<PathBuf>,
+        lock: Option<&'static str>,
+        remove_task: Option<&'static str>,
+    }
+
+    impl RecordedRemoval {
+        fn new() -> Self {
+            Self {
+                calls: Default::default(),
+                was_enabled: true,
+                end: None,
+                state: Some(PathBuf::from("state")),
+                lock: None,
+                remove_task: None,
+            }
+        }
+
+        fn note(&self, call: &'static str) {
+            self.calls.borrow_mut().push(call);
+        }
+
+        fn calls(&self) -> Vec<&'static str> {
+            self.calls.borrow().clone()
+        }
+    }
+
+    impl SystemRemovalSteps for RecordedRemoval {
+        type Lock = ();
+
+        fn end_task(&self) -> Result<bool> {
+            self.note("end");
+            match self.end {
+                Some(message) => bail!("{message}"),
+                None => Ok(self.was_enabled),
+            }
+        }
+
+        fn existing_state(&self) -> Result<Option<PathBuf>> {
+            self.note("lookup");
+            Ok(self.state.clone())
+        }
+
+        fn lock_state(&self, _state: &Path) -> Result<()> {
+            self.note("lock");
+            match self.lock {
+                Some(message) => bail!("{message}"),
+                None => Ok(()),
+            }
+        }
+
+        fn remove_task(&self) -> Result<()> {
+            self.note("remove task");
+            match self.remove_task {
+                Some(message) => bail!("{message}"),
+                None => Ok(()),
+            }
+        }
+
+        fn remove_state(&self, _state: &Path) -> std::io::Result<()> {
+            self.note("remove state");
+            Ok(())
+        }
+
+        fn resume_task(&self) {
+            self.note("resume");
+        }
+    }
+
+    /// The state folder is looked up only after the task end is confirmed: a tick that is still
+    /// running can create the folder after an earlier lookup.
+    #[test]
+    fn the_system_removal_looks_up_the_state_only_after_the_task_ended() {
+        let steps = RecordedRemoval::new();
+        run_system_removal(&steps).unwrap();
+        assert_eq!(
+            steps.calls(),
+            ["end", "lookup", "lock", "remove task", "remove state"]
+        );
+    }
+
+    /// An end that is not confirmed fails the removal before any lookup, lock or removal. The end
+    /// step enabled the task again, so the removal does not resume it a second time.
+    #[test]
+    fn an_unconfirmed_task_end_stops_the_system_removal_at_once() {
+        let mut steps = RecordedRemoval::new();
+        steps.end = Some("the SYSTEM job still runs");
+        let error = run_system_removal(&steps).unwrap_err();
+        assert_eq!(steps.calls(), ["end"]);
+        assert!(format!("{error:#}").contains("the SYSTEM job still runs"));
+        assert!(format!("{error:#}").contains("stopped before task or binary cleanup"));
+    }
+
+    /// A task that the owner had disabled stays disabled when the removal fails later.
+    #[test]
+    fn a_failed_system_removal_resumes_only_a_task_that_was_enabled() {
+        for (was_enabled, resumed) in [(true, true), (false, false)] {
+            let mut steps = RecordedRemoval::new();
+            steps.was_enabled = was_enabled;
+            steps.lock = Some("another schedule command is running");
+            run_system_removal(&steps).unwrap_err();
+            assert_eq!(steps.calls().contains(&"resume"), resumed, "{was_enabled}");
+            assert!(!steps.calls().contains(&"remove task"));
+
+            let mut steps = RecordedRemoval::new();
+            steps.was_enabled = was_enabled;
+            steps.remove_task = Some("denied");
+            let error = run_system_removal(&steps).unwrap_err();
+            assert_eq!(steps.calls().contains(&"resume"), resumed, "{was_enabled}");
+            assert!(format!("{error:#}").contains("SYSTEM cleanup incomplete"));
+        }
     }
 
     #[test]
