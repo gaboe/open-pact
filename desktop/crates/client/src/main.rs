@@ -1202,6 +1202,11 @@ impl AppView {
             refuse_outside_temp(&self.installed);
             refuse_outside_temp(&self.bundled);
         }
+        // A test answers the window with `on_reply`. A real call would finish on a runtime
+        // thread, and its reply would wake the GPUI test scheduler from there.
+        if cfg!(test) {
+            return Reply::never();
+        }
         let words = self.lang.words();
         let engine = self.engine.with_words(words);
         let progress: Progress = Arc::new(move |step| {
