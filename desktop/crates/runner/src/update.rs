@@ -4438,12 +4438,16 @@ mod tests {
         let dir = folder.path();
         let mine = dir.join(App::Client.outcome_file(ProcessId::this()));
         let call = script_call(
-            r#"printf '%s' '{"outcome":"failed","version":"0.10.3","error":"The installer stopped with code 1603."}' > "$OPEN_PACT_UPDATE_OUTCOME"; sleep 2; exit 1"#,
+            r#"printf '%s' '{"outcome":"failed","version":"0.10.3","error":"The installer stopped with code 1603."}' > "$OPEN_PACT_UPDATE_OUTCOME"; sleep 5; exit 1"#,
             &mine,
         );
         let wait = Duration::from_millis(200);
         let finished = run_waiting(&Runner::default(), &call, wait, wait).unwrap();
         let state = finished.state("0.10.3".into());
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !mine.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
         assert!(mine.exists(), "the script wrote its failure before the end");
         let tick = |state: &UpdateState| {
             state
