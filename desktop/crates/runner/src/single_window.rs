@@ -94,12 +94,12 @@ impl ExeIdentity {
         }
     }
 
-    /// Whether both names are written in full and are the same exe. The link handoff needs proof of
+    /// Whether both names are written in full and are the same exe, compared literally. The link handoff needs proof of
     /// the same file: a name the system could not write in full is no proof.
     #[cfg_attr(not(any(windows, test)), allow(dead_code))]
     fn is_exactly(&self, other: &ExeIdentity) -> bool {
         match (&self.canonical, &other.canonical) {
-            (Some(a), Some(b)) => a == b,
+            (Some(a), Some(b)) => a.as_os_str() == b.as_os_str(),
             _ => false,
         }
     }
