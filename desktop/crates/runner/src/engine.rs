@@ -135,17 +135,6 @@ impl OperationLog {
 /// runtime dropped, such as one in flight when the app quits, is an error.
 pub struct Reply<T>(oneshot::Receiver<Result<T, String>>, &'static str);
 
-impl<T> Reply<T> {
-    /// A reply that never arrives, for a test that answers the window itself and must not let a
-    /// runtime thread wake the GPUI test scheduler. Nothing runs: the sender stays alive, so the
-    /// reply is not an error either.
-    pub fn never() -> Self {
-        let (sender, receiver) = oneshot::channel();
-        std::mem::forget(sender);
-        Reply(receiver, "")
-    }
-}
-
 impl<T> Future for Reply<T> {
     type Output = Result<T, String>;
 

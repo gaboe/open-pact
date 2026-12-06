@@ -1197,16 +1197,6 @@ impl AppView {
         steps: Arc<Mutex<Vec<JoinStep>>>,
         open_step: Arc<Mutex<Option<OpenStep>>>,
     ) -> Reply<Outcome> {
-        #[cfg(test)]
-        {
-            refuse_outside_temp(&self.installed);
-            refuse_outside_temp(&self.bundled);
-        }
-        // A test answers the window with `on_reply`. A real call would finish on a runtime
-        // thread, and its reply would wake the GPUI test scheduler from there.
-        if cfg!(test) {
-            return Reply::never();
-        }
         let words = self.lang.words();
         let engine = self.engine.with_words(words);
         let progress: Progress = Arc::new(move |step| {
@@ -1641,6 +1631,16 @@ impl AppView {
         *self.open_step.lock().unwrap_or_else(|e| e.into_inner()) = None;
         if matches!(operation, Operation::Join(..)) {
             self.screen = Screen::Joining(Vec::new());
+        }
+        #[cfg(test)]
+        {
+            refuse_outside_temp(&self.installed);
+            refuse_outside_temp(&self.bundled);
+        }
+        // A test answers the window with `on_reply`: no call starts and no task waits on a runtime
+        // thread, which could wake the GPUI test scheduler from there.
+        if cfg!(test) {
+            return true;
         }
         let progress = Arc::new(Mutex::new(Vec::<JoinStep>::new()));
         let incoming = progress.clone();
