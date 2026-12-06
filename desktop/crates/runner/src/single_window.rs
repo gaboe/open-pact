@@ -90,6 +90,13 @@ impl ExeIdentity {
             self.text.eq_ignore_ascii_case(&other.text)
         }
     }
+
+    /// Whether both names are written in full and are the same exe. The link handoff needs proof of
+    /// the same file: a name the system could not write in full is no proof.
+    #[cfg_attr(not(any(windows, test)), allow(dead_code))]
+    fn is_exactly(&self, other: &ExeIdentity) -> bool {
+        self.exact && other.exact && self.text == other.text
+    }
 }
 
 /// A short name of the install that `exe` belongs to: the hash (FNV-1a, 64 bit) of its path.
@@ -878,7 +885,7 @@ mod windows {
         let mut pid = 0u32;
         // SAFETY: `pid` is written once; the handle is only passed back to Windows.
         unsafe { GetWindowThreadProcessId(window, &mut pid) };
-        pid != 0 && image_identity(pid).is_some_and(|image| image.matches(identity))
+        pid != 0 && image_identity(pid).is_some_and(|image| image.is_exactly(identity))
     }
 
     /// The hidden window of class `class` of this desktop that a process of the exe `identity`
@@ -1087,6 +1094,31 @@ mod tests {
         let raw = identity_of(r"C:\Apps\PACT\open-pact.exe", false);
         assert!(full.matches(&raw) && raw.matches(&full));
         assert!(!full.matches(&identity_of(r"c:\apps\other\open-pact.exe", false)));
+    }
+
+    #[test]
+    fn two_exact_identities_with_equal_text_are_exactly_the_same() {
+        let a = identity_of(r"c:\apps\pact\open-pact.exe", true);
+        let b = identity_of(r"c:\apps\pact\open-pact.exe", true);
+        assert!(a.is_exactly(&b));
+    }
+
+    /// A raw path that matches only without regard to case is no proof of the link's install.
+    #[test]
+    fn an_exact_and_a_raw_identity_that_differ_only_by_case_are_not_exactly_the_same() {
+        let full = identity_of(r"c:\apps\Pact\open-pact.exe", true);
+        let raw = identity_of(r"C:\Apps\PACT\open-pact.exe", false);
+        assert!(full.matches(&raw));
+        assert!(!full.is_exactly(&raw));
+        assert!(!raw.is_exactly(&full));
+    }
+
+    #[test]
+    fn two_raw_identities_with_equal_text_are_not_exactly_the_same() {
+        let a = identity_of(r"c:\apps\pact\open-pact.exe", false);
+        let b = identity_of(r"c:\apps\pact\open-pact.exe", false);
+        assert!(a.matches(&b));
+        assert!(!a.is_exactly(&b));
     }
 
     #[test]
