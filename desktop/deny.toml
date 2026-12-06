@@ -11,7 +11,13 @@ wildcards = "deny"
 allow-wildcard-paths = true
 highlight = "all"
 allow = []
-deny = []
+# ring has no post-quantum key exchange, and rustls deprecates its ring provider. Use aws-lc-rs.
+# One exception: gpui-kit-assets pulls gpui-pre-reqwest 0.12, which enables the ring features of
+# rustls and rustls-webpki. We cannot change that crate. The open-pact crates use reqwest 0.13
+# with aws-lc-rs, and no open-pact code calls ring. Remove the wrappers when gpui drops ring.
+deny = [
+    { name = "ring", wrappers = ["rustls", "rustls-webpki"], reason = "no post-quantum support; kept only through gpui-pre-reqwest" },
+]
 skip = []
 skip-tree = []
 

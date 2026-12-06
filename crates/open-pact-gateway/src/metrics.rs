@@ -719,7 +719,10 @@ impl Settings {
     }
 }
 
-fn tls_config(cert: &PathBuf, key: &PathBuf) -> anyhow::Result<Arc<rustls::ServerConfig>> {
+pub(crate) fn tls_config(
+    cert: &PathBuf,
+    key: &PathBuf,
+) -> anyhow::Result<Arc<rustls::ServerConfig>> {
     use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
     let certs = CertificateDer::pem_file_iter(cert)
         .with_context(|| format!("read METRICS_TLS_CERT {}", cert.display()))?
@@ -733,7 +736,7 @@ fn tls_config(cert: &PathBuf, key: &PathBuf) -> anyhow::Result<Arc<rustls::Serve
     let key = PrivateKeyDer::from_pem_file(key)
         .with_context(|| format!("read METRICS_TLS_KEY {}", key.display()))?;
     let mut config = rustls::ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
+        rustls::crypto::aws_lc_rs::default_provider(),
     ))
     .with_safe_default_protocol_versions()?
     .with_no_client_auth()

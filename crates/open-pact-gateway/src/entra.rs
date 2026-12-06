@@ -3,14 +3,15 @@
 //! invitation that IT creates with `invite`, and shows a page that opens the desktop client.
 //! Both routes answer 404 unless the three `ENTRA_*` settings are present.
 //!
-//! The ID token is verified here, on ring, with no JWT or OIDC crate: Entra signs ID tokens with
-//! RS256 only, and the crates that would do it need the rsa crate (RUSTSEC-2023-0071) or a C build.
+//! The ID token is verified here, on aws-lc-rs, with no JWT or OIDC crate: Entra signs ID tokens with
+//! RS256 only, and the crates that would do it need the rsa crate (RUSTSEC-2023-0071).
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use aws_lc_rs::signature::{RSA_PKCS1_2048_8192_SHA256, RsaPublicKeyComponents};
 use axum::Extension;
 use axum::extract::rejection::QueryRejection;
 use axum::extract::{ConnectInfo, Query};
@@ -19,7 +20,6 @@ use axum::response::{Html, IntoResponse, Response};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use open_pact_core::{Invitation, PublicKey};
-use ring::signature::{RSA_PKCS1_2048_8192_SHA256, RsaPublicKeyComponents};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use sqlx::PgPool;

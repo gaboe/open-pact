@@ -261,11 +261,12 @@ impl Sink {
         if roots.is_empty() {
             bail!("SIEM CA file contains no certificates");
         }
-        let config =
-            ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-                .with_safe_default_protocol_versions()?
-                .with_root_certificates(roots)
-                .with_no_client_auth();
+        let config = ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
         Ok(Self::Tls {
             host,
             port,
@@ -1041,16 +1042,17 @@ mod tests {
     fn server() -> (String, String, std::thread::JoinHandle<Vec<u8>>) {
         let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
         let ca = cert.cert.pem();
-        let config =
-            ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-                .with_safe_default_protocol_versions()
-                .unwrap()
-                .with_no_client_auth()
-                .with_single_cert(
-                    vec![cert.cert.der().clone()],
-                    PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der()).into(),
-                )
-                .unwrap();
+        let config = ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![cert.cert.der().clone()],
+            PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der()).into(),
+        )
+        .unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("tls://localhost:{}", listener.local_addr().unwrap().port());
         let task = std::thread::spawn(move || {
@@ -1076,6 +1078,64 @@ mod tests {
         sink.deliver(event).unwrap();
         assert_eq!(task.join().unwrap(), frame(event));
         std::fs::remove_file(path).unwrap();
+    }
+
+    /// Both TLS configs of the gateway (the SIEM client and the metrics server) must offer the
+    /// hybrid X25519MLKEM768 key exchange first, and a real handshake between them must use it.
+    #[test]
+    fn gateway_tls_configs_negotiate_x25519_mlkem768() {
+        use rustls::{ClientConnection, NamedGroup};
+
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let (ca, cert_path, key_path) = (temporary(), temporary(), temporary());
+        std::fs::write(&ca, cert.cert.pem()).unwrap();
+        std::fs::write(&cert_path, cert.cert.pem()).unwrap();
+        std::fs::write(&key_path, cert.signing_key.serialize_pem()).unwrap();
+
+        let Sink::Tls { config, name, .. } =
+            Sink::tls("tls://localhost:6514", ca.to_str().unwrap()).unwrap()
+        else {
+            panic!("a tls:// URL makes a TLS sink");
+        };
+        let server_config = crate::metrics::tls_config(&cert_path, &key_path).unwrap();
+        for provider in [config.crypto_provider(), server_config.crypto_provider()] {
+            assert_eq!(provider.kx_groups[0].name(), NamedGroup::X25519MLKEM768);
+        }
+
+        let mut client = ClientConnection::new(config, name).unwrap();
+        let mut server = ServerConnection::new(server_config).unwrap();
+        for _ in 0..10 {
+            let mut flight = Vec::new();
+            while client.wants_write() {
+                client.write_tls(&mut flight).unwrap();
+            }
+            let mut flight = flight.as_slice();
+            while !flight.is_empty() {
+                server.read_tls(&mut flight).unwrap();
+            }
+            server.process_new_packets().unwrap();
+            let mut flight = Vec::new();
+            while server.wants_write() {
+                server.write_tls(&mut flight).unwrap();
+            }
+            let mut flight = flight.as_slice();
+            while !flight.is_empty() {
+                client.read_tls(&mut flight).unwrap();
+            }
+            client.process_new_packets().unwrap();
+            if !client.is_handshaking() && !server.is_handshaking() {
+                break;
+            }
+        }
+        for group in [
+            client.negotiated_key_exchange_group(),
+            server.negotiated_key_exchange_group(),
+        ] {
+            assert_eq!(group.unwrap().name(), NamedGroup::X25519MLKEM768);
+        }
+        for path in [ca, cert_path, key_path] {
+            std::fs::remove_file(path).unwrap();
+        }
     }
 
     #[test]

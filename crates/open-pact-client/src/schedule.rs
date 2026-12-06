@@ -10525,7 +10525,7 @@ Write-Output 'refused'
             .signed_by(&leaf_key, &rcgen::Issuer::from_params(&ca_params, &ca_key))
             .unwrap();
         let config = rustls::ServerConfig::builder_with_provider(std::sync::Arc::new(
-            rustls::crypto::ring::default_provider(),
+            rustls::crypto::aws_lc_rs::default_provider(),
         ))
         .with_safe_default_protocol_versions()
         .unwrap()
@@ -10589,6 +10589,27 @@ Write-Output 'refused'
             .await,
             "the production probe does not trust the fictional CA"
         );
+    }
+
+    /// The reqwest client must offer the hybrid X25519MLKEM768 key exchange, and a server that
+    /// supports it must end up using it. The server thread reports the group it negotiated.
+    #[tokio::test]
+    async fn reqwest_client_negotiates_x25519_mlkem768() {
+        let (root, config) = tls_identity("pq.example.org");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut tcp, _) = listener.accept().unwrap();
+            tcp.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            let mut conn = rustls::ServerConnection::new(config).unwrap();
+            while conn.is_handshaking() {
+                conn.complete_io(&mut tcp).unwrap();
+            }
+            conn.negotiated_key_exchange_group().unwrap().name()
+        });
+        // The server closes after the handshake, so the request itself may fail.
+        let _ = named_up(address, "pq.example.org", vec![root]).await;
+        assert_eq!(server.join().unwrap(), rustls::NamedGroup::X25519MLKEM768);
     }
 
     #[tokio::test]

@@ -2,7 +2,7 @@
 
 Every direct dependency of `open-pact-client` and `open-pact-core` is listed here with the reason it stays. The server crates (`open-pact-gateway`, `open-pact-witness`) are not in the client graph: `cargo tree -p open-pact-client` shows no `sqlx`, `axum` or other server crate.
 
-Rule for a change: a new direct dependency needs a line in this file. A security-critical crate (`ring`, `rustls`, `rcgen`, `x509-parser`, `p256`, `ed25519-dalek`, `sha2`) is never replaced with hand-written code.
+Rule for a change: a new direct dependency needs a line in this file. A security-critical crate (`aws-lc-rs`, `rustls`, `rcgen`, `x509-parser`, `p256`, `ed25519-dalek`, `sha2`) is never replaced with hand-written code.
 
 ## open-pact-core
 
@@ -25,14 +25,16 @@ Rule for a change: a new direct dependency needs a line in this file. A security
 | `open-pact-core` | Manifest verification, evaluation and claim signing. |
 | `serde`, `serde_json`, `toml` | Local config, local log and the example manifest. |
 | `tokio` | Runtime, `process` (run OS probes), `signal` (Ctrl-C), `time`, `net` (loopback probe), `sync` (oneshot). `sync` is now listed explicitly instead of coming in through `reqwest`. |
-| `reqwest` | HTTPS client for the gateway. `rustls-tls` only, no default features, redirects off. |
+| `reqwest` | HTTPS client for the gateway. `rustls` (aws-lc-rs provider) only, no default features, redirects off. |
+| `rustls` | Not called from client code. Its `prefer-post-quantum` feature makes the hybrid X25519MLKEM768 key exchange first in the provider that `reqwest` uses, and Cargo unifies the feature. A test in `schedule.rs` checks the negotiated group. Features: `std`, `aws-lc-rs`, `prefer-post-quantum`, `tls12`. |
+| `aws-lc-rs` | ECDSA P-256 verification of release signatures (`release_verify`). Replaced `ring`, which has no post-quantum key exchange; `deny.toml` bans `ring`. |
 | `clap` | Command line. Features: `derive` plus defaults; colour and "did you mean" suggestions stay on for owners. |
 | `time` | Timestamps in claims and local log. Default features only. |
 | `anyhow` | Error context in the binary. |
 | `uuid` | Random temporary file names (`v4`). |
 | `base64`, `hex`, `sha2` | Encode and hash claim payloads, log entries and Linux package index files. |
-| `rcgen` | Builds the device certificate signing request. Features: `crypto`, `ring`, `pem`. The unused `x509-parser` feature is off. |
-| `x509-parser` | Reads and verifies the certificate the gateway returns (`verify` feature). |
+| `rcgen` | Builds the device certificate signing request. Features: `crypto`, `aws_lc_rs`, `pem`. The unused `x509-parser` feature is off. |
+| `x509-parser` | Reads and verifies the certificate the gateway returns (`verify-aws` feature, on aws-lc-rs). |
 | `libc` (unix) | `geteuid`, `setpriority`, `confstr` for the trusted `PATH`. |
 | `core-foundation`, `security-framework`, `security-framework-sys` (macOS) | Keychain device key and certificate access. |
 | `windows-sys` (Windows) | CNG key storage (device key), security descriptors and process token access. Only the three used feature groups. |
@@ -50,9 +52,7 @@ Dev-only (not in the release graph): `p256`, `ed25519-dalek`, `tempfile`.
 
 | Crate | Versions | Cause |
 | --- | --- | --- |
-| `base64` | 0.22, 0.23 | `reqwest` uses 0.22. Downgrading ours would trade a major version for one crate. |
-| `sha2`, `digest`, `block-buffer`, `cpufeatures`, `crypto-common`, `signature` | 0.10 and 0.11 lines | `ed25519-dalek` 2.2 is on the RustCrypto 0.10 line, `p256` 0.14 on the 0.11 line. |
-| `getrandom` | 0.2, 0.4 | `ring` on 0.2, `uuid` and the RustCrypto 0.11 line on 0.4. |
+| `untrusted` | 0.7, 0.9 | `aws-lc-rs` uses 0.7, `rustls-webpki` uses 0.9. |
 | `syn` | 2, 3 | Proc-macro crates only. Build time, not binary size. |
 
 ## Crates in the release graph per target
@@ -61,9 +61,9 @@ Command: `cargo tree -p open-pact-client -e normal --target <t> --prefix none | 
 
 | Target | Crates |
 | --- | --- |
-| x86_64-apple-darwin | 193 |
-| aarch64-apple-darwin | 192 |
-| x86_64-unknown-linux-musl | 189 |
-| x86_64-pc-windows-msvc | 190 |
+| x86_64-apple-darwin | 183 |
+| aarch64-apple-darwin | 182 |
+| x86_64-unknown-linux-musl | 181 |
+| x86_64-pc-windows-msvc | 181 |
 
-The audit did not change these counts. `url` stays in the graph through `reqwest`, and the client still uses `x509-parser` directly. The audit removes unused declarations and features, not crates from the shipped binary.
+The aws-lc-rs and reqwest 0.13 change lowered these counts. `url` stays in the graph through `reqwest`, and the client still uses `x509-parser` directly. The audit removes unused declarations and features, not crates from the shipped binary.

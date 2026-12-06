@@ -5,6 +5,9 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
+use aws_lc_rs::rand::SystemRandom;
+use aws_lc_rs::rsa::PublicKeyComponents;
+use aws_lc_rs::signature::{KeyPair, RSA_PKCS1_SHA256, RsaKeyPair};
 use axum::extract::{Form, Path, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
@@ -12,9 +15,6 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
-use ring::rand::SystemRandom;
-use ring::rsa::PublicKeyComponents;
-use ring::signature::{RSA_PKCS1_SHA256, RsaKeyPair};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
@@ -38,7 +38,7 @@ impl TestKey {
     }
 
     fn components(&self) -> PublicKeyComponents<Vec<u8>> {
-        PublicKeyComponents::<Vec<u8>>::from(self.pair.public())
+        PublicKeyComponents::<Vec<u8>>::from(self.pair.public_key())
     }
 
     pub fn keys(&self) -> HashMap<String, RsaKey> {
@@ -58,7 +58,7 @@ impl TestKey {
             B64.encode(header.to_string()),
             B64.encode(claims.to_string())
         );
-        let mut signature = vec![0; self.pair.public().modulus_len()];
+        let mut signature = vec![0; self.pair.public_key().modulus_len()];
         self.pair
             .sign(
                 &RSA_PKCS1_SHA256,
