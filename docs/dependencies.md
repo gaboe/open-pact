@@ -26,7 +26,7 @@ Rule for a change: a new direct dependency needs a line in this file. A security
 | `serde`, `serde_json`, `toml` | Local config, local log and the example manifest. |
 | `tokio` | Runtime, `process` (run OS probes), `signal` (Ctrl-C), `time`, `net` (loopback probe), `sync` (oneshot). `sync` is now listed explicitly instead of coming in through `reqwest`. |
 | `reqwest` | HTTPS client for the gateway. `rustls` (aws-lc-rs provider) only, no default features, redirects off. Every client is built with `use_preconfigured_tls` and the config of `tls_config` in `lib.rs`, so reqwest never loads the operating system CA store. |
-| `rustls` | Builds the `ClientConfig` of `tls_config`. Its `prefer-post-quantum` feature makes the hybrid X25519MLKEM768 key exchange first in the aws-lc-rs provider. Tests in `lib.rs` and `schedule.rs` check the first group and the negotiated group. Features: `std`, `aws-lc-rs`, `prefer-post-quantum`, `tls12`. |
+| `rustls` | Builds the `ClientConfig` of `tls_config`. Its `prefer-post-quantum` feature makes the hybrid X25519MLKEM768 key exchange first in the aws-lc-rs provider. Tests in `schedule.rs` check the first group and the negotiated group. Features: `std`, `aws-lc-rs`, `prefer-post-quantum`, `tls12`. |
 | `webpki-roots` | The Mozilla trust roots of every HTTPS client, the same roots that reqwest 0.12 shipped. The client does not trust the operating system store. |
 | `aws-lc-rs` | ECDSA P-256 verification of release signatures (`release_verify`). Replaced `ring`, which has no post-quantum key exchange; `deny.toml` bans `ring`. |
 | `clap` | Command line. Features: `derive` plus defaults; colour and "did you mean" suggestions stay on for owners. |
