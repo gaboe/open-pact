@@ -368,9 +368,39 @@ fn router(w: Arc<Witness>) -> Router {
         .with_state(w)
 }
 
+fn root_store() -> rustls::RootCertStore {
+    let mut roots = rustls::RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    roots
+}
+
+/// The TLS settings of the HTTPS client. reqwest 0.13 verifies certificates through the operating
+/// system by default, and the witness image is FROM scratch with no CA store, so that default
+/// fails when the client is built. This client trusts the Mozilla roots of the webpki-roots crate,
+/// the same trust as reqwest 0.12, and uses the aws-lc-rs provider, whose default group list starts
+/// with the hybrid X25519MLKEM768 key exchange.
+fn tls_config() -> rustls::ClientConfig {
+    let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .expect("the aws-lc-rs provider supports the default protocol versions")
+    .with_root_certificates(root_store())
+    .with_no_client_auth();
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    config
+}
+
+fn http_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .use_preconfigured_tls(tls_config())
+        .build()
+        .expect("a client with preconfigured TLS builds")
+}
+
 /// Demo only: trusts whatever key the URL serves first, then keeps it.
 async fn pin_log_key(w: Arc<Witness>, url: String) {
-    let http = reqwest::Client::new();
+    let http = http_client();
     loop {
         let fetched = async {
             let vkey = http
@@ -601,13 +631,23 @@ mod tests {
     }
 
     async fn post(url: &str, body: String) -> (u16, String) {
-        let resp = reqwest::Client::new()
+        let resp = http_client()
             .post(format!("{url}/add-checkpoint"))
             .body(body)
             .send()
             .await
             .unwrap();
         (resp.status().as_u16(), resp.text().await.unwrap())
+    }
+
+    #[test]
+    fn the_client_prefers_x25519_mlkem768_and_trusts_the_webpki_roots() {
+        assert_eq!(
+            tls_config().crypto_provider().kx_groups[0].name(),
+            rustls::NamedGroup::X25519MLKEM768
+        );
+        assert!(!root_store().is_empty());
+        http_client();
     }
 
     #[test]
@@ -633,7 +673,9 @@ mod tests {
     }
 
     async fn health(url: &str) -> u16 {
-        reqwest::get(format!("{url}/healthz"))
+        http_client()
+            .get(format!("{url}/healthz"))
+            .send()
             .await
             .unwrap()
             .status()

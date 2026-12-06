@@ -1085,8 +1085,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let client = reqwest::Client::builder()
-            .add_root_certificate(reqwest::Certificate::from_pem(pki.ca_pem.as_bytes()).unwrap())
+        let client = crate::tls::client_builder_trusting(&pki.ca_pem)
             .resolve(
                 "metrics.test",
                 SocketAddr::from(([127, 0, 0, 1], bound.port())),
@@ -1142,7 +1141,7 @@ mod tests {
             .unwrap();
         assert_eq!(lowercase.status(), 200);
 
-        let plain = reqwest::Client::builder()
+        let plain = crate::tls::client_builder()
             .timeout(Duration::from_secs(5))
             .build()
             .unwrap()
@@ -1195,8 +1194,7 @@ mod tests {
         .await
         .unwrap();
         let _stalled = tokio::net::TcpStream::connect(bound).await.unwrap();
-        let client = reqwest::Client::builder()
-            .add_root_certificate(reqwest::Certificate::from_pem(pki.ca_pem.as_bytes()).unwrap())
+        let client = crate::tls::client_builder_trusting(&pki.ca_pem)
             .resolve("metrics.test", bound)
             .timeout(Duration::from_secs(3))
             .build()
@@ -1234,7 +1232,7 @@ mod tests {
         for _ in 0..CONNECTIONS_AT_ONCE {
             stalled.push(tokio::net::TcpStream::connect(bound).await.unwrap());
         }
-        let client = reqwest::Client::builder()
+        let client = crate::tls::client_builder()
             .timeout(Duration::from_secs(20))
             .build()
             .unwrap();
@@ -1289,7 +1287,7 @@ mod tests {
         let bound = start(listener, recorded(), lazy_pool(), lazy_pool())
             .await
             .unwrap();
-        let client = reqwest::Client::new();
+        let client = crate::tls::client_builder().build().unwrap();
         let url = format!("http://{bound}/metrics");
         assert_eq!(client.get(&url).send().await.unwrap().status(), 401);
         assert_eq!(

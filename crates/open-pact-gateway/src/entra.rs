@@ -436,7 +436,7 @@ impl Entra {
             Duration::from_secs(join_window),
             100_000,
         );
-        let http = reqwest::Client::builder()
+        let http = crate::tls::client_builder()
             .timeout(Duration::from_secs(10))
             .redirect(reqwest::redirect::Policy::none())
             .build()?;

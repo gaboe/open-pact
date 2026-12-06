@@ -1264,6 +1264,42 @@ fn check_scheme(gateway: &str, insecure_dev: bool) -> Result<()> {
     }
 }
 
+/// The TLS settings of every HTTPS client of this crate. The provider is aws-lc-rs, whose default
+/// group list starts with the hybrid X25519MLKEM768 key exchange. The roots are the Mozilla set of
+/// the webpki-roots crate plus `extra_roots`, the same trust as reqwest 0.12. The operating system
+/// store plays no part: it is a different trust policy, and it can be empty.
+fn tls_config(
+    extra_roots: &[rustls::pki_types::CertificateDer<'static>],
+) -> Result<rustls::ClientConfig> {
+    let mut config = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()?
+    .with_root_certificates(root_store(extra_roots)?)
+    .with_no_client_auth();
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Ok(config)
+}
+
+fn root_store(
+    extra_roots: &[rustls::pki_types::CertificateDer<'static>],
+) -> Result<rustls::RootCertStore> {
+    let mut roots = rustls::RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    for root in extra_roots {
+        roots.add(root.clone())?;
+    }
+    Ok(roots)
+}
+
+/// A reqwest builder that uses [`tls_config`]. reqwest ignores roots added to a client with
+/// preconfigured TLS, so a root goes in `extra_roots`.
+pub(crate) fn client_builder(
+    extra_roots: &[rustls::pki_types::CertificateDer<'static>],
+) -> Result<reqwest::ClientBuilder> {
+    Ok(reqwest::Client::builder().use_preconfigured_tls(tls_config(extra_roots)?))
+}
+
 const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const HTTP_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -1274,7 +1310,7 @@ fn http_client() -> Result<reqwest::Client> {
 }
 
 fn http_client_with(connect: Duration, request: Duration) -> Result<reqwest::Client> {
-    Ok(reqwest::Client::builder()
+    Ok(client_builder(&[])?
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(connect)
         .timeout(request)
@@ -7781,7 +7817,7 @@ mod tests {
     #[tokio::test]
     async fn a_body_with_no_length_is_read_in_chunks_and_stops_at_the_limit() {
         let (url, _) = chunked_body(None).await;
-        let response = reqwest::get(&url).await.unwrap();
+        let response = http_client().unwrap().get(&url).send().await.unwrap();
 
         // A reader that buffers the whole body never returns from a body that has no end.
         let error = tokio::time::timeout(Duration::from_secs(20), read_limited(response, 1 << 20))
@@ -7795,7 +7831,7 @@ mod tests {
     #[tokio::test]
     async fn a_body_within_the_limit_is_read_whole() {
         let (url, written) = chunked_body(Some(3)).await;
-        let response = reqwest::get(&url).await.unwrap();
+        let response = http_client().unwrap().get(&url).send().await.unwrap();
 
         let body = read_limited(response, 1 << 20).await.unwrap();
 

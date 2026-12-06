@@ -29,6 +29,7 @@ mod testdb;
 mod testentra;
 #[cfg(test)]
 mod testwitness;
+mod tls;
 mod translog;
 mod witness;
 

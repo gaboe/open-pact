@@ -667,17 +667,18 @@ const NAMED_PROBE_LIMIT: Duration = Duration::from_secs(5);
 async fn named_up(
     address: std::net::SocketAddr,
     name: &str,
-    roots: Vec<reqwest::Certificate>,
+    roots: Vec<rustls::pki_types::CertificateDer<'static>>,
 ) -> bool {
-    let mut builder = reqwest::Client::builder()
+    let Ok(builder) = crate::client_builder(&roots) else {
+        return false;
+    };
+    let Ok(client) = builder
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(NAMED_PROBE_LIMIT)
-        .resolve(name, address);
-    for root in roots {
-        builder = builder.add_root_certificate(root);
-    }
-    let Ok(client) = builder.build() else {
+        .resolve(name, address)
+        .build()
+    else {
         return false;
     };
     client
@@ -10506,7 +10507,12 @@ Write-Output 'refused'
 
     /// A certificate for `name` issued by a fictional CA. Returns the CA as a root that only a test
     /// may trust, and the server config that presents the certificate.
-    fn tls_identity(name: &str) -> (reqwest::Certificate, std::sync::Arc<rustls::ServerConfig>) {
+    fn tls_identity(
+        name: &str,
+    ) -> (
+        rustls::pki_types::CertificateDer<'static>,
+        std::sync::Arc<rustls::ServerConfig>,
+    ) {
         let mut ca_params = rcgen::CertificateParams::new(vec![]).unwrap();
         ca_params
             .distinguished_name
@@ -10518,7 +10524,7 @@ Write-Output 'refused'
         ];
         let ca_key = rcgen::KeyPair::generate().unwrap();
         let ca = ca_params.self_signed(&ca_key).unwrap();
-        let root = reqwest::Certificate::from_der(ca.der()).unwrap();
+        let root = ca.der().clone();
         let leaf_key = rcgen::KeyPair::generate().unwrap();
         let leaf = rcgen::CertificateParams::new(vec![name.to_owned()])
             .unwrap()
@@ -10539,7 +10545,12 @@ Write-Output 'refused'
     }
 
     /// A TLS server that answers HTTP on every connection, with a certificate for `name`.
-    fn serve_tls(name: &str) -> (std::net::SocketAddr, reqwest::Certificate) {
+    fn serve_tls(
+        name: &str,
+    ) -> (
+        std::net::SocketAddr,
+        rustls::pki_types::CertificateDer<'static>,
+    ) {
         use std::io::{Read, Write};
         let (root, config) = tls_identity(name);
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -10598,8 +10609,24 @@ Write-Output 'refused'
         let (root, config) = tls_identity("pq.example.org");
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
         let server = std::thread::spawn(move || {
-            let (mut tcp, _) = listener.accept().unwrap();
+            // A client that fails before it connects must fail the test, not hang it.
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            let mut tcp = loop {
+                match listener.accept() {
+                    Ok((tcp, _)) => break tcp,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        assert!(
+                            std::time::Instant::now() < deadline,
+                            "the client never connected"
+                        );
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(e) => panic!("accept failed: {e}"),
+                }
+            };
+            tcp.set_nonblocking(false).unwrap();
             tcp.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
             let mut conn = rustls::ServerConnection::new(config).unwrap();
             while conn.is_handshaking() {
@@ -10610,6 +10637,22 @@ Write-Output 'refused'
         // The server closes after the handshake, so the request itself may fail.
         let _ = named_up(address, "pq.example.org", vec![root]).await;
         assert_eq!(server.join().unwrap(), rustls::NamedGroup::X25519MLKEM768);
+    }
+
+    /// The HTTPS clients offer the hybrid key exchange first and trust the Mozilla roots, never
+    /// the system store (which a container image without CA certificates does not have).
+    #[test]
+    fn client_tls_config_prefers_x25519_mlkem768_and_trusts_the_webpki_roots() {
+        let config = crate::tls_config(&[]).unwrap();
+        assert_eq!(
+            config.crypto_provider().kx_groups[0].name(),
+            rustls::NamedGroup::X25519MLKEM768
+        );
+        assert!(!crate::root_store(&[]).unwrap().is_empty());
+        let (root, _) = tls_identity("roots.example.org");
+        let with_extra = crate::root_store(&[root]).unwrap();
+        assert_eq!(with_extra.len(), crate::root_store(&[]).unwrap().len() + 1);
+        crate::http_client().expect("the client builds");
     }
 
     #[tokio::test]

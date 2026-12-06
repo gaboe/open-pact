@@ -1641,6 +1641,7 @@ dependencies = [
  "tokio",
  "toml",
  "uuid",
+ "webpki-roots 1.0.11",
  "windows-sys 0.61.2",
  "winresource",
  "x509-parser",
@@ -1695,6 +1696,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tower",
+ "webpki-roots 1.0.11",
  "x509-parser",
 ]
 
@@ -1714,6 +1716,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+ "webpki-roots 1.0.11",
 ]
 
 [[package]]

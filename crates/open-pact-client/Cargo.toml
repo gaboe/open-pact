@@ -39,6 +39,8 @@ hex = "0.4.3"
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "aws_lc_rs", "pem"] }
 x509-parser = { version = "0.18", features = ["verify-aws"] }
 aws-lc-rs = "1"
+# The trust roots of every HTTPS client: the Mozilla set that reqwest 0.12 shipped, not the system store.
+webpki-roots = "1.0.11"
 # reqwest builds on this rustls. prefer-post-quantum puts the hybrid X25519MLKEM768 key exchange
 # first in its default provider, and Cargo unifies the feature across the dependency graph.
 rustls = { version = "0.23", default-features = false, features = ["std", "aws-lc-rs", "prefer-post-quantum", "tls12"] }
