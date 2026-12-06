@@ -59,14 +59,15 @@ pub fn decide(claim: Claim) -> Start {
 /// The exe as one name for one file: written in full when the file exists (the 8.3 form and the
 /// long form of a path are the same file), without the `\\?\` prefix, in lower case, with `\` only.
 fn exe_identity(exe: &Path) -> ExeIdentity {
-    let (full, exact) = match std::fs::canonicalize(exe) {
-        Ok(full) => (full, true),
-        Err(_) => (exe.to_path_buf(), false),
+    let (full, canonical) = match std::fs::canonicalize(exe) {
+        Ok(full) => (full.clone(), Some(full)),
+        Err(_) => (exe.to_path_buf(), None),
     };
     let text = full.to_string_lossy().replace('/', "\\");
     ExeIdentity {
         text: text.strip_prefix(r"\\?\").unwrap_or(&text).to_owned(),
-        exact,
+        exact: canonical.is_some(),
+        canonical,
     }
 }
 
@@ -78,6 +79,8 @@ fn exe_identity(exe: &Path) -> ExeIdentity {
 struct ExeIdentity {
     text: String,
     exact: bool,
+    /// The path that `canonicalize` returned, unchanged; None when it failed.
+    canonical: Option<std::path::PathBuf>,
 }
 
 impl ExeIdentity {
@@ -95,7 +98,10 @@ impl ExeIdentity {
     /// the same file: a name the system could not write in full is no proof.
     #[cfg_attr(not(any(windows, test)), allow(dead_code))]
     fn is_exactly(&self, other: &ExeIdentity) -> bool {
-        self.exact && other.exact && self.text == other.text
+        match (&self.canonical, &other.canonical) {
+            (Some(a), Some(b)) => a == b,
+            _ => false,
+        }
     }
 }
 
@@ -621,9 +627,9 @@ mod windows {
             if read == 0 {
                 return Image::Unknown;
             }
-            Image::Path(super::exe_identity(std::path::Path::new(
-                &String::from_utf16_lossy(&buffer[..size as usize]),
-            )))
+            use std::os::windows::ffi::OsStringExt;
+            let path = std::ffi::OsString::from_wide(&buffer[..size as usize]);
+            Image::Path(super::exe_identity(std::path::Path::new(&path)))
         }
     }
 
@@ -1074,6 +1080,11 @@ mod tests {
         ExeIdentity {
             text: text.to_owned(),
             exact,
+            canonical: if exact {
+                Some(std::path::PathBuf::from(text))
+            } else {
+                None
+            },
         }
     }
 
@@ -1538,6 +1549,7 @@ mod window_tests {
         ExeIdentity {
             text: r"c:\somewhere\else\open-pact.exe".to_owned(),
             exact: false,
+            canonical: None,
         }
     }
 
@@ -1590,6 +1602,23 @@ mod window_tests {
             );
         }
         assert!(receiver.try_recv().is_err());
+    }
+
+    /// A window of this exe is no proof for a raw identity: the link goes only to a window whose
+    /// owner is proven by a full path.
+    #[test]
+    fn a_raw_identity_with_the_same_text_gets_no_window() {
+        let queue = LinkQueue::default();
+        let class = unique_class("raw");
+        receive_links_in(&class, queue.clone()).unwrap();
+        let real = identity();
+        assert!(find_link_window(&class, &real).is_some());
+        let raw = ExeIdentity {
+            text: real.text.clone(),
+            exact: false,
+            canonical: None,
+        };
+        assert!(find_link_window(&class, &raw).is_none());
     }
 
     #[test]
