@@ -27,14 +27,19 @@ pub async fn load_with_causes(
 }
 
 /// The stored starts, the causes of them, and which failures showed a known failing value. A row
-/// with no mark (written before the column, or by an older pod) counts as not seen.
+/// with no mark (written before the column, or by an older pod) counts as not seen. A control with
+/// no row under `manifest` takes the earliest known failure of the same device under another
+/// registration, so a join under a new manifest does not restart a grace that ended and no copy has
+/// to be written at the join.
 pub async fn load_state(
     conn: &mut PgConnection,
     device: &Pseudonym,
     manifest: &str,
 ) -> sqlx::Result<(FirstFailures, NotCollected, ValueSeen)> {
     let rows: Vec<(String, OffsetDateTime, Option<String>, Option<bool>)> = sqlx::query_as(
-        "SELECT control, first_failed_at, cause, value_seen FROM control_failures WHERE pseudonym = $1 AND manifest_hash = $2",
+        "SELECT DISTINCT ON (control) control, first_failed_at, cause, value_seen FROM control_failures \
+         WHERE pseudonym = $1 AND (manifest_hash = $2 OR (value_seen AND COALESCE(cause, 'value') = 'value')) \
+         ORDER BY control, manifest_hash = $2 DESC, first_failed_at",
     )
     .bind(device.as_str())
     .bind(manifest)
@@ -68,7 +73,8 @@ const NOT_COLLECTED: &str = "not_collected";
 /// different cause than the stored one takes the start and the end of this claim: the stored start
 /// belongs to the old cause. A stored row with no cause has the cause `value`. The known-failure mark
 /// only ratchets up while the start and the cause stay: a racing claim cannot clear it. A new start or
-/// cause takes the mark of this claim.
+/// cause takes the mark of this claim. A control that is not failing loses its rows under every
+/// registration of the device, so no other registration can bring back a failure that a pass cleared.
 pub async fn save(
     conn: &mut PgConnection,
     device: &Pseudonym,
@@ -79,14 +85,11 @@ pub async fn save(
     ends: &GraceEnds,
 ) -> sqlx::Result<()> {
     let controls: Vec<String> = failures.keys().cloned().collect();
-    sqlx::query(
-        "DELETE FROM control_failures WHERE pseudonym = $1 AND manifest_hash = $2 AND NOT (control = ANY($3))",
-    )
-    .bind(device.as_str())
-    .bind(manifest)
-    .bind(&controls)
-    .execute(&mut *conn)
-    .await?;
+    sqlx::query("DELETE FROM control_failures WHERE pseudonym = $1 AND NOT (control = ANY($2))")
+        .bind(device.as_str())
+        .bind(&controls)
+        .execute(&mut *conn)
+        .await?;
     let (mut decided, mut starts, mut deadlines, mut causes, mut seen) =
         (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
     for (control, end) in ends {
@@ -119,30 +122,6 @@ pub async fn save(
     .bind(&deadlines)
     .bind(&causes)
     .bind(&seen)
-    .execute(conn)
-    .await?;
-    Ok(())
-}
-
-/// Copies the known failures of the device from its other registrations to the new registration
-/// under `manifest`, so a join under a new manifest does not start a failure again. Per control it
-/// takes the earliest start of a failure that showed a known failing value. Call it right after the
-/// registration row is inserted. A control the new registration already holds keeps its row.
-pub async fn carry_known_failures(
-    conn: &mut PgConnection,
-    device: &Pseudonym,
-    manifest: &str,
-) -> sqlx::Result<()> {
-    sqlx::query(
-        "INSERT INTO control_failures (pseudonym, manifest_hash, control, first_failed_at, grace_ends_at, cause, value_seen) \
-         SELECT DISTINCT ON (control) pseudonym, $2, control, first_failed_at, grace_ends_at, 'value', true \
-         FROM control_failures \
-         WHERE pseudonym = $1 AND manifest_hash <> $2 AND value_seen AND COALESCE(cause, 'value') = 'value' \
-         ORDER BY control, first_failed_at \
-         ON CONFLICT (pseudonym, manifest_hash, control) DO NOTHING",
-    )
-    .bind(device.as_str())
-    .bind(manifest)
     .execute(conn)
     .await?;
     Ok(())
@@ -350,15 +329,17 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "needs TEST_DATABASE_URL"]
-    async fn a_new_registration_carries_the_known_failures_of_the_older_one() {
+    async fn a_new_registration_reads_the_known_failures_of_the_older_one_and_a_pass_clears_all() {
         let db = testdb::fresh().await;
         let device = Pseudonym::of(&PublicKey::from(&dev_key::generate()));
-        testdb::enrolled_device(&db, device.as_str(), "m").await;
         let mut conn = db.acquire().await.unwrap();
         let t0: OffsetDateTime =
             open_pact_core::timestamp::parse_rfc3339("2026-10-12T09:00:00Z").unwrap();
         let known = FirstFailures::from([("firewall".into(), t0), ("screen_lock".into(), t0)]);
         let seen = ValueSeen::from(["firewall".to_string()]);
+        for manifest in ["m", "m2", "m3"] {
+            testdb::enrolled_device(&db, device.as_str(), manifest).await;
+        }
         save(
             &mut conn,
             &device,
@@ -371,23 +352,34 @@ mod tests {
         .await
         .unwrap();
 
-        testdb::enrolled_device(&db, device.as_str(), "m2").await;
-        carry_known_failures(&mut conn, &device, "m2")
-            .await
-            .unwrap();
-        let (carried, waiting, carried_seen) = load_state(&mut conn, &device, "m2").await.unwrap();
+        let (read, waiting, read_seen) = load_state(&mut conn, &device, "m2").await.unwrap();
         assert_eq!(
-            carried,
+            read,
             FirstFailures::from([("firewall".into(), t0)]),
-            "only a known failure moves, with its start"
+            "only a known failure is read across registrations, with its start"
         );
         assert!(waiting.is_empty());
-        assert_eq!(carried_seen, seen);
-        assert_eq!(
-            stored_ends(&mut conn, &device, "m2").await,
-            vec![("firewall".to_string(), Some(t0))]
-        );
+        assert_eq!(read_seen, seen);
         assert_eq!(load(&mut conn, &device, "m").await.unwrap(), known);
+
+        // The new registration passes the control: no registration brings the failure back.
+        save(
+            &mut conn,
+            &device,
+            "m2",
+            &FirstFailures::new(),
+            &NotCollected::new(),
+            &ValueSeen::new(),
+            &GraceEnds::new(),
+        )
+        .await
+        .unwrap();
+        for manifest in ["m", "m2", "m3"] {
+            assert!(
+                load(&mut conn, &device, manifest).await.unwrap().is_empty(),
+                "{manifest}"
+            );
+        }
     }
 
     async fn state(

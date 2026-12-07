@@ -1144,11 +1144,6 @@ async fn try_enroll(
             .execute(&mut *tx)
             .await
             .map_err(internal)?;
-            // A device that joins under a new manifest keeps its known failures: the join must
-            // not restart the grace that ended.
-            grace::carry_known_failures(&mut tx, &device, app.manifest.hash().as_str())
-                .await
-                .map_err(internal)?;
             let committed =
                 json!({ "commitment": commitment(&salt, device.as_str()).map_err(internal)? });
             let entry = translog::append(&mut tx, EntryKind::DeviceEnrolled, committed.clone())
@@ -7615,6 +7610,53 @@ grace = "1d"
             );
             assert_eq!(stored.as_deref(), Some("value"), "{cause:?}");
         }
+    }
+
+    /// A device that joined under a new manifest keeps the known failure of its older registration
+    /// (the grace of 1d that ended stays ended), and a passing control clears the failure under every
+    /// registration: a third registration does not bring it back, and an unknown after the pass gets
+    /// the grace of an unknown.
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL"]
+    async fn a_known_failure_follows_the_device_across_registrations_until_a_pass() {
+        let (a, b) = (manifest_a(), manifest_a_with_retention("3mo"));
+        let (app, db) = test_app_with(DEMO, 10, 100).await;
+        let owned = device_on(&db, &a).await;
+        sqlx::query(
+            "INSERT INTO control_failures (pseudonym, manifest_hash, control, first_failed_at, grace_ends_at, cause, value_seen) \
+             VALUES ($1, $2, 'firewall', now() - interval '30 hours', now() - interval '6 hours', 'value', true)",
+        )
+        .bind(owned.pseudonym.as_str())
+        .bind(hash_of(&a))
+        .execute(&db)
+        .await
+        .unwrap();
+        another_enrolment(&db, &owned, &hash_of(&a), &b, 2).await;
+        another_enrolment(&db, &owned, &hash_of(&a), DEMO, 1).await;
+
+        // Under the registration in use, an unknown inherits the ended grace of the older one.
+        let mut claim = claim_under(&app, &owned.device, DEMO).await;
+        claim.results.insert("firewall".into(), "unknown".into());
+        let (status, body) = send_claim(&app, &owned.device, &claim, None).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+
+        // A pass clears the failure under all registrations.
+        let mut claim = claim_under(&app, &owned.device, DEMO).await;
+        claim.results.insert("firewall".into(), "on".into());
+        let (status, body) = send_claim(&app, &owned.device, &claim, None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let left: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM control_failures WHERE pseudonym = $1")
+                .bind(owned.pseudonym.as_str())
+                .fetch_one(&db)
+                .await
+                .unwrap();
+        assert_eq!(left, 0, "the pass clears every registration");
+
+        let mut claim = claim_under(&app, &owned.device, DEMO).await;
+        claim.results.insert("firewall".into(), "unknown".into());
+        let (status, body) = send_claim(&app, &owned.device, &claim, None).await;
+        assert_eq!(status, StatusCode::OK, "an unknown after a pass: {body}");
     }
 
     /// A claim the gateway refuses outright writes nothing to `control_failures`: only a claim that
