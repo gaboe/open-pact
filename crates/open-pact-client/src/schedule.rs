@@ -922,6 +922,9 @@ struct Job {
     /// Where the OS sends the job's output. Task Scheduler cannot, so the job also writes its own
     /// notes there.
     log: String,
+    /// The bundle id of the app that holds the program, when it is inside one. macOS shows the
+    /// job under that app's name in Login Items.
+    bundle: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -940,6 +943,24 @@ impl RegistrationAction {
     fn installs(self) -> bool {
         matches!(self, Self::Install(_))
     }
+}
+
+/// The bundle id of the enclosing `.app` of `program`, read from its `Contents/Info.plist`.
+/// `None` when the program is not inside an app, or the app has no readable bundle id.
+fn associated_bundle(program: &Path) -> Option<String> {
+    let app = program
+        .ancestors()
+        .find(|dir| dir.extension().is_some_and(|ext| ext == "app"))?;
+    let info = std::fs::read_to_string(app.join("Contents").join("Info.plist")).ok()?;
+    let value = info
+        .split_once("<key>CFBundleIdentifier</key>")?
+        .1
+        .split_once("<string>")?
+        .1
+        .split_once("</string>")?
+        .0
+        .trim();
+    (!value.is_empty()).then(|| value.to_owned())
 }
 
 /// The id of the OS job of `home`: the first 16 hex digits of the SHA-256 of the home path.
@@ -962,6 +983,7 @@ impl Job {
                 "run".into(),
             ],
             log: text(&home.join(JOB_LOG))?.into(),
+            bundle: associated_bundle(executable),
         })
     }
 
@@ -1008,13 +1030,19 @@ impl Job {
             .map(|arg| format!("<string>{}</string>", xml(arg)))
             .collect::<Vec<_>>()
             .join("\n");
+        let associated = self.bundle.as_ref().map_or_else(String::new, |bundle| {
+            format!(
+                "<key>AssociatedBundleIdentifiers</key><array><string>{}</string></array>\n",
+                xml(bundle)
+            )
+        });
         format!(
             r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
 <key>Label</key><string>{}</string>
 <key>ProgramArguments</key><array>{args}</array>
-<key>StartInterval</key><integer>{WAKE_SECS}</integer>
+{associated}<key>StartInterval</key><integer>{WAKE_SECS}</integer>
 <key>RunAtLoad</key><true/>
 <key>StandardOutPath</key><string>{log}</string>
 <key>StandardErrorPath</key><string>{log}</string>
@@ -10386,6 +10414,43 @@ Write-Output 'refused'
             )));
         }
         assert_eq!(xml("<>'\"&"), "&lt;&gt;&apos;&quot;&amp;");
+    }
+
+    /// A temp folder with `open-pact.app` whose Info.plist says `info`, and the program inside it.
+    fn app_program(info: &str) -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let app = dir.path().join("open-pact.app").join("Contents");
+        std::fs::create_dir_all(app.join("Helpers")).unwrap();
+        std::fs::write(app.join("Info.plist"), info).unwrap();
+        let program = app.join("Helpers").join("open-pact-client");
+        (dir, program)
+    }
+
+    #[test]
+    fn launchd_names_the_app_that_holds_the_program() {
+        let (_dir, program) = app_program(
+            "<plist><dict><key>CFBundleIdentifier</key>\n<string>org.open-pact.open-pact</string></dict></plist>",
+        );
+        let plist = Job::new(&program, Path::new("/home/example/pact"))
+            .unwrap()
+            .plist();
+        assert!(plist.contains(
+            "<key>AssociatedBundleIdentifiers</key><array><string>org.open-pact.open-pact</string></array>"
+        ));
+    }
+
+    #[test]
+    fn launchd_names_no_app_for_a_program_outside_a_bundle() {
+        assert!(!job().plist().contains("AssociatedBundleIdentifiers"));
+    }
+
+    #[test]
+    fn launchd_names_no_app_when_the_bundle_has_no_identifier() {
+        let (_dir, program) = app_program("not a plist");
+        let plist = Job::new(&program, Path::new("/home/example/pact"))
+            .unwrap()
+            .plist();
+        assert!(!plist.contains("AssociatedBundleIdentifiers"));
     }
 
     #[test]
