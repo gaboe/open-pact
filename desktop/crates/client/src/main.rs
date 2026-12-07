@@ -113,15 +113,16 @@ enum LinkStep {
 /// button is worded when drawn, in the language that is shown.
 #[derive(Clone, Debug, PartialEq)]
 enum CheckLine {
-    /// The company accepted the result. The text is the time of day.
+    /// The company accepted the result. The text is the time (RFC 3339) of the check.
     Accepted(String),
-    /// The company did not accept it.
+    /// The company did not accept it. The text is the time (RFC 3339) of the check.
     Rejected(String),
     /// The SYSTEM job of this device measures and sends. The text is the time (RFC 3339) of its
     /// last check, which the job wrote after this click asked it to run.
     SystemJobDone(String),
-    /// The SYSTEM job did not record a newer check within the wait.
-    SystemJobLate,
+    /// The SYSTEM job did not record a newer check within the wait. The text is the time (RFC 3339)
+    /// of its last check when the click asked it, or empty.
+    SystemJobLate(String),
     /// The check did not finish.
     Failed(CheckFailure),
 }
@@ -149,10 +150,10 @@ fn check_failure(error: &str) -> CheckFailure {
 /// The line under the Check now button, and whether it is good news.
 fn check_line_text(w: &Words, line: &CheckLine) -> (String, bool) {
     match line {
-        CheckLine::Accepted(at) => ((w.status.check_accepted)(at), true),
-        CheckLine::Rejected(at) => ((w.status.check_rejected)(at), false),
+        CheckLine::Accepted(at) => ((w.status.check_accepted)(&clock_time(at)), true),
+        CheckLine::Rejected(at) => ((w.status.check_rejected)(&clock_time(at)), false),
         CheckLine::SystemJobDone(at) => ((w.status.system_job_works)(&job_time(w, at)), true),
-        CheckLine::SystemJobLate => (w.status.system_job_late.to_owned(), false),
+        CheckLine::SystemJobLate(_) => (w.status.system_job_late.to_owned(), false),
         CheckLine::Failed(CheckFailure::HomeBusy) => (w.status.check_failed_busy.to_owned(), false),
         CheckLine::Failed(CheckFailure::Unknown) => (w.status.check_failed.to_owned(), false),
     }
@@ -192,13 +193,22 @@ enum CheckRoute {
     SystemJob,
 }
 
-/// The time of day of the check that just ended, from the reply of that check alone: a status that
-/// is read afterwards may already show the claim of a later check. Without a readable time it is
-/// the time now.
+/// The time (RFC 3339) of the check that just ended, from the reply of that check alone: a status
+/// that is read afterwards may already show the claim of a later check. Without a readable time it
+/// is the time now.
 fn answered_at(check: &ClaimReport) -> String {
-    let at = open_pact_core::timestamp::parse_rfc3339(&check.sent_at)
-        .unwrap_or_else(time::OffsetDateTime::now_utc);
-    time_of_day(runner::zone::to_local(at))
+    match open_pact_core::timestamp::parse_rfc3339(&check.sent_at) {
+        Some(_) => check.sent_at.clone(),
+        None => open_pact_core::timestamp::rfc3339_secs(time::OffsetDateTime::now_utc()),
+    }
+}
+
+/// The time of day of a time (RFC 3339) in the shown zone, or the text as it is when it cannot be
+/// read.
+fn clock_time(rfc3339: &str) -> String {
+    open_pact_core::timestamp::parse_rfc3339(rfc3339)
+        .map(|time| time_of_day(runner::zone::to_local(time)))
+        .unwrap_or_else(|| rfc3339.to_owned())
 }
 
 /// The time of day of an instant that is already in the shown zone, such as `14:32`.
@@ -1880,7 +1890,7 @@ impl AppView {
             Ok(Outcome::SystemCheck(_, end)) if self.running_check => Some(if end.finished {
                 CheckLine::SystemJobDone(end.last_check.clone().unwrap_or_default())
             } else {
-                CheckLine::SystemJobLate
+                CheckLine::SystemJobLate(end.last_check.clone().unwrap_or_default())
             }),
             Err(error) if self.running_check => Some(CheckLine::Failed(check_failure(error))),
             _ => None,
@@ -1951,15 +1961,6 @@ impl AppView {
                 let from_detail = std::mem::take(&mut self.detail_number);
                 self.show_status(status);
                 self.version_refresh = !from_detail;
-                // The line of a Check now that asked the SYSTEM job holds the time that was known
-                // then. A refresh reads the job's time again, and the footer shows that one.
-                if matches!(
-                    self.check_line,
-                    Some(CheckLine::SystemJobDone(_) | CheckLine::SystemJobLate)
-                ) {
-                    self.check_line = None;
-                }
-                self.drop_claim_of_a_job_device();
             }
             Ok(Outcome::Scheduled(status, active)) => {
                 self.active = active;
@@ -2011,10 +2012,7 @@ impl AppView {
                 self.show_status(status);
             }
             // The job measured and sent. This window shows its status and holds no claim of its own.
-            Ok(Outcome::SystemCheck(status, _)) => {
-                self.show_status(status);
-                self.drop_claim_of_a_job_device();
-            }
+            Ok(Outcome::SystemCheck(status, _)) => self.show_status(status),
             Ok(Outcome::NotChanged) => self.error = Some(Notice::NotChanged),
             Ok(Outcome::Refused(notice)) => self.error = Some(notice),
             Ok(Outcome::Rechecked(check, status, note, reading)) => {
@@ -2280,7 +2278,12 @@ impl AppView {
                     .iter()
                     .any(|issue| issue.message.contains("password_min_length")) =>
             {
-                Device::of(status, self.last_check.as_ref(), self.manifest.as_ref())
+                let shown = status_view::shown_check(
+                    status,
+                    self.last_check.as_ref(),
+                    self.check_line.as_ref(),
+                );
+                Device::of(status, shown.local, self.manifest.as_ref())
                     .password_requirement("password_min_length")
             }
             _ => None,
@@ -2332,7 +2335,11 @@ impl AppView {
             // The held manifest tells the rule version for the lock line, even when the gateway
             // cannot confirm it; it judges nothing.
             held: self.manifest.as_ref(),
-            ..Device::of(status, self.last_check.as_ref(), self.manifest.as_ref())
+            ..Device::of(
+                status,
+                status_view::shown_check(status, self.last_check.as_ref(), None).local,
+                self.manifest.as_ref(),
+            )
         }
     }
 
@@ -2476,14 +2483,6 @@ impl AppView {
             replacement,
             self.lang.words().status.administrator_by_it,
         )
-    }
-
-    /// On a device whose SYSTEM job measures and sends, the window holds no result of its own: a
-    /// check that the window made before the job took over would hide the job's newer values.
-    fn drop_claim_of_a_job_device(&mut self) {
-        if self.system_measures {
-            self.last_check = None;
-        }
     }
 
     fn show_status(&mut self, mut status: Report) {
@@ -6636,7 +6635,7 @@ mod tests {
         let (czech, good) = check_line_text(&CS, &done);
         assert!(good && czech.starts_with("Úloha na pozadí běží jako systém. Poslední kontrola: "));
         assert!(!english.contains("IT") && !czech.contains("IT"));
-        let (late, good) = check_line_text(&CS, &CheckLine::SystemJobLate);
+        let (late, good) = check_line_text(&CS, &CheckLine::SystemJobLate(String::new()));
         assert!(!good && late.contains("zatím kontrolu nedokončila"));
     }
 
@@ -8276,7 +8275,7 @@ mod tests {
     /// Tests of the Check now button that run in a normal `cargo test`: the dev-dependencies of this
     /// crate switch the test support of the window library on.
     mod check_button {
-        use super::super::{AppView, CheckLine, Notice, Outcome, Screen, time_of_day};
+        use super::super::{AppView, CheckLine, Notice, Outcome, Screen};
         use gpui::{Modifiers, TestAppContext, VisualTestContext, px, size};
         use runner::{Runner, engine::Engine, lang::Lang, samples};
 
@@ -8555,45 +8554,123 @@ mod tests {
                 )),
             );
             view.update_in(cx, |view, _, _| {
-                assert_eq!(view.check_line, Some(CheckLine::SystemJobLate));
+                assert_eq!(
+                    view.check_line,
+                    Some(CheckLine::SystemJobLate(String::new()))
+                );
                 assert!(view.last_check.is_none());
             });
         }
 
-        /// A check that the window made before the job took over does not hide the job's newer
-        /// values: a refresh and a check on the job both drop it.
+        /// What the window shows of a check, as the test reads it.
+        fn shown(
+            view: &gpui::Entity<AppView>,
+            cx: &mut VisualTestContext,
+        ) -> (Option<String>, bool, Option<CheckLine>) {
+            view.read_with(cx, |view, _| {
+                let Screen::Status(status) = &view.screen else {
+                    panic!("the status screen");
+                };
+                let shown = crate::status_view::shown_check(
+                    status,
+                    view.last_check.as_ref(),
+                    view.check_line.as_ref(),
+                );
+                (
+                    shown.local.map(|check| check.sent_at.clone()),
+                    shown.job_results,
+                    shown.line,
+                )
+            })
+        }
+
+        /// A status of a device whose SYSTEM job last checked at `job_at` and holds one result.
+        fn job_status(job_at: &str) -> crate::Report {
+            let mut status = samples::report_system_job_works();
+            status.schedule.system_job_last_check = Some(job_at.into());
+            status
+                .schedule
+                .system_job_results
+                .insert("disk_encryption".into(), "on".into());
+            status
+        }
+
+        /// The window decides alone what it shows: a refresh, the answer of the schedule switch
+        /// and a check of the job only store their data, and the newest measurement wins.
         #[cfg(debug_assertions)]
         #[gpui::test]
-        fn a_local_check_of_an_open_window_gives_way_to_the_system_job(cx: &mut TestAppContext) {
+        fn the_open_window_shows_the_newest_measurement_of_a_system_job_device(
+            cx: &mut TestAppContext,
+        ) {
             let (view, cx) = window(cx, samples::report_good());
             draw(cx);
-            for system_reply in [false, true] {
-                view.update_in(cx, |view, _, cx| {
-                    view.busy = true;
-                    view.last_check = Some(samples::current_state_check());
-                    let status = samples::report_system_job_works();
-                    let reply = if system_reply {
-                        Outcome::SystemCheck(
-                            status,
-                            open_pact_client::SystemCheck {
-                                finished: true,
-                                last_check: None,
-                            },
-                        )
-                    } else {
-                        Outcome::Status(status)
-                    };
-                    view.on_reply(Ok(reply), cx);
-                    assert!(view.last_check.is_none(), "system reply {system_reply}");
-                });
-            }
+            // A local check at 14:30, rejected, and its line, from before the job took over.
+            view.update_in(cx, |view, _, _| {
+                let mut check = samples::current_state_check();
+                check.sent_at = "2026-11-16T14:00:00Z".into();
+                view.last_check = Some(check);
+                view.check_line = Some(CheckLine::Rejected("2026-11-16T14:00:00Z".into()));
+            });
+            // The schedule switch answers; the job measured later, without a claim.
+            view.update_in(cx, |view, _, cx| {
+                view.busy = true;
+                view.on_reply(
+                    Ok(Outcome::Scheduled(job_status("2026-11-16T14:15:00Z"), None)),
+                    cx,
+                );
+                assert!(view.system_measures);
+                assert!(view.last_check.is_some(), "the outcome only stores");
+            });
+            let job_line = CheckLine::SystemJobDone("2026-11-16T14:15:00Z".into());
+            assert_eq!(shown(&view, cx), (None, true, Some(job_line.clone())));
+            // A refresh gives the same, and neither clears the stored line.
+            view.update_in(cx, |view, _, cx| {
+                view.busy = true;
+                view.on_reply(Ok(Outcome::Status(job_status("2026-11-16T14:15:00Z"))), cx);
+                assert!(view.check_line.is_some() && view.last_check.is_some());
+            });
+            assert_eq!(shown(&view, cx), (None, true, Some(job_line)));
+            // A newer check of this window wins over the job: the list and the line are its own.
+            view.update_in(cx, |view, _, _| {
+                let mut check = samples::current_state_check();
+                check.sent_at = "2026-11-16T14:20:00Z".into();
+                view.last_check = Some(check);
+                view.check_line = Some(CheckLine::Rejected("2026-11-16T14:20:00Z".into()));
+            });
+            assert_eq!(
+                shown(&view, cx),
+                (
+                    Some("2026-11-16T14:20:00Z".into()),
+                    false,
+                    Some(CheckLine::Rejected("2026-11-16T14:20:00Z".into()))
+                )
+            );
+            // At the same time the job wins the tie.
+            view.update_in(cx, |view, _, cx| {
+                view.busy = true;
+                view.on_reply(Ok(Outcome::Status(job_status("2026-11-16T14:20:00Z"))), cx);
+            });
+            assert_eq!(
+                shown(&view, cx),
+                (
+                    None,
+                    true,
+                    Some(CheckLine::SystemJobDone("2026-11-16T14:20:00Z".into()))
+                )
+            );
             // A device without a job that measures keeps the check of its own window.
             view.update_in(cx, |view, _, cx| {
                 view.busy = true;
-                view.last_check = Some(samples::current_state_check());
                 view.on_reply(Ok(Outcome::Status(samples::report_good())), cx);
-                assert!(view.last_check.is_some());
+                assert!(!view.system_measures);
             });
+            let (local, job_results, line) = shown(&view, cx);
+            assert_eq!(local.as_deref(), Some("2026-11-16T14:20:00Z"));
+            assert!(!job_results);
+            assert_eq!(
+                line,
+                Some(CheckLine::Rejected("2026-11-16T14:20:00Z".into()))
+            );
         }
 
         /// An accept on a device whose job measures made no claim here: no claim, no failure note.
@@ -8618,8 +8695,8 @@ mod tests {
             });
         }
 
-        /// A refresh after the job wrote a newer check drops the line of the click that waited for
-        /// it, so the footer shows the time that the refresh read.
+        /// The line of a click that waited for the job gives way to a newer time of the job that a
+        /// refresh reads, and it stays while the job has no newer check.
         #[cfg(debug_assertions)]
         #[gpui::test]
         fn a_refresh_replaces_the_late_line_of_a_system_job_check(cx: &mut TestAppContext) {
@@ -8627,7 +8704,7 @@ mod tests {
             draw(cx);
             let late = open_pact_client::SystemCheck {
                 finished: false,
-                last_check: None,
+                last_check: Some("2026-11-16T14:30:00Z".into()),
             };
             answer(
                 &view,
@@ -8637,16 +8714,23 @@ mod tests {
                     late,
                 )),
             );
+            let late_line = CheckLine::SystemJobLate("2026-11-16T14:30:00Z".into());
             view.update_in(cx, |view, _, _| {
-                assert_eq!(view.check_line, Some(CheckLine::SystemJobLate));
+                assert_eq!(view.check_line, Some(late_line.clone()));
             });
+            assert_eq!(shown(&view, cx).2, Some(late_line.clone()));
             view.update_in(cx, |view, _, cx| {
                 view.busy = true;
                 let mut fresh = samples::report_system_job_works();
                 fresh.schedule.system_job_last_check = Some("2026-11-16T14:40:00Z".into());
                 view.on_reply(Ok(Outcome::Status(fresh)), cx);
-                assert_eq!(view.check_line, None, "the footer reads the new time");
+                assert_eq!(view.check_line, Some(late_line), "stored, not cleared");
             });
+            assert_eq!(
+                shown(&view, cx).2,
+                Some(CheckLine::SystemJobDone("2026-11-16T14:40:00Z".into())),
+                "the footer reads the new time"
+            );
         }
 
         /// An accept that signed the manifest shows the claim of the check that ran at once.
@@ -8933,9 +9017,7 @@ mod tests {
                 cx,
                 Ok(Outcome::Check(samples::current_state_check(), status())),
             );
-            let at = time_of_day(runner::zone::to_local(
-                open_pact_core::timestamp::parse_rfc3339("2026-11-16T14:30:00Z").expect("a time"),
-            ));
+            let at = "2026-11-16T14:30:00Z".to_owned();
             view.update_in(cx, |view, _, _| {
                 assert_eq!(view.check_line, Some(CheckLine::Accepted(at.clone())));
             });

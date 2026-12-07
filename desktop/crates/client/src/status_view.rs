@@ -10,6 +10,111 @@ use runner::rejection::this_os;
 use runner::status_text::{grouping_manifest, is_unmapped_rejection};
 use time::OffsetDateTime;
 
+/// What the open window shows for the last check of this device: the results, the time in the
+/// footer and the line under the Check now button.
+pub(super) struct ShownCheck<'a> {
+    /// The check of this window, when it is the newest source. Its controls fill the list.
+    pub local: Option<&'a ClaimReport>,
+    /// The list shows what the SYSTEM job measured.
+    pub job_results: bool,
+    /// The time (RFC 3339) of the newest source.
+    pub checked_at: Option<&'a str>,
+    /// The line under the button.
+    pub line: Option<crate::CheckLine>,
+}
+
+/// The one place that decides what the window shows of the checks. Each outcome of the window only
+/// stores its data; this reads the sources and takes the newest by the time it measured: the check
+/// of this window, what the SYSTEM job measured (only while the job measures and sends on this
+/// device), and the last claim the status reports. The job wins a tie, then the window's check.
+pub(super) fn shown_check<'a>(
+    status: &'a Report,
+    local: Option<&'a ClaimReport>,
+    line: Option<&'a crate::CheckLine>,
+) -> ShownCheck<'a> {
+    use crate::CheckLine;
+    let claim = status.last_claim.as_ref();
+    let on_job = status.schedule.measures_in_system_job();
+    let job_text = status
+        .schedule
+        .system_job_last_check
+        .as_deref()
+        .filter(|_| on_job);
+    let job_listed = on_job && !status.schedule.system_job_results.is_empty();
+    let job_at = job_text.and_then(parse_rfc3339);
+    let local = local.filter(|check| !check_is_superseded(&check.sent_at, claim));
+    // Listed from the weakest to the strongest: a later source wins a tie.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Source {
+        Claim,
+        Local,
+        Job,
+    }
+    let mut newest: Option<(Source, Option<OffsetDateTime>)> = None;
+    let candidates = [
+        (
+            Source::Claim,
+            claim.is_some(),
+            claim
+                .and_then(|c| c.sent_at.as_deref())
+                .and_then(parse_rfc3339),
+        ),
+        (
+            Source::Local,
+            local.is_some(),
+            local.and_then(|c| parse_rfc3339(&c.sent_at)),
+        ),
+        (Source::Job, job_text.is_some() || job_listed, job_at),
+    ];
+    for (source, present, at) in candidates {
+        if present && newest.is_none_or(|(_, best)| at >= best) {
+            newest = Some((source, at));
+        }
+    }
+    let source = newest.map(|(source, _)| source);
+    let job_line = || job_text.map(|at| CheckLine::SystemJobDone(at.to_owned()));
+    // The job's time beats a time of the click when it is newer (or equal, for the check of a
+    // window). A time that cannot be read is kept as it is.
+    let job_newer = |at: Option<OffsetDateTime>, ties: bool| match (job_at, at) {
+        (Some(job), Some(at)) => job > at || (ties && job == at),
+        (Some(_), None) => true,
+        _ => false,
+    };
+    let line = match line {
+        None => job_line(),
+        // A failure has no measured time; it stays until the next check or screen.
+        Some(failed @ CheckLine::Failed(_)) => Some(failed.clone()),
+        Some(CheckLine::Accepted(at) | CheckLine::Rejected(at)) => {
+            let time = parse_rfc3339(at);
+            let overtaken = time.is_some() && check_is_superseded(at, claim);
+            if overtaken || (time.is_some() && job_newer(time, true)) {
+                job_line()
+            } else {
+                line.cloned()
+            }
+        }
+        Some(CheckLine::SystemJobDone(at) | CheckLine::SystemJobLate(at)) => {
+            if !on_job {
+                None
+            } else if job_newer(parse_rfc3339(at), false) {
+                job_line()
+            } else {
+                line.cloned()
+            }
+        }
+    };
+    ShownCheck {
+        local: local.filter(|_| source == Some(Source::Local)),
+        job_results: job_listed && source == Some(Source::Job),
+        checked_at: match source {
+            Some(Source::Local) => local.map(|check| check.sent_at.as_str()),
+            Some(Source::Job) => job_text,
+            _ => None,
+        },
+        line,
+    }
+}
+
 /// The icon of an item: the control it is about, else the job or the VPN, else a neutral one.
 /// A manifest waits for the owner: the status names the review of a manifest the gateway
 /// enforces and this device has not signed. An unreadable local manifest is another problem: it
@@ -219,11 +324,9 @@ impl AppView {
             .iter()
             .map(|issue| issue_view_local(w, issue, sent_at, self.clock.as_deref(), &device))
             .collect();
-        // A check that the status has overtaken is not shown: the status holds the last claim.
-        let last_check = self
-            .last_check
-            .as_ref()
-            .filter(|check| !check_is_superseded(&check.sent_at, status.last_claim.as_ref()));
+        // One decision for the results and the line under the button: see `shown_check`.
+        let shown_check = shown_check(status, self.last_check.as_ref(), self.check_line.as_ref());
+        let last_check = shown_check.local;
         let refused = last_check.is_some_and(|check| !check.accepted)
             || status
                 .last_claim
@@ -467,28 +570,18 @@ impl AppView {
         }
 
         // The footer: when the device was last checked, and the two buttons.
-        let checked = last_check
-            .map(|check| check.sent_at.as_str())
+        let checked = shown_check
+            .checked_at
             .or(sent_at)
             .and_then(parse_rfc3339)
             .and_then(|time| (w.time.short_date_time)(runner::zone::to_local(time)))
             .map(|when| (w.issue.checked_at)(&when));
         let check_now = check_button(w, self.running_check);
         let view_for_check = cx.entity();
-        // A device whose SYSTEM job measures and sends shows the last check of the job until a click
-        // of Check now says more.
-        let check_line = self
-            .check_line
+        let check_line = shown_check
+            .line
             .as_ref()
-            .map(|line| check_line_text(w, line))
-            .or_else(|| {
-                status
-                    .schedule
-                    .measures_in_system_job()
-                    .then_some(status.schedule.system_job_last_check.as_deref())
-                    .flatten()
-                    .map(|at| check_line_text(w, &crate::CheckLine::SystemJobDone(at.to_owned())))
-            });
+            .map(|line| check_line_text(w, line));
         result = result.child(
             div()
                 .id("footer")
@@ -687,9 +780,7 @@ impl AppView {
                         (name.into_any_element(), value.into_any_element()),
                     ));
                 }
-            } else if status.schedule.measures_in_system_job()
-                && !status.schedule.system_job_results.is_empty()
-            {
+            } else if shown_check.job_results {
                 // The job may have measured without sending (off the VPN, with a plan that sends
                 // on it only), so its own values are newer than the last claim.
                 for (id, value) in &status.schedule.system_job_results {

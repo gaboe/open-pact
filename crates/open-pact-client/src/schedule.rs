@@ -1757,11 +1757,17 @@ fn windows_task_security_script(job: &Job, sid: &str) -> Result<String> {
         r#"{query}
 if ($null -eq $task) {{ throw 'the SYSTEM task is not there to set its security' }}
 if (-not (IsSystemTask $task)) {{ throw 'the task is not a SYSTEM task, so its security stays as it is' }}
+# The decision found the task current, but this read is the one that writes: it must still run the machine client with the arguments of this home.
+if (-not (IsOurs $task {machine})) {{ throw 'the task is not the SYSTEM task of the machine client, so its security stays as it is' }}
+function Squash($text) {{ return (([string]$text) -replace '\s+', ' ').Trim() }}
+if ((Squash ([string]@($task.Definition.Actions)[0].Arguments)) -ine (Squash {arguments})) {{ throw 'the task runs other arguments than the machine client of this home, so its security stays as it is' }}
 $want = New-Object Security.AccessControl.RawSecurityDescriptor({sddl})
 $have = New-Object Security.AccessControl.RawSecurityDescriptor($task.GetSecurityDescriptor(4))
 if ($have.GetSddlForm('Access') -ne $want.GetSddlForm('Access')) {{ $task.SetSecurityDescriptor({sddl}, 0) }}
 "#,
         sddl = powershell_literal(&system_task_sddl(sid)),
+        machine = powershell_literal(job.argv.first().map_or("", String::as_str)),
+        arguments = powershell_literal(&windows_task_arguments(job)),
     ))
 }
 
@@ -2801,11 +2807,12 @@ impl WindowsTaskState {
     /// The task is enabled and wakes every minute: one enabled trigger of the right type and
     /// interval.
     fn shape_matches(&self) -> bool {
-        self.enabled
-            && self.triggers == 1
-            && self.trigger_enabled
-            && self.trigger_type == Some(1)
-            && self.repetition.as_deref() == Some(WAKE_ISO)
+        self.starts() && self.repetition.as_deref() == Some(WAKE_ISO)
+    }
+
+    /// The task is enabled and starts on one enabled time trigger, whatever its repeat interval.
+    fn starts(&self) -> bool {
+        self.enabled && self.triggers == 1 && self.trigger_enabled && self.trigger_type == Some(1)
     }
 }
 
@@ -4687,11 +4694,24 @@ fn system_job_from(
                 let task = observed.system_task(machine, &home.0, fallback);
                 // A task of ours that is enabled and still checked lately runs, only its wake or its
                 // definition differs: the job measures, as it does for a standard user's reading.
-                let runs = observed
-                    .windows_task
-                    .as_ref()
-                    .is_some_and(|task| task.enabled)
-                    && last_check.is_some_and(|last| system_state_is_fresh(last, now));
+                // It must still start on its trigger with the command of this home: a disabled
+                // trigger or other arguments leave the old time standing for a while only.
+                let runs = match (&task, observed.windows_task.as_ref()) {
+                    (SystemTask::Ours { profile, .. }, Some(state)) => {
+                        state.starts()
+                            && profile
+                                .as_deref()
+                                .or(fallback)
+                                .and_then(|profile| {
+                                    system_arguments(machine, &home.0, profile).ok()
+                                })
+                                .zip(state.actions.first())
+                                .is_some_and(|(expected, action)| {
+                                    arguments_match(&action.args, &expected)
+                                })
+                    }
+                    _ => false,
+                } && last_check.is_some_and(|last| system_state_is_fresh(last, now));
                 let job = match &task {
                     SystemTask::Missing => JobStatus::Missing,
                     SystemTask::Ours { current: false, .. } if runs => JobStatus::SystemWorks,
@@ -10127,6 +10147,38 @@ Write-Output 'limited_uninstall_removed_task_without_protected_access'
         assert_eq!(inspect(true, Some(now - 60)), JobStatus::SystemWorks);
         // A task that is off, or that has not checked lately, measures nothing.
         assert_eq!(inspect(false, Some(now - 60)), JobStatus::Outdated);
+        // A task whose trigger is off, or whose arguments name another home, measures nothing
+        // either, although its old time is fresh.
+        for (name, change) in [
+            (
+                "trigger off",
+                Box::new(|task: &mut WindowsTaskState| task.trigger_enabled = false)
+                    as Box<dyn Fn(&mut WindowsTaskState)>,
+            ),
+            (
+                "other arguments",
+                Box::new(|task| task.actions[0].args.push_str(" --other")),
+            ),
+        ] {
+            let mut task = task_state(&[(MACHINE, &args)]);
+            task.repetition = Some("PT5M".into());
+            change(&mut task);
+            let job = system_job_from(
+                &home,
+                MachineClient::Missing,
+                true,
+                Path::new(MACHINE),
+                Some(&profile),
+                StateReading {
+                    last_check: Some(now - 60),
+                    now,
+                },
+                |_| Ok(observed_task("system", &task)),
+            )
+            .unwrap()
+            .job;
+            assert_eq!(job, JobStatus::Outdated, "{name}");
+        }
         assert_eq!(inspect(true, None), JobStatus::Outdated);
         assert_eq!(
             inspect(true, Some(now - SYSTEM_STATE_FRESH_SECS - 1)),
@@ -10220,6 +10272,26 @@ Write-Output 'limited_uninstall_removed_task_without_protected_access'
         let compare = script.find("GetSddlForm('Access') -ne").unwrap();
         let write = script.find("$task.SetSecurityDescriptor(").unwrap();
         assert!(read < compare && compare < write, "{script}");
+    }
+
+    #[test]
+    fn the_task_security_script_writes_only_to_the_task_that_it_reads_as_ours() {
+        let job = Job::new(Path::new("client.exe"), Path::new("fixture-home")).unwrap();
+        let script = windows_task_security_script(&job, FICTIONAL_SID).unwrap();
+        let query = script.find("$task = $folder.GetTask(").unwrap();
+        let ours = script.find("-not (IsOurs $task 'client.exe')").unwrap();
+        let arguments = script
+            .find(&format!(
+                "-ine (Squash {})",
+                powershell_literal(&windows_task_arguments(&job))
+            ))
+            .unwrap();
+        let write = script.find("$task.SetSecurityDescriptor(").unwrap();
+        // The task that this script reads is the one it writes: it is ours, with our arguments.
+        assert!(
+            query < ours && ours < arguments && arguments < write,
+            "{script}"
+        );
     }
 
     #[test]
