@@ -530,36 +530,31 @@ pub fn install_system_job(runner: &Runner, log: &OperationLog, home: &Path) -> R
 }
 
 /// Removes the SYSTEM job of `home` through the UAC prompt, before the uninstall removes the rest.
-/// The machine client removes only the job of this home. A failure names the exact command for IT,
-/// so the owner can run it from an elevated PowerShell prompt.
+/// The machine client removes only the job of this home. The exact command for IT is named only
+/// after the machine client passed its check; otherwise the error names the Windows-tools procedure.
 pub fn remove_system_job(runner: &Runner, home: &Path) -> Result<(), String> {
-    let program =
-        open_pact_client::machine::machine_executable().map_err(|error| format!("{error:#}"))?;
-    let command = ownership::system_off_command_text(&program, home);
-    let machine = checked_machine_for_removal(
-        open_pact_client::machine::usable_machine_executable()
-            .map_err(|error| format!("{error:#}")),
-        &command,
-    )?;
+    let machine = open_pact_client::machine::usable_machine_executable()
+        .map_err(|error| system_job_by_hand(&format!("{error:#}"), None))?;
+    let command = ownership::system_off_command_text(&machine, home);
     let call = ownership::elevated_system_off(&machine, home);
     runner
         .with_timeout(Duration::from_secs(300))
         .run(Path::new(&call.program), &call.args)
         .map(|_| ())
-        .map_err(|error| {
-            format!("{error}. Run this exact command from an elevated PowerShell prompt: {command}")
-        })
+        .map_err(|error| system_job_by_hand(&error.to_string(), Some(&command)))
 }
 
-/// The checked machine client of the SYSTEM job removal. When the check fails, the error also holds
-/// the exact command for IT, so the owner can remove the job by hand even without a usable client.
-fn checked_machine_for_removal(
-    checked: Result<PathBuf, String>,
-    command: &str,
-) -> Result<PathBuf, String> {
-    checked.map_err(|error| {
-        format!("{error}. Run this exact command from an elevated PowerShell prompt: {command}")
-    })
+/// The error of a SYSTEM job that was not removed. `command` is the exact command for IT, and it is
+/// given only when the machine client passed its check. Without it the error names the procedure.
+fn system_job_by_hand(cause: &str, command: Option<&str>) -> String {
+    match command {
+        Some(command) => {
+            format!("{cause}. Run this exact command from an elevated PowerShell prompt: {command}")
+        }
+        None => format!(
+            "{cause}. Remove the SYSTEM job with the Windows tools, as docs/windows-machine-install.md (Remove a task without the package) describes."
+        ),
+    }
 }
 
 /// The call that starts the machine client as administrator, or why it must not start. An elevated
@@ -1346,25 +1341,20 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_check_before_the_prompt_still_names_the_command_for_it() {
-        let program = Path::new(r"C:\Program Files\open-pact-client\open-pact-client.exe");
-        let home = Path::new(r"C:\Users\Fictional\.config\open-pact");
-        let command = ownership::system_off_command_text(program, home);
-        let error = checked_machine_for_removal(
-            Err("The machine client at C:\\Program Files was not installed.".into()),
-            &command,
-        )
-        .unwrap_err();
-        assert!(error.starts_with("The machine client at"), "{error}");
+    fn a_failed_check_names_the_windows_tools_and_no_command() {
+        let error = system_job_by_hand(
+            "The machine client at C:\\Program Files was not installed.",
+            None,
+        );
+        assert!(error.contains("docs/windows-machine-install.md"), "{error}");
+        assert!(!error.contains("schedule off"), "{error}");
+        let command = r"& 'C:\Program Files\open-pact-client\open-pact-client.exe' --home 'C:\Users\Fictional\.config\open-pact' schedule off";
+        let error = system_job_by_hand("The run stopped.", Some(command));
         assert!(
             error.ends_with(&format!(
                 "Run this exact command from an elevated PowerShell prompt: {command}"
             )),
             "{error}"
-        );
-        assert_eq!(
-            checked_machine_for_removal(Ok(program.to_path_buf()), &command),
-            Ok(program.to_path_buf())
         );
     }
 }

@@ -367,6 +367,12 @@ impl Session {
         crate::uninstall::plan(&self.home, &self.cli)
     }
 
+    /// Before the elevated step of an approved list: checks that the job and the key are still the
+    /// ones the list names. A job that the list does not name is refused here. Changes nothing.
+    pub fn check_uninstall_plan(&self, plan: &crate::UninstallPlan) -> Result<()> {
+        crate::uninstall::check(&self.home, plan, &self.cli)
+    }
+
     /// Does the steps of `plan` and gives the ones that finished. Call it only after the owner
     /// approved the list that `uninstall_plan` gave. It removes only what this user's client owns
     /// and never elevates. Under the home lock it checks again that the job, the key, the home

@@ -1682,8 +1682,16 @@ impl AppView {
                     let session = session_of(&installed)?;
                     let (plan, notes) = (&view.0, &view.1);
                     let program = uninstall_program(&installed, &bundled);
-                    // The SYSTEM job needs the administrator prompt, so it goes first.
+                    // The SYSTEM job needs the administrator prompt, so it goes first. The elevated step
+                    // removes the job of this home, so the list is checked before the prompt.
                     let system = if elevated_removal_needed(plan) {
+                        if let Err(error) = session.check_uninstall_plan(plan) {
+                            return Ok(after_failed_removal(
+                                format!("{error:#}"),
+                                session.uninstall_plan().map_err(|e| format!("{e:#}")),
+                                app_notes(&runner),
+                            ));
+                        }
                         let (run, home) = (runner.clone(), session.home().to_path_buf());
                         system_job_failure(
                             engine::blocking(move || engine::remove_system_job(&run, &home)).await,

@@ -765,6 +765,13 @@ fn stores_of(paths: &[PathBuf]) -> Vec<KeyStore> {
         .collect()
 }
 
+/// Before the elevated step of the list runs: the job and the key are still what the list says. It
+/// changes nothing; `run` checks the same again under its own lock.
+pub(crate) fn check(home: &Home, plan: &Plan, executable: &Path) -> Result<()> {
+    let _lock = home_lock::exclusive(&home.0)?;
+    unchanged(home, plan, executable)
+}
+
 /// Before anything changes: the job and the key are still what the list says. A job or a key that
 /// the list does not name, and that is here now, is not the list the owner approved. A job that is
 /// registered differently, or a key marker that is another file or holds other content than when
@@ -2474,5 +2481,19 @@ mod tests {
         drop(_jobs);
         let _jobs = schedule::FakeJobs::always(schedule::fake_no_job());
         unchanged(&home, &plan, &executable()).unwrap();
+    }
+
+    #[test]
+    fn a_user_job_the_list_did_not_name_is_refused_before_the_prompt() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home(dir.path().join("client"));
+        std::fs::create_dir_all(&home.0).unwrap();
+        let plan = Plan::default();
+        let _jobs = schedule::FakeJobs::always(schedule::fake_user_job(Some("registration-a")));
+        let error = check(&home, &plan, &executable()).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("is not in the list you approved"),
+            "{error:#}"
+        );
     }
 }
