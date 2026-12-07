@@ -2007,9 +2007,10 @@ fn windows_uninstall_script(job: &Job, system: bool, machine: &Path) -> String {
     format!(
         r#"{query}
 $machine = {machine}
-# The SYSTEM scope removes only the SYSTEM task of this client. This read is the last one before any change:
-# a task that is not that task is left as it is, and the exit code tells the caller why.
-if ({system} -and $null -ne $task -and -not ((IsSystemTask $task) -and (IsOurs $task $machine))) {{ exit {refused} }}
+# A SYSTEM task that does not run the machine client alone is left as it is, and the exit code tells the
+# caller why. A user task passes: a plain `schedule off` removes the user task and the SYSTEM leftovers of
+# the home in one run, and the scoped `--system` command already refused a user task before this call.
+if ({system} -and $null -ne $task -and (IsSystemTask $task) -and -not (IsOurs $task $machine)) {{ exit {refused} }}
 if ($null -ne $task -and (IsSystemTask $task)) {{
     if (-not {system}) {{ throw 'run `schedule on` or `schedule off` from an elevated prompt' }}
     if (-not (IsOurs $task $machine)) {{ throw 'a SYSTEM task for this home does not run the machine client alone, so open-pact does not change it' }}
@@ -2414,9 +2415,10 @@ fn with_resume<S: SystemRemovalSteps>(
     }
     match steps.resume_task() {
         Ok(()) => error,
-        Err(resume) => anyhow::anyhow!(
-            "{error:#}\nThe SYSTEM job could not be turned on again, so it may stay disabled: {resume:#}"
-        ),
+        // `context` keeps the type of `error`: a `SystemJobRefused` still exits with 3.
+        Err(resume) => error.context(format!(
+            "The SYSTEM job could not be turned on again, so it may stay disabled: {resume:#}"
+        )),
     }
 }
 
@@ -10709,6 +10711,7 @@ Write-Output 'limited_uninstall_removed_task_without_protected_access'
         struct RefusedRemoval {
             state_removed: std::cell::Cell<bool>,
             resumed: std::cell::Cell<bool>,
+            resume_fails: bool,
         }
         impl SystemRemovalSteps for RefusedRemoval {
             type Lock = ();
@@ -10730,20 +10733,45 @@ Write-Output 'limited_uninstall_removed_task_without_protected_access'
             }
             fn resume_task(&self) -> Result<()> {
                 self.resumed.set(true);
+                if self.resume_fails {
+                    return Err(anyhow::anyhow!("fixture resume failed"));
+                }
                 Ok(())
             }
             fn task_label(&self) -> String {
                 "fictional-task".to_owned()
             }
         }
-        let steps = RefusedRemoval {
-            state_removed: std::cell::Cell::new(false),
-            resumed: std::cell::Cell::new(false),
-        };
-        let error = run_system_removal(&steps).unwrap_err();
-        assert!(error.is::<crate::SystemJobRefused>(), "{error:#}");
-        assert!(!steps.state_removed.get());
-        assert!(steps.resumed.get());
+        // A resume that fails too must not turn the refusal (exit 3) into a plain failure (exit 1).
+        for resume_fails in [false, true] {
+            let steps = RefusedRemoval {
+                state_removed: std::cell::Cell::new(false),
+                resumed: std::cell::Cell::new(false),
+                resume_fails,
+            };
+            let error = run_system_removal(&steps).unwrap_err();
+            assert!(error.is::<crate::SystemJobRefused>(), "{error:#}");
+            assert!(!steps.state_removed.get());
+            assert!(steps.resumed.get());
+            assert_eq!(
+                format!("{error:#}").contains("fixture resume failed"),
+                resume_fails,
+                "{error:#}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_system_removal_script_still_removes_a_user_task_of_the_home() {
+        let job = Job::new(Path::new("client.exe"), Path::new("fixture-home")).unwrap();
+        let script = windows_uninstall_script(&job, true, Path::new("machine.exe"));
+        let guard_line = script.lines().find(|line| line.contains("exit 3")).unwrap();
+        // Only a SYSTEM task that is not ours is refused; a user task goes on to the removal.
+        assert!(
+            guard_line.contains("(IsSystemTask $task) -and -not (IsOurs $task $machine)"),
+            "{guard_line}"
+        );
+        assert!(!guard_line.contains("-not ((IsSystemTask"), "{guard_line}");
     }
 
     #[test]
