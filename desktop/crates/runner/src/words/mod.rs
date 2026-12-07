@@ -577,6 +577,9 @@ pub struct IssueWords {
     pub not_checked_yet: &'static str,
     pub press_check_now: &'static str,
     pub access_ends: fn(&str, &str) -> String,
+    /// The same item under a denial: access has stopped already, so this one is a second reason
+    /// that would block on its own when its grace ends.
+    pub would_also_block: fn(&str, &str) -> String,
     pub access_ended: fn(&str) -> String,
     pub refused_by_gateway: fn(&str) -> String,
     /// The rows of an item that shows the device apart from the company verdict.
@@ -1678,6 +1681,11 @@ pub(crate) mod wording_checks {
             (en.issue.access_ends)("x", "y"),
             (cs.issue.access_ends)("x", "y"),
             "IssueWords::access_ends"
+        );
+        assert_ne!(
+            (en.issue.would_also_block)("x", "y"),
+            (cs.issue.would_also_block)("x", "y"),
+            "IssueWords::would_also_block"
         );
         assert_ne!(
             (en.issue.access_ended)("x"),

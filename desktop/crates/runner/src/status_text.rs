@@ -837,6 +837,11 @@ pub fn issue_view_on_device(
 ) -> IssueView {
     let words = &w.issue;
     let action = issue_action(issue);
+    // Access is denied already: an item with a grace is then no countdown to the end of access
+    // but a second reason that would block on its own.
+    let denied = device
+        .last_claim
+        .is_some_and(|claim| claim.response == "denied");
     let fix = |button: bool| device.fix_text(w, issue, button);
     let when = |time: OffsetDateTime| (w.time.short_date_time)(zone(time)).unwrap_or_default();
     let raw = || {
@@ -883,6 +888,7 @@ pub fn issue_view_on_device(
                 |finding| finding_title(w, finding),
             ),
             Some(match time_left(w, deadline, now) {
+                Some(left) if denied => (words.would_also_block)(&left, &when(deadline)),
                 Some(left) => (words.access_ends)(&left, &when(deadline)),
                 None => (words.access_ended)(&when(deadline)),
             }),
@@ -2551,6 +2557,33 @@ mod tests {
     }
 
     #[test]
+    fn a_warning_under_a_denial_says_it_would_also_block() {
+        let mut status = samples::report_current_state();
+        let claim = status.last_claim.as_mut().expect("a last claim");
+        claim.response = "denied".into();
+        let warning = issue(
+            "Gateway at 2026-11-16T14:10:35Z: firewall = off, on required, access ends in 2d 5h",
+            None,
+        );
+        let device = Device {
+            last_claim: status.last_claim.as_ref(),
+            ..Device::default()
+        };
+        let view = issue_view_on_device(
+            &EN,
+            &warning,
+            None,
+            at("2026-11-16T15:00:00Z"),
+            prague(),
+            &device,
+        );
+        assert_eq!(
+            view.note.as_deref(),
+            Some("Would also block VPN on 18 Nov, 20:10 (in 2 days)")
+        );
+    }
+
+    #[test]
     fn a_new_manifest_warning_counts_down_from_the_time_it_was_sent() {
         let message = "Gateway at 2026-11-16T10:00:00Z: password_min_length is required by a new manifest that waits for your acceptance; run `open-pact-client accept`, access ends in 24h";
         let view = issue_view_en(
@@ -3736,8 +3769,8 @@ mod tests {
         assert!(
             view.note
                 .as_deref()
-                .is_some_and(|note| note.starts_with("Fix by")),
-            "{:?}",
+                .is_some_and(|note| note.starts_with("Would also block")),
+            "a warning under a denial: {:?}",
             view.note
         );
         let czech = view_on(
@@ -4137,7 +4170,7 @@ mod tests {
         assert!(
             open.note
                 .as_deref()
-                .is_some_and(|note| note.ends_with("or VPN access stops")),
+                .is_some_and(|note| note.starts_with("Would also block VPN on")),
             "{:?}",
             open.note
         );

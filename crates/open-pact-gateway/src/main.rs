@@ -486,6 +486,14 @@ fn denied(reasons: Vec<String>) -> Reply {
     )
 }
 
+/// A denial of a claim, with the failures that have a grace left: the client shows every open item.
+fn denied_with(reasons: Vec<String>, warnings: &[String]) -> Reply {
+    (
+        StatusCode::FORBIDDEN,
+        Json(json!({"status": "denied", "reasons": reasons, "warnings": warnings})),
+    )
+}
+
 async fn bind_invitation(
     tx: &mut sqlx::PgConnection,
     req: &EnrolRequest,
@@ -1698,12 +1706,16 @@ async fn claim(
         &stored_not_collected,
     );
     clock.mark(metrics::Stage::Evaluate);
-    let oversharing = matches!(&decision, Decision::Deny { reasons } if reasons.iter().any(Reason::breaks_disclosure_contract));
+    let oversharing = matches!(&decision, Decision::Deny { reasons, .. } if reasons.iter().any(Reason::breaks_disclosure_contract));
     let strings = |rs: &[Reason]| rs.iter().map(ToString::to_string).collect::<Vec<_>>();
     let nearest_deadline = nearest_grace_deadline(&decision, now);
     let (warnings, decision_reasons) = match &decision {
         Decision::Allow { warnings } => (strings(warnings), vec![]),
-        Decision::Deny { reasons } => (vec![], strings(reasons)),
+        // A claim that disclosed too much returns no warning: a warning can quote its data too.
+        Decision::Deny { reasons, warnings } if !oversharing => {
+            (strings(warnings), strings(reasons))
+        }
+        Decision::Deny { reasons, .. } => (vec![], strings(reasons)),
     };
     reasons.extend(decision_reasons);
     reasons.extend(foreign);
@@ -1838,7 +1850,7 @@ async fn claim(
     send_active(&app, &claim.device, came_back).await;
     clock.mark(metrics::Stage::Siem);
     if !reasons.is_empty() {
-        return Err(denied(reasons));
+        return Err(denied_with(reasons, &warnings));
     }
     let policy = consented.body().log.as_ref();
     let (checkpoint, served) = app.checkpoint(Mode::Claim { policy }).await?;
@@ -7312,6 +7324,7 @@ grace = "1d"
         assert_eq!(nearest_grace_deadline(&clean, now), None);
         let denied = open_pact_core::Decision::Deny {
             reasons: vec![warning(left(time::Duration::minutes(1)))],
+            warnings: vec![],
         };
         assert_eq!(nearest_grace_deadline(&denied, now), None);
     }
@@ -7385,6 +7398,32 @@ grace = "1d"
                 .await
                 .unwrap();
         assert_eq!(stored, Some(certificate_end(&body)));
+    }
+
+    /// A denied claim lists the failures that still have a grace beside the one that denied it, so
+    /// the device shows every open item at once.
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL"]
+    async fn a_denied_claim_also_lists_the_failures_with_a_grace() {
+        let (app, db) = test_app_with(DEMO, 10, 100).await;
+        let owned = device_on(&db, DEMO).await;
+        let (status, body) = send_with_csr(
+            &app,
+            &owned,
+            &[("disk_encryption", "none"), ("firewall", "off")],
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert_eq!(body["status"], "denied", "{body}");
+        assert_eq!(
+            body["reasons"],
+            json!(["disk_encryption = none, full required"])
+        );
+        let warnings = body["warnings"].to_string();
+        assert!(
+            warnings.contains("firewall = off") && warnings.contains("access ends in"),
+            "{body}"
+        );
     }
 
     /// IT shortens the send interval and the gateway enforces the new text. A device that has not

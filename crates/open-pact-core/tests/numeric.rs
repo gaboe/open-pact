@@ -122,7 +122,7 @@ fn password_min_length_requires_the_signed_minimum_and_none_never_satisfies_it()
     let c = with_password_min_length(&m, "short".into());
     assert!(matches!(
         evaluate(&m, &c, c.time, &FirstFailures::new()).decision,
-        Decision::Deny { reasons } if reasons.iter().any(|r| r.breaks_disclosure_contract())
+        Decision::Deny { reasons, .. } if reasons.iter().any(|r| r.breaks_disclosure_contract())
     ));
 }
 
@@ -133,7 +133,7 @@ fn outside_disclosure_range_and_wrong_kinds_are_refused() {
         let c = claim(&m, value);
         let e = evaluate(&m, &c, c.time, &FirstFailures::new());
         assert!(
-            matches!(e.decision, Decision::Deny { reasons } if reasons.iter().any(|r| r.breaks_disclosure_contract()))
+            matches!(e.decision, Decision::Deny { reasons, .. } if reasons.iter().any(|r| r.breaks_disclosure_contract()))
         );
         assert!(e.first_failures.is_empty());
     }
@@ -227,7 +227,7 @@ fn declared_not_applicable_is_evaluated_as_an_ordinary_value() {
     c.manifest = plain.hash().clone();
     assert!(
         matches!(evaluate(&plain, &c, c.time, &FirstFailures::new()).decision,
-        Decision::Deny { reasons } if reasons.iter().any(|r| r.breaks_disclosure_contract()))
+        Decision::Deny { reasons, .. } if reasons.iter().any(|r| r.breaks_disclosure_contract()))
     );
 }
 
@@ -243,7 +243,7 @@ fn screen_lock_none_replaces_off() {
     c.results.insert("screen_lock".into(), "off".into());
     assert!(
         matches!(evaluate(&m, &c, c.time, &FirstFailures::new()).decision,
-        Decision::Deny { reasons } if reasons.iter().any(|r| r.breaks_disclosure_contract()))
+        Decision::Deny { reasons, .. } if reasons.iter().any(|r| r.breaks_disclosure_contract()))
     );
 }
 
@@ -288,7 +288,7 @@ fn reported_only_values_are_disclosed_without_access_requirements() {
     c.results
         .insert("antimalware_full_scan_age_days".into(), 10001.into());
     assert!(
-        matches!(evaluate(&m, &c, c.time, &FirstFailures::new()).decision, Decision::Deny { reasons } if reasons.iter().any(|r| r.breaks_disclosure_contract()))
+        matches!(evaluate(&m, &c, c.time, &FirstFailures::new()).decision, Decision::Deny { reasons, .. } if reasons.iter().any(|r| r.breaks_disclosure_contract()))
     );
 }
 
@@ -541,7 +541,7 @@ fn evaluation_treats_the_listed_value_like_a_passing_number() {
     let (decision, _) = self::decision_for(&m, "cleared");
     assert!(matches!(
         decision,
-        Decision::Deny { reasons } if reasons.iter().any(|r| r.breaks_disclosure_contract())
+        Decision::Deny { reasons, .. } if reasons.iter().any(|r| r.breaks_disclosure_contract())
     ));
 }
 

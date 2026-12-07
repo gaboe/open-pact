@@ -11,8 +11,15 @@ use crate::{
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Decision {
-    Allow { warnings: Vec<Reason> },
-    Deny { reasons: Vec<Reason> },
+    Allow {
+        warnings: Vec<Reason>,
+    },
+    /// `warnings` are the failures that still have a grace: they do not deny now, but they
+    /// would, so a denied device sees every open item and not only the one that denied it.
+    Deny {
+        reasons: Vec<Reason>,
+        warnings: Vec<Reason>,
+    },
 }
 
 /// When each required control of one device under one manifest started to fail or report
@@ -454,7 +461,10 @@ pub fn evaluate_under(
     let decision = if deny.is_empty() {
         Decision::Allow { warnings: warn }
     } else {
-        Decision::Deny { reasons: deny }
+        Decision::Deny {
+            reasons: deny,
+            warnings: warn,
+        }
     };
     let (first_failures, not_collected) = if envelope_clean {
         (next, next_not_collected)
@@ -554,13 +564,13 @@ mod tests {
     fn warnings(decision: Decision) -> Vec<String> {
         match decision {
             Decision::Allow { warnings } => texts(&warnings),
-            Decision::Deny { reasons } => panic!("expected allow, got deny with {reasons:?}"),
+            Decision::Deny { reasons, .. } => panic!("expected allow, got deny with {reasons:?}"),
         }
     }
 
     fn reasons(decision: Decision) -> Vec<String> {
         match decision {
-            Decision::Deny { reasons } => reasons.iter().map(ToString::to_string).collect(),
+            Decision::Deny { reasons, .. } => reasons.iter().map(ToString::to_string).collect(),
             Decision::Allow { warnings } => panic!("expected deny, got allow with {warnings:?}"),
         }
     }
@@ -599,7 +609,7 @@ mod tests {
         ] {
             let mut c = claim(&[]);
             c.client = bad.into();
-            let Decision::Deny { reasons } = decide(&m, &c, OffsetDateTime::now_utc()) else {
+            let Decision::Deny { reasons, .. } = decide(&m, &c, OffsetDateTime::now_utc()) else {
                 panic!("{bad} was allowed");
             };
             assert!(reasons.contains(&Reason::BadClient), "{bad}");
@@ -619,7 +629,7 @@ mod tests {
             size: 1,
             root: crate::LogHash([0; 32]),
         });
-        let Decision::Deny { reasons } = decide(&m, &c, now()) else {
+        let Decision::Deny { reasons, .. } = decide(&m, &c, now()) else {
             panic!("an unlisted log_checkpoint was allowed");
         };
         assert_eq!(
@@ -707,7 +717,7 @@ mod tests {
             )),
             ["installed_apps is not in the manifest"]
         );
-        let Decision::Deny { reasons } =
+        let Decision::Deny { reasons, .. } =
             decide(&manifest(), &with(&[("installed_apps", "slack")]), now())
         else {
             unreachable!()
@@ -784,6 +794,22 @@ mod tests {
         assert_eq!(
             reasons(e.decision),
             ["disk_encryption = none, full required"]
+        );
+    }
+
+    #[test]
+    fn a_denial_keeps_the_failures_that_still_have_a_grace() {
+        let Decision::Deny { reasons, warnings } = decide(
+            &manifest(),
+            &with(&[("disk_encryption", "none"), ("firewall", "off")]),
+            now(),
+        ) else {
+            panic!("a zero grace control must deny");
+        };
+        assert_eq!(texts(&reasons), ["disk_encryption = none, full required"]);
+        assert_eq!(
+            texts(&warnings),
+            ["firewall = off, on required, access ends in 24h"]
         );
     }
 
@@ -1099,7 +1125,7 @@ mod tests {
             let mut c = claim(&PASSING);
             c.manifest = m.hash().clone();
             c.trust_level = TrustLevel::L2;
-            let Decision::Deny { reasons } = decide(&m, &c, now()) else {
+            let Decision::Deny { reasons, .. } = decide(&m, &c, now()) else {
                 panic!("an asserted L2 met min_trust_level {min}");
             };
             assert_eq!(

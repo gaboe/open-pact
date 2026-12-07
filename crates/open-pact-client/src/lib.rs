@@ -421,6 +421,9 @@ enum Response {
     },
     Denied {
         reasons: Vec<String>,
+        /// Failures that still have a grace; an older gateway sends none.
+        #[serde(default)]
+        warnings: Vec<String>,
     },
 }
 
@@ -2721,13 +2724,12 @@ fn last_claim_denied(home: &Home) -> bool {
         return false;
     };
     records.last().is_some_and(|record| {
-        record.status == Some(403)
-            && record.response().is_ok_and(|response| {
-                matches!(
-                    serde_json::from_slice::<Response>(&response),
-                    Ok(Response::Denied { reasons }) if !open_pact_core::is_nonce_refusal(&reasons)
-                )
-            })
+        record.status == Some(403) && record.response().is_ok_and(|response| {
+            matches!(
+                serde_json::from_slice::<Response>(&response),
+                Ok(Response::Denied { reasons, .. }) if !open_pact_core::is_nonce_refusal(&reasons)
+            )
+        })
     })
 }
 

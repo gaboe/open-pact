@@ -572,6 +572,36 @@ fn a_stored_nonce_refusal_is_no_verdict() {
     }
 }
 
+/// A denial lists the failures with a grace beside the one that denied; an older gateway sends none.
+#[test]
+fn a_stored_denial_keeps_its_warnings() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("claims.jsonl");
+    for (body, warnings) in [
+        (
+            json!({"status":"denied","reasons":["disk_encryption = none, full required"],"warnings":["firewall = off, on required, access ends in 23h"]}),
+            vec!["firewall = off, on required, access ends in 23h"],
+        ),
+        (
+            json!({"status":"denied","reasons":["disk_encryption = none, full required"]}),
+            vec![],
+        ),
+    ] {
+        locallog::append_with_status(
+            &path,
+            b"sent",
+            &serde_json::to_vec(&body).unwrap(),
+            Some(403),
+        )
+        .unwrap();
+        let record = locallog::read(&path).unwrap().pop().unwrap();
+        let (shown, shown_warnings, reasons) = outcome_of(&record).unwrap();
+        assert_eq!(shown, "denied");
+        assert_eq!(shown_warnings, warnings);
+        assert_eq!(reasons, ["disk_encryption = none, full required"]);
+    }
+}
+
 #[tokio::test]
 async fn a_nearby_manual_claim_does_not_supply_the_scheduled_result() {
     let fixture = Fixture::new("approved_ok").await;

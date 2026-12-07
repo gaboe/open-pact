@@ -843,12 +843,12 @@ pub(crate) fn outcome_of(record: &locallog::Record) -> Result<Outcome> {
             ("accepted", warnings, Vec::new())
         }
         // The gateway looked at no result: this is no verdict, like a lost answer.
-        Some(Response::Denied { reasons }) if open_pact_core::is_nonce_refusal(&reasons) => (
+        Some(Response::Denied { reasons, .. }) if open_pact_core::is_nonce_refusal(&reasons) => (
             "unknown; the gateway refused the nonce",
             Vec::new(),
             Vec::new(),
         ),
-        Some(Response::Denied { reasons }) => ("denied", Vec::new(), reasons),
+        Some(Response::Denied { reasons, warnings }) => ("denied", warnings, reasons),
         _ => (
             "unknown; response incomplete or unusable",
             Vec::new(),
