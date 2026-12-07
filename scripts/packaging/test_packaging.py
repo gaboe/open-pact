@@ -506,10 +506,13 @@ class WixSourceTest(unittest.TestCase):
         self.assertEqual(target.get("Value"), "[#AppExe]")
         scheduled = [c for c in package.iter(self.NS + "Custom") if c.get("Action") == "LaunchApp"]
         self.assertEqual(len(scheduled), 1)
-        self.assertEqual(scheduled[0].get("After"), "InstallFinalize")
-        condition = scheduled[0].text
-        self.assertIn("UILevel = 5", condition)
-        self.assertIn("NOT Installed", condition)
+        custom = scheduled[0]
+        parents = {child: parent for parent in package.iter() for child in parent}
+        self.assertEqual(parents[custom].tag, self.NS + "InstallExecuteSequence")
+        self.assertEqual(set(custom.attrib), {"Action", "After", "Condition"})
+        self.assertEqual(custom.get("After"), "InstallFinalize")
+        self.assertEqual(custom.get("Condition"), "UILevel = 5 AND NOT Installed AND NOT REMOVE")
+        self.assertFalse((custom.text or "").strip())
 
     def test_the_release_source_registers_the_link_in_hklm_from_the_app_component(self):
         package = ET.parse(self.WIX / "open-pact-client.wxs").getroot()

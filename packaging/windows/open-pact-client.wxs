@@ -53,7 +53,7 @@
     <Property Id="WixUnelevatedShellExecTarget" Value="[#AppExe]" />
     <CustomAction Id="LaunchApp" DllEntry="WixUnelevatedShellExec" BinaryRef="Wix4UtilCA_X64" Execute="immediate" Return="ignore" />
     <InstallExecuteSequence>
-      <Custom Action="LaunchApp" After="InstallFinalize">UILevel = 5 AND NOT Installed AND NOT REMOVE</Custom>
+      <Custom Action="LaunchApp" After="InstallFinalize" Condition="UILevel = 5 AND NOT Installed AND NOT REMOVE" />
     </InstallExecuteSequence>
     <Feature Id="Main">
       <ComponentRef Id="Client" />

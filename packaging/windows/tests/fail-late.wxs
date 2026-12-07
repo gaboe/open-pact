@@ -58,7 +58,7 @@
                   Execute="deferred" Impersonate="no" Return="check" />
     <InstallExecuteSequence>
       <Custom Action="FailLate" After="InstallFiles" />
-      <Custom Action="LaunchApp" After="InstallFinalize">UILevel = 5 AND NOT Installed AND NOT REMOVE</Custom>
+      <Custom Action="LaunchApp" After="InstallFinalize" Condition="UILevel = 5 AND NOT Installed AND NOT REMOVE" />
     </InstallExecuteSequence>
     <Feature Id="Main">
       <ComponentRef Id="Client" />
