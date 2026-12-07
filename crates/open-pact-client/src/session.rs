@@ -89,6 +89,11 @@ impl Session {
         self
     }
 
+    /// The installed `open-pact-client` that this session runs, by its full path.
+    pub fn cli(&self) -> &Path {
+        &self.cli
+    }
+
     /// Where this session keeps its files.
     pub fn home(&self) -> &Path {
         &self.home.0

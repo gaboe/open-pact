@@ -4590,8 +4590,11 @@ async fn join(
         Err(error) => return Err(error.into()),
     };
     let status = resp.status();
-    let body: Value = resp.json().await?;
+    let text = resp.text().await?;
+    let parsed = serde_json::from_str::<Value>(&text);
     if !status.is_success() {
+        // A gateway in front of the server can refuse with text or HTML: the keys line still comes.
+        let body = parsed.unwrap_or(Value::String(text));
         // Only a revoked device makes the keys useless: the gateway refuses its pseudonym for
         // good, so the next join needs a new device key. Any other refusal keeps the keys. One
         // message, so that the JSON error line carries the refusal and what happened to the keys.
@@ -4610,6 +4613,7 @@ async fn join(
         println!("Enrolment refused ({status}): {body} {note}");
         return Ok(ExitCode::FAILURE);
     }
+    let body: Value = parsed.context("decode the enrolment response")?;
     home.write("manifest.toml", published.toml.as_bytes())?;
     let log_entries = match (
         body["manifest_log_index"].as_u64(),
@@ -16293,6 +16297,11 @@ grace = "1d"
 
     /// A join with a software key that the gateway refuses with `body`. Gives the home folder.
     async fn refused_join(body: Value) -> tempfile::TempDir {
+        refused_join_with(body.to_string()).await.0
+    }
+
+    /// As `refused_join`, with the raw body of the refusal, and the JSON lines the join wrote.
+    async fn refused_join_with(body: String) -> (tempfile::TempDir, json_out::testing::Capture) {
         let witness = Witness::new();
         let toml = witnessed_manifest(&witness);
         let company = Company::new();
@@ -16312,7 +16321,7 @@ grace = "1d"
             "GET /v1/manifest" => (200, published.clone()),
             "GET /v1/log/key" => (200, format!("{log}\n")),
             "GET /v1/log/checkpoint" => (200, checkpoint.clone()),
-            "POST /v1/enroll" => (403, body.to_string()),
+            "POST /v1/enroll" => (403, body.clone()),
             _ => not_found(),
         })
         .await;
@@ -16324,7 +16333,7 @@ grace = "1d"
         )
         .encode();
         let dir = tempfile::tempdir().unwrap();
-        let (_capture, json) = json_capture();
+        let (capture, json) = json_capture();
         let code = join_json(
             &Home(dir.path().to_path_buf()),
             Some(&invitation),
@@ -16339,7 +16348,24 @@ grace = "1d"
         )
         .await;
         assert_eq!(code, ExitCode::FAILURE);
-        dir
+        (dir, capture)
+    }
+
+    #[tokio::test]
+    async fn a_refusal_without_json_still_says_that_the_keys_stay() {
+        let (dir, capture) = refused_join_with("Forbidden".into()).await;
+
+        assert!(dir.path().join("owner-dev.pem").exists());
+        assert!(dir.path().join("device-dev.pem").exists());
+        let lines = capture.lines();
+        let error = lines.last().unwrap()["error"].as_str().unwrap().to_string();
+        assert!(
+            error.contains("Enrolment refused")
+                && error.contains("Forbidden")
+                && error.contains("Nothing was registered")
+                && error.contains("the next join uses them"),
+            "{error}"
+        );
     }
 
     #[tokio::test]

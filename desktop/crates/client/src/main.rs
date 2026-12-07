@@ -97,6 +97,8 @@ struct Removed {
     verified: bool,
     /// A TPM key that this account cannot delete stays. Open-pact is not removed while it does.
     key_kept: bool,
+    /// A step failed. The result screen keeps a button that makes a new list and tries again.
+    failed: bool,
 }
 
 /// What became of a join link that the system gave the app.
@@ -522,6 +524,19 @@ fn removed_title(removed: &Removed, w: &Words) -> &'static str {
     }
 }
 
+/// How the owner types the client program: its full path, in quotes when it holds a space, and
+/// with `&` in front on Windows, where PowerShell runs a quoted path only that way.
+fn client_command_text(cli: &Path) -> String {
+    let path = cli.display().to_string();
+    if !path.contains(char::is_whitespace) {
+        path
+    } else if cfg!(windows) {
+        format!("& \"{path}\"")
+    } else {
+        format!("\"{path}\"")
+    }
+}
+
 async fn remove_everything(
     session: &Session,
     plan: &UninstallPlan,
@@ -537,9 +552,12 @@ async fn remove_everything(
         done: finished.done.iter().map(ToString::to_string).collect(),
         ..Removed::default()
     };
+    removed.failed = !finished.failed.is_empty();
     removed
         .notes
         .extend(finished.kept.iter().cloned().map(RemovalNote::Kept));
+    // The owner may have no terminal command: the next steps name the program the app runs.
+    let client = client_command_text(session.cli());
     // A step that failed does not stop the run. The screen says why, and what to do next, in the
     // words of the client library, below the title that says that open-pact is only partly removed.
     removed.notes.extend(library_notes(
@@ -548,7 +566,7 @@ async fn remove_everything(
             .iter()
             .flat_map(|failure| {
                 let mut lines = vec![format!("{}: {}", failure.left, failure.error)];
-                lines.extend(failure.next_step("open-pact-client"));
+                lines.extend(failure.next_step(&client));
                 lines
             })
             .collect(),
@@ -2911,11 +2929,20 @@ impl AppView {
                 })
                 .children(removed.notes.iter().map(|removal| note(removal.text(w))))
                 .child(
-                    actions().child(
-                        Button::new("close")
-                            .label(w.remove.close)
-                            .on_click(cx.listener(|_, _, _, cx| cx.quit())),
-                    ),
+                    actions()
+                        .child(
+                            Button::new("close")
+                                .label(w.remove.close)
+                                .on_click(cx.listener(|_, _, _, cx| cx.quit())),
+                        )
+                        .when(removed.failed, |actions| {
+                            actions.child(self.action(
+                                "uninstall-again",
+                                w.remove.new_list,
+                                |_, _| Operation::UninstallPreview,
+                                cx,
+                            ))
+                        }),
                 ),
             Screen::Approve(approved) => column()
                 .gap(px(14.))
@@ -4300,6 +4327,7 @@ fn snapshots(output: PathBuf) {
                 ],
                 verified: true,
                 key_kept: false,
+                failed: false,
             }),
         ),
         (
@@ -4318,6 +4346,7 @@ fn snapshots(output: PathBuf) {
                 ],
                 verified: true,
                 key_kept: false,
+                failed: false,
             }),
         ),
         ("client-1b-invitation-removable", Screen::Invitation),
@@ -4660,8 +4689,8 @@ mod tests {
     use super::status_after_read;
     use super::{
         Enrolment, IncomingStep, LinkDecision, LinkNotice, MissingTool, Notice, Outcome, Reason,
-        Removed, Screen, Unreadable, after_failed_removal, failed_join, incoming_step,
-        join_failure, link_decision, link_waits, remove_everything, removed_title,
+        Removed, Screen, Unreadable, after_failed_removal, client_command_text, failed_join,
+        incoming_step, join_failure, link_decision, link_waits, remove_everything, removed_title,
         screen_without_tool, waiting_for_job_note,
     };
     #[cfg(feature = "snapshot")]
@@ -6928,6 +6957,69 @@ mod tests {
             removed.notes
         );
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn the_client_program_is_typed_with_its_full_path() {
+        assert_eq!(
+            client_command_text(std::path::Path::new("/opt/open-pact/open-pact-client")),
+            "/opt/open-pact/open-pact-client"
+        );
+        let spaced = client_command_text(std::path::Path::new("/Program Files/open-pact-client"));
+        assert!(
+            spaced.contains("\"/Program Files/open-pact-client\""),
+            "{spaced}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_removal_step_names_the_full_client_path_and_keeps_the_retry() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = std::env::temp_dir().join(format!(
+            "open-pact-app-fail-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let home = base.join("client");
+        let locked = home.join("vpn/111-22");
+        std::fs::create_dir_all(&locked).unwrap();
+        std::fs::write(home.join("claims.jsonl"), "x").unwrap();
+        std::fs::write(locked.join("ca.pem"), "x").unwrap();
+        let session = open_pact_client::Session::open(
+            Some(home.clone()),
+            PathBuf::from("/fictional/open-pact-client"),
+        )
+        .unwrap();
+        let plan = session.uninstall_plan().unwrap();
+        // A file in a folder that cannot be written is a step that fails.
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let outcome = block_on(remove_everything(&session, &plan, &[]));
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let removed = match outcome {
+            Ok(Outcome::Uninstalled(removed)) => removed,
+            Ok(other) => panic!("outcome {}", other.summary(&EN)),
+            Err(error) => panic!("failed: {error}"),
+        };
+        let _ = std::fs::remove_dir_all(&base);
+
+        assert!(removed.failed, "the screen keeps the retry button");
+        let notes: Vec<String> = removed.notes.iter().map(|note| note.text(&EN)).collect();
+        assert!(
+            notes
+                .iter()
+                .any(|note| note.contains("/fictional/open-pact-client uninstall")),
+            "{notes:?}"
+        );
+        assert!(
+            notes
+                .iter()
+                .all(|note| !note.contains("`open-pact-client uninstall`")),
+            "{notes:?}"
+        );
     }
 
     #[test]

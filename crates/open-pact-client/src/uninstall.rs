@@ -839,11 +839,28 @@ pub struct Run {
 pub struct Failure {
     pub left: Step,
     pub error: String,
+    /// The step is the delete of a TPM key whose name is not this home's: the key belongs to
+    /// another registration and must stay.
+    #[serde(skip)]
+    pub key_of_another_home: bool,
 }
 
 impl Failure {
     /// What the owner does next to finish what this step left.
     pub fn next_step(&self, client: &str) -> Option<String> {
+        if self.key_of_another_home
+            && matches!(
+                self.left,
+                Step::DeleteDeviceKey {
+                    store: KeyStore::Tpm,
+                    ..
+                }
+            )
+        {
+            return Some(
+                "The TPM key named in the marker belongs to another registration and must stay. Do not delete it. Remove the marker file only after you check which key is this home's.".into(),
+            );
+        }
         match &self.left {
             Step::DeleteDeviceKey {
                 store: KeyStore::Tpm,
@@ -921,9 +938,15 @@ pub(crate) async fn run(home: &Home, plan: &Plan, executable: &Path) -> Result<R
         let (changed, stopped) = execute(home, step, executable, &swapped).await;
         done.extend(changed);
         if let Some((error, left)) = stopped {
+            let key_of_another_home = matches!(
+                &left,
+                Step::DeleteDeviceKey { store: KeyStore::Tpm, tpm_key: Some(name), .. }
+                    if !DeviceKey::tpm_key_is_of_home(&home.0, name)
+            );
             failed.push(Failure {
                 left,
                 error: format!("{error:#}"),
+                key_of_another_home,
             });
         }
     }
@@ -2092,12 +2115,12 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn a_key_that_cannot_be_deleted_does_not_stop_the_files_and_keeps_its_marker() {
+    /// Runs an uninstall of a home whose TPM marker names `name_of(home)`. This computer is no
+    /// Windows, so the key step fails. Gives the failure, and checks that the files still went.
+    async fn failed_key_step(name_of: impl FnOnce(&Home) -> String) -> (Failure, String) {
         let (_dir, home) = joined_home(false);
-        // A TPM key that this computer cannot delete (it is no Windows): the step fails.
-        let name = "open-pact-fictional";
+        let name = name_of(&home);
+        let name = name.as_str();
         std::fs::write(home.file(KeyStore::Tpm.marker()), name).unwrap();
         let identities = DeviceKey::marker_identities(&home.0).unwrap();
         let mut list = plan_from(Facts {
@@ -2146,9 +2169,43 @@ mod tests {
             std::fs::read_to_string(home.file(KeyStore::Tpm.marker())).unwrap(),
             name
         );
+        (failure.clone(), name.to_string())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_key_that_cannot_be_deleted_does_not_stop_the_files_and_keeps_its_marker() {
+        let (failure, name) = failed_key_step(|home| {
+            crate::device_key::tpm_key_name(
+                std::fs::canonicalize(&home.0).unwrap().as_os_str(),
+                &uuid::Uuid::from_u128(7),
+            )
+        })
+        .await;
+        assert!(!failure.key_of_another_home);
         let next = failure.next_step("open-pact-client").unwrap();
         assert!(
-            next.contains("delete-device-key") && next.contains(name),
+            next.contains("delete-device-key") && next.contains(&format!("-delkey {name}")),
+            "{next}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_next_step_of_a_key_of_another_home_names_no_key_and_no_delete_command() {
+        let other = crate::device_key::tpm_key_name(
+            std::ffi::OsStr::new("/fictional/other-home"),
+            &uuid::Uuid::from_u128(9),
+        );
+        let (failure, name) = failed_key_step(|_| other).await;
+        assert!(failure.key_of_another_home);
+        let next = failure.next_step("open-pact-client").unwrap();
+        assert!(
+            next.contains("another registration")
+                && next.contains("must stay")
+                && !next.contains(&name)
+                && !next.contains("certutil")
+                && !next.contains("delete-device-key"),
             "{next}"
         );
     }
