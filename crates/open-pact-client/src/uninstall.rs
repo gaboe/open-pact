@@ -826,9 +826,43 @@ fn unchanged(home: &Home, plan: &Plan, executable: &Path) -> Result<()> {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Run {
     pub done: Vec<Step>,
+    /// The steps that failed, each with what is left of it and why. The run goes on past a failed
+    /// step, so the later steps ran. An empty list means that every step finished.
+    pub failed: Vec<Failure>,
     /// Folders that another folder or a link replaced since the list was made. They stay with
     /// everything in them. They are part of what is left, not of what the owner keeps.
     pub kept: Vec<PathBuf>,
+}
+
+/// A step that stopped on an error: what is left of it, and why it stopped.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Failure {
+    pub left: Step,
+    pub error: String,
+}
+
+impl Failure {
+    /// What the owner does next to finish what this step left.
+    pub fn next_step(&self, client: &str) -> Option<String> {
+        match &self.left {
+            Step::DeleteDeviceKey {
+                store: KeyStore::Tpm,
+                tpm_key,
+                ..
+            } => Some(match tpm_key {
+                Some(name) => format!(
+                    "Run `{client} delete-device-key` as the account that joined, or as administrator: `certutil -csp \"Microsoft Platform Crypto Provider\" -delkey {name}`. The marker file stays until the key is gone, because it holds the key name."
+                ),
+                None => format!(
+                    "Run `{client} delete-device-key` as the account that joined, or as administrator."
+                ),
+            }),
+            Step::DeleteDeviceKey { .. } => Some(format!("Run `{client} delete-device-key`.")),
+            _ => Some(format!(
+                "Fix the error above, then run `{client} uninstall` again."
+            )),
+        }
+    }
 }
 
 /// The folders of the list that are other folders now. The home itself must be the one of the
@@ -868,9 +902,10 @@ fn inside(relative: &str, swapped: &[String]) -> bool {
 }
 
 /// Does the steps of `plan`, in order, and gives the ones that changed something, each with what
-/// it really removed. A step whose target is gone already does nothing. A failure stops the run,
-/// and its error names what was done, down to the files of a step that it removed before it
-/// failed, and what is left. The run holds the uninstall lock, so no command that writes the job
+/// it really removed. A step whose target is gone already does nothing. A failed step does not
+/// stop the run: the later steps run, and `Run::failed` names what each failed step left. The
+/// key marker of a key that was not deleted stays, because it is the only record of the key
+/// name. The run holds the uninstall lock, so no command that writes the job
 /// or the claim files runs during it. The home is protected for the whole run, so a link at it
 /// stops the run before anything is removed; the empty home goes last, through the handle that
 /// was opened when the run began. Before the first change the run reads who the home and the
@@ -881,40 +916,23 @@ pub(crate) async fn run(home: &Home, plan: &Plan, executable: &Path) -> Result<R
     unchanged(home, plan, executable)?;
     let swapped = swapped_folders(home, plan)?;
     let mut done = Vec::new();
+    let mut failed = Vec::new();
     for step in &plan.steps {
         let (changed, stopped) = execute(home, step, executable, &swapped).await;
         done.extend(changed);
         if let Some((error, left)) = stopped {
-            let after: Vec<String> = plan
-                .steps
-                .iter()
-                .skip_while(|candidate| *candidate != step)
-                .skip(1)
-                .map(ToString::to_string)
-                .collect();
-            let mut not_done = vec![left.to_string()];
-            not_done.extend(after);
-            bail!(
-                "{error:#}\nDone: {}\nNot done: {}",
-                list_or_none(done.iter().map(ToString::to_string)),
-                not_done.join(" ")
-            );
+            failed.push(Failure {
+                left,
+                error: format!("{error:#}"),
+            });
         }
     }
     drop(protection);
     Ok(Run {
         done,
+        failed,
         kept: swapped.iter().map(|name| home.0.join(name)).collect(),
     })
-}
-
-fn list_or_none(items: impl Iterator<Item = String>) -> String {
-    let items: Vec<String> = items.collect();
-    if items.is_empty() {
-        "nothing".into()
-    } else {
-        items.join(" ")
-    }
 }
 
 /// What a step did: the part that changed something, and when it stopped on an error, that error
@@ -2054,17 +2072,84 @@ mod tests {
         std::fs::create_dir(home.file("claims.jsonl")).unwrap();
         std::fs::write(home.file("claims.jsonl/inner"), "x").unwrap();
 
-        let error = format!(
-            "{:#}",
-            run(&home, &approved, &executable()).await.unwrap_err()
+        let finished = run(&home, &approved, &executable()).await.unwrap();
+
+        assert!(
+            finished
+                .done
+                .iter()
+                .any(|step| step.to_string().contains("claim.lock")),
+            "{finished:?}"
+        );
+        assert!(!home.file("claim.lock").exists());
+        let [failure] = finished.failed.as_slice() else {
+            panic!("one failed step: {finished:?}");
+        };
+        let left = failure.left.to_string();
+        assert!(
+            left.contains("claims.jsonl") && !left.contains("claim.lock"),
+            "what is left excludes what went: {left}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_key_that_cannot_be_deleted_does_not_stop_the_files_and_keeps_its_marker() {
+        let (_dir, home) = joined_home(false);
+        // A TPM key that this computer cannot delete (it is no Windows): the step fails.
+        let name = "open-pact-fictional";
+        std::fs::write(home.file(KeyStore::Tpm.marker()), name).unwrap();
+        let identities = DeviceKey::marker_identities(&home.0).unwrap();
+        let mut list = plan_from(Facts {
+            home: home.0.clone(),
+            entries: list_home(&home.0).unwrap(),
+            job: None,
+            system_job: None,
+            tpm_key: Some(name.into()),
+            enrolled: None,
+            package: None,
+            job_identity: None,
+            tpm_deletable: true,
+            identities,
+            lock_file: None,
+            home_id: None,
+            folder_ids: Vec::new(),
+            tpm_owner: None,
+        });
+        list.identity = PlanIdentity::default();
+        assert!(
+            list.steps.iter().any(|step| matches!(
+                step,
+                Step::DeleteDeviceKey {
+                    store: KeyStore::Tpm,
+                    ..
+                }
+            )),
+            "{:?}",
+            list.steps
         );
 
-        let (done, not_done) = error.split_once("Not done:").expect(&error);
-        assert!(done.contains("claim.lock"), "{error}");
-        assert!(!home.file("claim.lock").exists());
+        let finished = run(&home, &list, &executable()).await.unwrap();
+
+        // The key step failed, and the files after it still went.
+        let [failure] = finished.failed.as_slice() else {
+            panic!("one failed step: {finished:?}");
+        };
+        assert!(matches!(failure.left, Step::DeleteDeviceKey { .. }));
         assert!(
-            not_done.contains("claims.jsonl") && !not_done.contains("claim.lock"),
-            "what is left excludes what went: {error}"
+            !home.file("enrolment.json").exists(),
+            "the rest of the list ran"
+        );
+        assert!(!home.file("claims.jsonl").exists());
+        // The marker is the only record of the key name, so it stays, and so does the home.
+        assert_eq!(
+            std::fs::read_to_string(home.file(KeyStore::Tpm.marker())).unwrap(),
+            name
+        );
+        let next = failure.next_step("open-pact-client").unwrap();
+        assert!(
+            next.contains("delete-device-key") && next.contains(name),
+            "{next}"
         );
     }
 

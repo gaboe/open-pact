@@ -132,7 +132,10 @@ pub use schedule::Retarget;
 pub use sent_data::{ClaimOrigin, SendResult, Sent, SentData};
 pub use session::{Cancelled, JoinChoices, Session};
 pub use status::{EnrolmentChanged, Options as StatusOptions};
-pub use uninstall::{Enrolled, Plan as UninstallPlan, Run as UninstallRun, Step as UninstallStep};
+pub use uninstall::{
+    Enrolled, Failure as UninstallFailure, Plan as UninstallPlan, Run as UninstallRun,
+    Step as UninstallStep,
+};
 pub use update::Notice;
 
 /// What a command line asks for, after a parser read it. The CLI maps its arguments to this and
@@ -4589,7 +4592,22 @@ async fn join(
     let status = resp.status();
     let body: Value = resp.json().await?;
     if !status.is_success() {
-        println!("Enrolment refused ({status}): {body}");
+        // Only a revoked device makes the keys useless: the gateway refuses its pseudonym for
+        // good, so the next join needs a new device key. Any other refusal keeps the keys. One
+        // message, so that the JSON error line carries the refusal and what happened to the keys.
+        let note = if refused_as_revoked(&body) {
+            drop(device);
+            match DeviceKey::delete(&home.0) {
+                Ok(()) => "The gateway revoked this device, so its device key was deleted. The next join makes a new one.".to_string(),
+                Err(error) => format!(
+                    "The gateway revoked this device. Its device key could not be deleted: {error:#} Run `{} delete-device-key` to delete it.",
+                    client_command(&home.0)
+                ),
+            }
+        } else {
+            keys_stay_line(&home.0)
+        };
+        println!("Enrolment refused ({status}): {body} {note}");
         return Ok(ExitCode::FAILURE);
     }
     home.write("manifest.toml", published.toml.as_bytes())?;
@@ -4676,6 +4694,23 @@ fn device_code(device: &Pseudonym) -> String {
     device.as_str().trim_start_matches("pseudonym:")[..12].to_string()
 }
 
+/// Whether the gateway refused an enrolment because the device is revoked.
+fn refused_as_revoked(body: &Value) -> bool {
+    body["reasons"]
+        .as_array()
+        .is_some_and(|reasons| reasons.iter().any(|reason| reason == "device revoked"))
+}
+
+/// The line after a refused enrolment that keeps the keys: nothing was registered, and the next
+/// join uses the keys that are in the home.
+fn keys_stay_line(home: &Path) -> String {
+    format!(
+        "Nothing was registered. The keys stay in {}; the next join uses them again. To remove them, run `{} uninstall`.",
+        uninstall::shown(home),
+        client_command(home)
+    )
+}
+
 /// The JSON result of an uninstall, the same object for an empty list and for a list that ran.
 /// `removed` holds what was really removed. `kept` is what is in the home now, as a new read of
 /// the disk says it. `verified` is false when that read failed: `kept` is then the list from
@@ -4727,7 +4762,9 @@ async fn uninstall_command(
     }
     if plan.steps.is_empty() {
         if json {
-            println!("{}", uninstall_report(&[], &plan, &plan.kept, true, None));
+            let mut report = uninstall_report(&[], &plan, &plan.kept, true, None);
+            report["failed"] = serde_json::json!([]);
+            println!("{report}");
         } else {
             println!("Nothing of open-pact is left in {}.", home.0.display());
             for note in plan.notes() {
@@ -4765,6 +4802,7 @@ async fn uninstall_command(
         uninstall::run(home, &plan, executable).await?
     };
     let removed = run.done;
+    let failed = run.failed;
     // What is in the home now comes from a new read, not from the list before the run. A folder
     // that the run left because it was swapped stays where it is, and the report says so.
     let after = uninstall::plan(home, executable);
@@ -4781,10 +4819,9 @@ async fn uninstall_command(
         Err(_) => (plan.kept.clone(), false),
     };
     if json {
-        println!(
-            "{}",
-            uninstall_report(&removed, &plan, &kept, verified, after.as_ref().ok())
-        );
+        let mut report = uninstall_report(&removed, &plan, &kept, verified, after.as_ref().ok());
+        report["failed"] = failed_report(&failed, &client_command(&home.0));
+        println!("{report}");
     } else {
         for step in &removed {
             println!("Done. {step}");
@@ -4816,8 +4853,41 @@ async fn uninstall_command(
                 }
             }
         }
+        if !failed.is_empty() {
+            println!("Not everything was removed. What is left:");
+            let client = client_command(&home.0);
+            for failure in &failed {
+                println!("  - {}", failure.left);
+                println!("    Why: {}", failure.error);
+                if let Some(next) = failure.next_step(&client) {
+                    println!("    Next: {next}");
+                }
+            }
+        }
     }
-    Ok(ExitCode::SUCCESS)
+    // Something is left: the exit code says so, also under --json.
+    Ok(if failed.is_empty() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    })
+}
+
+/// The `failed` array of the JSON result of an uninstall: each step that stopped on an error,
+/// what is left of it, why, and the next step of the owner. Empty when every step finished.
+fn failed_report(failed: &[uninstall::Failure], client: &str) -> Value {
+    Value::Array(
+        failed
+            .iter()
+            .map(|failure| {
+                serde_json::json!({
+                    "left": failure.left,
+                    "error": failure.error,
+                    "next": failure.next_step(client),
+                })
+            })
+            .collect(),
+    )
 }
 
 /// The command prefix the owner types next: with `--home` only when join used another home.
@@ -16219,6 +16289,90 @@ grace = "1d"
             "{lines:?}"
         );
         assert!(lines.iter().all(|line| line.get("result").is_none()));
+    }
+
+    /// A join with a software key that the gateway refuses with `body`. Gives the home folder.
+    async fn refused_join(body: Value) -> tempfile::TempDir {
+        let witness = Witness::new();
+        let toml = witnessed_manifest(&witness);
+        let company = Company::new();
+        let published = Company::published(&toml, &company.key);
+        let log = company.log.vkey();
+        let mut checkpoint = company.sign(&Checkpoint {
+            origin: company.log.origin().into(),
+            size: 1,
+            root: LogHash([3; 32]),
+        });
+        witness.cosign(
+            &mut checkpoint,
+            u64::try_from(time::OffsetDateTime::now_utc().unix_timestamp()).unwrap(),
+        );
+        let checkpoint = checkpoint.to_string();
+        let gateway = FakeGateway::start(move |line, _| match line {
+            "GET /v1/manifest" => (200, published.clone()),
+            "GET /v1/log/key" => (200, format!("{log}\n")),
+            "GET /v1/log/checkpoint" => (200, checkpoint.clone()),
+            "POST /v1/enroll" => (403, body.to_string()),
+            _ => not_found(),
+        })
+        .await;
+        let invitation = Invitation::new(
+            &gateway.url,
+            &PublicKey::from(&company.key),
+            &company.log,
+            open_pact_core::InvitationCode::from_bytes([7; 32]),
+        )
+        .encode();
+        let dir = tempfile::tempdir().unwrap();
+        let (_capture, json) = json_capture();
+        let code = join_json(
+            &Home(dir.path().to_path_buf()),
+            Some(&invitation),
+            true,
+            JoinOptions {
+                insecure_dev: false,
+                executable: &std::env::current_exe().unwrap(),
+                no_wait: false,
+                poll_interval: Duration::from_millis(1),
+            },
+            json,
+        )
+        .await;
+        assert_eq!(code, ExitCode::FAILURE);
+        dir
+    }
+
+    #[tokio::test]
+    async fn a_refused_join_keeps_the_keys_for_the_next_join() {
+        let dir = refused_join(json!({"status":"denied","reasons":["invalid invitation"]})).await;
+
+        assert!(dir.path().join("owner-dev.pem").exists());
+        assert!(dir.path().join("device-dev.pem").exists());
+        let line = keys_stay_line(dir.path());
+        assert!(
+            line.contains("Nothing was registered") && line.contains("the next join uses them"),
+            "{line}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_join_for_a_revoked_device_deletes_the_device_key_and_keeps_the_owner_key() {
+        let dir = refused_join(json!({"status":"denied","reasons":["device revoked"]})).await;
+
+        assert!(
+            !dir.path().join("device-dev.pem").exists(),
+            "the revoked key is useless"
+        );
+        assert!(dir.path().join("owner-dev.pem").exists());
+    }
+
+    #[test]
+    fn only_the_reason_device_revoked_counts_as_a_revoked_refusal() {
+        assert!(refused_as_revoked(&json!({"reasons":["device revoked"]})));
+        assert!(!refused_as_revoked(
+            &json!({"reasons":["invalid invitation"]})
+        ));
+        assert!(!refused_as_revoked(&json!({"status":"denied"})));
     }
 
     #[tokio::test]

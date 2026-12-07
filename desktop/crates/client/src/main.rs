@@ -540,6 +540,19 @@ async fn remove_everything(
     removed
         .notes
         .extend(finished.kept.iter().cloned().map(RemovalNote::Kept));
+    // A step that failed does not stop the run. The screen says why, and what to do next, in the
+    // words of the client library, below the title that says that open-pact is only partly removed.
+    removed.notes.extend(library_notes(
+        finished
+            .failed
+            .iter()
+            .flat_map(|failure| {
+                let mut lines = vec![format!("{}: {}", failure.left, failure.error)];
+                lines.extend(failure.next_step("open-pact-client"));
+                lines
+            })
+            .collect(),
+    ));
     match session.uninstall_plan() {
         Ok(left) => {
             removed.verified = true;
