@@ -1959,6 +1959,7 @@ impl AppView {
                 ) {
                     self.check_line = None;
                 }
+                self.drop_claim_of_a_job_device();
             }
             Ok(Outcome::Scheduled(status, active)) => {
                 self.active = active;
@@ -2010,7 +2011,10 @@ impl AppView {
                 self.show_status(status);
             }
             // The job measured and sent. This window shows its status and holds no claim of its own.
-            Ok(Outcome::SystemCheck(status, _)) => self.show_status(status),
+            Ok(Outcome::SystemCheck(status, _)) => {
+                self.show_status(status);
+                self.drop_claim_of_a_job_device();
+            }
             Ok(Outcome::NotChanged) => self.error = Some(Notice::NotChanged),
             Ok(Outcome::Refused(notice)) => self.error = Some(notice),
             Ok(Outcome::Rechecked(check, status, note, reading)) => {
@@ -2472,6 +2476,14 @@ impl AppView {
             replacement,
             self.lang.words().status.administrator_by_it,
         )
+    }
+
+    /// On a device whose SYSTEM job measures and sends, the window holds no result of its own: a
+    /// check that the window made before the job took over would hide the job's newer values.
+    fn drop_claim_of_a_job_device(&mut self) {
+        if self.system_measures {
+            self.last_check = None;
+        }
     }
 
     fn show_status(&mut self, mut status: Report) {
@@ -8545,6 +8557,42 @@ mod tests {
             view.update_in(cx, |view, _, _| {
                 assert_eq!(view.check_line, Some(CheckLine::SystemJobLate));
                 assert!(view.last_check.is_none());
+            });
+        }
+
+        /// A check that the window made before the job took over does not hide the job's newer
+        /// values: a refresh and a check on the job both drop it.
+        #[cfg(debug_assertions)]
+        #[gpui::test]
+        fn a_local_check_of_an_open_window_gives_way_to_the_system_job(cx: &mut TestAppContext) {
+            let (view, cx) = window(cx, samples::report_good());
+            draw(cx);
+            for system_reply in [false, true] {
+                view.update_in(cx, |view, _, cx| {
+                    view.busy = true;
+                    view.last_check = Some(samples::current_state_check());
+                    let status = samples::report_system_job_works();
+                    let reply = if system_reply {
+                        Outcome::SystemCheck(
+                            status,
+                            open_pact_client::SystemCheck {
+                                finished: true,
+                                last_check: None,
+                            },
+                        )
+                    } else {
+                        Outcome::Status(status)
+                    };
+                    view.on_reply(Ok(reply), cx);
+                    assert!(view.last_check.is_none(), "system reply {system_reply}");
+                });
+            }
+            // A device without a job that measures keeps the check of its own window.
+            view.update_in(cx, |view, _, cx| {
+                view.busy = true;
+                view.last_check = Some(samples::current_state_check());
+                view.on_reply(Ok(Outcome::Status(samples::report_good())), cx);
+                assert!(view.last_check.is_some());
             });
         }
 

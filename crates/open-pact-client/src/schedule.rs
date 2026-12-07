@@ -1033,6 +1033,7 @@ impl Job {
     /// The job runs as SYSTEM, so `~` paths come from `user_home`, not from the
     /// SYSTEM profile.
     fn for_system(mut self, user_home: &Path) -> Result<Self> {
+        validate_windows_home(user_home)?;
         self.argv.extend([
             "--system".into(),
             "--user-home".into(),
@@ -1742,8 +1743,11 @@ fn system_task_sddl(sid: &str) -> String {
     format!("D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FRFX;;;{sid})")
 }
 
-/// The script that sets that descriptor on the task that was just created. It runs after the
-/// create, so the task of a user that a plant left never keeps its own descriptor.
+/// The script that gives the task that descriptor, and writes only when the task has another one.
+/// The descriptor is part of the definition of a current SYSTEM task, so every path that finds the
+/// task (an install, an update, a refresh, a `schedule on --system` with no change) runs it through
+/// `apply_task_security`. It runs after a create, so the task of a user that a plant left never
+/// keeps its own descriptor.
 fn windows_task_security_script(job: &Job, sid: &str) -> Result<String> {
     if !crate::machine::is_account_sid(sid) {
         bail!("the account SID is not the SID of an account");
@@ -1753,7 +1757,9 @@ fn windows_task_security_script(job: &Job, sid: &str) -> Result<String> {
         r#"{query}
 if ($null -eq $task) {{ throw 'the SYSTEM task is not there to set its security' }}
 if (-not (IsSystemTask $task)) {{ throw 'the task is not a SYSTEM task, so its security stays as it is' }}
-$task.SetSecurityDescriptor({sddl}, 0)
+$want = New-Object Security.AccessControl.RawSecurityDescriptor({sddl})
+$have = New-Object Security.AccessControl.RawSecurityDescriptor($task.GetSecurityDescriptor(4))
+if ($have.GetSddlForm('Access') -ne $want.GetSddlForm('Access')) {{ $task.SetSecurityDescriptor({sddl}, 0) }}
 "#,
         sddl = powershell_literal(&system_task_sddl(sid)),
     ))
@@ -1774,9 +1780,13 @@ fn task_security_profile(
         .flatten()
 }
 
-/// Sets the security descriptor of the existing SYSTEM task for the account that owns `profile`.
-/// Without a single account for the profile, the task keeps the descriptor it has.
+/// Gives the existing SYSTEM task the descriptor for the account that owns `profile`, when it has
+/// another one. It is the one owner of that check. Without a single account for the profile, the
+/// task keeps the descriptor it has. Both paths are checked as an install checks them: the
+/// scheduler expands `%` and `$` in the action.
 fn apply_task_security(home: &Home, machine: &Path, profile: &Path) -> Result<()> {
+    validate_windows_home(&home.0)?;
+    validate_windows_home(profile)?;
     let Some(sid) = crate::machine::profile_sid(profile) else {
         return Ok(());
     };
@@ -4675,8 +4685,16 @@ fn system_job_from(
         match observe_task(home) {
             Ok(observed) => {
                 let task = observed.system_task(machine, &home.0, fallback);
+                // A task of ours that is enabled and still checked lately runs, only its wake or its
+                // definition differs: the job measures, as it does for a standard user's reading.
+                let runs = observed
+                    .windows_task
+                    .as_ref()
+                    .is_some_and(|task| task.enabled)
+                    && last_check.is_some_and(|last| system_state_is_fresh(last, now));
                 let job = match &task {
                     SystemTask::Missing => JobStatus::Missing,
+                    SystemTask::Ours { current: false, .. } if runs => JobStatus::SystemWorks,
                     SystemTask::User | SystemTask::Ours { current: false, .. } => {
                         JobStatus::Outdated
                     }
@@ -5405,7 +5423,8 @@ fn retarget_user_job_with(
 /// A package upgrade replaces the machine client in place, so the SYSTEM task runs the new file
 /// at its next wake but keeps the definition the old client wrote. The SYSTEM wake compares its
 /// own task with the definition this client installs and rewrites it in place when they differ.
-/// Only a task that is already ours, once per client version. `true` when it rewrote the task.
+/// Only a task that is already ours, once per client version. A current task gets its security
+/// descriptor checked too. `true` when it rewrote the task.
 fn refresh_system_job(
     home: &Home,
     state_home: &Home,
@@ -5417,12 +5436,12 @@ fn refresh_system_job(
         state_home,
         machine,
         profile,
+        // A rewrite and a task that is already current both end here: the descriptor is part of
+        // the definition, and a task of an older client has none for the account of the job.
+        || apply_task_security(home, machine, profile),
         |desired| observe(home, Some(desired), false, machine),
         |job, seen| {
-            windows_powershell_write(&windows_refresh_system_script(job, machine, seen))?;
-            // `/Change /TR` keeps the descriptor the task has, and a task of an older client has
-            // none for the account of the job.
-            apply_task_security(home, machine, profile)
+            windows_powershell_write(&windows_refresh_system_script(job, machine, seen)).map(drop)
         },
     )
 }
@@ -5432,6 +5451,7 @@ fn refresh_system_job_with(
     state_home: &Home,
     machine: &Path,
     profile: &Path,
+    secure: impl FnOnce() -> Result<()>,
     observe_job: impl FnOnce(&Applied) -> Result<Observed>,
     rewrite: impl FnOnce(&Job, &WindowsTaskState) -> Result<()>,
 ) -> Result<bool> {
@@ -5457,11 +5477,13 @@ fn refresh_system_job_with(
         user_home: Some(profile.clone()),
     };
     let observed = observe_job(&desired)?;
-    if !matches!(
-        observed.system_task(machine, &home.0, Some(&profile)),
-        SystemTask::Ours { current: false, .. }
-    ) {
-        return Ok(false);
+    match observed.system_task(machine, &home.0, Some(&profile)) {
+        SystemTask::Ours { current: true, .. } => {
+            secure()?;
+            return Ok(false);
+        }
+        SystemTask::Ours { current: false, .. } => {}
+        _ => return Ok(false),
     }
     // A task that an administrator turned off stays off: the rewrite would enable it again.
     let Some(seen) = observed.windows_task.as_ref().filter(|task| task.enabled) else {
@@ -5470,6 +5492,7 @@ fn refresh_system_job_with(
     let mut job = Job::new(machine, &home.0)?.for_system(&profile)?;
     job.log = text(&state_home.file(JOB_LOG))?.into();
     rewrite(&job, seen)?;
+    secure()?;
     Ok(true)
 }
 
@@ -10077,6 +10100,129 @@ Write-Output 'limited_uninstall_removed_task_without_protected_access'
     }
 
     #[test]
+    fn an_enabled_task_of_ours_with_another_wake_still_measures_while_it_checks() {
+        let (_dir, home, _state, profile, _listed) = system_wake_home();
+        let args = machine_args(&home.0, &profile);
+        let now = 1_800_000_000;
+        let inspect = |enabled: bool, last: Option<i64>| {
+            let mut task = task_state(&[(MACHINE, &args)]);
+            task.repetition = Some("PT5M".into());
+            task.enabled = enabled;
+            system_job_from(
+                &home,
+                MachineClient::Missing,
+                true,
+                Path::new(MACHINE),
+                Some(&profile),
+                StateReading {
+                    last_check: last,
+                    now,
+                },
+                |_| Ok(observed_task("system", &task)),
+            )
+            .unwrap()
+            .job
+        };
+        // The task runs the machine client, so the job measures: the app asks it and sends nothing.
+        assert_eq!(inspect(true, Some(now - 60)), JobStatus::SystemWorks);
+        // A task that is off, or that has not checked lately, measures nothing.
+        assert_eq!(inspect(false, Some(now - 60)), JobStatus::Outdated);
+        assert_eq!(inspect(true, None), JobStatus::Outdated);
+        assert_eq!(
+            inspect(true, Some(now - SYSTEM_STATE_FRESH_SECS - 1)),
+            JobStatus::Outdated
+        );
+    }
+
+    #[test]
+    fn a_system_wake_checks_the_task_security_of_a_current_and_of_a_rewritten_task() {
+        for (name, outdated) in [("current", false), ("outdated", true)] {
+            let (_dir, home, state, profile, _listed) = system_wake_home();
+            let args = machine_args(&home.0, &profile);
+            let mut task = task_state(&[(MACHINE, &args)]);
+            if outdated {
+                task.repetition = Some("PT5M".into());
+            }
+            let secure_calls = std::cell::Cell::new(0);
+            let rewrite_calls = std::cell::Cell::new(0);
+            let result = refresh_system_job_with(
+                &home,
+                &state,
+                Path::new(MACHINE),
+                &profile,
+                || {
+                    secure_calls.set(secure_calls.get() + 1);
+                    Ok(())
+                },
+                |_| Ok(observed_task("system", &task)),
+                |_, _| {
+                    rewrite_calls.set(rewrite_calls.get() + 1);
+                    Ok(())
+                },
+            );
+            assert_eq!(result.unwrap(), outdated, "{name}");
+            assert_eq!(secure_calls.get(), 1, "{name}: security");
+            assert_eq!(
+                rewrite_calls.get(),
+                usize::from(outdated),
+                "{name}: rewrite"
+            );
+        }
+        // A task that is not ours, a user task and a missing one keep the descriptor they have.
+        for name in ["another program", "a user task", "missing"] {
+            let (_dir, home, state, profile, _listed) = system_wake_home();
+            let args = machine_args(&home.0, &profile);
+            let observed = match name {
+                "another program" => observed_task(
+                    "system",
+                    &task_state(&[(r"C:\other\open-pact-client.exe", &args)]),
+                ),
+                "a user task" => observed_task("user", &task_state(&[(MACHINE, &args)])),
+                _ => Observed::default(),
+            };
+            refresh_system_job_with(
+                &home,
+                &state,
+                Path::new(MACHINE),
+                &profile,
+                || unreachable!("{name}: no descriptor is set"),
+                |_| Ok(observed),
+                |_, _| unreachable!(),
+            )
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn a_home_with_a_scheduler_expansion_is_refused_before_the_task_security_is_written() {
+        for bad in [r"C:\Example%USERNAME%\pact", r"C:\Example$(Arg0)\pact"] {
+            let bad = Path::new(bad);
+            let ok = Home(PathBuf::from(r"C:\Example user\pact"));
+            // The profile of an old task, and the state folder: both are checked before any script.
+            assert!(apply_task_security(&ok, Path::new(MACHINE), bad).is_err());
+            assert!(
+                apply_task_security(&Home(bad.to_path_buf()), Path::new(MACHINE), &ok.0).is_err()
+            );
+            assert!(
+                Job::new(Path::new(MACHINE), &ok.0)
+                    .unwrap()
+                    .for_system(bad)
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn the_task_security_script_writes_only_when_the_descriptor_differs() {
+        let job = Job::new(Path::new("client.exe"), Path::new("fixture-home")).unwrap();
+        let script = windows_task_security_script(&job, FICTIONAL_SID).unwrap();
+        let read = script.find("$task.GetSecurityDescriptor(4)").unwrap();
+        let compare = script.find("GetSddlForm('Access') -ne").unwrap();
+        let write = script.find("$task.SetSecurityDescriptor(").unwrap();
+        assert!(read < compare && compare < write, "{script}");
+    }
+
+    #[test]
     fn the_last_check_is_read_from_the_state_of_the_job() {
         #[derive(Deserialize)]
         struct Seen {
@@ -12497,6 +12643,7 @@ Write-Output 'refused'
             &state,
             Path::new(MACHINE),
             &profile,
+            || Ok(()),
             |desired| {
                 *observed_for.borrow_mut() = Some(desired.clone());
                 Ok(observed_task("system", &old))
@@ -12543,6 +12690,7 @@ Write-Output 'refused'
             &state,
             Path::new(MACHINE),
             &profile,
+            || Ok(()),
             |_| unreachable!("one look for each client version"),
             |_, _| unreachable!("one rewrite for each client version"),
         );
@@ -12573,6 +12721,7 @@ Write-Output 'refused'
                 &state,
                 Path::new(MACHINE),
                 &profile,
+                || Ok(()),
                 |_| Ok(observed),
                 |_, _| unreachable!("{name}: nothing to rewrite"),
             );
@@ -12596,6 +12745,7 @@ Write-Output 'refused'
             &state,
             Path::new(MACHINE),
             &profile,
+            || Ok(()),
             |_| unreachable!("a user job is not looked at"),
             |_, _| unreachable!("a user job is not rewritten"),
         );
@@ -12613,6 +12763,7 @@ Write-Output 'refused'
             &state,
             Path::new(MACHINE),
             &profile,
+            || Ok(()),
             |_| Ok(observed_task("system", &old)),
             |_, _| bail!("the scheduler refused"),
         );
@@ -12629,6 +12780,7 @@ Write-Output 'refused'
             &state,
             Path::new(MACHINE),
             &profile,
+            || Ok(()),
             |_| unreachable!("one attempt for each client version"),
             |_, _| unreachable!(),
         );
@@ -12641,6 +12793,7 @@ Write-Output 'refused'
             &state,
             Path::new(MACHINE),
             &profile,
+            || Ok(()),
             |_| {
                 looked.set(true);
                 Ok(Observed::default())
@@ -12762,6 +12915,7 @@ Write-Output 'refused'
             &state,
             Path::new(MACHINE),
             &profile,
+            || Ok(()),
             |_| Ok(observed_task("system", &off)),
             |_, _| unreachable!("a disabled task is not rewritten, because the rewrite enables it"),
         );
