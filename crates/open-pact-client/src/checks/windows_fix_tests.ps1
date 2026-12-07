@@ -273,14 +273,19 @@ try {
     Case '13 a failed WMI read falls back to the Shell property, and a standard user never asks WMI' {
         $admin = $true
         function Get-CimInstance { throw 'No WMI' }
-        function New-Object { param($ComObject) return [pscustomobject]@{} | Add-Member ScriptMethod NameSpace { param($d) return [pscustomobject]@{Self=[pscustomobject]@{}} } -PassThru }
+        function New-Object {
+            param($ComObject)
+            $self = [pscustomobject]@{} | Add-Member ScriptMethod ExtendedProperty { param($n) return '1' } -PassThru
+            return [pscustomobject]@{} | Add-Member ScriptMethod NameSpace { param($d) return [pscustomobject]@{Self=$self} } -PassThru
+        }
         $actual = (Tokens @(Section 'bitlocker')).bitlocker
-        Assert ($actual -eq '') "Expected an empty value when both reads fail, got '$actual'"
+        Assert ($actual -eq '1') "Expected the Shell code when WMI fails, got '$actual'"
         $admin = $false
         $script:asked = $false
         function Get-CimInstance { $script:asked = $true; throw 'No WMI' }
-        $null = Tokens @(Section 'bitlocker')
+        $actual = (Tokens @(Section 'bitlocker')).bitlocker
         Assert (-not $script:asked) 'A standard user must not query Win32_EncryptableVolume'
+        Assert ($actual -eq '1') "Expected the Shell code for a standard user, got '$actual'"
     }
 } finally { Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue }
 if ($failures.Count -gt 0) { throw "$($failures.Count) Windows fix regressions failed: $($failures -join ', ')" }

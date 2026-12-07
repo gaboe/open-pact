@@ -580,6 +580,8 @@ pub struct IssueWords {
     /// The same item under a denial: access has stopped already, so this one is a second reason
     /// that would block on its own when its grace ends.
     pub would_also_block: fn(&str, &str) -> String,
+    /// The same item under a denial after its grace ended: still a second reason, never the end of access.
+    pub also_blocks_since: fn(&str) -> String,
     pub access_ended: fn(&str) -> String,
     pub refused_by_gateway: fn(&str) -> String,
     /// The rows of an item that shows the device apart from the company verdict.
@@ -1686,6 +1688,11 @@ pub(crate) mod wording_checks {
             (en.issue.would_also_block)("x", "y"),
             (cs.issue.would_also_block)("x", "y"),
             "IssueWords::would_also_block"
+        );
+        assert_ne!(
+            (en.issue.also_blocks_since)("x"),
+            (cs.issue.also_blocks_since)("x"),
+            "IssueWords::also_blocks_since"
         );
         assert_ne!(
             (en.issue.access_ended)("x"),

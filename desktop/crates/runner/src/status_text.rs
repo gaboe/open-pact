@@ -890,6 +890,7 @@ pub fn issue_view_on_device(
             Some(match time_left(w, deadline, now) {
                 Some(left) if denied => (words.would_also_block)(&left, &when(deadline)),
                 Some(left) => (words.access_ends)(&left, &when(deadline)),
+                None if denied => (words.also_blocks_since)(&when(deadline)),
                 None => (words.access_ended)(&when(deadline)),
             }),
         ),
@@ -2581,6 +2582,39 @@ mod tests {
             view.note.as_deref(),
             Some("Would also block VPN on 18 Nov, 20:10 (in 2 days)")
         );
+    }
+
+    fn denied_warning_note(message: &str, now: &str) -> Option<String> {
+        let mut status = samples::report_current_state();
+        let claim = status.last_claim.as_mut().expect("a last claim");
+        claim.response = "denied".into();
+        let device = Device {
+            last_claim: status.last_claim.as_ref(),
+            ..Device::default()
+        };
+        issue_view_on_device(&EN, &issue(message, None), None, at(now), prague(), &device).note
+    }
+
+    #[test]
+    fn a_warning_under_a_denial_never_says_access_stopped_after_its_deadline() {
+        let note = denied_warning_note(
+            "Gateway at 2026-11-16T14:10:35Z: firewall = off, on required, access ends in 2d 5h",
+            "2026-11-18T19:11:00Z",
+        )
+        .expect("a note");
+        assert_eq!(note, "Would also have blocked VPN since 18 Nov, 20:10");
+        assert!(!note.contains("stopped"));
+    }
+
+    #[test]
+    fn a_warning_with_a_zero_grace_under_a_denial_never_says_access_stopped() {
+        let note = denied_warning_note(
+            "Gateway at 2026-11-16T14:10:35Z: firewall = off, on required, access ends in 0m",
+            "2026-11-16T15:00:00Z",
+        )
+        .expect("a note");
+        assert!(note.starts_with("Would also"), "{note}");
+        assert!(!note.contains("stopped"));
     }
 
     #[test]

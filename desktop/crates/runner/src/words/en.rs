@@ -505,6 +505,7 @@ pub const WORDS: Words = Words {
         would_also_block: |left: &str, when: &str| {
             format!("Would also block VPN on {when} ({left})")
         },
+        also_blocks_since: |when: &str| format!("Would also have blocked VPN since {when}"),
         access_ended: |when: &str| format!("VPN access stopped {when}"),
         refused_by_gateway: |when: &str| format!("Your company refused this on {when}"),
         now_on_device: |value: &str, checked: &str| {

@@ -545,6 +545,7 @@ pub const WORDS: Words = Words {
         would_also_block: |left: &str, when: &str| {
             format!("Také by zablokovalo VPN: {when} ({left})")
         },
+        also_blocks_since: |when: &str| format!("Také by blokoval VPN od {when}"),
         access_ended: |when: &str| format!("Přístup k VPN skončil {when}"),
         refused_by_gateway: |when: &str| format!("Firma to odmítla {when}"),
         now_on_device: |value: &str, checked: &str| {
