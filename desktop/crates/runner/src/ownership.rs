@@ -589,13 +589,15 @@ pub fn msi_removal_script(
     ];
     if system_job {
         // A client that cannot start throws, so the call sits in a try that reaches Stop-WithFailure.
+        // The reset keeps a value left by an earlier command from passing the check after a client that did not start.
+        lines.push("$LASTEXITCODE = 1".to_owned());
         lines.push(format!(
             "try {{ & {} --home {} schedule off --system }} catch {{ Stop-WithFailure 'schedule off' 1 }}",
             powershell_literal(&machine.to_string_lossy()),
             powershell_literal(&home.to_string_lossy()),
         ));
         lines.push(
-            "if ($LASTEXITCODE -ne 0) { Stop-WithFailure 'schedule off' $LASTEXITCODE }".to_owned(),
+            "if (-not $? -or $LASTEXITCODE -ne 0) { Stop-WithFailure 'schedule off' $LASTEXITCODE }".to_owned(),
         );
     }
     lines.push(format!(
@@ -627,8 +629,9 @@ pub fn msi_removal_commands_text(
         return msi;
     }
     // The MSI goes only after the schedule off step succeeded: a failed step leaves the SYSTEM job registered.
+    // The reset and the $? check cover a client that does not start, which leaves $LASTEXITCODE unchanged.
     format!(
-        "{}; if ($LASTEXITCODE -eq 0) {{ {msi} }}",
+        "$LASTEXITCODE = 1; {}; if ($? -and $LASTEXITCODE -eq 0) {{ {msi} }}",
         system_off_command_text(machine, home)
     )
 }
@@ -1386,8 +1389,9 @@ mod tests {
         let code = "{E1B7C572-13D3-4628-AFF3-453C870603F6}";
         let script = msi_removal_script(machine, home, true, 4242, code);
         assert!(script.contains(
-            "if ($LASTEXITCODE -ne 0) { Stop-WithFailure 'schedule off' $LASTEXITCODE }"
+            "if (-not $? -or $LASTEXITCODE -ne 0) { Stop-WithFailure 'schedule off' $LASTEXITCODE }"
         ));
+        assert!(script.contains("\n$LASTEXITCODE = 1\ntry { & "), "{script}");
         assert!(script.contains(
             "if (@(0, 1641, 3010) -notcontains $msi.ExitCode) { Stop-WithFailure 'msiexec' $msi.ExitCode }"
         ));
@@ -1416,8 +1420,9 @@ mod tests {
         let code = "{E1B7C572-13D3-4628-AFF3-453C870603F6}";
         let text = msi_removal_commands_text(machine, home, true, code);
         assert!(text.contains("schedule off --system"), "{text}");
+        assert!(text.starts_with("$LASTEXITCODE = 1; & '"), "{text}");
         assert!(text.ends_with(
-            "; if ($LASTEXITCODE -eq 0) { msiexec.exe /x '{E1B7C572-13D3-4628-AFF3-453C870603F6}' /passive /norestart }"
+            "; if ($? -and $LASTEXITCODE -eq 0) { msiexec.exe /x '{E1B7C572-13D3-4628-AFF3-453C870603F6}' /passive /norestart }"
         ));
         assert!(!msi_removal_commands_text(machine, home, false, code).contains("schedule off"));
     }
@@ -1429,7 +1434,9 @@ mod tests {
         let code = "{E1B7C572-13D3-4628-AFF3-453C870603F6}";
         let text = msi_removal_commands_text(machine, home, true, code);
         let off = text.find("schedule off --system").unwrap();
-        let gate = text.find("if ($LASTEXITCODE -eq 0) { msiexec.exe").unwrap();
+        let gate = text
+            .find("if ($? -and $LASTEXITCODE -eq 0) { msiexec.exe")
+            .unwrap();
         assert!(off < gate, "{text}");
         assert_eq!(text.matches("msiexec.exe").count(), 1);
         assert!(!text.contains("\n"));
