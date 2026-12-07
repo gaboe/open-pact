@@ -1149,9 +1149,29 @@ pub fn check(runner: &Runner) -> Result<Option<String>, CheckError> {
     let exe = std::env::current_exe().unwrap_or_default();
     let source = check_source(Platform::current(), &exe.to_string_lossy());
     let call = source_invocation(Platform::current(), source);
-    let log = runner
-        .run(std::path::Path::new(&call.program), &call.args)
-        .map_err(CheckError::Run)?;
+    check_call(runner, &call, source)
+}
+
+/// Runs the check `call` and logs its answer. A check that fails or breaks off logs the start of
+/// its answer, cut, as a check without a version does: the release document never stays in the log.
+fn check_call(
+    runner: &Runner,
+    call: &Invocation,
+    source: CheckSource,
+) -> Result<Option<String>, CheckError> {
+    let (index, outcome) = runner.run_logged(std::path::Path::new(&call.program), &call.args);
+    let log = match outcome {
+        Ok(log) => log,
+        Err(error) => {
+            let answer = runner
+                .logs()
+                .get(index)
+                .map(|entry| entry.stdout.clone())
+                .unwrap_or_default();
+            log_answer(runner, index, None, &answer);
+            return Err(CheckError::Run(error));
+        }
+    };
     let latest = match source {
         CheckSource::Release => latest_version(&log.stdout),
         CheckSource::ScoopBucket => manifest_version(&log.stdout),
@@ -2295,6 +2315,25 @@ mod tests {
             logged_answer(version.as_deref(), &release),
             "latest release: 0.10.4"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_check_logs_the_start_of_its_answer_cut() {
+        let runner = Runner::default();
+        let release = format!(
+            r#"{{"tag_name":"v999.0.0","assets":[{}]}}"#,
+            vec![r#"{"name":"a-very-long-file-name.zip"}"#; 200].join(",")
+        );
+        let script = format!("printf '%s' '{release}'; exit 18");
+        let call = Invocation::new("/bin/sh", &["-c", script.as_str()]);
+        let result = check_call(&runner, &call, CheckSource::Release);
+        assert!(matches!(result, Err(CheckError::Run(_))), "{result:?}");
+        let logs = runner.logs();
+        assert_eq!(logs.len(), 1);
+        assert_eq!(logs[0].exit, Some(18));
+        assert!(logs[0].stdout.contains("cut to"), "{:?}", logs[0].stdout);
+        assert!(logs[0].stdout.len() < 500, "{}", logs[0].stdout.len());
     }
 
     #[cfg(unix)]

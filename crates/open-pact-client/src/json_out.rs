@@ -139,6 +139,8 @@ struct State {
     waiting: bool,
     claim: Option<ClaimReport>,
     notes: Vec<String>,
+    /// Lines that an app gives to the details for IT, not to the owner.
+    for_it: Vec<String>,
     partial: String,
     /// A warning that the command printed and that a caller shows apart from the notes.
     warning: Option<String>,
@@ -303,6 +305,16 @@ pub(crate) fn last_note() -> Option<String> {
             .map(str::to_owned)
     })
     .flatten()
+}
+
+/// Keeps a line that only IT reads: an app gives it to the details for IT.
+pub(crate) fn keep_for_it(text: String) {
+    with(|json| json.state.lock().unwrap().for_it.push(text));
+}
+
+/// The lines that were kept for IT, oldest first.
+pub(crate) fn take_for_it() -> Vec<String> {
+    with(|json| std::mem::take(&mut json.state.lock().unwrap().for_it)).unwrap_or_default()
 }
 
 /// Why a line of output was lost, if one was. A command that lost its output did not deliver its

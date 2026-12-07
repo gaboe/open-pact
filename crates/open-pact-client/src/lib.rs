@@ -4638,8 +4638,14 @@ async fn join(
         };
         if invitation_refused(status, &body) {
             // One text for an unknown, an expired and a used invitation, as the gateway answers
-            // them alike. The last line is what an app shows; the raw answer stays above it for IT.
-            println!("Gateway answer ({status}): {body} {note}");
+            // them alike. The last line is what an app shows. The raw answer goes to IT: an app
+            // keeps it for the details, the command line prints it above the advice.
+            let answer = format!("Gateway answer ({status}): {body} {note}");
+            if json_out::keeps_scripts_aside() {
+                json_out::keep_for_it(answer);
+            } else {
+                println!("{answer}");
+            }
             println!("{INVITATION_REFUSED}");
         } else {
             println!("Enrolment refused ({status}): {body} {note}");
@@ -6292,7 +6298,7 @@ fn join_stage(home: &Home, enrolment: &Enrolment) -> JoinStage {
 /// the run said about why it did not finish.
 struct JoinRun {
     code: ExitCode,
-    finished: Result<JoinResult, String>,
+    finished: Result<JoinResult, anyhow::Error>,
 }
 
 /// The wizard with its questions answered by the caller. It runs under [`json_out::scope`] and
@@ -6346,9 +6352,18 @@ async fn join_run(
         _ => {
             let text = json_out::last_note().unwrap_or_else(|| "join did not finish".to_owned());
             json_out::error(&text);
+            // The raw answers for IT ride along: the cause is the text, the answers are the scripts.
+            let for_it = json_out::take_for_it();
+            let error = if for_it.is_empty() {
+                anyhow::anyhow!(text)
+            } else {
+                anyhow::Error::new(ItError(
+                    ItText::say(text).then_script("", for_it.join("\n")),
+                ))
+            };
             JoinRun {
                 code,
-                finished: Err(text),
+                finished: Err(error),
             }
         }
     })
@@ -16530,6 +16545,74 @@ grace = "1d"
         // The app shows the last line of the run: the advice, not the raw gateway answer.
         assert_eq!(last["error"], INVITATION_REFUSED, "{lines:?}");
         assert!(lines.iter().all(|line| line.get("result").is_none()));
+    }
+
+    #[tokio::test]
+    async fn session_join_gives_the_raw_refusal_to_it_and_the_advice_as_the_cause() {
+        let witness = Witness::new();
+        let toml = witnessed_manifest(&witness);
+        let company = Company::new();
+        let published = Company::published(&toml, &company.key);
+        let log = company.log.vkey();
+        let mut checkpoint = company.sign(&Checkpoint {
+            origin: company.log.origin().into(),
+            size: 1,
+            root: LogHash([3; 32]),
+        });
+        witness.cosign(
+            &mut checkpoint,
+            u64::try_from(time::OffsetDateTime::now_utc().unix_timestamp()).unwrap(),
+        );
+        let checkpoint = checkpoint.to_string();
+        let gateway = FakeGateway::start(move |line, _| match line {
+            "GET /v1/manifest" => (200, published.clone()),
+            "GET /v1/log/key" => (200, format!("{log}\n")),
+            "GET /v1/log/checkpoint" => (200, checkpoint.clone()),
+            "POST /v1/enroll" => (
+                403,
+                json!({"status":"denied","reasons":["invalid or used invitation"]}).to_string(),
+            ),
+            _ => not_found(),
+        })
+        .await;
+        let invitation = Invitation::new(
+            &gateway.url,
+            &PublicKey::from(&company.key),
+            &company.log,
+            open_pact_core::InvitationCode::from_bytes([7; 32]),
+        )
+        .encode();
+        let dir = tempfile::tempdir().unwrap();
+        let session = crate::Session::open(
+            Some(dir.path().to_path_buf()),
+            std::env::current_exe().unwrap(),
+        )
+        .unwrap();
+        let choices = crate::JoinChoices {
+            software_key: true,
+            no_wait: false,
+            auto_send: false,
+            manifest_hash: None,
+            approved: None,
+            key_store: None,
+            key_reuse: false,
+        };
+
+        let error = session
+            .join(&invitation, choices, std::future::pending(), |_| {})
+            .await
+            .unwrap_err();
+
+        let failure = failure_of(&error);
+        assert_eq!(failure.cause, INVITATION_REFUSED);
+        // IT gets the raw answer of the gateway, and the owner never sees it in the cause.
+        assert!(
+            failure.scripts.iter().any(|script| {
+                script.contains("Gateway answer (403 Forbidden)")
+                    && script.contains("invalid or used invitation")
+            }),
+            "{failure:?}"
+        );
     }
 
     #[tokio::test]

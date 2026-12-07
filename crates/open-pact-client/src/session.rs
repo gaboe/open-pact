@@ -224,7 +224,7 @@ impl Session {
             .await
         }));
         let run = Self::until(cancel, flow).await?;
-        run.finished.map_err(|text| anyhow!(text))
+        run.finished
     }
 
     /// Sends the claim for the signed manifest and gives what the gateway answered.

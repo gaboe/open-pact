@@ -462,6 +462,16 @@ impl Runner {
         self.stream(program, args, |_| {})
     }
 
+    /// Like `run`, and it gives the index of the log entry of the call, also when the call fails.
+    pub fn run_logged(
+        &self,
+        program: &Path,
+        args: &[String],
+    ) -> (usize, Result<CommandLog, String>) {
+        let (index, outcome) = self.execute_indexed(program, args, None, |_| {});
+        (index, outcome.and_then(strict))
+    }
+
     pub fn stream(
         &self,
         program: &Path,
@@ -505,8 +515,19 @@ impl Runner {
         program: &Path,
         args: &[String],
         input: Option<String>,
-        mut line: impl FnMut(&str),
+        line: impl FnMut(&str),
     ) -> Result<CommandLog, String> {
+        self.execute_indexed(program, args, input, line).1
+    }
+
+    /// Like `execute`, and it gives the index of the log entry of the call, also when the call fails.
+    fn execute_indexed(
+        &self,
+        program: &Path,
+        args: &[String],
+        input: Option<String>,
+        mut line: impl FnMut(&str),
+    ) -> (usize, Result<CommandLog, String>) {
         let mut entry = CommandLog {
             program: program.display().to_string(),
             args: self.shown_args.clone().unwrap_or_else(|| args.to_vec()),
@@ -746,7 +767,7 @@ impl Runner {
             entry.stderr = error.clone();
         }
         self.log.lock().unwrap_or_else(|e| e.into_inner())[index] = entry.clone();
-        result.map(|()| entry)
+        (index, result.map(|()| entry))
     }
 
     pub fn json<T: DeserializeOwned>(&self, program: &Path, args: &[String]) -> Result<T, String> {
