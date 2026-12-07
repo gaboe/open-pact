@@ -1396,15 +1396,11 @@ impl AppView {
                                     Ok(_) => return failure,
                                     Err(_) => {}
                                 }
-                                // An invitation refusal names its cause alone, as a refusal that
-                                // needs administrator rights does: its answer waits for IT.
-                                let administrator = open_pact_client::is_invitation_refused(&error);
                                 // The screen shows the saved state, not what the join hoped for. It
                                 // comes from one read, which also gives the reason when it is unknown.
-                                return failed_join_as(
+                                return failed_join_of(
+                                    &error,
                                     failure,
-                                    join_scripts(&error),
-                                    administrator,
                                     read_status(&session).await,
                                     reason,
                                 );
@@ -3620,17 +3616,21 @@ fn join_operation(preview: &open_pact_client::JoinPreview, invitation: &str) -> 
     )
 }
 
-fn failed_join(
+/// The failed join of `Operation::Join` for `error`. An invitation refusal names its cause
+/// alone, as a refusal that needs administrator rights does: its answer waits for IT, and the
+/// install advice stays off the main screen.
+fn failed_join_of(
+    error: &anyhow::Error,
     failure: Result<Outcome, String>,
-    scripts: Vec<String>,
     saved: Result<Outcome, String>,
     reason: Option<String>,
 ) -> Result<Outcome, String> {
-    failed_join_as(failure, scripts, false, saved, reason)
+    let administrator = open_pact_client::is_invitation_refused(error);
+    failed_join_as(failure, join_scripts(error), administrator, saved, reason)
 }
 
-/// `failed_join`, where `administrator` says the cause stands alone: a refusal that needs
-/// administrator rights, or a refused invitation.
+/// Keeps the cause of a failed join on the main screen, with `administrator` saying whether the
+/// cause stands alone: a refusal that needs administrator rights, or a refused invitation.
 fn failed_join_as(
     failure: Result<Outcome, String>,
     scripts: Vec<String>,
@@ -4886,7 +4886,7 @@ mod tests {
     use super::status_after_read;
     use super::{
         Enrolment, IncomingStep, LinkDecision, LinkNotice, MissingTool, Notice, Outcome, Reason,
-        Removed, Screen, Unreadable, after_failed_removal, client_command_text, failed_join,
+        Removed, Screen, Unreadable, after_failed_removal, client_command_text, failed_join_as,
         incoming_step, join_failure, link_decision, link_waits, remove_everything, removed_title,
         screen_without_tool, uninstall_program, waiting_for_job_note,
     };
@@ -5128,10 +5128,9 @@ mod tests {
             panic!("a refused invitation is a text");
         };
         assert_eq!(why, open_pact_client::INVITATION_REFUSED);
-        let Ok(super::Outcome::JoinFailed(_, shown, scripts, alone, _)) = super::failed_join_as(
+        let Ok(super::Outcome::JoinFailed(_, shown, scripts, alone, _)) = super::failed_join_of(
+            &refusal,
             Err(why),
-            super::join_scripts(&refusal),
-            open_pact_client::is_invitation_refused(&refusal),
             Ok(super::Outcome::Status(runner::samples::report_good())),
             None,
         ) else {
@@ -5315,9 +5314,10 @@ mod tests {
         let unknown = Ok(Outcome::Unreadable(Unreadable::read(Reason::Failed(
             "denied".into(),
         ))));
-        match failed_join(
+        match failed_join_as(
             Err("the gateway said no".into()),
             Vec::new(),
+            false,
             unknown,
             Some("no_usable_tpm".into()),
         ) {
@@ -5330,9 +5330,10 @@ mod tests {
             _ => panic!("an unknown state must leave the Joining screen"),
         }
         // A status that failed to load is unknown too.
-        let lost = failed_join(
+        let lost = failed_join_as(
             Err("the gateway said no".into()),
             Vec::new(),
+            false,
             Err("no home".into()),
             Some("software_key_asked".into()),
         );
@@ -5346,9 +5347,10 @@ mod tests {
             _ => panic!("a status that failed to load must leave the Joining screen"),
         }
         // A refusal for lack of elevation is not a failed join: it passes through.
-        let elevation = failed_join(
+        let elevation = failed_join_as(
             Ok(Outcome::NeedsElevation),
             Vec::new(),
+            false,
             Err("ignored".into()),
             None,
         );
@@ -7082,9 +7084,10 @@ mod tests {
     #[test]
     fn a_failed_join_with_a_known_state_shows_that_state_and_the_reason() {
         let joined = samples::report_good();
-        let outcome = failed_join(
+        let outcome = failed_join_as(
             Err("the gateway said no".into()),
             Vec::new(),
+            false,
             Ok(Outcome::Status(joined)),
             Some("no_usable_tpm".into()),
         );
