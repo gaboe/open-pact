@@ -123,7 +123,8 @@ use sha2::{Digest, Sha256};
 pub use checks::fix_hint_for_rule_requiring;
 pub use host::{Host, InputSource, InterruptFuture, Interrupted, with_host};
 pub use it_text::{
-    AdministratorNeeded, Failure, ItError, ItText, failure_of, is_administrator_needed,
+    AdministratorNeeded, Failure, InvitationRefused, ItError, ItText, failure_of,
+    invitation_refusal, is_administrator_needed, is_invitation_refused,
 };
 pub use json_out::{ClaimReport, ControlReport, JoinStep, StepState, WAITING_FOR_JOB};
 pub use schedule::CONNECT_REUSE_SECS;
@@ -6352,14 +6353,13 @@ async fn join_run(
         _ => {
             let text = json_out::last_note().unwrap_or_else(|| "join did not finish".to_owned());
             json_out::error(&text);
-            // The raw answers for IT ride along: the cause is the text, the answers are the scripts.
+            // The raw answers of a refused invitation ride along: the cause is the text, the answers
+            // are the scripts.
             let for_it = json_out::take_for_it();
             let error = if for_it.is_empty() {
                 anyhow::anyhow!(text)
             } else {
-                anyhow::Error::new(ItError(
-                    ItText::say(text).then_script("", for_it.join("\n")),
-                ))
+                invitation_refusal(ItText::say(text).then_script("", for_it.join("\n")))
             };
             JoinRun {
                 code,

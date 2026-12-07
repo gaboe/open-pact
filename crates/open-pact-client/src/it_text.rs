@@ -231,6 +231,31 @@ impl fmt::Display for AdministratorNeeded {
 
 impl std::error::Error for AdministratorNeeded {}
 
+/// The refusal of an invitation. Its text is the advice, and its script is the gateway answer for
+/// IT. An app shows the cause alone and keeps the answer in its Details for IT.
+#[derive(Debug)]
+pub struct InvitationRefused(pub ItError);
+
+impl fmt::Display for InvitationRefused {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl std::error::Error for InvitationRefused {}
+
+/// The error of a refused invitation, with its advice and its gateway answer.
+pub fn invitation_refusal(text: ItText) -> anyhow::Error {
+    anyhow::Error::new(InvitationRefused(ItError(text)))
+}
+
+/// True when the error is the refusal of an invitation.
+pub fn is_invitation_refused(error: &anyhow::Error) -> bool {
+    error
+        .chain()
+        .any(|link| link.downcast_ref::<InvitationRefused>().is_some())
+}
+
 /// True when the error is the refusal of a change that needs administrator rights.
 pub fn is_administrator_needed(error: &anyhow::Error) -> bool {
     error
@@ -254,6 +279,10 @@ pub fn failure_of(error: &anyhow::Error) -> Failure {
         let it_error = link
             .downcast_ref::<AdministratorNeeded>()
             .map(|needed| &needed.0)
+            .or_else(|| {
+                link.downcast_ref::<InvitationRefused>()
+                    .map(|refused| &refused.0)
+            })
             .or_else(|| link.downcast_ref::<ItError>());
         match it_error {
             Some(error) => {

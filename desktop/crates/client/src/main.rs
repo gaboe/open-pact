@@ -1396,11 +1396,15 @@ impl AppView {
                                     Ok(_) => return failure,
                                     Err(_) => {}
                                 }
+                                // An invitation refusal names its cause alone, as a refusal that
+                                // needs administrator rights does: its answer waits for IT.
+                                let administrator = open_pact_client::is_invitation_refused(&error);
                                 // The screen shows the saved state, not what the join hoped for. It
                                 // comes from one read, which also gives the reason when it is unknown.
-                                return failed_join(
+                                return failed_join_as(
                                     failure,
                                     join_scripts(&error),
+                                    administrator,
                                     read_status(&session).await,
                                     reason,
                                 );
@@ -3444,7 +3448,8 @@ fn join_failure(error: &anyhow::Error, invitation: &str) -> Result<Outcome, Stri
             invitation.to_owned(),
         ))
     } else {
-        Err(format!("{error:#}"))
+        // The cause alone: the scripts for IT wait in the Details for IT, see `join_scripts`.
+        Err(open_pact_client::failure_of(error).cause)
     }
 }
 
@@ -3624,8 +3629,8 @@ fn failed_join(
     failed_join_as(failure, scripts, false, saved, reason)
 }
 
-/// `failed_join`, where `administrator` says the failure is a refusal that needs administrator
-/// rights.
+/// `failed_join`, where `administrator` says the cause stands alone: a refusal that needs
+/// administrator rights, or a refused invitation.
 fn failed_join_as(
     failure: Result<Outcome, String>,
     scripts: Vec<String>,
@@ -5109,6 +5114,37 @@ mod tests {
         assert!(sample.0.schedule_widened && !sample.1);
         // Another value stays a duration.
         assert_eq!(change_text(&CS, "claim_max_age", "55m"), "55 min");
+    }
+
+    #[test]
+    fn a_refused_invitation_shows_its_advice_alone() {
+        let answer =
+            "Gateway answer (403 Forbidden): {\"reasons\":[\"invalid or used invitation\"]}";
+        let refusal = open_pact_client::invitation_refusal(
+            open_pact_client::ItText::say(open_pact_client::INVITATION_REFUSED)
+                .then_script("", answer),
+        );
+        let Err(why) = join_failure(&refusal, "opi1:fictional") else {
+            panic!("a refused invitation is a text");
+        };
+        assert_eq!(why, open_pact_client::INVITATION_REFUSED);
+        let Ok(super::Outcome::JoinFailed(_, shown, scripts, alone, _)) = super::failed_join_as(
+            Err(why),
+            super::join_scripts(&refusal),
+            open_pact_client::is_invitation_refused(&refusal),
+            Ok(super::Outcome::Status(runner::samples::report_good())),
+            None,
+        ) else {
+            panic!("a failed join with its status");
+        };
+        assert!(alone, "the refusal names its cause alone");
+        assert_eq!(shown, open_pact_client::INVITATION_REFUSED);
+        assert!(
+            scripts
+                .iter()
+                .any(|script| script.contains("Gateway answer (403 Forbidden)")),
+            "the answer waits for IT"
+        );
     }
 
     #[test]
@@ -8124,6 +8160,29 @@ mod tests {
                     restart_notice(app),
                     "a later install without a restart keeps it"
                 );
+            });
+        }
+
+        #[gpui::test]
+        fn a_refused_invitation_shows_its_advice_alone(cx: &mut TestAppContext) {
+            let (view, cx, _runner) = window(cx);
+            let answer =
+                "Gateway answer (403 Forbidden): {\"reasons\":[\"invalid or used invitation\"]}";
+            view.update(cx, |app, cx| {
+                app.finish(
+                    Ok(Outcome::JoinFailed(
+                        missing_client_report(),
+                        open_pact_client::INVITATION_REFUSED.to_owned(),
+                        vec![answer.to_owned()],
+                        true,
+                        None,
+                    )),
+                    cx,
+                );
+                let Some(Notice::Text(text)) = &app.error else {
+                    panic!("an error text");
+                };
+                assert_eq!(text, open_pact_client::INVITATION_REFUSED);
             });
         }
 
