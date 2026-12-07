@@ -7,7 +7,7 @@ use gpui_component::Icon;
 use gpui_kit_assets::IconName;
 use open_pact_core::timestamp::parse_rfc3339;
 use runner::rejection::this_os;
-use runner::status_text::is_unmapped_rejection;
+use runner::status_text::{grouping_manifest, is_unmapped_rejection};
 use time::OffsetDateTime;
 
 /// The icon of an item: the control it is about, else the job or the VPN, else a neutral one.
@@ -689,7 +689,7 @@ impl AppView {
                 }
             }
             let (shown_rows, other_rows) =
-                split_other_systems(every_rows, device.manifest, this_os());
+                split_other_systems(every_rows, grouping_manifest(status, &device), this_os());
             let mut every = table();
             for (_, (name, value)) in shown_rows {
                 every = every.child(row(name, value));

@@ -666,9 +666,26 @@ impl<'a> Device<'a> {
 /// The held manifest is the one the status reports as signed by this device, and the gateway
 /// enforces the same one. A manifest file that changed after the status was made is no judge.
 fn holds_signed(status: &Report, held: &Manifest) -> bool {
-    status.manifest.as_ref().is_some_and(|evidence| {
-        evidence.enforced.as_ref() == Some(&evidence.signed) && evidence.signed == *held.hash()
-    })
+    status
+        .manifest
+        .as_ref()
+        .is_some_and(|evidence| evidence.enforced.as_ref() == Some(&evidence.signed))
+        && is_signed_by(status, held)
+}
+
+/// Whether the status reports `held` as the manifest this device signed. The gateway answer is not
+/// needed: a status that could not reach the gateway still names the signed hash.
+pub fn is_signed_by(status: &Report, held: &Manifest) -> bool {
+    status
+        .manifest
+        .as_ref()
+        .is_some_and(|evidence| evidence.signed == *held.hash())
+}
+
+/// The local manifest that groups the rules of other systems in the all-results list. It is the
+/// held manifest when it is the one the owner signed, whether or not the gateway confirms it.
+pub fn grouping_manifest<'a>(status: &Report, device: &Device<'a>) -> Option<&'a Manifest> {
+    device.held.filter(|held| is_signed_by(status, held))
 }
 
 /// The item of a status whose claim log belongs to another device. The client reports it with
@@ -4486,6 +4503,20 @@ mod tests {
             device.length_to_raise("password_min_length"),
             mac_button_length(12)
         );
+    }
+
+    #[test]
+    fn other_systems_group_by_the_signed_local_manifest_without_a_gateway_answer() {
+        let held = manifest_requiring(12);
+        let other = manifest_requiring(14);
+        // The gateway is unreachable: no enforced hash, so no manifest for judging.
+        let status = status_signing(&held, false);
+        let device = Device::of(&status, None, Some(&held));
+        assert!(device.manifest.is_none());
+        assert!(grouping_manifest(&status, &device).is_some());
+        // A local manifest with another hash than the signed one groups nothing.
+        let device = Device::of(&status, None, Some(&other));
+        assert!(grouping_manifest(&status, &device).is_none());
     }
 
     #[test]
