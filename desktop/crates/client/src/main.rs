@@ -8595,6 +8595,24 @@ mod tests {
             status
         }
 
+        /// The SYSTEM job sends a claim of its own run a few seconds after it writes its time: one
+        /// measurement, shown with the job's time in the list, the footer and under the button.
+        #[test]
+        fn a_claim_of_the_job_run_is_not_a_second_measurement() {
+            let mut status = job_status("2026-11-16T14:00:58Z");
+            let mut claim = status.last_claim.take().expect("the sample has a claim");
+            claim.sent_at = Some("2026-11-16T14:01:02Z".into());
+            claim.results = status.schedule.system_job_results.clone();
+            status.last_claim = Some(claim);
+            let shown = crate::status_view::shown_check(&status, None, None);
+            assert!(shown.job_results);
+            assert_eq!(shown.checked_at, Some("2026-11-16T14:00:58Z"));
+            assert_eq!(
+                shown.line,
+                Some(CheckLine::SystemJobDone("2026-11-16T14:00:58Z".into()))
+            );
+        }
+
         /// The window decides alone what it shows: a refresh, the answer of the schedule switch
         /// and a check of the job only store their data, and the newest measurement wins.
         #[cfg(debug_assertions)]

@@ -42,6 +42,10 @@ pub(super) fn shown_check<'a>(
         .filter(|_| on_job);
     let job_listed = on_job && !status.schedule.system_job_results.is_empty();
     let job_at = job_text.and_then(parse_rfc3339);
+    // The job sends a claim of its own run, signed a few seconds after it wrote its time: the same
+    // measurement, so the claim is not a second source (the job's time is the one shown).
+    let claim =
+        claim.filter(|claim| !(job_listed && claim.results == status.schedule.system_job_results));
     let local = local.filter(|check| !check_is_superseded(&check.sent_at, claim));
     // Listed from the weakest to the strongest: a later source wins a tie.
     #[derive(Clone, Copy, PartialEq)]

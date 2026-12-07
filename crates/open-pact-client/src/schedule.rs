@@ -1759,8 +1759,7 @@ if ($null -eq $task) {{ throw 'the SYSTEM task is not there to set its security'
 if (-not (IsSystemTask $task)) {{ throw 'the task is not a SYSTEM task, so its security stays as it is' }}
 # The decision found the task current, but this read is the one that writes: it must still run the machine client with the arguments of this home.
 if (-not (IsOurs $task {machine})) {{ throw 'the task is not the SYSTEM task of the machine client, so its security stays as it is' }}
-function Squash($text) {{ return (([string]$text) -replace '\s+', ' ').Trim() }}
-if ((Squash ([string]@($task.Definition.Actions)[0].Arguments)) -ine (Squash {arguments})) {{ throw 'the task runs other arguments than the machine client of this home, so its security stays as it is' }}
+if ((([string]@($task.Definition.Actions)[0].Arguments).Trim()) -ine (([string]{arguments}).Trim())) {{ throw 'the task runs other arguments than the machine client of this home, so its security stays as it is' }}
 $want = New-Object Security.AccessControl.RawSecurityDescriptor({sddl})
 $have = New-Object Security.AccessControl.RawSecurityDescriptor($task.GetSecurityDescriptor(4))
 if ($have.GetSddlForm('Access') -ne $want.GetSddlForm('Access')) {{ $task.SetSecurityDescriptor({sddl}, 0) }}
@@ -10275,6 +10274,18 @@ Write-Output 'limited_uninstall_removed_task_without_protected_access'
     }
 
     #[test]
+    fn arguments_that_differ_inside_a_quoted_word_do_not_match() {
+        assert!(!arguments_match(
+            r#"schedule run --home "fictional  folder""#,
+            r#"schedule run --home "fictional folder""#
+        ));
+        assert!(arguments_match(
+            r#"schedule run --home "fictional folder""#,
+            r#"schedule run --home "fictional folder""#
+        ));
+    }
+
+    #[test]
     fn the_task_security_script_writes_only_to_the_task_that_it_reads_as_ours() {
         let job = Job::new(Path::new("client.exe"), Path::new("fixture-home")).unwrap();
         let script = windows_task_security_script(&job, FICTIONAL_SID).unwrap();
@@ -10282,11 +10293,13 @@ Write-Output 'limited_uninstall_removed_task_without_protected_access'
         let ours = script.find("-not (IsOurs $task 'client.exe')").unwrap();
         let arguments = script
             .find(&format!(
-                "-ine (Squash {})",
+                "-ine (([string]{}).Trim())",
                 powershell_literal(&windows_task_arguments(&job))
             ))
             .unwrap();
         let write = script.find("$task.SetSecurityDescriptor(").unwrap();
+        // The arguments compare as they are: spaces inside a quoted argument tell two paths apart.
+        assert!(!script.contains("Squash"), "{script}");
         // The task that this script reads is the one it writes: it is ours, with our arguments.
         assert!(
             query < ours && ours < arguments && arguments < write,
