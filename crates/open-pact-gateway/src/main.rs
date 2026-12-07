@@ -7861,10 +7861,41 @@ grace = "1d"
         known_failure(&db, &owned, &a, "10 hours", false).await;
         known_failure(&db, &owned, &b, "30 hours", false).await;
 
+        let (pem, der) = bare_csr();
         let mut claim = claim_under(&app, &owned.device, &a).await;
         claim.results.insert("firewall".into(), "off".into());
-        let (status, body) = send_claim(&app, &owned.device, &claim, Some(&a)).await;
-        assert_eq!(status, StatusCode::OK, "{body}");
+        claim.csr_sha256 = Some(CsrHash::of(&der));
+        let jws = open_pact_core::sign_claim(&claim, &owned.device).unwrap();
+        let (status, body) = post_json(
+            &app,
+            "/v1/claim",
+            &json!({"jws": jws, "csr_pem": pem, "manifest_toml": a}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert!(
+            body["reasons"].to_string().contains("grace 1d ended"),
+            "{body}"
+        );
+        assert!(
+            body.get("certificate_pem").is_none_or(Value::is_null),
+            "no certificate: {body}"
+        );
+        let agree: Vec<bool> = sqlx::query_scalar(
+            "SELECT first_failed_at < now() - interval '29 hours' \
+                 AND grace_ends_at IS NULL \
+             FROM control_failures WHERE pseudonym = $1 AND manifest_hash = $2 AND control = 'firewall'",
+        )
+        .bind(owned.pseudonym.as_str())
+        .bind(hash_of(&a))
+        .fetch_all(&db)
+        .await
+        .unwrap();
+        assert_eq!(
+            agree,
+            [true],
+            "the stored start is the earliest and the grace stored as ended, with no end to come"
+        );
         let start: Vec<bool> = sqlx::query_scalar(
             "SELECT first_failed_at < now() - interval '29 hours' FROM known_failures WHERE pseudonym = $1 AND control = 'firewall'",
         )

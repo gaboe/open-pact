@@ -26,8 +26,10 @@ pub async fn load_with_causes(
     Ok((failures, waiting))
 }
 
-/// The stored starts, the causes of them, and which failures showed a known failing value. The
-/// known failure of a device and control (`known_failures`) has one owner, the device: it belongs to
+/// The stored starts, the causes of them, and which failures showed a known failing value. The start
+/// of a control is the one value the decision uses and `save` writes back: the known failure's
+/// start when there is one, else the earliest start the device holds under any registration (a wait
+/// for acceptance keeps its own start). The known failure of a device and control (`known_failures`) has one owner, the device: it belongs to
 /// no registration, so it is read the same under every one, and a registration that goes takes
 /// nothing with it. Per control: a known failure decides, with its stored start as it is, also when
 /// this registration waits for the owner's acceptance of the control; a row that never saw a known
@@ -48,9 +50,15 @@ pub async fn load_state(
     let known: Vec<(String, OffsetDateTime)> =
         sqlx::query_as("SELECT control, first_failed_at FROM known_failures WHERE pseudonym = $1")
             .bind(device.as_str())
-            .fetch_all(conn)
+            .fetch_all(&mut *conn)
             .await?;
     let known: FirstFailures = known.into_iter().collect();
+    let earliest: Vec<(String, OffsetDateTime)> = sqlx::query_as(
+        "SELECT control, min(first_failed_at) FROM control_failures WHERE pseudonym = $1 GROUP BY control",
+    )
+    .bind(device.as_str())
+    .fetch_all(conn)
+    .await?;
     let (mut failures, mut waiting, mut seen) =
         (FirstFailures::new(), NotCollected::new(), ValueSeen::new());
     for (control, start, cause) in own {
@@ -59,8 +67,11 @@ pub async fn load_state(
         }
         if cause.as_deref() == Some(NOT_COLLECTED) {
             waiting.insert(control.clone());
+            failures.insert(control, start);
         }
-        failures.insert(control, start);
+    }
+    for (control, start) in earliest {
+        failures.entry(control).or_insert(start);
     }
     for (control, start) in known {
         seen.insert(control.clone());
@@ -79,8 +90,8 @@ const NOT_COLLECTED: &str = "not_collected";
 /// belongs to the old cause. A stored row with no cause has the cause `value`.
 ///
 /// A control with a known failing value also gets one `known_failures` row for the device. Its start
-/// is the earliest start the device holds for the control under any registration, and a later write
-/// only moves it earlier. The registration's own row takes that start, so its end follows it. A control in `cleared` (judged passing by a claim that nothing
+/// is the start `failures` carries (`load_state` chose the earliest of the device), and a later
+/// write only moves it earlier. The registration's own row takes that start, so its end follows it. A control in `cleared` (judged passing by a claim that nothing
 /// rejected) loses that row and its rows under every registration: only a pass clears a known
 /// failure. A claim that nothing accepted
 /// passes an empty `cleared`: it may add a failure and never removes a known one.
@@ -135,8 +146,7 @@ pub async fn save(
     }
     sqlx::query(
         "INSERT INTO known_failures (pseudonym, control, first_failed_at) \
-         SELECT $1, k.control, LEAST(k.start, COALESCE( \
-             (SELECT min(cf.first_failed_at) FROM control_failures cf WHERE cf.pseudonym = $1 AND cf.control = k.control), k.start)) \
+         SELECT $1, k.control, k.start \
          FROM unnest($2::text[], $3::timestamptz[]) AS k(control, start) \
          ON CONFLICT (pseudonym, control) DO UPDATE SET \
              first_failed_at = LEAST(known_failures.first_failed_at, EXCLUDED.first_failed_at)",
@@ -154,7 +164,7 @@ pub async fn save(
          ON CONFLICT (pseudonym, manifest_hash, control) DO UPDATE SET \
              first_failed_at = EXCLUDED.first_failed_at, grace_ends_at = EXCLUDED.grace_ends_at, cause = EXCLUDED.cause \
          WHERE COALESCE(control_failures.cause, 'value') <> EXCLUDED.cause \
-             OR control_failures.first_failed_at = EXCLUDED.first_failed_at \
+             OR control_failures.first_failed_at >= EXCLUDED.first_failed_at \
              OR control_failures.control = ANY($7)",
     )
     .bind(device.as_str())
@@ -242,7 +252,11 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(load(&mut conn, &device, "m").await.unwrap(), both);
-        assert!(load(&mut conn, &device, "other").await.unwrap().is_empty());
+        assert_eq!(
+            load(&mut conn, &device, "other").await.unwrap(),
+            both,
+            "the start of a control is the device's earliest, whatever the registration"
+        );
 
         let later = FirstFailures::from([("firewall".into(), t0 + Duration::hours(1))]);
         save(
@@ -404,9 +418,8 @@ mod tests {
 
         let (read, waiting, read_seen) = load_state(&mut conn, &device, "m2").await.unwrap();
         assert_eq!(
-            read,
-            FirstFailures::from([("firewall".into(), t0)]),
-            "only a known failure is read across registrations, with its start"
+            read, known,
+            "a known failure and the earliest start of the device are read across registrations"
         );
         assert!(waiting.is_empty());
         assert_eq!(read_seen, seen);
