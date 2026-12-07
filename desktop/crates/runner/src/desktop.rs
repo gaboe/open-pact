@@ -1,5 +1,4 @@
 use crate::lang::Lang;
-
 use crate::text::{Tone, short_hash};
 use crate::theme::{self, Palette, activate, resolve};
 pub use crate::theme::{ThemeChoice, pal};
@@ -1880,15 +1879,13 @@ pub fn set_menus(cx: &mut App, name: &str, words: &MenuWords) {
 }
 
 /// What a window adds around its content, in logical pixels: the title bar and the borders in
-/// height, the borders in width. GPUI sizes the content to the work area and Windows then adds the
-/// frame outside it, so a window as large as the work area sticks out of the screen. The frame is a
-/// fixed number of physical pixels (88 at 300 %), so 48 logical pixels is a safe upper bound from
-/// 100 % to 300 %.
+/// height, the borders in width. It only sizes the first window, so it needs to be an upper bound,
+/// not exact: the real window is read and corrected once it exists (`clamp_to_work_area`).
 const FRAME: (f32, f32) = (16., 48.);
 
 /// The size the window opens with: `wanted`, made smaller until it and its frame fit in `work`, the
 /// work area of the screen (no taskbar, no dock). It never goes below `min` while the screen has
-/// room for `min`; a screen that is smaller than `min` wins, so the window is never off the screen.
+/// room for `min`.
 pub fn fit_to_work_area(
     wanted: (f32, f32),
     work: (f32, f32),
@@ -1902,36 +1899,107 @@ pub fn fit_to_work_area(
     )
 }
 
-/// Where and how large the first window is, in logical pixels.
-#[derive(Debug, PartialEq)]
-pub struct OpenGeometry {
-    pub origin: (f32, f32),
-    pub size: (f32, f32),
-    pub min: Option<(f32, f32)>,
+/// The content minimum, kept as long as the work area leaves room for it. Windows adds the frame
+/// to the minimum, so a minimum as large as the work area would keep the window off the screen:
+/// each side is at most half of the work area.
+#[cfg(any(windows, test))]
+pub fn min_for_work_area(min: (f32, f32), work: (f32, f32)) -> (f32, f32) {
+    (min.0.min(work.0 / 2.), min.1.min(work.1 / 2.))
 }
 
-/// The first window for a work area that starts at `work_origin` (screen coordinates) and has the
-/// size `work`. The size and the minimum both fit the work area, so Windows never enforces a
-/// minimum that is taller than the screen. The window and its frame sit in the middle of the work
-/// area. `relative` is true where the window placement counts from the work area (Windows) and
-/// false where it counts from the screen (macOS): a taskbar at the top must not move the window
-/// twice.
-pub fn open_geometry(
-    wanted: (f32, f32),
-    work_origin: (f32, f32),
-    work: (f32, f32),
-    min: Option<(f32, f32)>,
-    relative: bool,
-) -> OpenGeometry {
-    let size = fit_to_work_area(wanted, work, min);
-    let room = ((work.0 - FRAME.0).max(1.), (work.1 - FRAME.1).max(1.));
-    let min = min.map(|(w, h)| (w.min(room.0), h.min(room.1)));
-    let base = if relative { (0., 0.) } else { work_origin };
-    let origin = (
-        base.0 + ((work.0 - size.0 - FRAME.0) / 2.).max(0.),
-        base.1 + ((work.1 - size.1 - FRAME.1) / 2.).max(0.),
+/// A rectangle in screen pixels, the edges as in the Win32 `RECT`.
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Rect {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+}
+
+/// `outer`, the whole window with its frame, moved and made smaller until it lies inside `work`,
+/// the work area of its monitor. A window that already lies inside is returned as it is.
+#[cfg(any(windows, test))]
+pub fn clamp_to_work_area(outer: Rect, work: Rect) -> Rect {
+    let width = (outer.right - outer.left).min(work.right - work.left);
+    let height = (outer.bottom - outer.top).min(work.bottom - work.top);
+    let left = outer.left.clamp(work.left, work.right - width);
+    let top = outer.top.clamp(work.top, work.bottom - height);
+    Rect {
+        left,
+        top,
+        right: left + width,
+        bottom: top + height,
+    }
+}
+
+/// Moves and shrinks `window` into the work area of its monitor when its outer rectangle, frame
+/// included, is not inside it. The real rectangle is read, so no guess of the frame is needed. A
+/// window without a Win32 handle, or a call that fails, leaves the window where it is.
+#[cfg(windows)]
+fn fit_window_to_work_area(window: &Window) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows_sys::Win32::Foundation::RECT;
+    use windows_sys::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetWindowRect, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos,
+    };
+    let Ok(handle) = HasWindowHandle::window_handle(window) else {
+        return;
+    };
+    let RawWindowHandle::Win32(handle) = handle.as_raw() else {
+        return;
+    };
+    let hwnd = handle.hwnd.get() as _;
+    let empty = RECT {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    let mut outer = empty;
+    let mut info = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        rcMonitor: empty,
+        rcWork: empty,
+        dwFlags: 0,
+    };
+    // SAFETY: `hwnd` is the live window handle of `window`; `outer` and `info` outlive the calls
+    // and `info.cbSize` is set.
+    let read = unsafe {
+        GetWindowRect(hwnd, &mut outer) != 0
+            && GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut info) != 0
+    };
+    if !read {
+        return;
+    }
+    let rect = |r: RECT| Rect {
+        left: r.left,
+        top: r.top,
+        right: r.right,
+        bottom: r.bottom,
+    };
+    let (before, after) = (
+        rect(outer),
+        clamp_to_work_area(rect(outer), rect(info.rcWork)),
     );
-    OpenGeometry { origin, size, min }
+    if before == after {
+        return;
+    }
+    // SAFETY: as above; the call moves the window and does not keep the pointer.
+    unsafe {
+        SetWindowPos(
+            hwnd,
+            std::ptr::null_mut(),
+            after.left,
+            after.top,
+            after.right - after.left,
+            after.bottom - after.top,
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+    }
 }
 
 /// How long the quit waits for a save that is still pending.
@@ -1970,47 +2038,46 @@ pub fn launch<V: Render + 'static>(
             std::future::ready(())
         })
         .detach();
-        let bounds = match cx.primary_display() {
+        // On Windows the first size fits the work area and the minimum keeps room for the frame;
+        // macOS keeps the size it has always had.
+        #[cfg(windows)]
+        let (width, height, min_size) = match cx.primary_display() {
             Some(display) => {
-                let area = display.visible_bounds();
-                let geometry = open_geometry(
-                    (width, height),
-                    (f32::from(area.origin.x), f32::from(area.origin.y)),
-                    (f32::from(area.size.width), f32::from(area.size.height)),
-                    min_size,
-                    cfg!(windows),
-                );
+                let area = display.visible_bounds().size;
+                let work = (f32::from(area.width), f32::from(area.height));
+                let (width, height) = fit_to_work_area((width, height), work, min_size);
                 (
-                    Bounds::new(
-                        point(px(geometry.origin.0), px(geometry.origin.1)),
-                        size(px(geometry.size.0), px(geometry.size.1)),
-                    ),
-                    geometry.min,
+                    width,
+                    height,
+                    min_size.map(|min| min_for_work_area(min, work)),
                 )
             }
-            None => (
-                Bounds::centered(None, size(px(width), px(height)), cx),
-                min_size,
-            ),
+            None => (width, height, min_size),
         };
-        let (bounds, min_size) = bounds;
-        cx.open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                titlebar: Some(TitlebarOptions {
-                    title: Some(name.into()),
+        let bounds = Bounds::centered(None, size(px(width), px(height)), cx);
+        let opened = cx
+            .open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    titlebar: Some(TitlebarOptions {
+                        title: Some(name.into()),
+                        ..Default::default()
+                    }),
+                    window_min_size: min_size.map(|(width, height)| size(px(width), px(height))),
                     ..Default::default()
-                }),
-                window_min_size: min_size.map(|(width, height)| size(px(width), px(height))),
-                ..Default::default()
-            },
-            |window, cx| {
-                watch_appearance(window, cx);
-                let view = create(window, cx);
-                cx.new(|cx| Root::new(view, window, cx))
-            },
-        )
-        .expect("app window");
+                },
+                |window, cx| {
+                    watch_appearance(window, cx);
+                    let view = create(window, cx);
+                    cx.new(|cx| Root::new(view, window, cx))
+                },
+            )
+            .expect("app window");
+        // The window exists now, so its real outer rectangle can be read.
+        #[cfg(windows)]
+        let _ = opened.update(cx, |_, window, _| fit_window_to_work_area(window));
+        #[cfg(not(windows))]
+        let _ = opened;
         cx.activate(true);
     });
 }
@@ -2164,10 +2231,10 @@ fn shoot<V: Render + 'static>(
 #[cfg(test)]
 mod tests {
     use super::{
-        CheckOutcome, CheckPrompt, RingArc, SIDEBAR_MIN, SIDEBAR_WIDTH, app_menu,
-        appearance_is_dark, check_outcome_as, check_prompt, exit_line, fit_to_work_area,
-        may_check_now, open_geometry, record_frame_failure, ring_arcs, sidebar_max_for,
-        take_frame_failure, weighted_arcs,
+        CheckOutcome, CheckPrompt, Rect, RingArc, SIDEBAR_MIN, SIDEBAR_WIDTH, app_menu,
+        appearance_is_dark, check_outcome_as, check_prompt, clamp_to_work_area, exit_line,
+        fit_to_work_area, may_check_now, min_for_work_area, record_frame_failure, ring_arcs,
+        sidebar_max_for, take_frame_failure, weighted_arcs,
     };
     use crate::update::{CheckError, UpdateState};
     use crate::words::{CS, EN};
@@ -2209,44 +2276,97 @@ mod tests {
     }
 
     #[test]
-    fn the_minimum_never_exceeds_the_work_area() {
-        // 1080p at 300 %: 640 x 360 logical, the client minimum is 360 x 420.
-        let g = open_geometry(
-            (520., 680.),
-            (0., 0.),
-            (640., 360.),
-            Some((360., 420.)),
-            true,
+    fn the_minimum_never_exceeds_half_of_the_work_area() {
+        // 1080p at 300 %: 640 x 312 logical, the client minimum is 360 x 420.
+        assert_eq!(min_for_work_area((360., 420.), (640., 312.)), (320., 156.));
+        assert_eq!(
+            min_for_work_area((360., 420.), (1920., 1040.)),
+            (360., 420.)
         );
-        assert_eq!(g.size, (520., 312.));
-        assert_eq!(g.min, Some((360., 312.)));
+    }
+
+    const WORK: Rect = Rect {
+        left: 0,
+        top: 0,
+        right: 3840,
+        bottom: 2160,
+    };
+
+    #[test]
+    fn a_window_inside_the_work_area_is_unchanged() {
+        let outer = Rect {
+            left: 100,
+            top: 100,
+            right: 1000,
+            bottom: 900,
+        };
+        assert_eq!(clamp_to_work_area(outer, WORK), outer);
     }
 
     #[test]
-    fn a_top_taskbar_keeps_the_whole_frame_in_the_work_area() {
-        // 4K at 300 %, taskbar at the top: the work area starts at y = 48 and is 672 high.
-        for relative in [true, false] {
-            let g = open_geometry(
-                (520., 680.),
-                (0., 48.),
-                (1280., 672.),
-                Some((360., 420.)),
-                relative,
-            );
-            let (x, y) = (g.origin.0, g.origin.1);
-            let (right, bottom) = (x + g.size.0 + 16., y + g.size.1 + 48.);
-            let (top_edge, bottom_edge) = if relative { (0., 672.) } else { (48., 720.) };
-            assert!(x >= 0. && right <= 1280., "{relative}: {g:?}");
-            assert!(y >= top_edge && bottom <= bottom_edge, "{relative}: {g:?}");
-        }
+    fn a_top_taskbar_moves_the_window_below_it() {
+        // The taskbar is 144 px high, the window starts 44 px too high.
+        let work = Rect { top: 144, ..WORK };
+        let outer = Rect {
+            left: 100,
+            top: 100,
+            right: 1000,
+            bottom: 900,
+        };
+        let fitted = clamp_to_work_area(outer, work);
+        assert_eq!(
+            fitted,
+            Rect {
+                left: 100,
+                top: 144,
+                right: 1000,
+                bottom: 944
+            }
+        );
     }
 
     #[test]
-    fn windows_counts_the_origin_from_the_work_area() {
-        let on_windows = open_geometry((520., 680.), (0., 48.), (1280., 672.), None, true);
-        let on_mac = open_geometry((520., 680.), (0., 48.), (1280., 672.), None, false);
-        assert_eq!(on_mac.origin.1 - on_windows.origin.1, 48.);
-        assert_eq!(on_mac.origin.0, on_windows.origin.0);
+    fn a_bottom_taskbar_moves_the_window_above_it() {
+        let work = Rect {
+            bottom: 2016,
+            ..WORK
+        };
+        let outer = Rect {
+            left: 100,
+            top: 1500,
+            right: 1000,
+            bottom: 2100,
+        };
+        let fitted = clamp_to_work_area(outer, work);
+        assert_eq!(
+            fitted,
+            Rect {
+                left: 100,
+                top: 1416,
+                right: 1000,
+                bottom: 2016
+            }
+        );
+    }
+
+    #[test]
+    fn a_window_taller_than_the_work_area_is_shrunk_to_it() {
+        let work = Rect { top: 144, ..WORK };
+        let outer = Rect {
+            left: 100,
+            top: 50,
+            right: 1000,
+            bottom: 2400,
+        };
+        assert_eq!(
+            clamp_to_work_area(outer, work),
+            Rect {
+                left: 100,
+                top: 144,
+                right: 1000,
+                bottom: 2160
+            }
+        );
     }
 
     fn action_names(items: &[MenuItem]) -> Vec<String> {
