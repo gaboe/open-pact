@@ -533,9 +533,14 @@ pub fn install_system_job(runner: &Runner, log: &OperationLog, home: &Path) -> R
 /// The machine client removes only the job of this home. A failure names the exact command for IT,
 /// so the owner can run it from an elevated PowerShell prompt.
 pub fn remove_system_job(runner: &Runner, home: &Path) -> Result<(), String> {
-    let machine = open_pact_client::machine::usable_machine_executable()
-        .map_err(|error| format!("{error:#}"))?;
-    let command = ownership::system_off_command_text(&machine, home);
+    let program =
+        open_pact_client::machine::machine_executable().map_err(|error| format!("{error:#}"))?;
+    let command = ownership::system_off_command_text(&program, home);
+    let machine = checked_machine_for_removal(
+        open_pact_client::machine::usable_machine_executable()
+            .map_err(|error| format!("{error:#}")),
+        &command,
+    )?;
     let call = ownership::elevated_system_off(&machine, home);
     runner
         .with_timeout(Duration::from_secs(300))
@@ -544,6 +549,17 @@ pub fn remove_system_job(runner: &Runner, home: &Path) -> Result<(), String> {
         .map_err(|error| {
             format!("{error}. Run this exact command from an elevated PowerShell prompt: {command}")
         })
+}
+
+/// The checked machine client of the SYSTEM job removal. When the check fails, the error also holds
+/// the exact command for IT, so the owner can remove the job by hand even without a usable client.
+fn checked_machine_for_removal(
+    checked: Result<PathBuf, String>,
+    command: &str,
+) -> Result<PathBuf, String> {
+    checked.map_err(|error| {
+        format!("{error}. Run this exact command from an elevated PowerShell prompt: {command}")
+    })
 }
 
 /// The call that starts the machine client as administrator, or why it must not start. An elevated
@@ -653,7 +669,7 @@ pub async fn inspect(
     // run button exists only for a list that was made.
     let removable = session
         .uninstall_plan()
-        .map_or(true, |plan| !plan.steps.is_empty());
+        .map_or(true, |plan| plan.has_work());
     progress(OpenStep::Copies);
     let others =
         tokio::task::spawn_blocking(move || find_other_copies(&runner, &installed, &bundled))
@@ -1327,5 +1343,28 @@ mod tests {
             "Nástroj je nainstalován, ale nastavení Terminálu selhalo: cannot write. Try again. Přidejte /home/fictional/.local/bin do PATH ručně."
         );
         assert_eq!(library_text(&crate::words::CS, "Done."), "Hotovo.");
+    }
+
+    #[test]
+    fn a_failed_check_before_the_prompt_still_names_the_command_for_it() {
+        let program = Path::new(r"C:\Program Files\open-pact-client\open-pact-client.exe");
+        let home = Path::new(r"C:\Users\Fictional\.config\open-pact");
+        let command = ownership::system_off_command_text(program, home);
+        let error = checked_machine_for_removal(
+            Err("The machine client at C:\\Program Files was not installed.".into()),
+            &command,
+        )
+        .unwrap_err();
+        assert!(error.starts_with("The machine client at"), "{error}");
+        assert!(
+            error.ends_with(&format!(
+                "Run this exact command from an elevated PowerShell prompt: {command}"
+            )),
+            "{error}"
+        );
+        assert_eq!(
+            checked_machine_for_removal(Ok(program.to_path_buf()), &command),
+            Ok(program.to_path_buf())
+        );
     }
 }

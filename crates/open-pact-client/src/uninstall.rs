@@ -269,6 +269,12 @@ pub struct Plan {
 }
 
 impl Plan {
+    /// Whether the list has work left: a step, or a SYSTEM job that only the administrator prompt
+    /// removes. Every caller that asks whether to offer the run uses this one.
+    pub fn has_work(&self) -> bool {
+        !self.steps.is_empty() || self.system_job.is_some()
+    }
+
     /// Which device IT removes at the gateway. The list before the run has it: the run deletes
     /// the enrolment, and a list made after it no longer knows the device.
     pub fn gateway_note(&self) -> Option<String> {
@@ -1333,6 +1339,19 @@ mod tests {
             folder_ids: Vec::new(),
             tpm_owner: None,
         }
+    }
+
+    /// A SYSTEM job alone is work left: the run asks for administrator rights to remove it.
+    #[test]
+    fn a_system_job_alone_is_work_left() {
+        let mut plan = Plan::default();
+        assert!(!plan.has_work());
+        plan.system_job = Some(
+            "A SYSTEM job (org.open-pact.report.0123456789abcdef) runs for this device. It stays."
+                .into(),
+        );
+        assert!(plan.steps.is_empty());
+        assert!(plan.has_work());
     }
 
     #[test]

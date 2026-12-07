@@ -2124,11 +2124,11 @@ impl AppView {
                 self.others = others;
             }
             Ok(Outcome::UninstallPreview(plan, notes)) => {
-                self.removable = !plan.steps.is_empty();
+                self.removable = plan.has_work();
                 self.screen = Screen::Uninstall(Arc::new((plan, notes)));
             }
             Ok(Outcome::UninstallFailed(error, plan, notes)) => {
-                self.removable = !plan.steps.is_empty();
+                self.removable = plan.has_work();
                 self.screen = Screen::Uninstall(Arc::new((plan, notes)));
                 self.error = Some(Notice::Text(error));
             }
@@ -3067,7 +3067,7 @@ impl AppView {
                     .chain(app_notes.iter().cloned())
                     .map(|note| note.text(w))
                     .collect();
-                let nothing = plan.steps.is_empty();
+                let nothing = !plan.has_work();
                 let view = view.clone();
                 column()
                     .gap(px(14.))
@@ -3075,6 +3075,9 @@ impl AppView {
                     .child(div().text_color(rgb(pal().ink_2)).child(w.remove.intro))
                     .child(if nothing {
                         note(w.remove.nothing_left).into_any_element()
+                    } else if steps.is_empty() {
+                        // Only the SYSTEM job is left: its note below says so.
+                        div().into_any_element()
                     } else {
                         plan_list(w.remove.list_heading, steps).into_any_element()
                     })
