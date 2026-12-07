@@ -385,10 +385,17 @@ pub fn evaluate_under(
             .filter(|_| collected.is_some())
         else {
             if collected.is_none() {
-                // The start of another cause is not this one's: the grace starts at this claim.
-                let since = stored.filter(|_| stored_waits).unwrap_or(now);
+                // A known failure keeps its start, its mark and its own grace: a change of the
+                // check or its output, or a wait for the owner, never restarts it. The start of
+                // another cause is not this one's: the grace starts at this claim.
+                let known = stored.filter(|_| !stored_waits && stored_value_seen.contains(&id));
+                let since = known.or(stored.filter(|_| stored_waits)).unwrap_or(now);
                 next.insert(id.clone(), since);
-                next_not_collected.insert(id.clone());
+                if known.is_some() {
+                    next_value_seen.insert(id.clone());
+                } else {
+                    next_not_collected.insert(id.clone());
+                }
                 let grace = Grace::of(&control.grace, since, now);
                 ends.insert(id.clone(), grace.end(now));
                 standing.insert(id.clone(), grace.standing(now));
@@ -414,7 +421,8 @@ pub fn evaluate_under(
             deny.push(Reason::Missing { id, os: claim.os });
             continue;
         };
-        if required.contains(value) {
+        // The scheduled job counts `unknown` as failing whatever the manifest lists as passing.
+        if value != "unknown" && required.contains(value) {
             standing.insert(id, ControlStanding::Pass);
             continue;
         }
@@ -989,6 +997,60 @@ mod tests {
                 .value_seen
                 .contains("firewall")
         );
+    }
+
+    #[test]
+    fn a_widened_output_does_not_replace_a_known_failure_with_a_wait_for_acceptance() {
+        let old = manifest();
+        let toml = DEMO.replace(
+            "check = \"builtin:firewall@1\"\noutput = [\"on\", \"off\", \"unknown\"]",
+            "check = \"builtin:firewall@1\"\noutput = [\"on\", \"off\", \"partial\", \"unknown\"]",
+        );
+        assert_ne!(toml, DEMO);
+        let new = Manifest::parse(toml.as_bytes()).unwrap();
+        let stored = since(30);
+        let seen = ValueSeen::from(["firewall".to_string()]);
+        let e = evaluate_under(
+            &old,
+            &new,
+            &with(&[("firewall", "unknown")]),
+            now(),
+            &stored,
+            &NotCollected::new(),
+            &seen,
+        );
+        assert_eq!(
+            reasons(e.decision),
+            [
+                "firewall is required by a new manifest that waits for your acceptance; run `open-pact-client accept`, grace 1d ended"
+            ]
+        );
+        assert_eq!(e.first_failures, stored, "the start does not restart");
+        assert!(e.value_seen.contains("firewall"));
+        assert!(
+            e.not_collected.is_empty(),
+            "the failure keeps its own cause"
+        );
+    }
+
+    #[test]
+    fn an_unknown_the_manifest_lists_as_passing_is_still_a_failure() {
+        let toml = DEMO.replace(
+            "check = \"builtin:firewall@1\"\noutput = [\"on\", \"off\", \"unknown\"]\nrequired = { macos = \"on\", windows = \"on\", linux = \"on\" }",
+            "check = \"builtin:firewall@1\"\noutput = [\"on\", \"off\", \"unknown\"]\nrequired = { macos = [\"on\", \"unknown\"], windows = [\"on\", \"unknown\"], linux = [\"on\", \"unknown\"] }",
+        );
+        assert_ne!(toml, DEMO);
+        let m = Manifest::parse(toml.as_bytes()).unwrap();
+        let mut c = with(&[("firewall", "unknown")]);
+        c.manifest = m.hash().clone();
+        let seen = ValueSeen::from(["firewall".to_string()]);
+        let e = evaluate_under(&m, &m, &c, now(), &since(30), &NotCollected::new(), &seen);
+        assert_eq!(
+            reasons(e.decision),
+            ["firewall = unknown, one of on, unknown required, grace 1d ended"]
+        );
+        assert!(e.value_seen.contains("firewall"));
+        assert_eq!(e.first_failures, since(30));
     }
 
     #[test]

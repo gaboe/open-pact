@@ -89,7 +89,7 @@ pub fn headline_fixed(status: &Report, w: &Words, fixed: usize) -> Headline {
                     };
                     line.into()
                 }),
-                waiting.then(|| words.press_check_now.into()),
+                (waiting && !status.schedule.system_job).then(|| words.press_check_now.into()),
                 off_vpn.then(|| words.connect_vpn.into()),
             ]
             .into_iter()
@@ -4155,6 +4155,20 @@ mod tests {
             detail.ends_with("Fix the items below, then press Check now."),
             "{detail}"
         );
+    }
+
+    #[test]
+    fn a_system_job_device_with_every_item_fixed_is_not_sent_to_check_now() {
+        let mut status = report_with_system(1);
+        let detail = headline_fixed(&status, &EN, 1);
+        assert_eq!(detail.heading, "Fixes wait for the company check");
+        assert!(!detail.detail.contains("Check now"), "{}", detail.detail);
+        let czech = headline_fixed(&status, &CS, 1).detail;
+        assert!(!czech.contains("Zkontrolovat teď"), "{czech}");
+
+        status.schedule.system_job = false;
+        let other = headline_fixed(&status, &EN, 1).detail;
+        assert!(other.contains("Check now"), "{other}");
     }
 
     fn report_with_system(count: usize) -> Report {

@@ -1144,6 +1144,11 @@ async fn try_enroll(
             .execute(&mut *tx)
             .await
             .map_err(internal)?;
+            // A device that joins under a new manifest keeps its known failures: the join must
+            // not restart the grace that ended.
+            grace::carry_known_failures(&mut tx, &device, app.manifest.hash().as_str())
+                .await
+                .map_err(internal)?;
             let committed =
                 json!({ "commitment": commitment(&salt, device.as_str()).map_err(internal)? });
             let entry = translog::append(&mut tx, EntryKind::DeviceEnrolled, committed.clone())

@@ -124,6 +124,30 @@ pub async fn save(
     Ok(())
 }
 
+/// Copies the known failures of the device from its other registrations to the new registration
+/// under `manifest`, so a join under a new manifest does not start a failure again. Per control it
+/// takes the earliest start of a failure that showed a known failing value. Call it right after the
+/// registration row is inserted. A control the new registration already holds keeps its row.
+pub async fn carry_known_failures(
+    conn: &mut PgConnection,
+    device: &Pseudonym,
+    manifest: &str,
+) -> sqlx::Result<()> {
+    sqlx::query(
+        "INSERT INTO control_failures (pseudonym, manifest_hash, control, first_failed_at, grace_ends_at, cause, value_seen) \
+         SELECT DISTINCT ON (control) pseudonym, $2, control, first_failed_at, grace_ends_at, 'value', true \
+         FROM control_failures \
+         WHERE pseudonym = $1 AND manifest_hash <> $2 AND value_seen AND COALESCE(cause, 'value') = 'value' \
+         ORDER BY control, first_failed_at \
+         ON CONFLICT (pseudonym, manifest_hash, control) DO NOTHING",
+    )
+    .bind(device.as_str())
+    .bind(manifest)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
 /// Stores the required controls a claim did not report, at the decision time `now` of that claim.
 /// Each keeps the time of its first miss while the next claims miss it too, and a control that
 /// reports again leaves the table. A miss has no grace, so its start is kept apart from the grace
@@ -322,6 +346,48 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(state(&mut conn, &device).await.2, ValueSeen::new());
+    }
+
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL"]
+    async fn a_new_registration_carries_the_known_failures_of_the_older_one() {
+        let db = testdb::fresh().await;
+        let device = Pseudonym::of(&PublicKey::from(&dev_key::generate()));
+        testdb::enrolled_device(&db, device.as_str(), "m").await;
+        let mut conn = db.acquire().await.unwrap();
+        let t0: OffsetDateTime =
+            open_pact_core::timestamp::parse_rfc3339("2026-10-12T09:00:00Z").unwrap();
+        let known = FirstFailures::from([("firewall".into(), t0), ("screen_lock".into(), t0)]);
+        let seen = ValueSeen::from(["firewall".to_string()]);
+        save(
+            &mut conn,
+            &device,
+            "m",
+            &known,
+            &NotCollected::new(),
+            &seen,
+            &ends_for(&known),
+        )
+        .await
+        .unwrap();
+
+        testdb::enrolled_device(&db, device.as_str(), "m2").await;
+        carry_known_failures(&mut conn, &device, "m2")
+            .await
+            .unwrap();
+        let (carried, waiting, carried_seen) = load_state(&mut conn, &device, "m2").await.unwrap();
+        assert_eq!(
+            carried,
+            FirstFailures::from([("firewall".into(), t0)]),
+            "only a known failure moves, with its start"
+        );
+        assert!(waiting.is_empty());
+        assert_eq!(carried_seen, seen);
+        assert_eq!(
+            stored_ends(&mut conn, &device, "m2").await,
+            vec![("firewall".to_string(), Some(t0))]
+        );
+        assert_eq!(load(&mut conn, &device, "m").await.unwrap(), known);
     }
 
     async fn state(
