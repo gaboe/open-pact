@@ -1870,6 +1870,8 @@ mod tests {
         assert!(!shown(Missing, JobStatus::Missing));
         assert!(!shown(Unprotected, JobStatus::Missing));
         assert!(!shown(Current, JobStatus::Current));
+        // A job whose own state shows a recent check needs no administrator step.
+        assert!(!shown(Current, JobStatus::SystemWorks));
         let mut user = system_schedule(false, None, None);
         user.system_job = false;
         assert_eq!(job_install(&user), JobInstall::User);

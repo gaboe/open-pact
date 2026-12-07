@@ -69,6 +69,7 @@ mod secure_enclave;
 mod sent_data;
 mod session;
 pub mod status;
+mod system_check;
 mod timings;
 mod ui;
 mod uninstall;
@@ -132,6 +133,7 @@ pub use schedule::Retarget;
 pub use sent_data::{ClaimOrigin, SendResult, Sent, SentData};
 pub use session::{Cancelled, JoinChoices, Session};
 pub use status::{EnrolmentChanged, Options as StatusOptions};
+pub use system_check::SystemCheck;
 pub use uninstall::{
     Enrolled, Failure as UninstallFailure, Plan as UninstallPlan, Run as UninstallRun,
     Step as UninstallStep,

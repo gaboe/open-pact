@@ -475,10 +475,20 @@ impl AppView {
             .map(|when| (w.issue.checked_at)(&when));
         let check_now = check_button(w, self.running_check);
         let view_for_check = cx.entity();
+        // A device whose SYSTEM job measures and sends shows the last check of the job until a click
+        // of Check now says more.
         let check_line = self
             .check_line
             .as_ref()
-            .map(|line| check_line_text(w, line));
+            .map(|line| check_line_text(w, line))
+            .or_else(|| {
+                status
+                    .schedule
+                    .measures_in_system_job()
+                    .then_some(status.schedule.system_job_last_check.as_deref())
+                    .flatten()
+                    .map(|at| check_line_text(w, &crate::CheckLine::SystemJobDone(at.to_owned())))
+            });
         result = result.child(
             div()
                 .id("footer")

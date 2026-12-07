@@ -378,6 +378,10 @@ pub const WORDS: Words = Words {
         },
         check_failed: "Kontrola neskončila.",
         check_failed_busy: "Kontrola neskončila. Jiná úloha aplikace ještě běží.",
+        system_job_works: |at: &str| {
+            format!("Úloha na pozadí běží jako systém. Poslední kontrola: {at}.")
+        },
+        system_job_late: "Úloha na pozadí zatím kontrolu nedokončila. Za chvíli obnovte stav.",
         refresh_status: "Obnovit stav",
         show_every_check: "Zobrazit všechny výsledky",
         hide_every_check: "Skrýt všechny výsledky",

@@ -345,6 +345,10 @@ pub const WORDS: Words = Words {
         },
         check_failed: "The check did not finish.",
         check_failed_busy: "The check did not finish. Another task of the app is still running.",
+        system_job_works: |at: &str| {
+            format!("The background job runs as the system. Last check: {at}.")
+        },
+        system_job_late: "The background job has not finished its check yet. Refresh the status in a moment.",
         refresh_status: "Refresh status",
         show_every_check: "Show all results",
         hide_every_check: "Hide all results",

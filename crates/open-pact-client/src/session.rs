@@ -246,6 +246,15 @@ impl Session {
         run.report.map_err(|text| anyhow!(text))
     }
 
+    /// Check now on a device whose SYSTEM job measures and sends: asks the job to run and waits up to
+    /// `wait` for it to record a newer last check. It runs no check here and sends no claim.
+    pub async fn check_on_system_job(
+        &self,
+        wait: std::time::Duration,
+    ) -> Result<crate::SystemCheck> {
+        crate::system_check::run(&self.home, wait).await
+    }
+
     /// The changes of the manifest the gateway enforces against the one this device signed. Makes
     /// GET requests only and writes no file.
     pub async fn accept_preview(&self) -> Result<AcceptPreview> {

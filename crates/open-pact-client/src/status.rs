@@ -88,6 +88,9 @@ pub struct ScheduleEvidence {
     pub system_job: bool,
     /// The owner chose a SYSTEM job in the wizard and it is not installed yet.
     pub system_job_pending: bool,
+    /// When the SYSTEM job last checked, read from its state folder. Only the account that the job
+    /// runs for and the administrators can read it. The app shows it as the result of the job.
+    pub system_job_last_check: Option<String>,
     /// The SYSTEM task that a pending choice waits for. `job_status` stays the job that runs now.
     pub pending_job_status: Option<JobStatus>,
     /// The machine client of a SYSTEM job, which is a fact of its own beside the task.
@@ -103,6 +106,20 @@ pub struct ScheduleEvidence {
     /// Why `last_job_log_line` is empty although a SYSTEM job writes a log: only an elevated
     /// prompt reads it.
     pub last_job_log_note: Option<String>,
+}
+
+impl ScheduleEvidence {
+    /// Whether the SYSTEM job is the only thing on this device that measures and sends. Then the
+    /// app shows the last result of the job, and its Check now button asks the job to run. A job
+    /// that is missing, out of date or not ours measures nothing, so the app checks itself.
+    pub fn measures_in_system_job(&self) -> bool {
+        self.system_job
+            && !self.system_job_pending
+            && matches!(
+                self.job_status,
+                Some(JobStatus::SystemWorks | JobStatus::SystemUnconfirmed | JobStatus::Current)
+            )
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -292,6 +309,7 @@ async fn collect_with_pending(
                 && config.auto_send
                 && config.run_as == crate::device_config::RunAs::System,
             system_job_pending: !config_damaged && config.system_job_pending,
+            system_job_last_check: None,
             pending_job_status: None,
             machine_client: None,
             machine_fix: None,
@@ -1083,9 +1101,16 @@ impl Report {
             JobStatus::SystemUnconfirmed => {
                 "SYSTEM job; installation and protected state not inspected"
             }
+            JobStatus::SystemWorks => {
+                "SYSTEM job; its own state shows a recent check; the task itself is not inspected"
+            }
             JobStatus::NotOurs => "a SYSTEM task that is not the machine client's; OS checked now",
         }
         .into();
+        self.schedule.system_job_last_check = inspection
+            .last_check()
+            .and_then(|time| OffsetDateTime::from_unix_timestamp(time).ok())
+            .map(timestamp);
         self.schedule.machine_client = inspection.machine_state();
         self.schedule.machine_fix = inspection.machine_fix();
         self.schedule.job_fix = inspection

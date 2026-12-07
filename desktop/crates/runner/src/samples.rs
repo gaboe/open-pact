@@ -93,6 +93,7 @@ fn base() -> Report {
             job_status: None,
             system_job: false,
             system_job_pending: false,
+            system_job_last_check: None,
             pending_job_status: None,
             machine_client: None,
             machine_fix: None,
@@ -244,6 +245,18 @@ pub fn report_system_job_not_ours() -> Report {
     report.schedule.job_fix = Some(
         "A SYSTEM task \\Example\\Task for this home runs C:\\Fictional\\other.exe, not the machine client at C:\\Program Files\\open-pact-client\\open-pact-client.exe. open-pact does not change it.\nRemove it from an elevated PowerShell prompt:\n& { schtasks.exe /Delete /TN '\\Example\\Task' /F }".into(),
     );
+    report
+}
+
+/// A SYSTEM job for the whole computer that a standard user cannot inspect, whose state shows a check.
+pub fn report_system_job_works() -> Report {
+    let mut report = online();
+    report.schedule.system_job = true;
+    report.schedule.job =
+        "SYSTEM job; its own state shows a recent check; the task itself is not inspected".into();
+    report.schedule.job_status = Some(JobStatus::SystemWorks);
+    report.schedule.system_job_last_check = Some("2026-11-16T14:30:00Z".into());
+    report.schedule.machine_client = Some(open_pact_client::machine::MachineState::Current);
     report
 }
 

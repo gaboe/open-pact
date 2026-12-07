@@ -416,6 +416,11 @@ pub struct StatusWords {
     pub check_failed: &'static str,
     /// The failure when another task of the app holds the home of the client.
     pub check_failed_busy: &'static str,
+    /// The line of a device whose SYSTEM job measures and sends: when the job last checked. The
+    /// argument is a date and time.
+    pub system_job_works: fn(&str) -> String,
+    /// Check now asked the SYSTEM job to run and the job has not recorded a check yet.
+    pub system_job_late: &'static str,
     pub refresh_status: &'static str,
     pub show_every_check: &'static str,
     pub hide_every_check: &'static str,
@@ -1640,6 +1645,16 @@ pub(crate) mod wording_checks {
                 en.status.check_failed_busy.to_owned(),
                 cs.status.check_failed_busy.to_owned(),
                 "StatusWords::check_failed_busy",
+            ),
+            (
+                (en.status.system_job_works)("14:32"),
+                (cs.status.system_job_works)("14:32"),
+                "StatusWords::system_job_works",
+            ),
+            (
+                en.status.system_job_late.to_owned(),
+                cs.status.system_job_late.to_owned(),
+                "StatusWords::system_job_late",
             ),
         ] {
             assert_ne!(english, czech, "{name}");

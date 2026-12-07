@@ -117,6 +117,11 @@ enum CheckLine {
     Accepted(String),
     /// The company did not accept it.
     Rejected(String),
+    /// The SYSTEM job of this device measures and sends. The text is the time (RFC 3339) of its
+    /// last check, which the job wrote after this click asked it to run.
+    SystemJobDone(String),
+    /// The SYSTEM job did not record a newer check within the wait.
+    SystemJobLate,
     /// The check did not finish.
     Failed(CheckFailure),
 }
@@ -146,9 +151,38 @@ fn check_line_text(w: &Words, line: &CheckLine) -> (String, bool) {
     match line {
         CheckLine::Accepted(at) => ((w.status.check_accepted)(at), true),
         CheckLine::Rejected(at) => ((w.status.check_rejected)(at), false),
+        CheckLine::SystemJobDone(at) => ((w.status.system_job_works)(&job_time(w, at)), true),
+        CheckLine::SystemJobLate => (w.status.system_job_late.to_owned(), false),
         CheckLine::Failed(CheckFailure::HomeBusy) => (w.status.check_failed_busy.to_owned(), false),
         CheckLine::Failed(CheckFailure::Unknown) => (w.status.check_failed.to_owned(), false),
     }
+}
+
+/// A time of the SYSTEM job in the shown language: the date and time, or the text as it is when it
+/// cannot be read.
+fn job_time(w: &Words, rfc3339: &str) -> String {
+    open_pact_core::timestamp::parse_rfc3339(rfc3339)
+        .and_then(|time| (w.time.short_date_time)(runner::zone::to_local(time)))
+        .unwrap_or_else(|| rfc3339.to_owned())
+}
+
+fn route_of(system_measures: bool) -> CheckRoute {
+    if system_measures {
+        CheckRoute::SystemJob
+    } else {
+        CheckRoute::Claim
+    }
+}
+
+/// How long Check now waits for the SYSTEM job to record a newer check.
+const SYSTEM_CHECK_WAIT: Duration = Duration::from_secs(120);
+
+/// Which way Check now goes: the app checks and sends a claim itself, or it asks the SYSTEM job,
+/// which is then the one source that measures and sends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CheckRoute {
+    Claim,
+    SystemJob,
 }
 
 /// The time of day of the check that just ended, from the reply of that check alone: a status that
@@ -427,6 +461,9 @@ enum Outcome {
     /// The administrator copy of the app started.
     Restarted,
     Check(ClaimReport, Report),
+    /// Check now on a device whose SYSTEM job measures and sends: the status, and how the wait for
+    /// the job ended. No claim was made here.
+    SystemCheck(Report, open_pact_client::SystemCheck),
     /// The owner closed the administrator prompt: nothing was changed.
     NotChanged,
     /// The password length step wrote nothing: the note says why.
@@ -641,6 +678,12 @@ impl Outcome {
             Self::Restarted => e.restarted.into(),
             Self::Check(check, _) if check.accepted => e.accepted.into(),
             Self::Check(check, _) => (e.denied)(&check.reasons.join("; ")),
+            Self::SystemCheck(_, end) if end.finished => (w.status.system_job_works)(
+                &end.last_check
+                    .as_deref()
+                    .map_or_else(String::new, |at| job_time(w, at)),
+            ),
+            Self::SystemCheck(..) => w.status.system_job_late.into(),
             Self::NotChanged => w.issue.not_changed.into(),
             Self::Refused(notice) => notice.text(w),
             Self::Rechecked(check, _, _, _) if check.accepted => e.accepted.into(),
@@ -907,6 +950,8 @@ struct AppView {
     removal_output: Option<String>,
     /// The device runs its scheduled job as SYSTEM. Only an elevated process can install it.
     system_job: bool,
+    /// The SYSTEM job is the one thing that measures and sends here: Check now asks it to run.
+    system_measures: bool,
     /// Turning automatic sending on goes through the machine client and the administrator prompt:
     /// a SYSTEM job, or a SYSTEM choice that is still pending.
     system_route: bool,
@@ -1067,6 +1112,7 @@ impl AppView {
             system_pending: false,
             removal_output: None,
             system_job: false,
+            system_measures: false,
             system_route: false,
             elevated: update::running_elevated(),
             enable_blocked: false,
@@ -1251,6 +1297,7 @@ impl AppView {
         open_step: Arc<Mutex<Option<OpenStep>>>,
     ) -> Reply<Outcome> {
         let words = self.lang.words();
+        let route = self.check_route();
         let engine = self.engine.with_words(words);
         let progress: Progress = Arc::new(move |step| {
             *open_step.lock().unwrap_or_else(|e| e.into_inner()) = Some(step);
@@ -1361,6 +1408,17 @@ impl AppView {
             Operation::Status => engine.call("Status", Outcome::summary, async move {
                 read_status(&session_of(&installed)?).await
             }),
+            Operation::Check if route == CheckRoute::SystemJob => {
+                engine.call("Check", Outcome::summary, async move {
+                    let session = session_of(&installed)?;
+                    let end = session
+                        .check_on_system_job(SYSTEM_CHECK_WAIT)
+                        .await
+                        .map_err(|e| format!("{e:#}"))?;
+                    let status = status_of(&session).await?;
+                    Ok(Outcome::SystemCheck(status, end))
+                })
+            }
             Operation::Check => engine.call("Check", Outcome::summary, async move {
                 let session = session_of(&installed)?;
                 let check = session
@@ -1650,6 +1708,13 @@ impl AppView {
 
     /// Starts `operation`. False when the app refused the click: it is busy, or the operation
     /// waits for the system.
+    /// Where Check now goes. On a device whose SYSTEM job measures and sends, this window never
+    /// checks and never sends a claim: it would be a second, weaker source (it cannot read the
+    /// administrator-only values, so it would send `unknown`).
+    fn check_route(&self) -> CheckRoute {
+        route_of(self.system_measures)
+    }
+
     fn start(&mut self, operation: Operation, cx: &mut Context<Self>) -> bool {
         // The install for the whole computer and the update of the app read one outcome file each,
         // and both come from this window: they never run at once, and neither does any other step
@@ -1783,6 +1848,11 @@ impl AppView {
                     CheckLine::Rejected(at)
                 })
             }
+            Ok(Outcome::SystemCheck(_, end)) if self.running_check => Some(if end.finished {
+                CheckLine::SystemJobDone(end.last_check.clone().unwrap_or_default())
+            } else {
+                CheckLine::SystemJobLate
+            }),
             Err(error) if self.running_check => Some(CheckLine::Failed(check_failure(error))),
             _ => None,
         };
@@ -1902,6 +1972,8 @@ impl AppView {
                 self.last_check = Some(check);
                 self.show_status(status);
             }
+            // The job measured and sent. This window shows its status and holds no claim of its own.
+            Ok(Outcome::SystemCheck(status, _)) => self.show_status(status),
             Ok(Outcome::NotChanged) => self.error = Some(Notice::NotChanged),
             Ok(Outcome::Refused(notice)) => self.error = Some(notice),
             Ok(Outcome::Rechecked(check, status, note, reading)) => {
@@ -2390,6 +2462,7 @@ impl AppView {
             self.machine_msi_present = present;
         }
         self.system_job = status.schedule.system_job;
+        self.system_measures = status.schedule.measures_in_system_job();
         self.system_pending = status.schedule.system_job_pending;
         let machine = self.machine();
         self.system_route = job_install_with(&status.schedule, machine) == JobInstall::System;
@@ -6473,6 +6546,40 @@ mod tests {
     }
 
     #[test]
+    fn check_now_asks_the_system_job_only_where_the_job_measures_and_sends() {
+        use super::{CheckLine, CheckRoute, check_line_text, route_of};
+        use runner::samples;
+        let route = |report: open_pact_client::status::Report| {
+            route_of(report.schedule.measures_in_system_job())
+        };
+        assert_eq!(
+            route(samples::report_system_job_works()),
+            CheckRoute::SystemJob
+        );
+        // A job that is missing, not ours, or not chosen measures nothing: the app checks itself.
+        assert_eq!(
+            route(samples::report_system_job_not_ours()),
+            CheckRoute::Claim
+        );
+        assert_eq!(route(samples::report_good()), CheckRoute::Claim);
+        let mut missing = samples::report_system_job_works();
+        missing.schedule.job_status = Some(open_pact_client::JobStatus::Missing);
+        assert_eq!(route(missing), CheckRoute::Claim);
+        let mut pending = samples::report_system_job_works();
+        pending.schedule.system_job_pending = true;
+        assert_eq!(route(pending), CheckRoute::Claim);
+        // The line of the job gives its last check, in each language, and never an "ask IT" text.
+        let done = CheckLine::SystemJobDone("2026-11-16T14:30:00Z".into());
+        let (english, good) = check_line_text(&EN, &done);
+        assert!(good && english.starts_with("The background job runs as the system. Last check: "));
+        let (czech, good) = check_line_text(&CS, &done);
+        assert!(good && czech.starts_with("Úloha na pozadí běží jako systém. Poslední kontrola: "));
+        assert!(!english.contains("IT") && !czech.contains("IT"));
+        let (late, good) = check_line_text(&CS, &CheckLine::SystemJobLate);
+        assert!(!good && late.contains("zatím kontrolu nedokončila"));
+    }
+
+    #[test]
     fn a_check_result_line_says_what_the_company_decided_in_each_language() {
         use super::{CheckFailure, CheckLine, check_line_text};
         let accepted = CheckLine::Accepted("14:32".into());
@@ -8339,6 +8446,57 @@ mod tests {
             cx.update(|window, cx| window.focus(&other, cx));
             draw(cx);
             cx.update(|window, cx| assert_eq!(window.focused(cx), Some(other.clone())));
+        }
+
+        /// On a device whose SYSTEM job measures and sends, Check now goes the job's way: the window
+        /// holds no claim of its own after it, and its line is the job's last check.
+        #[cfg(debug_assertions)]
+        #[gpui::test]
+        fn check_now_on_a_system_job_device_asks_the_job_and_keeps_no_claim(
+            cx: &mut TestAppContext,
+        ) {
+            let (view, cx) = window(cx, samples::report_system_job_works());
+            draw(cx);
+            view.update_in(cx, |view, _, _| {
+                view.last_check = None;
+                view.system_measures = true;
+                assert_eq!(view.check_route(), crate::CheckRoute::SystemJob);
+            });
+            let finished = open_pact_client::SystemCheck {
+                finished: true,
+                last_check: Some("2026-11-16T14:35:00Z".into()),
+            };
+            answer(
+                &view,
+                cx,
+                Ok(Outcome::SystemCheck(
+                    samples::report_system_job_works(),
+                    finished,
+                )),
+            );
+            view.update_in(cx, |view, _, _| {
+                assert_eq!(
+                    view.check_line,
+                    Some(CheckLine::SystemJobDone("2026-11-16T14:35:00Z".into()))
+                );
+                assert!(view.last_check.is_none(), "no claim was made here");
+            });
+            let late = open_pact_client::SystemCheck {
+                finished: false,
+                last_check: None,
+            };
+            answer(
+                &view,
+                cx,
+                Ok(Outcome::SystemCheck(
+                    samples::report_system_job_works(),
+                    late,
+                )),
+            );
+            view.update_in(cx, |view, _, _| {
+                assert_eq!(view.check_line, Some(CheckLine::SystemJobLate));
+                assert!(view.last_check.is_none());
+            });
         }
 
         /// An accept that signed the manifest shows the claim of the check that ran at once.

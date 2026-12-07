@@ -1122,6 +1122,52 @@ async fn a_system_job_without_inspection_cannot_produce_ok() {
 }
 
 #[tokio::test]
+async fn a_system_job_whose_state_shows_a_recent_check_is_a_job_that_works() {
+    let fixture = Fixture::new("auto_on").await;
+    let mut config = DeviceConfig::load(&fixture.home).unwrap();
+    config.auto_send = true;
+    config.run_as = crate::device_config::RunAs::System;
+    config.save(&fixture.home).unwrap();
+    let last = fixture.now.unix_timestamp() - 300;
+    let report = collect_with(
+        &fixture.home,
+        true,
+        false,
+        &std::env::current_exe().unwrap(),
+        fixture.now,
+        |_, _| {
+            Ok(JobInspection::system_works_fixture(
+                crate::machine::MachineClient::Missing,
+                last,
+            ))
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(report.schedule.job_status, Some(JobStatus::SystemWorks));
+    let shown = OffsetDateTime::from_unix_timestamp(last).unwrap();
+    assert_eq!(
+        report.schedule.system_job_last_check.as_deref(),
+        Some(timestamp(shown).as_str())
+    );
+    // No line asks IT to inspect the task, and the app is told to ask the job, not to measure.
+    assert!(
+        !report
+            .limitations
+            .iter()
+            .any(|line| line.contains("unconfirmed")),
+        "{:?}",
+        report.limitations
+    );
+    assert!(report.schedule.job_fix.is_none());
+    assert!(report.schedule.measures_in_system_job());
+    // A job that is missing measures nothing: the app checks itself.
+    let mut missing = report;
+    missing.schedule.job_status = Some(JobStatus::Missing);
+    assert!(!missing.schedule.measures_in_system_job());
+}
+
+#[tokio::test]
 async fn an_outdated_system_job_tells_the_owner_to_update_it_from_an_elevated_prompt() {
     let fixture = Fixture::new("auto_on").await;
     let mut config = DeviceConfig::load(&fixture.home).unwrap();

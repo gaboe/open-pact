@@ -925,6 +925,8 @@ struct Job {
     /// The bundle id of the app that holds the program, when it is inside one. macOS shows the
     /// job under that app's name in Login Items.
     bundle: Option<String>,
+    /// The account that a SYSTEM job runs for. Only it may start the task from its own session.
+    reader_sid: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -988,7 +990,14 @@ impl Job {
             ],
             log: text(&home.join(JOB_LOG))?.into(),
             bundle: associated_bundle(executable),
+            reader_sid: None,
         })
+    }
+
+    /// The SYSTEM task lets this account, and no other non-administrator, start it.
+    fn with_reader(mut self, sid: Option<String>) -> Self {
+        self.reader_sid = sid.filter(|sid| crate::machine::is_account_sid(sid));
+        self
     }
 
     /// The per-user task of Windows runs `open-pact-client-job.exe`, which has no console, when it
@@ -1419,7 +1428,14 @@ fn register(job: &Job, action: RegistrationAction) -> Result<()> {
                                 execute(
                                     &schtasks.to_string_lossy(),
                                     &args.iter().map(String::as_str).collect::<Vec<_>>(),
-                                )
+                                )?;
+                                match job.reader_sid.as_deref() {
+                                    Some(sid) => windows_powershell_write(
+                                        &windows_task_security_script(job, sid)?,
+                                    )
+                                    .map(|_| ()),
+                                    None => Ok(()),
+                                }
                             },
                             |xml| {
                                 windows_powershell_write(&windows_restore_task_script(job, xml))
@@ -1550,10 +1566,13 @@ function ProtectedDirectory($path) {
     }
     AssertProtected $path
 }
-function ResetSystemStateDirectory($path) {
+# `$reader` is the SID of the one account the job runs for. It gets read and execute on the folder
+# and its files, no write, so the app of that user can show what the job last did. No other user
+# and no group gets a right.
+function ResetSystemStateDirectory($path, $reader = $null) {
     if (-not [IO.Directory]::Exists($path)) {
         ProtectedDirectory $path
-        return
+        if (-not $reader) { return }
     }
     $item = Get-Item -LiteralPath $path -Force
     if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Protected path is a reparse point' }
@@ -1567,6 +1586,11 @@ function ResetSystemStateDirectory($path) {
     foreach ($sid in @('S-1-5-18','S-1-5-32-544')) {
         $identity = New-Object Security.Principal.SecurityIdentifier($sid)
         $rule = New-Object Security.AccessControl.FileSystemAccessRule($identity,'FullControl','ContainerInherit,ObjectInherit','None','Allow')
+        [void]$acl.AddAccessRule($rule)
+    }
+    if ($reader) {
+        $identity = New-Object Security.Principal.SecurityIdentifier($reader)
+        $rule = New-Object Security.AccessControl.FileSystemAccessRule($identity,'ReadAndExecute','ContainerInherit,ObjectInherit','None','Allow')
         [void]$acl.AddAccessRule($rule)
     }
     $acl.SetOwner((New-Object Security.Principal.SecurityIdentifier('S-1-5-32-544')))
@@ -1594,11 +1618,11 @@ fn system_job_log_in(program_data: &Path, absolute: &Path) -> Result<PathBuf> {
 
 /// Checks Program Files, the folder and the file of the machine client, and prepares the protected
 /// state folder of the SYSTEM job. Returns the state folder.
-fn windows_protected_paths(home: &Home, machine: &Path) -> Result<PathBuf> {
+fn windows_protected_paths(home: &Home, machine: &Path, reader: Option<&str>) -> Result<PathBuf> {
     let absolute = &home.0;
     validate_windows_home(absolute)?;
     let hash = hex::encode(Sha256::digest(text(absolute)?.as_bytes()));
-    let script = windows_protected_paths_script(&hash, &powershell_literal(text(machine)?));
+    let script = windows_protected_paths_script(&hash, &powershell_literal(text(machine)?), reader);
     let output = windows_powershell(&script)?;
     let mut lines = output.lines();
     let state = PathBuf::from(lines.next().context("protected state path missing")?);
@@ -1638,7 +1662,12 @@ Write-Output (Join-Path (Join-Path $data 'system') '{hash}')
     )
 }
 
-fn windows_protected_paths_script(hash: &str, machine: &str) -> String {
+/// `reader` is the SID of the account that the job runs for: it may read the job's state folder.
+/// Only a SID of the shape of an account reaches the script.
+fn windows_protected_paths_script(hash: &str, machine: &str, reader: Option<&str>) -> String {
+    let reader = reader
+        .filter(|sid| crate::machine::is_account_sid(sid))
+        .map_or_else(|| "$null".to_owned(), powershell_literal);
     format!(
         r#"{ASSERT_PROTECTED}{PROTECTED_DIRECTORY}
 $machine = {machine}
@@ -1651,7 +1680,7 @@ ProtectedDirectory $data
 $data = Join-Path $data 'system'
 ProtectedDirectory $data
 $data = Join-Path $data '{hash}'
-ResetSystemStateDirectory $data
+ResetSystemStateDirectory $data {reader}
 Write-Output $data
 "#
     )
@@ -1697,6 +1726,30 @@ try {{ $task = $folder.GetTask({id}) }} catch {{
 "#,
         id = powershell_literal(&job.id)
     )
+}
+
+/// The security descriptor of the SYSTEM task: full control for SYSTEM and the administrators, and
+/// read and execute (the right to start it) for the account that the job runs for. A standard user
+/// can then ask for a run, but cannot change, disable or delete the task.
+fn system_task_sddl(sid: &str) -> String {
+    format!("D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FRFX;;;{sid})")
+}
+
+/// The script that sets that descriptor on the task that was just created. It runs after the
+/// create, so the task of a user that a plant left never keeps its own descriptor.
+fn windows_task_security_script(job: &Job, sid: &str) -> Result<String> {
+    if !crate::machine::is_account_sid(sid) {
+        bail!("the account SID is not the SID of an account");
+    }
+    let query = windows_task_query_script(job);
+    Ok(format!(
+        r#"{query}
+if ($null -eq $task) {{ throw 'the SYSTEM task is not there to set its security' }}
+if (-not (IsSystemTask $task)) {{ throw 'the task is not a SYSTEM task, so its security stays as it is' }}
+$task.SetSecurityDescriptor({sddl}, 0)
+"#,
+        sddl = powershell_literal(&system_task_sddl(sid)),
+    ))
 }
 
 fn windows_require_elevation_script() -> &'static str {
@@ -2377,13 +2430,18 @@ pub(crate) async fn tick(
     if state != before || !state_home.file(STATE).exists() {
         save(state_home, STATE, &state)?;
     }
-    // A wake with nothing due ends here: no check and no gateway request.
-    if plan(schedule, &state, place, woke, check_floor_secs()).idle() {
+    // A wake with nothing due ends here: no check and no gateway request. A request of the user for
+    // a check now makes the wake check once; the claim that follows still obeys the schedule.
+    let requested = check_requested(home, woke);
+    if plan(schedule, &state, place, woke, check_floor_secs()).idle() && !requested {
         return Ok(());
     }
     let Some(_claim_lock) = claim::try_lock(home)? else {
         return Ok(());
     };
+    if requested {
+        clear_check_request(home);
+    }
     let config = DeviceConfig::load_or_migrate(home, false)?;
     let manifest = home.signed_manifest()?;
     if !authorization.owner_consented
@@ -4266,6 +4324,9 @@ pub enum JobStatus {
     Leftover,
     Absent,
     SystemUnconfirmed,
+    /// A SYSTEM job that a process without administrator rights could not inspect, and whose own
+    /// state folder it could read: the job checked recently. The task itself stays unconfirmed.
+    SystemWorks,
     /// A SYSTEM task for this home that does not run the machine client alone. open-pact never
     /// changes it.
     NotOurs,
@@ -4291,6 +4352,8 @@ struct SystemInspection {
     /// Why an elevated process could not read the task, when it tried. The machine client is read
     /// first and stays in the report either way.
     query_error: Option<String>,
+    /// When the job last checked, from its state folder, when this process could read it.
+    last_check: Option<i64>,
 }
 
 #[cfg(test)]
@@ -4330,8 +4393,23 @@ impl JobInspection {
                 receipt: None,
                 task_id: "org.open-pact.report.0123456789abcdef".into(),
                 query_error: None,
+                last_check: None,
             }),
         }
+    }
+}
+
+#[cfg(test)]
+impl JobInspection {
+    /// A SYSTEM job that a standard user cannot inspect but whose state shows a check at `last_check`.
+    pub(crate) fn system_works_fixture(machine: MachineClient, last_check: i64) -> Self {
+        let mut inspection = Self::system_fixture(machine, "missing");
+        inspection.job = JobStatus::SystemWorks;
+        if let Some(system) = inspection.system.as_mut() {
+            system.task = None;
+            system.last_check = Some(last_check);
+        }
+        inspection
     }
 }
 
@@ -4342,6 +4420,11 @@ impl From<JobStatus> for JobInspection {
 }
 
 impl JobInspection {
+    /// When the SYSTEM job last checked, in Unix seconds, when this process could read its state.
+    pub(crate) fn last_check(&self) -> Option<i64> {
+        self.system.as_ref().and_then(|system| system.last_check)
+    }
+
     /// Whether this is a SYSTEM job, which carries the machine client beside the task.
     pub(crate) fn is_system(&self) -> bool {
         self.system.is_some()
@@ -4393,6 +4476,10 @@ impl JobInspection {
                 ))
             });
         };
+        // A job that checked recently needs no fix. The status says when.
+        if self.job == JobStatus::SystemWorks {
+            return None;
+        }
         let machine = crate::machine::machine_path();
         let usable = system.machine_state.usable();
         // A line that runs the machine client appears only after its protection check passed.
@@ -4511,8 +4598,19 @@ pub(crate) fn inspect_system_job(home: &Home) -> Result<JobInspection> {
         elevated,
         &machine,
         fallback.as_deref(),
+        StateReading {
+            last_check: read_system_job_last_check(&home),
+            now: time::OffsetDateTime::now_utc().unix_timestamp(),
+        },
         |home| observe(home, None, false, &machine),
     )
+}
+
+/// What the state folder of the SYSTEM job showed, and the time it was read.
+#[derive(Clone, Copy)]
+struct StateReading {
+    last_check: Option<i64>,
+    now: i64,
 }
 
 /// The SYSTEM job from the machine client that was read and, for an elevated process, the task. A
@@ -4523,10 +4621,12 @@ fn system_job_from(
     elevated: bool,
     machine: &Path,
     fallback: Option<&Path>,
+    reading: StateReading,
     observe_task: impl FnOnce(&Home) -> Result<Observed>,
 ) -> Result<JobInspection> {
     let machine_state =
         crate::machine::machine_state(&machine_client, &crate::machine::running_version());
+    let StateReading { last_check, now } = reading;
     let task_id = task_id(&home.0)?;
     let mut query_error = None;
     let (job, task) = if elevated {
@@ -4548,6 +4648,10 @@ fn system_job_from(
                 (JobStatus::SystemUnconfirmed, None)
             }
         }
+    } else if last_check.is_some_and(|last| system_state_is_fresh(last, now)) {
+        // The job's own state folder lets its account read it. The task still cannot be read, but a
+        // recent check shows that the job runs.
+        (JobStatus::SystemWorks, None)
     } else {
         (JobStatus::SystemUnconfirmed, None)
     };
@@ -4564,8 +4668,111 @@ fn system_job_from(
             receipt,
             task_id,
             query_error,
+            last_check,
         }),
     })
+}
+
+/// The file in the home of the user that asks the SYSTEM job to check at its next wake, whatever the
+/// schedule says. It holds the Unix time of the request. It gives the job no data and no power but
+/// that one early check, so it is safe in a folder that the user writes: a request that is old, or
+/// from the future, counts for nothing, and the job deletes the file it has read.
+pub(crate) const CHECK_REQUEST: &str = "check-now.request";
+
+/// How long a request waits for the job. The job wakes every minute.
+const CHECK_REQUEST_MAX_AGE_SECS: i64 = 10 * 60;
+
+/// Whether the content of the request file asks for a check at `now`.
+fn check_request_is_fresh(content: &[u8], now: i64) -> bool {
+    std::str::from_utf8(content)
+        .ok()
+        .and_then(|text| text.trim().parse::<i64>().ok())
+        .is_some_and(|at| {
+            at <= now.saturating_add(CLOCK_SKEW_SECS)
+                && now.saturating_sub(at) <= CHECK_REQUEST_MAX_AGE_SECS
+        })
+}
+
+/// Whether the user asked this job to check now. The file stays until `clear_check_request`.
+fn check_requested(home: &Home, now: i64) -> bool {
+    crate::home_fs::read(&home.file(CHECK_REQUEST))
+        .is_ok_and(|content| check_request_is_fresh(&content, now))
+}
+
+/// Deletes the request, fresh or not, so a stale one is not read again.
+fn clear_check_request(home: &Home) {
+    let _ = crate::home_fs::remove_file(&home.file(CHECK_REQUEST));
+}
+
+/// Asks the SYSTEM job of `home` to check now: writes the request, then starts the task. It
+/// returns at once and never checks or sends anything itself. The account that the job runs for may
+/// start the task (see `system_task_sddl`), so no administrator is needed.
+pub(crate) fn request_system_run(home: &Home) -> Result<()> {
+    request_system_run_with(
+        home,
+        crate::current_os()?,
+        time::OffsetDateTime::now_utc().unix_timestamp(),
+        run_schtasks,
+    )
+}
+
+/// `request_system_run` with the clock and the start of `schtasks.exe` given.
+fn request_system_run_with(
+    home: &Home,
+    os: open_pact_core::Os,
+    now: i64,
+    run: impl FnOnce(&Path, &[String]) -> Result<()>,
+) -> Result<()> {
+    if os != open_pact_core::Os::Windows {
+        bail!("A SYSTEM job exists only on Windows");
+    }
+    let id = task_id(&schedule_home(&home.0, true)?)?;
+    home.write(CHECK_REQUEST, now.to_string().as_bytes())?;
+    let args = ["/Run".to_owned(), "/TN".to_owned(), id];
+    run(&crate::machine::system_schtasks(), &args)
+}
+
+fn run_schtasks(program: &Path, args: &[String]) -> Result<()> {
+    let output = crate::child_window::hide(&mut std::process::Command::new(program))
+        .args(args)
+        .output()
+        .with_context(|| format!("start {}", program.display()))?;
+    if !output.status.success() {
+        bail!(
+            "schtasks.exe could not start the background job (code {:?}). {} {}",
+            output.status.code(),
+            String::from_utf8_lossy(&output.stderr).trim(),
+            String::from_utf8_lossy(&output.stdout).trim()
+        );
+    }
+    Ok(())
+}
+
+/// How old the last check of the SYSTEM job may be and still show that the job runs. The job checks
+/// every few minutes to hours on the VPN and not at all off it when the schedule sends from the VPN
+/// only, so the limit is generous. The status prints the time, so an old one is visible.
+const SYSTEM_STATE_FRESH_SECS: i64 = 3 * 24 * 60 * 60;
+
+/// A check at `last` counts as recent at `now`. A time in the future does not: a wrong clock shows
+/// no news.
+fn system_state_is_fresh(last: i64, now: i64) -> bool {
+    last <= now.saturating_add(CLOCK_SKEW_SECS)
+        && now.saturating_sub(last) <= SYSTEM_STATE_FRESH_SECS
+}
+
+const CLOCK_SKEW_SECS: i64 = 5 * 60;
+
+/// When the SYSTEM job last checked, from the state folder of the job. The folder lets the account
+/// that the job runs for read it. No process starts. `None` when the folder or the file cannot be
+/// read, which is what any other account sees.
+pub(crate) fn read_system_job_last_check(home: &Home) -> Option<i64> {
+    #[derive(Deserialize)]
+    struct Seen {
+        last_check: Option<i64>,
+    }
+    let folder = system_job_log_path(home).ok()?;
+    let folder = Home(folder.parent()?.to_path_buf());
+    folder.read_json::<Seen>(STATE).ok().flatten()?.last_check
 }
 
 /// The text that tells the owner how to stop a SYSTEM job: the removal block when the task is not
@@ -4792,6 +4999,7 @@ async fn status(home: &Home, executable: &Path) -> Result<()> {
                     JobStatus::Missing => println!("The job is not installed."),
                     JobStatus::Outdated => println!("The job is out of date."),
                     JobStatus::NotOurs => println!("The job is not the machine client's."),
+                    JobStatus::SystemWorks => println!("The job runs as SYSTEM."),
                     _ => {}
                 }
                 if let Some(fix) = inspection.task_fix(&home.0, false) {
@@ -5307,8 +5515,26 @@ async fn operate(
         validate_system_install(true, os)?;
         windows_require_elevation()?;
     }
+    // The one account that the SYSTEM job runs for: its SID gets read access to the job's state.
+    let reader_sid = match &command {
+        Operation::Install {
+            system: true,
+            user_home,
+            ..
+        }
+        | Operation::Run {
+            system: true,
+            user_home,
+            ..
+        } => user_home.as_deref().and_then(crate::machine::profile_sid),
+        _ => None,
+    };
     let protected_paths = if os == open_pact_core::Os::Windows && (system_run || system_install) {
-        Some(windows_protected_paths(&home, machine)?)
+        Some(windows_protected_paths(
+            &home,
+            machine,
+            reader_sid.as_deref(),
+        )?)
     } else {
         None
     };
@@ -5417,6 +5643,7 @@ async fn operate(
                         .context("a SYSTEM install needs the user home")?,
                 )?;
                 job.log = text(&install_state.file(JOB_LOG))?.into();
+                job = job.with_reader(reader_sid.clone());
             } else {
                 job = job.for_user_os(os);
             }
@@ -5563,7 +5790,9 @@ mod tests {
     fn every_built_powershell_script_defines_its_called_helpers() {
         let job = Job::new(Path::new("client.exe"), Path::new("fixture-home")).unwrap();
         let scripts = [
-            windows_protected_paths_script("fixture-hash", "'machine.exe'"),
+            windows_protected_paths_script("fixture-hash", "'machine.exe'", None),
+            windows_protected_paths_script("fixture-hash", "'machine.exe'", Some(FICTIONAL_SID)),
+            windows_task_security_script(&job, FICTIONAL_SID).unwrap(),
             windows_task_query_script(&job),
             windows_uninstall_script(&job, false, Path::new("machine.exe")),
             windows_clear_for_system_script(&job, Path::new("machine.exe")),
@@ -8158,6 +8387,7 @@ esac
                 receipt: receipt.map(PathBuf::from),
                 task_id: "org.open-pact.report.0123456789abcdef".into(),
                 query_error: None,
+                last_check: None,
             }),
         }
     }
@@ -8717,6 +8947,10 @@ esac
             true,
             Path::new(MACHINE),
             None,
+            StateReading {
+                last_check: None,
+                now: 0,
+            },
             |_| bail!("access is denied"),
         )
         .unwrap();
@@ -8735,6 +8969,10 @@ esac
             false,
             Path::new(MACHINE),
             None,
+            StateReading {
+                last_check: None,
+                now: 0,
+            },
             |_| panic!("a standard user cannot read the task"),
         )
         .unwrap();
@@ -9601,7 +9839,7 @@ Write-Output 'limited_uninstall_removed_task_without_protected_access'
 
     #[test]
     fn no_script_gives_standard_users_a_right_on_a_protected_folder() {
-        let install = windows_protected_paths_script("fixture-hash", "'machine.exe'");
+        let install = windows_protected_paths_script("fixture-hash", "'machine.exe'", None);
         // The machine client's folder inherits Program Files. Nothing here adds a rule for it.
         for script in [
             install.as_str(),
@@ -9620,6 +9858,226 @@ Write-Output 'limited_uninstall_removed_task_without_protected_access'
         let file = install.find("AssertProtected $machine").unwrap();
         assert!(program < file && file < install.find("ProtectedDirectory $data").unwrap());
         assert!(install.contains("$machine = 'machine.exe'"));
+    }
+
+    const FICTIONAL_SID: &str = "S-1-5-21-1111111111-2222222222-3333333333-1001";
+
+    #[test]
+    fn the_state_folder_script_gives_read_to_the_one_account_and_no_write_to_anyone() {
+        let script =
+            windows_protected_paths_script("fixture-hash", "'machine.exe'", Some(FICTIONAL_SID));
+        assert!(
+            script.contains(&format!(
+                "ResetSystemStateDirectory $data '{FICTIONAL_SID}'"
+            )),
+            "{script}"
+        );
+        // The rule is read and execute, inherited by the files, for the SID that the script is given.
+        assert!(PROTECTED_DIRECTORY.contains(
+            "FileSystemAccessRule($identity,'ReadAndExecute','ContainerInherit,ObjectInherit','None','Allow')"
+        ));
+        assert!(PROTECTED_DIRECTORY.contains("SecurityIdentifier($reader)"));
+        // No group of users, and no right beyond reading.
+        for forbidden in [
+            "S-1-5-32-545",
+            "S-1-1-0",
+            "S-1-5-11",
+            "BUILTIN\\Users",
+            "Modify",
+            "'Write",
+        ] {
+            assert!(!script.contains(forbidden), "{forbidden}");
+        }
+        // Without an account the script grants nothing, and a text that is no SID is no account.
+        let without = windows_protected_paths_script("fixture-hash", "'machine.exe'", None);
+        assert!(
+            without.contains("ResetSystemStateDirectory $data $null"),
+            "{without}"
+        );
+        let bad = windows_protected_paths_script(
+            "fixture-hash",
+            "'machine.exe'",
+            Some("S-1-5-21-1'; calc; '"),
+        );
+        assert!(
+            bad.contains("ResetSystemStateDirectory $data $null"),
+            "{bad}"
+        );
+        // The rule is no write right, so the check of the folder still accepts it: it flags only
+        // the write bits.
+        const READ_AND_EXECUTE: u32 = 0x0012_00A9;
+        const WRITE_BITS: u32 = 0x000D_0156;
+        assert_eq!(READ_AND_EXECUTE & WRITE_BITS, 0);
+        assert!(ASSERT_PROTECTED.contains("0xD0156"));
+    }
+
+    #[test]
+    fn the_task_security_lets_the_account_start_the_task_and_nothing_else() {
+        let job = Job::new(Path::new("client.exe"), Path::new("fixture-home")).unwrap();
+        assert_eq!(
+            system_task_sddl(FICTIONAL_SID),
+            format!("D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FRFX;;;{FICTIONAL_SID})")
+        );
+        let script = windows_task_security_script(&job, FICTIONAL_SID).unwrap();
+        assert!(
+            script.contains(&format!(
+                "$task.SetSecurityDescriptor('D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FRFX;;;{FICTIONAL_SID})', 0)"
+            )),
+            "{script}"
+        );
+        // It stops at a task that is not a SYSTEM task, and at a missing one.
+        assert!(script.contains("-not (IsSystemTask $task)"));
+        assert!(script.contains("$null -eq $task"));
+        // The descriptor is set on the task, never on its folder, and it grants no group.
+        assert!(
+            !script.contains("S-1-5-32-545")
+                && !script.contains(";;;WD)")
+                && !script.contains(";;;AU)")
+        );
+        assert!(windows_task_security_script(&job, "S-1-5-21-1'; calc; '").is_err());
+        assert!(windows_task_security_script(&job, "S-1-5-18").is_err());
+        // The owner's SID is the account of the job, and a SID that is no account is dropped.
+        assert_eq!(
+            job.clone()
+                .with_reader(Some(FICTIONAL_SID.into()))
+                .reader_sid
+                .as_deref(),
+            Some(FICTIONAL_SID)
+        );
+        assert_eq!(job.with_reader(Some("S-1-1-0".into())).reader_sid, None);
+    }
+
+    #[test]
+    fn a_standard_user_sees_that_the_system_job_works_when_its_state_is_readable_and_fresh() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home(dir.path().to_path_buf());
+        let now = 1_800_000_000;
+        let inspect = |last: Option<i64>| {
+            system_job_from(
+                &home,
+                MachineClient::Missing,
+                false,
+                Path::new(MACHINE),
+                None,
+                StateReading {
+                    last_check: last,
+                    now,
+                },
+                |_| panic!("a standard user cannot read the task"),
+            )
+            .unwrap()
+        };
+        let fresh = inspect(Some(now - 60));
+        assert_eq!(fresh.job, JobStatus::SystemWorks);
+        assert_eq!(fresh.last_check(), Some(now - 60));
+        // Unreadable, old and future state show nothing: the job stays unconfirmed.
+        assert_eq!(inspect(None).job, JobStatus::SystemUnconfirmed);
+        assert_eq!(
+            inspect(Some(now - SYSTEM_STATE_FRESH_SECS - 1)).job,
+            JobStatus::SystemUnconfirmed
+        );
+        assert_eq!(inspect(Some(now + 3_600)).job, JobStatus::SystemUnconfirmed);
+        // An elevated process still reads the task, whatever the state says.
+        let elevated = system_job_from(
+            &home,
+            MachineClient::Missing,
+            true,
+            Path::new(MACHINE),
+            None,
+            StateReading {
+                last_check: Some(now),
+                now,
+            },
+            |_| bail!("access is denied"),
+        )
+        .unwrap();
+        assert_eq!(elevated.job, JobStatus::SystemUnconfirmed);
+    }
+
+    #[test]
+    fn the_last_check_is_read_from_the_state_of_the_job() {
+        #[derive(Deserialize)]
+        struct Seen {
+            last_check: Option<i64>,
+        }
+        let state = State {
+            last_check: Some(1_800_000_000),
+            ..State::default()
+        };
+        let json = serde_json::to_string(&state).unwrap();
+        assert_eq!(
+            serde_json::from_str::<Seen>(&json).unwrap().last_check,
+            Some(1_800_000_000)
+        );
+        // The state file of a job that never checked has none.
+        let json = serde_json::to_string(&State::default()).unwrap();
+        assert_eq!(
+            serde_json::from_str::<Seen>(&json).unwrap().last_check,
+            None
+        );
+    }
+
+    #[test]
+    fn a_request_for_a_check_is_fresh_for_ten_minutes_and_never_from_the_future() {
+        let now = 1_800_000_000;
+        let at = |time: i64| time.to_string().into_bytes();
+        assert!(check_request_is_fresh(&at(now), now));
+        assert!(check_request_is_fresh(
+            &at(now - CHECK_REQUEST_MAX_AGE_SECS),
+            now
+        ));
+        assert!(!check_request_is_fresh(
+            &at(now - CHECK_REQUEST_MAX_AGE_SECS - 1),
+            now
+        ));
+        assert!(!check_request_is_fresh(&at(now + CLOCK_SKEW_SECS + 1), now));
+        for junk in [&b""[..], b"soon", b"-", b"\xff\xfe"] {
+            assert!(!check_request_is_fresh(junk, now));
+        }
+    }
+
+    #[test]
+    fn the_request_for_a_system_run_writes_the_request_and_starts_the_task_without_a_check() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home(dir.path().to_path_buf());
+        let now = 1_800_000_000;
+        // Another system has no SYSTEM job: nothing starts and nothing is written.
+        let refused = request_system_run_with(&home, open_pact_core::Os::Macos, now, |_, _| {
+            panic!("no task starts on another system")
+        });
+        assert!(refused.is_err());
+        assert!(!home.file(CHECK_REQUEST).exists());
+        let mut started = Vec::new();
+        request_system_run_with(&home, open_pact_core::Os::Windows, now, |program, args| {
+            started.push((program.to_path_buf(), args.to_vec()));
+            Ok(())
+        })
+        .unwrap();
+        let [(program, args)] = started.as_slice() else {
+            panic!("the task starts once: {started:?}");
+        };
+        assert!(
+            program
+                .to_string_lossy()
+                .to_ascii_lowercase()
+                .ends_with("schtasks.exe")
+        );
+        let id = task_id(&schedule_home(&home.0, true).unwrap()).unwrap();
+        assert_eq!(args, &["/Run".to_owned(), "/TN".to_owned(), id]);
+        // The job finds the request, and clears it once it has read it.
+        assert!(check_requested(&home, now + 30));
+        assert!(!check_requested(
+            &home,
+            now + CHECK_REQUEST_MAX_AGE_SECS + 1
+        ));
+        clear_check_request(&home);
+        assert!(!home.file(CHECK_REQUEST).exists());
+        assert!(!check_requested(&home, now + 30));
+        // A task that does not start is an error, and the request stays for the next wake.
+        let failed = request_system_run_with(&home, open_pact_core::Os::Windows, now, |_, _| {
+            bail!("access is denied")
+        });
+        assert!(failed.is_err());
     }
 
     /// The tests that set the console interrupt flag take this lock, so they never overlap.
