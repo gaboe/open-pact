@@ -9,6 +9,7 @@ use gpui_kit_assets::IconName;
 use open_pact_client::{
     CheckedVersion, CompanyRules, Comparison, FailReason, History, VersionCheck,
 };
+use open_pact_core::Os;
 use runner::text::Tone;
 
 /// A rounded label with an optional icon, in the colours of its tone.
@@ -77,12 +78,11 @@ fn aside(icon: IconName, text: impl Into<SharedString>) -> Div {
 }
 
 /// The name of a system as people write it.
-fn system_name(os: &str) -> &str {
+fn system_name(os: Os) -> &'static str {
     match os {
-        "macos" => "macOS",
-        "windows" => "Windows",
-        "linux" => "Linux",
-        other => other,
+        Os::Macos => "macOS",
+        Os::Windows => "Windows",
+        Os::Linux => "Linux",
     }
 }
 
@@ -440,7 +440,7 @@ impl AppView {
                 .gap_2()
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(rgb(pal().ink_2))
-                .child(system_name(&system.os).to_owned())
+                .child(system_name(system.os).to_owned())
                 .child(
                     div()
                         .font_weight(FontWeight::NORMAL)
@@ -488,7 +488,7 @@ impl AppView {
             for control in &system.controls {
                 let (name, requirement) = if w.check.translated {
                     (
-                        control_label(w, &control.id, runner::rejection::this_os()),
+                        control_label(w, &control.id, Some(system.os)),
                         requirement_label(w, &control.id, &control.requirement),
                     )
                 } else {

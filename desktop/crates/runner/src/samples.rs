@@ -14,7 +14,7 @@ use open_pact_client::{
     CheckedVersion, CompanyRules, Comparison, FailReason, History, RulesTerms, SystemControl,
     SystemRules, VersionCheck,
 };
-use open_pact_core::{ControlValue, DeviceStatus, ManifestHash, Schedule};
+use open_pact_core::{ControlValue, DeviceStatus, ManifestHash, Os, Schedule};
 use std::collections::BTreeMap;
 
 /// A fictional invitation, as the gateway page at /join gives it.
@@ -885,11 +885,8 @@ pub fn rules_terms() -> RulesTerms {
         requirement: requirement.into(),
         grace: grace.into(),
     };
-    let system = |os: &str, here: bool, controls: Vec<SystemControl>| SystemRules {
-        os: os.into(),
-        here,
-        controls,
-    };
+    let system =
+        |os: Os, here: bool, controls: Vec<SystemControl>| SystemRules { os, here, controls };
     RulesTerms {
         issuer: "Example Corp".into(),
         gateway: "https://pact.example.com".into(),
@@ -906,7 +903,7 @@ pub fn rules_terms() -> RulesTerms {
         schedule: Some(schedule),
         systems: vec![
             system(
-                "macos",
+                Os::Macos,
                 true,
                 vec![
                     control("disk_encryption", "Disk encryption", "one of full", "3d"),
@@ -922,7 +919,7 @@ pub fn rules_terms() -> RulesTerms {
                 ],
             ),
             system(
-                "windows",
+                Os::Windows,
                 false,
                 vec![
                     control("disk_encryption", "Disk encryption", "one of full", "3d"),
@@ -938,7 +935,7 @@ pub fn rules_terms() -> RulesTerms {
                 ],
             ),
             system(
-                "linux",
+                Os::Linux,
                 false,
                 vec![
                     control("disk_encryption", "Disk encryption", "one of full", "7d"),

@@ -279,6 +279,23 @@ pub fn step_detail(w: &Words, detail: Option<&Value>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_startup_check_takes_the_name_of_the_section_it_is_in() {
+        let w = &crate::words::CS;
+        assert_eq!(
+            control_label(w, "preboot_auth", Some(Os::Windows)),
+            "PIN BitLockeru při spuštění"
+        );
+        assert_eq!(
+            control_label(w, "preboot_auth", Some(Os::Macos)),
+            "Heslo při spuštění"
+        );
+        assert_eq!(
+            control_label(w, "preboot_auth", Some(Os::Linux)),
+            "Heslo při spuštění"
+        );
+    }
     use crate::words::{CS, EN};
     use serde_json::json;
     use time::UtcOffset;
