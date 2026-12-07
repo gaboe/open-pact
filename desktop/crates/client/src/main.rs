@@ -624,6 +624,15 @@ fn system_job_failure(result: Result<(), String>) -> Option<UninstallFailure> {
     })
 }
 
+/// The text of a run that the library refused before any step ran. The failed SYSTEM job step is
+/// not in that run, so its reason and its command for IT join the text here.
+fn refused_removal_text(error: String, system: Option<UninstallFailure>) -> String {
+    match system {
+        None => error,
+        Some(failure) => format!("{error}\n{}: {}", failure.left, failure.error),
+    }
+}
+
 async fn remove_everything(
     session: &Session,
     plan: &UninstallPlan,
@@ -631,10 +640,10 @@ async fn remove_everything(
     program: &Path,
     system: Option<UninstallFailure>,
 ) -> Result<Outcome, String> {
-    let mut finished = session
-        .uninstall(plan)
-        .await
-        .map_err(|e| format!("{e:#}"))?;
+    let mut finished = match session.uninstall(plan).await {
+        Ok(finished) => finished,
+        Err(error) => return Err(refused_removal_text(format!("{error:#}"), system)),
+    };
     // The SYSTEM job ran before this run. Its failure is listed with the other failed steps.
     finished.failed.extend(system);
     // `finished` holds what the run really removed. What is left, and what stays, come from a new
@@ -9370,6 +9379,21 @@ mod tests {
                 .into(),
         );
         assert!(elevated_removal_needed(&plan));
+    }
+
+    #[test]
+    fn a_refused_run_keeps_the_administrator_failure_and_its_command() {
+        use super::{refused_removal_text, system_job_failure};
+        let error = "uac-cancelled-task. Run this exact command from an elevated PowerShell prompt: & 'C:\\Program Files\\open-pact-client\\open-pact-client.exe' --home 'C:\\Users\\Fictional\\.config\\open-pact' schedule off";
+        let failure = system_job_failure(Err(error.into()));
+        let text = refused_removal_text("The run was refused.".into(), failure);
+        assert!(text.starts_with("The run was refused."), "{text}");
+        assert!(text.contains("uac-cancelled-task"), "{text}");
+        assert!(text.contains("schedule off"), "{text}");
+        assert_eq!(
+            refused_removal_text("The run was refused.".into(), None),
+            "The run was refused."
+        );
     }
 
     #[test]
