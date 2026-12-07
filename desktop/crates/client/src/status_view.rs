@@ -792,7 +792,7 @@ impl AppView {
                         id.clone(),
                         (
                             control_label(w, id, this_os()).into_any_element(),
-                            result_value(w, id, &value.to_string()).into_any_element(),
+                            runner::status_text::result_shown(w, id, value).into_any_element(),
                         ),
                     ));
                 }

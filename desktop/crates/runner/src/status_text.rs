@@ -2572,7 +2572,7 @@ mod tests {
             ("password_min_length", 10, "10 znaků"),
             ("screen_lock", 5, "5 minut"),
         ] {
-            let shown = result_control(&CS, &number(id, value)).1;
+            let shown = result_control(&CS, &number(id, value), this_os()).1;
             assert_eq!(shown, unit, "{id}");
             assert_eq!(
                 shown,
