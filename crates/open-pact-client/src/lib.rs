@@ -4647,7 +4647,7 @@ async fn join(
             } else {
                 println!("{answer}");
             }
-            println!("{INVITATION_REFUSED}");
+            println!("{INVITATION_REFUSED} {note}");
         } else {
             println!("Enrolment refused ({status}): {body} {note}");
         }
@@ -6359,7 +6359,9 @@ async fn join_run(
             let error = if for_it.is_empty() {
                 anyhow::anyhow!(text)
             } else {
-                invitation_refusal(ItText::say(text).then_script("", for_it.join("\n")))
+                invitation_refusal(
+                    ItText::say(INVITATION_REFUSED).then_script("", for_it.join("\n")),
+                )
             };
             JoinRun {
                 code,
@@ -16487,8 +16489,8 @@ grace = "1d"
         assert!(!refused_as_revoked(&json!({"status":"denied"})));
     }
 
-    #[tokio::test]
-    async fn join_json_shows_the_advice_for_a_refused_invitation_and_keeps_the_raw_answer_for_it() {
+    /// Runs `join --json` on a refused invitation and gives every line it printed.
+    async fn refused_join_lines() -> Vec<serde_json::Value> {
         let witness = Witness::new();
         let toml = witnessed_manifest(&witness);
         let company = Company::new();
@@ -16540,11 +16542,31 @@ grace = "1d"
         .await;
 
         assert_eq!(code, ExitCode::FAILURE);
-        let lines = capture.lines();
+        capture.lines()
+    }
+
+    #[tokio::test]
+    async fn join_json_shows_the_advice_for_a_refused_invitation_and_keeps_the_raw_answer_for_it() {
+        let lines = refused_join_lines().await;
         let last = lines.last().unwrap();
         // The app shows the last line of the run: the advice, not the raw gateway answer.
-        assert_eq!(last["error"], INVITATION_REFUSED, "{lines:?}");
+        assert!(
+            last["error"]
+                .as_str()
+                .unwrap()
+                .starts_with(INVITATION_REFUSED),
+            "{lines:?}"
+        );
         assert!(lines.iter().all(|line| line.get("result").is_none()));
+    }
+
+    #[tokio::test]
+    async fn a_refused_invitation_in_json_keeps_the_retained_keys_note() {
+        let lines = refused_join_lines().await;
+        let error = lines.last().unwrap()["error"].as_str().unwrap().to_owned();
+        // The note tells the owner that the keys stay on disk and how to remove them.
+        assert!(error.contains("Nothing was registered"), "{lines:?}");
+        assert!(error.contains("uninstall"), "{lines:?}");
     }
 
     #[tokio::test]
