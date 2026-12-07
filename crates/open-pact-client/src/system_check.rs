@@ -46,7 +46,8 @@ async fn run_with(
     loop {
         tokio::time::sleep(poll).await;
         let now = read();
-        if now.is_some() && now != before {
+        // Only a later time shows a check that the request caused: a clock set back is no news.
+        if now.is_some() && now > before {
             return Ok(done(true, now));
         }
         if Instant::now() >= deadline {
@@ -125,6 +126,28 @@ mod tests {
                 last_check: None
             }
         );
+    }
+
+    #[tokio::test]
+    async fn an_older_time_than_before_the_request_is_no_finished_check() {
+        let reads = Cell::new(0);
+        let result = run_with(
+            || Ok(()),
+            || {
+                reads.set(reads.get() + 1);
+                // The clock was set back: the second reading is older than the first.
+                Some(if reads.get() == 1 {
+                    1_800_000_000
+                } else {
+                    1_799_999_999
+                })
+            },
+            Duration::from_millis(30),
+            Duration::from_millis(1),
+        )
+        .await
+        .unwrap();
+        assert!(!result.finished);
     }
 
     #[tokio::test]

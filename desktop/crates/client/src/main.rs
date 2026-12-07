@@ -174,6 +174,13 @@ fn route_of(system_measures: bool) -> CheckRoute {
     }
 }
 
+/// Whether the SYSTEM job takes this operation instead of the window measuring. Both Check now and
+/// the accept of new rules end in a check, and on a device whose job measures and sends, neither
+/// may make a claim from the window.
+fn job_handles(operation: &Operation, route: CheckRoute) -> bool {
+    route == CheckRoute::SystemJob && matches!(operation, Operation::Check | Operation::Accept(_))
+}
+
 /// How long Check now waits for the SYSTEM job to record a newer check.
 const SYSTEM_CHECK_WAIT: Duration = Duration::from_secs(120);
 
@@ -484,11 +491,11 @@ enum Outcome {
     SentData(open_pact_client::SentData, usize),
     /// The accept signed and moved the device, and the check ran at once. `warning`: automatic
     /// sending did not turn on (the failure and the command to retry). `check`: the claim of the
-    /// check, or why the check failed.
+    /// check, or why the check failed; `None` where the SYSTEM job checks and this app does not.
     Accepted {
         status: Report,
         warning: Option<String>,
-        check: Result<ClaimReport, String>,
+        check: Option<Result<ClaimReport, String>>,
     },
     /// The accept signed nothing: the company published another manifest than the one shown.
     /// The text says so; the preview is read again.
@@ -694,8 +701,8 @@ impl Outcome {
             Self::Rules(_) => w.status.company_rules.into(),
             Self::SentData(..) => w.sent.title.into(),
             Self::Accepted { status, check, .. } => match check {
-                Ok(_) => verdict_text(w, status.verdict),
-                Err(error) => format!(
+                None | Some(Ok(_)) => verdict_text(w, status.verdict),
+                Some(Err(error)) => format!(
                     "{}; {}",
                     verdict_text(w, status.verdict),
                     (e.check_failed)(error)
@@ -1297,7 +1304,7 @@ impl AppView {
         open_step: Arc<Mutex<Option<OpenStep>>>,
     ) -> Reply<Outcome> {
         let words = self.lang.words();
-        let route = self.check_route();
+        let on_job = job_handles(&operation, self.check_route());
         let engine = self.engine.with_words(words);
         let progress: Progress = Arc::new(move |step| {
             *open_step.lock().unwrap_or_else(|e| e.into_inner()) = Some(step);
@@ -1408,17 +1415,15 @@ impl AppView {
             Operation::Status => engine.call("Status", Outcome::summary, async move {
                 read_status(&session_of(&installed)?).await
             }),
-            Operation::Check if route == CheckRoute::SystemJob => {
-                engine.call("Check", Outcome::summary, async move {
-                    let session = session_of(&installed)?;
-                    let end = session
-                        .check_on_system_job(SYSTEM_CHECK_WAIT)
-                        .await
-                        .map_err(|e| format!("{e:#}"))?;
-                    let status = status_of(&session).await?;
-                    Ok(Outcome::SystemCheck(status, end))
-                })
-            }
+            Operation::Check if on_job => engine.call("Check", Outcome::summary, async move {
+                let session = session_of(&installed)?;
+                let end = session
+                    .check_on_system_job(SYSTEM_CHECK_WAIT)
+                    .await
+                    .map_err(|e| format!("{e:#}"))?;
+                let status = status_of(&session).await?;
+                Ok(Outcome::SystemCheck(status, end))
+            }),
             Operation::Check => engine.call("Check", Outcome::summary, async move {
                 let session = session_of(&installed)?;
                 let check = session
@@ -1482,6 +1487,30 @@ impl AppView {
                     Ok(Outcome::SentData(sent, shown))
                 })
             }
+            // The job is the one source that measures and sends on this device: the accept only
+            // signs, and the job is asked to check under the new rules. No claim is made here.
+            Operation::Accept(shown) if on_job => {
+                engine.call("Accept", Outcome::summary, async move {
+                    let session = session_of(&installed)?;
+                    let warning = match session.accept_with(Some(shown), on_step()).await {
+                        Ok(warning) => warning,
+                        Err(error)
+                            if format!("{error:#}") == open_pact_client::MANIFEST_CHANGED =>
+                        {
+                            return Ok(Outcome::AcceptRefused(format!("{error:#}")));
+                        }
+                        Err(error) => return Err(format!("{error:#}")),
+                    };
+                    // Best effort: a request that fails leaves the job to check when it is due.
+                    let _ = session.check_on_system_job(Duration::ZERO).await;
+                    let status = status_of(&session).await?;
+                    Ok(Outcome::Accepted {
+                        status,
+                        warning,
+                        check: None,
+                    })
+                })
+            }
             Operation::Accept(shown) => engine.call("Accept", Outcome::summary, async move {
                 let session = session_of(&installed)?;
                 // The check runs at once under the same lock, so that the screen shows the result
@@ -1500,7 +1529,7 @@ impl AppView {
                 Ok(Outcome::Accepted {
                     status,
                     warning,
-                    check,
+                    check: Some(check),
                 })
             }),
             Operation::Schedule(enabled) => engine.call(
@@ -1922,6 +1951,14 @@ impl AppView {
                 let from_detail = std::mem::take(&mut self.detail_number);
                 self.show_status(status);
                 self.version_refresh = !from_detail;
+                // The line of a Check now that asked the SYSTEM job holds the time that was known
+                // then. A refresh reads the job's time again, and the footer shows that one.
+                if matches!(
+                    self.check_line,
+                    Some(CheckLine::SystemJobDone(_) | CheckLine::SystemJobLate)
+                ) {
+                    self.check_line = None;
+                }
             }
             Ok(Outcome::Scheduled(status, active)) => {
                 self.active = active;
@@ -2021,7 +2058,7 @@ impl AppView {
                 self.show_status(status);
                 let sending = warning.map(Notice::SendingNotOn);
                 let failed = match check {
-                    Ok(check) => {
+                    Some(Ok(check)) => {
                         // A denied claim is a result, not a failure: show which checks failed.
                         if !check.accepted {
                             self.all_controls = true;
@@ -2029,7 +2066,8 @@ impl AppView {
                         self.last_check = Some(check);
                         None
                     }
-                    Err(error) => Some(Notice::Text(error)),
+                    Some(Err(error)) => Some(Notice::Text(error)),
+                    None => None,
                 };
                 self.error = match (sending, failed) {
                     (Some(sending), Some(failed)) => {
@@ -6547,7 +6585,7 @@ mod tests {
 
     #[test]
     fn check_now_asks_the_system_job_only_where_the_job_measures_and_sends() {
-        use super::{CheckLine, CheckRoute, check_line_text, route_of};
+        use super::{CheckLine, CheckRoute, Operation, check_line_text, route_of};
         use runner::samples;
         let route = |report: open_pact_client::status::Report| {
             route_of(report.schedule.measures_in_system_job())
@@ -6568,6 +6606,17 @@ mod tests {
         let mut pending = samples::report_system_job_works();
         pending.schedule.system_job_pending = true;
         assert_eq!(route(pending), CheckRoute::Claim);
+        // Both ends in a check: on a device whose job measures, neither Check now nor the accept of
+        // new rules goes the window's way. Any other operation stays with the window.
+        let shown = samples::hash("a");
+        for operation in [Operation::Check, Operation::Accept(shown.clone())] {
+            assert!(super::job_handles(&operation, CheckRoute::SystemJob));
+            assert!(!super::job_handles(&operation, CheckRoute::Claim));
+        }
+        assert!(!super::job_handles(
+            &Operation::Status,
+            CheckRoute::SystemJob
+        ));
         // The line of the job gives its last check, in each language, and never an "ask IT" text.
         let done = CheckLine::SystemJobDone("2026-11-16T14:30:00Z".into());
         let (english, good) = check_line_text(&EN, &done);
@@ -8499,6 +8548,59 @@ mod tests {
             });
         }
 
+        /// An accept on a device whose job measures made no claim here: no claim, no failure note.
+        #[cfg(debug_assertions)]
+        #[gpui::test]
+        fn an_accept_on_a_system_job_device_shows_no_claim_of_the_window(cx: &mut TestAppContext) {
+            let (view, cx) = window(cx, samples::report_system_job_works());
+            draw(cx);
+            view.update_in(cx, |view, _, _| view.last_check = None);
+            answer(
+                &view,
+                cx,
+                Ok(Outcome::Accepted {
+                    status: samples::report_system_job_works(),
+                    warning: None,
+                    check: None,
+                }),
+            );
+            view.read_with(cx, |view, _| {
+                assert!(view.last_check.is_none(), "the window made no claim");
+                assert_eq!(view.error, None);
+            });
+        }
+
+        /// A refresh after the job wrote a newer check drops the line of the click that waited for
+        /// it, so the footer shows the time that the refresh read.
+        #[cfg(debug_assertions)]
+        #[gpui::test]
+        fn a_refresh_replaces_the_late_line_of_a_system_job_check(cx: &mut TestAppContext) {
+            let (view, cx) = window(cx, samples::report_system_job_works());
+            draw(cx);
+            let late = open_pact_client::SystemCheck {
+                finished: false,
+                last_check: None,
+            };
+            answer(
+                &view,
+                cx,
+                Ok(Outcome::SystemCheck(
+                    samples::report_system_job_works(),
+                    late,
+                )),
+            );
+            view.update_in(cx, |view, _, _| {
+                assert_eq!(view.check_line, Some(CheckLine::SystemJobLate));
+            });
+            view.update_in(cx, |view, _, cx| {
+                view.busy = true;
+                let mut fresh = samples::report_system_job_works();
+                fresh.schedule.system_job_last_check = Some("2026-11-16T14:40:00Z".into());
+                view.on_reply(Ok(Outcome::Status(fresh)), cx);
+                assert_eq!(view.check_line, None, "the footer reads the new time");
+            });
+        }
+
         /// An accept that signed the manifest shows the claim of the check that ran at once.
         #[cfg(debug_assertions)]
         #[gpui::test]
@@ -8511,7 +8613,7 @@ mod tests {
                 Ok(Outcome::Accepted {
                     status: samples::report_good(),
                     warning: None,
-                    check: Ok(samples::denied_check()),
+                    check: Some(Ok(samples::denied_check())),
                 }),
             );
             draw(cx);
@@ -8534,7 +8636,7 @@ mod tests {
                 Ok(Outcome::Accepted {
                     status: samples::report_good(),
                     warning: Some("sending is off".into()),
-                    check: Err("check failed".into()),
+                    check: Some(Err("check failed".into())),
                 }),
             );
             draw(cx);
@@ -8561,7 +8663,7 @@ mod tests {
                 Ok(Outcome::Accepted {
                     status: samples::report_good(),
                     warning: None,
-                    check: Ok(samples::current_state_check()),
+                    check: Some(Ok(samples::current_state_check())),
                 }),
             );
             draw(cx);

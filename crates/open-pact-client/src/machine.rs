@@ -441,18 +441,24 @@ fn validate_user_home_in(path: &Path, profiles: Option<&ProfileList>) -> Result<
 
 /// The SID of the account whose profile folder is `path`, from the profile list. The SYSTEM job
 /// gives this account, and no other, read access to its state folder and the right to start its
-/// task. `None` where Windows keeps no list, for a path that no account owns, and for an entry
-/// that is not the SID of a local, domain or Entra account.
+/// task. `None` where Windows keeps no list, for a path that no account owns or that more than one
+/// entry names, and for an entry that is not the SID of a local, domain or Entra account.
 pub(crate) fn profile_sid(path: &Path) -> Option<String> {
     profile_sid_in(registered_profiles().ok().flatten()?, path)
 }
 
 fn profile_sid_in(profiles: ProfileList, path: &Path) -> Option<String> {
-    profiles
+    // Two entries for one folder (an edit by an administrator, a migration tool) leave it unclear
+    // whose profile it is, so nobody gets the right.
+    let mut matching = profiles
         .entries
         .iter()
-        .find(|entry| same_windows_path(&entry.path, path))
-        .map(|entry| entry.sid.clone())
+        .filter(|entry| same_windows_path(&entry.path, path));
+    let entry = matching.next()?;
+    matching
+        .next()
+        .is_none()
+        .then(|| entry.sid.clone())
         .filter(|sid| is_account_sid(sid))
 }
 
@@ -823,6 +829,18 @@ mod tests {
             ),
             None
         );
+        // Two entries for one folder: unclear whose it is, so no reader.
+        let twice = super::ProfileList {
+            own_sid: None,
+            entries: ["S-1-5-21-1-2-3-1001", "S-1-5-21-1-2-3-1002"]
+                .into_iter()
+                .map(|sid| super::ProfileEntry {
+                    sid: sid.into(),
+                    path: profile.clone(),
+                })
+                .collect(),
+        };
+        assert_eq!(super::profile_sid_in(twice, &profile), None);
         // A SID that is not an account, or that holds a character a script reads, is no reader.
         for bad in [
             "S-1-5-18",

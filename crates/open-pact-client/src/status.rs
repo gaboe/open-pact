@@ -91,6 +91,10 @@ pub struct ScheduleEvidence {
     /// When the SYSTEM job last checked, read from its state folder. Only the account that the job
     /// runs for and the administrators can read it. The app shows it as the result of the job.
     pub system_job_last_check: Option<String>,
+    /// What the SYSTEM job measured at that check, control by control. The app lists these as the
+    /// result of the job: the job may have measured without sending, so the last claim can be older.
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub system_job_results: std::collections::BTreeMap<String, open_pact_core::ControlValue>,
     /// The SYSTEM task that a pending choice waits for. `job_status` stays the job that runs now.
     pub pending_job_status: Option<JobStatus>,
     /// The machine client of a SYSTEM job, which is a fact of its own beside the task.
@@ -310,6 +314,7 @@ async fn collect_with_pending(
                 && config.run_as == crate::device_config::RunAs::System,
             system_job_pending: !config_damaged && config.system_job_pending,
             system_job_last_check: None,
+            system_job_results: Default::default(),
             pending_job_status: None,
             machine_client: None,
             machine_fix: None,
@@ -1111,6 +1116,11 @@ impl Report {
             .last_check()
             .and_then(|time| OffsetDateTime::from_unix_timestamp(time).ok())
             .map(timestamp);
+        self.schedule.system_job_results = if inspection.is_system() {
+            crate::schedule::read_system_job_results(home)
+        } else {
+            Default::default()
+        };
         self.schedule.machine_client = inspection.machine_state();
         self.schedule.machine_fix = inspection.machine_fix();
         self.schedule.job_fix = inspection

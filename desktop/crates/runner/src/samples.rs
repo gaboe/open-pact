@@ -94,6 +94,7 @@ fn base() -> Report {
             system_job: false,
             system_job_pending: false,
             system_job_last_check: None,
+            system_job_results: Default::default(),
             pending_job_status: None,
             machine_client: None,
             machine_fix: None,

@@ -687,6 +687,20 @@ impl AppView {
                         (name.into_any_element(), value.into_any_element()),
                     ));
                 }
+            } else if status.schedule.measures_in_system_job()
+                && !status.schedule.system_job_results.is_empty()
+            {
+                // The job may have measured without sending (off the VPN, with a plan that sends
+                // on it only), so its own values are newer than the last claim.
+                for (id, value) in &status.schedule.system_job_results {
+                    every_rows.push((
+                        id.clone(),
+                        (
+                            control_label(w, id).into_any_element(),
+                            result_value(w, id, &value.to_string()).into_any_element(),
+                        ),
+                    ));
+                }
             } else if let Some(claim) = status.last_claim.as_ref() {
                 for (id, value) in &claim.results {
                     every_rows.push((

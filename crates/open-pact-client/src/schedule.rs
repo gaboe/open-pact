@@ -142,6 +142,11 @@ struct State {
     /// The results of the last check, whether or not a claim followed.
     #[serde(default)]
     last_observed_compliance: Option<BTreeMap<String, bool>>,
+    /// What each control found at the last check, whether or not a claim followed. The account that
+    /// a SYSTEM job runs for reads it, so the app shows the values that the job measured, not only
+    /// the ones of the last claim.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_results: Option<BTreeMap<String, open_pact_core::ControlValue>>,
     /// A news the job owes besides a pass or fail change: a log event, a forced removal.
     #[serde(default)]
     event_pending: bool,
@@ -1458,8 +1463,10 @@ fn register(job: &Job, action: RegistrationAction) -> Result<()> {
 }
 
 fn validate_windows_home(home: &Path) -> Result<()> {
-    if text(home)?.contains('%') {
-        bail!("choose a home path without %");
+    // `%` expands in the task action, and `$(Arg0)` in it takes the arguments that a caller of
+    // `Run` passes, which the account that may start the SYSTEM task now is.
+    if text(home)?.contains(['%', '$']) {
+        bail!("choose a home path without % or $");
     }
     Ok(())
 }
@@ -1750,6 +1757,33 @@ $task.SetSecurityDescriptor({sddl}, 0)
 "#,
         sddl = powershell_literal(&system_task_sddl(sid)),
     ))
+}
+
+/// The profile whose account gets the right to start the SYSTEM task, when `schedule on --system`
+/// changes nothing else. An install or an update sets the right as it writes the task. An
+/// unchanged task is the one of an older client, which never set it.
+fn task_security_profile(
+    change: Change,
+    desired: Option<&Applied>,
+    os: open_pact_core::Os,
+    elevated: bool,
+) -> Option<&Path> {
+    let desired = desired.filter(|desired| desired.run_as == RunAs::System)?;
+    (change == Change::None && os == open_pact_core::Os::Windows && elevated)
+        .then_some(desired.user_home.as_deref())
+        .flatten()
+}
+
+/// Sets the security descriptor of the existing SYSTEM task for the account that owns `profile`.
+/// Without a single account for the profile, the task keeps the descriptor it has.
+fn apply_task_security(home: &Home, machine: &Path, profile: &Path) -> Result<()> {
+    let Some(sid) = crate::machine::profile_sid(profile) else {
+        return Ok(());
+    };
+    let job = Job::new(machine, &home.0)?
+        .for_system(profile)?
+        .with_reader(Some(sid.clone()));
+    windows_powershell_write(&windows_task_security_script(&job, &sid)?).map(drop)
 }
 
 fn windows_require_elevation_script() -> &'static str {
@@ -2432,7 +2466,7 @@ pub(crate) async fn tick(
     }
     // A wake with nothing due ends here: no check and no gateway request. A request of the user for
     // a check now makes the wake check once; the claim that follows still obeys the schedule.
-    let requested = check_requested(home, woke);
+    let requested = request_applies(home, state_home) && check_requested(home, woke);
     if plan(schedule, &state, place, woke, check_floor_secs()).idle() && !requested {
         return Ok(());
     }
@@ -2456,6 +2490,7 @@ pub(crate) async fn tick(
     let compliance = prepared.compliance().clone();
     let now = time::OffsetDateTime::now_utc().unix_timestamp();
     state.last_check = Some(woke);
+    state.last_results = Some(prepared.results().clone());
     state.observe_compliance(&compliance);
     state.observe_failures(&compliance, now);
     state.event_pending |= state.new_events(events);
@@ -3762,6 +3797,13 @@ async fn change_job_approved(
             {
                 save(&home, APPLIED, desired)?;
             }
+            // A task of an older client has the definition that this one writes, so it gets here
+            // without an install. Its right to be started by the account of the job is set now.
+            if let Some(profile) =
+                task_security_profile(change, desired.as_ref(), crate::current_os()?, elevated)
+            {
+                apply_task_security(&home, &machine, profile)?;
+            }
         }
     }
     Ok(())
@@ -4676,7 +4718,8 @@ fn system_job_from(
 /// The file in the home of the user that asks the SYSTEM job to check at its next wake, whatever the
 /// schedule says. It holds the Unix time of the request. It gives the job no data and no power but
 /// that one early check, so it is safe in a folder that the user writes: a request that is old, or
-/// from the future, counts for nothing, and the job deletes the file it has read.
+/// from the future, counts for nothing, and the job deletes the request that it acted on. A request
+/// that it did not act on stays, and counts for nothing once it is old.
 pub(crate) const CHECK_REQUEST: &str = "check-now.request";
 
 /// How long a request waits for the job. The job wakes every minute.
@@ -4693,13 +4736,26 @@ fn check_request_is_fresh(content: &[u8], now: i64) -> bool {
         })
 }
 
-/// Whether the user asked this job to check now. The file stays until `clear_check_request`.
+/// The longest request file that the job reads. A request is a Unix time, so a longer file is not one.
+const CHECK_REQUEST_MAX_BYTES: u64 = 32;
+
+/// Whether the user asked this job to check now. The file stays until `clear_check_request`. It is
+/// read through a limit: the user writes the file and the job reads it as SYSTEM on every wake.
 fn check_requested(home: &Home, now: i64) -> bool {
-    crate::home_fs::read(&home.file(CHECK_REQUEST))
-        .is_ok_and(|content| check_request_is_fresh(&content, now))
+    crate::home_fs::read_limited(&home.file(CHECK_REQUEST), CHECK_REQUEST_MAX_BYTES + 1).is_ok_and(
+        |content| {
+            content.len() as u64 <= CHECK_REQUEST_MAX_BYTES && check_request_is_fresh(&content, now)
+        },
+    )
 }
 
-/// Deletes the request, fresh or not, so a stale one is not read again.
+/// Only a SYSTEM job reads the request: it keeps its state apart from the home of the user. The job
+/// of a user, on any system, never acts on a file that no app of that system writes.
+fn request_applies(home: &Home, state_home: &Home) -> bool {
+    state_home.0 != home.0
+}
+
+/// Deletes the request that the job acted on, so it does not check again for it.
 fn clear_check_request(home: &Home) {
     let _ = crate::home_fs::remove_file(&home.file(CHECK_REQUEST));
 }
@@ -4766,13 +4822,31 @@ const CLOCK_SKEW_SECS: i64 = 5 * 60;
 /// that the job runs for read it. No process starts. `None` when the folder or the file cannot be
 /// read, which is what any other account sees.
 pub(crate) fn read_system_job_last_check(home: &Home) -> Option<i64> {
-    #[derive(Deserialize)]
-    struct Seen {
-        last_check: Option<i64>,
-    }
+    read_system_job_state(home)?.last_check
+}
+
+/// What the SYSTEM job measured at its last check, from the same state folder: the value of each
+/// control. Empty when the state cannot be read or the job has not recorded a check yet.
+pub(crate) fn read_system_job_results(
+    home: &Home,
+) -> BTreeMap<String, open_pact_core::ControlValue> {
+    read_system_job_state(home)
+        .and_then(|seen| seen.last_results)
+        .unwrap_or_default()
+}
+
+/// The two facts of the job state that the account of the job may read.
+#[derive(Deserialize)]
+struct SystemJobSeen {
+    last_check: Option<i64>,
+    #[serde(default)]
+    last_results: Option<BTreeMap<String, open_pact_core::ControlValue>>,
+}
+
+fn read_system_job_state(home: &Home) -> Option<SystemJobSeen> {
     let folder = system_job_log_path(home).ok()?;
     let folder = Home(folder.parent()?.to_path_buf());
-    folder.read_json::<Seen>(STATE).ok().flatten()?.last_check
+    folder.read_json::<SystemJobSeen>(STATE).ok().flatten()
 }
 
 /// The text that tells the owner how to stop a SYSTEM job: the removal block when the task is not
@@ -5345,7 +5419,10 @@ fn refresh_system_job(
         profile,
         |desired| observe(home, Some(desired), false, machine),
         |job, seen| {
-            windows_powershell_write(&windows_refresh_system_script(job, machine, seen)).map(drop)
+            windows_powershell_write(&windows_refresh_system_script(job, machine, seen))?;
+            // `/Change /TR` keeps the descriptor the task has, and a task of an older client has
+            // none for the account of the job.
+            apply_task_security(home, machine, profile)
         },
     )
 }
@@ -9686,6 +9763,11 @@ esac
         let error = validate_windows_home(Path::new(r"C:\Example%USERNAME%\pact")).unwrap_err();
         assert!(error.to_string().contains("choose a home path without %"));
         validate_windows_home(Path::new(r"C:\Example user\pact")).unwrap();
+        // `$(Arg0)` in the task action takes the arguments that a caller of `Run` passes.
+        for home in [r"C:\Example\h$(Arg0)", r"C:\Users\a$(\pact"] {
+            let error = validate_windows_home(Path::new(home)).unwrap_err();
+            assert!(error.to_string().contains("without % or $"), "{home}");
+        }
     }
 
     #[cfg(unix)]
@@ -10078,6 +10160,107 @@ Write-Output 'limited_uninstall_removed_task_without_protected_access'
             bail!("access is denied")
         });
         assert!(failed.is_err());
+    }
+
+    #[test]
+    fn a_request_file_that_is_longer_than_a_time_counts_for_nothing_and_is_read_in_part() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home(dir.path().to_path_buf());
+        let now = 1_800_000_000;
+        home.write(CHECK_REQUEST, now.to_string().as_bytes())
+            .unwrap();
+        assert!(check_requested(&home, now));
+        // A fresh time, then padding: no request, and no more than the limit is read to know it.
+        let mut padded = now.to_string().into_bytes();
+        padded.resize(1_000_000, b' ');
+        home.write(CHECK_REQUEST, &padded).unwrap();
+        assert!(!check_requested(&home, now));
+        let read = crate::home_fs::read_limited(&home.file(CHECK_REQUEST), 8).unwrap();
+        assert_eq!(read.len(), 8);
+    }
+
+    #[test]
+    fn only_a_system_job_acts_on_a_request_of_the_user() {
+        let user = Home(PathBuf::from("user-home"));
+        let state = Home(PathBuf::from("protected-state"));
+        assert!(
+            request_applies(&user, &state),
+            "the SYSTEM job keeps its state apart"
+        );
+        assert!(
+            !request_applies(&user, &user),
+            "the job of a user shares the home"
+        );
+    }
+
+    #[test]
+    fn an_unchanged_system_task_gets_its_security_and_no_other_change_does() {
+        let profile = PathBuf::from(r"C:\Users\fictional");
+        let system = Applied {
+            run_as: RunAs::System,
+            executable: PathBuf::from(r"C:\Program Files\open-pact\machine.exe"),
+            user_home: Some(profile.clone()),
+        };
+        let windows = open_pact_core::Os::Windows;
+        // The task of an older client: nothing differs, so it never went through an install.
+        assert_eq!(
+            task_security_profile(Change::None, Some(&system), windows, true),
+            Some(profile.as_path())
+        );
+        // An install and an update set it as they write the task; a removal has no task.
+        for change in [Change::Install, Change::Update, Change::Remove] {
+            assert_eq!(
+                task_security_profile(change, Some(&system), windows, true),
+                None
+            );
+        }
+        // Not elevated, not Windows, and the job of a user: no SYSTEM task to change.
+        assert_eq!(
+            task_security_profile(Change::None, Some(&system), windows, false),
+            None
+        );
+        assert_eq!(
+            task_security_profile(Change::None, Some(&system), open_pact_core::Os::Macos, true),
+            None
+        );
+        let user_job = Applied {
+            run_as: RunAs::User,
+            user_home: None,
+            ..system.clone()
+        };
+        assert_eq!(
+            task_security_profile(Change::None, Some(&user_job), windows, true),
+            None
+        );
+        assert_eq!(
+            task_security_profile(Change::None, None, windows, true),
+            None
+        );
+    }
+
+    #[test]
+    fn the_job_state_keeps_what_the_check_found_for_the_account_that_reads_it() {
+        let mut state = State {
+            last_check: Some(1_800_000_000),
+            ..State::default()
+        };
+        state.last_results = Some(BTreeMap::from([
+            (
+                "disk_encryption".to_owned(),
+                open_pact_core::ControlValue::from("on"),
+            ),
+            (
+                "password_min_length".to_owned(),
+                open_pact_core::ControlValue::Integer(12),
+            ),
+        ]));
+        let seen: SystemJobSeen =
+            serde_json::from_str(&serde_json::to_string(&state).unwrap()).unwrap();
+        assert_eq!(seen.last_check, Some(1_800_000_000));
+        assert_eq!(seen.last_results, state.last_results);
+        // A state of an older client has no results: the reader sees none, not a failure.
+        let old: SystemJobSeen = serde_json::from_str(r#"{"last_check":5}"#).unwrap();
+        assert_eq!(old.last_results, None);
     }
 
     /// The tests that set the console interrupt flag take this lock, so they never overlap.
@@ -11304,6 +11487,10 @@ Write-Output 'refused'
         );
         let saved: State = state_home.read_json(STATE).unwrap().unwrap();
         let woke = saved.last_check.expect("the check started");
+        assert!(
+            saved.last_results.is_some(),
+            "the values of the check are saved with its time"
+        );
         assert!(
             woke <= before + 1,
             "last_check {woke} is after the wake at {before}: it was taken after the probe"
