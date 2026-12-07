@@ -4,7 +4,7 @@
 
 use crate::manifest::{Builtin, builtin, value_label};
 use crate::status_text::access_deadline;
-use crate::text::{Tone, humanize};
+use crate::text::{Tone, control_label, humanize};
 use crate::words::{Words, translate};
 use open_pact_core::{Accepted, AcceptedValues, ControlValue, Manifest, Os, control_compliance};
 use std::collections::BTreeMap;
@@ -136,13 +136,6 @@ fn split_grace<'a>(
     Some((reason, None))
 }
 
-fn control_name(w: &Words, id: &str) -> String {
-    builtin(id).map_or_else(
-        || humanize(id),
-        |known| translate(w.check.names, name_on(known, this_os())),
-    )
-}
-
 /// A control id is one word of lowercase letters, digits and underscores.
 fn is_id(text: &str) -> bool {
     !text.is_empty()
@@ -164,18 +157,27 @@ fn body_row(w: &Words, body: &str) -> Option<(String, String)> {
     {
         let (value, required) = rest.split_once(", ")?;
         let required = required.strip_suffix(" required")?;
-        return Some((control_name(w, id), measured(w, id, value, required)?));
+        return Some((
+            control_label(w, id, this_os()),
+            measured(w, id, value, required)?,
+        ));
     }
     if let Some((id, os)) = body.split_once(" missing, required on ")
         && is_id(id)
     {
-        return Some((control_name(w, id), (w.check.not_reported_on)(os)));
+        return Some((
+            control_label(w, id, this_os()),
+            (w.check.not_reported_on)(os),
+        ));
     }
     if let Some((id, _)) =
         body.split_once(" is required by a new manifest that waits for your acceptance")
         && is_id(id)
     {
-        return Some((control_name(w, id), w.check.new_rule_waits.into()));
+        return Some((
+            control_label(w, id, this_os()),
+            w.check.new_rule_waits.into(),
+        ));
     }
     None
 }

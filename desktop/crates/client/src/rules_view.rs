@@ -488,7 +488,7 @@ impl AppView {
             for control in &system.controls {
                 let (name, requirement) = if w.check.translated {
                     (
-                        control_label(w, &control.id),
+                        control_label(w, &control.id, runner::rejection::this_os()),
                         requirement_label(w, &control.id, &control.requirement),
                     )
                 } else {

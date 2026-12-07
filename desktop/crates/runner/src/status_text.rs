@@ -1,7 +1,7 @@
 //! Plain-words wording for the typed reports of the client library. No UI code lives here.
 
 use crate::manifest::builtin;
-use crate::rejection::{judge, this_os, time_left};
+use crate::rejection::{judge, name_on, this_os, time_left};
 pub use crate::text::control_label;
 use crate::text::{Headline, Tone, humanize, readable_local};
 use crate::words::{Words, library_text, translate};
@@ -793,11 +793,8 @@ pub(crate) fn access_deadline(at: OffsetDateTime, span: &str) -> Option<OffsetDa
 /// The name of the control of a finding: the catalog name of the language, or the id made readable.
 fn finding_name(w: &Words, id: &str) -> String {
     // A check that this computer names differently takes the name of the check table.
-    if let Some(known) = builtin(id) {
-        let name = crate::rejection::name_on(known, crate::rejection::this_os());
-        if name != known.name {
-            return translate(w.check.names, name);
-        }
+    if builtin(id).is_some_and(|known| name_on(known, this_os()) != known.name) {
+        return control_label(w, id, this_os());
     }
     w.issue
         .control_names
@@ -1049,7 +1046,7 @@ pub fn issue_view_local(
 pub fn change_name(w: &Words, id: &str) -> String {
     match w.status.change_names.iter().find(|(known, _)| *known == id) {
         Some((_, name)) => (*name).to_owned(),
-        None => control_label(w, id),
+        None => control_label(w, id, this_os()),
     }
 }
 
@@ -1332,13 +1329,18 @@ fn check_text(w: &Words, id: &str, check: &str) -> String {
 
 /// The title, value and verdict of one control of a claim. A control the manifest does not require
 /// here has no verdict and reads as fine.
-pub fn result_control(w: &Words, control: &ControlReport) -> (String, String, bool) {
+/// `os` is the system of the device the claim belongs to, so its check names match that device.
+pub fn result_control(
+    w: &Words,
+    control: &ControlReport,
+    os: Option<Os>,
+) -> (String, String, bool) {
     let value = match &control.value {
         ControlValue::Null => String::new(),
         other => crate::rejection::result_value(w, &control.id, &other.to_string()),
     };
     (
-        control_label(w, &control.id),
+        control_label(w, &control.id, os),
         value,
         control.ok.unwrap_or(true),
     )
@@ -2343,10 +2345,37 @@ mod tests {
         assert_eq!(deadline_text(&shown.issues[0]), None);
     }
 
+    /// The fresh check of a Windows device names its startup check by the BitLocker PIN, in both
+    /// languages; a Mac device keeps the catalog name.
+    #[test]
+    fn a_windows_startup_check_result_takes_the_bitlocker_name() {
+        let report = ControlReport {
+            id: "preboot_auth".into(),
+            value: ControlValue::Text("hardware_only".into()),
+            ok: Some(false),
+        };
+        assert_eq!(
+            result_control(&EN, &report, Some(Os::Windows)).0,
+            "BitLocker startup PIN"
+        );
+        assert_eq!(
+            result_control(&CS, &report, Some(Os::Windows)).0,
+            "PIN BitLockeru při spuštění"
+        );
+        assert_eq!(
+            result_control(&EN, &report, Some(Os::Macos)).0,
+            "Password at startup"
+        );
+        assert_eq!(
+            result_control(&CS, &report, Some(Os::Macos)).0,
+            "Heslo při spuštění"
+        );
+    }
+
     #[test]
     fn control_results_read_plainly() {
         let check = samples::denied_check();
-        let (title, value, ok) = result_control(&EN, &check.controls[0]);
+        let (title, value, ok) = result_control(&EN, &check.controls[0], this_os());
         assert_eq!(
             (title.as_str(), value.as_str(), ok),
             ("Minimum password length", "4", false)
@@ -2357,7 +2386,7 @@ mod tests {
             ok: None,
         };
         assert_eq!(
-            result_control(&EN, &unrequired),
+            result_control(&EN, &unrequired, this_os()),
             ("Disk encryption".into(), "on".into(), true)
         );
     }
@@ -2472,7 +2501,7 @@ mod tests {
     #[test]
     fn czech_control_results_use_the_catalog_names_and_unknown_ids_stay_readable() {
         let check = samples::denied_check();
-        let (title, value, ok) = result_control(&CS, &check.controls[0]);
+        let (title, value, ok) = result_control(&CS, &check.controls[0], this_os());
         assert_eq!(
             (title.as_str(), value.as_str(), ok),
             ("Minimální délka hesla", "4", false)
@@ -2483,8 +2512,8 @@ mod tests {
             value: ControlValue::Text("on".into()),
             ok: None,
         };
-        assert_eq!(result_control(&CS, &future).0, "Future rule");
-        assert_eq!(result_control(&EN, &future).0, "Future rule");
+        assert_eq!(result_control(&CS, &future, this_os()).0, "Future rule");
+        assert_eq!(result_control(&EN, &future, this_os()).0, "Future rule");
     }
 
     #[test]
@@ -2501,8 +2530,8 @@ mod tests {
             value: ControlValue::Text("none".into()),
             ok: Some(false),
         };
-        assert_eq!(result_control(&CS, &none).1, "Žádné");
-        assert_eq!(result_control(&EN, &none).1, "none");
+        assert_eq!(result_control(&CS, &none, this_os()).1, "Žádné");
+        assert_eq!(result_control(&EN, &none, this_os()).1, "none");
         assert_eq!(
             requirement_label(&CS, "full_disk_encryption", "on"),
             "Zapnuto"

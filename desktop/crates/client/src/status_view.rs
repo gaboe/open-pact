@@ -668,7 +668,7 @@ impl AppView {
             let mut every_rows: Vec<(String, (AnyElement, AnyElement))> = Vec::new();
             if let Some(check) = last_check {
                 for control in &check.controls {
-                    let (name, value, ok) = result_control(w, control);
+                    let (name, value, ok) = result_control(w, control, this_os());
                     let value = div()
                         .text_color(rgb(if ok { pal().good } else { pal().bad }))
                         .child(value);
@@ -682,7 +682,7 @@ impl AppView {
                     every_rows.push((
                         id.clone(),
                         (
-                            control_label(w, id).into_any_element(),
+                            control_label(w, id, this_os()).into_any_element(),
                             result_value(w, id, &value.to_string()).into_any_element(),
                         ),
                     ));

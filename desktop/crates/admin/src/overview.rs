@@ -240,7 +240,7 @@ impl AppView {
             let controls = device
                 .failing
                 .iter()
-                .map(|failing| control_label(w, &failing.control))
+                .map(|failing| control_label(w, &failing.control, None))
                 .collect::<Vec<_>>()
                 .join(", ");
             // The name follows the device, not the row, so a refresh that reorders the list keeps it.

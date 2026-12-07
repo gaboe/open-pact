@@ -198,7 +198,7 @@ impl AppView {
                                     .flex_1()
                                     .min_w_0()
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .child(control_label(w, &control.control)),
+                                    .child(control_label(w, &control.control, None)),
                             )
                             .child(pill(
                                 w.fleet.fail,

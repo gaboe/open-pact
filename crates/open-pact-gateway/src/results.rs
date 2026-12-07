@@ -102,6 +102,8 @@ pub struct Summary {
     /// Null for a claim an early version stored with no decision.
     pub result: Option<Outcome>,
     pub failed_controls: Vec<String>,
+    /// The system of the device. Null for a claim the gateway cannot read.
+    pub os: Option<Os>,
     /// The end of the VPN certificate this claim got. Null when it got none.
     pub access_until: Option<String>,
     /// The device's standing when the command runs, from its last claim decision.
@@ -383,6 +385,7 @@ pub async fn list(
                 manifest_hash: hash,
                 result,
                 failed_controls: failed.unwrap_or_default(),
+                os: claim.as_ref().map(|claim| claim.os),
             });
             if listing.claims.len() >= filter.limit {
                 return Ok(listing);
@@ -1595,6 +1598,7 @@ grace = "1d"
                 manifest_hash: "sha256:x".into(),
                 result: Some(Outcome::Denied),
                 failed_controls: vec!["firewall".into(), "screen_lock".into()],
+                os: None,
                 access_until: None,
                 standing: Standing::NonCompliant,
             }],

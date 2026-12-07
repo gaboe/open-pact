@@ -3,6 +3,7 @@
 use crate::admin::FailingControl;
 use crate::words::{Words, library_text, translate};
 use crate::zone;
+use open_pact_core::Os;
 use open_pact_core::timestamp::parse_rfc3339;
 use serde_json::Value;
 use time::OffsetDateTime;
@@ -120,9 +121,11 @@ fn failing_for(w: &Words, first_failed_at: &str, now: OffsetDateTime) -> Option<
 
 /// The name of a control in the words of the language: the name of the built-in catalog in the
 /// table of the words, else the id made readable.
-pub fn control_label(w: &Words, id: &str) -> String {
+/// The name of a control in the words of the language, as the system `os` names it. The
+/// startup check of Windows has its own name there (see `name_on`). `None` is the catalog name.
+pub fn control_label(w: &Words, id: &str, os: Option<Os>) -> String {
     crate::manifest::builtin(id)
-        .map(|known| translate(w.check.names, known.name))
+        .map(|known| translate(w.check.names, crate::rejection::name_on(known, os)))
         .unwrap_or_else(|| humanize(id))
 }
 

@@ -1185,6 +1185,7 @@ fn closing_the_last_window_quits_both_apps() {
 }
 
 mod results {
+    use runner::manifest::Os;
     use runner::results::{
         ClaimDetail, ClaimList, ControlStatus, Filters, OLD_GATEWAY, Period, ResultFilter,
         check_name, explain_error, failed_checks_text, result_tag, unreadable_text,
@@ -1229,12 +1230,12 @@ mod results {
         let detail: ClaimDetail = serde_json::from_str(SHOW).unwrap();
         assert_eq!(detail.id, 4814);
         assert_eq!(detail.hash_text(), "97e1594a0000");
-        assert_eq!(detail.os.as_deref(), Some("macos"));
+        assert_eq!(detail.os, Some(Os::Macos));
         assert_eq!(detail.controls.len(), 7);
         let by_id = |id: &str| detail.controls.iter().find(|c| c.id == id).unwrap();
         let age = by_id("os_patch_age_days");
         assert_eq!(age.status, ControlStatus::Fail);
-        assert_eq!(age.name(), "OS updates");
+        assert_eq!(age.name(Some(Os::Macos)), "OS updates");
         assert_eq!(age.value_text(), "40");
         assert_eq!(age.required_text(), "≤ 30");
         assert_eq!(age.grace_text(), "1 d");
@@ -1287,10 +1288,10 @@ mod results {
     #[test]
     fn failed_checks_show_plain_names_three_at_most() {
         let ids = |list: &[&str]| list.iter().map(|id| (*id).to_owned()).collect::<Vec<_>>();
-        assert_eq!(failed_checks_text(&[]), "–");
-        assert_eq!(failed_checks_text(&ids(&["firewall"])), "Firewall");
+        assert_eq!(failed_checks_text(&[], None), "–");
+        assert_eq!(failed_checks_text(&ids(&["firewall"]), None), "Firewall");
         assert_eq!(
-            failed_checks_text(&ids(&["firewall", "screen_lock", "disk_encryption"])),
+            failed_checks_text(&ids(&["firewall", "screen_lock", "disk_encryption"]), None),
             "Firewall, Screen lock, Disk encryption"
         );
         let list: ClaimList = serde_json::from_str(LIST).unwrap();
@@ -1298,7 +1299,31 @@ mod results {
             list.claims[2].failed_text(),
             "Disk encryption, Firewall, Screen lock +2"
         );
-        assert_eq!(check_name("custom_vault_check"), "custom_vault_check");
+        assert_eq!(check_name("custom_vault_check", None), "custom_vault_check");
+    }
+
+    /// The startup check takes the name of the system of the device the result belongs to. A
+    /// result without a system, or a Mac or Linux device, keeps the catalog name.
+    #[test]
+    fn the_startup_check_is_named_by_the_device_system() {
+        let windows: ClaimDetail = serde_json::from_str(
+            r#"{"id":1,"received_at":"2026-12-07T10:00:00Z","device":"pseudonym:x","manifest_hash":"h","os":"windows","controls":[{"id":"preboot_auth","value":"hardware_only","status":"fail"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(windows.os, Some(Os::Windows));
+        assert_eq!(
+            windows.controls[0].name(windows.os),
+            "BitLocker startup PIN"
+        );
+        assert_eq!(windows.controls[0].name(Some(Os::Macos)), "Pre-boot login");
+        assert_eq!(
+            failed_checks_text(&["preboot_auth".to_owned()], Some(Os::Windows)),
+            "BitLocker startup PIN"
+        );
+        assert_eq!(
+            failed_checks_text(&["preboot_auth".to_owned()], None),
+            "Pre-boot login"
+        );
     }
 
     #[test]
