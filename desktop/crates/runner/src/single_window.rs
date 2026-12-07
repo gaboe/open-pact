@@ -123,6 +123,19 @@ pub const AFTER_PID: &str = "--after-pid";
 #[cfg_attr(not(windows), allow(dead_code))]
 const PARENT_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
+/// The start step before the single-window claim: waits for the process that `--after-pid` names,
+/// through `wait` (the real wait on Windows, a recorder in tests). Returns the pid it waited for.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn wait_for_starter(
+    arguments: impl IntoIterator<Item = String>,
+    own: u32,
+    wait: impl FnOnce(u32),
+) -> Option<u32> {
+    let pid = parent_to_wait_for(arguments, own)?;
+    wait(pid);
+    Some(pid)
+}
+
 /// The process id that `--after-pid` names in `arguments`, unless it is missing, is no number, is 0,
 /// or is the id of this process (`own`): a process never waits for itself.
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -157,9 +170,9 @@ pub fn claim_or_exit(app: App, title: &str) {
     {
         // A restart as administrator starts this process while the old one still closes and holds
         // the mutex: wait for it, or this process would hand its start to a window that is going.
-        if let Some(pid) = parent_to_wait_for(std::env::args().skip(1), std::process::id()) {
-            windows::wait_for_exit(pid, PARENT_WAIT);
-        }
+        wait_for_starter(std::env::args().skip(1), std::process::id(), |pid| {
+            windows::wait_for_exit(pid, PARENT_WAIT)
+        });
         if refuse_while_updating(windows::update_lock(crate::update::SCOOP_UPDATE_LOCK)) {
             windows::message(title, UPDATE_RUNNING_TEXT);
             std::process::exit(0);
@@ -1032,6 +1045,20 @@ mod tests {
 
     fn words(items: &[&str]) -> Vec<String> {
         items.iter().map(|item| (*item).to_owned()).collect()
+    }
+
+    #[test]
+    fn the_start_waits_for_the_named_process_before_it_claims_the_window() {
+        let waited = Cell::new(None);
+        let got = wait_for_starter(
+            words(&["open-pact://join?x=1", "--after-pid", "77"]),
+            50,
+            |pid| waited.set(Some(pid)),
+        );
+        assert_eq!((got, waited.get()), (Some(77), Some(77)));
+        let never = Cell::new(false);
+        wait_for_starter(words(&["open-pact://join?x=1"]), 50, |_| never.set(true));
+        assert!(!never.get());
     }
 
     #[test]
