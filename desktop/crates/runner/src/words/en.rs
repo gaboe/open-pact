@@ -745,6 +745,7 @@ pub const WORDS: Words = Words {
         join_title: "Join your company",
         invitation_label: "Invitation",
         invitation_disclosure: "I have an invitation line",
+        invitation_source: "The IT team of the company you work for sends you the invitation. It is an open-pact://join… link or text that starts with opi1:.",
         continue_button: "Continue",
         and_more: |count: usize| format!("and {count} more"),
         show_all: "Show all",

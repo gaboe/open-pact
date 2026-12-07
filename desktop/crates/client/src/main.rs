@@ -2604,7 +2604,8 @@ impl AppView {
                                 .px(px(4.))
                                 .pb(px(8.))
                                 .child(label(w.screen.invitation_label))
-                                .child(Input::new(&self.invitation)),
+                                .child(Input::new(&self.invitation))
+                                .child(runner::desktop::note(w.screen.invitation_source)),
                         )
                     })
                     .child(

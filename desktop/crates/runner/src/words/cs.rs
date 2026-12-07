@@ -917,6 +917,7 @@ pub const WORDS: Words = Words {
         join_title: "Registrace u firmy",
         invitation_label: "Pozvánka",
         invitation_disclosure: "Mám řádek s pozvánkou",
+        invitation_source: "Pozvánku vám pošle IT firmy, pro kterou pracujete. Je to odkaz open-pact://join… nebo text začínající opi1:.",
         continue_button: "Pokračovat",
         and_more: |count: usize| format!("a dalších {count}"),
         show_all: "Zobrazit vše",
