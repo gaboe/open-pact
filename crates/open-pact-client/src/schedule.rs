@@ -1715,7 +1715,7 @@ function IsOurs($task, $machine) {{
     if ($path -match '[\x00-\x1f\x7f]' -or $arguments -match '[\x00-\x1f\x7f]') {{ return $false }}
     # One path rule for Rust and PowerShell (`same_windows_path`): a leading \\?\ and the case of
     # the letters do not tell two paths apart.
-    return (NormalPath $path) -ieq (NormalPath $machine)
+    return [string]::Equals((NormalPath $path), (NormalPath $machine), [System.StringComparison]::OrdinalIgnoreCase)
 }}
 # The SHA-256 of the whole task XML, so two reads tell any change of the definition apart.
 function TaskXmlHash($task) {{
@@ -1759,7 +1759,7 @@ if ($null -eq $task) {{ throw 'the SYSTEM task is not there to set its security'
 if (-not (IsSystemTask $task)) {{ throw 'the task is not a SYSTEM task, so its security stays as it is' }}
 # The decision found the task current, but this read is the one that writes: it must still run the machine client with the arguments of this home.
 if (-not (IsOurs $task {machine})) {{ throw 'the task is not the SYSTEM task of the machine client, so its security stays as it is' }}
-if ((([string]@($task.Definition.Actions)[0].Arguments).Trim()) -ine (([string]{arguments}).Trim())) {{ throw 'the task runs other arguments than the machine client of this home, so its security stays as it is' }}
+if (-not [string]::Equals((([string]@($task.Definition.Actions)[0].Arguments).Trim()), (([string]{arguments}).Trim()), [System.StringComparison]::OrdinalIgnoreCase)) {{ throw 'the task runs other arguments than the machine client of this home, so its security stays as it is' }}
 $want = New-Object Security.AccessControl.RawSecurityDescriptor({sddl})
 $have = New-Object Security.AccessControl.RawSecurityDescriptor($task.GetSecurityDescriptor(4))
 if ($have.GetSddlForm('Access') -ne $want.GetSddlForm('Access')) {{ $task.SetSecurityDescriptor({sddl}, 0) }}
@@ -10293,13 +10293,18 @@ Write-Output 'limited_uninstall_removed_task_without_protected_access'
         let ours = script.find("-not (IsOurs $task 'client.exe')").unwrap();
         let arguments = script
             .find(&format!(
-                "-ine (([string]{}).Trim())",
+                "[string]::Equals((([string]@($task.Definition.Actions)[0].Arguments).Trim()), (([string]{}).Trim()), [System.StringComparison]::OrdinalIgnoreCase)",
                 powershell_literal(&windows_task_arguments(&job))
             ))
             .unwrap();
         let write = script.find("$task.SetSecurityDescriptor(").unwrap();
         // The arguments compare as they are: spaces inside a quoted argument tell two paths apart.
         assert!(!script.contains("Squash"), "{script}");
+        // No culture comparison of the paths or the arguments is left before the write.
+        assert!(
+            !script.contains(" -ine ") && !script.contains(" -ieq "),
+            "{script}"
+        );
         // The task that this script reads is the one it writes: it is ours, with our arguments.
         assert!(
             query < ours && ours < arguments && arguments < write,
@@ -12619,7 +12624,7 @@ Write-Output 'refused'
         // One path rule for both boundaries: the action and the machine path both lose a leading
         // \\?\ and compare without case, as `same_windows_path` does in Rust.
         assert!(query.contains(r"StartsWith('\\?\', [StringComparison]::OrdinalIgnoreCase)"));
-        assert!(query.contains("(NormalPath $path) -ieq (NormalPath $machine)"));
+        assert!(query.contains("[string]::Equals((NormalPath $path), (NormalPath $machine), [System.StringComparison]::OrdinalIgnoreCase)"));
         assert!(!query.contains("$path -eq $machine"));
     }
 
@@ -12642,7 +12647,7 @@ Write-Output 'refused'
                     script.contains(&format!("$machine = {literal}")),
                     "{script}"
                 );
-                assert!(script.contains("(NormalPath $path) -ieq (NormalPath $machine)"));
+                assert!(script.contains("[string]::Equals((NormalPath $path), (NormalPath $machine), [System.StringComparison]::OrdinalIgnoreCase)"));
                 assert!(script.contains("function NormalPath"));
                 assert!(
                     script.find("function NormalPath").unwrap()
