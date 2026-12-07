@@ -2627,9 +2627,9 @@ impl AppView {
                                     "continue",
                                     w.screen.continue_button,
                                     |this, cx| {
-                                        Operation::Preview(
-                                            this.invitation.read(cx).value().to_string(),
-                                        )
+                                        Operation::Preview(pasted_invitation(
+                                            &this.invitation.read(cx).value(),
+                                        ))
                                     },
                                     cx,
                                 ))
@@ -3201,6 +3201,12 @@ fn schedule_text(w: &Words, schedule: &Schedule) -> String {
 /// Whether the invitation field shows: the disclosure opened it, or it holds text, for example after a link.
 fn invitation_field_open(open: bool, text: &str) -> bool {
     open || !text.is_empty()
+}
+
+/// The invitation that a pasted text names: the opi1 text of a join link, or the text itself.
+/// A link that does not decode stays as pasted, so that the decoder gives its refusal.
+fn pasted_invitation(text: &str) -> String {
+    runner::link::invitation(text.trim()).unwrap_or_else(|_| text.to_string())
 }
 
 fn join_failure(error: &anyhow::Error, invitation: &str) -> Result<Outcome, String> {
@@ -4899,6 +4905,19 @@ mod tests {
         assert!(!invitation_field_open(false, ""));
         assert!(invitation_field_open(true, ""));
         assert!(invitation_field_open(false, "opi1:abc"));
+    }
+
+    #[test]
+    fn a_pasted_join_link_gives_the_invitation_of_its_opi1_line() {
+        use crate::pasted_invitation;
+        let opi1 = runner::samples::invitation_text();
+        let link = runner::link::link(&opi1);
+        assert_eq!(pasted_invitation(&link), opi1);
+        assert_eq!(pasted_invitation(&format!("  {link}\n")), opi1);
+        assert_eq!(pasted_invitation(&opi1), opi1);
+        // A link that holds no usable invitation stays as pasted, so the decoder refuses it.
+        let junk = "open-pact://join?invitation=junk";
+        assert_eq!(pasted_invitation(junk), junk);
     }
 
     #[test]
