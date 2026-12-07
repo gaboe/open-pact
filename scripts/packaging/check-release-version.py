@@ -8,8 +8,8 @@ The tag, the root [workspace.package] version and the desktop/Cargo.toml
 [workspace.package] version must be the same. Prints the version on success.
 
 --msi prints the Windows Installer ProductVersion and ProductCode of a version,
-separated by a space. ProductVersion orders the releases. ProductCode comes from
-the version, so a rebuild of the same version keeps it.
+separated by a space. ProductVersion is the release version X.Y.Z. ProductCode comes
+from the full version, so a rebuild of the same version keeps it and each rc differs.
 """
 
 from __future__ import annotations
@@ -22,17 +22,14 @@ from pathlib import Path
 
 SEMVER = re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-rc\.([1-9][0-9]*))?")
 MAX_MAJOR_MINOR = 255
-MAX_PATCH = 654
-MAX_RC = 98
-STABLE_BUILD = 99
+MAX_PATCH = 65535
 
 
 def msi_version(version: str) -> str:
-    """Map a release version to a ProductVersion that Windows Installer orders.
+    """Return the Windows Installer ProductVersion of a release: its X.Y.Z.
 
-    Windows Installer compares only major.minor.build. The patch and the
-    prerelease share the build field: rc.N is patch * 100 + N and a stable
-    release is patch * 100 + 99, so every rc.N sorts below its stable release.
+    An rc of X.Y.Z gets the same ProductVersion as its stable release. The
+    ProductCode tells them apart, and MajorUpgrade allows the same-version upgrade.
     """
     match = SEMVER.fullmatch(version)
     if match is None:
@@ -42,12 +39,7 @@ def msi_version(version: str) -> str:
         raise SystemExit(f"The version {version} has a major or minor number above {MAX_MAJOR_MINOR}.")
     if patch > MAX_PATCH:
         raise SystemExit(f"The version {version} has a patch number above {MAX_PATCH}.")
-    build = STABLE_BUILD
-    if match.group(4) is not None:
-        build = int(match.group(4))
-        if build > MAX_RC:
-            raise SystemExit(f"The version {version} has an rc number above {MAX_RC}.")
-    return f"{major}.{minor}.{patch * 100 + build}"
+    return f"{major}.{minor}.{patch}"
 
 
 def msi_product_code(upgrade_code: str, version: str) -> str:

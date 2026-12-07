@@ -158,7 +158,6 @@ jobs:
           $expected = @{
               ProductCode = Get-MsiProperty -Path $msi -Name 'ProductCode'
               UpgradeCode = Get-UpgradeCode -Wxs (Join-Path $PWD 'packaging/windows/open-pact-client.wxs')
-              DisplayVersion = Get-MsiProperty -Path $msi -Name 'ProductVersion'
           }
           foreach ($key in $expected.Keys) {
               if (-not $installer.Contains("${key}: ""$($expected[$key])""")) { throw "The winget installer manifest does not name $key $($expected[$key])." }

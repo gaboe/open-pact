@@ -286,7 +286,7 @@ class WingetTest(unittest.TestCase):
         self.assertIn(f'InstallerSha256: "{self.MSI_HASH}"', installer)
         self.assertIn(f'ProductCode: "{product_code}"', installer)
         self.assertIn(f'UpgradeCode: "{self.upgrade_code()}"', installer)
-        self.assertIn('DisplayVersion: "1.2.399"', installer)
+        self.assertNotIn("DisplayVersion", installer)
         self.assertIn("InstallerType: wix", installer)
         self.assertIn("Scope: machine", installer)
         self.assertIn("Architecture: x64", installer)
@@ -321,7 +321,7 @@ class WingetTest(unittest.TestCase):
             'InstallerUrl: "https://github.com/gaboe/open-pact/releases/download/v1.2.3-rc.1/open-pact-client-x86_64-pc-windows-msvc.msi"',
             installer,
         )
-        self.assertIn('DisplayVersion: "1.2.301"', installer)
+        self.assertNotIn("DisplayVersion", installer)
 
     def test_the_test_flag_needs_a_winget_directory(self):
         with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
@@ -399,42 +399,33 @@ class VersionGateTest(unittest.TestCase):
 
 
 class MsiVersionTest(unittest.TestCase):
-    def test_each_row_of_the_scheme(self):
+    def test_the_product_version_is_the_release_version(self):
         cases = {
-            "0.9.0-rc.1": "0.9.1",
-            "0.9.0-rc.2": "0.9.2",
-            "0.9.0": "0.9.99",
-            "0.9.1-rc.1": "0.9.101",
-            "0.9.1": "0.9.199",
-            "0.0.1": "0.0.199",
-            "0.0.2-rc.1": "0.0.201",
-            "0.0.2": "0.0.299",
-            "0.0.3": "0.0.399",
+            "0.11.0": "0.11.0",
+            "0.11.0-rc.2": "0.11.0",
+            "0.0.2-rc.1": "0.0.2",
+            "0.0.3": "0.0.3",
         }
         for version, product in cases.items():
             with self.subTest(version=version):
                 self.assertEqual(gate.msi_version(version), product)
 
-    def test_the_releases_sort_in_release_order(self):
-        releases = []
-        for patch in range(4):
-            releases += [f"1.2.{patch}-rc.{number}" for number in range(1, 99)]
-            releases.append(f"1.2.{patch}")
-        keys = [tuple(int(part) for part in gate.msi_version(version).split(".")) for version in releases]
-        self.assertEqual(keys, sorted(keys))
-        self.assertEqual(len(set(keys)), len(keys))
+    def test_an_rc_and_its_stable_release_get_distinct_product_codes(self):
+        upgrade = "{E1B7C572-13D3-4628-AFF3-453C870603F6}"
+        codes = {gate.msi_product_code(upgrade, version) for version in ("0.11.0-rc.1", "0.11.0-rc.2", "0.11.0")}
+        self.assertEqual(len(codes), 3)
 
-    def test_the_largest_values_fit_the_build_field(self):
-        self.assertEqual(gate.msi_version("255.255.654"), "255.255.65499")
-        self.assertEqual(gate.msi_version("255.255.654-rc.98"), "255.255.65498")
+    def test_the_largest_values_are_accepted(self):
+        self.assertEqual(gate.msi_version("255.255.65535"), "255.255.65535")
 
     def test_values_outside_the_scheme_are_refused(self):
         for version in (
-            "256.0.0", "0.256.0", "0.0.655", "0.0.654-rc.99", "0.0.0-rc.0",
+            "256.0.0", "0.256.0", "0.0.65536", "0.0.0-rc.0",
             "0.0.1-beta.1", "1.2", "01.2.3", "1.2.3-rc.01",
         ):
             with self.subTest(version=version), self.assertRaises(SystemExit):
                 gate.msi_version(version)
+
 
 
 class MsiProductCodeTest(unittest.TestCase):
@@ -454,7 +445,7 @@ class MsiProductCodeTest(unittest.TestCase):
             check=True,
         ).stdout
         version, code = out.split()
-        self.assertEqual(version, "0.9.1")
+        self.assertEqual(version, "0.9.0")
         self.assertEqual(code, gate.msi_product_code(self.UPGRADE, "0.9.0-rc.1"))
 
 

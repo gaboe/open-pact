@@ -9,7 +9,7 @@
            Version="$(var.ProductVersion)" ProductCode="$(var.ProductCode)"
            UpgradeCode="{E1B7C572-13D3-4628-AFF3-453C870603F6}" Scope="perMachine" Compressed="yes"
            InstallerVersion="500">
-    <MajorUpgrade Schedule="afterInstallInitialize"
+    <MajorUpgrade Schedule="afterInstallInitialize" AllowSameVersionUpgrades="yes"
                   DowngradeErrorMessage="A newer open-pact client is already installed." />
     <MediaTemplate EmbedCab="yes" />
     <StandardDirectory Id="ProgramFiles64Folder">

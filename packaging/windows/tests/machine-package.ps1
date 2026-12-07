@@ -498,11 +498,11 @@ function Expect-Installed {
 }
 
 $specs = @(
-    @{ Name = 'a1'; Client = '0.0.1'; Product = '0.0.199' },
-    @{ Name = 'rc'; Client = '0.0.2-rc.1'; Product = '0.0.201' },
-    @{ Name = 'rc2'; Client = '0.0.2-rc.2'; Product = '0.0.202' },
-    @{ Name = 'b2'; Client = '0.0.2'; Product = '0.0.299' },
-    @{ Name = 'fixture-fail-late'; Client = '0.0.3'; Product = '0.0.399' }
+    @{ Name = 'a1'; Client = '0.0.1'; Product = '0.0.1' },
+    @{ Name = 'rc'; Client = '0.0.2-rc.1'; Product = '0.0.2' },
+    @{ Name = 'rc2'; Client = '0.0.2-rc.2'; Product = '0.0.2' },
+    @{ Name = 'b2'; Client = '0.0.2'; Product = '0.0.2' },
+    @{ Name = 'fixture-fail-late'; Client = '0.0.3'; Product = '0.0.3' }
 )
 $packages = @{}
 

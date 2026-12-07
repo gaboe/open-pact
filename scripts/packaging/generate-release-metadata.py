@@ -223,7 +223,6 @@ def winget_manifests(version: str, msi_hash: str, identifier: str) -> dict[str, 
     """The three winget manifests (schema 1.28.0) of the machine MSI for one version."""
     upgrade = upgrade_code()
     product_code = version_gate.msi_product_code(upgrade, version)
-    display_version = version_gate.msi_version(version)
     url = f"{RELEASE_URL}/v{version}/{MSI_FILE}"
     head = f'PackageIdentifier: {identifier}\nPackageVersion: "{version}"\n'
     return {
@@ -243,7 +242,6 @@ ManifestVersion: 1.28.0
     AppsAndFeaturesEntries:
       - ProductCode: "{product_code}"
         UpgradeCode: "{upgrade}"
-        DisplayVersion: "{display_version}"
 ManifestType: installer
 ManifestVersion: 1.28.0
 """,
