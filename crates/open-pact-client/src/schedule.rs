@@ -1514,23 +1514,30 @@ pub(crate) fn powershell_literal(value: &str) -> String {
 
 /// Runs a PowerShell script that only reads or checks. A test may run it on Windows.
 pub(crate) fn windows_powershell(script: &str) -> Result<String> {
-    windows_powershell_real(script)
+    windows_powershell_real(script, None)
 }
 
 /// Runs a PowerShell script that registers, removes or changes a task or a state folder. A test
 /// never changes the real machine: it uses `FakeJobs`, and it panics if it reaches this.
 fn windows_powershell_write(script: &str) -> Result<String> {
+    windows_powershell_write_refusing(script, None)
+}
+
+/// Runs `script` like `windows_powershell_write`. When the script exits with `refused_exit`, the run fails
+/// with `SystemJobRefused`.
+fn windows_powershell_write_refusing(script: &str, refused_exit: Option<i32>) -> Result<String> {
     #[cfg(test)]
     {
+        let _ = refused_exit;
         panic!(
             "a test reached the real PowerShell that changes the OS: use FakeJobs ({script:.40})"
         );
     }
     #[cfg(not(test))]
-    windows_powershell_real(script)
+    windows_powershell_real(script, refused_exit)
 }
 
-fn windows_powershell_real(script: &str) -> Result<String> {
+fn windows_powershell_real(script: &str, refused_exit: Option<i32>) -> Result<String> {
     let script =
         format!("[Console]::OutputEncoding = New-Object Text.UTF8Encoding($false);\n{script}");
     let mut command = std::process::Command::new(crate::machine::system_powershell());
@@ -1544,6 +1551,9 @@ fn windows_powershell_real(script: &str) -> Result<String> {
     // A GUI caller has no console: without this flag each probe flashes a PowerShell window.
     crate::child_window::hide(&mut command);
     let output = command.output().context("start Windows scheduler helper")?;
+    if refused_exit.is_some() && output.status.code() == refused_exit {
+        return Err(crate::SystemJobRefused.into());
+    }
     if !output.status.success() {
         bail!(
             "Windows scheduler helper failed with code {:?}; run from an elevated prompt. {} {}",
@@ -1984,6 +1994,10 @@ fn ps_bool(value: bool) -> &'static str {
     if value { "$true" } else { "$false" }
 }
 
+/// The exit code of the removal script when the SYSTEM task is not this client's own. The Rust side maps it
+/// to `SystemJobRefused`, so the CLI exits with 3 and nothing is changed.
+const SYSTEM_TASK_REFUSED_EXIT: i32 = 3;
+
 /// The script that removes the task of `job`. It deletes a task only after it checked, in this same
 /// call, that the task is a user's or the machine client's own: a SYSTEM task that does not run
 /// `machine` alone is never deleted. Task Scheduler offers no compare-and-delete, so a task that an
@@ -1993,6 +2007,9 @@ fn windows_uninstall_script(job: &Job, system: bool, machine: &Path) -> String {
     format!(
         r#"{query}
 $machine = {machine}
+# The SYSTEM scope removes only the SYSTEM task of this client. This read is the last one before any change:
+# a task that is not that task is left as it is, and the exit code tells the caller why.
+if ({system} -and $null -ne $task -and -not ((IsSystemTask $task) -and (IsOurs $task $machine))) {{ exit {refused} }}
 if ($null -ne $task -and (IsSystemTask $task)) {{
     if (-not {system}) {{ throw 'run `schedule on` or `schedule off` from an elevated prompt' }}
     if (-not (IsOurs $task $machine)) {{ throw 'a SYSTEM task for this home does not run the machine client alone, so open-pact does not change it' }}
@@ -2025,6 +2042,7 @@ try {{
 throw 'scheduled task remains: {name}'
 "#,
         system = if system { "$true" } else { "$false" },
+        refused = SYSTEM_TASK_REFUSED_EXIT,
         id = powershell_literal(&job.id),
         name = job.id,
         machine = powershell_literal(&machine.to_string_lossy()),
@@ -2197,8 +2215,15 @@ fn windows_resume_task(job: &Job, machine: &Path) -> Result<()> {
 }
 
 fn windows_uninstall(job: &Job, system: bool, machine: &Path) -> Result<()> {
-    windows_powershell_write(&windows_uninstall_script(job, system, machine))
-        .context("run `schedule on` or `schedule off` from an elevated prompt")?;
+    let script = windows_uninstall_script(job, system, machine);
+    let refused = system.then_some(SYSTEM_TASK_REFUSED_EXIT);
+    windows_powershell_write_refusing(&script, refused).map_err(|error| {
+        if error.is::<crate::SystemJobRefused>() {
+            error
+        } else {
+            error.context("run `schedule on` or `schedule off` from an elevated prompt")
+        }
+    })?;
     Ok(())
 }
 
@@ -2424,6 +2449,11 @@ fn run_system_removal<S: SystemRemovalSteps>(steps: &S) -> Result<()> {
     };
     let mut failures = Vec::new();
     if let Err(error) = steps.remove_task() {
+        // The SYSTEM task is not this client's own: nothing of it or of the home state goes, and the
+        // refusal reaches the caller unchanged.
+        if error.is::<crate::SystemJobRefused>() {
+            return Err(with_resume(steps, was_enabled, error));
+        }
         failures.push(format!("task {}: {error:#}", steps.task_label()));
     }
     if let Some(state) = state
@@ -10654,6 +10684,66 @@ Write-Output 'limited_uninstall_removed_task_without_protected_access'
             removable_files_remaining(&home).len(),
             HOME_REMOVE_FILES.len()
         );
+    }
+
+    #[test]
+    fn the_system_removal_script_checks_the_task_before_any_change() {
+        let job = Job::new(Path::new("client.exe"), Path::new("fixture-home")).unwrap();
+        let script = windows_uninstall_script(&job, true, Path::new("machine.exe"));
+        let guard_line = script
+            .lines()
+            .find(|line| line.contains("exit 3"))
+            .expect("the SYSTEM removal refuses a task that is not its own");
+        assert!(
+            guard_line.contains("IsSystemTask $task")
+                && guard_line.contains("IsOurs $task $machine"),
+            "{guard_line}"
+        );
+        let guard = script.find("exit 3").unwrap();
+        assert!(guard < script.find("$task.Enabled = $false").unwrap());
+        assert!(guard < script.find("DeleteTask(").unwrap());
+    }
+
+    #[test]
+    fn a_system_removal_refused_for_a_task_that_is_not_ours_keeps_the_state() {
+        struct RefusedRemoval {
+            state_removed: std::cell::Cell<bool>,
+            resumed: std::cell::Cell<bool>,
+        }
+        impl SystemRemovalSteps for RefusedRemoval {
+            type Lock = ();
+            fn end_task(&self) -> Result<bool> {
+                Ok(true)
+            }
+            fn existing_state(&self) -> Result<Option<PathBuf>> {
+                Ok(Some(PathBuf::from("fictional-state")))
+            }
+            fn lock_state(&self, _state: &Path) -> Result<()> {
+                Ok(())
+            }
+            fn remove_task(&self) -> Result<()> {
+                Err(crate::SystemJobRefused.into())
+            }
+            fn remove_state(&self, _state: &Path) -> std::io::Result<()> {
+                self.state_removed.set(true);
+                Ok(())
+            }
+            fn resume_task(&self) -> Result<()> {
+                self.resumed.set(true);
+                Ok(())
+            }
+            fn task_label(&self) -> String {
+                "fictional-task".to_owned()
+            }
+        }
+        let steps = RefusedRemoval {
+            state_removed: std::cell::Cell::new(false),
+            resumed: std::cell::Cell::new(false),
+        };
+        let error = run_system_removal(&steps).unwrap_err();
+        assert!(error.is::<crate::SystemJobRefused>(), "{error:#}");
+        assert!(!steps.state_removed.get());
+        assert!(steps.resumed.get());
     }
 
     #[test]
