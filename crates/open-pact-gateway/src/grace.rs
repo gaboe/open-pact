@@ -27,10 +27,11 @@ pub async fn load_with_causes(
 }
 
 /// The stored starts, the causes of them, and which failures showed a known failing value. A row
-/// with no mark (written before the column, or by an older pod) counts as not seen. A control with
-/// no row under `manifest` takes the earliest known failure of the same device under another
-/// registration, so a join under a new manifest does not restart a grace that ended and no copy has
-/// to be written at the join.
+/// with no mark (written before the column, or by an older pod) counts as not seen. A known failure
+/// of the same device under another registration is read as well, so a join under a new manifest does
+/// not restart a grace that ended and no copy has to be written at the join. Per control the order
+/// is: a wait of this registration for the owner, then a known failure (this registration's first,
+/// then the earliest), then a row of this registration that never saw a known value.
 pub async fn load_state(
     conn: &mut PgConnection,
     device: &Pseudonym,
@@ -39,7 +40,10 @@ pub async fn load_state(
     let rows: Vec<(String, OffsetDateTime, Option<String>, Option<bool>)> = sqlx::query_as(
         "SELECT DISTINCT ON (control) control, first_failed_at, cause, value_seen FROM control_failures \
          WHERE pseudonym = $1 AND (manifest_hash = $2 OR (value_seen AND COALESCE(cause, 'value') = 'value')) \
-         ORDER BY control, manifest_hash = $2 DESC, first_failed_at",
+         ORDER BY control, \
+             CASE WHEN manifest_hash = $2 AND COALESCE(cause, 'value') <> 'value' THEN 0 \
+                  WHEN value_seen AND COALESCE(cause, 'value') = 'value' THEN 1 ELSE 2 END, \
+             manifest_hash = $2 DESC, first_failed_at",
     )
     .bind(device.as_str())
     .bind(manifest)
@@ -73,8 +77,11 @@ const NOT_COLLECTED: &str = "not_collected";
 /// different cause than the stored one takes the start and the end of this claim: the stored start
 /// belongs to the old cause. A stored row with no cause has the cause `value`. The known-failure mark
 /// only ratchets up while the start and the cause stay: a racing claim cannot clear it. A new start or
-/// cause takes the mark of this claim. A control that is not failing loses its rows under every
-/// registration of the device, so no other registration can bring back a failure that a pass cleared.
+/// cause takes the mark of this claim. A control in `cleared` (evaluated by an accepted claim under
+/// the registration in use, and passing) loses its rows under every registration of the device, so no
+/// other registration can bring back a failure that a pass cleared. A claim that is not accepted
+/// passes an empty `cleared`: it may add a failure and never removes one.
+#[allow(clippy::too_many_arguments)]
 pub async fn save(
     conn: &mut PgConnection,
     device: &Pseudonym,
@@ -83,11 +90,12 @@ pub async fn save(
     not_collected: &NotCollected,
     value_seen: &ValueSeen,
     ends: &GraceEnds,
+    cleared: &BTreeSet<String>,
 ) -> sqlx::Result<()> {
-    let controls: Vec<String> = failures.keys().cloned().collect();
-    sqlx::query("DELETE FROM control_failures WHERE pseudonym = $1 AND NOT (control = ANY($2))")
+    let cleared: Vec<String> = cleared.iter().cloned().collect();
+    sqlx::query("DELETE FROM control_failures WHERE pseudonym = $1 AND control = ANY($2)")
         .bind(device.as_str())
-        .bind(&controls)
+        .bind(&cleared)
         .execute(&mut *conn)
         .await?;
     let (mut decided, mut starts, mut deadlines, mut causes, mut seen) =
@@ -195,6 +203,7 @@ mod tests {
             &NotCollected::new(),
             &ValueSeen::new(),
             &ends_for(&both),
+            &BTreeSet::new(),
         )
         .await
         .unwrap();
@@ -210,6 +219,7 @@ mod tests {
             &NotCollected::new(),
             &ValueSeen::new(),
             &ends_for(&later),
+            &BTreeSet::from(["screen_lock".to_string()]),
         )
         .await
         .unwrap();
@@ -227,6 +237,7 @@ mod tests {
             &NotCollected::new(),
             &ValueSeen::new(),
             &GraceEnds::new(),
+            &BTreeSet::from(["firewall".to_string()]),
         )
         .await
         .unwrap();
@@ -266,6 +277,7 @@ mod tests {
             &NotCollected::new(),
             &seen,
             &ends_for(&later),
+            &BTreeSet::new(),
         )
         .await
         .unwrap();
@@ -283,6 +295,7 @@ mod tests {
             &NotCollected::new(),
             &ValueSeen::new(),
             &ends_for(&start),
+            &BTreeSet::new(),
         )
         .await
         .unwrap();
@@ -304,6 +317,7 @@ mod tests {
             &waiting,
             &ValueSeen::new(),
             &ends_for(&by_acceptance),
+            &BTreeSet::new(),
         )
         .await
         .unwrap();
@@ -321,6 +335,7 @@ mod tests {
             &NotCollected::new(),
             &ValueSeen::new(),
             &GraceEnds::new(),
+            &BTreeSet::from(["firewall".to_string()]),
         )
         .await
         .unwrap();
@@ -348,6 +363,7 @@ mod tests {
             &NotCollected::new(),
             &seen,
             &ends_for(&known),
+            &BTreeSet::new(),
         )
         .await
         .unwrap();
@@ -371,6 +387,7 @@ mod tests {
             &NotCollected::new(),
             &ValueSeen::new(),
             &GraceEnds::new(),
+            &BTreeSet::from(["firewall".to_string(), "screen_lock".to_string()]),
         )
         .await
         .unwrap();
@@ -418,6 +435,7 @@ mod tests {
             &NotCollected::new(),
             &ValueSeen::new(),
             &GraceEnds::from([("firewall".into(), Some(end_1))]),
+            &BTreeSet::new(),
         )
         .await
         .unwrap();
@@ -429,6 +447,7 @@ mod tests {
             &NotCollected::new(),
             &ValueSeen::new(),
             &GraceEnds::from([("firewall".into(), Some(end_7))]),
+            &BTreeSet::new(),
         )
         .await
         .unwrap();
@@ -447,6 +466,7 @@ mod tests {
             &NotCollected::new(),
             &ValueSeen::new(),
             &moved,
+            &BTreeSet::new(),
         )
         .await
         .unwrap();
@@ -480,6 +500,7 @@ mod tests {
             &NotCollected::new(),
             &ValueSeen::new(),
             &ends_for(&by_value),
+            &BTreeSet::new(),
         )
         .await
         .unwrap();
@@ -500,6 +521,7 @@ mod tests {
             &waiting,
             &ValueSeen::new(),
             &ends,
+            &BTreeSet::new(),
         )
         .await
         .unwrap();
@@ -522,6 +544,7 @@ mod tests {
             &waiting,
             &ValueSeen::new(),
             &ends_for(&racing),
+            &BTreeSet::new(),
         )
         .await
         .unwrap();
@@ -573,6 +596,7 @@ mod tests {
             &NotCollected::new(),
             &ValueSeen::new(),
             &ends_for(&later),
+            &BTreeSet::new(),
         )
         .await
         .unwrap();
@@ -593,6 +617,7 @@ mod tests {
             &waiting,
             &ValueSeen::new(),
             &ends_for(&by_acceptance),
+            &BTreeSet::new(),
         )
         .await
         .unwrap();
@@ -816,6 +841,7 @@ mod tests {
                 &NotCollected::new(),
                 &ValueSeen::new(),
                 &ends_for(&failures),
+                &BTreeSet::new(),
             )
             .await
             .unwrap();
@@ -848,6 +874,7 @@ mod tests {
             &NotCollected::new(),
             &ValueSeen::new(),
             &GraceEnds::new(),
+            &BTreeSet::new(),
         )
         .await
         .unwrap();
