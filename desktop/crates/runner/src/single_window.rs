@@ -115,6 +115,30 @@ pub fn install_key(exe: &Path) -> String {
     format!("{hash:016x}")
 }
 
+/// The argument that tells a process which process started it and is about to end (the restart as
+/// administrator gives it). The next argument is the process id.
+pub const AFTER_PID: &str = "--after-pid";
+
+/// The most a start waits for the process of `--after-pid` to end.
+#[cfg_attr(not(windows), allow(dead_code))]
+const PARENT_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// The process id that `--after-pid` names in `arguments`, unless it is missing, is no number, is 0,
+/// or is the id of this process (`own`): a process never waits for itself.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn parent_to_wait_for(arguments: impl IntoIterator<Item = String>, own: u32) -> Option<u32> {
+    let mut arguments = arguments.into_iter();
+    while let Some(argument) = arguments.next() {
+        if argument == AFTER_PID {
+            return arguments
+                .next()
+                .and_then(|pid| pid.parse::<u32>().ok())
+                .filter(|pid| *pid != 0 && *pid != own);
+        }
+    }
+    None
+}
+
 /// The name of the mutex of `app` for the install `key`. A `Local` name is the same for every
 /// process of a session and is not seen by another session.
 pub fn mutex_name(app: App, key: &str) -> String {
@@ -131,6 +155,11 @@ pub fn mutex_name(app: App, key: &str) -> String {
 pub fn claim_or_exit(app: App, title: &str) {
     #[cfg(windows)]
     {
+        // A restart as administrator starts this process while the old one still closes and holds
+        // the mutex: wait for it, or this process would hand its start to a window that is going.
+        if let Some(pid) = parent_to_wait_for(std::env::args().skip(1), std::process::id()) {
+            windows::wait_for_exit(pid, PARENT_WAIT);
+        }
         if refuse_while_updating(windows::update_lock(crate::update::SCOOP_UPDATE_LOCK)) {
             windows::message(title, UPDATE_RUNNING_TEXT);
             std::process::exit(0);
@@ -492,6 +521,7 @@ mod windows {
         fn OpenMutexW(access: u32, inherit: i32, name: *const u16) -> isize;
         fn K32EnumProcesses(pids: *mut u32, size: u32, needed: *mut u32) -> i32;
         fn OpenProcess(access: u32, inherit: i32, pid: u32) -> isize;
+        fn WaitForSingleObject(handle: isize, milliseconds: u32) -> u32;
         fn CloseHandle(handle: isize) -> i32;
         fn QueryFullProcessImageNameW(
             process: isize,
@@ -604,6 +634,22 @@ mod windows {
             super::Owner::Unknown
         } else {
             super::Owner::Gone
+        }
+    }
+
+    /// Waits until the process `pid` ends, at most `max`. A process that is gone, or that this one may
+    /// not wait for, ends the wait at once: the start goes on as it does without the argument.
+    pub fn wait_for_exit(pid: u32, max: std::time::Duration) {
+        const SYNCHRONIZE: u32 = 0x0010_0000;
+        // SAFETY: the handle is opened for synchronization, waited on, and closed once.
+        unsafe {
+            let handle = OpenProcess(SYNCHRONIZE, 0, pid);
+            if handle == 0 {
+                return;
+            }
+            let milliseconds = u32::try_from(max.as_millis()).unwrap_or(u32::MAX);
+            WaitForSingleObject(handle, milliseconds);
+            CloseHandle(handle);
         }
     }
 
@@ -983,6 +1029,33 @@ mod tests {
     use super::*;
     use std::cell::{Cell, RefCell};
     use std::time::Duration;
+
+    fn words(items: &[&str]) -> Vec<String> {
+        items.iter().map(|item| (*item).to_owned()).collect()
+    }
+
+    #[test]
+    fn a_restart_waits_for_the_process_it_names_and_for_no_other() {
+        let waits = |items: &[&str]| parent_to_wait_for(words(items), 50);
+        assert_eq!(waits(&["--after-pid", "1234"]), Some(1234));
+        assert_eq!(
+            waits(&[
+                "--after-pid",
+                "1234",
+                "open-pact://join?invitation=opi1%3Afictional"
+            ]),
+            Some(1234)
+        );
+        assert_eq!(
+            waits(&["open-pact://join?x=1", "--after-pid", "77"]),
+            Some(77)
+        );
+        assert_eq!(waits(&[]), None);
+        assert_eq!(waits(&["--after-pid"]), None);
+        assert_eq!(waits(&["--after-pid", "soon"]), None);
+        assert_eq!(waits(&["--after-pid", "0"]), None);
+        assert_eq!(waits(&["--after-pid", "50"]), None, "never wait for itself");
+    }
 
     const KEY: &str = "0123456789abcdef";
 

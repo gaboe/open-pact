@@ -512,12 +512,17 @@ const INSTALL_RECORD_KEY: &str = r"SOFTWARE\open-pact\open-pact-client";
 
 /// Starts `exe` again with the `runas` verb, which shows the UAC prompt. The wrapper ends with 0
 /// once the process started, and with 1 when the user cancelled the prompt or the launch failed.
-/// It does not wait for the new process. `link` is a join link that the app accepted: the new process
-/// gets it as its argument, so the join goes on where it stopped.
+/// It does not wait for the new process. The new process gets `--after-pid` with the id of this one
+/// and waits for it to end before it claims the window of its install, so it never meets the mutex
+/// of the process that is still closing. `link` is a join link that the app accepted: the new
+/// process gets it as its next argument, so the join goes on where it stopped.
 pub fn elevated_restart(exe: &Path, link: Option<&str>) -> Invocation {
-    let arguments = link
-        .map(|link| format!(" -ArgumentList {}", powershell_literal(link)))
-        .unwrap_or_default();
+    let mut words = vec![
+        powershell_literal(crate::single_window::AFTER_PID),
+        powershell_literal(&std::process::id().to_string()),
+    ];
+    words.extend(link.map(powershell_literal));
+    let arguments = format!(" -ArgumentList {}", words.join(","));
     let line = format!(
         "$ErrorActionPreference = 'Stop'; \
          try {{ Start-Process -FilePath {exe}{arguments} -Verb RunAs }} \
@@ -951,16 +956,17 @@ mod tests {
 
     #[test]
     fn the_restart_starts_the_app_with_the_runas_verb_and_fails_when_it_does_not_start() {
+        let pid = std::process::id();
         let call = elevated_restart(Path::new(r"C:\Users\O'Fictional\open-pact.exe"), None);
         assert_eq!(call.program, crate::update::windows_powershell());
         assert_eq!(&call.args[..2], ["-NoProfile", "-Command"]);
-        let expected = concat!(
-            "$ErrorActionPreference = 'Stop'; ",
-            r"try { Start-Process -FilePath 'C:\Users\O''Fictional\open-pact.exe' -Verb RunAs } ",
-            "catch { [Console]::Error.WriteLine('The administrator process did not start: ' + $_.Exception.Message); exit 1 }; ",
-            "exit 0",
+        let expected = format!(
+            "$ErrorActionPreference = 'Stop'; \
+             try {{ Start-Process -FilePath 'C:\\Users\\O''Fictional\\open-pact.exe' -ArgumentList '--after-pid','{pid}' -Verb RunAs }} \
+             catch {{ [Console]::Error.WriteLine('The administrator process did not start: ' + $_.Exception.Message); exit 1 }}; \
+             exit 0"
         );
-        assert_eq!(call.args.last().unwrap(), expected);
+        assert_eq!(call.args.last().unwrap(), &expected);
     }
 
     #[test]
@@ -968,9 +974,10 @@ mod tests {
         let link = "open-pact://join?invitation=opi1%3AeyJ";
         let call = elevated_restart(Path::new(r"C:\Users\Fictional\open-pact.exe"), Some(link));
         let line = call.args.last().unwrap();
-        assert!(line.contains(
-            r"Start-Process -FilePath 'C:\Users\Fictional\open-pact.exe' -ArgumentList 'open-pact://join?invitation=opi1%3AeyJ' -Verb RunAs"
-        ));
+        let pid = std::process::id();
+        assert!(line.contains(&format!(
+            r"Start-Process -FilePath 'C:\Users\Fictional\open-pact.exe' -ArgumentList '--after-pid','{pid}','open-pact://join?invitation=opi1%3AeyJ' -Verb RunAs"
+        )));
     }
 
     #[test]
@@ -982,7 +989,7 @@ mod tests {
         assert!(real.args.last().unwrap().contains("opi1%3AeyJfictional"));
         let line = shown.args.last().unwrap();
         assert!(!line.contains("opi1") && !line.contains("eyJ"), "{line}");
-        assert!(line.contains(&format!("-ArgumentList '{}'", crate::link::HIDDEN_LINK)));
+        assert!(line.contains(&format!(",'{}' -Verb", crate::link::HIDDEN_LINK)));
         assert_eq!(shown.program, real.program);
         assert_eq!(shown.args[..2], real.args[..2]);
         // Without a link the two are the same command.

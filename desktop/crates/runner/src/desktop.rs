@@ -1,4 +1,5 @@
 use crate::lang::Lang;
+
 use crate::text::{Tone, short_hash};
 use crate::theme::{self, Palette, activate, resolve};
 pub use crate::theme::{ThemeChoice, pal};
@@ -1878,6 +1879,29 @@ pub fn set_menus(cx: &mut App, name: &str, words: &MenuWords) {
     ]);
 }
 
+/// What a window adds around its content, in logical pixels: the title bar and the borders in
+/// height, the borders in width. GPUI sizes the content to the work area and Windows then adds the
+/// frame outside it, so a window as large as the work area sticks out of the screen. The frame is a
+/// fixed number of physical pixels (88 at 300 %), so 48 logical pixels is a safe upper bound from
+/// 100 % to 300 %.
+const FRAME: (f32, f32) = (16., 48.);
+
+/// The size the window opens with: `wanted`, made smaller until it and its frame fit in `work`, the
+/// work area of the screen (no taskbar, no dock). It never goes below `min` while the screen has
+/// room for `min`; a screen that is smaller than `min` wins, so the window is never off the screen.
+pub fn fit_to_work_area(
+    wanted: (f32, f32),
+    work: (f32, f32),
+    min: Option<(f32, f32)>,
+) -> (f32, f32) {
+    let room = ((work.0 - FRAME.0).max(1.), (work.1 - FRAME.1).max(1.));
+    let min = min.unwrap_or((0., 0.));
+    (
+        wanted.0.min(room.0).max(min.0.min(room.0)),
+        wanted.1.min(room.1).max(min.1.min(room.1)),
+    )
+}
+
 /// How long the quit waits for a save that is still pending.
 const SAVE_WAIT_AT_QUIT: std::time::Duration = std::time::Duration::from_secs(2);
 
@@ -1914,6 +1938,17 @@ pub fn launch<V: Render + 'static>(
             std::future::ready(())
         })
         .detach();
+        let (width, height) = match cx.primary_display() {
+            Some(display) => {
+                let work = display.visible_bounds().size;
+                fit_to_work_area(
+                    (width, height),
+                    (f32::from(work.width), f32::from(work.height)),
+                    min_size,
+                )
+            }
+            None => (width, height),
+        };
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
@@ -2089,13 +2124,48 @@ fn shoot<V: Render + 'static>(
 mod tests {
     use super::{
         CheckOutcome, CheckPrompt, RingArc, SIDEBAR_MIN, SIDEBAR_WIDTH, app_menu,
-        appearance_is_dark, check_outcome_as, check_prompt, exit_line, may_check_now,
-        record_frame_failure, ring_arcs, sidebar_max_for, take_frame_failure, weighted_arcs,
+        appearance_is_dark, check_outcome_as, check_prompt, exit_line, fit_to_work_area,
+        may_check_now, record_frame_failure, ring_arcs, sidebar_max_for, take_frame_failure,
+        weighted_arcs,
     };
     use crate::update::{CheckError, UpdateState};
     use crate::words::{CS, EN};
     use crate::{CommandLog, End};
     use gpui::{MenuItem, PromptLevel, px};
+
+    #[test]
+    fn a_window_that_would_stick_out_of_the_screen_is_made_smaller() {
+        // A 4K screen at 300 %: the work area is 1280 x 672 logical pixels.
+        assert_eq!(
+            fit_to_work_area((520., 680.), (1280., 672.), Some((360., 420.))),
+            (520., 624.)
+        );
+        // The admin app on a 1280 x 720 screen with a taskbar.
+        assert_eq!(
+            fit_to_work_area((1360., 860.), (1280., 672.), None),
+            (1264., 624.)
+        );
+    }
+
+    #[test]
+    fn a_window_that_fits_keeps_its_size() {
+        assert_eq!(
+            fit_to_work_area((520., 680.), (1920., 1040.), Some((360., 420.))),
+            (520., 680.)
+        );
+    }
+
+    #[test]
+    fn a_screen_smaller_than_the_minimum_wins_over_the_minimum() {
+        assert_eq!(
+            fit_to_work_area((520., 680.), (800., 400.), Some((360., 420.))),
+            (520., 352.)
+        );
+        assert_eq!(
+            fit_to_work_area((520., 680.), (0., 0.), Some((360., 420.))),
+            (1., 1.)
+        );
+    }
 
     fn action_names(items: &[MenuItem]) -> Vec<String> {
         items

@@ -2217,6 +2217,18 @@ impl AppView {
         self.show_status(opened.status);
     }
 
+    /// Whether the Install screen offers "Also add it to Terminal". An MSI install already has its
+    /// folder on the PATH of the computer, so the option would list the tool a second time.
+    fn terminal_offered(&self) -> bool {
+        !self.msi
+    }
+
+    /// What the Install button asks for: the tool on the PATH of the user only when the option shows
+    /// and is checked.
+    fn terminal_wanted(&self) -> bool {
+        self.terminal_offered() && self.also_terminal
+    }
+
     /// What the app knows about the helper program of the computer, for the status rules.
     fn machine(&self) -> Machine {
         Machine {
@@ -2534,21 +2546,23 @@ impl AppView {
                             w.screen.system_job_elsewhere
                         }))
                     })
-                    .child(
-                        column()
-                            .gap_1()
-                            .child(
-                                Checkbox::new("also-terminal")
-                                    .label(w.screen.also_terminal)
-                                    .checked(self.also_terminal)
-                                    .disabled(self.busy)
-                                    .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                                        this.also_terminal = *checked;
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(note(w.screen.path_note).pl(px(26.))),
-                    )
+                    .when(self.terminal_offered(), |screen| {
+                        screen.child(
+                            column()
+                                .gap_1()
+                                .child(
+                                    Checkbox::new("also-terminal")
+                                        .label(w.screen.also_terminal)
+                                        .checked(self.also_terminal)
+                                        .disabled(self.busy)
+                                        .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                            this.also_terminal = *checked;
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(note(w.screen.path_note).pl(px(26.))),
+                        )
+                    })
                     .child(
                         actions()
                             .child(
@@ -2564,7 +2578,7 @@ impl AppView {
                             .child(self.action(
                                 "install",
                                 w.screen.install_continue,
-                                |this, _| Operation::Install(this.also_terminal),
+                                |this, _| Operation::Install(this.terminal_wanted()),
                                 cx,
                             )),
                     )
@@ -7094,6 +7108,23 @@ mod tests {
                     .chain(status.schedule.job_fix.clone())
                     .collect(),
                 _ => panic!("the status screen"),
+            }
+        }
+
+        /// An MSI install has the tool on the PATH of the computer: the Install screen offers no
+        /// second entry, and Install never asks for it, whatever the box held before.
+        #[gpui::test]
+        fn an_msi_install_does_not_offer_the_terminal_option(cx: &mut TestAppContext) {
+            for (msi, offered, wanted) in [(false, true, true), (true, false, false)] {
+                let (view, cx, _) = window(cx);
+                view.update(cx, |app, _| {
+                    app.msi = msi;
+                    app.also_terminal = true;
+                    assert_eq!(app.terminal_offered(), offered);
+                    assert_eq!(app.terminal_wanted(), wanted);
+                    app.also_terminal = false;
+                    assert!(!app.terminal_wanted());
+                });
             }
         }
 
