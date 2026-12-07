@@ -791,7 +791,7 @@ impl AppView {
                     every_rows.push((
                         id.clone(),
                         (
-                            control_label(w, id).into_any_element(),
+                            control_label(w, id, this_os()).into_any_element(),
                             result_value(w, id, &value.to_string()).into_any_element(),
                         ),
                     ));
