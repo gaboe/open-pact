@@ -429,7 +429,7 @@ pub async fn show(
 
     let (controls, failed) = match &manifest {
         Some(manifest) => {
-            let (failures, waiting) = grace::load_with_causes(
+            let (failures, waiting, seen) = grace::load_state(
                 &mut *db.acquire().await?,
                 &Pseudonym::try_from(device.clone()).map_err(anyhow::Error::msg)?,
                 &hash,
@@ -451,7 +451,8 @@ pub async fn show(
                     (Some(_), Some(false)) => match &value {
                         Some(ControlValue::Text(text)) if text == "unknown" => (
                             Status::Unknown,
-                            Some(if waits {
+                            // An unknown after a known failure keeps the grace of that failure.
+                            Some(if waits || seen.contains(&control.id) {
                                 &own.grace
                             } else {
                                 &body.unknown_grace

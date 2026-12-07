@@ -52,7 +52,7 @@ use open_pact_core::{
     Checkpoint, Claim, CsrHash, Decision, Endorsement, EnrolRequest, Entry, EntryKind, Evaluation,
     FirstFailures, Frontier, Invitation, LogCheckpoint, LogHash, LogKey, LogPolicy, Manifest,
     ManifestHistory, MerkleCache, NotCollected, Note, NoteSignature, Pseudonym, PublicKey, Reason,
-    SigningKey, WitnessKey, root, verified_trust_level, verify_claim,
+    SigningKey, ValueSeen, WitnessKey, root, verified_trust_level, verify_claim,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -1674,12 +1674,12 @@ async fn claim(
         app.manifest.clone()
     };
     let now = OffsetDateTime::now_utc();
-    let (first_failures, stored_not_collected) = if enrolled {
-        grace::load_with_causes(&mut tx, &claim.device, manifest_hash)
+    let (first_failures, stored_not_collected, stored_value_seen) = if enrolled {
+        grace::load_state(&mut tx, &claim.device, manifest_hash)
             .await
             .map_err(internal)?
     } else {
-        (FirstFailures::new(), NotCollected::new())
+        (FirstFailures::new(), NotCollected::new(), ValueSeen::new())
     };
 
     let Evaluation {
@@ -1687,6 +1687,7 @@ async fn claim(
         controls,
         first_failures,
         not_collected,
+        value_seen,
         grace_ends,
         omitted,
     } = evaluate_under(
@@ -1696,6 +1697,7 @@ async fn claim(
         now,
         &first_failures,
         &stored_not_collected,
+        &stored_value_seen,
     );
     clock.mark(metrics::Stage::Evaluate);
     let oversharing = matches!(&decision, Decision::Deny { reasons } if reasons.iter().any(Reason::breaks_disclosure_contract));
@@ -1762,6 +1764,7 @@ async fn claim(
                 manifest_hash,
                 &first_failures,
                 &not_collected,
+                &value_seen,
                 &grace_ends,
             )
             .await

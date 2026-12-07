@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions};
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
@@ -158,6 +158,11 @@ struct State {
     /// When each control that fails now first failed on this device, for the local grace.
     #[serde(default)]
     first_failed: BTreeMap<String, i64>,
+    /// The controls of `first_failed` that showed a known failing value (not `unknown`) since their
+    /// start. An `unknown` of such a control keeps the control's own grace, as the gateway counts it.
+    /// A file without the field has no mark: today's `unknown_grace` for an `unknown`.
+    #[serde(default)]
+    value_seen: BTreeSet<String>,
     /// A removal at grace expiry failed and its claim was already forced, so the next check that
     /// fails the same way does not force another.
     #[serde(default)]
@@ -206,13 +211,24 @@ impl State {
     }
 
     /// Notes when each control first failed on this device, and forgets a control that passes or
-    /// is no longer required.
-    fn observe_failures(&mut self, compliance: &BTreeMap<String, bool>, now: i64) {
+    /// is no longer required. A known failing value in `results` marks the failure: an `unknown`
+    /// after it keeps the grace of the control. The mark goes with the start.
+    fn observe_failures(
+        &mut self,
+        compliance: &BTreeMap<String, bool>,
+        results: &BTreeMap<String, open_pact_core::ControlValue>,
+        now: i64,
+    ) {
         self.first_failed
             .retain(|id, _| compliance.get(id) == Some(&false));
+        self.value_seen
+            .retain(|id| self.first_failed.contains_key(id));
         for (id, compliant) in compliance {
             if !compliant {
                 self.first_failed.entry(id.clone()).or_insert(now);
+                if results.get(id).is_some_and(|value| value != "unknown") {
+                    self.value_seen.insert(id.clone());
+                }
             }
         }
     }
@@ -2367,7 +2383,7 @@ pub(crate) async fn tick(
     let now = time::OffsetDateTime::now_utc().unix_timestamp();
     state.last_check = Some(woke);
     state.observe_compliance(&compliance);
-    state.observe_failures(&compliance, now);
+    state.observe_failures(&compliance, prepared.results(), now);
     state.event_pending |= state.new_events(events);
     if authorization.self_removal {
         let lapsed = lapsed_controls(&manifest, &compliance, prepared.results(), &state, now);
@@ -2411,7 +2427,8 @@ pub(crate) async fn tick(
 
 /// The controls that fail now and whose grace has ended on this device, so the gateway would deny
 /// them too. Grace counts from the first check that saw the failure; `0d` ends at once, and a result
-/// that cannot be read counts against `unknown_grace`.
+/// that cannot be read counts against `unknown_grace`, unless a known failing value of the same
+/// failure was seen: then it keeps the control's own grace from the first failure.
 fn lapsed_controls(
     manifest: &Manifest,
     compliance: &BTreeMap<String, bool>,
@@ -2426,7 +2443,7 @@ fn lapsed_controls(
         .filter_map(|(id, _)| {
             let control = body.control(id)?;
             let unknown = results.get(id).is_none_or(|value| value == "unknown");
-            let span = if unknown {
+            let span = if unknown && !state.value_seen.contains(id) {
                 &body.unknown_grace
             } else {
                 &control.grace
@@ -5990,24 +6007,71 @@ esac
                 ("os_supported".to_owned(), false),
             ])
         };
-        state.observe_failures(&failing(false), 100);
-        state.observe_failures(&failing(false), 500);
+        state.observe_failures(&failing(false), &BTreeMap::new(), 100);
+        state.observe_failures(&failing(false), &BTreeMap::new(), 500);
         assert_eq!(
             state.first_failed["firewall"], 100,
             "the first failure stands"
         );
-        state.observe_failures(&failing(true), 600);
+        state.observe_failures(&failing(true), &BTreeMap::new(), 600);
         assert!(
             !state.first_failed.contains_key("firewall"),
             "a pass clears it"
         );
-        state.observe_failures(&failing(false), 700);
+        state.observe_failures(&failing(false), &BTreeMap::new(), 700);
         assert_eq!(state.first_failed["firewall"], 700);
-        state.observe_failures(&BTreeMap::from([("firewall".to_owned(), false)]), 800);
+        state.observe_failures(
+            &BTreeMap::from([("firewall".to_owned(), false)]),
+            &BTreeMap::new(),
+            800,
+        );
         assert!(
             !state.first_failed.contains_key("os_supported"),
             "a control the manifest no longer requires is forgotten"
         );
+    }
+
+    #[test]
+    fn an_unknown_after_a_known_failure_keeps_the_control_grace_locally() {
+        const DAY: i64 = 86_400;
+        let manifest = Manifest::parse(include_bytes!("../../../examples/manifest.toml")).unwrap();
+        let failing = BTreeMap::from([("firewall".to_owned(), false)]);
+        let value = |text: &str| BTreeMap::from([("firewall".to_owned(), text.into())]);
+        let mut state = State::default();
+        state.observe_failures(&failing, &value("off"), T - 2 * DAY);
+        assert!(state.value_seen.contains("firewall"));
+        // Two days on, the control reads unknown: its own one day has ended, not unknown_grace.
+        state.observe_failures(&failing, &value("unknown"), T);
+        assert_eq!(state.first_failed["firewall"], T - 2 * DAY);
+        assert!(
+            state.value_seen.contains("firewall"),
+            "an unknown keeps the mark"
+        );
+        assert_eq!(
+            lapsed_controls(&manifest, &failing, &value("unknown"), &state, T),
+            ["firewall"]
+        );
+
+        // A pass clears the start and the mark: a later unknown gets unknown_grace again.
+        state.observe_failures(
+            &BTreeMap::from([("firewall".to_owned(), true)]),
+            &value("on"),
+            T,
+        );
+        assert!(state.value_seen.is_empty() && state.first_failed.is_empty());
+        state.observe_failures(&failing, &value("unknown"), T + 1);
+        assert!(
+            state.value_seen.is_empty(),
+            "a never-known failure has no mark"
+        );
+        assert!(
+            lapsed_controls(&manifest, &failing, &value("unknown"), &state, T + 2 * DAY).is_empty()
+        );
+
+        // A state file from an earlier client has no mark: today's behaviour.
+        let old: State =
+            serde_json::from_str(r#"{"vpn_up":true,"first_failed":{"firewall":1}}"#).unwrap();
+        assert!(old.value_seen.is_empty());
     }
 
     fn probe() -> open_pact_core::Probe {

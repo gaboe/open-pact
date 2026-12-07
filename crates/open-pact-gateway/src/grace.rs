@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 
-use open_pact_core::{FirstFailures, GraceEnds, NotCollected, Pseudonym};
+use open_pact_core::{FirstFailures, GraceEnds, NotCollected, Pseudonym, ValueSeen};
 use sqlx::PgConnection;
 use time::OffsetDateTime;
 
@@ -16,13 +16,25 @@ pub async fn load(
 /// The stored starts, and which of them began because the signed manifest does not collect the
 /// control. A row with no cause (written before the column, or by an older pod) is a failure by
 /// value.
+#[cfg(test)]
 pub async fn load_with_causes(
     conn: &mut PgConnection,
     device: &Pseudonym,
     manifest: &str,
 ) -> sqlx::Result<(FirstFailures, NotCollected)> {
-    let rows: Vec<(String, OffsetDateTime, Option<String>)> = sqlx::query_as(
-        "SELECT control, first_failed_at, cause FROM control_failures WHERE pseudonym = $1 AND manifest_hash = $2",
+    let (failures, waiting, _) = load_state(conn, device, manifest).await?;
+    Ok((failures, waiting))
+}
+
+/// The stored starts, the causes of them, and which failures showed a known failing value. A row
+/// with no mark (written before the column, or by an older pod) counts as not seen.
+pub async fn load_state(
+    conn: &mut PgConnection,
+    device: &Pseudonym,
+    manifest: &str,
+) -> sqlx::Result<(FirstFailures, NotCollected, ValueSeen)> {
+    let rows: Vec<(String, OffsetDateTime, Option<String>, Option<bool>)> = sqlx::query_as(
+        "SELECT control, first_failed_at, cause, value_seen FROM control_failures WHERE pseudonym = $1 AND manifest_hash = $2",
     )
     .bind(device.as_str())
     .bind(manifest)
@@ -30,14 +42,20 @@ pub async fn load_with_causes(
     .await?;
     let waiting = rows
         .iter()
-        .filter(|(_, _, cause)| cause.as_deref() == Some(NOT_COLLECTED))
+        .filter(|(_, _, cause, _)| cause.as_deref() == Some(NOT_COLLECTED))
+        .map(|(control, ..)| control.clone())
+        .collect();
+    let seen = rows
+        .iter()
+        .filter(|(.., seen)| *seen == Some(true))
         .map(|(control, ..)| control.clone())
         .collect();
     Ok((
         rows.into_iter()
-            .map(|(control, start, _)| (control, start))
+            .map(|(control, start, ..)| (control, start))
             .collect(),
         waiting,
+        seen,
     ))
 }
 
@@ -48,13 +66,16 @@ const NOT_COLLECTED: &str = "not_collected";
 /// Two claims of one device racing converge: an insert keeps the earlier start. The end of a grace
 /// follows the newest decision only while the start of the failure stays the same. A failure with a
 /// different cause than the stored one takes the start and the end of this claim: the stored start
-/// belongs to the old cause. A stored row with no cause has the cause `value`.
+/// belongs to the old cause. A stored row with no cause has the cause `value`. The known-failure mark
+/// only ratchets up while the start and the cause stay: a racing claim cannot clear it. A new start or
+/// cause takes the mark of this claim.
 pub async fn save(
     conn: &mut PgConnection,
     device: &Pseudonym,
     manifest: &str,
     failures: &FirstFailures,
     not_collected: &NotCollected,
+    value_seen: &ValueSeen,
     ends: &GraceEnds,
 ) -> sqlx::Result<()> {
     let controls: Vec<String> = failures.keys().cloned().collect();
@@ -66,8 +87,8 @@ pub async fn save(
     .bind(&controls)
     .execute(&mut *conn)
     .await?;
-    let (mut decided, mut starts, mut deadlines, mut causes) =
-        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let (mut decided, mut starts, mut deadlines, mut causes, mut seen) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
     for (control, end) in ends {
         if let Some(start) = failures.get(control) {
             decided.push(control.clone());
@@ -78,13 +99,17 @@ pub async fn save(
             } else {
                 VALUE
             });
+            seen.push(value_seen.contains(control));
         }
     }
     sqlx::query(
-        "INSERT INTO control_failures (pseudonym, manifest_hash, control, first_failed_at, grace_ends_at, cause) \
-         SELECT $1, $2, * FROM unnest($3::text[], $4::timestamptz[], $5::timestamptz[], $6::text[]) \
+        "INSERT INTO control_failures (pseudonym, manifest_hash, control, first_failed_at, grace_ends_at, cause, value_seen) \
+         SELECT $1, $2, * FROM unnest($3::text[], $4::timestamptz[], $5::timestamptz[], $6::text[], $7::boolean[]) \
          ON CONFLICT (pseudonym, manifest_hash, control) DO UPDATE SET \
-             first_failed_at = EXCLUDED.first_failed_at, grace_ends_at = EXCLUDED.grace_ends_at, cause = EXCLUDED.cause \
+             first_failed_at = EXCLUDED.first_failed_at, grace_ends_at = EXCLUDED.grace_ends_at, cause = EXCLUDED.cause, \
+             value_seen = CASE WHEN COALESCE(control_failures.cause, 'value') <> EXCLUDED.cause \
+                 THEN EXCLUDED.value_seen \
+                 ELSE COALESCE(control_failures.value_seen, false) OR EXCLUDED.value_seen END \
          WHERE COALESCE(control_failures.cause, 'value') <> EXCLUDED.cause OR control_failures.first_failed_at = EXCLUDED.first_failed_at",
     )
     .bind(device.as_str())
@@ -93,6 +118,7 @@ pub async fn save(
     .bind(&starts)
     .bind(&deadlines)
     .bind(&causes)
+    .bind(&seen)
     .execute(conn)
     .await?;
     Ok(())
@@ -164,6 +190,7 @@ mod tests {
             "m",
             &both,
             &NotCollected::new(),
+            &ValueSeen::new(),
             &ends_for(&both),
         )
         .await
@@ -178,6 +205,7 @@ mod tests {
             "m",
             &later,
             &NotCollected::new(),
+            &ValueSeen::new(),
             &ends_for(&later),
         )
         .await
@@ -194,11 +222,113 @@ mod tests {
             "m",
             &FirstFailures::new(),
             &NotCollected::new(),
+            &ValueSeen::new(),
             &GraceEnds::new(),
         )
         .await
         .unwrap();
         assert!(load(&mut conn, &device, "m").await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL"]
+    async fn the_known_failure_mark_ratchets_and_a_new_cause_or_a_pass_clears_it() {
+        let db = testdb::fresh().await;
+        let device = Pseudonym::of(&PublicKey::from(&dev_key::generate()));
+        testdb::enrolled_device(&db, device.as_str(), "m").await;
+        let mut conn = db.acquire().await.unwrap();
+        let t0: OffsetDateTime =
+            open_pact_core::timestamp::parse_rfc3339("2026-10-12T09:00:00Z").unwrap();
+        let start = FirstFailures::from([("firewall".into(), t0)]);
+        let seen = ValueSeen::from(["firewall".to_string()]);
+
+        // A row an older pod wrote has no mark: not seen.
+        sqlx::query(
+            "INSERT INTO control_failures (pseudonym, manifest_hash, control, first_failed_at) VALUES ($1, 'm', 'firewall', $2)",
+        )
+        .bind(device.as_str())
+        .bind(t0)
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+        assert_eq!(state(&mut conn, &device).await.2, ValueSeen::new());
+
+        // A known failing value of the same failure sets the mark and keeps the start.
+        let later = FirstFailures::from([("firewall".into(), t0)]);
+        save(
+            &mut conn,
+            &device,
+            "m",
+            &later,
+            &NotCollected::new(),
+            &seen,
+            &ends_for(&later),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            state(&mut conn, &device).await,
+            (start.clone(), NotCollected::new(), seen.clone())
+        );
+
+        // A racing claim that does not know the mark cannot clear it.
+        save(
+            &mut conn,
+            &device,
+            "m",
+            &start,
+            &NotCollected::new(),
+            &ValueSeen::new(),
+            &ends_for(&start),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            state(&mut conn, &device).await.2,
+            seen,
+            "the mark survives an unknown"
+        );
+
+        // A failure that starts for another cause takes the mark of its own claim.
+        let t2 = t0 + Duration::days(2);
+        let waiting = NotCollected::from(["firewall".to_string()]);
+        let by_acceptance = FirstFailures::from([("firewall".into(), t2)]);
+        save(
+            &mut conn,
+            &device,
+            "m",
+            &by_acceptance,
+            &waiting,
+            &ValueSeen::new(),
+            &ends_for(&by_acceptance),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            state(&mut conn, &device).await,
+            (by_acceptance, waiting, ValueSeen::new())
+        );
+
+        // A pass deletes the row, so a later failure starts with no mark.
+        save(
+            &mut conn,
+            &device,
+            "m",
+            &FirstFailures::new(),
+            &NotCollected::new(),
+            &ValueSeen::new(),
+            &GraceEnds::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(state(&mut conn, &device).await.2, ValueSeen::new());
+    }
+
+    async fn state(
+        conn: &mut PgConnection,
+        device: &Pseudonym,
+    ) -> (FirstFailures, NotCollected, ValueSeen) {
+        load_state(conn, device, "m").await.unwrap()
     }
 
     fn ends_for(failures: &FirstFailures) -> GraceEnds {
@@ -228,6 +358,7 @@ mod tests {
             "m",
             &start,
             &NotCollected::new(),
+            &ValueSeen::new(),
             &GraceEnds::from([("firewall".into(), Some(end_1))]),
         )
         .await
@@ -238,6 +369,7 @@ mod tests {
             "m",
             &start,
             &NotCollected::new(),
+            &ValueSeen::new(),
             &GraceEnds::from([("firewall".into(), Some(end_7))]),
         )
         .await
@@ -255,6 +387,7 @@ mod tests {
             "m",
             &later,
             &NotCollected::new(),
+            &ValueSeen::new(),
             &moved,
         )
         .await
@@ -287,6 +420,7 @@ mod tests {
             "m",
             &by_value,
             &NotCollected::new(),
+            &ValueSeen::new(),
             &ends_for(&by_value),
         )
         .await
@@ -300,9 +434,17 @@ mod tests {
         let by_acceptance = FirstFailures::from([("firewall".into(), t2)]);
         let end = t2 + Duration::days(1);
         let ends = GraceEnds::from([("firewall".into(), Some(end))]);
-        save(&mut conn, &device, "m", &by_acceptance, &waiting, &ends)
-            .await
-            .unwrap();
+        save(
+            &mut conn,
+            &device,
+            "m",
+            &by_acceptance,
+            &waiting,
+            &ValueSeen::new(),
+            &ends,
+        )
+        .await
+        .unwrap();
         assert_eq!(
             load_with_causes(&mut conn, &device, "m").await.unwrap(),
             (by_acceptance.clone(), waiting.clone()),
@@ -320,6 +462,7 @@ mod tests {
             "m",
             &racing,
             &waiting,
+            &ValueSeen::new(),
             &ends_for(&racing),
         )
         .await
@@ -370,6 +513,7 @@ mod tests {
             "m",
             &later,
             &NotCollected::new(),
+            &ValueSeen::new(),
             &ends_for(&later),
         )
         .await
@@ -389,6 +533,7 @@ mod tests {
             "m",
             &by_acceptance,
             &waiting,
+            &ValueSeen::new(),
             &ends_for(&by_acceptance),
         )
         .await
@@ -611,6 +756,7 @@ mod tests {
                 "m",
                 &failures,
                 &NotCollected::new(),
+                &ValueSeen::new(),
                 &ends_for(&failures),
             )
             .await
@@ -642,6 +788,7 @@ mod tests {
             "m",
             &stale,
             &NotCollected::new(),
+            &ValueSeen::new(),
             &GraceEnds::new(),
         )
         .await

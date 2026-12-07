@@ -26,6 +26,14 @@ pub type FirstFailures = BTreeMap<String, OffsetDateTime>;
 /// cause to the other starts its grace again.
 pub type NotCollected = BTreeSet<String>;
 
+/// The controls in `FirstFailures` for which the gateway has seen a known failing value (not
+/// `unknown`) since the start of the failure. An `unknown` of such a control keeps the control's own
+/// grace, counted from the same start, so a measurement error after a real failure never lengthens
+/// the wait to `unknown_grace` and never reopens access that the grace of the known failure ended.
+/// A passing value clears the mark with the start. A stored start with no mark (a row from before the
+/// mark was kept) counts as not seen.
+pub type ValueSeen = BTreeSet<String>;
+
 /// When the grace of each failing control ends, keyed like `FirstFailures`, as the decision left it:
 /// now plus the grace that remained, where the grace is `unknown_grace` for an `unknown` value. None
 /// when the grace never ends, and for every control when the decision denies access, because no
@@ -42,6 +50,8 @@ pub struct Evaluation {
     pub first_failures: FirstFailures,
     /// The controls of `first_failures` that wait for the owner's acceptance, not for a better value.
     pub not_collected: NotCollected,
+    /// The controls of `first_failures` that showed a known failing value since their start.
+    pub value_seen: ValueSeen,
     /// When the grace of each control in `first_failures` ends, as this decision left it. A decision
     /// that denies access leaves every end None.
     pub grace_ends: GraceEnds,
@@ -270,6 +280,7 @@ pub fn evaluate(
         now,
         first_failures,
         &NotCollected::new(),
+        &ValueSeen::new(),
     )
 }
 
@@ -279,6 +290,8 @@ pub fn evaluate(
 /// grace until the owner accepts `enforced`. That grace starts at the first claim that needs the
 /// acceptance: `stored_not_collected` names the controls whose stored start already began that way,
 /// and any other stored start of the control, such as an old `unknown`, is not used for it.
+/// `stored_value_seen` names the controls that already showed a known failing value: an `unknown`
+/// of such a control runs on the control's own grace from the stored start.
 pub fn evaluate_under(
     consented: &Manifest,
     enforced: &Manifest,
@@ -286,6 +299,7 @@ pub fn evaluate_under(
     now: OffsetDateTime,
     first_failures: &FirstFailures,
     stored_not_collected: &NotCollected,
+    stored_value_seen: &ValueSeen,
 ) -> Evaluation {
     let signed = consented.body();
     let body = enforced.body();
@@ -347,6 +361,7 @@ pub fn evaluate_under(
 
     let mut next = FirstFailures::new();
     let mut next_not_collected = NotCollected::new();
+    let mut next_value_seen = ValueSeen::new();
     let mut ends = GraceEnds::new();
     let mut standing = BTreeMap::new();
     let mut omitted = BTreeSet::new();
@@ -391,6 +406,8 @@ pub fn evaluate_under(
                 next.insert(id.clone(), since);
                 if stored_waits {
                     next_not_collected.insert(id.clone());
+                } else if stored_value_seen.contains(&id) {
+                    next_value_seen.insert(id.clone());
                 }
             }
             standing.insert(id.clone(), ControlStanding::Fail);
@@ -409,7 +426,13 @@ pub fn evaluate_under(
         let since = stored.filter(|_| !stored_waits).unwrap_or(now);
         next.insert(id.clone(), since);
         let unknown = value == "unknown";
-        let span = if unknown {
+        // A known failing value, now or earlier in this failure, fixes the grace to the control's own.
+        let seen =
+            !unknown || (stored.is_some() && !stored_waits && stored_value_seen.contains(&id));
+        if seen {
+            next_value_seen.insert(id.clone());
+        }
+        let span = if !seen {
             &body.unknown_grace
         } else {
             &control.grace
@@ -418,7 +441,8 @@ pub fn evaluate_under(
         ends.insert(id.clone(), grace.end(now));
         standing.insert(id.clone(), grace.standing(now));
         let denies = grace.denies();
-        let reason = if unknown {
+        // An unknown that runs on the grace of an earlier known failure reads as that failure.
+        let reason = if unknown && !seen {
             Reason::Unknown {
                 id,
                 required,
@@ -456,10 +480,14 @@ pub fn evaluate_under(
     } else {
         Decision::Deny { reasons: deny }
     };
-    let (first_failures, not_collected) = if envelope_clean {
-        (next, next_not_collected)
+    let (first_failures, not_collected, value_seen) = if envelope_clean {
+        (next, next_not_collected, next_value_seen)
     } else {
-        (first_failures.clone(), stored_not_collected.clone())
+        (
+            first_failures.clone(),
+            stored_not_collected.clone(),
+            stored_value_seen.clone(),
+        )
     };
     // A decision that denies access leaves no grace to count: every stored end is null.
     let grace_ends = match &decision {
@@ -471,6 +499,7 @@ pub fn evaluate_under(
         controls: standing,
         first_failures,
         not_collected,
+        value_seen,
         grace_ends,
         omitted: envelope_clean.then_some(omitted),
     }
@@ -822,6 +851,143 @@ mod tests {
         assert_eq!(
             reasons(e.decision),
             ["firewall = off, on required, grace 1d ended"]
+        );
+    }
+
+    /// Evaluates with the stored state of an earlier claim: the start, and the known-failure mark.
+    fn then(m: &Manifest, claim: &Claim, at: OffsetDateTime, before: &Evaluation) -> Evaluation {
+        evaluate_under(
+            m,
+            m,
+            claim,
+            at,
+            &before.first_failures,
+            &before.not_collected,
+            &before.value_seen,
+        )
+    }
+
+    #[test]
+    fn an_unknown_after_a_known_failure_keeps_the_grace_of_the_known_failure() {
+        let m = manifest();
+        let known = evaluate(
+            &m,
+            &with(&[("firewall", "off")]),
+            now(),
+            &FirstFailures::new(),
+        );
+        assert!(known.value_seen.contains("firewall"));
+
+        let t = now() + Duration::hours(2);
+        let e = then(&m, &with(&[("firewall", "unknown")]), t, &known);
+        assert_eq!(
+            warnings(e.decision.clone()),
+            ["firewall = unknown, on required, access ends in 22h"],
+            "1d from the first failure, not unknown_grace"
+        );
+        assert_eq!(e.first_failures, since(0));
+        assert!(e.value_seen.contains("firewall"));
+        assert_eq!(
+            e.controls["firewall"],
+            ControlStanding::Warn {
+                deadline: Some(now() + Duration::hours(24))
+            }
+        );
+    }
+
+    #[test]
+    fn an_unknown_after_a_denial_stays_denied() {
+        let m = manifest();
+        let known = evaluate(
+            &m,
+            &with(&[("firewall", "off")]),
+            now(),
+            &FirstFailures::new(),
+        );
+        let late = now() + Duration::hours(30);
+        let at_late = |value: &str| {
+            let mut c = with(&[("firewall", value)]);
+            c.time = late;
+            c
+        };
+        let denied = then(&m, &at_late("off"), late, &known);
+        assert_eq!(
+            reasons(denied.decision.clone()),
+            ["firewall = off, on required, grace 1d ended"]
+        );
+        assert!(
+            denied.value_seen.contains("firewall"),
+            "a denial keeps the mark"
+        );
+
+        let again = then(&m, &at_late("unknown"), late, &denied);
+        assert_eq!(
+            reasons(again.decision),
+            ["firewall = unknown, on required, grace 1d ended"]
+        );
+        assert_eq!(again.first_failures, since(0));
+    }
+
+    #[test]
+    fn a_pass_clears_the_mark_and_a_later_unknown_gets_unknown_grace() {
+        let m = manifest();
+        let known = evaluate(
+            &m,
+            &with(&[("firewall", "off")]),
+            now(),
+            &FirstFailures::new(),
+        );
+        let t = now() + Duration::hours(2);
+        let passed = then(&m, &with(&[]), t, &known);
+        assert!(passed.value_seen.is_empty());
+        assert!(passed.first_failures.is_empty());
+
+        let t = now() + Duration::hours(3);
+        let e = then(&m, &with(&[("firewall", "unknown")]), t, &passed);
+        assert_eq!(
+            warnings(e.decision),
+            ["firewall = unknown, on required, access ends in 7d"]
+        );
+        assert!(
+            e.value_seen.is_empty(),
+            "a never-known failure keeps unknown_grace"
+        );
+    }
+
+    #[test]
+    fn a_stored_start_with_no_mark_keeps_the_unknown_grace() {
+        let m = manifest();
+        let e = evaluate(&m, &with(&[("firewall", "unknown")]), now(), &since(30));
+        assert_eq!(
+            warnings(e.decision.clone()),
+            ["firewall = unknown, on required, access ends in 5d 18h"]
+        );
+        let known = then(&m, &with(&[("firewall", "off")]), now(), &e);
+        assert!(known.value_seen.contains("firewall"));
+        assert_eq!(
+            reasons(known.decision),
+            ["firewall = off, on required, grace 1d ended"],
+            "a known value after an unknown counts from the first start"
+        );
+    }
+
+    #[test]
+    fn a_missing_result_and_a_broken_envelope_keep_the_mark() {
+        let m = manifest();
+        let known = evaluate(
+            &m,
+            &with(&[("firewall", "off")]),
+            now(),
+            &FirstFailures::new(),
+        );
+        let mut c = with(&[]);
+        c.results.remove("firewall");
+        assert!(then(&m, &c, now(), &known).value_seen.contains("firewall"));
+        let broken = with(&[("installed_apps", "x")]);
+        assert!(
+            then(&m, &broken, now(), &known)
+                .value_seen
+                .contains("firewall")
         );
     }
 
@@ -1201,6 +1367,7 @@ grace = "1d"
             now(),
             &FirstFailures::new(),
             &NotCollected::new(),
+            &ValueSeen::new(),
         );
         let Decision::Allow { warnings } = &first.decision else {
             panic!("{:?}", first.decision);
@@ -1227,6 +1394,7 @@ grace = "1d"
             later,
             &first.first_failures,
             &first.not_collected,
+            &ValueSeen::new(),
         );
         assert_eq!(
             reasons(ended.decision),
@@ -1258,6 +1426,7 @@ grace = "1d"
             now(),
             &FirstFailures::new(),
             &NotCollected::new(),
+            &ValueSeen::new(),
         );
         let Decision::Allow { warnings } = &first.decision else {
             panic!("{:?}", first.decision);
@@ -1284,6 +1453,7 @@ grace = "1d"
             later,
             &first.first_failures,
             &first.not_collected,
+            &ValueSeen::new(),
         );
         assert_eq!(
             reasons(ended.decision),
@@ -1312,6 +1482,7 @@ grace = "1d"
             later,
             &first.first_failures,
             &first.not_collected,
+            &ValueSeen::new(),
         )
     }
 
@@ -1325,6 +1496,7 @@ grace = "1d"
             now(),
             &FirstFailures::new(),
             &NotCollected::new(),
+            &ValueSeen::new(),
         );
         let Decision::Allow { warnings } = &first.decision else {
             panic!("{:?}", first.decision);
@@ -1375,7 +1547,15 @@ grace = "1d"
         let value_start = now() - Duration::days(2);
         let stored = FirstFailures::from([("screen_lock".to_string(), value_start)]);
         let c = claim(&PASSING);
-        let first = evaluate_under(&old, &new, &c, now(), &stored, &NotCollected::new());
+        let first = evaluate_under(
+            &old,
+            &new,
+            &c,
+            now(),
+            &stored,
+            &NotCollected::new(),
+            &ValueSeen::new(),
+        );
         let Decision::Allow { warnings } = &first.decision else {
             panic!("{:?}", first.decision);
         };
@@ -1417,7 +1597,7 @@ grace = "1d"
         let stored = FirstFailures::from([("screen_lock".to_string(), waited_since)]);
         let waiting = NotCollected::from(["screen_lock".to_string()]);
         let c = with(&[("screen_lock", "gt_15min")]);
-        let e = evaluate_under(&m, &m, &c, now(), &stored, &waiting);
+        let e = evaluate_under(&m, &m, &c, now(), &stored, &waiting, &ValueSeen::new());
         assert_eq!(
             e.first_failures,
             FirstFailures::from([("screen_lock".into(), now())])
@@ -1447,6 +1627,7 @@ grace = "1d"
             now(),
             &FirstFailures::new(),
             &NotCollected::new(),
+            &ValueSeen::new(),
         );
         let Decision::Allow { warnings } = &first.decision else {
             panic!("{:?}", first.decision);
@@ -1475,6 +1656,7 @@ grace = "1d"
             later,
             &first.first_failures,
             &first.not_collected,
+            &ValueSeen::new(),
         );
         let reasons = reasons(ended.decision);
         assert!(
@@ -1508,6 +1690,7 @@ grace = "1d"
             now(),
             &FirstFailures::new(),
             &NotCollected::new(),
+            &ValueSeen::new(),
         )
         .decision
         else {
@@ -1542,7 +1725,8 @@ grace = "1d"
                 &c,
                 now(),
                 &FirstFailures::new(),
-                &NotCollected::new()
+                &NotCollected::new(),
+                &ValueSeen::new()
             )
             .decision,
             Decision::Allow { warnings: vec![] },
@@ -1557,7 +1741,8 @@ grace = "1d"
                     &c,
                     now(),
                     &FirstFailures::new(),
-                    &NotCollected::new()
+                    &NotCollected::new(),
+                    &ValueSeen::new()
                 )
                 .decision
             )

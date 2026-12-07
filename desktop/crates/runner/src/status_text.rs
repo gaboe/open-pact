@@ -77,13 +77,17 @@ pub fn headline_fixed(status: &Report, w: &Words, fixed: usize) -> Headline {
                 last,
                 // The line speaks of the items that still need a fix, not of the fixed ones.
                 (fixes > 0 || (!off_vpn && !waiting)).then(|| {
-                    if fixed > 0 && fixes > 0 {
-                        words.fix_below_unfixed.into()
-                    } else if fixes == 1 {
-                        words.fix_below_one.into()
-                    } else {
-                        words.fix_below.into()
-                    }
+                    // A SYSTEM job checks and sends by itself: no "then press Check now".
+                    let system = status.schedule.system_job;
+                    let line = match (fixed > 0 && fixes > 0, fixes == 1, system) {
+                        (true, _, false) => words.fix_below_unfixed,
+                        (true, _, true) => words.fix_below_unfixed_system,
+                        (false, true, false) => words.fix_below_one,
+                        (false, true, true) => words.fix_below_one_system,
+                        (false, false, false) => words.fix_below,
+                        (false, false, true) => words.fix_below_system,
+                    };
+                    line.into()
                 }),
                 waiting.then(|| words.press_check_now.into()),
                 off_vpn.then(|| words.connect_vpn.into()),
@@ -4124,6 +4128,39 @@ mod tests {
             two.ends_with("Fix the items below, then press Check now."),
             "{two}"
         );
+    }
+
+    #[test]
+    fn a_system_job_device_is_not_sent_to_check_now_after_the_fix_line() {
+        let mut status = report(Verdict::ActionNeeded, 2);
+        status.schedule.system_job = true;
+        let detail = headline(&status, &EN).detail;
+        assert!(detail.ends_with("Fix the items below."), "{detail}");
+        assert!(!detail.contains("Check now"), "{detail}");
+        let one = headline(&report_with_system(1), &EN).detail;
+        assert!(one.ends_with("Fix the item below."), "{one}");
+        let czech = headline(&status, &CS).detail;
+        assert!(czech.ends_with("Opravte položky níže."), "{czech}");
+        assert!(!czech.contains("Zkontrolovat teď"), "{czech}");
+        let unfixed = headline_fixed(&status, &EN, 1).detail;
+        assert!(
+            unfixed.ends_with("Fix the items not marked Fixed."),
+            "{unfixed}"
+        );
+
+        // Any other device keeps the hint.
+        status.schedule.system_job = false;
+        let detail = headline(&status, &EN).detail;
+        assert!(
+            detail.ends_with("Fix the items below, then press Check now."),
+            "{detail}"
+        );
+    }
+
+    fn report_with_system(count: usize) -> Report {
+        let mut status = report(Verdict::ActionNeeded, count);
+        status.schedule.system_job = true;
+        status
     }
 
     #[test]
