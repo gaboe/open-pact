@@ -117,8 +117,12 @@ impl FakeGateway {
                         .collect();
                     let reply = format!(
                         "HTTP/1.1 {} X\r\ncontent-type: application/json\r\n{extra}content-length: {}\r\nconnection: close\r\n\r\n{body}",
-                        if status == 598 { 200 } else { status },
-                        if status == 598 { 100 } else { body.len() }
+                        match status {
+                            598 => 200,
+                            599 => 403,
+                            other => other,
+                        },
+                        if status >= 598 { 100 } else { body.len() }
                     );
                     let _ = stream.write_all(reply.as_bytes()).await;
                 });

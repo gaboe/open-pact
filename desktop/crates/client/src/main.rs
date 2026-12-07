@@ -524,16 +524,28 @@ fn removed_title(removed: &Removed, w: &Words) -> &'static str {
     }
 }
 
-/// How the owner types the client program: its full path, in quotes when it holds a space, and
-/// with `&` in front on Windows, where PowerShell runs a quoted path only that way.
+/// The client program that the uninstall really ran: the installed copy when it is there, else the
+/// bundled one, which the app runs from its own folder.
+fn uninstall_program(installed: &Path, bundled: &Path) -> PathBuf {
+    if installed.is_file() {
+        installed.to_path_buf()
+    } else {
+        bundled.to_path_buf()
+    }
+}
+
+/// How the owner types the client program: its full path, in single quotes when it holds a
+/// character that a shell reads, and with `&` in front on Windows, where PowerShell runs a quoted
+/// path only that way. Single quotes keep `$` and `&` as they are.
 fn client_command_text(cli: &Path) -> String {
     let path = cli.display().to_string();
-    if !path.contains(char::is_whitespace) {
+    let plain = |c: char| c.is_alphanumeric() || "/\\:._-~+@%".contains(c);
+    if path.chars().all(plain) {
         path
     } else if cfg!(windows) {
-        format!("& \"{path}\"")
+        format!("& '{}'", path.replace('\'', "''"))
     } else {
-        format!("\"{path}\"")
+        format!("'{}'", path.replace('\'', "'\\''"))
     }
 }
 
@@ -541,6 +553,7 @@ async fn remove_everything(
     session: &Session,
     plan: &UninstallPlan,
     app_notes: &[RemovalNote],
+    program: &Path,
 ) -> Result<Outcome, String> {
     let finished = session
         .uninstall(plan)
@@ -557,7 +570,7 @@ async fn remove_everything(
         .notes
         .extend(finished.kept.iter().cloned().map(RemovalNote::Kept));
     // The owner may have no terminal command: the next steps name the program the app runs.
-    let client = client_command_text(session.cli());
+    let client = client_command_text(program);
     // A step that failed does not stop the run. The screen says why, and what to do next, in the
     // words of the client library, below the title that says that open-pact is only partly removed.
     removed.notes.extend(library_notes(
@@ -1526,7 +1539,8 @@ impl AppView {
                 engine.call("Remove open-pact", Outcome::summary, async move {
                     let session = session_of(&installed)?;
                     let (plan, notes) = (&view.0, &view.1);
-                    match remove_everything(&session, plan, notes).await {
+                    let program = uninstall_program(&installed, &bundled);
+                    match remove_everything(&session, plan, notes, &program).await {
                         Ok(outcome) => Ok(outcome),
                         // Show what is left, not the list that was approved before this run.
                         // When no new list can be made, no run button stays on the screen.
@@ -4691,7 +4705,7 @@ mod tests {
         Enrolment, IncomingStep, LinkDecision, LinkNotice, MissingTool, Notice, Outcome, Reason,
         Removed, Screen, Unreadable, after_failed_removal, client_command_text, failed_join,
         incoming_step, join_failure, link_decision, link_waits, remove_everything, removed_title,
-        screen_without_tool, waiting_for_job_note,
+        screen_without_tool, uninstall_program, waiting_for_job_note,
     };
     #[cfg(feature = "snapshot")]
     use crate::{rules_view, status_view};
@@ -6926,7 +6940,12 @@ mod tests {
             device: "pseudonym:7bfd0e4453f4".into(),
         });
 
-        let removed = match block_on(remove_everything(&session, &plan, &[])) {
+        let removed = match block_on(remove_everything(
+            &session,
+            &plan,
+            &[],
+            std::path::Path::new("/fictional/open-pact-client"),
+        )) {
             Ok(Outcome::Uninstalled(removed)) => removed,
             Ok(other) => panic!("the removal ran, but the outcome is {}", other.summary(&EN)),
             Err(error) => panic!("the removal ran, but it failed: {error}"),
@@ -6967,9 +6986,24 @@ mod tests {
         );
         let spaced = client_command_text(std::path::Path::new("/Program Files/open-pact-client"));
         assert!(
-            spaced.contains("\"/Program Files/open-pact-client\""),
+            spaced.contains("'/Program Files/open-pact-client'"),
             "{spaced}"
         );
+        // `$` and `&` stay literal inside single quotes, and a quote inside is doubled or closed.
+        let odd = client_command_text(std::path::Path::new("/Users/A&B$x/open-pact-client"));
+        assert!(odd.contains("'/Users/A&B$x/open-pact-client'"), "{odd}");
+    }
+
+    #[test]
+    fn the_uninstall_names_the_bundled_client_when_no_installed_copy_exists() {
+        let dir = std::env::temp_dir().join(format!("open-pact-app-prog-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let installed = dir.join("open-pact-client");
+        let bundled = dir.join("Open Pact.app/Contents/MacOS/open-pact-client");
+        assert_eq!(uninstall_program(&installed, &bundled), bundled);
+        std::fs::write(&installed, "x").unwrap();
+        assert_eq!(uninstall_program(&installed, &bundled), installed);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[cfg(unix)]
@@ -6997,7 +7031,12 @@ mod tests {
         let plan = session.uninstall_plan().unwrap();
         // A file in a folder that cannot be written is a step that fails.
         std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o555)).unwrap();
-        let outcome = block_on(remove_everything(&session, &plan, &[]));
+        // No installed copy: the app ran the bundled one, and the next step names that path.
+        let program = uninstall_program(
+            std::path::Path::new("/fictional/installed/open-pact-client"),
+            std::path::Path::new("/fictional/Open Pact.app/Contents/MacOS/open-pact-client"),
+        );
+        let outcome = block_on(remove_everything(&session, &plan, &[], &program));
         std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
         let removed = match outcome {
             Ok(Outcome::Uninstalled(removed)) => removed,
@@ -7009,15 +7048,15 @@ mod tests {
         assert!(removed.failed, "the screen keeps the retry button");
         let notes: Vec<String> = removed.notes.iter().map(|note| note.text(&EN)).collect();
         assert!(
-            notes
-                .iter()
-                .any(|note| note.contains("/fictional/open-pact-client uninstall")),
+            notes.iter().any(|note| note
+                .contains("'/fictional/Open Pact.app/Contents/MacOS/open-pact-client' uninstall")),
             "{notes:?}"
         );
         assert!(
             notes
                 .iter()
-                .all(|note| !note.contains("`open-pact-client uninstall`")),
+                .all(|note| !note.contains("`open-pact-client uninstall`")
+                    && !note.contains("/fictional/open-pact-client")),
             "{notes:?}"
         );
     }

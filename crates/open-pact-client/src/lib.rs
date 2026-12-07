@@ -4590,7 +4590,13 @@ async fn join(
         Err(error) => return Err(error.into()),
     };
     let status = resp.status();
-    let text = resp.text().await?;
+    // A refusal whose body breaks off is still a refusal: the body counts as empty, and the keys
+    // line still comes. Only a success needs the whole body.
+    let text = match resp.text().await {
+        Ok(text) => text,
+        Err(_) if !status.is_success() => String::new(),
+        Err(error) => return Err(error.into()),
+    };
     let parsed = serde_json::from_str::<Value>(&text);
     if !status.is_success() {
         // A gateway in front of the server can refuse with text or HTML: the keys line still comes.
@@ -16297,11 +16303,14 @@ grace = "1d"
 
     /// A join with a software key that the gateway refuses with `body`. Gives the home folder.
     async fn refused_join(body: Value) -> tempfile::TempDir {
-        refused_join_with(body.to_string()).await.0
+        refused_join_with(403, body.to_string()).await.0
     }
 
     /// As `refused_join`, with the raw body of the refusal, and the JSON lines the join wrote.
-    async fn refused_join_with(body: String) -> (tempfile::TempDir, json_out::testing::Capture) {
+    async fn refused_join_with(
+        status: u16,
+        body: String,
+    ) -> (tempfile::TempDir, json_out::testing::Capture) {
         let witness = Witness::new();
         let toml = witnessed_manifest(&witness);
         let company = Company::new();
@@ -16321,7 +16330,7 @@ grace = "1d"
             "GET /v1/manifest" => (200, published.clone()),
             "GET /v1/log/key" => (200, format!("{log}\n")),
             "GET /v1/log/checkpoint" => (200, checkpoint.clone()),
-            "POST /v1/enroll" => (403, body.clone()),
+            "POST /v1/enroll" => (status, body.clone()),
             _ => not_found(),
         })
         .await;
@@ -16353,7 +16362,7 @@ grace = "1d"
 
     #[tokio::test]
     async fn a_refusal_without_json_still_says_that_the_keys_stay() {
-        let (dir, capture) = refused_join_with("Forbidden".into()).await;
+        let (dir, capture) = refused_join_with(403, "Forbidden".into()).await;
 
         assert!(dir.path().join("owner-dev.pem").exists());
         assert!(dir.path().join("device-dev.pem").exists());
@@ -16363,6 +16372,23 @@ grace = "1d"
             error.contains("Enrolment refused")
                 && error.contains("Forbidden")
                 && error.contains("Nothing was registered")
+                && error.contains("the next join uses them"),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refusal_whose_body_breaks_off_still_says_that_the_keys_stay() {
+        // 599: the gateway sends 403 and a length of 100, then closes after 9 bytes.
+        let (dir, capture) = refused_join_with(599, "Forbidden".into()).await;
+
+        assert!(dir.path().join("owner-dev.pem").exists());
+        assert!(dir.path().join("device-dev.pem").exists());
+        let lines = capture.lines();
+        let error = lines.last().unwrap()["error"].as_str().unwrap().to_string();
+        assert!(
+            error.contains("Enrolment refused")
+                && error.contains("403")
                 && error.contains("the next join uses them"),
             "{error}"
         );
