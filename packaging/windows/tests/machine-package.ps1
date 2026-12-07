@@ -745,10 +745,12 @@ try {
     Expect-Exit (Invoke-Msiexec -Arguments @('/fa', $b2.Msi) -LogName 'step4-b2-repair') 0 'step 4: b2 repair'
     Expect-Installed $b2
 
-    # Step 5: downgrades fail and leave b2 in place.
-    foreach ($name in 'a1', 'rc') {
+    # Step 5: downgrades fail with 1603 and leave b2 in place. a1 has a lower ProductVersion, which
+    # MajorUpgrade refuses. rc and rc2 share the ProductVersion of b2, which the ReleaseOrder
+    # launch condition refuses.
+    foreach ($name in 'a1', 'rc', 'rc2') {
         $code = Invoke-Msiexec -Arguments @('/i', $packages[$name].Msi) -LogName "step5-$name-over-b2"
-        if ($code -eq 0) { throw "step 5: $name over b2 exits 0; a downgrade must fail." }
+        Expect-Exit $code 1603 "step 5: $name over b2"
         Expect-Installed $b2
     }
 

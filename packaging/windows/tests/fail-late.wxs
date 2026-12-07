@@ -5,7 +5,7 @@
   The SYSTEM job runs the client file this package installs, so the folder is one
   that no released client names. The job program has no console window: the app
   copies it beside its own copy of the client for the per-user job. Build it
-  with scripts/packaging/build-msi.ps1, which passes the six defines.
+  with scripts/packaging/build-msi.ps1, which passes the seven defines.
 -->
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
   <Package Name="open-pact client" Manufacturer="open-pact"
@@ -14,6 +14,18 @@
            InstallerVersion="500">
     <MajorUpgrade Schedule="afterInstallInitialize" AllowSameVersionUpgrades="yes"
                   DowngradeErrorMessage="A newer open-pact client is already installed." />
+    <Property Id="INSTALLEDRELEASEORDER">
+      <RegistrySearch Id="InstalledReleaseOrder" Root="HKLM" Key="SOFTWARE\open-pact\open-pact-client"
+                      Name="ReleaseOrder" Type="raw" Bitness="always64" />
+    </Property>
+    <Property Id="INSTALLEDPRODUCTVERSION">
+      <RegistrySearch Id="InstalledProductVersion" Root="HKLM" Key="SOFTWARE\open-pact\open-pact-client"
+                      Name="ProductVersion" Type="raw" Bitness="always64" />
+    </Property>
+    <!-- An rc and the stable release of one X.Y.Z share the ProductVersion, so MajorUpgrade cannot
+         order them. The package records its ReleaseOrder, and refuses to replace a higher one. -->
+    <Launch Condition='Installed OR REMOVE OR NOT INSTALLEDRELEASEORDER OR INSTALLEDPRODUCTVERSION &lt;&gt; "$(var.ProductVersion)" OR INSTALLEDRELEASEORDER &lt;= $(var.ReleaseOrder)'
+            Message="A newer build of this open-pact version is already installed." />
     <MediaTemplate EmbedCab="yes" />
     <Icon Id="OpenPact.ico" SourceFile="$(var.Icon)" />
     <Property Id="ARPPRODUCTICON" Value="OpenPact.ico" />
@@ -45,6 +57,10 @@
         <Component Id="InstallRecord" Guid="*" Bitness="always64">
           <RegistryValue Root="HKLM" Key="SOFTWARE\open-pact\open-pact-client" Name="InstallLocation"
                          Type="string" Value="[InstallFolder]" KeyPath="yes" />
+          <RegistryValue Root="HKLM" Key="SOFTWARE\open-pact\open-pact-client" Name="ProductVersion"
+                         Type="string" Value="$(var.ProductVersion)" />
+          <RegistryValue Root="HKLM" Key="SOFTWARE\open-pact\open-pact-client" Name="ReleaseOrder"
+                         Type="string" Value="$(var.ReleaseOrder)" />
         </Component>
       </Directory>
     </StandardDirectory>

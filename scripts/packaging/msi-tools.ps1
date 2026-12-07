@@ -68,7 +68,7 @@ function Get-UpgradeCode {
 }
 
 function Get-MsiVersionCodes {
-    # The ProductVersion and ProductCode that check-release-version.py derives for a release version.
+    # The ProductVersion, ProductCode and ReleaseOrder that check-release-version.py derives for a release version.
     param(
         [Parameter(Mandatory)][string]$Version,
         [Parameter(Mandatory)][string]$UpgradeCode,
@@ -77,5 +77,5 @@ function Get-MsiVersionCodes {
     $output = & python $Script --msi $Version $UpgradeCode
     if ($LASTEXITCODE -ne 0) { throw "check-release-version.py --msi $Version exits with $LASTEXITCODE." }
     $parts = ([string]$output).Trim() -split '\s+'
-    return [pscustomobject]@{ ProductVersion = $parts[0]; ProductCode = $parts[1] }
+    return [pscustomobject]@{ ProductVersion = $parts[0]; ProductCode = $parts[1]; ReleaseOrder = $parts[2] }
 }
