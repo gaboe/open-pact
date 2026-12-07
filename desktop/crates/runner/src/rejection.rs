@@ -2,7 +2,7 @@
 //! the gateway's text, written by the `Reason` Display of the core. What a manifest requires is
 //! never read out of that text: it comes from the manifest, through the core. No UI code lives here.
 
-use crate::manifest::{builtin, value_label};
+use crate::manifest::{Builtin, builtin, value_label};
 use crate::status_text::access_deadline;
 use crate::text::{Tone, humanize};
 use crate::words::{Words, translate};
@@ -139,7 +139,7 @@ fn split_grace<'a>(
 fn control_name(w: &Words, id: &str) -> String {
     builtin(id).map_or_else(
         || humanize(id),
-        |known| translate(w.check.names, known.name),
+        |known| translate(w.check.names, name_on(known, this_os())),
     )
 }
 
@@ -246,6 +246,15 @@ pub const fn this_os() -> Option<Os> {
         Some(Os::Linux)
     } else {
         None
+    }
+}
+
+/// The name of built-in `known` on `os`. On Windows the startup check asks for the BitLocker PIN,
+/// which is neither the account password nor the Windows Hello PIN.
+pub fn name_on(known: &Builtin, os: Option<Os>) -> &'static str {
+    match (known.id, os) {
+        ("preboot_auth", Some(Os::Windows)) => "BitLocker startup PIN",
+        _ => known.name,
     }
 }
 
@@ -660,5 +669,27 @@ mod tests {
             ),
             ReasonRow::raw("firewall = off, on required, access ends in 2h")
         );
+    }
+
+    #[test]
+    fn the_startup_check_is_named_for_bitlocker_only_on_windows() {
+        let known = builtin("preboot_auth").unwrap();
+        assert_eq!(name_on(known, Some(Os::Windows)), "BitLocker startup PIN");
+        assert_eq!(name_on(known, Some(Os::Macos)), "Pre-boot login");
+        assert_eq!(name_on(known, Some(Os::Linux)), "Pre-boot login");
+        assert_eq!(name_on(known, None), "Pre-boot login");
+        assert_eq!(
+            translate(
+                crate::words::CS.check.names,
+                name_on(known, Some(Os::Windows))
+            ),
+            "PIN BitLockeru při spuštění",
+        );
+    }
+
+    #[test]
+    fn other_checks_keep_their_name_on_windows() {
+        let known = builtin("firewall").unwrap();
+        assert_eq!(name_on(known, Some(Os::Windows)), known.name);
     }
 }

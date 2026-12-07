@@ -2736,9 +2736,10 @@ mod tests {
                 with_english += 1;
             }
         }
-        // The English words rewrite 17 fix hints in plain words, and taking one out of the table fails here.
+        // The English words rewrite 16 fix hints in plain words. The Windows startup hint keeps the
+        // client's English text, so it has no English entry; taking a rewrite out of the table fails here.
         assert!(
-            with_english >= 17,
+            with_english >= 16,
             "only {with_english} fix hints keep an English text"
         );
     }

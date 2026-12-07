@@ -757,6 +757,7 @@ pub const WORDS: Words = Words {
             ("Malware scan age", "Poslední úplná kontrola na viry"),
             ("Active threats", "Aktivní hrozby"),
             ("Pre-boot login", "Heslo při spuštění"),
+            ("BitLocker startup PIN", "PIN BitLockeru při spuštění"),
             ("Password policy", "Minimální délka hesla"),
             ("Password set", "Heslo"),
             ("Automatic login", "Automatické přihlášení"),
@@ -1558,8 +1559,8 @@ const LIBRARY: &[(&str, &str)] = &[
         "Nastavte heslo, které odemyká šifrovaný disk (LUKS) před spuštěním systému.",
     ),
     (
-        "Require a BitLocker startup PIN.",
-        "Požádejte IT o zapnutí PINu BitLockeru při spuštění.",
+        "This is not the Windows Hello PIN or the account password. It is the PIN BitLocker asks for before Windows starts. Set it as an administrator with manage-bde -protectors -add C: -TPMAndPIN.",
+        "Toto není PIN Windows Hello ani heslo k účtu. Jde o PIN, který BitLocker chce před startem Windows. Nastavíte ho jako správce příkazem manage-bde -protectors -add C: -TPMAndPIN.",
     ),
     (
         "Install security data updates in System Settings > General > Software Update > Automatic Updates.",

@@ -1,5 +1,6 @@
 //! Plain-words wording for the typed reports of the client library. No UI code lives here.
 
+use crate::manifest::builtin;
 use crate::rejection::{judge, this_os, time_left};
 pub use crate::text::control_label;
 use crate::text::{Headline, Tone, humanize, readable_local};
@@ -791,6 +792,13 @@ pub(crate) fn access_deadline(at: OffsetDateTime, span: &str) -> Option<OffsetDa
 
 /// The name of the control of a finding: the catalog name of the language, or the id made readable.
 fn finding_name(w: &Words, id: &str) -> String {
+    // A check that this computer names differently takes the name of the check table.
+    if let Some(known) = builtin(id) {
+        let name = crate::rejection::name_on(known, crate::rejection::this_os());
+        if name != known.name {
+            return translate(w.check.names, name);
+        }
+    }
     w.issue
         .control_names
         .iter()

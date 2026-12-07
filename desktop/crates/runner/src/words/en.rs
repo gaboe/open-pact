@@ -1473,10 +1473,6 @@ const LIBRARY: &[(&str, &str)] = &[
         "Install macOS updates: System Settings > General > Software Update. If this stays red, tell IT.",
     ),
     (
-        "Require a BitLocker startup PIN.",
-        "Ask IT to turn on a BitLocker PIN at startup.",
-    ),
-    (
         "Increase the Security and System event log sizes in Event Viewer. Keep enough history for the required number of days.",
         "Ask IT to keep more event log history.",
     ),

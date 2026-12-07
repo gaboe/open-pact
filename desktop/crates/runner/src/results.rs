@@ -249,7 +249,10 @@ pub fn order_controls(controls: &[ClaimControl]) -> Vec<&ClaimControl> {
 /// The plain name of a check. The manifest editor's catalog names a built-in check; any other id
 /// stays as the gateway wrote it.
 pub fn check_name(id: &str) -> String {
-    manifest::builtin(id).map_or_else(|| id.to_owned(), |known| known.name.to_owned())
+    manifest::builtin(id).map_or_else(
+        || id.to_owned(),
+        |known| crate::rejection::name_on(known, crate::rejection::this_os()).to_owned(),
+    )
 }
 
 /// Up to three plain names, then "+N" for the rest. A result with no failed check shows a dash.
