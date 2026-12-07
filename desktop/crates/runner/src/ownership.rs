@@ -387,6 +387,32 @@ pub fn elevated_system_schedule(machine: &Path, home: &Path, profile: &Path) -> 
         windows_arg(&home.to_string_lossy()),
         windows_arg(&profile.to_string_lossy()),
     );
+    elevated_machine_client(machine, &arguments)
+}
+
+/// `schedule off` in an elevated process, the mirror of `elevated_system_schedule`. It removes the
+/// SYSTEM job of this home only, through the same UAC prompt and the same wrapper.
+pub fn elevated_system_off(machine: &Path, home: &Path) -> Invocation {
+    let arguments = format!(
+        "--home {} schedule off",
+        windows_arg(&home.to_string_lossy())
+    );
+    elevated_machine_client(machine, &arguments)
+}
+
+/// The command of `elevated_system_off`, as the owner types it in an elevated PowerShell prompt.
+pub fn system_off_command_text(machine: &Path, home: &Path) -> String {
+    format!(
+        "& {} --home {} schedule off",
+        powershell_literal(&machine.to_string_lossy()),
+        powershell_literal(&home.to_string_lossy()),
+    )
+}
+
+/// Runs the machine client with `arguments` through the `runas` verb. The wrapper ends with the
+/// client's exit code. A cancelled prompt, a launch that fails and a child without an exit code all
+/// end it with a nonzero exit code.
+fn elevated_machine_client(machine: &Path, arguments: &str) -> Invocation {
     let line = format!(
         "$ErrorActionPreference = 'Stop'; \
          $info = New-Object System.Diagnostics.ProcessStartInfo; \
@@ -398,7 +424,7 @@ pub fn elevated_system_schedule(machine: &Path, home: &Path, profile: &Path) -> 
          if ($null -eq $run -or $null -eq $run.ExitCode) {{ [Console]::Error.WriteLine('The administrator process gave no exit code.'); exit 1 }}; \
          exit $run.ExitCode",
         exe = powershell_literal(&machine.to_string_lossy()),
-        arguments = powershell_literal(&arguments),
+        arguments = powershell_literal(arguments),
         cancelled = crate::update::CAUSE_UAC_CANCELLED_TASK,
     );
     shell_invocation(Platform::Windows, &line)
@@ -710,6 +736,34 @@ mod tests {
             r#""C:\Users\Fictional Name\\""#
         );
         assert_eq!(windows_arg(r#"a"b"#), r#""a\"b""#);
+    }
+
+    #[test]
+    fn the_removal_of_the_system_job_runs_schedule_off_for_this_home_only() {
+        let home = Path::new(r"C:\Users\O'Fictional Name\.config\open-pact");
+        let call = elevated_system_off(
+            Path::new(r"C:\Program Files\open-pact-client\open-pact-client.exe"),
+            home,
+        );
+        let line = call.args.last().unwrap();
+        assert!(line.contains(&powershell_literal(
+            r#"--home "C:\Users\O'Fictional Name\.config\open-pact" schedule off"#
+        )));
+        assert!(!line.contains("--system"));
+        assert!(line.contains("$info.Verb = 'runas'"));
+        assert!(line.contains("uac-cancelled-task"));
+    }
+
+    #[test]
+    fn the_command_for_it_quotes_a_path_with_a_space_and_an_apostrophe() {
+        let text = system_off_command_text(
+            Path::new(r"C:\Program Files\O'Fictional\open-pact-client.exe"),
+            Path::new(r"C:\Users\Fictional Name\.config\open-pact"),
+        );
+        assert_eq!(
+            text,
+            r"& 'C:\Program Files\O''Fictional\open-pact-client.exe' --home 'C:\Users\Fictional Name\.config\open-pact' schedule off"
+        );
     }
 
     #[test]

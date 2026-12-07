@@ -529,6 +529,23 @@ pub fn install_system_job(runner: &Runner, log: &OperationLog, home: &Path) -> R
     result
 }
 
+/// Removes the SYSTEM job of `home` through the UAC prompt, before the uninstall removes the rest.
+/// The machine client removes only the job of this home. A failure names the exact command for IT,
+/// so the owner can run it from an elevated PowerShell prompt.
+pub fn remove_system_job(runner: &Runner, home: &Path) -> Result<(), String> {
+    let machine = open_pact_client::machine::usable_machine_executable()
+        .map_err(|error| format!("{error:#}"))?;
+    let command = ownership::system_off_command_text(&machine, home);
+    let call = ownership::elevated_system_off(&machine, home);
+    runner
+        .with_timeout(Duration::from_secs(300))
+        .run(Path::new(&call.program), &call.args)
+        .map(|_| ())
+        .map_err(|error| {
+            format!("{error}. Run this exact command from an elevated PowerShell prompt: {command}")
+        })
+}
+
 /// The call that starts the machine client as administrator, or why it must not start. An elevated
 /// app starts nothing. Before the call exists, `checked_machine` runs the protection check on the
 /// client and its folders (Program Files, the folder, the file); a client that is missing, writable

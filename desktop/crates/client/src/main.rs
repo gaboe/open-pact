@@ -11,7 +11,7 @@ use gpui_component::{
 use gpui_kit_assets::IconName;
 use open_pact_client::{
     AcceptPreview, ApprovedSetup, ClaimReport, JoinChoices, JoinPreview, JoinStep, Session,
-    StepState, UninstallPlan, WAITING_FOR_JOB, status::Report,
+    StepState, UninstallFailure, UninstallPlan, UninstallStep, WAITING_FOR_JOB, status::Report,
 };
 use open_pact_core::{DeviceStatus, Manifest, Schedule};
 use runner::desktop::{CopyNote, Details, StripCopy, copy_text};
@@ -603,16 +603,40 @@ fn client_command_text(cli: &Path) -> String {
     }
 }
 
+/// Whether the approved list names a SYSTEM job of this install. Only then does the removal ask for
+/// administrator rights.
+fn elevated_removal_needed(plan: &UninstallPlan) -> bool {
+    plan.system_job.is_some()
+}
+
+/// The failed step of the elevated removal, when it did not finish. The error holds the exact
+/// command for IT, and the step is listed with the other failed steps.
+fn system_job_failure(result: Result<(), String>) -> Option<UninstallFailure> {
+    let error = result.err()?;
+    Some(UninstallFailure {
+        left: UninstallStep::StopJob {
+            job: "SYSTEM job".into(),
+            location: "SYSTEM job in Windows Task Scheduler".into(),
+            identity: None,
+        },
+        error,
+        key_of_another_home: false,
+    })
+}
+
 async fn remove_everything(
     session: &Session,
     plan: &UninstallPlan,
     app_notes: &[RemovalNote],
     program: &Path,
+    system: Option<UninstallFailure>,
 ) -> Result<Outcome, String> {
-    let finished = session
+    let mut finished = session
         .uninstall(plan)
         .await
         .map_err(|e| format!("{e:#}"))?;
+    // The SYSTEM job ran before this run. Its failure is listed with the other failed steps.
+    finished.failed.extend(system);
     // `finished` holds what the run really removed. What is left, and what stays, come from a new
     // read of the disk, never from the list before the run.
     let mut removed = Removed {
@@ -642,6 +666,9 @@ async fn remove_everything(
         Ok(left) => {
             removed.verified = true;
             removed.left = left.steps.iter().map(ToString::to_string).collect();
+            // The SYSTEM job is a note of the list, not a step: a new read that still finds it keeps
+            // the result from saying that open-pact is removed.
+            removed.left.extend(left.system_job.clone());
             // A TPM key that this account cannot delete stays: the screen never says that
             // open-pact is removed while it is there.
             removed.key_kept = left.key_note.is_some();
@@ -1646,7 +1673,16 @@ impl AppView {
                     let session = session_of(&installed)?;
                     let (plan, notes) = (&view.0, &view.1);
                     let program = uninstall_program(&installed, &bundled);
-                    match remove_everything(&session, plan, notes, &program).await {
+                    // The SYSTEM job needs the administrator prompt, so it goes first.
+                    let system = if elevated_removal_needed(plan) {
+                        let (run, home) = (runner.clone(), session.home().to_path_buf());
+                        system_job_failure(
+                            engine::blocking(move || engine::remove_system_job(&run, &home)).await,
+                        )
+                    } else {
+                        None
+                    };
+                    match remove_everything(&session, plan, notes, &program, system).await {
                         Ok(outcome) => Ok(outcome),
                         // Show what is left, not the list that was approved before this run.
                         // When no new list can be made, no run button stays on the screen.
@@ -7177,6 +7213,7 @@ mod tests {
             &plan,
             &[],
             std::path::Path::new("/fictional/open-pact-client"),
+            None,
         )) {
             Ok(Outcome::Uninstalled(removed)) => removed,
             Ok(other) => panic!("the removal ran, but the outcome is {}", other.summary(&EN)),
@@ -7268,7 +7305,7 @@ mod tests {
             std::path::Path::new("/fictional/installed/open-pact-client"),
             std::path::Path::new("/fictional/Open Pact.app/Contents/MacOS/open-pact-client"),
         );
-        let outcome = block_on(remove_everything(&session, &plan, &[], &program));
+        let outcome = block_on(remove_everything(&session, &plan, &[], &program, None));
         std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
         let removed = match outcome {
             Ok(Outcome::Uninstalled(removed)) => removed,
@@ -9318,5 +9355,31 @@ mod tests {
             .expect("a notice");
         assert!(text.contains(EN.issue.result_unknown), "{text}");
         assert!(text.contains("The gateway did not answer."), "{text}");
+    }
+
+    #[test]
+    fn only_a_system_job_of_this_install_asks_for_administrator_rights() {
+        use super::{UninstallPlan, elevated_removal_needed};
+        let mut plan = UninstallPlan::default();
+        assert!(!elevated_removal_needed(&plan));
+        plan.system_job = Some(
+            "A SYSTEM job (org.open-pact.report.0123456789abcdef) runs for this device. It stays."
+                .into(),
+        );
+        assert!(elevated_removal_needed(&plan));
+    }
+
+    #[test]
+    fn a_cancelled_administrator_removal_is_one_failed_step_with_the_command() {
+        use super::{UninstallStep, system_job_failure};
+        let command = "& 'C:\\Program Files\\open-pact-client\\open-pact-client.exe' --home 'C:\\Users\\Fictional\\.config\\open-pact' schedule off";
+        let error = format!(
+            "uac-cancelled-task. Run this exact command from an elevated PowerShell prompt: {command}"
+        );
+        let failure = system_job_failure(Err(error.clone())).expect("one failed step");
+        assert_eq!(failure.error, error);
+        assert!(failure.error.contains(command));
+        assert!(matches!(failure.left, UninstallStep::StopJob { .. }));
+        assert!(system_job_failure(Ok(())).is_none());
     }
 }
