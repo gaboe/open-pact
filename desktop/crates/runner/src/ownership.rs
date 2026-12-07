@@ -588,8 +588,9 @@ pub fn msi_removal_script(
         ),
     ];
     if system_job {
+        // A client that cannot start throws, so the call sits in a try that reaches Stop-WithFailure.
         lines.push(format!(
-            "& {} --home {} schedule off",
+            "try {{ & {} --home {} schedule off --system }} catch {{ Stop-WithFailure 'schedule off' 1 }}",
             powershell_literal(&machine.to_string_lossy()),
             powershell_literal(&home.to_string_lossy()),
         ));
@@ -601,7 +602,7 @@ pub fn msi_removal_script(
         "Wait-Process -Id {pid} -Timeout 120 -ErrorAction SilentlyContinue"
     ));
     lines.push(format!(
-        "$msi = Start-Process -FilePath (Join-Path ([Environment]::SystemDirectory) 'msiexec.exe') -ArgumentList '/x', {}, '/passive', '/norestart' -Wait -PassThru",
+        "try {{ $msi = Start-Process -FilePath (Join-Path ([Environment]::SystemDirectory) 'msiexec.exe') -ArgumentList '/x', {}, '/passive', '/norestart' -Wait -PassThru }} catch {{ Stop-WithFailure 'msiexec' 1 }}",
         powershell_literal(product_code),
     ));
     // 1641 and 3010 mean that the removal succeeded and Windows asks for a restart.
@@ -618,15 +619,18 @@ pub fn msi_removal_commands_text(
     system_job: bool,
     product_code: &str,
 ) -> String {
-    let mut commands = Vec::new();
-    if system_job {
-        commands.push(system_off_command_text(machine, home));
-    }
-    commands.push(format!(
+    let msi = format!(
         "msiexec.exe /x {} /passive /norestart",
         powershell_literal(product_code)
-    ));
-    commands.join("; ")
+    );
+    if !system_job {
+        return msi;
+    }
+    // The MSI goes only after the schedule off step succeeded: a failed step leaves the SYSTEM job registered.
+    format!(
+        "{}; if ($LASTEXITCODE -eq 0) {{ {msi} }}",
+        system_off_command_text(machine, home)
+    )
 }
 
 /// Starts the MSI removal `script` in an elevated PowerShell through the `runas` verb, which shows the
@@ -1357,7 +1361,9 @@ mod tests {
         let home = Path::new(r"C:\Users\O'Fictional Name\.config\open-pact");
         let code = "{E1B7C572-13D3-4628-AFF3-453C870603F6}";
         let with_job = msi_removal_script(machine, home, true, 4242, code);
-        let off = with_job.find("schedule off\n").expect("schedule off call");
+        let off = with_job
+            .find("schedule off --system }")
+            .expect("schedule off call");
         let wait = with_job
             .find("Wait-Process -Id 4242")
             .expect("wait for the app");
@@ -1369,7 +1375,7 @@ mod tests {
         assert!(with_job.contains(&format!("'/x', {}", powershell_literal(code))));
         assert!(with_job.contains("'/passive', '/norestart'"));
         let without = msi_removal_script(machine, home, false, 4242, code);
-        assert!(!without.contains("schedule off\n"), "{without}");
+        assert!(!without.contains("schedule off"), "{without}");
         assert!(without.contains("Wait-Process -Id 4242"));
     }
 
@@ -1409,10 +1415,42 @@ mod tests {
         let home = Path::new(r"C:\Users\Fictional\.config\open-pact");
         let code = "{E1B7C572-13D3-4628-AFF3-453C870603F6}";
         let text = msi_removal_commands_text(machine, home, true, code);
-        assert!(text.contains("schedule off"), "{text}");
+        assert!(text.contains("schedule off --system"), "{text}");
         assert!(text.ends_with(
-            "msiexec.exe /x '{E1B7C572-13D3-4628-AFF3-453C870603F6}' /passive /norestart"
+            "; if ($LASTEXITCODE -eq 0) { msiexec.exe /x '{E1B7C572-13D3-4628-AFF3-453C870603F6}' /passive /norestart }"
         ));
         assert!(!msi_removal_commands_text(machine, home, false, code).contains("schedule off"));
+    }
+
+    #[test]
+    fn the_commands_for_it_run_msiexec_only_when_the_schedule_step_succeeded() {
+        let machine = Path::new(r"C:Program Filesopen-pact-clientopen-pact-client.exe");
+        let home = Path::new(r"C:UsersFictional.configopen-pact");
+        let code = "{E1B7C572-13D3-4628-AFF3-453C870603F6}";
+        let text = msi_removal_commands_text(machine, home, true, code);
+        let off = text.find("schedule off --system").unwrap();
+        let gate = text.find("if ($LASTEXITCODE -eq 0) { msiexec.exe").unwrap();
+        assert!(off < gate, "{text}");
+        assert_eq!(text.matches("msiexec.exe").count(), 1);
+        assert!(!text.contains("\n"));
+    }
+
+    #[test]
+    fn the_msi_script_turns_a_thrown_step_into_the_failure_message() {
+        let machine = Path::new(r"C:Program Filesopen-pact-clientopen-pact-client.exe");
+        let home = Path::new(r"C:UsersFictional.configopen-pact");
+        let script = msi_removal_script(machine, home, true, 4242, "{CODE}");
+        assert!(
+            script.contains("schedule off --system } catch { Stop-WithFailure 'schedule off' 1 }"),
+            "{script}"
+        );
+        assert!(script.contains("try { & '"), "{script}");
+        assert!(script.contains(
+            "try { $msi = Start-Process -FilePath (Join-Path ([Environment]::SystemDirectory) 'msiexec.exe')"
+        ), "{script}");
+        assert!(
+            script.contains("-Wait -PassThru } catch { Stop-WithFailure 'msiexec' 1 }"),
+            "{script}"
+        );
     }
 }
