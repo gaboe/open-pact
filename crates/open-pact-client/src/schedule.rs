@@ -10421,6 +10421,7 @@ Write-Output 'refused'
     }
 
     /// A temp folder with `open-pact.app` whose Info.plist says `info`, and the program inside it.
+    #[cfg(target_os = "macos")]
     fn app_program(info: &str) -> (tempfile::TempDir, PathBuf) {
         let dir = tempfile::tempdir().unwrap();
         let app = dir.path().join("open-pact.app").join("Contents");
@@ -10457,14 +10458,14 @@ Write-Output 'refused'
         let mut dict = plist::Dictionary::new();
         dict.insert(
             "CFBundleIdentifier".into(),
-            "org.open-pact.open-pact".into(),
+            "org.example.fictional-app".into(),
         );
         plist::to_file_binary(&info, &dict).unwrap();
         let plist = Job::new(&program, Path::new("/home/example/pact"))
             .unwrap()
             .plist();
         assert!(plist.contains(
-            "<key>AssociatedBundleIdentifiers</key><array><string>org.open-pact.open-pact</string></array>"
+            "<key>AssociatedBundleIdentifiers</key><array><string>org.example.fictional-app</string></array>"
         ));
     }
 
