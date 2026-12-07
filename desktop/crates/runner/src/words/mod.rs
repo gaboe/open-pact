@@ -796,6 +796,10 @@ pub struct EngineWords {
     /// The arguments are the company and whether its key matches the invitation.
     pub preview: fn(&str, bool) -> String,
     pub needs_admin: &'static str,
+    /// The MSI program is removed by the elevated script; the app quits after it starts.
+    pub removing_program: &'static str,
+    /// A line of the result: the MSI program stays, and the next step removes it.
+    pub program_left: &'static str,
     pub restarted: &'static str,
     pub denied: fn(&str) -> String,
     /// The argument is the error of a check that ran after a write.
@@ -1275,6 +1279,8 @@ pub(crate) mod wording_checks {
             EN.engine.not_installed,
             EN.engine.accepted,
             EN.engine.needs_admin,
+            EN.engine.removing_program,
+            EN.engine.program_left,
             EN.engine.restarted,
             EN.engine.manifest_changed,
         ];
@@ -1555,6 +1561,8 @@ pub(crate) mod wording_checks {
             (EN.engine.not_installed, CS.engine.not_installed),
             (EN.engine.accepted, CS.engine.accepted),
             (EN.engine.needs_admin, CS.engine.needs_admin),
+            (EN.engine.removing_program, CS.engine.removing_program),
+            (EN.engine.program_left, CS.engine.program_left),
             (EN.engine.restarted, CS.engine.restarted),
             (EN.engine.manifest_changed, CS.engine.manifest_changed),
             (EN.sent.link, CS.sent.link),

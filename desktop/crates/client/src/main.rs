@@ -477,6 +477,8 @@ enum Outcome {
     NeedsElevation,
     /// The administrator copy of the app started.
     Restarted,
+    /// The MSI program goes after this app quits: the elevated script waits for the app to exit.
+    ProgramRemoving,
     Check(ClaimReport, Report),
     /// Check now on a device whose SYSTEM job measures and sends: the status, and how the wait for
     /// the job ended. No claim was made here.
@@ -609,6 +611,79 @@ fn elevated_removal_needed(plan: &UninstallPlan) -> bool {
     plan.system_job.is_some()
 }
 
+/// The install type of the running app, as the app decides it at start. The copy of the command
+/// line client in LOCALAPPDATA never decides it: an MSI install has its client in Program Files.
+fn running_install() -> update::WindowsInstall {
+    let exe = std::env::current_exe().unwrap_or_default();
+    update::windows_install_here(&exe.to_string_lossy())
+}
+
+/// How an uninstall reaches the parts that need administrator rights. An MSI install removes its
+/// program and its SYSTEM job in one elevated script. Any other install removes only the SYSTEM job,
+/// through the prompt of that job.
+#[derive(Debug, PartialEq, Eq)]
+enum UninstallRoute {
+    /// The per-user steps only: no administrator step.
+    PerUser,
+    /// The SYSTEM job first, through its own prompt.
+    SystemJob,
+    /// The MSI install: the per-user steps, then one elevated script for the rest.
+    MsiScript,
+}
+
+fn uninstall_route(install: update::WindowsInstall, plan: &UninstallPlan) -> UninstallRoute {
+    if install == update::WindowsInstall::Msi {
+        UninstallRoute::MsiScript
+    } else if elevated_removal_needed(plan) {
+        UninstallRoute::SystemJob
+    } else {
+        UninstallRoute::PerUser
+    }
+}
+
+/// The removal of an MSI install. The per-user steps run first, without administrator rights, and a
+/// failed step keeps the program. Otherwise one elevated script removes the SYSTEM job and the
+/// program, and the app quits once the script has started.
+async fn remove_through_msi(
+    runner: &Runner,
+    session: &Session,
+    plan: &UninstallPlan,
+    notes: &[RemovalNote],
+    program: &Path,
+    program_left: &str,
+) -> Result<Outcome, String> {
+    let outcome = remove_everything(session, plan, notes, program, None).await?;
+    let Outcome::Uninstalled(removed) = outcome else {
+        return Ok(outcome);
+    };
+    if removed.failed {
+        return Ok(Outcome::Uninstalled(removed));
+    }
+    let started = match ownership::msi_product_code() {
+        Some(code) => {
+            let (run, home) = (runner.clone(), session.home().to_path_buf());
+            let system = plan.system_job.is_some();
+            engine::blocking(move || engine::remove_msi_program(&run, &home, system, &code)).await
+        }
+        None => Err(
+            "The Windows Installer product of open-pact is not in the registry. Remove open-pact in Windows Settings, or ask IT.".to_owned(),
+        ),
+    };
+    Ok(match started {
+        Ok(()) => Outcome::ProgramRemoving,
+        Err(error) => Outcome::Uninstalled(program_not_removed(removed, error, program_left)),
+    })
+}
+
+/// The MSI removal that did not start: the program stays, so the list names it, and the error names
+/// the exact commands for IT.
+fn program_not_removed(mut removed: Removed, error: String, program_left: &str) -> Removed {
+    removed.failed = true;
+    removed.left.push(program_left.to_owned());
+    removed.notes.extend(library_notes(vec![error]));
+    removed
+}
+
 /// The failed step of the elevated removal, when it did not finish. The error holds the exact
 /// command for IT, and the step is listed with the other failed steps.
 fn system_job_failure(result: Result<(), String>) -> Option<UninstallFailure> {
@@ -729,6 +804,7 @@ impl Outcome {
             | Self::Joined(status, _, _) => verdict_text(w, status.verdict),
             Self::NeedsElevation => e.needs_admin.into(),
             Self::Restarted => e.restarted.into(),
+            Self::ProgramRemoving => e.removing_program.into(),
             Self::Check(check, _) if check.accepted => e.accepted.into(),
             Self::Check(check, _) => (e.denied)(&check.reasons.join("; ")),
             Self::SystemCheck(_, end) if end.finished => (w.status.system_job_works)(
@@ -1351,6 +1427,8 @@ impl AppView {
     ) -> Reply<Outcome> {
         let words = self.lang.words();
         let on_job = job_handles(&operation, self.check_route());
+        // The words of the MSI removal line, read here because the operation runs on another thread.
+        let program_left = words.engine.program_left;
         let engine = self.engine.with_words(words);
         let progress: Progress = Arc::new(move |step| {
             *open_step.lock().unwrap_or_else(|e| e.into_inner()) = Some(step);
@@ -1682,34 +1760,56 @@ impl AppView {
                     let session = session_of(&installed)?;
                     let (plan, notes) = (&view.0, &view.1);
                     let program = uninstall_program(&installed, &bundled);
-                    // The SYSTEM job needs the administrator prompt, so it goes first. The elevated step
-                    // removes the job of this home, so the list is checked before the prompt.
-                    let system = if elevated_removal_needed(plan) {
-                        if let Err(error) = session.check_uninstall_plan(plan) {
-                            return Ok(after_failed_removal(
-                                format!("{error:#}"),
-                                session.uninstall_plan().map_err(|e| format!("{e:#}")),
-                                app_notes(&runner),
-                            ));
+                    // The SYSTEM job is removed by a prompt of its own, or by the MSI script. Either way the
+                    // list is checked before the prompt.
+                    if elevated_removal_needed(plan)
+                        && let Err(error) = session.check_uninstall_plan(plan)
+                    {
+                        return Ok(after_failed_removal(
+                            format!("{error:#}"),
+                            session.uninstall_plan().map_err(|e| format!("{e:#}")),
+                            app_notes(&runner),
+                        ));
+                    }
+                    let run = match uninstall_route(running_install(), plan) {
+                        UninstallRoute::MsiScript => {
+                            remove_through_msi(
+                                &runner,
+                                &session,
+                                plan,
+                                notes,
+                                &program,
+                                program_left,
+                            )
+                            .await
                         }
-                        let (run, home) = (runner.clone(), session.home().to_path_buf());
-                        match engine::blocking(move || engine::remove_system_job(&run, &home)).await
-                        {
-                            // The task changed while the prompt waited. Nothing was removed, so the
-                            // run stops here and keeps the user task.
-                            Err(error) if error == engine::SYSTEM_JOB_CHANGED => {
-                                return Ok(after_failed_removal(
-                                    error,
-                                    session.uninstall_plan().map_err(|e| format!("{e:#}")),
-                                    app_notes(&runner),
-                                ));
-                            }
-                            result => system_job_failure(result),
+                        route => {
+                            // The SYSTEM job needs the administrator prompt, so it goes first.
+                            let system = if route == UninstallRoute::SystemJob {
+                                let (run, home) = (runner.clone(), session.home().to_path_buf());
+                                match engine::blocking(move || {
+                                    engine::remove_system_job(&run, &home)
+                                })
+                                .await
+                                {
+                                    // The task changed while the prompt waited. Nothing was removed,
+                                    // so the run stops here and keeps the user task.
+                                    Err(error) if error == engine::SYSTEM_JOB_CHANGED => {
+                                        return Ok(after_failed_removal(
+                                            error,
+                                            session.uninstall_plan().map_err(|e| format!("{e:#}")),
+                                            app_notes(&runner),
+                                        ));
+                                    }
+                                    result => system_job_failure(result),
+                                }
+                            } else {
+                                None
+                            };
+                            remove_everything(&session, plan, notes, &program, system).await
                         }
-                    } else {
-                        None
                     };
-                    match remove_everything(&session, plan, notes, &program, system).await {
+                    match run {
                         Ok(outcome) => Ok(outcome),
                         // Show what is left, not the list that was approved before this run.
                         // When no new list can be made, no run button stays on the screen.
@@ -2066,6 +2166,8 @@ impl AppView {
             Ok(Outcome::NeedsElevation) => self.screen = Screen::NeedsAdmin,
             // The administrator copy runs now: this instance has nothing left to do.
             Ok(Outcome::Restarted) => cx.quit(),
+            // The elevated script waits for this app to exit before it removes the program.
+            Ok(Outcome::ProgramRemoving) => cx.quit(),
             Ok(Outcome::Check(check, status)) => {
                 // A denied claim is a result, not a failure: show which checks failed.
                 if !check.accepted {
@@ -2151,11 +2253,11 @@ impl AppView {
                 self.others = others;
             }
             Ok(Outcome::UninstallPreview(plan, notes)) => {
-                self.removable = plan.has_work();
+                self.removable = plan.has_work() || self.msi;
                 self.screen = Screen::Uninstall(Arc::new((plan, notes)));
             }
             Ok(Outcome::UninstallFailed(error, plan, notes)) => {
-                self.removable = plan.has_work();
+                self.removable = plan.has_work() || self.msi;
                 self.screen = Screen::Uninstall(Arc::new((plan, notes)));
                 self.error = Some(Notice::Text(error));
             }
@@ -2469,7 +2571,7 @@ impl AppView {
 
     /// The device status that the app found when it opened, with the other copies of the tool.
     fn adopt(&mut self, opened: Opened) {
-        self.removable = opened.removable;
+        self.removable = opened.removable || self.msi;
         self.others = opened.others;
         self.active = opened.active;
         self.error = opened.warning.map(Notice::Text);
@@ -3094,7 +3196,13 @@ impl AppView {
                     .chain(app_notes.iter().cloned())
                     .map(|note| note.text(w))
                     .collect();
-                let nothing = !plan.has_work();
+                // An MSI install always has its program left until the run removes it, so the run stays.
+                let msi = self.msi;
+                let mut steps = steps;
+                if msi {
+                    steps.push(w.engine.program_left.to_owned());
+                }
+                let nothing = !plan.has_work() && !msi;
                 let view = view.clone();
                 column()
                     .gap(px(14.))
@@ -9426,5 +9534,68 @@ mod tests {
         assert!(failure.error.contains(command));
         assert!(matches!(failure.left, UninstallStep::StopJob { .. }));
         assert!(system_job_failure(Ok(())).is_none());
+    }
+
+    /// The running app decides the install: its own program folder, not the client copy that the
+    /// app keeps in LOCALAPPDATA, which a ZIP install has too.
+    #[test]
+    fn the_running_app_decides_the_install_not_the_helper_copy() {
+        use crate::update::{WindowsInstall, windows_install};
+        let msi = [r"C:\Program Files\open-pact-client".to_owned()];
+        assert_eq!(
+            windows_install(r"C:\Program Files\open-pact-client\open-pact.exe", &msi),
+            WindowsInstall::Msi
+        );
+        assert_eq!(
+            windows_install(
+                r"C:\Users\Fictional\AppData\Local\open-pact\open-pact-client.exe",
+                &msi
+            ),
+            WindowsInstall::Zip
+        );
+    }
+
+    #[test]
+    fn an_msi_install_removes_its_program_in_one_elevated_script() {
+        use super::{UninstallPlan, UninstallRoute, uninstall_route};
+        use crate::update::WindowsInstall;
+        let mut plan = UninstallPlan::default();
+        assert_eq!(
+            uninstall_route(WindowsInstall::Msi, &plan),
+            UninstallRoute::MsiScript
+        );
+        assert_eq!(
+            uninstall_route(WindowsInstall::Zip, &plan),
+            UninstallRoute::PerUser
+        );
+        plan.system_job = Some(
+            "A SYSTEM job (org.open-pact.report.0123456789abcdef) runs for this device. It stays."
+                .into(),
+        );
+        assert_eq!(
+            uninstall_route(WindowsInstall::Msi, &plan),
+            UninstallRoute::MsiScript
+        );
+        assert_eq!(
+            uninstall_route(WindowsInstall::Zip, &plan),
+            UninstallRoute::SystemJob
+        );
+        assert_eq!(
+            uninstall_route(WindowsInstall::Scoop, &plan),
+            UninstallRoute::SystemJob
+        );
+    }
+
+    #[test]
+    fn an_msi_removal_that_did_not_start_keeps_the_program_and_lists_it() {
+        use super::{Removed, program_not_removed};
+        let removed = program_not_removed(
+            Removed::default(),
+            "uac-cancelled-task. Run these exact commands from an elevated PowerShell prompt: msiexec.exe /x '{E1B7C572-13D3-4628-AFF3-453C870603F6}' /passive /norestart".into(),
+            "Remove the program (MSI)",
+        );
+        assert!(removed.failed);
+        assert_eq!(removed.left, vec!["Remove the program (MSI)".to_owned()]);
+        assert_eq!(removed.notes.len(), 1);
     }
 }

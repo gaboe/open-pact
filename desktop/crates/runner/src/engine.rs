@@ -574,6 +574,33 @@ fn system_job_by_hand(cause: &str, command: Option<&str>) -> String {
     }
 }
 
+/// Removes the MSI program of this computer through one UAC prompt. The elevated script runs `schedule
+/// off` for `home` when a SYSTEM job exists, waits for this app to exit, and then runs `msiexec /x`.
+/// The app does not wait for the script: it quits after the start. A cancelled prompt or a failed start
+/// names the exact commands for IT.
+pub fn remove_msi_program(
+    runner: &Runner,
+    home: &Path,
+    system_job: bool,
+    product_code: &str,
+) -> Result<(), String> {
+    let machine = open_pact_client::machine::usable_machine_executable()
+        .map_err(|error| format!("{error:#}"))?;
+    let script =
+        ownership::msi_removal_script(&machine, home, system_job, std::process::id(), product_code);
+    let commands = ownership::msi_removal_commands_text(&machine, home, system_job, product_code);
+    let call = ownership::elevated_msi_removal(&script);
+    runner
+        .with_timeout(Duration::from_secs(300))
+        .run(Path::new(&call.program), &call.args)
+        .map(|_| ())
+        .map_err(|error| {
+            format!(
+                "{error}. Run these exact commands from an elevated PowerShell prompt: {commands}"
+            )
+        })
+}
+
 /// The call that starts the machine client as administrator, or why it must not start. An elevated
 /// app starts nothing. Before the call exists, `checked_machine` runs the protection check on the
 /// client and its folders (Program Files, the folder, the file); a client that is missing, writable

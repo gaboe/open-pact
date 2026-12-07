@@ -851,6 +851,8 @@ pub const WORDS: Words = Words {
             )
         },
         needs_admin: "needs administrator rights; nothing was sent",
+        removing_program: "Removing the program…",
+        program_left: "Remove the program (MSI)",
         restarted: "the administrator copy of the app started",
         denied: |reasons: &str| format!("denied: {reasons}"),
         check_failed: |why: &str| format!("check failed: {why}"),

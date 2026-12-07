@@ -1033,6 +1033,8 @@ pub const WORDS: Words = Words {
             )
         },
         needs_admin: "potřebuje práva správce; nic nebylo odesláno",
+        removing_program: "Odinstalovávám program…",
+        program_left: "Odebrat program (MSI)",
         restarted: "spustila se kopie aplikace se správcovskými právy",
         denied: |reasons: &str| format!("zamítnuto: {reasons}"),
         check_failed: |why: &str| format!("kontrola selhala: {why}"),

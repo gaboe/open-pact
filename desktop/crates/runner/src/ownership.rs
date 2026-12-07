@@ -527,6 +527,117 @@ pub fn msi_client_present() -> bool {
 /// The program of the client that the MSI installs.
 const MSI_CLIENT_FILE: &str = "open-pact-client.exe";
 
+/// The GUID of a packed ProductCode, as Windows Installer writes it: the packing is its own inverse,
+/// so `packed_upgrade_code` unpacks too. Braces, dashes and upper case, as the registry names it.
+pub fn product_code_of_packed(packed: &str) -> Option<String> {
+    let digits = packed_upgrade_code(packed)?;
+    Some(format!(
+        "{{{}-{}-{}-{}-{}}}",
+        &digits[0..8],
+        &digits[8..12],
+        &digits[12..16],
+        &digits[16..20],
+        &digits[20..32]
+    ))
+}
+
+/// The ProductCode of the open-pact MSI product. Windows Installer names each installed product as a
+/// value under `UpgradeCodes\<packed UpgradeCode>`, packed like the code. `None` when no such product
+/// is installed, and off Windows.
+pub fn msi_product_code() -> Option<String> {
+    #[cfg(windows)]
+    {
+        use winreg::RegKey;
+        use winreg::enums::{HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_64KEY};
+        let packed = packed_upgrade_code(MSI_UPGRADE_CODE)?;
+        RegKey::predef(HKEY_LOCAL_MACHINE)
+            .open_subkey_with_flags(
+                format!(r"SOFTWARE\Classes\Installer\UpgradeCodes\{packed}"),
+                KEY_READ | KEY_WOW64_64KEY,
+            )
+            .ok()?
+            .enum_values()
+            .flatten()
+            .find_map(|(name, _)| product_code_of_packed(&name))
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+/// The PowerShell text that the elevated process runs to remove the MSI program. It runs `schedule
+/// off` for this home when a SYSTEM job exists, then waits until the app (`pid`) has exited, then runs
+/// `msiexec /x` for the product. A failed `schedule off` ends the script before the program goes, so a
+/// SYSTEM job never stays without its program.
+pub fn msi_removal_script(
+    machine: &Path,
+    home: &Path,
+    system_job: bool,
+    pid: u32,
+    product_code: &str,
+) -> String {
+    let mut lines = vec!["$ErrorActionPreference = 'Stop'".to_owned()];
+    if system_job {
+        lines.push(format!(
+            "& {} --home {} schedule off",
+            powershell_literal(&machine.to_string_lossy()),
+            powershell_literal(&home.to_string_lossy()),
+        ));
+        lines.push("if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }".to_owned());
+    }
+    lines.push(format!(
+        "Wait-Process -Id {pid} -Timeout 120 -ErrorAction SilentlyContinue"
+    ));
+    lines.push(format!(
+        "$msi = Start-Process -FilePath (Join-Path ([Environment]::SystemDirectory) 'msiexec.exe') -ArgumentList '/x', {}, '/passive', '/norestart' -Wait -PassThru",
+        powershell_literal(product_code),
+    ));
+    lines.push("exit $msi.ExitCode".to_owned());
+    lines.join("\n")
+}
+
+/// The commands that IT runs from an elevated PowerShell prompt when the MSI program stays: the steps
+/// of `msi_removal_script`, without the wait.
+pub fn msi_removal_commands_text(
+    machine: &Path,
+    home: &Path,
+    system_job: bool,
+    product_code: &str,
+) -> String {
+    let mut commands = Vec::new();
+    if system_job {
+        commands.push(system_off_command_text(machine, home));
+    }
+    commands.push(format!(
+        "msiexec.exe /x {} /passive /norestart",
+        powershell_literal(product_code)
+    ));
+    commands.join("; ")
+}
+
+/// Starts the MSI removal `script` in an elevated PowerShell through the `runas` verb, which shows the
+/// UAC prompt. The script travels as a base64 argument, so no quoting of its own reaches the command
+/// line. The wrapper does not wait: the app quits, and the script waits for the app. It ends with 0
+/// once the process started, and with 1 when the prompt was cancelled or the launch failed.
+pub fn elevated_msi_removal(script: &str) -> Invocation {
+    let line = format!(
+        "$ErrorActionPreference = 'Stop'; \
+         $info = New-Object System.Diagnostics.ProcessStartInfo; \
+         $info.FileName = Join-Path ([Environment]::SystemDirectory) 'WindowsPowerShell\\v1.0\\powershell.exe'; \
+         $info.Arguments = '-NoProfile -ExecutionPolicy Bypass -EncodedCommand ' + [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes({script})); \
+         $info.Verb = 'runas'; $info.UseShellExecute = $true; \
+         try {{ $run = [System.Diagnostics.Process]::Start($info); $null = $run.Handle }} \
+         catch {{ $e = $_.Exception; while ($e -and $e -isnot [System.ComponentModel.Win32Exception]) {{ $e = $e.InnerException }}; \
+         if ($e -and $e.NativeErrorCode -eq 1223) {{ [Console]::Error.WriteLine('{cancelled}'); exit 1 }}; \
+         [Console]::Error.WriteLine('The administrator process did not start: ' + $_.Exception.Message); exit 1 }}; \
+         exit 0",
+        script = powershell_literal(script),
+        cancelled = crate::update::CAUSE_UAC_CANCELLED_TASK,
+    );
+    shell_invocation(Platform::Windows, &line)
+}
+
 /// The folder that the MSI installs to, under Program Files.
 #[cfg(windows)]
 const MSI_FOLDER: &str = "open-pact-client";
@@ -1216,5 +1327,60 @@ mod tests {
                 OtherCopy::new(loose, Source::Other),
             ]
         );
+    }
+
+    #[test]
+    fn a_packed_product_code_unpacks_to_the_guid_of_the_registry() {
+        assert_eq!(
+            product_code_of_packed("275C7B1E3D318264FA3F54C37860306F").as_deref(),
+            Some("{E1B7C572-13D3-4628-AFF3-453C870603F6}")
+        );
+        assert_eq!(product_code_of_packed("not packed"), None);
+    }
+
+    #[test]
+    fn the_msi_script_runs_schedule_off_only_with_a_system_job_then_waits_then_msiexec() {
+        let machine = Path::new(r"C:\Program Files\open-pact-client\open-pact-client.exe");
+        let home = Path::new(r"C:\Users\O'Fictional Name\.config\open-pact");
+        let code = "{E1B7C572-13D3-4628-AFF3-453C870603F6}";
+        let with_job = msi_removal_script(machine, home, true, 4242, code);
+        let off = with_job.find("schedule off").expect("schedule off");
+        let wait = with_job
+            .find("Wait-Process -Id 4242")
+            .expect("wait for the app");
+        let msi = with_job.find("'msiexec.exe'").expect("msiexec");
+        assert!(off < wait && wait < msi, "{with_job}");
+        assert!(with_job.contains(&powershell_literal(
+            r"C:\Users\O'Fictional Name\.config\open-pact"
+        )));
+        assert!(with_job.contains(&format!("'/x', {}", powershell_literal(code))));
+        assert!(with_job.contains("'/passive', '/norestart'"));
+        let without = msi_removal_script(machine, home, false, 4242, code);
+        assert!(!without.contains("schedule off"), "{without}");
+        assert!(without.contains("Wait-Process -Id 4242"));
+    }
+
+    #[test]
+    fn the_msi_wrapper_passes_the_script_encoded_and_does_not_wait_for_it() {
+        let call = elevated_msi_removal("exit 0");
+        let line = call.args.last().unwrap();
+        assert!(line.contains("-EncodedCommand "));
+        assert!(line.contains("$info.Verb = 'runas'"));
+        assert!(line.contains("uac-cancelled-task"));
+        assert!(line.contains("1223"));
+        assert!(!line.contains("WaitForExit"));
+    }
+
+    #[test]
+    fn the_commands_for_it_name_the_schedule_step_only_with_a_system_job() {
+        let machine = Path::new(r"C:\Program Files\open-pact-client\open-pact-client.exe");
+        let home = Path::new(r"C:\Users\Fictional\.config\open-pact");
+        let code = "{E1B7C572-13D3-4628-AFF3-453C870603F6}";
+        let text = msi_removal_commands_text(machine, home, true, code);
+        assert!(text.contains("schedule off"), "{text}");
+        assert!(text.ends_with(
+            "msiexec.exe /x '{E1B7C572-13D3-4628-AFF3-453C870603F6}' /passive /norestart"
+        ));
+        assert!(!msi_removal_commands_text(machine, home, false, code).contains("schedule off"));
     }
 }
