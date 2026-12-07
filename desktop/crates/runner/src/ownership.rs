@@ -394,7 +394,7 @@ pub fn elevated_system_schedule(machine: &Path, home: &Path, profile: &Path) -> 
 /// SYSTEM job of this home only, through the same UAC prompt and the same wrapper.
 pub fn elevated_system_off(machine: &Path, home: &Path) -> Invocation {
     let arguments = format!(
-        "--home {} schedule off",
+        "--home {} schedule off --system",
         windows_arg(&home.to_string_lossy())
     );
     elevated_machine_client(machine, &arguments)
@@ -403,7 +403,7 @@ pub fn elevated_system_off(machine: &Path, home: &Path) -> Invocation {
 /// The command of `elevated_system_off`, as the owner types it in an elevated PowerShell prompt.
 pub fn system_off_command_text(machine: &Path, home: &Path) -> String {
     format!(
-        "& {} --home {} schedule off",
+        "& {} --home {} schedule off --system",
         powershell_literal(&machine.to_string_lossy()),
         powershell_literal(&home.to_string_lossy()),
     )
@@ -747,9 +747,8 @@ mod tests {
         );
         let line = call.args.last().unwrap();
         assert!(line.contains(&powershell_literal(
-            r#"--home "C:\Users\O'Fictional Name\.config\open-pact" schedule off"#
+            r#"--home "C:\Users\O'Fictional Name\.config\open-pact" schedule off --system"#
         )));
-        assert!(!line.contains("--system"));
         assert!(line.contains("$info.Verb = 'runas'"));
         assert!(line.contains("uac-cancelled-task"));
     }
@@ -762,7 +761,7 @@ mod tests {
         );
         assert_eq!(
             text,
-            r"& 'C:\Program Files\O''Fictional\open-pact-client.exe' --home 'C:\Users\Fictional Name\.config\open-pact' schedule off"
+            r"& 'C:\Program Files\O''Fictional\open-pact-client.exe' --home 'C:\Users\Fictional Name\.config\open-pact' schedule off --system"
         );
     }
 

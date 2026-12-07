@@ -210,6 +210,9 @@ enum ScheduleCommand {
         /// Show what would change and change nothing
         #[arg(long)]
         dry_run: bool,
+        /// Windows only: remove only the SYSTEM job of this home. Changes nothing when there is none
+        #[arg(long, hide = !cfg!(windows))]
+        system: bool,
     },
     /// Show whether the job is installed and what the signed manifest allows
     Status,
@@ -295,7 +298,9 @@ impl From<Command> for client::Command {
                         dry_run,
                         user_home,
                     },
-                    ScheduleCommand::Off { dry_run } => client::ScheduleCommand::Off { dry_run },
+                    ScheduleCommand::Off { dry_run, system } => {
+                        client::ScheduleCommand::Off { dry_run, system }
+                    }
                     ScheduleCommand::Status => client::ScheduleCommand::Status,
                     ScheduleCommand::Run { system, user_home } => {
                         client::ScheduleCommand::Run { system, user_home }
@@ -384,6 +389,16 @@ fn main() -> ExitCode {
         .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
 }
 
+/// The exit code of a failed command. `schedule off --system` with no SYSTEM job exits with 3, so
+/// the desktop app can tell that nothing was changed from any other failure.
+fn failure_code(error: &anyhow::Error) -> ExitCode {
+    if error.is::<client::SystemJobRefused>() {
+        ExitCode::from(3)
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
 async fn cli_main() -> ExitCode {
     let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
     let cli = match Cli::try_parse_from(&args) {
@@ -430,12 +445,12 @@ async fn cli_main() -> ExitCode {
         Err(error) if json => {
             let line = serde_json::json!({ "error": format!("{error:#}") });
             let _ = writeln!(std::io::stdout(), "{line}");
-            ExitCode::FAILURE
+            failure_code(&error)
         }
         Err(error) => {
             // A warning that cannot be written must not stop the command.
             let _ = writeln!(std::io::stderr(), "error: {error:#}");
-            ExitCode::FAILURE
+            failure_code(&error)
         }
     }
 }

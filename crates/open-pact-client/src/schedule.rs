@@ -61,6 +61,9 @@ pub enum Command {
     },
     Off {
         dry_run: bool,
+        /// Remove only the SYSTEM job of this home. When the home has no such job, the command
+        /// changes nothing and fails with `SystemJobRefused`.
+        system: bool,
     },
     Status,
     Run {
@@ -71,6 +74,13 @@ pub enum Command {
         address: String,
         name: Option<String>,
     },
+}
+
+/// Which OS job `schedule off` may remove: any job of this home, or only its SYSTEM job.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OffScope {
+    AnyJob,
+    SystemJob,
 }
 
 enum Operation {
@@ -3594,7 +3604,16 @@ pub(crate) async fn change_job(
     executable: &Path,
     user_home: Option<&Path>,
 ) -> Result<()> {
-    change_job_approved(home, wanted, dry_run, executable, user_home, None).await
+    change_job_approved(
+        home,
+        wanted,
+        dry_run,
+        executable,
+        user_home,
+        None,
+        OffScope::AnyJob,
+    )
+    .await
 }
 
 /// Refuses to remove a job that is registered differently than the list the owner approved says.
@@ -3624,6 +3643,7 @@ async fn change_job_approved(
     executable: &Path,
     user_home: Option<&Path>,
     approved: Option<&device_config::StoppedJob>,
+    scope: OffScope,
 ) -> Result<()> {
     let home_exists = home.0.try_exists()?;
     let requested_system = wanted == Wanted::On(RunAs::System);
@@ -3747,12 +3767,13 @@ async fn change_job_approved(
         Some(lock(&home)?)
     };
     let observed = observe(&home, desired.as_ref(), elevated, executable)?;
-    refuse_not_ours(
-        &home.0,
-        wanted,
-        &observed.system_task(&machine, &home.0, None),
-        explicit_profile.as_deref(),
-    )?;
+    let task_now = observed.system_task(&machine, &home.0, None);
+    refuse_not_ours(&home.0, wanted, &task_now, explicit_profile.as_deref())?;
+    // A scoped `schedule off` removes only the SYSTEM job of this home. The check runs under the
+    // home lock, so no other process can change the task between the check and the removal.
+    if scope == OffScope::SystemJob && !matches!(task_now, SystemTask::Ours { .. }) {
+        return Err(crate::SystemJobRefused.into());
+    }
     if !dry_run && let Some(approved) = approved {
         verify_approved_stop(&home, executable, approved)?;
     }
@@ -3859,8 +3880,13 @@ pub(crate) async fn turn_on(
 }
 
 /// `schedule off`: removes the job and remembers the owner's no.
-pub(crate) async fn turn_off(home: &Home, dry_run: bool, executable: &Path) -> Result<()> {
-    turn_off_checked(home, dry_run, executable, None).await
+pub(crate) async fn turn_off(
+    home: &Home,
+    dry_run: bool,
+    executable: &Path,
+    scope: OffScope,
+) -> Result<()> {
+    turn_off_checked(home, dry_run, executable, None, scope).await
 }
 
 /// `schedule off` for the job that a join approved to stop: it removes only a job that is
@@ -3870,7 +3896,7 @@ pub(crate) async fn turn_off_approved(
     executable: &Path,
     approved: &device_config::StoppedJob,
 ) -> Result<()> {
-    turn_off_checked(home, false, executable, Some(approved)).await
+    turn_off_checked(home, false, executable, Some(approved), OffScope::AnyJob).await
 }
 
 async fn turn_off_checked(
@@ -3878,8 +3904,18 @@ async fn turn_off_checked(
     dry_run: bool,
     executable: &Path,
     approved: Option<&device_config::StoppedJob>,
+    scope: OffScope,
 ) -> Result<()> {
-    change_job_approved(home, Wanted::Off, dry_run, executable, None, approved).await?;
+    change_job_approved(
+        home,
+        Wanted::Off,
+        dry_run,
+        executable,
+        None,
+        approved,
+        scope,
+    )
+    .await?;
     if !dry_run && home.0.is_dir() {
         let _claim_lock = claim::lock(home).await?;
         let mut config = DeviceConfig::load(home)?;
@@ -5177,7 +5213,19 @@ pub(crate) async fn run(home: &Home, command: Command, executable: &Path) -> Res
             };
             turn_on(home, run_as, dry_run, executable, user_home.as_deref()).await
         }
-        Command::Off { dry_run } => turn_off(home, dry_run, executable).await,
+        Command::Off { dry_run, system } => {
+            turn_off(
+                home,
+                dry_run,
+                executable,
+                if system {
+                    OffScope::SystemJob
+                } else {
+                    OffScope::AnyJob
+                },
+            )
+            .await
+        }
         Command::Status => status(home, executable).await,
         Command::Run { system, user_home } => {
             // The home lock of a user tick is held by the dispatch of `run`.
