@@ -1728,8 +1728,6 @@ const LIBRARY: &[(&str, &str)] = &[
         "Run uninstall again for a new list.",
         "Stiskněte Vytvořit nový seznam.",
     ),
-    ("Done: {}", "Hotovo: {}"),
-    ("Not done: {}", "Nehotovo: {}"),
     (
         "read who the home folder is",
         "zjištění, komu patří složka open-pact",
