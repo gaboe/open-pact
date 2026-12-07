@@ -30,6 +30,6 @@ $out = Join-Path (Resolve-Path -LiteralPath $OutDir).Path 'fixture-fail-late.msi
 $upgradeCode = Get-UpgradeCode -Wxs $wxs
 $codes = Get-MsiVersionCodes -Version $Version -UpgradeCode $upgradeCode -Script $versionScript
 
-& wix build -arch x64 -d "Exe=$Exe" -d "Job=$Job" -d "App=$App" -d "Icon=$icon" -d "ProductVersion=$($codes.ProductVersion)" -d "ProductCode=$($codes.ProductCode)" -o $out $wxs
+& wix build -arch x64 -ext WixToolset.Util.wixext/5.0.2 -d "Exe=$Exe" -d "Job=$Job" -d "App=$App" -d "Icon=$icon" -d "ProductVersion=$($codes.ProductVersion)" -d "ProductCode=$($codes.ProductCode)" -o $out $wxs
 if ($LASTEXITCODE -ne 0) { throw "wix build exits with $LASTEXITCODE." }
 Write-Host "Built $out for the failing install."

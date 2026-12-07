@@ -484,7 +484,7 @@ class WixSourceTest(unittest.TestCase):
         self.assertEqual(len(codes), 1)
         self.assertRegex(codes.pop(), r"^\{[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}\}$")
 
-    def test_the_release_source_has_the_client_the_job_program_and_the_app_and_no_custom_action(self):
+    def test_the_release_source_has_the_client_the_job_program_and_the_app(self):
         text = (self.WIX / "open-pact-client.wxs").read_text()
         self.assertEqual(text.count("<File "), 3)
         self.assertIn('Name="open-pact-client-job.exe"', text)
@@ -493,9 +493,23 @@ class WixSourceTest(unittest.TestCase):
         self.assertIn('Name="open-pact-client.exe"', text)
         self.assertIn('Name="open-pact.exe"', text)
         self.assertIn("ARPPRODUCTICON", text)
-        for forbidden in ("CustomAction", "Binary", "InstallExecuteSequence"):
-            self.assertNotIn(forbidden, text)
         self.assertIn('Name="PATH"', text)
+
+    def test_the_release_source_launches_the_app_unelevated_after_a_full_ui_install_only(self):
+        package = ET.parse(self.WIX / "open-pact-client.wxs").getroot()
+        action = next(a for a in package.iter(self.NS + "CustomAction") if a.get("Id") == "LaunchApp")
+        self.assertEqual(action.get("DllEntry"), "WixUnelevatedShellExec")
+        self.assertEqual(action.get("BinaryRef"), "Wix4UtilCA_X64")
+        self.assertEqual(action.get("Execute"), "immediate")
+        self.assertEqual(action.get("Return"), "ignore")
+        target = next(p for p in package.iter(self.NS + "Property") if p.get("Id") == "WixUnelevatedShellExecTarget")
+        self.assertEqual(target.get("Value"), "[#AppExe]")
+        scheduled = [c for c in package.iter(self.NS + "Custom") if c.get("Action") == "LaunchApp"]
+        self.assertEqual(len(scheduled), 1)
+        self.assertEqual(scheduled[0].get("After"), "InstallFinalize")
+        condition = scheduled[0].text
+        self.assertIn("UILevel = 5", condition)
+        self.assertIn("NOT Installed", condition)
 
     def test_the_release_source_registers_the_link_in_hklm_from_the_app_component(self):
         package = ET.parse(self.WIX / "open-pact-client.wxs").getroot()

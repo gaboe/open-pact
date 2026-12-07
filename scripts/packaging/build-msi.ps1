@@ -31,11 +31,16 @@ if ((($printed -split '\s+')[-1]) -ne $Version) { throw "$Exe prints '$printed',
 $upgradeCode = Get-UpgradeCode -Wxs $wxs
 $codes = Get-MsiVersionCodes -Version $Version -UpgradeCode $upgradeCode -Script $versionScript
 
-& wix build -arch x64 -d "Exe=$Exe" -d "Job=$Job" -d "App=$App" -d "Icon=$icon" -d "ProductVersion=$($codes.ProductVersion)" -d "ProductCode=$($codes.ProductCode)" -o $Out $wxs
+& wix build -arch x64 -ext WixToolset.Util.wixext/5.0.2 -d "Exe=$Exe" -d "Job=$Job" -d "App=$App" -d "Icon=$icon" -d "ProductVersion=$($codes.ProductVersion)" -d "ProductCode=$($codes.ProductCode)" -o $Out $wxs
 if ($LASTEXITCODE -ne 0) { throw "wix build exits with $LASTEXITCODE." }
 
 $database = Get-MsiDatabase -Path $Out
-foreach ($table in 'CustomAction', 'Binary', 'MsiPatchCertificate', 'LockPermissions', 'MsiLockPermissionsEx') {
+# The one custom action is the unelevated launch of the app; its binary comes from the Util extension.
+$actions = Get-MsiRows -Database $database -Table 'CustomAction' -Columns 'Action'
+if ($actions.Count -ne 1 -or ([string]$actions[0][0]) -cne 'LaunchApp') { throw "$Out has $($actions.Count) CustomAction rows, expected only LaunchApp." }
+$binaries = Get-MsiRows -Database $database -Table 'Binary' -Columns 'Name'
+if ($binaries.Count -ne 1 -or ([string]$binaries[0][0]) -cne 'Wix4UtilCA_X64') { throw "$Out has $($binaries.Count) Binary rows, expected only Wix4UtilCA_X64." }
+foreach ($table in 'MsiPatchCertificate', 'LockPermissions', 'MsiLockPermissionsEx') {
     $rows = Get-MsiRows -Database $database -Table $table -Columns '*'
     if ($rows.Count -ne 0) { throw "$Out has $($rows.Count) $table rows; the machine package has none." }
 }

@@ -49,12 +49,16 @@
       </Directory>
     </StandardDirectory>
     <StandardDirectory Id="ProgramMenuFolder" />
+    <!-- Starts the app as the user who ran a full-UI install. A failed launch never fails the install. -->
+    <Property Id="WixUnelevatedShellExecTarget" Value="[#AppExe]" />
+    <CustomAction Id="LaunchApp" DllEntry="WixUnelevatedShellExec" BinaryRef="Wix4UtilCA_X64" Execute="immediate" Return="ignore" />
     <!-- Test fixture only: fails the install after the file copy, to prove the rollback. -->
     <SetProperty Id="FailLateExe" Value="[SystemFolder]cmd.exe" Sequence="execute" Before="FailLate" />
     <CustomAction Id="FailLate" Property="FailLateExe" ExeCommand="/c exit 1"
                   Execute="deferred" Impersonate="no" Return="check" />
     <InstallExecuteSequence>
       <Custom Action="FailLate" After="InstallFiles" />
+      <Custom Action="LaunchApp" After="InstallFinalize">UILevel = 5 AND NOT Installed AND NOT REMOVE</Custom>
     </InstallExecuteSequence>
     <Feature Id="Main">
       <ComponentRef Id="Client" />

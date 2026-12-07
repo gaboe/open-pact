@@ -1,7 +1,9 @@
 #Requires -Version 7
-# Installs WiX Toolset 5.0.2 (MS-RL) as a dotnet tool. The package comes from
-# nuget.org and is checked against a pinned SHA-256 before it is installed. The
-# install reads only that one package, from a feed that holds nothing else.
+# Installs WiX Toolset 5.0.2 (MS-RL) as a dotnet tool, and its Util extension
+# (WixToolset.Util.wixext 5.0.2) for the unelevated launch of the app. Each
+# package comes from nuget.org and is checked against a pinned SHA-256 before it
+# is used. The tool install reads only its own package, from a feed that holds
+# nothing else.
 $ErrorActionPreference = 'Stop'
 
 $version = '5.0.2'
@@ -33,4 +35,15 @@ if ($LASTEXITCODE -ne 0) { throw "dotnet tool install wix exits with $LASTEXITCO
 
 $reported = (& wix --version) -join ' '
 if ($LASTEXITCODE -ne 0 -or -not $reported.StartsWith($version)) { throw "wix --version prints '$reported', expected $version." }
-Write-Host "Installed WiX $version."
+$utilSha256 = 'dda1cc1b4d3b2305b1246f167c6af6fcded5000be84b3bbff3dda4f442bf4740'
+$utilPackage = Join-Path $work 'WixToolset.Util.wixext.nupkg'
+Invoke-WebRequest -Uri "https://www.nuget.org/api/v2/package/WixToolset.Util.wixext/$version" -OutFile $utilPackage -UseBasicParsing
+$utilActual = (Get-FileHash -LiteralPath $utilPackage -Algorithm SHA256).Hash.ToLowerInvariant()
+if ($utilActual -ne $utilSha256) { throw "The WixToolset.Util.wixext $version package hashes to $utilActual, expected $utilSha256." }
+# WiX 5 reads an extension from its global store, which mirrors the package folders.
+$utilZip = Join-Path $work 'WixToolset.Util.wixext.zip'
+Copy-Item -LiteralPath $utilPackage -Destination $utilZip
+$utilDir = Join-Path $HOME '.wix' 'extensions' 'WixToolset.Util.wixext' $version
+Remove-Item -LiteralPath $utilDir -Recurse -Force -ErrorAction SilentlyContinue
+Expand-Archive -LiteralPath $utilZip -DestinationPath $utilDir -Force
+Write-Host "Installed WiX $version and WixToolset.Util.wixext $version."
