@@ -790,6 +790,9 @@ fn screen_without_tool(package: bool) -> MissingTool {
     }
 }
 
+/// How often the status screen reads the status again without a click.
+const STATUS_PERIOD: Duration = Duration::from_secs(15 * 60);
+
 struct AppView {
     engine: Engine,
     runner: Runner,
@@ -955,6 +958,8 @@ struct AppView {
     /// The drop-downs of the language and of the appearance, at the top right of every screen.
     language_choice: Entity<runner::choice::Choice<Lang>>,
     theme_choice: Entity<runner::choice::Choice<ThemeChoice>>,
+    /// The timer of the status period. The window owns it: dropping the window ends it.
+    status_clock: Option<Task<()>>,
 }
 
 impl AppView {
@@ -1047,6 +1052,7 @@ impl AppView {
             version_wanted: false,
             version_refresh: false,
             detail_number: false,
+            status_clock: None,
             #[cfg(test)]
             last_started: None,
             // A test never reads the company: it gives the app a fake where it needs one.
@@ -1523,6 +1529,30 @@ impl AppView {
                 })
             }
         }
+    }
+
+    /// The timer of the status period: one tick per STATUS_PERIOD, for as long as the window lives.
+    fn status_clock(cx: &mut Context<Self>) -> Task<()> {
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(STATUS_PERIOD).await;
+                if this.update(cx, |view, cx| view.status_tick(cx)).is_err() {
+                    break;
+                }
+            }
+        })
+    }
+
+    /// One tick of the status period. It reads the status like the reload button, and only on the
+    /// status screen. A tick while an operation runs starts nothing and shows no busy note.
+    fn status_tick(&mut self, cx: &mut Context<Self>) {
+        if self.busy
+            || matches!(self.update, UpdateState::Running(_))
+            || !matches!(self.screen, Screen::Status(_))
+        {
+            return;
+        }
+        self.run(Operation::Status, cx);
     }
 
     fn run(&mut self, operation: Operation, cx: &mut Context<Self>) {
@@ -3922,6 +3952,7 @@ fn main() {
                 app.language_load = language_load;
                 app.old_copy = old_copy;
                 app.package = package;
+                app.status_clock = Some(AppView::status_clock(cx));
                 let exe = std::env::current_exe().unwrap_or_default();
                 app.windows = cfg!(windows);
                 app.msi = cfg!(windows)
@@ -7828,6 +7859,59 @@ mod tests {
                 super::super::join_scripts(&held),
                 missing_client_fix().scripts()
             );
+        }
+    }
+
+    /// The status period: a tick reads the status on the status screen, and a tick during an
+    /// operation starts nothing and says nothing.
+    mod status_tick {
+        use super::super::{AppView, Screen};
+        use gpui::{TestAppContext, VisualTestContext};
+        use runner::{Runner, engine::Engine, lang::Lang, samples};
+
+        fn window(cx: &mut TestAppContext) -> (gpui::Entity<AppView>, &mut VisualTestContext) {
+            cx.update(runner::desktop::init);
+            cx.add_window_view(|window, cx| {
+                let mut app = AppView::new(
+                    Screen::Status(std::sync::Arc::new(samples::report_good())),
+                    Engine::start(&runner::words::EN).expect("the background runtime"),
+                    Runner::default(),
+                    crate::test_tool(),
+                    crate::test_tool(),
+                    window,
+                    cx,
+                );
+                app.lang = Lang::En;
+                app
+            })
+        }
+
+        #[gpui::test]
+        fn a_tick_on_the_status_screen_starts_a_status_read(cx: &mut TestAppContext) {
+            let (view, cx) = window(cx);
+            view.update_in(cx, |app, _, cx| {
+                app.last_started = None;
+                app.status_tick(cx);
+                assert_eq!(
+                    app.last_started,
+                    Some(std::mem::discriminant(&crate::Operation::Status))
+                );
+                assert!(app.busy, "the status read runs");
+            });
+        }
+
+        #[gpui::test]
+        fn a_tick_while_an_operation_runs_starts_nothing_and_says_nothing(cx: &mut TestAppContext) {
+            let (view, cx) = window(cx);
+            view.update_in(cx, |app, _, cx| {
+                app.busy = true;
+                app.last_started = None;
+                let operation = app.operation;
+                app.status_tick(cx);
+                assert!(app.last_started.is_none(), "nothing started");
+                assert_eq!(app.operation, operation, "no operation counted up");
+                assert_eq!(app.error, None, "no busy note");
+            });
         }
     }
 
