@@ -1357,8 +1357,9 @@ pub fn result_control(
 /// the cards of what to fix.
 pub fn result_shown(w: &Words, id: &str, value: &ControlValue) -> String {
     match value {
-        ControlValue::Null => String::new(),
-        ControlValue::Integer(_) => crate::rejection::measured_value(w, id, value),
+        ControlValue::Null | ControlValue::Integer(_) => {
+            crate::rejection::measured_value(w, id, value)
+        }
         other => crate::rejection::result_value(w, id, &other.to_string()),
     }
 }
@@ -2582,6 +2583,18 @@ mod tests {
         assert_eq!(
             result_shown(&CS, "password_min_length", &ControlValue::Integer(10)),
             "10 znaků"
+        );
+    }
+
+    #[test]
+    fn a_stored_result_of_a_log_that_was_never_cleared_keeps_its_words() {
+        assert_eq!(
+            result_shown(&CS, "log_cleared", &ControlValue::Null),
+            "Nikdy nevymazáno"
+        );
+        assert_eq!(
+            result_shown(&EN, "log_cleared", &ControlValue::Null),
+            "Never cleared"
         );
     }
 

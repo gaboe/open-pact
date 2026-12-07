@@ -1133,7 +1133,7 @@ fn head_of(text: &str, max: usize) -> &str {
 }
 
 /// Replaces the whole answer in the log of the check by what was found in it.
-fn log_answer(runner: &Runner, call: &Invocation, latest: Option<&str>, answer: &str) {
+fn log_answer(runner: &Runner, index: usize, latest: Option<&str>, answer: &str) {
     let kept = match latest {
         Some(version) => format!("latest release: {version}"),
         None => format!(
@@ -1141,7 +1141,7 @@ fn log_answer(runner: &Runner, call: &Invocation, latest: Option<&str>, answer: 
             head_of(answer, ANSWER_KEPT)
         ),
     };
-    runner.replace_stdout(std::path::Path::new(&call.program), &call.args, kept);
+    runner.replace_stdout(index, kept);
 }
 
 /// The newer version GitHub lists, when there is one.
@@ -1159,7 +1159,7 @@ pub fn check(runner: &Runner) -> Result<Option<String>, CheckError> {
     // The log keeps the version that was found, not the whole answer of the server: hundreds of
     // lines of release files bury what IT looks for. An answer that gives no version keeps its
     // start, cut.
-    log_answer(runner, &call, latest.as_deref(), &log.stdout);
+    log_answer(runner, log.index, latest.as_deref(), &log.stdout);
     let latest = latest.ok_or(CheckError::NoUsableVersion)?;
     Ok(newer(&latest, CURRENT).then_some(latest))
 }
@@ -2272,10 +2272,10 @@ mod tests {
     fn logged_answer(latest: Option<&str>, answer: &str) -> String {
         let runner = Runner::default();
         let call = Invocation::new("/bin/echo", &["a long answer"]);
-        runner
+        let log = runner
             .run(std::path::Path::new(&call.program), &call.args)
             .unwrap();
-        log_answer(&runner, &call, latest, answer);
+        log_answer(&runner, log.index, latest, answer);
         let logs = runner.logs();
         assert_eq!(logs.len(), 1);
         assert_eq!(logs[0].exit, Some(0));
@@ -2295,6 +2295,23 @@ mod tests {
             logged_answer(version.as_deref(), &release),
             "latest release: 0.10.4"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn two_overlapping_checks_each_replace_their_own_log_entry() {
+        let runner = Runner::default();
+        let call = Invocation::new("/bin/echo", &["same call"]);
+        let path = std::path::Path::new(&call.program);
+        // Both checks have started; the first one ends after the second one made its entry.
+        let first = runner.run(path, &call.args).unwrap().index;
+        let second = runner.run(path, &call.args).unwrap().index;
+        assert_ne!(first, second);
+        log_answer(&runner, first, Some("1"), "{}");
+        log_answer(&runner, second, Some("2"), "{}");
+        let logs = runner.logs();
+        assert_eq!(logs[first].stdout, "latest release: 1");
+        assert_eq!(logs[second].stdout, "latest release: 2");
     }
 
     #[cfg(unix)]
@@ -4615,6 +4632,7 @@ mod tests {
                 exit: Some(1),
                 end: crate::End::Killed,
                 stdin: Some("input".into()),
+                index: 0,
             },
         );
         assert!(!attempt_is_live(attempt));

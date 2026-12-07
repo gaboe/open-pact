@@ -1610,7 +1610,7 @@ fn write_temporary(
 /// What the gateway says for an unknown, an expired, a used and someone else's invitation.
 const INVALID_INVITATION_REASON: &str = "invalid or used invitation";
 
-/// The first line of a refused invitation. It does not tell the causes apart.
+/// The last line of a refused invitation, the one an app shows. It does not tell the causes apart.
 pub const INVITATION_REFUSED: &str = "The invitation was refused. It has expired or it was already used. Get a new invitation from the join page and try again.";
 
 /// Whether the gateway refused the enrolment because of the invitation.
@@ -4638,9 +4638,9 @@ async fn join(
         };
         if invitation_refused(status, &body) {
             // One text for an unknown, an expired and a used invitation, as the gateway answers
-            // them alike. The first line is what an app shows; the raw answer stays for IT.
-            println!("{INVITATION_REFUSED}");
+            // them alike. The last line is what an app shows; the raw answer stays above it for IT.
             println!("Gateway answer ({status}): {body} {note}");
+            println!("{INVITATION_REFUSED}");
         } else {
             println!("Enrolment refused ({status}): {body} {note}");
         }
@@ -16470,6 +16470,66 @@ grace = "1d"
             &json!({"reasons":["invalid invitation"]})
         ));
         assert!(!refused_as_revoked(&json!({"status":"denied"})));
+    }
+
+    #[tokio::test]
+    async fn join_json_shows_the_advice_for_a_refused_invitation_and_keeps_the_raw_answer_for_it() {
+        let witness = Witness::new();
+        let toml = witnessed_manifest(&witness);
+        let company = Company::new();
+        let published = Company::published(&toml, &company.key);
+        let log = company.log.vkey();
+        let mut checkpoint = company.sign(&Checkpoint {
+            origin: company.log.origin().into(),
+            size: 1,
+            root: LogHash([3; 32]),
+        });
+        witness.cosign(
+            &mut checkpoint,
+            u64::try_from(time::OffsetDateTime::now_utc().unix_timestamp()).unwrap(),
+        );
+        let checkpoint = checkpoint.to_string();
+        let gateway = FakeGateway::start(move |line, _| match line {
+            "GET /v1/manifest" => (200, published.clone()),
+            "GET /v1/log/key" => (200, format!("{log}\n")),
+            "GET /v1/log/checkpoint" => (200, checkpoint.clone()),
+            "POST /v1/enroll" => (
+                403,
+                json!({"status":"denied","reasons":["invalid or used invitation"]}).to_string(),
+            ),
+            _ => not_found(),
+        })
+        .await;
+        let invitation = Invitation::new(
+            &gateway.url,
+            &PublicKey::from(&company.key),
+            &company.log,
+            open_pact_core::InvitationCode::from_bytes([7; 32]),
+        )
+        .encode();
+        let dir = tempfile::tempdir().unwrap();
+        let (capture, json) = json_capture();
+
+        let code = join_json(
+            &Home(dir.path().to_path_buf()),
+            Some(&invitation),
+            true,
+            JoinOptions {
+                insecure_dev: false,
+                executable: &std::env::current_exe().unwrap(),
+                no_wait: false,
+                poll_interval: Duration::from_millis(1),
+            },
+            json,
+        )
+        .await;
+
+        assert_eq!(code, ExitCode::FAILURE);
+        let lines = capture.lines();
+        let last = lines.last().unwrap();
+        // The app shows the last line of the run: the advice, not the raw gateway answer.
+        assert_eq!(last["error"], INVITATION_REFUSED, "{lines:?}");
+        assert!(lines.iter().all(|line| line.get("result").is_none()));
     }
 
     #[tokio::test]

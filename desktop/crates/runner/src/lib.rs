@@ -201,6 +201,8 @@ pub struct CommandLog {
     pub exit: Option<i32>,
     pub end: End,
     pub stdin: Option<String>,
+    /// The place of this call in the log of its runner.
+    pub index: usize,
 }
 
 /// How a command ended, for the Terminal.
@@ -442,16 +444,12 @@ impl Runner {
         Ok(())
     }
 
-    /// Replaces what the log keeps of the output of the last command that ran `program` with
-    /// `args`, for a command whose whole output is no use to the reader.
-    pub fn replace_stdout(&self, program: &Path, args: &[String], stdout: String) {
-        let program = program.display().to_string();
+    /// Replaces what the log keeps of the output of one call, the one whose `CommandLog::index`
+    /// is `index`, for a command whose whole output is no use to the reader. Calls with the same
+    /// program and arguments that overlap in time keep their own entries.
+    pub fn replace_stdout(&self, index: usize, stdout: String) {
         let mut log = self.log.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(entry) = log
-            .iter_mut()
-            .rev()
-            .find(|entry| entry.program == program && entry.args == args)
-        {
+        if let Some(entry) = log.get_mut(index) {
             entry.stdout = stdout;
         }
     }
@@ -518,6 +516,7 @@ impl Runner {
         let index = {
             let mut log = self.log.lock().unwrap_or_else(|e| e.into_inner());
             let index = log.len();
+            entry.index = index;
             log.push(entry.clone());
             index
         };
@@ -699,6 +698,7 @@ impl Runner {
                     exit: entry.exit,
                     end: entry.end,
                     stdin: None,
+                    index: entry.index,
                 };
                 std::thread::spawn(move || {
                     let mut child = child;
