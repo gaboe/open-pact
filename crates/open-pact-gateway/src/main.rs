@@ -1281,24 +1281,6 @@ async fn accept_manifest(
             req.previous, bound.manifest
         )]));
     }
-    // The registrations that go take their known failures along: the surviving one keeps the
-    // earliest of them, unless it holds a wait for the owner or a known failure of its own.
-    sqlx::query(
-        "INSERT INTO control_failures (pseudonym, manifest_hash, control, first_failed_at, grace_ends_at, cause, value_seen) \
-         SELECT DISTINCT ON (control) pseudonym, $2, control, first_failed_at, grace_ends_at, cause, value_seen \
-         FROM control_failures \
-         WHERE pseudonym = $1 AND manifest_hash <> $2 AND value_seen AND COALESCE(cause, 'value') = 'value' \
-         ORDER BY control, first_failed_at \
-         ON CONFLICT (pseudonym, manifest_hash, control) DO UPDATE SET \
-             first_failed_at = EXCLUDED.first_failed_at, grace_ends_at = EXCLUDED.grace_ends_at, \
-             cause = EXCLUDED.cause, value_seen = EXCLUDED.value_seen \
-         WHERE NOT COALESCE(control_failures.value_seen, false) AND COALESCE(control_failures.cause, 'value') = 'value'",
-    )
-    .bind(req.pseudonym.as_str())
-    .bind(&bound.manifest)
-    .execute(&mut *tx)
-    .await
-    .map_err(internal)?;
     sqlx::query("DELETE FROM devices WHERE pseudonym = $1 AND manifest_hash <> $2")
         .bind(req.pseudonym.as_str())
         .bind(&bound.manifest)
@@ -1692,8 +1674,6 @@ async fn claim(
     } else {
         app.manifest.clone()
     };
-    // Only a claim that nothing denied before its controls were read may clear a stored failure.
-    let admitted = reasons.is_empty();
     let now = OffsetDateTime::now_utc();
     let (first_failures, stored_not_collected, stored_value_seen) = if enrolled {
         grace::load_state(&mut tx, &claim.device, manifest_hash)
@@ -1728,6 +1708,7 @@ async fn claim(
         Decision::Allow { warnings } => (strings(warnings), vec![]),
         Decision::Deny { reasons } => (vec![], strings(reasons)),
     };
+    let decided = decision_reasons.len();
     reasons.extend(decision_reasons);
     reasons.extend(foreign);
     let csr = match (&claim.csr_sha256, &csr_pem) {
@@ -1767,6 +1748,10 @@ async fn claim(
         }
     }
     clock.mark(metrics::Stage::Certificate);
+    // Only a claim that nothing rejected may clear a known failure: the checks before the controls,
+    // the foreign checkpoint, the certificate request and the issuing. A control that still fails
+    // leaves a pass of another control standing, so the reasons of the decision do not count.
+    let admitted = reasons.len() == decided;
     if enrolled {
         let (result, listed) = devices::claim_outcome(&warnings, &reasons, oversharing);
         // A claim that ends denied, here or at the certificate step, leaves no grace to count.
@@ -7650,15 +7635,7 @@ grace = "1d"
         let (a, b) = (manifest_a(), manifest_a_with_retention("3mo"));
         let (app, db) = test_app_with(DEMO, 10, 100).await;
         let owned = device_on(&db, &a).await;
-        sqlx::query(
-            "INSERT INTO control_failures (pseudonym, manifest_hash, control, first_failed_at, grace_ends_at, cause, value_seen) \
-             VALUES ($1, $2, 'firewall', now() - interval '30 hours', now() - interval '6 hours', 'value', true)",
-        )
-        .bind(owned.pseudonym.as_str())
-        .bind(hash_of(&a))
-        .execute(&db)
-        .await
-        .unwrap();
+        known_failure(&db, &owned, &a, "30 hours", true).await;
         another_enrolment(&db, &owned, &hash_of(&a), &b, 2).await;
         another_enrolment(&db, &owned, &hash_of(&a), DEMO, 1).await;
 
@@ -7673,13 +7650,11 @@ grace = "1d"
         claim.results.insert("firewall".into(), "on".into());
         let (status, body) = send_claim(&app, &owned.device, &claim, None).await;
         assert_eq!(status, StatusCode::OK, "{body}");
-        let left: i64 =
-            sqlx::query_scalar("SELECT count(*) FROM control_failures WHERE pseudonym = $1")
-                .bind(owned.pseudonym.as_str())
-                .fetch_one(&db)
-                .await
-                .unwrap();
-        assert_eq!(left, 0, "the pass clears every registration");
+        assert_eq!(
+            known_rows(&db, &owned, "firewall").await,
+            0,
+            "the pass clears the known failure of the device"
+        );
 
         let mut claim = claim_under(&app, &owned.device, DEMO).await;
         claim.results.insert("firewall".into(), "unknown".into());
@@ -7706,7 +7681,7 @@ grace = "1d"
             body["reasons"].to_string().contains("enrolment in use"),
             "{body}"
         );
-        assert_eq!(failure_rows(&db, &owned, "firewall").await, 1, "{body}");
+        assert_eq!(known_rows(&db, &owned, "firewall").await, 1, "{body}");
 
         let mut claim = claim_under(&app, &owned.device, DEMO).await;
         claim.results.insert("firewall".into(), "unknown".into());
@@ -7738,31 +7713,88 @@ grace = "1d"
         claim.results.insert("firewall".into(), "unknown".into());
         let (status, body) = send_claim(&app, &owned.device, &claim, None).await;
         assert_eq!(status, StatusCode::OK, "{body}");
-        assert_eq!(failure_rows(&db, &owned, "firewall").await, 1, "{body}");
+        assert_eq!(known_rows(&db, &owned, "firewall").await, 1, "{body}");
     }
 
-    /// R3-3: accepting the manifest keeps the known failure of the registration it deletes, so the
-    /// first result under the surviving one still reads it.
+    /// DEMO without the firewall control: the registration of a manifest that does not collect it.
+    fn demo_without_firewall() -> String {
+        let block = "[[control]]\nid = \"firewall\"\nsource = \"company_policy\"\ncheck = \"builtin:firewall@1\"\noutput = [\"on\", \"off\", \"unknown\"]\nrequired = { macos = \"on\", windows = \"on\", linux = \"on\" }\ngrace = \"1d\"\n";
+        assert!(DEMO.contains(block));
+        DEMO.replace(block, "")
+    }
+
+    /// R4-1: a registration that waits for the owner's acceptance holds a `not_collected` row. Accepting
+    /// the manifest deletes the registrations that go, and the known failure of the device, which
+    /// belongs to no registration, stays: the first unknown after the acceptance reads it.
     #[tokio::test]
     #[ignore = "needs TEST_DATABASE_URL"]
-    async fn accepting_the_manifest_keeps_the_known_failure_of_a_deleted_registration() {
-        let a = manifest_a();
+    async fn accepting_a_manifest_keeps_the_known_failure_of_the_device() {
+        let (a, b) = (demo_without_firewall(), manifest_a());
         let (app, db) = test_app_with(DEMO, 10, 100).await;
         let owned = device_on(&db, &a).await;
-        another_enrolment(&db, &owned, &hash_of(&a), DEMO, 1).await;
-        known_failure(&db, &owned, &a, "30 hours", true).await;
+        another_enrolment(&db, &owned, &hash_of(&a), &b, 1).await;
 
-        let (status, body) = post_accept(&app, &accept_request(&app, &owned, &a).await).await;
+        let claim = claim_under(&app, &owned.device, &a).await;
+        let (status, body) = send_claim(&app, &owned.device, &claim, Some(&a)).await;
         assert_eq!(status, StatusCode::OK, "{body}");
-        let rows: Vec<(String, bool, bool)> = sqlx::query_as(
-            "SELECT manifest_hash, COALESCE(value_seen, false), first_failed_at < now() - interval '29 hours' \
-             FROM control_failures WHERE pseudonym = $1 AND control = 'firewall'",
+        let waiting: Vec<(String, Option<String>)> = sqlx::query_as(
+            "SELECT manifest_hash, cause FROM control_failures WHERE pseudonym = $1 AND control = 'firewall'",
         )
         .bind(owned.pseudonym.as_str())
         .fetch_all(&db)
         .await
         .unwrap();
-        assert_eq!(rows, [(hash_of(DEMO), true, true)]);
+        assert_eq!(waiting, [(hash_of(&a), Some("not_collected".to_string()))]);
+        known_failure(&db, &owned, &b, "30 hours", true).await;
+
+        let (status, body) = post_accept(&app, &accept_request(&app, &owned, &a).await).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let known: Vec<bool> = sqlx::query_scalar(
+            "SELECT first_failed_at < now() - interval '29 hours' FROM known_failures WHERE pseudonym = $1 AND control = 'firewall'",
+        )
+        .bind(owned.pseudonym.as_str())
+        .fetch_all(&db)
+        .await
+        .unwrap();
+        assert_eq!(
+            known,
+            [true],
+            "the acceptance leaves the known failure, with its start"
+        );
+
+        let mut claim = claim_under(&app, &owned.device, DEMO).await;
+        claim.results.insert("firewall".into(), "unknown".into());
+        let (status, body) = send_claim(&app, &owned.device, &claim, None).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert!(
+            body["reasons"].to_string().contains("grace 1d ended"),
+            "{body}"
+        );
+    }
+
+    /// R4-2: a claim of the right registration that the gateway rejects at the certificate request
+    /// clears nothing, though its controls pass.
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL"]
+    async fn a_claim_rejected_at_its_certificate_request_does_not_clear_a_known_failure() {
+        let a = demo_without_firewall();
+        let (app, db) = test_app_with(DEMO, 10, 100).await;
+        let owned = device_on(&db, &a).await;
+        another_enrolment(&db, &owned, &hash_of(&a), DEMO, 1).await;
+        known_failure(&db, &owned, &a, "30 hours", true).await;
+
+        let mut claim = claim_under(&app, &owned.device, DEMO).await;
+        claim.results.insert("firewall".into(), "on".into());
+        claim.csr_sha256 = Some(CsrHash::of(&bare_csr().1));
+        let (status, body) = send_claim(&app, &owned.device, &claim, None).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert!(
+            body["reasons"]
+                .to_string()
+                .contains("the claim signs csr_sha256 but the request has no csr_pem"),
+            "{body}"
+        );
+        assert_eq!(known_rows(&db, &owned, "firewall").await, 1, "{body}");
 
         let mut claim = claim_under(&app, &owned.device, DEMO).await;
         claim.results.insert("firewall".into(), "unknown".into());
@@ -7799,21 +7831,32 @@ grace = "1d"
     /// A stored failure of the firewall under the registration with hash of `toml`, begun `ago` ago.
     async fn known_failure(db: &PgPool, owned: &Owned, toml: &str, ago: &str, seen: bool) {
         sqlx::query(
-            "INSERT INTO control_failures (pseudonym, manifest_hash, control, first_failed_at, grace_ends_at, cause, value_seen) \
-             VALUES ($1, $2, 'firewall', now() - $3::interval, NULL, 'value', $4)",
+            "INSERT INTO control_failures (pseudonym, manifest_hash, control, first_failed_at, grace_ends_at, cause) \
+             VALUES ($1, $2, 'firewall', now() - $3::interval, NULL, 'value')",
         )
         .bind(owned.pseudonym.as_str())
         .bind(hash_of(toml))
         .bind(ago)
-        .bind(seen)
         .execute(db)
         .await
         .unwrap();
+        if seen {
+            sqlx::query(
+                "INSERT INTO known_failures (pseudonym, control, first_failed_at) \
+                 VALUES ($1, 'firewall', now() - $2::interval) ON CONFLICT DO NOTHING",
+            )
+            .bind(owned.pseudonym.as_str())
+            .bind(ago)
+            .execute(db)
+            .await
+            .unwrap();
+        }
     }
 
-    async fn failure_rows(db: &PgPool, owned: &Owned, control: &str) -> i64 {
+    /// The known failure of the device for a control: one row at most, whatever the registrations.
+    async fn known_rows(db: &PgPool, owned: &Owned, control: &str) -> i64 {
         sqlx::query_scalar(
-            "SELECT count(*) FROM control_failures WHERE pseudonym = $1 AND control = $2",
+            "SELECT count(*) FROM known_failures WHERE pseudonym = $1 AND control = $2",
         )
         .bind(owned.pseudonym.as_str())
         .bind(control)

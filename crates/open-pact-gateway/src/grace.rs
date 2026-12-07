@@ -26,46 +26,50 @@ pub async fn load_with_causes(
     Ok((failures, waiting))
 }
 
-/// The stored starts, the causes of them, and which failures showed a known failing value. A row
-/// with no mark (written before the column, or by an older pod) counts as not seen. A known failure
-/// of the same device under another registration is read as well, so a join under a new manifest does
-/// not restart a grace that ended and no copy has to be written at the join. Per control the order
-/// is: a wait of this registration for the owner, then a known failure (this registration's first,
-/// then the earliest), then a row of this registration that never saw a known value.
+/// The stored starts, the causes of them, and which failures showed a known failing value. The
+/// known failure of a device and control (`known_failures`) has one owner, the device: it belongs to
+/// no registration, so it is read the same under every one, and a registration that goes takes
+/// nothing with it. Per control: a wait of this registration for the owner keeps its own start; a
+/// known failure takes the earlier of its start and the start of the row of this registration (the
+/// two are equal unless an operator moved one); a row that never saw a known value keeps its start.
 pub async fn load_state(
     conn: &mut PgConnection,
     device: &Pseudonym,
     manifest: &str,
 ) -> sqlx::Result<(FirstFailures, NotCollected, ValueSeen)> {
-    let rows: Vec<(String, OffsetDateTime, Option<String>, Option<bool>)> = sqlx::query_as(
-        "SELECT DISTINCT ON (control) control, first_failed_at, cause, value_seen FROM control_failures \
-         WHERE pseudonym = $1 AND (manifest_hash = $2 OR (value_seen AND COALESCE(cause, 'value') = 'value')) \
-         ORDER BY control, \
-             CASE WHEN manifest_hash = $2 AND COALESCE(cause, 'value') <> 'value' THEN 0 \
-                  WHEN value_seen AND COALESCE(cause, 'value') = 'value' THEN 1 ELSE 2 END, \
-             manifest_hash = $2 DESC, first_failed_at",
+    let own: Vec<(String, OffsetDateTime, Option<String>)> = sqlx::query_as(
+        "SELECT control, first_failed_at, cause FROM control_failures \
+         WHERE pseudonym = $1 AND manifest_hash = $2",
     )
     .bind(device.as_str())
     .bind(manifest)
-    .fetch_all(conn)
+    .fetch_all(&mut *conn)
     .await?;
-    let waiting = rows
-        .iter()
-        .filter(|(_, _, cause, _)| cause.as_deref() == Some(NOT_COLLECTED))
-        .map(|(control, ..)| control.clone())
-        .collect();
-    let seen = rows
-        .iter()
-        .filter(|(.., seen)| *seen == Some(true))
-        .map(|(control, ..)| control.clone())
-        .collect();
-    Ok((
-        rows.into_iter()
-            .map(|(control, start, ..)| (control, start))
-            .collect(),
-        waiting,
-        seen,
-    ))
+    let known: Vec<(String, OffsetDateTime)> =
+        sqlx::query_as("SELECT control, first_failed_at FROM known_failures WHERE pseudonym = $1")
+            .bind(device.as_str())
+            .fetch_all(conn)
+            .await?;
+    let known: FirstFailures = known.into_iter().collect();
+    let (mut failures, mut waiting, mut seen) =
+        (FirstFailures::new(), NotCollected::new(), ValueSeen::new());
+    for (control, start, cause) in own {
+        if cause.as_deref() == Some(NOT_COLLECTED) {
+            waiting.insert(control.clone());
+        } else if let Some(known_start) = known.get(&control) {
+            seen.insert(control.clone());
+            failures.insert(control, start.min(*known_start));
+            continue;
+        }
+        failures.insert(control, start);
+    }
+    for (control, start) in known {
+        if let std::collections::btree_map::Entry::Vacant(slot) = failures.entry(control.clone()) {
+            slot.insert(start);
+            seen.insert(control);
+        }
+    }
+    Ok((failures, waiting, seen))
 }
 
 const VALUE: &str = "value";
@@ -75,12 +79,13 @@ const NOT_COLLECTED: &str = "not_collected";
 /// Two claims of one device racing converge: an insert keeps the earlier start. The end of a grace
 /// follows the newest decision only while the start of the failure stays the same. A failure with a
 /// different cause than the stored one takes the start and the end of this claim: the stored start
-/// belongs to the old cause. A stored row with no cause has the cause `value`. The known-failure mark
-/// only ratchets up while the start and the cause stay: a racing claim cannot clear it. A new start or
-/// cause takes the mark of this claim. A control in `cleared` (evaluated by an accepted claim under
-/// the registration in use, and passing) loses its rows under every registration of the device, so no
-/// other registration can bring back a failure that a pass cleared. A claim that is not accepted
-/// passes an empty `cleared`: it may add a failure and never removes one.
+/// belongs to the old cause. A stored row with no cause has the cause `value`.
+///
+/// A control with a known failing value also gets one `known_failures` row for the device, which
+/// keeps the earliest start. A control in `cleared` (judged passing by a claim that nothing
+/// rejected) loses that row and its rows under every registration: only a pass clears a known
+/// failure. A claim that nothing accepted
+/// passes an empty `cleared`: it may add a failure and never removes a known one.
 #[allow(clippy::too_many_arguments)]
 pub async fn save(
     conn: &mut PgConnection,
@@ -92,14 +97,28 @@ pub async fn save(
     ends: &GraceEnds,
     cleared: &BTreeSet<String>,
 ) -> sqlx::Result<()> {
+    let controls: Vec<String> = failures.keys().cloned().collect();
+    sqlx::query(
+        "DELETE FROM control_failures WHERE pseudonym = $1 AND manifest_hash = $2 AND NOT (control = ANY($3))",
+    )
+    .bind(device.as_str())
+    .bind(manifest)
+    .bind(&controls)
+    .execute(&mut *conn)
+    .await?;
     let cleared: Vec<String> = cleared.iter().cloned().collect();
-    sqlx::query("DELETE FROM control_failures WHERE pseudonym = $1 AND control = ANY($2)")
+    for table in ["known_failures", "control_failures"] {
+        sqlx::query(&format!(
+            "DELETE FROM {table} WHERE pseudonym = $1 AND control = ANY($2)"
+        ))
         .bind(device.as_str())
         .bind(&cleared)
         .execute(&mut *conn)
         .await?;
-    let (mut decided, mut starts, mut deadlines, mut causes, mut seen) =
-        (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    }
+    let (mut decided, mut starts, mut deadlines, mut causes) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let (mut known, mut known_starts) = (Vec::new(), Vec::new());
     for (control, end) in ends {
         if let Some(start) = failures.get(control) {
             decided.push(control.clone());
@@ -110,17 +129,17 @@ pub async fn save(
             } else {
                 VALUE
             });
-            seen.push(value_seen.contains(control));
+            if value_seen.contains(control) {
+                known.push(control.clone());
+                known_starts.push(*start);
+            }
         }
     }
     sqlx::query(
-        "INSERT INTO control_failures (pseudonym, manifest_hash, control, first_failed_at, grace_ends_at, cause, value_seen) \
-         SELECT $1, $2, * FROM unnest($3::text[], $4::timestamptz[], $5::timestamptz[], $6::text[], $7::boolean[]) \
+        "INSERT INTO control_failures (pseudonym, manifest_hash, control, first_failed_at, grace_ends_at, cause) \
+         SELECT $1, $2, * FROM unnest($3::text[], $4::timestamptz[], $5::timestamptz[], $6::text[]) \
          ON CONFLICT (pseudonym, manifest_hash, control) DO UPDATE SET \
-             first_failed_at = EXCLUDED.first_failed_at, grace_ends_at = EXCLUDED.grace_ends_at, cause = EXCLUDED.cause, \
-             value_seen = CASE WHEN COALESCE(control_failures.cause, 'value') <> EXCLUDED.cause \
-                 THEN EXCLUDED.value_seen \
-                 ELSE COALESCE(control_failures.value_seen, false) OR EXCLUDED.value_seen END \
+             first_failed_at = EXCLUDED.first_failed_at, grace_ends_at = EXCLUDED.grace_ends_at, cause = EXCLUDED.cause \
          WHERE COALESCE(control_failures.cause, 'value') <> EXCLUDED.cause OR control_failures.first_failed_at = EXCLUDED.first_failed_at",
     )
     .bind(device.as_str())
@@ -129,7 +148,16 @@ pub async fn save(
     .bind(&starts)
     .bind(&deadlines)
     .bind(&causes)
-    .bind(&seen)
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query(
+        "INSERT INTO known_failures (pseudonym, control, first_failed_at) \
+         SELECT $1, * FROM unnest($2::text[], $3::timestamptz[]) \
+         ON CONFLICT (pseudonym, control) DO NOTHING",
+    )
+    .bind(device.as_str())
+    .bind(&known)
+    .bind(&known_starts)
     .execute(conn)
     .await?;
     Ok(())
