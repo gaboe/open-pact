@@ -567,9 +567,11 @@ pub fn msi_product_code() -> Option<String> {
 }
 
 /// The PowerShell text that the elevated process runs to remove the MSI program. It runs `schedule
-/// off` for this home when a SYSTEM job exists, then waits until the app (`pid`) has exited, then runs
-/// `msiexec /x` for the product. A failed `schedule off` ends the script before the program goes, so a
-/// SYSTEM job never stays without its program.
+/// off` for this home when a SYSTEM job exists, waits until the app (`pid`) has exited, then runs
+/// `msiexec /x` for the product. The app has already quit when this runs, so a failed step cannot be
+/// shown by the app: the script shows one message box with the step, its exit code and the commands
+/// for IT, then ends with that exit code. A failed `schedule off` ends the script before the program
+/// goes, so a SYSTEM job never stays without its program. Nothing is shown on success.
 pub fn msi_removal_script(
     machine: &Path,
     home: &Path,
@@ -577,14 +579,23 @@ pub fn msi_removal_script(
     pid: u32,
     product_code: &str,
 ) -> String {
-    let mut lines = vec!["$ErrorActionPreference = 'Stop'".to_owned()];
+    let commands = msi_removal_commands_text(machine, home, system_job, product_code);
+    let mut lines = vec![
+        "$ErrorActionPreference = 'Stop'".to_owned(),
+        format!(
+            "function Stop-WithFailure([string]$step, [int]$code) {{ Add-Type -AssemblyName System.Windows.Forms; [void][System.Windows.Forms.MessageBox]::Show('open-pact could not remove the MSI program. It stopped at ' + $step + ', exit code ' + $code + '. Run these exact commands from an elevated PowerShell prompt: ' + {}, 'open-pact', [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Error); exit $code }}",
+            powershell_literal(&commands),
+        ),
+    ];
     if system_job {
         lines.push(format!(
             "& {} --home {} schedule off",
             powershell_literal(&machine.to_string_lossy()),
             powershell_literal(&home.to_string_lossy()),
         ));
-        lines.push("if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }".to_owned());
+        lines.push(
+            "if ($LASTEXITCODE -ne 0) { Stop-WithFailure 'schedule off' $LASTEXITCODE }".to_owned(),
+        );
     }
     lines.push(format!(
         "Wait-Process -Id {pid} -Timeout 120 -ErrorAction SilentlyContinue"
@@ -593,7 +604,9 @@ pub fn msi_removal_script(
         "$msi = Start-Process -FilePath (Join-Path ([Environment]::SystemDirectory) 'msiexec.exe') -ArgumentList '/x', {}, '/passive', '/norestart' -Wait -PassThru",
         powershell_literal(product_code),
     ));
-    lines.push("exit $msi.ExitCode".to_owned());
+    // 1641 and 3010 mean that the removal succeeded and Windows asks for a restart.
+    lines.push("if (@(0, 1641, 3010) -notcontains $msi.ExitCode) { Stop-WithFailure 'msiexec' $msi.ExitCode }".to_owned());
+    lines.push("exit 0".to_owned());
     lines.join("\n")
 }
 
@@ -1344,11 +1357,11 @@ mod tests {
         let home = Path::new(r"C:\Users\O'Fictional Name\.config\open-pact");
         let code = "{E1B7C572-13D3-4628-AFF3-453C870603F6}";
         let with_job = msi_removal_script(machine, home, true, 4242, code);
-        let off = with_job.find("schedule off").expect("schedule off");
+        let off = with_job.find("schedule off\n").expect("schedule off call");
         let wait = with_job
             .find("Wait-Process -Id 4242")
             .expect("wait for the app");
-        let msi = with_job.find("'msiexec.exe'").expect("msiexec");
+        let msi = with_job.find("$msi = Start-Process").expect("msiexec call");
         assert!(off < wait && wait < msi, "{with_job}");
         assert!(with_job.contains(&powershell_literal(
             r"C:\Users\O'Fictional Name\.config\open-pact"
@@ -1356,8 +1369,27 @@ mod tests {
         assert!(with_job.contains(&format!("'/x', {}", powershell_literal(code))));
         assert!(with_job.contains("'/passive', '/norestart'"));
         let without = msi_removal_script(machine, home, false, 4242, code);
-        assert!(!without.contains("schedule off"), "{without}");
+        assert!(!without.contains("schedule off\n"), "{without}");
         assert!(without.contains("Wait-Process -Id 4242"));
+    }
+
+    #[test]
+    fn the_msi_script_reports_a_failed_step_once_with_the_commands_and_accepts_the_success_codes() {
+        let machine = Path::new(r"C:\Program Files\open-pact-client\open-pact-client.exe");
+        let home = Path::new(r"C:\Users\O'Fictional Name\.config\open-pact");
+        let code = "{E1B7C572-13D3-4628-AFF3-453C870603F6}";
+        let script = msi_removal_script(machine, home, true, 4242, code);
+        assert!(script.contains(
+            "if ($LASTEXITCODE -ne 0) { Stop-WithFailure 'schedule off' $LASTEXITCODE }"
+        ));
+        assert!(script.contains(
+            "if (@(0, 1641, 3010) -notcontains $msi.ExitCode) { Stop-WithFailure 'msiexec' $msi.ExitCode }"
+        ));
+        let commands = msi_removal_commands_text(machine, home, true, code);
+        assert!(script.contains(&powershell_literal(&commands)), "{script}");
+        assert!(script.contains("Run these exact commands from an elevated PowerShell prompt: "));
+        assert_eq!(script.matches("MessageBox]::Show").count(), 1);
+        assert!(script.trim_end().ends_with("exit 0"), "{script}");
     }
 
     #[test]
