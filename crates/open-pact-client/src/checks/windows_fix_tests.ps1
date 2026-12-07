@@ -276,7 +276,7 @@ try {
         function New-Object {
             param($ComObject)
             $self = [pscustomobject]@{} | Add-Member ScriptMethod ExtendedProperty { param($n) return '1' } -PassThru
-            return [pscustomobject]@{} | Add-Member ScriptMethod NameSpace { param($d) return [pscustomobject]@{Self=$self} } -PassThru
+            return [pscustomobject]@{} | Add-Member ScriptMethod NameSpace { param($d) return [pscustomobject]@{Self=$self} }.GetNewClosure() -PassThru
         }
         $actual = (Tokens @(Section 'bitlocker')).bitlocker
         Assert ($actual -eq '1') "Expected the Shell code when WMI fails, got '$actual'"
