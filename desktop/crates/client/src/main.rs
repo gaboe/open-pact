@@ -1546,10 +1546,7 @@ impl AppView {
     /// One tick of the status period. It reads the status like the reload button, and only on the
     /// status screen. A tick while an operation runs starts nothing and shows no busy note.
     fn status_tick(&mut self, cx: &mut Context<Self>) {
-        if self.busy
-            || matches!(self.update, UpdateState::Running(_))
-            || !matches!(self.screen, Screen::Status(_))
-        {
+        if self.busy || self.update.running() || !matches!(self.screen, Screen::Status(_)) {
             return;
         }
         self.run(Operation::Status, cx);
@@ -7910,6 +7907,21 @@ mod tests {
                 app.status_tick(cx);
                 assert!(app.last_started.is_none(), "nothing started");
                 assert_eq!(app.operation, operation, "no operation counted up");
+                assert_eq!(app.error, None, "no busy note");
+            });
+        }
+
+        #[gpui::test]
+        fn a_tick_while_the_installer_still_runs_starts_nothing(cx: &mut TestAppContext) {
+            let (view, cx) = window(cx);
+            view.update_in(cx, |app, _, cx| {
+                app.update =
+                    crate::UpdateState::StillRunning("0.1.1".into(), crate::update::Attempt::NONE);
+                app.busy = false;
+                app.last_started = None;
+                app.status_tick(cx);
+                assert!(app.last_started.is_none(), "nothing started");
+                assert!(!app.busy, "no status read runs beside the installer");
                 assert_eq!(app.error, None, "no busy note");
             });
         }
