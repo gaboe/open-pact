@@ -14317,13 +14317,13 @@ grace = "1d"
     }
 
     #[tokio::test]
-    async fn a_scoped_schedule_off_refuses_a_user_job_and_keeps_the_owner_setting() {
+    async fn a_scoped_schedule_off_with_no_job_changes_nothing_and_succeeds() {
         let fixture = claim_fixture().await;
-        let _jobs = schedule::FakeJobs::always(schedule::fake_user_job(Some("registration-a")));
+        let _jobs = schedule::FakeJobs::always(schedule::fake_no_job());
         let mut config = DeviceConfig::load(&fixture.home).unwrap();
         config.auto_send = true;
         config.save(&fixture.home).unwrap();
-        let error = schedule::run(
+        schedule::run(
             &fixture.home,
             schedule::Command::Off {
                 dry_run: false,
@@ -14332,8 +14332,7 @@ grace = "1d"
             std::path::Path::new("/fictional/open-pact-client"),
         )
         .await
-        .unwrap_err();
-        assert!(error.is::<crate::SystemJobRefused>(), "{error:#}");
+        .unwrap();
         assert!(DeviceConfig::load(&fixture.home).unwrap().auto_send);
     }
 

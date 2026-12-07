@@ -537,12 +537,29 @@ pub fn remove_system_job(runner: &Runner, home: &Path) -> Result<(), String> {
         .map_err(|error| system_job_by_hand(&format!("{error:#}"), None))?;
     let command = ownership::system_off_command_text(&machine, home);
     let call = ownership::elevated_system_off(&machine, home);
-    runner
+    let log = runner
         .with_timeout(Duration::from_secs(300))
-        .run(Path::new(&call.program), &call.args)
-        .map(|_| ())
-        .map_err(|error| system_job_by_hand(&error.to_string(), Some(&command)))
+        .stream_any(Path::new(&call.program), &call.args, |_| {})
+        .map_err(|error| system_job_by_hand(&error, Some(&command)))?;
+    system_job_result(&log, &command)
 }
+
+/// The outcome of the elevated `schedule off --system`. Exit 0 removed the job. Exit 3 means the
+/// client found no SYSTEM job of this home to remove, because the task changed while the prompt
+/// waited: nothing was removed, so the IT command is not named (it would refuse again).
+fn system_job_result(log: &crate::CommandLog, command: &str) -> Result<(), String> {
+    match log.exit {
+        Some(0) => Ok(()),
+        Some(3) => Err(SYSTEM_JOB_CHANGED.to_owned()),
+        _ => Err(system_job_by_hand(
+            &crate::command_error(log),
+            Some(command),
+        )),
+    }
+}
+
+pub const SYSTEM_JOB_CHANGED: &str =
+    "The task changed while waiting for administrator approval; nothing was removed.";
 
 /// The error of a SYSTEM job that was not removed. `command` is the exact command for IT, and it is
 /// given only when the machine client passed its check. Without it the error names the procedure.
@@ -775,6 +792,24 @@ pub async fn install(
 mod tests {
     use super::*;
     use crate::status_text::verdict_word;
+
+    #[test]
+    fn a_scoped_system_off_exit_3_is_the_refusal_and_any_other_failure_stays_a_failure() {
+        let log = |exit: Option<i32>| crate::CommandLog {
+            stderr: "some failure\n".into(),
+            exit,
+            ..crate::CommandLog::default()
+        };
+        assert_eq!(system_job_result(&log(Some(0)), "cmd"), Ok(()));
+        assert_eq!(
+            system_job_result(&log(Some(3)), "cmd"),
+            Err(SYSTEM_JOB_CHANGED.to_owned())
+        );
+        let other = system_job_result(&log(Some(1)), "cmd").unwrap_err();
+        assert!(!other.contains(SYSTEM_JOB_CHANGED), "{other}");
+        assert!(other.contains("Run this exact command"), "{other}");
+        assert!(other.contains("cmd"), "{other}");
+    }
 
     #[test]
     fn the_bundled_version_is_known_only_from_a_check_that_succeeded_and_printed_one() {

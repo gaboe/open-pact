@@ -1693,9 +1693,19 @@ impl AppView {
                             ));
                         }
                         let (run, home) = (runner.clone(), session.home().to_path_buf());
-                        system_job_failure(
-                            engine::blocking(move || engine::remove_system_job(&run, &home)).await,
-                        )
+                        match engine::blocking(move || engine::remove_system_job(&run, &home)).await
+                        {
+                            // The task changed while the prompt waited. Nothing was removed, so the
+                            // run stops here and keeps the user task.
+                            Err(error) if error == engine::SYSTEM_JOB_CHANGED => {
+                                return Ok(after_failed_removal(
+                                    error,
+                                    session.uninstall_plan().map_err(|e| format!("{e:#}")),
+                                    app_notes(&runner),
+                                ));
+                            }
+                            result => system_job_failure(result),
+                        }
                     } else {
                         None
                     };

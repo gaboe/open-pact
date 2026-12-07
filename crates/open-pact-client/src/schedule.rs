@@ -83,6 +83,18 @@ pub(crate) enum OffScope {
     SystemJob,
 }
 
+/// Decides what a scoped `schedule off` does with the task it found. `Ok(false)` goes on with the
+/// removal, `Ok(true)` means the home has no task at all, so there is nothing to remove. A task
+/// that is not the SYSTEM job of this client (a user task, or a SYSTEM task with other actions)
+/// fails with `SystemJobRefused`.
+fn scoped_off(scope: OffScope, task: &SystemTask) -> Result<bool> {
+    match (scope, task) {
+        (OffScope::AnyJob, _) | (OffScope::SystemJob, SystemTask::Ours { .. }) => Ok(false),
+        (OffScope::SystemJob, SystemTask::Missing) => Ok(true),
+        (OffScope::SystemJob, _) => Err(crate::SystemJobRefused.into()),
+    }
+}
+
 enum Operation {
     Install {
         system: bool,
@@ -3613,7 +3625,8 @@ pub(crate) async fn change_job(
         None,
         OffScope::AnyJob,
     )
-    .await
+    .await?;
+    Ok(())
 }
 
 /// Refuses to remove a job that is registered differently than the list the owner approved says.
@@ -3644,7 +3657,7 @@ async fn change_job_approved(
     user_home: Option<&Path>,
     approved: Option<&device_config::StoppedJob>,
     scope: OffScope,
-) -> Result<()> {
+) -> Result<bool> {
     let home_exists = home.0.try_exists()?;
     let requested_system = wanted == Wanted::On(RunAs::System);
     if user_home.is_some() && !requested_system {
@@ -3716,7 +3729,11 @@ async fn change_job_approved(
     })?;
     let task = observed.system_task(&machine, &home.0, None);
     if dry_run && requested_system && matches!(task, SystemTask::NotOurs { .. }) {
-        return preview_blocked_install(user_home);
+        return preview_blocked_install(user_home).map(|()| false);
+    }
+    if scoped_off(scope, &task)? {
+        println!("no changes");
+        return Ok(true);
     }
     refuse_not_ours(&home.0, wanted, &task, explicit_profile.as_deref())?;
     let system = needs_system_cleanup(requested_system, wanted == Wanted::Off, &observed);
@@ -3768,12 +3785,13 @@ async fn change_job_approved(
     };
     let observed = observe(&home, desired.as_ref(), elevated, executable)?;
     let task_now = observed.system_task(&machine, &home.0, None);
-    refuse_not_ours(&home.0, wanted, &task_now, explicit_profile.as_deref())?;
-    // A scoped `schedule off` removes only the SYSTEM job of this home. The check runs under the
-    // home lock, so no other process can change the task between the check and the removal.
-    if scope == OffScope::SystemJob && !matches!(task_now, SystemTask::Ours { .. }) {
-        return Err(crate::SystemJobRefused.into());
+    // The check runs under the home lock, so no other process can change the task between the
+    // check and the removal.
+    if scoped_off(scope, &task_now)? {
+        println!("no changes");
+        return Ok(true);
     }
+    refuse_not_ours(&home.0, wanted, &task_now, explicit_profile.as_deref())?;
     if !dry_run && let Some(approved) = approved {
         verify_approved_stop(&home, executable, approved)?;
     }
@@ -3786,7 +3804,7 @@ async fn change_job_approved(
         Change::Remove => println!("schedule: remove"),
     }
     if dry_run {
-        return Ok(());
+        return Ok(false);
     }
     match change {
         Change::Install | Change::Update => {
@@ -3843,7 +3861,7 @@ async fn change_job_approved(
             }
         }
     }
-    Ok(())
+    Ok(false)
 }
 
 /// `schedule on`: needs a manifest that defines automatic sending.
@@ -3906,7 +3924,7 @@ async fn turn_off_checked(
     approved: Option<&device_config::StoppedJob>,
     scope: OffScope,
 ) -> Result<()> {
-    change_job_approved(
+    if change_job_approved(
         home,
         Wanted::Off,
         dry_run,
@@ -3915,7 +3933,11 @@ async fn turn_off_checked(
         approved,
         scope,
     )
-    .await?;
+    .await?
+    {
+        // A scoped `schedule off` with no SYSTEM job changed nothing, so it records nothing.
+        return Ok(());
+    }
     if !dry_run && home.0.is_dir() {
         let _claim_lock = claim::lock(home).await?;
         let mut config = DeviceConfig::load(home)?;
@@ -5867,6 +5889,30 @@ async fn operate(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_scoped_schedule_off_removes_only_our_system_job_and_refuses_any_other_task() {
+        let ours = SystemTask::Ours {
+            profile: None,
+            current: true,
+        };
+        let not_ours = SystemTask::NotOurs {
+            action: "cmd.exe".into(),
+        };
+        // No task at all: nothing to remove, and it is not a failure.
+        assert!(scoped_off(OffScope::SystemJob, &SystemTask::Missing).unwrap());
+        // A user task, or a SYSTEM task that is not ours: refused with the exit code 3.
+        for task in [&SystemTask::User, &not_ours] {
+            let error = scoped_off(OffScope::SystemJob, task).unwrap_err();
+            assert!(error.is::<crate::SystemJobRefused>(), "{error:#}");
+        }
+        // Our SYSTEM job goes on with the removal.
+        assert!(!scoped_off(OffScope::SystemJob, &ours).unwrap());
+        // The unscoped command keeps its old behaviour for every task.
+        for task in [&SystemTask::Missing, &SystemTask::User, &not_ours, &ours] {
+            assert!(!scoped_off(OffScope::AnyJob, task).unwrap());
+        }
+    }
 
     /// The refusal of a change of the SYSTEM task without administrator rights names its cause, so
     /// an app that shows only the cause never shows an empty one.
