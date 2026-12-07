@@ -22,14 +22,17 @@ pub async fn load_with_causes(
     device: &Pseudonym,
     manifest: &str,
 ) -> sqlx::Result<(FirstFailures, NotCollected)> {
-    let (failures, waiting, _) = load_state(conn, device, manifest).await?;
+    let (failures, waiting, ..) = load_state(conn, device, manifest).await?;
     Ok((failures, waiting))
 }
 
-/// The stored starts, the causes of them, and which failures showed a known failing value. The start
-/// of a control is the one value the decision uses and `save` writes back: the known failure's
-/// start when there is one, else the earliest start the device holds under any registration (a wait
-/// for acceptance keeps its own start). The known failure of a device and control (`known_failures`) has one owner, the device: it belongs to
+/// The stored starts, the causes of them, which failures showed a known failing value, and the
+/// device's value starts. A value start of a control is the earliest of its known failure and every
+/// row with the cause `value` under any registration. The start of a control is the one value the
+/// decision uses and `save` writes back: the known failure's start when there is one, else the
+/// earliest start the device holds under any registration (a wait for acceptance keeps its own start
+/// while the active manifest does not collect the control; once it collects it again, the evaluation
+/// takes the value start, so a wait never hides it). The known failure of a device and control (`known_failures`) has one owner, the device: it belongs to
 /// no registration, so it is read the same under every one, and a registration that goes takes
 /// nothing with it. Per control: a known failure decides, with its stored start as it is, also when
 /// this registration waits for the owner's acceptance of the control; a row that never saw a known
@@ -38,7 +41,7 @@ pub async fn load_state(
     conn: &mut PgConnection,
     device: &Pseudonym,
     manifest: &str,
-) -> sqlx::Result<(FirstFailures, NotCollected, ValueSeen)> {
+) -> sqlx::Result<(FirstFailures, NotCollected, ValueSeen, FirstFailures)> {
     let own: Vec<(String, OffsetDateTime, Option<String>)> = sqlx::query_as(
         "SELECT control, first_failed_at, cause FROM control_failures \
          WHERE pseudonym = $1 AND manifest_hash = $2",
@@ -54,7 +57,8 @@ pub async fn load_state(
             .await?;
     let known: FirstFailures = known.into_iter().collect();
     let earliest: Vec<(String, OffsetDateTime)> = sqlx::query_as(
-        "SELECT control, min(first_failed_at) FROM control_failures WHERE pseudonym = $1 GROUP BY control",
+        "SELECT control, min(first_failed_at) FROM control_failures \
+         WHERE pseudonym = $1 AND COALESCE(cause, 'value') = 'value' GROUP BY control",
     )
     .bind(device.as_str())
     .fetch_all(conn)
@@ -70,14 +74,19 @@ pub async fn load_state(
             failures.insert(control, start);
         }
     }
-    for (control, start) in earliest {
-        failures.entry(control).or_insert(start);
-    }
+    let mut value_starts: FirstFailures = earliest.into_iter().collect();
     for (control, start) in known {
         seen.insert(control.clone());
-        failures.insert(control, start);
+        let earliest = value_starts.entry(control).or_insert(start);
+        *earliest = (*earliest).min(start);
     }
-    Ok((failures, waiting, seen))
+    for (control, start) in &value_starts {
+        failures.entry(control.clone()).or_insert(*start);
+    }
+    for control in &seen {
+        failures.insert(control.clone(), value_starts[control]);
+    }
+    Ok((failures, waiting, seen, value_starts))
 }
 
 const VALUE: &str = "value";
@@ -416,7 +425,7 @@ mod tests {
         .await
         .unwrap();
 
-        let (read, waiting, read_seen) = load_state(&mut conn, &device, "m2").await.unwrap();
+        let (read, waiting, read_seen, _) = load_state(&mut conn, &device, "m2").await.unwrap();
         assert_eq!(
             read, known,
             "a known failure and the earliest start of the device are read across registrations"
@@ -450,7 +459,8 @@ mod tests {
         conn: &mut PgConnection,
         device: &Pseudonym,
     ) -> (FirstFailures, NotCollected, ValueSeen) {
-        load_state(conn, device, "m").await.unwrap()
+        let (failures, waiting, seen, _) = load_state(conn, device, "m").await.unwrap();
+        (failures, waiting, seen)
     }
 
     fn ends_for(failures: &FirstFailures) -> GraceEnds {

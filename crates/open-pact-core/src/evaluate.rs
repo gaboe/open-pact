@@ -281,6 +281,7 @@ pub fn evaluate(
         first_failures,
         &NotCollected::new(),
         &ValueSeen::new(),
+        &FirstFailures::new(),
     )
 }
 
@@ -291,7 +292,10 @@ pub fn evaluate(
 /// acceptance: `stored_not_collected` names the controls whose stored start already began that way,
 /// and any other stored start of the control, such as an old `unknown`, is not used for it.
 /// `stored_value_seen` names the controls that already showed a known failing value: an `unknown`
-/// of such a control runs on the control's own grace from the stored start.
+/// of such a control runs on the control's own grace from the stored start. `value_starts` holds, per
+/// control, the earliest start of a failing value the device holds under any registration: a
+/// control that waits for acceptance and is collected again starts there, never at its wait.
+#[allow(clippy::too_many_arguments)]
 pub fn evaluate_under(
     consented: &Manifest,
     enforced: &Manifest,
@@ -300,6 +304,7 @@ pub fn evaluate_under(
     first_failures: &FirstFailures,
     stored_not_collected: &NotCollected,
     stored_value_seen: &ValueSeen,
+    value_starts: &FirstFailures,
 ) -> Evaluation {
     let signed = consented.body();
     let body = enforced.body();
@@ -431,7 +436,14 @@ pub fn evaluate_under(
             standing.insert(id, ControlStanding::Fail);
             continue;
         }
-        let since = stored.filter(|_| !stored_waits).unwrap_or(now);
+        // A wait's start is not a failure's start: a control that waits and is collected again takes
+        // the earliest start of a failing value the device holds, else starts now.
+        let since = if stored_waits {
+            value_starts.get(&id).copied()
+        } else {
+            stored.or(value_starts.get(&id).copied())
+        }
+        .unwrap_or(now);
         next.insert(id.clone(), since);
         let unknown = value == "unknown";
         // A known failing value, now or earlier in this failure, fixes the grace to the control's own.
@@ -872,6 +884,7 @@ mod tests {
             &before.first_failures,
             &before.not_collected,
             &before.value_seen,
+            &FirstFailures::new(),
         )
     }
 
@@ -1018,6 +1031,7 @@ mod tests {
             &stored,
             &NotCollected::new(),
             &seen,
+            &FirstFailures::new(),
         );
         assert_eq!(
             reasons(e.decision),
@@ -1044,7 +1058,16 @@ mod tests {
         let mut c = with(&[("firewall", "unknown")]);
         c.manifest = m.hash().clone();
         let seen = ValueSeen::from(["firewall".to_string()]);
-        let e = evaluate_under(&m, &m, &c, now(), &since(30), &NotCollected::new(), &seen);
+        let e = evaluate_under(
+            &m,
+            &m,
+            &c,
+            now(),
+            &since(30),
+            &NotCollected::new(),
+            &seen,
+            &FirstFailures::new(),
+        );
         assert_eq!(
             reasons(e.decision),
             ["firewall = unknown, one of on, unknown required, grace 1d ended"]
@@ -1430,6 +1453,7 @@ grace = "1d"
             &FirstFailures::new(),
             &NotCollected::new(),
             &ValueSeen::new(),
+            &FirstFailures::new(),
         );
         let Decision::Allow { warnings } = &first.decision else {
             panic!("{:?}", first.decision);
@@ -1457,6 +1481,7 @@ grace = "1d"
             &first.first_failures,
             &first.not_collected,
             &ValueSeen::new(),
+            &FirstFailures::new(),
         );
         assert_eq!(
             reasons(ended.decision),
@@ -1489,6 +1514,7 @@ grace = "1d"
             &FirstFailures::new(),
             &NotCollected::new(),
             &ValueSeen::new(),
+            &FirstFailures::new(),
         );
         let Decision::Allow { warnings } = &first.decision else {
             panic!("{:?}", first.decision);
@@ -1516,6 +1542,7 @@ grace = "1d"
             &first.first_failures,
             &first.not_collected,
             &ValueSeen::new(),
+            &FirstFailures::new(),
         );
         assert_eq!(
             reasons(ended.decision),
@@ -1545,6 +1572,7 @@ grace = "1d"
             &first.first_failures,
             &first.not_collected,
             &ValueSeen::new(),
+            &FirstFailures::new(),
         )
     }
 
@@ -1559,6 +1587,7 @@ grace = "1d"
             &FirstFailures::new(),
             &NotCollected::new(),
             &ValueSeen::new(),
+            &FirstFailures::new(),
         );
         let Decision::Allow { warnings } = &first.decision else {
             panic!("{:?}", first.decision);
@@ -1617,6 +1646,7 @@ grace = "1d"
             &stored,
             &NotCollected::new(),
             &ValueSeen::new(),
+            &FirstFailures::new(),
         );
         let Decision::Allow { warnings } = &first.decision else {
             panic!("{:?}", first.decision);
@@ -1659,7 +1689,16 @@ grace = "1d"
         let stored = FirstFailures::from([("screen_lock".to_string(), waited_since)]);
         let waiting = NotCollected::from(["screen_lock".to_string()]);
         let c = with(&[("screen_lock", "gt_15min")]);
-        let e = evaluate_under(&m, &m, &c, now(), &stored, &waiting, &ValueSeen::new());
+        let e = evaluate_under(
+            &m,
+            &m,
+            &c,
+            now(),
+            &stored,
+            &waiting,
+            &ValueSeen::new(),
+            &FirstFailures::new(),
+        );
         assert_eq!(
             e.first_failures,
             FirstFailures::from([("screen_lock".into(), now())])
@@ -1690,6 +1729,7 @@ grace = "1d"
             &FirstFailures::new(),
             &NotCollected::new(),
             &ValueSeen::new(),
+            &FirstFailures::new(),
         );
         let Decision::Allow { warnings } = &first.decision else {
             panic!("{:?}", first.decision);
@@ -1719,6 +1759,7 @@ grace = "1d"
             &first.first_failures,
             &first.not_collected,
             &ValueSeen::new(),
+            &FirstFailures::new(),
         );
         let reasons = reasons(ended.decision);
         assert!(
@@ -1753,6 +1794,7 @@ grace = "1d"
             &FirstFailures::new(),
             &NotCollected::new(),
             &ValueSeen::new(),
+            &FirstFailures::new(),
         )
         .decision
         else {
@@ -1788,7 +1830,8 @@ grace = "1d"
                 now(),
                 &FirstFailures::new(),
                 &NotCollected::new(),
-                &ValueSeen::new()
+                &ValueSeen::new(),
+                &FirstFailures::new(),
             )
             .decision,
             Decision::Allow { warnings: vec![] },
@@ -1804,7 +1847,8 @@ grace = "1d"
                     now(),
                     &FirstFailures::new(),
                     &NotCollected::new(),
-                    &ValueSeen::new()
+                    &ValueSeen::new(),
+                    &FirstFailures::new(),
                 )
                 .decision
             )

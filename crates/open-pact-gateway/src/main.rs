@@ -1675,12 +1675,17 @@ async fn claim(
         app.manifest.clone()
     };
     let now = OffsetDateTime::now_utc();
-    let (first_failures, stored_not_collected, stored_value_seen) = if enrolled {
+    let (first_failures, stored_not_collected, stored_value_seen, value_starts) = if enrolled {
         grace::load_state(&mut tx, &claim.device, manifest_hash)
             .await
             .map_err(internal)?
     } else {
-        (FirstFailures::new(), NotCollected::new(), ValueSeen::new())
+        (
+            FirstFailures::new(),
+            NotCollected::new(),
+            ValueSeen::new(),
+            FirstFailures::new(),
+        )
     };
 
     let Evaluation {
@@ -1699,6 +1704,7 @@ async fn claim(
         &first_failures,
         &stored_not_collected,
         &stored_value_seen,
+        &value_starts,
     );
     clock.mark(metrics::Stage::Evaluate);
     let oversharing = matches!(&decision, Decision::Deny { reasons } if reasons.iter().any(Reason::breaks_disclosure_contract));
@@ -7922,6 +7928,78 @@ grace = "1d"
         assert!(
             body["reasons"].to_string().contains("grace 1d ended"),
             "{body}"
+        );
+    }
+
+    /// R8-1: a wait of the registration in use, which the active manifest no longer needs, never
+    /// hides the earlier failing value of another registration of the device.
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL"]
+    async fn a_wait_of_the_registration_in_use_does_not_hide_the_earliest_start_of_the_device() {
+        let (a, b) = (manifest_a(), manifest_a_with_retention("3mo"));
+        let (app, db) = test_app_with(DEMO, 10, 100).await;
+        let owned = device_on(&db, &a).await;
+        another_enrolment(&db, &owned, &hash_of(&a), &b, 1).await;
+        known_failure(&db, &owned, &a, "10 hours", false).await;
+        known_failure(&db, &owned, &b, "30 hours", false).await;
+        sqlx::query(
+            "UPDATE control_failures SET cause = 'not_collected' \
+             WHERE pseudonym = $1 AND manifest_hash = $2",
+        )
+        .bind(owned.pseudonym.as_str())
+        .bind(hash_of(&a))
+        .execute(&db)
+        .await
+        .unwrap();
+
+        let (pem, der) = bare_csr();
+        let mut claim = claim_under(&app, &owned.device, &a).await;
+        claim.results.insert("firewall".into(), "off".into());
+        claim.csr_sha256 = Some(CsrHash::of(&der));
+        let jws = open_pact_core::sign_claim(&claim, &owned.device).unwrap();
+        let (status, body) = post_json(
+            &app,
+            "/v1/claim",
+            &json!({"jws": jws, "csr_pem": pem, "manifest_toml": a}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert!(
+            body.get("certificate_pem").is_none_or(Value::is_null),
+            "no certificate: {body}"
+        );
+        let own: Vec<(bool, bool)> = sqlx::query_as(
+            "SELECT a.first_failed_at = b.first_failed_at, a.grace_ends_at IS NULL \
+             FROM control_failures a, control_failures b \
+             WHERE a.pseudonym = $1 AND b.pseudonym = $1 AND a.manifest_hash = $2 \
+               AND b.manifest_hash = $3 AND a.control = 'firewall' AND b.control = 'firewall'",
+        )
+        .bind(owned.pseudonym.as_str())
+        .bind(hash_of(&a))
+        .bind(hash_of(&b))
+        .fetch_all(&db)
+        .await
+        .unwrap();
+        assert_eq!(
+            own,
+            [(true, true)],
+            "the registration in use takes the start of the other one"
+        );
+        let known: Vec<bool> = sqlx::query_scalar(
+            "SELECT k.first_failed_at = b.first_failed_at \
+             FROM known_failures k, control_failures b \
+             WHERE k.pseudonym = $1 AND b.pseudonym = $1 AND b.manifest_hash = $2 \
+               AND k.control = 'firewall' AND b.control = 'firewall'",
+        )
+        .bind(owned.pseudonym.as_str())
+        .bind(hash_of(&b))
+        .fetch_all(&db)
+        .await
+        .unwrap();
+        assert_eq!(
+            known,
+            [true],
+            "the known failure starts at the earliest start"
         );
     }
 

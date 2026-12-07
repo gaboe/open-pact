@@ -429,7 +429,7 @@ pub async fn show(
 
     let (controls, failed) = match &manifest {
         Some(manifest) => {
-            let (failures, waiting, seen) = grace::load_state(
+            let (failures, waiting, seen, _) = grace::load_state(
                 &mut *db.acquire().await?,
                 &Pseudonym::try_from(device.clone()).map_err(anyhow::Error::msg)?,
                 &hash,
