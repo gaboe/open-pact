@@ -147,9 +147,7 @@ impl Ca {
     ) -> Result<String, String> {
         let not_after = OffsetDateTime::from_unix_timestamp(not_after.unix_timestamp())
             .map_err(|e| format!("certificate end is out of range: {e}"))?;
-        bare_csr_der(csr_pem)?;
-        let csr = CertificateSigningRequestParams::from_pem(csr_pem)
-            .map_err(|e| format!("csr_pem is not a valid signed certificate request: {e}"))?;
+        let csr = verified_csr(csr_pem)?;
         let mut params = CertificateParams::default();
         params.distinguished_name = common_name(cn);
         params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
@@ -166,12 +164,20 @@ impl Ca {
     }
 }
 
+/// A bare certificate request (see `bare_csr_der`) whose signature verifies. `Ca::issue` and the claim
+/// handler both use it, so a request is judged the same way whether or not a certificate is issued.
+pub fn verified_csr(csr_pem: &str) -> Result<CertificateSigningRequestParams, String> {
+    bare_csr_der(csr_pem)?;
+    CertificateSigningRequestParams::from_pem(csr_pem)
+        .map_err(|e| format!("csr_pem is not a valid signed certificate request: {e}"))
+}
+
 /// The DER of a certificate request that carries a P-256 public key and nothing else: canonical PEM
 /// with no text around it, an empty subject, no attributes and so no extensions. Any other field
 /// could carry text off the device, so the request must equal one rebuilt from the key point alone:
 /// version 1, the empty subject, the exact P-256 key info, no attributes, the parameterless
 /// ecdsa-with-SHA256 identifier and the signature, a BIT STRING with no unused bits. The signature
-/// itself is checked when the certificate is issued.
+/// is checked by `verified_csr`.
 pub fn bare_csr_der(csr_pem: &str) -> Result<Vec<u8>, String> {
     use x509_parser::certification_request::X509CertificationRequest;
     use x509_parser::oid_registry::{OID_EC_P256, OID_KEY_TYPE_EC_PUBLIC_KEY};

@@ -1714,7 +1714,13 @@ async fn claim(
     let csr = match (&claim.csr_sha256, &csr_pem) {
         (None, None) => None,
         (Some(hash), Some(pem)) => match keys::bare_csr_der(pem) {
-            Ok(der) if CsrHash::of(&der) == *hash => Some(pem),
+            Ok(der) if CsrHash::of(&der) == *hash => match keys::verified_csr(pem) {
+                Ok(_) => Some(pem),
+                Err(e) => {
+                    reasons.push(e);
+                    None
+                }
+            },
             Ok(_) => {
                 reasons.push("csr_pem does not match the claim's csr_sha256".into());
                 None
@@ -7381,12 +7387,14 @@ grace = "1d"
             "a warning with a day of grace left still gets the interval: {left}"
         );
 
-        sqlx::query(
-            "UPDATE control_failures SET first_failed_at = now() - interval '23 hours 30 minutes'",
-        )
-        .execute(&db)
-        .await
-        .unwrap();
+        for table in ["control_failures", "known_failures"] {
+            sqlx::query(&format!(
+                "UPDATE {table} SET first_failed_at = now() - interval '23 hours 30 minutes'"
+            ))
+            .execute(&db)
+            .await
+            .unwrap();
+        }
         let (status, body) = send_with_csr(&app, &owned, &[("firewall", "off")]).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         let left = certificate_end(&body) - OffsetDateTime::now_utc();
@@ -7806,6 +7814,135 @@ grace = "1d"
         );
     }
 
+    /// R6-1: a registration that waits for the owner's acceptance holds a `not_collected` row for a
+    /// control. When the device also has a known failure of that control, the known failure decides:
+    /// the first unknown reads its start, not a new wait.
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL"]
+    async fn a_known_failure_beats_a_wait_for_the_same_control() {
+        let (app, db) = test_app_with(DEMO, 10, 100).await;
+        let owned = device_on(&db, DEMO).await;
+        sqlx::query(
+            "INSERT INTO control_failures (pseudonym, manifest_hash, control, first_failed_at, grace_ends_at, cause) \
+             VALUES ($1, $2, 'firewall', now() - interval '2 hours', NULL, 'not_collected')",
+        )
+        .bind(owned.pseudonym.as_str())
+        .bind(hash_of(DEMO))
+        .execute(&db)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO known_failures (pseudonym, control, first_failed_at) VALUES ($1, 'firewall', now() - interval '30 hours')",
+        )
+        .bind(owned.pseudonym.as_str())
+        .execute(&db)
+        .await
+        .unwrap();
+
+        let mut claim = claim_under(&app, &owned.device, DEMO).await;
+        claim.results.insert("firewall".into(), "unknown".into());
+        let (status, body) = send_claim(&app, &owned.device, &claim, None).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert!(
+            body["reasons"].to_string().contains("grace 1d ended"),
+            "{body}"
+        );
+    }
+
+    /// R6-2: the first known failing value of a control writes the earliest start the device already
+    /// has for it, under any registration. Deleting the other registration then leaves that start.
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL"]
+    async fn the_first_known_failure_takes_the_earliest_start_of_the_device() {
+        let (a, b) = (manifest_a(), manifest_a_with_retention("3mo"));
+        let (app, db) = test_app_with(DEMO, 10, 100).await;
+        let owned = device_on(&db, &a).await;
+        another_enrolment(&db, &owned, &hash_of(&a), &b, 1).await;
+        known_failure(&db, &owned, &a, "10 hours", false).await;
+        known_failure(&db, &owned, &b, "30 hours", false).await;
+
+        let mut claim = claim_under(&app, &owned.device, &a).await;
+        claim.results.insert("firewall".into(), "off".into());
+        let (status, body) = send_claim(&app, &owned.device, &claim, Some(&a)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let start: Vec<bool> = sqlx::query_scalar(
+            "SELECT first_failed_at < now() - interval '29 hours' FROM known_failures WHERE pseudonym = $1 AND control = 'firewall'",
+        )
+        .bind(owned.pseudonym.as_str())
+        .fetch_all(&db)
+        .await
+        .unwrap();
+        assert_eq!(
+            start,
+            [true],
+            "the known failure starts at the earliest start"
+        );
+
+        sqlx::query("DELETE FROM devices WHERE pseudonym = $1 AND manifest_hash = $2")
+            .bind(owned.pseudonym.as_str())
+            .bind(hash_of(&b))
+            .execute(&db)
+            .await
+            .unwrap();
+        let mut claim = claim_under(&app, &owned.device, &a).await;
+        claim.results.insert("firewall".into(), "unknown".into());
+        let (status, body) = send_claim(&app, &owned.device, &claim, Some(&a)).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert!(
+            body["reasons"].to_string().contains("grace 1d ended"),
+            "{body}"
+        );
+    }
+
+    /// A claim with a bad request signature and the same claim with a good one, both blocked by a
+    /// control without grace (`disk_encryption`), while `firewall` passes.
+    async fn blocked_claim_with_csr(
+        app: &Router,
+        owned: &Owned,
+        csr_pem: &str,
+        csr_der: &[u8],
+    ) -> (StatusCode, Value) {
+        let mut claim = claim_under(app, &owned.device, DEMO).await;
+        claim.results.insert("firewall".into(), "on".into());
+        claim
+            .results
+            .insert("disk_encryption".into(), "none".into());
+        claim.csr_sha256 = Some(CsrHash::of(csr_der));
+        let jws = open_pact_core::sign_claim(&claim, &owned.device).unwrap();
+        post_json(app, "/v1/claim", &json!({"jws": jws, "csr_pem": csr_pem})).await
+    }
+
+    /// R6-3: a request whose signature is bad clears nothing, though another control blocks the
+    /// certificate and the request is never handed to the CA. A good request still clears the passing
+    /// control when another control fails.
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL"]
+    async fn a_bad_request_signature_clears_nothing_and_a_good_one_clears_the_passing_control() {
+        let (app, db) = test_app_with(DEMO, 10, 100).await;
+        let owned = device_on(&db, DEMO).await;
+        known_failure(&db, &owned, DEMO, "30 hours", true).await;
+
+        let (pem, _) = bare_csr();
+        let mut lines: Vec<String> = pem.lines().map(str::to_string).collect();
+        let last_body = lines.len() - 2;
+        let flipped = if lines[last_body].starts_with('A') {
+            "B"
+        } else {
+            "A"
+        };
+        lines[last_body].replace_range(0..1, flipped);
+        let tampered = lines.join("\n") + "\n";
+        let der = keys::bare_csr_der(&tampered).expect("a bare request with a bad signature");
+        let (status, body) = blocked_claim_with_csr(&app, &owned, &tampered, &der).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert_eq!(known_rows(&db, &owned, "firewall").await, 1, "{body}");
+
+        let (pem, der) = bare_csr();
+        let (status, body) = blocked_claim_with_csr(&app, &owned, &pem, &der).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert_eq!(known_rows(&db, &owned, "firewall").await, 0, "{body}");
+    }
+
     /// R3-4: a row of the registration in use that never saw a value does not hide the known failure
     /// of another registration of the device.
     #[tokio::test]
@@ -8178,10 +8315,14 @@ grace = "1d"
 
     /// Ends the grace of every control that failed so far.
     async fn end_graces(db: &PgPool) {
-        sqlx::query("UPDATE control_failures SET first_failed_at = now() - interval '2 days'")
+        for table in ["control_failures", "known_failures"] {
+            sqlx::query(&format!(
+                "UPDATE {table} SET first_failed_at = now() - interval '2 days'"
+            ))
             .execute(db)
             .await
             .unwrap();
+        }
     }
 
     /// F1: a device with an approved enrolment under A1 in use and one under A2, older. The gateway

@@ -29,9 +29,9 @@ pub async fn load_with_causes(
 /// The stored starts, the causes of them, and which failures showed a known failing value. The
 /// known failure of a device and control (`known_failures`) has one owner, the device: it belongs to
 /// no registration, so it is read the same under every one, and a registration that goes takes
-/// nothing with it. Per control: a wait of this registration for the owner keeps its own start; a
-/// known failure takes the earlier of its start and the start of the row of this registration (the
-/// two are equal unless an operator moved one); a row that never saw a known value keeps its start.
+/// nothing with it. Per control: a known failure decides, with its stored start as it is, also when
+/// this registration waits for the owner's acceptance of the control; a row that never saw a known
+/// value keeps its own start and cause.
 pub async fn load_state(
     conn: &mut PgConnection,
     device: &Pseudonym,
@@ -54,20 +54,17 @@ pub async fn load_state(
     let (mut failures, mut waiting, mut seen) =
         (FirstFailures::new(), NotCollected::new(), ValueSeen::new());
     for (control, start, cause) in own {
+        if known.contains_key(&control) {
+            continue;
+        }
         if cause.as_deref() == Some(NOT_COLLECTED) {
             waiting.insert(control.clone());
-        } else if let Some(known_start) = known.get(&control) {
-            seen.insert(control.clone());
-            failures.insert(control, start.min(*known_start));
-            continue;
         }
         failures.insert(control, start);
     }
     for (control, start) in known {
-        if let std::collections::btree_map::Entry::Vacant(slot) = failures.entry(control.clone()) {
-            slot.insert(start);
-            seen.insert(control);
-        }
+        seen.insert(control.clone());
+        failures.insert(control, start);
     }
     Ok((failures, waiting, seen))
 }
@@ -81,8 +78,9 @@ const NOT_COLLECTED: &str = "not_collected";
 /// different cause than the stored one takes the start and the end of this claim: the stored start
 /// belongs to the old cause. A stored row with no cause has the cause `value`.
 ///
-/// A control with a known failing value also gets one `known_failures` row for the device, which
-/// keeps the earliest start. A control in `cleared` (judged passing by a claim that nothing
+/// A control with a known failing value also gets one `known_failures` row for the device. Its start
+/// is the earliest start the device holds for the control under any registration, and a later write
+/// only moves it earlier. The registration's own row takes that start, so its end follows it. A control in `cleared` (judged passing by a claim that nothing
 /// rejected) loses that row and its rows under every registration: only a pass clears a known
 /// failure. A claim that nothing accepted
 /// passes an empty `cleared`: it may add a failure and never removes a known one.
@@ -136,11 +134,28 @@ pub async fn save(
         }
     }
     sqlx::query(
+        "INSERT INTO known_failures (pseudonym, control, first_failed_at) \
+         SELECT $1, k.control, LEAST(k.start, COALESCE( \
+             (SELECT min(cf.first_failed_at) FROM control_failures cf WHERE cf.pseudonym = $1 AND cf.control = k.control), k.start)) \
+         FROM unnest($2::text[], $3::timestamptz[]) AS k(control, start) \
+         ON CONFLICT (pseudonym, control) DO UPDATE SET \
+             first_failed_at = LEAST(known_failures.first_failed_at, EXCLUDED.first_failed_at)",
+    )
+    .bind(device.as_str())
+    .bind(&known)
+    .bind(&known_starts)
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query(
         "INSERT INTO control_failures (pseudonym, manifest_hash, control, first_failed_at, grace_ends_at, cause) \
-         SELECT $1, $2, * FROM unnest($3::text[], $4::timestamptz[], $5::timestamptz[], $6::text[]) \
+         SELECT $1, $2, d.control, COALESCE(k.first_failed_at, d.start), d.deadline, d.cause \
+         FROM unnest($3::text[], $4::timestamptz[], $5::timestamptz[], $6::text[]) AS d(control, start, deadline, cause) \
+         LEFT JOIN known_failures k ON k.pseudonym = $1 AND k.control = d.control AND d.control = ANY($7) \
          ON CONFLICT (pseudonym, manifest_hash, control) DO UPDATE SET \
              first_failed_at = EXCLUDED.first_failed_at, grace_ends_at = EXCLUDED.grace_ends_at, cause = EXCLUDED.cause \
-         WHERE COALESCE(control_failures.cause, 'value') <> EXCLUDED.cause OR control_failures.first_failed_at = EXCLUDED.first_failed_at",
+         WHERE COALESCE(control_failures.cause, 'value') <> EXCLUDED.cause \
+             OR control_failures.first_failed_at = EXCLUDED.first_failed_at \
+             OR control_failures.control = ANY($7)",
     )
     .bind(device.as_str())
     .bind(manifest)
@@ -148,16 +163,7 @@ pub async fn save(
     .bind(&starts)
     .bind(&deadlines)
     .bind(&causes)
-    .execute(&mut *conn)
-    .await?;
-    sqlx::query(
-        "INSERT INTO known_failures (pseudonym, control, first_failed_at) \
-         SELECT $1, * FROM unnest($2::text[], $3::timestamptz[]) \
-         ON CONFLICT (pseudonym, control) DO NOTHING",
-    )
-    .bind(device.as_str())
     .bind(&known)
-    .bind(&known_starts)
     .execute(conn)
     .await?;
     Ok(())
@@ -333,7 +339,7 @@ mod tests {
             "the mark survives an unknown"
         );
 
-        // A failure that starts for another cause takes the mark of its own claim.
+        // A known failure beats a wait for the same control: the stored start and mark stay.
         let t2 = t0 + Duration::days(2);
         let waiting = NotCollected::from(["firewall".to_string()]);
         let by_acceptance = FirstFailures::from([("firewall".into(), t2)]);
@@ -351,7 +357,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             state(&mut conn, &device).await,
-            (by_acceptance, waiting, ValueSeen::new())
+            (start.clone(), NotCollected::new(), seen.clone())
         );
 
         // A pass deletes the row, so a later failure starts with no mark.
