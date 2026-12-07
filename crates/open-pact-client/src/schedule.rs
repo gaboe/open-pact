@@ -947,20 +947,24 @@ impl RegistrationAction {
 
 /// The bundle id of the enclosing `.app` of `program`, read from its `Contents/Info.plist`.
 /// `None` when the program is not inside an app, or the app has no readable bundle id.
+#[cfg(target_os = "macos")]
 fn associated_bundle(program: &Path) -> Option<String> {
     let app = program
         .ancestors()
         .find(|dir| dir.extension().is_some_and(|ext| ext == "app"))?;
-    let info = std::fs::read_to_string(app.join("Contents").join("Info.plist")).ok()?;
+    let info = plist::Value::from_file(app.join("Contents").join("Info.plist")).ok()?;
     let value = info
-        .split_once("<key>CFBundleIdentifier</key>")?
-        .1
-        .split_once("<string>")?
-        .1
-        .split_once("</string>")?
-        .0
+        .as_dictionary()?
+        .get("CFBundleIdentifier")?
+        .as_string()?
         .trim();
     (!value.is_empty()).then(|| value.to_owned())
+}
+
+/// Only macOS shows a job under its app, so the other systems never read the bundle.
+#[cfg(not(target_os = "macos"))]
+fn associated_bundle(_program: &Path) -> Option<String> {
+    None
 }
 
 /// The id of the OS job of `home`: the first 16 hex digits of the SHA-256 of the home path.
@@ -10427,6 +10431,7 @@ Write-Output 'refused'
     }
 
     #[test]
+    #[cfg(target_os = "macos")]
     fn launchd_names_the_app_that_holds_the_program() {
         let (_dir, program) = app_program(
             "<plist><dict><key>CFBundleIdentifier</key>\n<string>org.open-pact.open-pact</string></dict></plist>",
@@ -10440,11 +10445,56 @@ Write-Output 'refused'
     }
 
     #[test]
+    #[cfg(target_os = "macos")]
+    fn launchd_names_the_app_from_a_binary_info_plist() {
+        let (_dir, program) = app_program("");
+        let info = program
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("Info.plist");
+        let mut dict = plist::Dictionary::new();
+        dict.insert(
+            "CFBundleIdentifier".into(),
+            "org.open-pact.open-pact".into(),
+        );
+        plist::to_file_binary(&info, &dict).unwrap();
+        let plist = Job::new(&program, Path::new("/home/example/pact"))
+            .unwrap()
+            .plist();
+        assert!(plist.contains(
+            "<key>AssociatedBundleIdentifiers</key><array><string>org.open-pact.open-pact</string></array>"
+        ));
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn launchd_ignores_a_nested_bundle_identifier_key() {
+        let (_dir, program) = app_program(
+            "<plist version=\"1.0\"><dict>\
+             <key>Metadata</key><dict>\
+             <key>CFBundleIdentifier</key><string>org.example.other</string>\
+             </dict>\
+             <key>CFBundleIdentifier</key><string>org.open-pact.open-pact</string>\
+             </dict></plist>",
+        );
+        let plist = Job::new(&program, Path::new("/home/example/pact"))
+            .unwrap()
+            .plist();
+        assert!(plist.contains(
+            "<key>AssociatedBundleIdentifiers</key><array><string>org.open-pact.open-pact</string></array>"
+        ));
+        assert!(!plist.contains("org.example.other"));
+    }
+
+    #[test]
     fn launchd_names_no_app_for_a_program_outside_a_bundle() {
         assert!(!job().plist().contains("AssociatedBundleIdentifiers"));
     }
 
     #[test]
+    #[cfg(target_os = "macos")]
     fn launchd_names_no_app_when_the_bundle_has_no_identifier() {
         let (_dir, program) = app_program("not a plist");
         let plist = Job::new(&program, Path::new("/home/example/pact"))

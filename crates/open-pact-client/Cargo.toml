@@ -50,6 +50,7 @@ libc = "0.2"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 core-foundation = "0.10"
+plist = "1.10.5"
 security-framework = "3.7"
 security-framework-sys = "2.17"
 
