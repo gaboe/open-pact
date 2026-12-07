@@ -487,6 +487,41 @@ async fn an_unreachable_gateway_retains_local_evidence_and_reports_unknown_live_
 }
 
 #[tokio::test]
+async fn the_deadline_note_shows_only_when_a_deadline_is_unknown() {
+    let fixture = Fixture::new("grace_warning").await;
+    let mut report = fixture.report(true).await;
+    assert!(
+        report
+            .issues
+            .iter()
+            .all(|issue| !issue.deadline.starts_with("Exact deadline unknown"))
+    );
+    assert!(
+        !report
+            .limitations
+            .iter()
+            .any(|text| text == DEADLINE_LIMITATION)
+    );
+    assert!(
+        report
+            .limitations
+            .iter()
+            .any(|text| text == CERTIFICATE_LIMITATION)
+    );
+    report.issues[0].deadline = "Exact deadline unknown; the claim time is unreadable.".into();
+    report.finish();
+    report.finish();
+    assert_eq!(
+        report
+            .limitations
+            .iter()
+            .filter(|text| *text == DEADLINE_LIMITATION)
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
 async fn a_relative_deadline_becomes_an_absolute_time() {
     let fixture = Fixture::new("grace_warning").await;
     let report = fixture.report(true).await;

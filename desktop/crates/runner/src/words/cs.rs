@@ -128,6 +128,16 @@ pub const WORDS: Words = Words {
                 "Přesun úlohy na pozadí",
             ),
             ("Remove open-pact", "Odebrání open-pact"),
+            ("Company rules", "Pravidla firmy"),
+            (
+                "Install for the whole computer",
+                "Instalace pro celý počítač",
+            ),
+            ("Sent data", "Odeslaná data"),
+            (
+                "Receive links of a second start",
+                "Příjem odkazů z druhého spuštění",
+            ),
             ("Remove another copy", "Odebrání jiné kopie"),
             (
                 "Replace the installed command line tool",
@@ -1047,6 +1057,16 @@ pub const WORDS: Words = Words {
         failed: |why: &str| format!("selhalo: {why}"),
         manifest_changed: "firma změnila pravidla; nic jste neodsouhlasili",
         waits_for_approval: |steps: usize| format!("kroků čekajících na schválení: {steps}"),
+        joined: |approval| {
+            use open_pact_core::DeviceStatus;
+            match approval {
+                Some(DeviceStatus::Approved) => "zaregistrováno, schváleno",
+                Some(DeviceStatus::Pending) => "zaregistrováno, čeká na schválení",
+                Some(DeviceStatus::Revoked) => "zaregistrováno, zrušeno",
+                None => "zaregistrováno",
+            }
+            .into()
+        },
         unknown: |why: &str| format!("neznámé: {why}"),
     },
     schedule: ScheduleWords {
@@ -2078,6 +2098,10 @@ const LIBRARY: &[(&str, &str)] = &[
     (
         "The tool is installed, but Terminal setup failed: {words}. Add {} to your PATH by hand.",
         "Nástroj je nainstalován, ale nastavení Terminálu selhalo: {}. Přidejte {} do PATH ručně.",
+    ),
+    (
+        "The invitation was refused. It has expired or it was already used. Get a new invitation from the join page and try again.",
+        "Pozvánka byla odmítnuta. Vypršela, nebo už byla použita. Získejte novou pozvánku na stránce pro připojení a zkuste to znovu.",
     ),
     // The notes of the Terminal strip that the app writes itself.
     (

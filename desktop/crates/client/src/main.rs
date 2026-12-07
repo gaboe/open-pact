@@ -22,7 +22,7 @@ use runner::{
     engine::{self, Engine, Opened, Progress, Reply, owns_progress},
     lang::{self, Lang},
     ownership::{self, OtherCopy},
-    rejection::{held_manifest, requirement_label, result_value},
+    rejection::{held_manifest, requirement_label},
     status_text::*,
     text::*,
     theme::ThemeChoice,
@@ -689,8 +689,9 @@ impl Outcome {
             }
             Self::Status(status)
             | Self::Scheduled(status, _)
-            | Self::ComputerInstalled(status, _)
-            | Self::Joined(status, _, _) => verdict_text(w, status.verdict),
+            | Self::ComputerInstalled(status, _) => verdict_text(w, status.verdict),
+            // The registration shows its own result: the verdict is the one of the rules.
+            Self::Joined(status, _, _) => (e.joined)(status.approval.state),
             Self::NeedsElevation => e.needs_admin.into(),
             Self::Restarted => e.restarted.into(),
             Self::Check(check, _) if check.accepted => e.accepted.into(),
@@ -4081,10 +4082,12 @@ fn main() {
         std::env::current_exe()
             .and_then(|exe| runner::link::register_windows(&exe))
             .map(|how| match how {
-                runner::link::Registration::Machine { .. } => {
-                    "The machine install registers open-pact:// links (HKLM)".to_owned()
-                }
-                runner::link::Registration::User => "open-pact:// links open this app".to_owned(),
+                runner::link::Registration::Machine { .. } => runner::engine::Said::of(|w| {
+                    library_text(w, "The machine install registers open-pact:// links (HKLM)")
+                }),
+                runner::link::Registration::User => runner::engine::Said::of(|w| {
+                    library_text(w, "open-pact:// links open this app")
+                }),
             })
             .map_err(|e| e.to_string()),
     );
@@ -4093,7 +4096,8 @@ fn main() {
     #[cfg(windows)]
     engine.log.record(
         "Register the restart after an upgrade",
-        runner::restart::at_start(runner::restart::register_application_restart),
+        runner::restart::at_start(runner::restart::register_application_restart)
+            .map(|text| runner::engine::Said::of(|w| library_text(w, &text))),
     );
     // A second process that was given a link hands it to this window with a message; the link goes
     // into the same queue as a link of the command line.
@@ -5055,6 +5059,12 @@ mod tests {
         let changes = Outcome::Changes(samples::changes(), false);
         assert_eq!(changes.summary(&EN), "4 changes");
         assert_eq!(changes.summary(&CS), "4 změny");
+        // The registration log line shows the approval, not the verdict of the rules.
+        let mut approved = samples::report(open_pact_client::status::Verdict::ActionNeeded, 1);
+        approved.approval.state = Some(open_pact_core::DeviceStatus::Approved);
+        let joined = Outcome::Joined(approved, None, None);
+        assert_eq!(joined.summary(&EN), "registered, approved");
+        assert_eq!(joined.summary(&CS), "zaregistrováno, schváleno");
         let failed = Outcome::UninstallLost(
             "The restart as administrator was cancelled or did not start: x".into(),
         );

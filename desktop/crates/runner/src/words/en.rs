@@ -860,6 +860,16 @@ pub const WORDS: Words = Words {
         failed: |why: &str| format!("failed: {why}"),
         manifest_changed: "your company changed its rules; you agreed to nothing",
         waits_for_approval: |steps: usize| format!("{steps} steps wait for approval"),
+        joined: |approval| {
+            use open_pact_core::DeviceStatus;
+            match approval {
+                Some(DeviceStatus::Approved) => "registered, approved",
+                Some(DeviceStatus::Pending) => "registered, waiting for approval",
+                Some(DeviceStatus::Revoked) => "registered, revoked",
+                None => "registered",
+            }
+            .into()
+        },
         unknown: |why: &str| format!("unknown: {why}"),
     },
     schedule: ScheduleWords {

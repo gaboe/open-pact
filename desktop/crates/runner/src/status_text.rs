@@ -1346,15 +1346,21 @@ pub fn result_control(
     control: &ControlReport,
     os: Option<Os>,
 ) -> (String, String, bool) {
-    let value = match &control.value {
-        ControlValue::Null => String::new(),
-        other => crate::rejection::result_value(w, &control.id, &other.to_string()),
-    };
     (
         control_label(w, &control.id, os),
-        value,
+        result_shown(w, &control.id, &control.value),
         control.ok.unwrap_or(true),
     )
+}
+
+/// A value of "All results" in the words of the language. A number has its unit, the same as in
+/// the cards of what to fix.
+pub fn result_shown(w: &Words, id: &str, value: &ControlValue) -> String {
+    match value {
+        ControlValue::Null => String::new(),
+        ControlValue::Integer(_) => crate::rejection::measured_value(w, id, value),
+        other => crate::rejection::result_value(w, id, &other.to_string()),
+    }
 }
 
 /// The verdict of a status in the words of the language, for the operation log.
@@ -2391,7 +2397,7 @@ mod tests {
         let (title, value, ok) = result_control(&EN, &check.controls[0], this_os());
         assert_eq!(
             (title.as_str(), value.as_str(), ok),
-            ("Minimum password length", "4", false)
+            ("Minimum password length", "4 characters", false)
         );
         let unrequired = ControlReport {
             id: "disk_encryption".into(),
@@ -2517,7 +2523,7 @@ mod tests {
         let (title, value, ok) = result_control(&CS, &check.controls[0], this_os());
         assert_eq!(
             (title.as_str(), value.as_str(), ok),
-            ("Minimální délka hesla", "4", false)
+            ("Minimální délka hesla", "4 znaky", false)
         );
         // A control that the catalog does not know keeps its readable id in both languages.
         let future = ControlReport {
@@ -2550,6 +2556,47 @@ mod tests {
             "Zapnuto"
         );
         assert_eq!(requirement_label(&EN, "full_disk_encryption", "on"), "On");
+    }
+
+    #[test]
+    fn every_result_of_all_results_has_its_unit_like_the_cards_to_fix() {
+        let number = |id: &str, value: i32| ControlReport {
+            id: id.into(),
+            value: ControlValue::Integer(value),
+            ok: Some(true),
+        };
+        for (id, value, unit) in [
+            ("os_patch_age_days", 48, "stáří 48 dní"),
+            ("uptime_days", 3, "3 dny"),
+            ("password_min_length", 10, "10 znaků"),
+            ("screen_lock", 5, "5 minut"),
+        ] {
+            let shown = result_control(&CS, &number(id, value)).1;
+            assert_eq!(shown, unit, "{id}");
+            assert_eq!(
+                shown,
+                crate::rejection::measured_value(&CS, id, &ControlValue::Integer(value))
+            );
+        }
+        // The list that reads a claim without a check holds the same words.
+        assert_eq!(
+            result_shown(&CS, "password_min_length", &ControlValue::Integer(10)),
+            "10 znaků"
+        );
+    }
+
+    #[test]
+    fn the_value_hardware_only_of_the_startup_rule_reads_in_czech() {
+        use crate::rejection::measured_value;
+        let text = |value: &str| ControlValue::Text(value.into());
+        assert_eq!(
+            measured_value(&CS, "preboot_auth", &text("hardware_only")),
+            "Jen čip, bez hesla"
+        );
+        assert_ne!(
+            measured_value(&CS, "preboot_auth", &text("user_secret")),
+            "user secret"
+        );
     }
 
     #[test]

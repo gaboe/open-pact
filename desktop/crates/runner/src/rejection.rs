@@ -282,8 +282,10 @@ pub fn judge(
 /// for `null` that no control names.
 fn readable_value(w: &Words, id: &str, value: &str) -> Option<String> {
     let label = value_label(id, value, true);
-    let named = label != humanize(value);
-    (named || !(value.contains('_') || value == "null")).then(|| translate(w.check.values, &label))
+    let words = translate(w.check.values, &label);
+    // A label that the table has a row for is a name, also when it reads as the plain value.
+    let named = label != humanize(value) || words != label;
+    (named || !(value.contains('_') || value == "null")).then_some(words)
 }
 
 /// A value a device measured, as a short phrase such as "4 characters", "On" or "Never cleared". A

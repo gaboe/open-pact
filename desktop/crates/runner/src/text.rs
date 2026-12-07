@@ -24,6 +24,21 @@ pub struct Headline {
     pub detail: String,
 }
 
+/// A path as the window shows it. On Windows a join of `.config/open-pact` leaves a forward slash
+/// between backslashes, so every separator is shown as a backslash. Display only: the stored path,
+/// and the task id that is made from it, stay as they are.
+pub fn shown_path(path: &std::path::Path) -> String {
+    separators_shown(&path.display().to_string(), cfg!(windows))
+}
+
+fn separators_shown(path: &str, windows: bool) -> String {
+    if windows {
+        path.replace('/', "\\")
+    } else {
+        path.to_owned()
+    }
+}
+
 pub fn short_hash(hash: &str) -> String {
     hash.strip_prefix("sha256:")
         .unwrap_or(hash)
@@ -278,6 +293,18 @@ pub fn step_detail(w: &Words, detail: Option<&Value>) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_windows_path_is_shown_with_backslashes_only() {
+        assert_eq!(
+            super::separators_shown(r"C:\Users\x\.config/open-pact\device-tpm.key", true),
+            r"C:\Users\x\.config\open-pact\device-tpm.key"
+        );
+        assert_eq!(
+            super::separators_shown("/home/x/.config/open-pact", false),
+            "/home/x/.config/open-pact"
+        );
+    }
+
     use super::*;
 
     #[test]

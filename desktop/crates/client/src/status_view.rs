@@ -550,7 +550,7 @@ impl AppView {
         let count = rows.len();
         // The device key is a file: the card says where, in plain info style, not as an error.
         let key_line = self.key_file.as_ref().map(|path| {
-            (w.engine.device_key_file)(&path.display().to_string(), self.key_reason.as_deref())
+            (w.engine.device_key_file)(&runner::text::shown_path(path), self.key_reason.as_deref())
         });
         result = result.child(div().flex().flex_col().px(px(18.)).py(px(4.)).children(
             rows.into_iter().enumerate().map(|(index, (key, value))| {
@@ -802,7 +802,7 @@ impl AppView {
                         id.clone(),
                         (
                             control_label(w, id, this_os()).into_any_element(),
-                            result_value(w, id, &value.to_string()).into_any_element(),
+                            runner::status_text::result_shown(w, id, value).into_any_element(),
                         ),
                     ));
                 }
@@ -844,7 +844,12 @@ impl AppView {
                 .gap(px(10.))
                 .child(label(w.status.every_check))
                 .child(every);
-            for limitation in &status.limitations {
+            // The certificate sentence is a note for IT: the CLI text and the JSON keep it.
+            for limitation in status
+                .limitations
+                .iter()
+                .filter(|text| *text != open_pact_client::status::CERTIFICATE_LIMITATION)
+            {
                 every_card = every_card.child(note(library_text(w, limitation)));
             }
             view = view.child(every_card);

@@ -806,6 +806,8 @@ pub struct EngineWords {
     pub failed: fn(&str) -> String,
     pub manifest_changed: &'static str,
     pub waits_for_approval: fn(usize) -> String,
+    /// The result of the registration, not the verdict of the rules: the approval of the device.
+    pub joined: fn(Option<open_pact_core::DeviceStatus>) -> String,
     pub unknown: fn(&str) -> String,
 }
 
@@ -1955,6 +1957,18 @@ pub(crate) mod wording_checks {
             (en.engine.device_key_file)("/x", None),
             (en.engine.device_key_file)("/x", Some("no_usable_tpm")),
         );
+        for state in [
+            None,
+            Some(open_pact_core::DeviceStatus::Pending),
+            Some(open_pact_core::DeviceStatus::Approved),
+            Some(open_pact_core::DeviceStatus::Revoked),
+        ] {
+            assert_ne!(
+                (en.engine.joined)(state),
+                (cs.engine.joined)(state),
+                "EngineWords::joined {state:?}"
+            );
+        }
         assert_ne!(
             (en.engine.opened)("x", 2),
             (cs.engine.opened)("x", 2),
@@ -2131,6 +2145,7 @@ mod tests {
             (CS.engine.steps_done_left)(1, 2),
             (CS.engine.failed)("fictional error"),
             (CS.engine.waits_for_approval)(2),
+            (CS.engine.joined)(Some(open_pact_core::DeviceStatus::Approved)),
             (CS.engine.unknown)("fictional reason"),
             (CS.menu.quit)("open-pact"),
             (CS.update.check_newer)("0.1.1"),
@@ -2281,6 +2296,35 @@ mod tests {
             assert!(
                 gone.is_empty(),
                 "the library no longer writes ({language}): {gone:#?}"
+            );
+        }
+    }
+
+    /// The names that the client app gives its operations, as the Terminal strip shows them.
+    fn operation_names_of(source: &str) -> Vec<String> {
+        let mut names = Vec::new();
+        for opener in ["engine.call(", "engine.log.record("] {
+            for part in source.split(opener).skip(1) {
+                let part = part.trim_start();
+                if let Some((name, _)) =
+                    part.strip_prefix('"').and_then(|rest| rest.split_once('"'))
+                {
+                    names.push(name.to_owned());
+                }
+            }
+        }
+        names
+    }
+
+    #[test]
+    fn every_operation_name_of_the_client_app_has_a_czech_name() {
+        let names = operation_names_of(include_str!("../../../client/src/main.rs"));
+        assert!(names.len() > 10, "{names:?}");
+        for name in names {
+            assert_ne!(
+                translate(CS.chrome.operations, &name),
+                name,
+                "no Czech name for the operation: {name}"
             );
         }
     }

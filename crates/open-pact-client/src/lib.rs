@@ -1607,6 +1607,22 @@ fn write_temporary(
     result
 }
 
+/// What the gateway says for an unknown, an expired, a used and someone else's invitation.
+const INVALID_INVITATION_REASON: &str = "invalid or used invitation";
+
+/// The first line of a refused invitation. It does not tell the causes apart.
+pub const INVITATION_REFUSED: &str = "The invitation was refused. It has expired or it was already used. Get a new invitation from the join page and try again.";
+
+/// Whether the gateway refused the enrolment because of the invitation.
+fn invitation_refused(status: reqwest::StatusCode, body: &Value) -> bool {
+    status == reqwest::StatusCode::FORBIDDEN
+        && body["reasons"].as_array().is_some_and(|reasons| {
+            reasons
+                .iter()
+                .any(|reason| reason == INVALID_INVITATION_REASON)
+        })
+}
+
 /// The client's folder inside the user's profile: `.config/open-pact`.
 fn default_home_dir(profile: Option<PathBuf>) -> Result<PathBuf> {
     let profile = profile.context(if cfg!(windows) {
@@ -4620,7 +4636,14 @@ async fn join(
         } else {
             keys_stay_line(&home.0)
         };
-        println!("Enrolment refused ({status}): {body} {note}");
+        if invitation_refused(status, &body) {
+            // One text for an unknown, an expired and a used invitation, as the gateway answers
+            // them alike. The first line is what an app shows; the raw answer stays for IT.
+            println!("{INVITATION_REFUSED}");
+            println!("Gateway answer ({status}): {body} {note}");
+        } else {
+            println!("Enrolment refused ({status}): {body} {note}");
+        }
         return Ok(ExitCode::FAILURE);
     }
     let body: Value = parsed.context("decode the enrolment response")?;
@@ -16241,6 +16264,24 @@ grace = "1d"
         assert_eq!(last["result"], "enrolled");
         assert_eq!(last["device"], enrolment.device.as_str());
         assert_eq!(last["manifest_hash"], enrolment.manifest.as_str());
+    }
+
+    #[test]
+    fn a_refused_invitation_reads_as_one_plain_sentence_whatever_the_cause() {
+        use reqwest::StatusCode;
+        let refused = json!({"status":"denied","reasons":["invalid or used invitation"]});
+        assert!(invitation_refused(StatusCode::FORBIDDEN, &refused));
+        assert!(!invitation_refused(StatusCode::BAD_REQUEST, &refused));
+        assert!(!invitation_refused(
+            StatusCode::FORBIDDEN,
+            &json!({"status":"denied","reasons":["manifest not accepted"]})
+        ));
+        assert!(!invitation_refused(
+            StatusCode::FORBIDDEN,
+            &json!({"status":"denied"})
+        ));
+        assert!(!INVITATION_REFUSED.contains('{'));
+        assert!(INVITATION_REFUSED.contains("join page"));
     }
 
     #[tokio::test]

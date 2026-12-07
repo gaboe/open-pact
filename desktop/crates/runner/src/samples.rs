@@ -266,10 +266,7 @@ pub fn report_needs_action() -> Report {
     let mut report = online();
     report.schedule.job = "out of date; OS checked now".into();
     report.schedule.job_status = Some(JobStatus::Outdated);
-    report.limitations = vec![
-        "Exact grace deadlines are unavailable; the gateway returns text, not first-failure times."
-            .into(),
-    ];
+    report.limitations = vec![open_pact_client::status::CERTIFICATE_LIMITATION.into()];
     let finding = |text: &str, fix: &str| {
         issue(
             Urgency::Warning,
@@ -675,10 +672,7 @@ pub fn report_vpn_only() -> Report {
         .warnings
         .clear();
     report.issues = vec![vpn_issue()];
-    report.limitations = vec![
-        "Exact grace deadlines are unavailable; the gateway returns text, not first-failure times."
-            .into(),
-    ];
+    report.limitations = vec![open_pact_client::status::CERTIFICATE_LIMITATION.into()];
     report
 }
 

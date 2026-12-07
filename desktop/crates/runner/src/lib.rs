@@ -442,6 +442,20 @@ impl Runner {
         Ok(())
     }
 
+    /// Replaces what the log keeps of the output of the last command that ran `program` with
+    /// `args`, for a command whose whole output is no use to the reader.
+    pub fn replace_stdout(&self, program: &Path, args: &[String], stdout: String) {
+        let program = program.display().to_string();
+        let mut log = self.log.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = log
+            .iter_mut()
+            .rev()
+            .find(|entry| entry.program == program && entry.args == args)
+        {
+            entry.stdout = stdout;
+        }
+    }
+
     pub fn logs(&self) -> Vec<CommandLog> {
         self.log.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
