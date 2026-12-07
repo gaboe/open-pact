@@ -348,6 +348,13 @@ pub const WORDS: Words = Words {
         refresh_status: "Refresh status",
         show_every_check: "Show all results",
         hide_every_check: "Hide all results",
+        other_systems_rules: |count: i64| {
+            format!(
+                "+ {count} {} for other systems",
+                if count == 1 { "rule" } else { "rules" }
+            )
+        },
+        hide_other_systems: "Hide rules for other systems",
         send_results_automatically: "Automatic checks",
         last_result: "Last result",
         last_scheduled_result: "Last automatic result",

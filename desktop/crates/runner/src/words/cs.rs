@@ -381,6 +381,13 @@ pub const WORDS: Words = Words {
         refresh_status: "Obnovit stav",
         show_every_check: "Zobrazit všechny výsledky",
         hide_every_check: "Skrýt všechny výsledky",
+        other_systems_rules: |count: i64| {
+            format!(
+                "+ {count} {} pro jiné systémy",
+                plural(count, "pravidlo", "pravidla", "pravidel")
+            )
+        },
+        hide_other_systems: "Skrýt pravidla pro jiné systémy",
         send_results_automatically: "Automatické kontroly",
         last_result: "Poslední výsledek",
         last_scheduled_result: "Poslední automatický výsledek",

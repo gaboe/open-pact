@@ -817,6 +817,8 @@ struct AppView {
     /// What the Copy button of the Terminal strip says after a click.
     copy_note: CopyNote,
     all_controls: bool,
+    /// Whether the rules that only other systems ask for are open in the all-results list.
+    other_systems_open: bool,
     last_check: Option<ClaimReport>,
     /// Operation::Check runs now. Only its button shows the loading state.
     running_check: bool,
@@ -997,6 +999,7 @@ impl AppView {
             terminal: false,
             copy_note: CopyNote::default(),
             all_controls: false,
+            other_systems_open: false,
             last_check: None,
             running_check: false,
             check_line: None,

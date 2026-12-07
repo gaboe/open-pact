@@ -665,23 +665,60 @@ impl AppView {
         view =
             view.child(self.rules_card(w, cx, company, version, verified, review_pending(status)));
         if self.all_controls {
-            let mut every = table();
+            let mut every_rows: Vec<(String, (AnyElement, AnyElement))> = Vec::new();
             if let Some(check) = last_check {
                 for control in &check.controls {
                     let (name, value, ok) = result_control(w, control);
-                    every = every.child(row(
-                        name,
-                        div()
-                            .text_color(rgb(if ok { pal().good } else { pal().bad }))
-                            .child(value),
+                    let value = div()
+                        .text_color(rgb(if ok { pal().good } else { pal().bad }))
+                        .child(value);
+                    every_rows.push((
+                        control.id.clone(),
+                        (name.into_any_element(), value.into_any_element()),
                     ));
                 }
             } else if let Some(claim) = status.last_claim.as_ref() {
                 for (id, value) in &claim.results {
-                    every = every.child(row(
-                        control_label(w, id),
-                        result_value(w, id, &value.to_string()),
+                    every_rows.push((
+                        id.clone(),
+                        (
+                            control_label(w, id).into_any_element(),
+                            result_value(w, id, &value.to_string()).into_any_element(),
+                        ),
                     ));
+                }
+            }
+            let (shown_rows, other_rows) =
+                split_other_systems(every_rows, device.manifest, this_os());
+            let mut every = table();
+            for (_, (name, value)) in shown_rows {
+                every = every.child(row(name, value));
+            }
+            if !other_rows.is_empty() {
+                let count = i64::try_from(other_rows.len()).unwrap_or(i64::MAX);
+                let label = if self.other_systems_open {
+                    w.status.hide_other_systems.to_owned()
+                } else {
+                    (w.status.other_systems_rules)(count)
+                };
+                every = every.child(
+                    self.in_view(
+                        "other-systems",
+                        Button::new("other-systems")
+                            .label(label)
+                            .ghost()
+                            .small()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.other_systems_open = !this.other_systems_open;
+                                cx.notify();
+                            })),
+                        cx,
+                    ),
+                );
+                if self.other_systems_open {
+                    for (_, (name, value)) in other_rows {
+                        every = every.child(row(name, value));
+                    }
                 }
             }
             let mut every_card = card()
@@ -1044,6 +1081,33 @@ fn install_job_operation(machine_msi: bool) -> Operation {
     }
 }
 
+/// A row of the all-results list, with the id of its control first.
+type IdRow<T> = (String, T);
+
+/// Splits the rows of the all-results list into the rows to show and the rows of rules that only
+/// other systems ask for. A row is one of those when the manifest's requirement for `os` is exactly
+/// `n/a`. A row that the manifest does not name, or a list without an OS, stays shown.
+pub(super) fn split_other_systems<T>(
+    rows: Vec<IdRow<T>>,
+    manifest: Option<&open_pact_core::Manifest>,
+    os: Option<open_pact_core::Os>,
+) -> (Vec<IdRow<T>>, Vec<IdRow<T>>) {
+    let (other, shown): (Vec<IdRow<T>>, Vec<IdRow<T>>) = rows.into_iter().partition(|(id, _)| {
+        let (Some(manifest), Some(os)) = (manifest, os) else {
+            return false;
+        };
+        manifest.body().controls.iter().any(|control| {
+            control.id == *id
+                && matches!(
+                    control.required.get(&os),
+                    Some(open_pact_core::Accepted::Values(values))
+                        if values.0.len() == 1 && values.0.contains("n/a")
+                )
+        })
+    });
+    (shown, other)
+}
+
 #[cfg(test)]
 mod tests {
     // Named imports: a glob would bring in the `#[gpui::test]` macro in place of `#[test]`.
@@ -1257,5 +1321,92 @@ mod tests {
         );
         assert_eq!(ring_colors(false, 0, 1, false, true), vec![pal().warn]);
         assert_eq!(ring_colors(true, 0, 0, false, true), vec![pal().ring_track]);
+    }
+}
+
+#[cfg(test)]
+mod other_systems_tests {
+    use super::split_other_systems;
+    use open_pact_core::{Manifest, Os};
+    use runner::lang::Lang;
+
+    /// A fictional manifest: the firewall is required on Windows only, the password length on
+    /// macOS only, so each OS has one rule for the other systems.
+    fn fixture() -> Manifest {
+        let text = runner::samples::manifest_text(
+            "[[control]]
+id = \"firewall\"
+check = \"builtin:firewall@1\"
+output = [\"on\", \"off\", \"unknown\", \"n/a\"]
+required = { macos = \"n/a\", windows = \"on\", linux = \"n/a\" }
+grace = \"1d\"
+
+[[control]]
+id = \"password_min_length\"
+check = \"builtin:password_min_length@1\"
+output = { integer = { min = 0, max = 2147483647 }, values = [\"n/a\"] }
+required = { macos = { min = 10 }, windows = \"n/a\", linux = \"n/a\" }
+grace = \"1d\"
+",
+        );
+        Manifest::parse(text.as_bytes()).expect("a fictional manifest")
+    }
+
+    fn ids(rows: &[(String, ())]) -> Vec<&str> {
+        rows.iter().map(|(id, _)| id.as_str()).collect()
+    }
+
+    fn rows() -> Vec<(String, ())> {
+        ["firewall", "password_min_length", "not_in_manifest"]
+            .map(|id| (id.to_owned(), ()))
+            .to_vec()
+    }
+
+    #[test]
+    fn on_macos_the_windows_rule_is_folded_and_the_macos_rule_stays() {
+        let manifest = fixture();
+        let (shown, other) = split_other_systems(rows(), Some(&manifest), Some(Os::Macos));
+        assert_eq!(ids(&shown), ["password_min_length", "not_in_manifest"]);
+        assert_eq!(ids(&other), ["firewall"]);
+    }
+
+    #[test]
+    fn on_windows_the_macos_and_linux_rules_are_folded() {
+        let manifest = fixture();
+        let (shown, other) = split_other_systems(rows(), Some(&manifest), Some(Os::Windows));
+        assert_eq!(ids(&shown), ["firewall", "not_in_manifest"]);
+        assert_eq!(ids(&other), ["password_min_length"]);
+    }
+
+    #[test]
+    fn on_linux_the_windows_and_macos_rules_are_folded() {
+        let manifest = fixture();
+        let (shown, other) = split_other_systems(rows(), Some(&manifest), Some(Os::Linux));
+        assert_eq!(ids(&shown), ["not_in_manifest"]);
+        assert_eq!(ids(&other), ["firewall", "password_min_length"]);
+    }
+
+    #[test]
+    fn without_a_manifest_or_an_os_nothing_is_folded() {
+        let manifest = fixture();
+        let (shown, other) = split_other_systems(rows(), None, Some(Os::Macos));
+        assert_eq!(shown.len(), 3);
+        assert!(other.is_empty());
+        let (shown, other) = split_other_systems(rows(), Some(&manifest), None);
+        assert_eq!(shown.len(), 3);
+        assert!(other.is_empty());
+    }
+
+    #[test]
+    fn the_row_text_is_czech_and_english_with_the_plural_forms() {
+        let cs = &Lang::Cs.words().status;
+        assert_eq!((cs.other_systems_rules)(1), "+ 1 pravidlo pro jiné systémy");
+        assert_eq!((cs.other_systems_rules)(3), "+ 3 pravidla pro jiné systémy");
+        assert_eq!((cs.other_systems_rules)(6), "+ 6 pravidel pro jiné systémy");
+        assert_eq!(cs.hide_other_systems, "Skrýt pravidla pro jiné systémy");
+        let en = &Lang::En.words().status;
+        assert_eq!((en.other_systems_rules)(1), "+ 1 rule for other systems");
+        assert_eq!((en.other_systems_rules)(6), "+ 6 rules for other systems");
+        assert_eq!(en.hide_other_systems, "Hide rules for other systems");
     }
 }

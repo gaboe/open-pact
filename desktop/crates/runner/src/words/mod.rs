@@ -419,6 +419,10 @@ pub struct StatusWords {
     pub refresh_status: &'static str,
     pub show_every_check: &'static str,
     pub hide_every_check: &'static str,
+    /// The row that folds the rules that only other systems ask for; the argument is their count.
+    pub other_systems_rules: fn(i64) -> String,
+    /// The row that folds those rules again, while they are open.
+    pub hide_other_systems: &'static str,
     pub send_results_automatically: &'static str,
     pub last_result: &'static str,
     pub last_scheduled_result: &'static str,
@@ -1086,6 +1090,7 @@ pub(crate) mod wording_checks {
             EN.status.refresh_status,
             EN.status.show_every_check,
             EN.status.hide_every_check,
+            EN.status.hide_other_systems,
             EN.status.send_results_automatically,
             EN.status.last_result,
             EN.status.last_scheduled_result,
@@ -1290,6 +1295,7 @@ pub(crate) mod wording_checks {
             (EN.status.refresh_status, CS.status.refresh_status),
             (EN.status.show_every_check, CS.status.show_every_check),
             (EN.status.hide_every_check, CS.status.hide_every_check),
+            (EN.status.hide_other_systems, CS.status.hide_other_systems),
             (
                 EN.status.send_results_automatically,
                 CS.status.send_results_automatically,
