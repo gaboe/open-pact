@@ -105,6 +105,12 @@ Disk scope is the startup data volume on macOS and Windows. Linux scope is mount
 
 The portable [contract runner](../crates/open-pact-client/src/checks/contracts.rs) reads one [JSON case file per value](../crates/open-pact-client/tests/contracts). It derives the adapter from the case OS and registered value, then calls existing parsers and the package-host seam. Registry constants run through their registered function. Runnable cases with `observed` assert the current parser result and report the difference from `expected`. A case is skipped only when `known_diff` and `unrepresentable_input` both explain why its evidence cannot pass through the adapter. Skipped cases do not count toward result coverage.
 
+## Minimum client version
+
+The top-level `min_client = { version = "<major>.<minor>.<patch>", by = "<date>" }` of a manifest is not a control and the client measures nothing for it: the gateway compares the `client` of each claim with `version`, and the enforced manifest decides, so no owner consent is needed. Until `by` an older client gets the warning `client_version = <its version>, <version> or newer required, access ends in <time>`; from `by` on its claim is denied. `by` is one fixed date for all devices. Choose a date 7 days after the day you sign the manifest. An older client refuses a manifest with this key (`unknown field min_client`) at `join` and `accept`, and keeps sending claims under the manifest it signed until `by`.
+
+Deploy order: update every gateway pod first, then sign the manifest with `min_client`. A pod of an earlier version cannot read that manifest. Update the admin app first too, so it opens the manifest. A prerelease is older than its release (`0.11.0-rc.1` fails `0.11.0`).
+
 ## Windows device key
 
 An elevated administrator join tries a persisted, non-exportable ECDSA P-256 key through the Microsoft Platform Crypto Provider. The home stores only the key name in `device-tpm.key`. The report labels the key `tpm` and requests trust level `L1`; the gateway verifies it as `L0` because the client does not provide hardware attestation. A non-elevated join of a home with no device key stops before it sends anything. `--software-key` or an unavailable provider uses a software key. Existing keys stay in use. Key-marker or ACL errors stop the join.
