@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 use anyhow::{Context, bail};
-use open_pact_core::{EntryKind, Manifest, Os, Pseudonym, timestamp::rfc3339_secs};
+use open_pact_core::{EntryKind, Manifest, Pseudonym, timestamp::rfc3339_secs};
 use serde::Serialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -544,37 +544,48 @@ pub async fn heard(
     }
 }
 
-/// Stores the system of the newest claim under the enrolment `device` holds under `manifest`.
-pub async fn remember_os(
+/// Stores what the claim evaluation said about the owner's consent to the manifest `enforced`:
+/// `until` is the earliest end of the grace of a control the signed manifest does not collect. None
+/// clears the pair, as does a claim with no such control.
+pub async fn record_consent(
     conn: &mut PgConnection,
     device: &Pseudonym,
     manifest: &str,
-    os: Os,
+    enforced: Option<(&str, Option<OffsetDateTime>)>,
 ) -> anyhow::Result<()> {
-    sqlx::query("UPDATE devices SET os = $3 WHERE pseudonym = $1 AND manifest_hash = $2")
-        .bind(device.as_str())
-        .bind(manifest)
-        .bind(os.to_string())
-        .execute(conn)
-        .await?;
+    let (hash, until) = enforced.map_or((None, None), |(hash, until)| (Some(hash), until));
+    sqlx::query(
+        "UPDATE devices SET consent_manifest = $3, consent_until = $4 \
+         WHERE pseudonym = $1 AND manifest_hash = $2",
+    )
+    .bind(device.as_str())
+    .bind(manifest)
+    .bind(hash)
+    .bind(until)
+    .execute(conn)
+    .await?;
     Ok(())
 }
 
-/// The system of the newest claim under the enrolment of `device` under `manifest`, None before a
-/// claim wrote it.
-pub async fn last_os(
+/// The consent deadline the newest claim under the enrolment of `device` under `manifest` stored
+/// for the manifest `enforced`: None when that claim judged another manifest, or none yet, or no
+/// grace of a missing consent ends.
+pub async fn consent_deadline(
     conn: &mut PgConnection,
     device: &Pseudonym,
     manifest: &str,
-) -> anyhow::Result<Option<Os>> {
-    let os: Option<String> =
-        sqlx::query_scalar("SELECT os FROM devices WHERE pseudonym = $1 AND manifest_hash = $2")
-            .bind(device.as_str())
-            .bind(manifest)
-            .fetch_optional(conn)
-            .await?
-            .flatten();
-    Ok(os.and_then(|os| Os::ALL.into_iter().find(|known| known.to_string() == os)))
+    enforced: &str,
+) -> anyhow::Result<Option<OffsetDateTime>> {
+    Ok(sqlx::query_scalar(
+        "SELECT consent_until FROM devices \
+         WHERE pseudonym = $1 AND manifest_hash = $2 AND consent_manifest = $3",
+    )
+    .bind(device.as_str())
+    .bind(manifest)
+    .bind(enforced)
+    .fetch_optional(conn)
+    .await?
+    .flatten())
 }
 
 /// A device that the sweep just reported inactive, as stored.

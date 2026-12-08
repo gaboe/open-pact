@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 
-use open_pact_core::{FirstFailures, GraceEnds, Manifest, NotCollected, Pseudonym, ValueSeen};
+use open_pact_core::{FirstFailures, GraceEnds, NotCollected, Pseudonym, ValueSeen};
 use sqlx::PgConnection;
 use time::OffsetDateTime;
 
@@ -91,25 +91,6 @@ pub async fn load_state(
 
 const VALUE: &str = "value";
 const NOT_COLLECTED: &str = "not_collected";
-
-/// When access ends if the owner does not consent to `enforced`: the end the next claim of the device
-/// would count for the earliest control the signed manifest `consented` does not collect, from the
-/// failure starts the device holds under that registration. The same code as the evaluation of a
-/// claim decides it, so a change of the enforced grace or a known failing value is counted. None
-/// when no such control has a grace that ends.
-pub async fn consent_deadline(
-    conn: &mut PgConnection,
-    device: &Pseudonym,
-    consented: &Manifest,
-    enforced: &Manifest,
-    now: OffsetDateTime,
-) -> anyhow::Result<Option<OffsetDateTime>> {
-    let (failures, waiting, seen, _) = load_state(conn, device, consented.hash().as_str()).await?;
-    let os = crate::devices::last_os(conn, device, consented.hash().as_str()).await?;
-    Ok(open_pact_core::consent_deadline(
-        consented, enforced, os, now, &failures, &waiting, &seen,
-    ))
-}
 
 /// Stores the failing controls of a claim with the end of each grace that the claim decided.
 /// Two claims of one device racing converge: an insert keeps the earlier start. The end of a grace

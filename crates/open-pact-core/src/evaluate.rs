@@ -7,8 +7,8 @@ use crate::timestamp;
 
 use crate::manifest::RESERVED_CONTROL_ID;
 use crate::{
-    Accepted, Claim, ClientVersion, Control, ControlValue, Manifest, ManifestBody, ManifestHash,
-    Metadata, Os, Span, TrustLevel,
+    Accepted, Claim, ClientVersion, ControlValue, Manifest, ManifestHash, Metadata, Os, Span,
+    TrustLevel,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -293,73 +293,6 @@ pub fn evaluate(
     )
 }
 
-/// The signed control that collects `control` of the enforced manifest: the one with its id, when the
-/// enforced control runs the same check and reports no output the owner did not sign.
-fn collected_control<'a>(signed: &'a ManifestBody, control: &Control) -> Option<&'a Control> {
-    signed.control(&control.id).filter(|c| {
-        !crate::narrowing::check_changed(c, control)
-            && !crate::narrowing::output_widened(c, control)
-    })
-}
-
-/// The grace of an enforced control the signed manifest does not collect: the start it runs from,
-/// whether that start belongs to a known failing value, and the grace. A known failure keeps its
-/// start and its own grace, a wait for the owner keeps its start, and any other control starts at
-/// `now`.
-fn uncollected_grace(
-    control: &Control,
-    stored: Option<OffsetDateTime>,
-    stored_waits: bool,
-    stored_value_seen: bool,
-    now: OffsetDateTime,
-) -> (OffsetDateTime, bool, Grace) {
-    let known = stored.filter(|_| !stored_waits && stored_value_seen);
-    let since = known.or(stored.filter(|_| stored_waits)).unwrap_or(now);
-    (
-        since,
-        known.is_some(),
-        Grace::of(&control.grace, since, now),
-    )
-}
-
-/// When access ends if the owner does not accept `enforced`: the earliest end of the grace of a
-/// required control that `consented` does not collect, counted as the next claim of the device
-/// would count it from the stored starts. A control with no stored start ends at `now` plus its
-/// grace. `os` is the system of the device; with None, a control required on any system counts. None
-/// when no such control has a grace that ends, and when its grace has ended already.
-pub fn consent_deadline(
-    consented: &Manifest,
-    enforced: &Manifest,
-    os: Option<Os>,
-    now: OffsetDateTime,
-    first_failures: &FirstFailures,
-    stored_not_collected: &NotCollected,
-    stored_value_seen: &ValueSeen,
-) -> Option<OffsetDateTime> {
-    enforced
-        .body()
-        .controls
-        .iter()
-        .filter(|control| match os {
-            Some(os) => control.required.contains_key(&os),
-            None => !control.required.is_empty(),
-        })
-        .filter(|control| collected_control(consented.body(), control).is_none())
-        .filter_map(|control| {
-            let id = &control.id;
-            uncollected_grace(
-                control,
-                first_failures.get(id).copied(),
-                stored_not_collected.contains(id),
-                stored_value_seen.contains(id),
-                now,
-            )
-            .2
-            .end(now)
-        })
-        .min()
-}
-
 /// Evaluates a claim made under `consented`, the manifest the owner signed, while the gateway
 /// enforces `enforced`. `consented` decides what the claim may disclose; `enforced` decides the
 /// verdict. A required control of `enforced` that `consented` does not collect fails with its own
@@ -458,7 +391,10 @@ pub fn evaluate_under(
         let stored_waits = stored_not_collected.contains(&id);
         // The signed control counts as collected only when the enforced control runs the same check
         // and reports no output the owner did not sign.
-        let collected = collected_control(signed, control);
+        let collected = signed.control(&id).filter(|c| {
+            !crate::narrowing::check_changed(c, control)
+                && !crate::narrowing::output_widened(c, control)
+        });
         let Some(value) = claim
             .results
             .get(&control.id)
@@ -468,19 +404,15 @@ pub fn evaluate_under(
                 // A known failure keeps its start, its mark and its own grace: a change of the
                 // check or its output, or a wait for the owner, never restarts it. The start of
                 // another cause is not this one's: the grace starts at this claim.
-                let (since, known, grace) = uncollected_grace(
-                    control,
-                    stored,
-                    stored_waits,
-                    stored_value_seen.contains(&id),
-                    now,
-                );
+                let known = stored.filter(|_| !stored_waits && stored_value_seen.contains(&id));
+                let since = known.or(stored.filter(|_| stored_waits)).unwrap_or(now);
                 next.insert(id.clone(), since);
-                if known {
+                if known.is_some() {
                     next_value_seen.insert(id.clone());
                 } else {
                     next_not_collected.insert(id.clone());
                 }
+                let grace = Grace::of(&control.grace, since, now);
                 ends.insert(id.clone(), grace.end(now));
                 standing.insert(id.clone(), grace.standing(now));
                 if grace.denies() {
@@ -892,104 +824,6 @@ mod tests {
 
     fn since(hours: i64) -> FirstFailures {
         FirstFailures::from([("firewall".to_string(), now() - Duration::hours(hours))])
-    }
-
-    fn pw_changed(grace: &str) -> Manifest {
-        let toml = DEMO.replace(
-            "check = \"builtin:password_min_length@1\"\noutput = { integer = { min = 0, max = 2147483647 }, values = [\"none\"] }\nrequired = { macos = { min = 10 }, windows = { min = 10 }, linux = { min = 10 } }\ngrace = \"1d\"",
-            &format!("check = \"builtin:password_min_length@2\"\noutput = {{ integer = {{ min = 0, max = 2147483647 }}, values = [\"none\"] }}\nrequired = {{ macos = {{ min = 10 }}, windows = {{ min = 10 }}, linux = {{ min = 10 }} }}\ngrace = \"{grace}\""),
-        );
-        assert_ne!(toml, DEMO);
-        Manifest::parse(toml.as_bytes()).unwrap()
-    }
-
-    fn deadline(
-        enforced: &Manifest,
-        starts: &FirstFailures,
-        waiting: &NotCollected,
-        seen: &ValueSeen,
-    ) -> Option<OffsetDateTime> {
-        consent_deadline(
-            &manifest(),
-            enforced,
-            Some(Os::Macos),
-            now(),
-            starts,
-            waiting,
-            seen,
-        )
-    }
-
-    #[test]
-    fn the_consent_deadline_is_now_plus_the_grace_when_no_failure_is_stored() {
-        let got = deadline(
-            &pw_changed("1d"),
-            &FirstFailures::new(),
-            &NotCollected::new(),
-            &ValueSeen::new(),
-        );
-        assert_eq!(got, Some(now() + Duration::days(1)));
-        let same = deadline(
-            &manifest(),
-            &FirstFailures::new(),
-            &NotCollected::new(),
-            &ValueSeen::new(),
-        );
-        assert_eq!(same, None, "a manifest the owner signed owes no consent");
-    }
-
-    #[test]
-    fn the_consent_deadline_follows_the_grace_of_the_enforced_manifest() {
-        // A wait for acceptance began 10 minutes ago under a grace of 24 h; the enforced manifest
-        // gives 1 h.
-        let starts = FirstFailures::from([(
-            "password_min_length".to_string(),
-            now() - Duration::minutes(10),
-        )]);
-        let waiting = NotCollected::from(["password_min_length".to_string()]);
-        let got = deadline(&pw_changed("1h"), &starts, &waiting, &ValueSeen::new());
-        assert_eq!(got, Some(now() + Duration::minutes(50)));
-    }
-
-    #[test]
-    fn the_consent_deadline_counts_a_widened_control_with_a_known_failing_value() {
-        let toml = DEMO.replace(
-            "check = \"builtin:firewall@1\"\noutput = [\"on\", \"off\", \"unknown\"]",
-            "check = \"builtin:firewall@1\"\noutput = [\"on\", \"off\", \"partial\", \"unknown\"]",
-        );
-        let widened = Manifest::parse(
-            toml.replace(
-                "check = \"builtin:password_min_length@1\"",
-                "check = \"builtin:password_min_length@2\"",
-            )
-            .as_bytes(),
-        )
-        .unwrap();
-        let got = deadline(
-            &widened,
-            &since(20),
-            &NotCollected::new(),
-            &ValueSeen::from(["firewall".to_string()]),
-        );
-        assert_eq!(
-            got,
-            Some(now() + Duration::hours(4)),
-            "the firewall ends before the password"
-        );
-    }
-
-    #[test]
-    fn the_consent_deadline_skips_a_grace_that_has_ended() {
-        let got = deadline(
-            &pw_changed("1h"),
-            &FirstFailures::from([(
-                "password_min_length".to_string(),
-                now() - Duration::hours(5),
-            )]),
-            &NotCollected::from(["password_min_length".to_string()]),
-            &ValueSeen::new(),
-        );
-        assert_eq!(got, None);
     }
 
     #[test]

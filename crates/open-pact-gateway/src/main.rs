@@ -1248,26 +1248,17 @@ async fn device_status(
         .ok_or_else(device_denied)?;
     let mut answer = json!({"state": enrolment.state.as_str()});
     // A device under an older manifest owes its owner's consent to the one the gateway enforces. The
-    // deadline is the earliest end of a grace the next claim of the device would count for a control
-    // the signed manifest does not collect, as the evaluation of that claim counts it.
+    // deadline is what the last claim evaluation said, replayed: the earliest end of a grace of a
+    // control the signed manifest does not collect, only while that claim judged this manifest.
     if enrolment.manifest != enforced.as_str() {
-        let mut manifests = results::Manifests::new(&app.db, Some(app.manifest.as_ref()));
-        let consented = manifests
-            .get_via(&mut *conn, &enrolment.manifest)
-            .await
-            .map_err(internal)?;
-        let deadline = match consented {
-            Some(consented) => grace::consent_deadline(
-                &mut conn,
-                &request.pseudonym,
-                consented,
-                &app.manifest,
-                OffsetDateTime::now_utc(),
-            )
-            .await
-            .map_err(internal)?,
-            None => None,
-        };
+        let deadline = devices::consent_deadline(
+            &mut conn,
+            &request.pseudonym,
+            &enrolment.manifest,
+            enforced.as_str(),
+        )
+        .await
+        .map_err(internal)?;
         answer["consent"] = json!({"manifest": enforced, "deadline": deadline.map(results::stamp)});
     }
     Ok(Json(answer))
@@ -1801,7 +1792,8 @@ async fn claim(
     if enrolled {
         let (result, listed) = devices::claim_outcome(&warnings, &reasons, oversharing);
         // A claim that ends denied, here or at the certificate step, leaves no grace to count.
-        let grace_ends = if result == devices::ClaimResult::Denied {
+        let claim_denied = result == devices::ClaimResult::Denied;
+        let grace_ends = if claim_denied {
             first_failures.keys().map(|id| (id.clone(), None)).collect()
         } else {
             grace_ends
@@ -1829,6 +1821,17 @@ async fn claim(
             .await
             .map_err(internal)?;
             grace::save_omissions(&mut tx, &claim.device, manifest_hash, omitted, now)
+                .await
+                .map_err(internal)?;
+            // The consent deadline of the device status replays this evaluation. A claim that ends
+            // denied, here or later, leaves no grace to count.
+            let consent = consent_replay(&decision, now).map(|until| {
+                (
+                    app.manifest.hash().as_str(),
+                    until.filter(|_| !claim_denied),
+                )
+            });
+            devices::record_consent(&mut tx, &claim.device, manifest_hash, consent)
                 .await
                 .map_err(internal)?;
         }
@@ -1861,18 +1864,14 @@ async fn claim(
         .map_err(internal)?;
     }
     let came_back = if enrolled {
-        let came_back = record_heard(
+        record_heard(
             &mut tx,
             &claim.device,
             manifest_hash,
             app.rule().seconds(Some(consented.as_ref())),
         )
         .await
-        .map_err(internal)?;
-        devices::remember_os(&mut tx, &claim.device, manifest_hash, claim.os)
-            .await
-            .map_err(internal)?;
-        came_back
+        .map_err(internal)?
     } else {
         None
     };
@@ -1989,6 +1988,36 @@ fn certificate_expiry(
     );
     let end = OffsetDateTime::from_unix_timestamp((now + lease).unix_timestamp()).ok()?;
     (end > now).then_some(end)
+}
+
+/// What a claim evaluation said about the owner's consent to the enforced manifest. None when no
+/// `NotAccepted` reason came up. Otherwise the earliest end of the grace of one that still runs; that
+/// is None when one already denies, and when no grace ends.
+fn consent_replay(
+    decision: &open_pact_core::Decision,
+    now: OffsetDateTime,
+) -> Option<Option<OffsetDateTime>> {
+    use open_pact_core::{Decision, Grace, Reason, timestamp::MAX};
+    let (reasons, warnings): (&[Reason], &[Reason]) = match decision {
+        Decision::Allow { warnings } => (&[], warnings),
+        Decision::Deny { reasons, warnings } => (reasons, warnings),
+    };
+    let is_wait = |reason: &&Reason| matches!(reason, Reason::NotAccepted { .. });
+    let ended = reasons.iter().any(|reason| is_wait(&reason));
+    if !ended && !warnings.iter().any(|reason| is_wait(&reason)) {
+        return None;
+    }
+    let end = warnings
+        .iter()
+        .filter_map(|reason| match reason {
+            Reason::NotAccepted {
+                grace: Grace::Left(left),
+                ..
+            } if *left != MAX => now.checked_add(*left),
+            _ => None,
+        })
+        .min();
+    Some(end.filter(|_| !ended))
 }
 
 /// When the first warning of an accepted claim turns into a denial. None when no warning has a
@@ -7836,11 +7865,11 @@ grace = "1d"
         }
     }
 
-    /// A device under an older manifest gets the consent the gateway asks of it, with the end of the
-    /// grace of its last claim. A device on the enforced manifest gets none.
+    /// The consent deadline of the device status replays what the last claim evaluation said, and
+    /// only while that claim judged the manifest the gateway enforces now.
     #[tokio::test]
     #[ignore = "needs TEST_DATABASE_URL"]
-    async fn the_device_status_names_the_consent_deadline_of_a_device_under_an_older_manifest() {
+    async fn the_device_status_replays_the_consent_deadline_of_the_last_claim_evaluation() {
         let a = manifest_a();
         let (app, db) = test_app_with(DEMO, 10, 100).await;
         store_version(&db, &a).await;
@@ -7853,104 +7882,92 @@ grace = "1d"
                 post_json(&app, "/v1/device/status", &request).await
             }
         };
+        let consent_of = |body: &Value| {
+            assert_eq!(body["consent"]["manifest"], hash_of(DEMO), "{body}");
+            body["consent"]["deadline"].as_str().map(at)
+        };
+        let day = |deadline: Option<OffsetDateTime>| {
+            let left = deadline.expect("a deadline") - OffsetDateTime::now_utc();
+            assert!(
+                left > time::Duration::hours(23) && left <= time::Duration::days(1),
+                "the grace of 1d: {left}"
+            );
+        };
 
-        // No claim met the new control yet: the grace a claim would get starts now.
+        // No claim yet: the consent is asked and no date is named.
         let (status, body) = status_of(&older).await;
         assert_eq!(status, StatusCode::OK, "{body}");
-        assert_eq!(body["consent"]["manifest"], hash_of(DEMO));
-        let left = at(body["consent"]["deadline"].as_str().expect("a deadline"))
-            - OffsetDateTime::now_utc();
-        assert!(
-            left > time::Duration::hours(23) && left <= time::Duration::days(1),
-            "the grace of 1d from now: {left}"
-        );
+        assert_eq!(consent_of(&body), None);
 
-        // The claim starts the grace of 1d for the control that the signed manifest lacks.
+        // The claim starts the grace of 1d for the control the signed manifest lacks.
         let claim = claim_under(&app, &older.device, &a).await;
         let (status, body) = send_claim(&app, &older.device, &claim, Some(&a)).await;
         assert_eq!(status, StatusCode::OK, "{body}");
-        assert!(
-            body["warnings"].to_string().contains("access ends in"),
-            "{body}"
-        );
-        let os: Option<String> = sqlx::query_scalar("SELECT os FROM devices WHERE pseudonym = $1")
-            .bind(older.pseudonym.as_str())
-            .fetch_one(&db)
-            .await
-            .unwrap();
-        assert_eq!(os.as_deref(), Some("linux"), "the claim stores its system");
         let (status, body) = status_of(&older).await;
         assert_eq!(status, StatusCode::OK, "{body}");
-        assert_eq!(body["consent"]["manifest"], hash_of(DEMO));
-        let deadline = at(body["consent"]["deadline"].as_str().expect("a deadline"));
-        let left = deadline - OffsetDateTime::now_utc();
-        assert!(
-            left > time::Duration::hours(23) && left <= time::Duration::days(1),
-            "the grace of 1d: {left}"
-        );
+        day(consent_of(&body));
 
-        let (status, body) = status_of(&current).await;
+        // The gateway moved on from the manifest of that claim (A, then B, now this one): no date
+        // until a claim under the enforced manifest says one.
+        sqlx::query("UPDATE devices SET consent_manifest = 'sha256:b', consent_until = now() + interval '1 hour' WHERE pseudonym = $1")
+            .bind(older.pseudonym.as_str())
+            .execute(&db)
+            .await
+            .unwrap();
+        let (_, body) = status_of(&older).await;
+        assert_eq!(
+            consent_of(&body),
+            None,
+            "a claim under B says nothing about C"
+        );
+        let claim = claim_under(&app, &older.device, &a).await;
+        let (status, body) = send_claim(&app, &older.device, &claim, Some(&a)).await;
         assert_eq!(status, StatusCode::OK, "{body}");
-        assert_eq!(body, json!({"state": "approved"}));
-    }
+        let (_, body) = status_of(&older).await;
+        day(consent_of(&body));
 
-    /// The deadline follows the enforced manifest: the grace of a wait that an earlier manifest began
-    /// at 24 h ends by the 1 h of the manifest the gateway enforces now.
-    #[tokio::test]
-    #[ignore = "needs TEST_DATABASE_URL"]
-    async fn the_consent_deadline_follows_the_enforced_grace_not_the_stored_end() {
-        let a = manifest_a();
-        let c = DEMO.replace(
-            PASSWORD_RULE,
-            &PASSWORD_RULE.replace(r#"grace = "1d""#, r#"grace = "1h""#),
-        );
-        assert_ne!(c, DEMO);
-        let (app, db) = test_app_with(&c, 10, 100).await;
-        store_version(&db, &a).await;
-        let owned = device_on(&db, &a).await;
+        // A grace that ended denies the claim: no date.
         sqlx::query(
-            "INSERT INTO control_failures (pseudonym, manifest_hash, control, first_failed_at, grace_ends_at, cause)              VALUES ($1, $2, 'password_min_length', now() - interval '10 minutes', now() + interval '23 hours 50 minutes', 'not_collected')",
+            "UPDATE control_failures SET first_failed_at = now() - interval '2 days' WHERE pseudonym = $1",
         )
-        .bind(owned.pseudonym.as_str())
-        .bind(hash_of(&a))
+        .bind(older.pseudonym.as_str())
         .execute(&db)
         .await
         .unwrap();
-        let request = auth_request(&app, &owned.device, DeviceAuthPurpose::DeviceStatus).await;
-        let (status, body) = post_json(&app, "/v1/device/status", &request).await;
-        assert_eq!(status, StatusCode::OK, "{body}");
-        let left = at(body["consent"]["deadline"].as_str().expect("a deadline"))
-            - OffsetDateTime::now_utc();
-        assert!(
-            left > time::Duration::minutes(49) && left <= time::Duration::minutes(50),
-            "10 minutes of the 1 h are gone: {left}"
-        );
-    }
+        let claim = claim_under(&app, &older.device, &a).await;
+        let (status, _) = send_claim(&app, &older.device, &claim, Some(&a)).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let (_, body) = status_of(&older).await;
+        assert_eq!(consent_of(&body), None);
+        let stored: Option<String> =
+            sqlx::query_scalar("SELECT consent_manifest FROM devices WHERE pseudonym = $1")
+                .bind(older.pseudonym.as_str())
+                .fetch_one(&db)
+                .await
+                .unwrap();
+        assert_eq!(stored.as_deref(), Some(hash_of(DEMO).as_str()));
 
-    /// A control with a known failing value, whose output the enforced manifest widens, runs on its
-    /// own stored start: its 4 h left end before the 24 h of a new control.
-    #[tokio::test]
-    #[ignore = "needs TEST_DATABASE_URL"]
-    async fn the_consent_deadline_counts_a_known_failing_value_before_a_new_control() {
-        let a = manifest_a();
-        let widened = DEMO.replace(
-            "check = \"builtin:firewall@1\"\noutput = [\"on\", \"off\", \"unknown\"]",
-            "check = \"builtin:firewall@1\"\noutput = [\"on\", \"off\", \"partial\", \"unknown\"]",
-        );
-        assert_ne!(widened, DEMO);
-        let (app, db) = test_app_with(&widened, 10, 100).await;
-        store_version(&db, &a).await;
-        let owned = device_on(&db, &a).await;
-        known_failure(&db, &owned, &a, "20 hours", true).await;
-        let request = auth_request(&app, &owned.device, DeviceAuthPurpose::DeviceStatus).await;
-        let (status, body) = post_json(&app, "/v1/device/status", &request).await;
+        // A claim with no missing consent clears the pair, and a device on the enforced manifest
+        // gets no consent at all.
+        sqlx::query("UPDATE devices SET consent_manifest = 'sha256:b', consent_until = now() WHERE pseudonym = $1")
+            .bind(current.pseudonym.as_str())
+            .execute(&db)
+            .await
+            .unwrap();
+        let claim = claim_under(&app, &current.device, DEMO).await;
+        let (status, body) = send_claim(&app, &current.device, &claim, Some(DEMO)).await;
         assert_eq!(status, StatusCode::OK, "{body}");
-        let left = at(body["consent"]["deadline"].as_str().expect("a deadline"))
-            - OffsetDateTime::now_utc();
-        assert!(
-            left > time::Duration::hours(3) && left <= time::Duration::hours(4),
-            "the firewall has 4 h left: {left}"
-        );
+        let cleared: (Option<String>, Option<OffsetDateTime>) = sqlx::query_as(
+            "SELECT consent_manifest, consent_until FROM devices WHERE pseudonym = $1",
+        )
+        .bind(current.pseudonym.as_str())
+        .fetch_one(&db)
+        .await
+        .unwrap();
+        assert_eq!(cleared, (None, None));
+        let (status, body) = status_of(&current).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body, json!({"state": "approved"}));
     }
 
     /// A device that joined under a new manifest keeps the known failure of its older registration
