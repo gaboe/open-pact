@@ -8,7 +8,8 @@ that holds the release files. Nothing here derives a file name from the version,
 a rename in the packaging tools cannot leave a dead link. The script exits 1 and
 names each installer that is missing or ambiguous.
 
-client-release.yml passes the output to gh release create with --notes-file.
+client-release.yml passes the output to gh release create with --notes-file. When
+docs/release-notes/<tag>.md exists, its text follows the download table.
 """
 
 from __future__ import annotations
@@ -115,6 +116,10 @@ def main(argv: list[str]) -> int:
         print(error, file=sys.stderr)
         return 1
     sys.stdout.write(notes(args.tag, args.repo, files))
+    changes = Path(__file__).resolve().parents[2] / "docs" / "release-notes" / f"{args.tag}.md"
+    if changes.is_file():
+        sys.stdout.write("\n")
+        sys.stdout.write(changes.read_text(encoding="utf-8"))
     return 0
 
 

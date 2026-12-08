@@ -710,6 +710,22 @@ class ReleaseNotesTest(unittest.TestCase):
             (Path(tmp.name) / name).touch()
         return Path(tmp.name)
 
+    def test_the_notes_file_of_the_tag_follows_the_table_when_it_exists(self):
+        repo_notes = HERE.parents[1] / "docs" / "release-notes"
+        tag = "v9.9.9"
+        path = repo_notes / f"{tag}.md"
+        self.assertFalse(path.exists())
+        dist = self.dist(installers(tag))
+        without = release_notes(tag, dist)
+        self.assertEqual(without.returncode, 0, without.stderr)
+        self.addCleanup(lambda: path.unlink(missing_ok=True))
+        path.write_text("# open-pact 9.9.9\n\nUpgrade first.\n", encoding="utf-8")
+        with_notes = release_notes(tag, dist)
+        self.assertEqual(with_notes.returncode, 0, with_notes.stderr)
+        self.assertTrue(with_notes.stdout.startswith(without.stdout))
+        self.assertTrue(with_notes.stdout.endswith("\n# open-pact 9.9.9\n\nUpgrade first.\n"))
+        self.assertNotIn("Upgrade first.", without.stdout)
+
     def test_the_table_links_the_six_installers_under_the_names_dist_holds(self):
         for tag in ("v1.2.3", "v1.2.3-rc.1"):
             names = installers(tag)
