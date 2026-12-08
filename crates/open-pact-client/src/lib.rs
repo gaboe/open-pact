@@ -3179,11 +3179,36 @@ async fn fetch_my_entries_once(
     Ok(Ok(response.error_for_status()?.json().await?))
 }
 
+/// What the gateway owes the owner of a device under an older manifest: consent to the manifest it
+/// enforces now. `deadline` is when access ends without it, as the gateway computed it, in RFC 3339;
+/// it is None while no claim has started a grace.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub(crate) struct Consent {
+    pub(crate) manifest: ManifestHash,
+    pub(crate) deadline: Option<String>,
+}
+
+/// The answer of `/v1/device/status`. An old gateway sends no `consent`.
+#[derive(Deserialize)]
+pub(crate) struct DeviceAnswer {
+    pub(crate) state: DeviceStatus,
+    #[serde(default)]
+    pub(crate) consent: Option<Consent>,
+}
+
 async fn status_after_log_denial(
     http: &reqwest::Client,
     home: &Home,
     enrolment: &Enrolment,
 ) -> Result<DeviceStatus> {
+    Ok(device_answer(http, home, enrolment).await?.state)
+}
+
+async fn device_answer(
+    http: &reqwest::Client,
+    home: &Home,
+    enrolment: &Enrolment,
+) -> Result<DeviceAnswer> {
     let device = DeviceKey::load(&home.0)?;
     let gateway = base(&enrolment.gateway);
     let nonce: Nonce = http
@@ -3204,19 +3229,14 @@ async fn status_after_log_denial(
         device_key: device.public_key(),
         signature: device.sign(&statement)?,
     };
-    #[derive(Deserialize)]
-    struct Status {
-        state: DeviceStatus,
-    }
-    let status: Status = http
+    Ok(http
         .post(format!("{gateway}/v1/device/status"))
         .json(&request)
         .send()
         .await?
         .error_for_status()?
         .json()
-        .await?;
-    Ok(status.state)
+        .await?)
 }
 
 async fn fetch_my_entries_for_wait(

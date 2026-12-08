@@ -87,7 +87,7 @@ impl Fixture {
         let probe = closed.local_addr().unwrap().to_string();
         let toml = fixture_manifest(&witness, (state == "off_vpn").then_some(probe.as_str()));
         let manifest = Manifest::parse(toml.as_bytes()).unwrap();
-        let enforced_toml = if state == "accept_pending" {
+        let enforced_toml = if state.starts_with("accept_pending") {
             toml.replace("company.example", "new-policy.example")
         } else {
             toml.clone()
@@ -150,6 +150,13 @@ impl Fixture {
             "revoked" => "revoked",
             _ => "approved",
         };
+        // What the gateway says of the consent: the enforced manifest and the end of the grace, or the
+        // end of the grace of another manifest.
+        let consent = match state {
+            "accept_pending_dated" => Some((enforced.clone(), "2026-12-15T09:00:00Z")),
+            "accept_pending_other" => Some((signed.clone(), "2026-12-15T09:00:00Z")),
+            _ => None,
+        };
         let stored_text = stored_checkpoint.clone();
         let gateway = FakeGateway::start_with(move |line, nth| {
             if line == "GET /v1/log/checkpoint"
@@ -162,7 +169,13 @@ impl Fixture {
                 "GET /v1/log/key" => (200, log.clone()),
                 "GET /v1/log/checkpoint" => (200, checkpoint.clone()),
                 "POST /v1/nonce" => (200, json!({"nonce":"status-nonce"}).to_string()),
-                "POST /v1/device/status" => (200, json!({"state":approval}).to_string()),
+                "POST /v1/device/status" => {
+                    let mut answer = json!({"state":approval});
+                    if let Some((manifest, deadline)) = &consent {
+                        answer["consent"] = json!({"manifest": manifest, "deadline": deadline});
+                    }
+                    (200, answer.to_string())
+                }
                 "GET /v1/log/proof/consistency?from=1&to=2" => (503, "try later".into()),
                 _ => not_found(),
             };
@@ -410,6 +423,34 @@ async fn local_mode_makes_no_requests_and_leaves_live_answers_unknown() {
             "a file-only report must not promise live OK: {state}"
         );
     }
+}
+
+/// The deadline of the consent is the gateway's structured answer, never a time read from a claim
+/// text: it counts only for the manifest this status read, and its absence is no date.
+#[tokio::test]
+async fn the_consent_deadline_comes_from_the_gateway_answer_for_the_enforced_manifest() {
+    for (state, expected) in [
+        ("accept_pending_dated", Some("2026-12-15T09:00:00Z")),
+        // The gateway names another manifest than the one it enforces here: no date.
+        ("accept_pending_other", None),
+        // An old gateway sends no consent: no date.
+        ("accept_pending", None),
+        ("approved_ok", None),
+    ] {
+        let fixture = Fixture::new(state).await;
+        let report = fixture.report(true).await;
+        let evidence = report.manifest.as_ref().unwrap();
+        assert_eq!(evidence.consent_deadline.as_deref(), expected, "{state}");
+        assert_eq!(
+            report.render().contains("Consent deadline: "),
+            expected.is_some(),
+            "{state}"
+        );
+    }
+    // A local status asks nobody: no date.
+    let fixture = Fixture::new("accept_pending_dated").await;
+    let report = fixture.report(false).await;
+    assert_eq!(report.manifest.unwrap().consent_deadline, None);
 }
 
 #[tokio::test]

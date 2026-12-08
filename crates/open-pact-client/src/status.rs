@@ -75,6 +75,11 @@ pub struct ManifestEvidence {
     pub signed: ManifestHash,
     pub enforced: Option<ManifestHash>,
     pub agreement: String,
+    /// When access ends if the owner does not consent to the enforced manifest, in RFC 3339. The
+    /// gateway names it in a structured answer, and only for the manifest the status read from it
+    /// now. None when the manifest agrees, when the status is local, and when no grace runs yet.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub consent_deadline: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -437,6 +442,7 @@ async fn collect_with_pending(
         signed: enrolment.manifest.clone(),
         enforced: None,
         agreement: "unknown; gateway not checked".into(),
+        consent_deadline: None,
     });
     if let Some(manifest) = &manifest {
         report.schedule.policy_defined = manifest.body().schedule.is_some();
@@ -546,6 +552,16 @@ async fn collect_with_pending(
                         }
                         .into();
                         evidence.enforced = Some(enforced.clone());
+                        // The date counts only for the manifest this status read from the gateway:
+                        // an answer about another one says nothing of this consent.
+                        evidence.consent_deadline = live
+                            .consent
+                            .as_ref()
+                            .filter(|consent| consent.manifest == *enforced)
+                            .filter(|_| *enforced != enrolment.manifest)
+                            .and_then(|consent| consent.deadline.as_deref())
+                            .and_then(open_pact_core::timestamp::parse_rfc3339)
+                            .map(timestamp);
                     }
                     if live
                         .enforced
@@ -716,6 +732,7 @@ impl std::error::Error for EnrolmentChanged {}
 
 struct Live {
     approval: Option<DeviceStatus>,
+    consent: Option<crate::Consent>,
     enforced: Option<ManifestHash>,
     log: std::result::Result<(), LogFailure>,
     vpn: Option<bool>,
@@ -849,10 +866,14 @@ async fn refresh(
         };
     }
     // Do not authenticate to a gateway whose pinned keys or signature changed.
-    let approval = if log.is_ok() {
-        Some(crate::status_after_log_denial(&http, home, enrolment).await?)
+    let answer = if log.is_ok() {
+        Some(crate::device_answer(&http, home, enrolment).await?)
     } else {
         None
+    };
+    let (approval, consent) = match answer {
+        Some(answer) => (Some(answer.state), answer.consent),
+        None => (None, None),
     };
     let vpn = if let Some(probe) = manifest
         .body()
@@ -874,6 +895,7 @@ async fn refresh(
     let enforced = log.is_ok().then_some(enforced);
     Ok(Live {
         approval,
+        consent,
         enforced,
         log,
         vpn,
@@ -935,6 +957,9 @@ pub(crate) fn access_span(message: &str) -> Option<(&str, time::Duration)> {
     (1..=2).contains(&parts).then_some((span, total))
 }
 
+/// The wording of the gateway when a control comes from a manifest that waits for the owner's consent.
+const NEW_RULES_WAIT: &str = " is required by a new manifest that waits for your acceptance";
+
 /// A fact for IT in the text and JSON of the status. The desktop card leaves it out.
 pub const CERTIFICATE_LIMITATION: &str =
     "An accepted saved response does not prove a verified certificate install.";
@@ -953,6 +978,11 @@ fn warning_deadline(
     response_time: &str,
     now: OffsetDateTime,
 ) -> String {
+    // The time of new company rules is no text to parse: `status --online` takes it from the
+    // gateway's structured answer, as `consent_deadline` of the manifest evidence.
+    if message.contains(NEW_RULES_WAIT) {
+        return "Exact deadline unknown here; `status --online` gives the consent deadline.".into();
+    }
     let Some((span, left)) = access_span(message) else {
         return "Exact deadline unknown; the gateway warning gives no time.".into();
     };
@@ -1393,14 +1423,19 @@ impl Report {
     fn manifest_text(&self) -> String {
         match &self.manifest {
             Some(manifest) => format!(
-                "Manifest agreement: {}.\nSigned: {}\nEnforced: {}",
+                "Manifest agreement: {}.\nSigned: {}\nEnforced: {}{}",
                 manifest.agreement,
                 manifest.signed,
                 manifest
                     .enforced
                     .as_ref()
                     .map(ToString::to_string)
-                    .unwrap_or_else(|| "unknown; gateway not checked".into())
+                    .unwrap_or_else(|| "unknown; gateway not checked".into()),
+                manifest
+                    .consent_deadline
+                    .as_ref()
+                    .map(|deadline| format!("\nConsent deadline: {deadline}"))
+                    .unwrap_or_default()
             ),
             None => "Manifest agreement: no enrolled manifest.".into(),
         }
