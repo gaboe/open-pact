@@ -300,9 +300,22 @@ pub(crate) fn windows_toast_invocation(powershell: PathBuf, text: &str) -> Invoc
     }
 }
 
-/// Shows the notice. Under `cfg(test)` it does nothing: a test never shows a notice.
 #[cfg(test)]
-pub(crate) fn deliver(_text: &str) -> Delivery {
+thread_local! {
+    static SHOWN: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The texts that `deliver` was asked to show in this thread since the last call. A test shows
+/// nothing: it reads these texts instead.
+#[cfg(test)]
+pub(crate) fn take_shown() -> Vec<String> {
+    SHOWN.with(|shown| std::mem::take(&mut *shown.borrow_mut()))
+}
+
+/// Under `cfg(test)` it shows nothing: it keeps the text for `take_shown` and returns `Nobody`.
+#[cfg(test)]
+pub(crate) fn deliver(text: &str) -> Delivery {
+    SHOWN.with(|shown| shown.borrow_mut().push(text.to_owned()));
     Delivery::Nobody
 }
 
@@ -342,9 +355,11 @@ fn run(invocation: &Invocation) -> Delivery {
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
     crate::child_window::hide(&mut command);
-    match command.status() {
-        Ok(status) if status.success() => Delivery::Shown,
-        _ => Delivery::Failed,
+    // The notice waits for nobody: a dialog that the user has not closed must not hold the job, its
+    // certificate step or its claim lock. A child that is dropped here runs on by itself.
+    match command.spawn() {
+        Ok(_child) => Delivery::Shown,
+        Err(_) => Delivery::Failed,
     }
 }
 

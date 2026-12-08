@@ -11707,6 +11707,37 @@ grace = "1d"
         assert_eq!(accepted, [""; 0], "cases that replaced the installed pair");
     }
 
+    /// The scheduled run hands the warnings of its accepted answer to the notice. The tests of the
+    /// answer and of the notice alone do not see a run that drops them.
+    #[tokio::test]
+    async fn the_scheduled_run_gives_the_warning_of_its_answer_to_the_notice() {
+        let warning = "client_version = 0.10.2, 0.11.0 or newer required, access ends in 2d 5h";
+        let fixture = claim_fixture_slow(
+            None,
+            |signed| signed.to_string(),
+            grown_checkpoint,
+            valid_pair,
+            None,
+            None,
+            (Duration::ZERO, json!([warning])),
+        )
+        .await;
+        crate::notify::take_shown();
+        tick_under(&fixture, &always_every_55_minutes())
+            .await
+            .unwrap();
+        let shown = crate::notify::take_shown();
+        assert_eq!(
+            shown.len(),
+            1,
+            "the notice of the answer is shown once: {shown:?}"
+        );
+        assert!(
+            shown[0].contains("2 days 5 hours") || shown[0].contains("2 dny 5 hodin"),
+            "{shown:?}"
+        );
+    }
+
     /// The warnings of an accepted answer reach the caller when the answer is verified, also when the
     /// certificate step that follows fails, and the claim log is not read for them.
     #[tokio::test]
