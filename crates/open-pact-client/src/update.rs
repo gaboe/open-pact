@@ -5,7 +5,7 @@ use std::future::Future;
 use std::path::Path;
 use std::time::Duration;
 
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
 const CHECK_LIMIT: Duration = Duration::from_secs(3);
 const OPT_OUT: &str = "OPEN_PACT_NO_UPDATE_CHECK";
@@ -15,11 +15,6 @@ pub struct Notice {
     pub current: String,
     pub latest: String,
     pub command: Option<&'static str>,
-}
-
-#[derive(Deserialize)]
-struct Release {
-    tag_name: String,
 }
 
 impl Notice {
@@ -58,8 +53,8 @@ fn machine_upgrade(exe: &Path, machine: &Path, latest: &str) -> Option<String> {
 
 fn latest_release_url() -> String {
     format!(
-        "https://api.github.com/repos/{}/releases/latest",
-        crate::machine::REPOSITORY
+        "https://github.com/{}/releases/latest",
+        crate::machine::REPOSITORY,
     )
 }
 
@@ -113,7 +108,12 @@ async fn check(
     if switch == Some("1") {
         return None;
     }
-    let tag = fetch_tag(url, limit, current).await?;
+    let redirect = fetch_latest_redirect(url, limit, current).await?;
+    let path = redirect.strip_prefix("https://github.com/")?;
+    let (_, tag) = path.split_once("/releases/tag/")?;
+    if tag.is_empty() || tag.contains('/') {
+        return None;
+    }
     let text = tag.strip_prefix('v')?;
     let latest = semver::Version::parse(text).ok()?;
     if !latest.pre.is_empty() {
@@ -132,9 +132,9 @@ async fn check(
     })
 }
 
-async fn fetch_tag(url: &str, limit: Duration, current: &str) -> Option<String> {
+async fn fetch_latest_redirect(url: &str, limit: Duration, current: &str) -> Option<String> {
     let http = crate::http_client_with(limit, limit).ok()?;
-    let release: Release = http
+    let response = http
         .get(url)
         .header(
             reqwest::header::USER_AGENT,
@@ -142,13 +142,16 @@ async fn fetch_tag(url: &str, limit: Duration, current: &str) -> Option<String> 
         )
         .send()
         .await
-        .ok()?
-        .error_for_status()
-        .ok()?
-        .json()
-        .await
         .ok()?;
-    Some(release.tag_name)
+    if !response.status().is_redirection() {
+        return None;
+    }
+    response
+        .headers()
+        .get(reqwest::header::LOCATION)?
+        .to_str()
+        .ok()
+        .map(str::to_owned)
 }
 
 /// Homebrew and Scoop own their copies, so only they get a command. The desktop app updates its own copy.
@@ -178,7 +181,7 @@ mod tests {
         assert_eq!(
             latest_release_url(),
             format!(
-                "https://api.github.com/repos/{}/releases/latest",
+                "https://github.com/{}/releases/latest",
                 crate::machine::REPOSITORY
             )
         );
@@ -215,8 +218,7 @@ mod tests {
                     .unwrap()
                     .push(String::from_utf8_lossy(&head).to_lowercase());
                 let reply = format!(
-                    "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{reply}",
-                    reply.len()
+                    "HTTP/1.1 {status} X\r\nlocation: {reply}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
                 );
                 let _ = stream.write_all(reply.as_bytes()).await;
             }
@@ -225,7 +227,7 @@ mod tests {
     }
 
     async fn notice(reply: &'static str, current: &str) -> Option<Notice> {
-        let mock = mock(200, reply).await;
+        let mock = mock(302, reply).await;
         check(
             None,
             &mock.url,
@@ -238,7 +240,11 @@ mod tests {
 
     #[tokio::test]
     async fn a_newer_release_gives_a_notice_with_the_brew_command() {
-        let mock = mock(200, r#"{"tag_name":"v0.6.1"}"#).await;
+        let mock = mock(
+            302,
+            "https://github.com/gaboe/open-pact/releases/tag/v0.6.1",
+        )
+        .await;
         let found = check(
             None,
             &mock.url,
@@ -261,60 +267,102 @@ mod tests {
 
     #[tokio::test]
     async fn versions_compare_as_numbers_not_text() {
-        let found = notice(r#"{"tag_name":"v0.10.0"}"#, "0.9.3").await.unwrap();
+        let found = notice(
+            "https://github.com/gaboe/open-pact/releases/tag/v0.10.0",
+            "0.9.3",
+        )
+        .await
+        .unwrap();
         assert_eq!(found.latest, "0.10.0");
     }
 
     #[tokio::test]
     async fn the_same_or_an_older_release_gives_no_notice() {
-        assert!(notice(r#"{"tag_name":"v0.6.0"}"#, "0.6.0").await.is_none());
-        assert!(notice(r#"{"tag_name":"v0.5.9"}"#, "0.6.0").await.is_none());
         assert!(
-            notice(r#"{"tag_name":"v0.6.0"}"#, "0.6.0+build.1")
-                .await
-                .is_none()
+            notice(
+                "https://github.com/gaboe/open-pact/releases/tag/v0.6.0",
+                "0.6.0"
+            )
+            .await
+            .is_none()
+        );
+        assert!(
+            notice(
+                "https://github.com/gaboe/open-pact/releases/tag/v0.5.9",
+                "0.6.0"
+            )
+            .await
+            .is_none()
+        );
+        assert!(
+            notice(
+                "https://github.com/gaboe/open-pact/releases/tag/v0.6.0",
+                "0.6.0+build.1"
+            )
+            .await
+            .is_none()
         );
     }
 
     #[tokio::test]
     async fn a_stable_release_is_newer_than_the_release_candidate_before_it() {
-        let found = notice(r#"{"tag_name":"v0.6.0"}"#, "0.6.0-rc.1")
-            .await
-            .unwrap();
+        let found = notice(
+            "https://github.com/gaboe/open-pact/releases/tag/v0.6.0",
+            "0.6.0-rc.1",
+        )
+        .await
+        .unwrap();
         assert_eq!(found.latest, "0.6.0");
     }
 
     #[tokio::test]
     async fn build_metadata_on_the_running_version_does_not_hide_a_newer_release() {
-        let found = notice(r#"{"tag_name":"v0.6.1"}"#, "0.6.0+build.1")
-            .await
-            .unwrap();
+        let found = notice(
+            "https://github.com/gaboe/open-pact/releases/tag/v0.6.1",
+            "0.6.0+build.1",
+        )
+        .await
+        .unwrap();
         assert_eq!(found.latest, "0.6.1");
     }
 
     #[tokio::test]
     async fn build_metadata_on_the_latest_release_does_not_make_it_newer() {
         assert!(
-            notice(r#"{"tag_name":"v0.6.0+build.2"}"#, "0.6.0+build.1")
-                .await
-                .is_none()
+            notice(
+                "https://github.com/gaboe/open-pact/releases/tag/v0.6.0+build.2",
+                "0.6.0+build.1"
+            )
+            .await
+            .is_none()
         );
         assert!(
-            notice(r#"{"tag_name":"v0.6.0+build.1"}"#, "0.6.0")
-                .await
-                .is_none()
+            notice(
+                "https://github.com/gaboe/open-pact/releases/tag/v0.6.0+build.1",
+                "0.6.0"
+            )
+            .await
+            .is_none()
         );
     }
 
     #[tokio::test]
     async fn a_malformed_or_failed_answer_gives_no_notice() {
         for (status, reply) in [
-            (200, "not json"),
-            (200, r#"{"name":"0.6.1"}"#),
-            (200, r#"{"tag_name":"latest"}"#),
-            (200, r#"{"tag_name":"v0.6"}"#),
-            (200, r#"{"tag_name":"v0.6.1-rc.1"}"#),
-            (500, r#"{"tag_name":"v0.6.1"}"#),
+            (302, "https://github.com/gaboe/open-pact/releases/latest"),
+            (
+                302,
+                "https://github.com/gaboe/open-pact/releases/tag/latest",
+            ),
+            (302, "https://github.com/gaboe/open-pact/releases/tag/v0.6"),
+            (
+                302,
+                "https://github.com/gaboe/open-pact/releases/tag/v0.6.1-rc.1",
+            ),
+            (
+                500,
+                "https://github.com/gaboe/open-pact/releases/tag/v0.6.1",
+            ),
         ] {
             let mock = mock(status, reply).await;
             let found = check(None, &mock.url, Duration::from_secs(3), "0.6.0", None).await;
@@ -364,7 +412,11 @@ mod tests {
 
     #[tokio::test]
     async fn the_opt_out_makes_no_request() {
-        let mock = mock(200, r#"{"tag_name":"v0.6.1"}"#).await;
+        let mock = mock(
+            302,
+            "https://github.com/gaboe/open-pact/releases/tag/v0.6.1",
+        )
+        .await;
         let found = check(Some("1"), &mock.url, Duration::from_secs(3), "0.6.0", None).await;
         assert!(found.is_none());
         assert!(mock.heads.lock().unwrap().is_empty());

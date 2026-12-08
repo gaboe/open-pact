@@ -138,6 +138,11 @@ pub fn checks_enabled(variable: Option<&str>) -> bool {
 
 /// The call for the latest release. Both platforms ship curl.
 pub fn check_invocation(platform: Platform) -> Invocation {
+    let output = if platform == Platform::Windows {
+        "NUL"
+    } else {
+        "/dev/null"
+    };
     Invocation::new(
         &if platform == Platform::Windows {
             windows_curl()
@@ -145,10 +150,16 @@ pub fn check_invocation(platform: Platform) -> Invocation {
             "curl".to_owned()
         },
         &[
-            "-fsSL",
-            "-m",
+            "-fsS",
+            "-o",
+            output,
+            "-w",
+            "%{redirect_url}",
+            "--connect-timeout",
             "5",
-            &format!("https://api.github.com/repos/{REPOSITORY}/releases/latest"),
+            "-m",
+            "20",
+            &format!("https://github.com/{REPOSITORY}/releases/latest"),
         ],
     )
 }
@@ -201,12 +212,21 @@ pub fn manifest_version(manifest: &str) -> Option<String> {
     version_key(version).map(|_| version.to_owned())
 }
 
-/// The version in `tag_name` of a GitHub release document, without a leading `v`.
-pub fn latest_version(release: &str) -> Option<String> {
-    let value: Value = serde_json::from_str(release).ok()?;
-    let tag = value.get("tag_name")?.as_str()?.trim();
+/// The version in a GitHub latest-release redirect URL, without a leading `v`.
+pub fn latest_version(redirect_url: &str) -> Result<String, &'static str> {
+    let path = redirect_url
+        .strip_prefix("https://github.com/")
+        .ok_or("latest release URL is not an HTTPS GitHub URL")?;
+    let (_, tag) = path
+        .split_once("/releases/tag/")
+        .ok_or("latest release URL is missing /releases/tag/")?;
+    if tag.is_empty() || tag.contains('/') {
+        return Err("latest release URL has an invalid tag path");
+    }
     let version = tag.strip_prefix('v').unwrap_or(tag);
-    version_key(version).map(|_| version.to_owned())
+    version_key(version)
+        .map(|_| version.to_owned())
+        .ok_or("latest release URL has an invalid version tag")
 }
 
 /// True when `latest` is a higher version than `current`. A prerelease sorts before its release.
@@ -1185,7 +1205,7 @@ pub fn check(runner: &Runner) -> Result<Option<String>, CheckError> {
 }
 
 /// Runs the check `call` and logs its answer. A check that fails or breaks off logs the start of
-/// its answer, cut, as a check without a version does: the release document never stays in the log.
+/// its answer, cut, as a check without a version does: the release URL never stays in the log.
 fn check_call(
     runner: &Runner,
     call: &Invocation,
@@ -1205,7 +1225,13 @@ fn check_call(
         }
     };
     let latest = match source {
-        CheckSource::Release => latest_version(&log.stdout),
+        CheckSource::Release => match latest_version(&log.stdout) {
+            Ok(version) => Some(version),
+            Err(error) => {
+                log_answer(runner, log.index, None, error);
+                return Err(CheckError::Run(error.to_owned()));
+            }
+        },
         CheckSource::ScoopBucket => manifest_version(&log.stdout),
     };
     // The log keeps the version that was found, not the whole answer of the server: hundreds of
@@ -2336,15 +2362,12 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn the_log_of_the_update_check_holds_the_version_and_not_the_release_document() {
-        let release = format!(
-            r#"{{"tag_name":"v0.10.4","assets":[{}]}}"#,
-            vec![r#"{"name":"a-very-long-file-name.zip"}"#; 200].join(",")
-        );
-        let version = latest_version(&release);
-        assert_eq!(version.as_deref(), Some("0.10.4"));
+    fn the_log_of_the_update_check_holds_the_version_and_not_the_release_url() {
+        let redirect_url = "https://github.com/gaboe/open-pact/releases/tag/v0.10.4";
+        let version = latest_version(redirect_url);
+        assert_eq!(version.as_deref(), Ok("0.10.4"));
         assert_eq!(
-            logged_answer(version.as_deref(), &release),
+            logged_answer(version.as_ref().ok().map(String::as_str), redirect_url),
             "latest release: 0.10.4"
         );
     }
@@ -2409,18 +2432,25 @@ mod tests {
     }
 
     #[test]
-    fn the_release_document_gives_its_version_or_nothing() {
+    fn the_release_redirect_gives_its_version_or_a_clear_error() {
         assert_eq!(
-            latest_version(r#"{"tag_name":"v0.1.1"}"#).as_deref(),
-            Some("0.1.1")
+            latest_version("https://github.com/gaboe/open-pact/releases/tag/v0.1.1").as_deref(),
+            Ok("0.1.1")
         );
         assert_eq!(
-            latest_version(r#"{"tag_name":"0.2.0"}"#).as_deref(),
-            Some("0.2.0")
+            latest_version("https://github.com/gaboe/open-pact/releases/tag/0.2.0").as_deref(),
+            Ok("0.2.0")
         );
-        assert_eq!(latest_version(r#"{"tag_name":"nightly"}"#), None);
-        assert_eq!(latest_version(r#"{"message":"Not Found"}"#), None);
-        assert_eq!(latest_version("not json"), None);
+        assert_eq!(
+            latest_version("https://github.com/gaboe/open-pact/releases/tag/v0.2.0-rc.1")
+                .as_deref(),
+            Ok("0.2.0-rc.1")
+        );
+        assert_eq!(
+            latest_version("https://github.com/gaboe/open-pact/releases/latest"),
+            Err("latest release URL is missing /releases/tag/")
+        );
+        assert!(latest_version("https://github.com/gaboe/open-pact/releases/tag/nightly").is_err());
     }
 
     #[test]
@@ -3309,12 +3339,28 @@ mod tests {
     }
 
     #[test]
-    fn the_check_uses_curl_with_a_five_second_limit() {
+    fn the_check_uses_curl_with_a_twenty_second_limit_and_reads_only_the_redirect() {
         let mac = check_invocation(Platform::Mac);
-        let url = format!("https://api.github.com/repos/{REPOSITORY}/releases/latest");
+        let url = format!("https://github.com/{REPOSITORY}/releases/latest");
         assert_eq!(mac.program, "curl");
-        assert_eq!(mac.args, ["-fsSL", "-m", "5", url.as_str()]);
+        assert_eq!(
+            mac.args,
+            [
+                "-fsS",
+                "-o",
+                "/dev/null",
+                "-w",
+                "%{redirect_url}",
+                "--connect-timeout",
+                "5",
+                "-m",
+                "20",
+                url.as_str()
+            ]
+        );
+        assert!(!mac.args.iter().any(|arg| arg.contains("api.github.com")));
         assert_eq!(check_invocation(Platform::Windows).program, windows_curl());
+        assert_eq!(check_invocation(Platform::Windows).args[2], "NUL");
     }
 
     #[test]
