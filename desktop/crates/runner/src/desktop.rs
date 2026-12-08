@@ -2120,6 +2120,8 @@ pub fn launch<V: Render + 'static>(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
                     titlebar: Some(titlebar_options(name)),
+                    // The strip above owns the drag and the double click, so AppKit does not handle them too.
+                    app_owns_titlebar_drag: cfg!(target_os = "macos"),
                     window_min_size: min_size.map(|(width, height)| size(px(width), px(height))),
                     ..Default::default()
                 },

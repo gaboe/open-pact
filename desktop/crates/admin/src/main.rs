@@ -1416,6 +1416,8 @@ impl Render for AppView {
                 div()
                     .absolute()
                     .inset_0()
+                    // The overlay starts below the top strip, so the strip keeps its colour and its drag.
+                    .top(px(runner::desktop::TOP_INSET))
                     // Nothing under the overlay may get a mouse event while a dialog is open.
                     .occlude()
                     .bg(rgba(pal().scrim))
