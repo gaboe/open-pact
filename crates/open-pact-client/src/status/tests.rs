@@ -1248,10 +1248,14 @@ async fn sending_that_is_off_with_a_saved_system_choice_is_told_apart_from_a_use
     let item = report
         .issues
         .iter()
-        .find(|issue| issue.message == "Automatic sending is off, but the signed manifest has a schedule.")
+        .find(|issue| {
+            issue.message == "Automatic sending is off, but the signed manifest has a schedule."
+        })
         .expect("the signed schedule is listed as off");
     assert!(
-        item.command.as_deref().is_some_and(|command| command.ends_with("schedule on --system")),
+        item.command
+            .as_deref()
+            .is_some_and(|command| command.ends_with("schedule on --system")),
         "{:?}",
         item.command
     );

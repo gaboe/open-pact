@@ -483,7 +483,10 @@ async fn collect_with_pending(
             // A SYSTEM job turns on only through its elevated step: the item has no button, so the
             // app never runs the plain `schedule on` as the user.
             let (fix, action) = if config.run_as == crate::device_config::RunAs::System {
-                ("From an elevated prompt, install the job for the signed schedule.", "schedule on --system")
+                (
+                    "From an elevated prompt, install the job for the signed schedule.",
+                    "schedule on --system",
+                )
             } else {
                 ("Turn automatic sending on.", "schedule on")
             };
