@@ -3355,7 +3355,11 @@ impl AppView {
                     ))
                     .child(list)
                     .children(
-                        widened_notes(w, changes.schedule_widened, turns_on)
+                        widened_notes(
+                            w,
+                            changes.schedule_widened,
+                            changes.schedule.as_deref().filter(|_| turns_on),
+                        )
                             .into_iter()
                             .map(note),
                     )

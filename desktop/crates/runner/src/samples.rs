@@ -93,6 +93,7 @@ fn base() -> Report {
             job_status: None,
             system_job: false,
             system_job_pending: false,
+            system_job_off: false,
             system_job_last_check: None,
             system_job_results: Default::default(),
             pending_job_status: None,
@@ -954,7 +955,9 @@ pub fn changes() -> AcceptPreview {
         ],
         // No schedule line changed here, so the core counts no widening.
         schedule_widened: false,
-        schedule_defined: true,
+        schedule: Some(
+            "only while vpn.example.org answers at 10.0.0.1:443, every 55 minutes, and at once when a result gets worse or a failing control passes again".into(),
+        ),
     }
 }
 
@@ -1217,7 +1220,7 @@ pub fn changes_vpn_schedule() -> (AcceptPreview, bool) {
             Some(words(&new)),
         )],
         schedule_widened: widened,
-        schedule_defined: true,
+        schedule: Some(words(&new)),
     };
     assert!(widened);
     (preview, false)

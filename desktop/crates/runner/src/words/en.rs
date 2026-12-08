@@ -368,10 +368,14 @@ pub const WORDS: Words = Words {
             )
         },
         hide_other_systems: "Hide rules for other systems",
-        schedule_details: |policy: &str, on: bool| {
+        schedule_details: |policy: &str, on: Option<bool>| {
             format!(
                 "Automatic checks: {}. Schedule of the company rules: {}.",
-                if on { "on" } else { "off" },
+                match on {
+                    Some(true) => "on",
+                    Some(false) => "off",
+                    None => "unknown",
+                },
                 policy.trim_end_matches('.')
             )
         },

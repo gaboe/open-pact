@@ -311,13 +311,13 @@ impl AppView {
     /// notice with the removal button.
     /// The schedule of the signed company rules in words, and whether automatic checks are on,
     /// for the Details for IT. None when there is no status or the rules set no schedule.
-    pub(super) fn schedule_line(&self) -> Option<(&str, bool)> {
+    pub(super) fn schedule_line(&self) -> Option<(&str, Option<bool>)> {
         let Screen::Status(status) = &self.screen else {
             return None;
         };
         status.schedule.policy_defined.then_some((
             status.schedule.policy.as_str(),
-            status.schedule.owner_consented == Some(true),
+            status.schedule.owner_consented,
         ))
     }
 

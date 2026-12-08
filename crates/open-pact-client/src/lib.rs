@@ -5480,15 +5480,7 @@ fn manifest_change_list(old: &Manifest, new: &Manifest) -> Vec<ManifestChange> {
         minimum_words(now),
     );
     let schedule_words = |manifest: &open_pact_core::ManifestBody| {
-        manifest.schedule.as_ref().map_or_else(
-            || "none".to_owned(),
-            |schedule| {
-                let text = schedule.to_string();
-                text.strip_prefix("Automatic claims: ")
-                    .unwrap_or(&text)
-                    .to_owned()
-            },
-        )
+        schedule_policy(manifest).unwrap_or_else(|| "none".to_owned())
     };
     term(
         "schedule",
@@ -5549,36 +5541,25 @@ async fn accept(home: &Home, yes: bool, insecure_dev: bool, executable: &Path) -
 pub const MANIFEST_CHANGED: &str =
     "The manifest changed since you read it. Nothing was signed or sent. Read it again.";
 
-/// Whether signing the manifest `new` turns automatic sending on: it defines a schedule, sending
-/// is off, and the owner did not choose off. One rule for the fresh sign, the resumed sign and the
-/// already-signed case, so a retry after a crash or a failed install finishes the job.
+/// Whether signing the manifest `new` turns automatic sending on. One rule for the fresh sign,
+/// the resumed sign, the already-signed retry and the review screens, so a retry after a crash or
+/// a failed install finishes the job.
 fn sending_turns_on(home: &Home, new: &Manifest) -> bool {
     let config = device_config::DeviceConfig::load(home).unwrap_or_default();
-    accept_turns_sending_on(&config, new.body().schedule.is_some())
+    signing_turns_sending_on(&config, new.body().schedule.is_some())
 }
 
-/// The one rule: a schedule is defined, sending is off, the owner did not choose off, and no join
-/// is unfinished (`join_unfinished`, which only step 5 clears; or an approval that an older client stored and no answered step 5). A join that waits for IT or has a SYSTEM job pending finishes those by itself.
-fn accept_turns_sending_on(config: &device_config::DeviceConfig, schedule_defined: bool) -> bool {
+/// The one rule: a schedule is defined, sending is off, and no join is unfinished
+/// (`join_unfinished`, which only step 5 clears; or an approval that an older client stored and no
+/// answered step 5). A join that waits for IT or has a SYSTEM job pending finishes those by itself.
+/// The company sets the schedule and accepting the rules is the owner's consent to it (decision
+/// C1), so an earlier `schedule off` does not hold: `owner_chose_off` is the same flag whether the
+/// owner or IT ran the command, so it cannot be told apart and is not read here.
+fn signing_turns_sending_on(config: &device_config::DeviceConfig, schedule_defined: bool) -> bool {
     schedule_defined
         && !config.auto_send
-        && !config.owner_chose_off
         && !config.system_job_pending
         && !config.join_is_unfinished()
-}
-
-/// Whether signing a new manifest turns sending on. The company sets the schedule and signing is
-/// the owner's agreement to it, so an earlier `schedule off` does not hold: only an unfinished
-/// join or a pending SYSTEM job does. The retry of an accept that already signed keeps
-/// `accept_turns_sending_on`, which respects the owner's off.
-fn signing_turns_sending_on(config: &device_config::DeviceConfig, schedule_defined: bool) -> bool {
-    accept_turns_sending_on(
-        &device_config::DeviceConfig {
-            owner_chose_off: false,
-            ..config.clone()
-        },
-        schedule_defined,
-    )
 }
 
 /// What `accept` says when only an unfinished join stops it from turning sending on: the owner
@@ -5589,7 +5570,7 @@ fn finish_join_first(
     command: &str,
 ) -> Option<String> {
     (config.join_is_unfinished()
-        && accept_turns_sending_on(
+        && signing_turns_sending_on(
             &device_config::DeviceConfig {
                 join_approval: None,
                 join_unfinished: false,
@@ -5725,9 +5706,11 @@ async fn accept_expecting(
             "Read the whole new manifest before you sign: {}\n",
             reading.0.display()
         );
-        if turn_on_sending {
+        if turn_on_sending && let Some(schedule) = &new.body().schedule {
+            // The schedule is shown whether or not it changed: the signature turns it on.
+            println!("{schedule}");
             println!(
-                "Signing turns automatic sending on with the schedule above. `{command} schedule off` turns it off until you sign the next manifest."
+                "Signing turns automatic sending on with this schedule. `{command} schedule off` turns it off until you sign the next manifest."
             );
         } else if let Some(text) =
             finish_join_first(&config_now, new.body().schedule.is_some(), &command)
@@ -5782,15 +5765,6 @@ async fn accept_expecting(
     if let Some(state) = body["state"].as_str() {
         println!("  Device       {state}");
     }
-    // The signature agrees to the schedule: an earlier `schedule off` no longer holds, so the
-    // job install below and a retry after a failed install both turn sending on.
-    if turn_on_sending
-        && let Ok(mut config) = device_config::DeviceConfig::load(home)
-        && config.owner_chose_off
-    {
-        config.owner_chose_off = false;
-        config.save(home)?;
-    }
     // The job install takes the claim lock itself.
     drop(claim_lock);
     let schedule_printed = turn_sending_on_after_accept(home, &new, &command, executable).await;
@@ -5816,16 +5790,27 @@ pub struct AcceptPreview {
     pub published_hash: ManifestHash,
     pub changes: Vec<ManifestChange>,
     pub schedule_widened: bool,
-    /// The published manifest defines a schedule. Not part of the JSON document.
+    /// The schedule of the published manifest in words, none when it defines no schedule. The
+    /// review shows it whenever agreeing turns sending on. Not part of the JSON document.
     #[serde(skip)]
-    pub schedule_defined: bool,
+    pub schedule: Option<String>,
+}
+
+/// The schedule of a manifest in words, without its first words ("Automatic claims: ").
+pub(crate) fn schedule_policy(manifest: &open_pact_core::ManifestBody) -> Option<String> {
+    manifest.schedule.as_ref().map(|schedule| {
+        let line = schedule.to_string();
+        line.strip_prefix("Automatic claims: ")
+            .unwrap_or(&line)
+            .to_owned()
+    })
 }
 
 /// Whether agreeing to this change turns automatic sending on, by the rule of `accept`: the new
 /// manifest has a schedule and sending is off, whatever the owner chose before.
 pub(crate) fn agreeing_turns_sending_on(home: &Home, preview: &AcceptPreview) -> bool {
     let config = device_config::DeviceConfig::load(home).unwrap_or_default();
-    signing_turns_sending_on(&config, preview.schedule_defined)
+    signing_turns_sending_on(&config, preview.schedule.is_some())
 }
 
 /// `accept --preview`: the changes of the manifest the gateway enforces against the one this
@@ -5849,7 +5834,7 @@ async fn accept_preview(home: &Home, insecure_dev: bool) -> Result<AcceptPreview
         published_hash: new.hash().clone(),
         changes,
         schedule_widened: false,
-        schedule_defined: new.body().schedule.is_some(),
+        schedule: schedule_policy(new.body()),
     };
     if new.hash() == &enrolment.manifest {
         return Ok(unchanged(Vec::new()));
@@ -5882,7 +5867,7 @@ async fn accept_preview(home: &Home, insecure_dev: bool) -> Result<AcceptPreview
         published_hash: new.hash().clone(),
         changes: manifest_change_list(&old, &new),
         schedule_widened: widened,
-        schedule_defined: new.body().schedule.is_some(),
+        schedule: schedule_policy(new.body()),
     })
 }
 
@@ -10785,7 +10770,40 @@ grace = "1d"
     }
 
     #[tokio::test]
-    async fn an_already_signed_manifest_keeps_the_owners_off() {
+    async fn the_review_shows_the_schedule_when_only_a_control_changed_and_sending_was_off() {
+        let company = Company::new();
+        let witness = Witness::new();
+        let old = witnessed_manifest(&witness);
+        let new_toml = with_password_rule(&old);
+        let published = Company::published(&new_toml, &company.key);
+        let log = company.log.vkey();
+        let checkpoint = cosigned_empty_checkpoint(&company, &witness);
+        let gateway = FakeGateway::start(move |line, _| match line {
+            "GET /v1/manifest" => (200, published.clone()),
+            "GET /v1/log/key" => (200, format!("{log}\n")),
+            "GET /v1/log/checkpoint" => (200, checkpoint.clone()),
+            _ => not_found(),
+        })
+        .await;
+        let (dir, _) = accept_home(&gateway.url, &company, &old);
+        let home = Home(dir.path().to_path_buf());
+        let mut config = device_config::DeviceConfig::load(&home).unwrap();
+        config.auto_send = false;
+        config.owner_chose_off = true;
+        config.save(&home).unwrap();
+        let preview = accept_preview(&home, false).await.unwrap();
+        assert!(!preview.schedule_widened);
+        assert!(preview.changes.iter().all(|change| change.id != "schedule"));
+        assert!(agreeing_turns_sending_on(&home, &preview));
+        let schedule = preview.schedule.as_deref().expect("the schedule is shown");
+        assert!(schedule.contains("55 minutes"), "{schedule}");
+        assert!(!schedule.starts_with("Automatic claims"), "{schedule}");
+    }
+
+    #[tokio::test]
+    async fn an_already_signed_manifest_turns_sending_on_after_an_interrupted_accept() {
+        // The enrolment holds the new hash, `device.json` still holds the old `schedule off`:
+        // the retry finishes the accept and clears the owner's off.
         let witness = Witness::new();
         let old = witnessed_manifest(&witness);
         let (_dir, _gateway, home, _) = accept_fixture(&old, &old).await;
@@ -10797,7 +10815,7 @@ grace = "1d"
             .unwrap();
         assert_eq!(code, ExitCode::SUCCESS);
         PRETEND_JOB_ON.set(false);
-        assert_eq!(sending_saved(&home), (false, true));
+        assert_eq!(sending_saved(&home), (true, false));
     }
 
     #[tokio::test]
@@ -11031,11 +11049,11 @@ grace = "1d"
             (false, false),
             "the effective choice of step 5 is no word of the owner"
         );
-        // `schedule off` is the owner's word.
+        // `schedule off` is the owner's word for the job, but signing the rules turns it on (C1).
         let mut config = device_config::DeviceConfig::load(&home).unwrap();
         config.owner_chose_off = true;
         config.save(&home).unwrap();
-        assert!(!sending_turns_on(&home, &home.signed_manifest().unwrap()));
+        assert!(sending_turns_on(&home, &home.signed_manifest().unwrap()));
         let choices = SetupChoices {
             auto_send: true,
             run_as: device_config::RunAs::User,
@@ -11056,12 +11074,12 @@ grace = "1d"
         let old = witnessed_manifest(&witness);
         let (dir, _) = accept_home("http://127.0.0.1:9", &company, &old);
         let home = Home(dir.path().to_path_buf());
-        let preview = |schedule_defined| AcceptPreview {
+        let preview = |schedule_defined: bool| AcceptPreview {
             signed_hash: ManifestHash::of(b"a"),
             published_hash: ManifestHash::of(b"b"),
             changes: Vec::new(),
             schedule_widened: false,
-            schedule_defined,
+            schedule: schedule_defined.then(|| "every 55 minutes".to_owned()),
         };
         assert!(agreeing_turns_sending_on(&home, &preview(true)));
         assert!(!agreeing_turns_sending_on(&home, &preview(false)));

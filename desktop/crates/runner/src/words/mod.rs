@@ -435,8 +435,8 @@ pub struct StatusWords {
     /// The row that folds those rules again, while they are open.
     pub hide_other_systems: &'static str,
     /// The line of the Details for IT about automatic checks: the schedule of the company rules in
-    /// words, and whether the checks are on.
-    pub schedule_details: fn(&str, bool) -> String,
+    /// words, and whether the checks are on (none: not known, the saved state is unreadable).
+    pub schedule_details: fn(&str, Option<bool>) -> String,
     pub last_result: &'static str,
     pub last_scheduled_result: &'static str,
     pub none_saved_yet: &'static str,
@@ -1348,19 +1348,27 @@ pub(crate) mod wording_checks {
     fn the_details_line_says_the_schedule_of_the_rules_and_whether_the_checks_are_on() {
         let policy = "every 55 min.";
         assert_eq!(
-            (EN.status.schedule_details)(policy, true),
+            (EN.status.schedule_details)(policy, Some(true)),
             "Automatic checks: on. Schedule of the company rules: every 55 min."
         );
         assert_eq!(
-            (EN.status.schedule_details)(policy, false),
+            (EN.status.schedule_details)(policy, Some(false)),
             "Automatic checks: off. Schedule of the company rules: every 55 min."
         );
         assert_eq!(
-            (CS.status.schedule_details)(policy, true),
+            (EN.status.schedule_details)(policy, None),
+            "Automatic checks: unknown. Schedule of the company rules: every 55 min."
+        );
+        assert_eq!(
+            (CS.status.schedule_details)(policy, None),
+            "Automatické kontroly: neznámé. Plán podle pravidel firmy: every 55 min."
+        );
+        assert_eq!(
+            (CS.status.schedule_details)(policy, Some(true)),
             "Automatické kontroly: zapnuté. Plán podle pravidel firmy: every 55 min."
         );
         assert_eq!(
-            (CS.status.schedule_details)(policy, false),
+            (CS.status.schedule_details)(policy, Some(false)),
             "Automatické kontroly: vypnuté. Plán podle pravidel firmy: every 55 min."
         );
     }

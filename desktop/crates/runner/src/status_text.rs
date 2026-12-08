@@ -1352,13 +1352,16 @@ fn output_item(w: &Words, id: &str, item: &str) -> String {
 /// A changed schedule takes effect when the owner agrees: automatic checks that are on follow the new
 /// manifest. Agreeing turns them on when the new manifest has a schedule and they are off, also after
 /// a `schedule off`: the client library decides that (`signing_turns_sending_on`).
-pub fn widened_notes(w: &Words, widened: bool, turns_on: bool) -> Vec<&'static str> {
+/// `turns_on` is the schedule in words when agreeing turns automatic checks on, none otherwise: the
+/// screen shows that schedule whether or not it changed, because the consent is to it.
+pub fn widened_notes(w: &Words, widened: bool, turns_on: Option<&str>) -> Vec<String> {
     let mut notes = Vec::new();
     if widened {
-        notes.push(w.status.widened_note);
+        notes.push(w.status.widened_note.to_owned());
     }
-    if turns_on {
-        notes.push(w.status.widened_on_note);
+    if let Some(policy) = turns_on {
+        notes.push(w.status.widened_on_note.to_owned());
+        notes.push(crate::words::policy_text(w, policy));
     }
     notes
 }
@@ -1600,7 +1603,8 @@ pub fn user_task_switch(schedule: &ScheduleEvidence, machine: Machine) -> bool {
 /// the SYSTEM route too: its button replaces the task.
 pub fn job_install_with(schedule: &ScheduleEvidence, machine: Machine) -> JobInstall {
     let pending = schedule.system_job_pending;
-    if !schedule.system_job && !pending {
+    // Sending that is off with a saved SYSTEM choice turns on through the SYSTEM step as well.
+    if !schedule.system_job && !pending && !schedule.system_job_off {
         return if user_task_switch(schedule, machine) {
             JobInstall::System
         } else {
@@ -1953,6 +1957,19 @@ mod tests {
         assert_eq!(job_install(&schedule), Blocked);
         assert!(!install_button_shown(&schedule, ""));
         assert!(enable_blocked(&schedule));
+    }
+
+    #[test]
+    fn sending_that_is_off_with_a_saved_system_choice_turns_on_through_the_system_step() {
+        use JobInstall::*;
+        use MachineState::*;
+        let mut schedule = system_schedule(false, Some(Current), None);
+        schedule.system_job = false;
+        schedule.system_job_off = true;
+        assert_eq!(job_install(&schedule), System);
+        // Without the saved choice the same device would turn on a plain user job.
+        schedule.system_job_off = false;
+        assert_eq!(job_install(&schedule), User);
     }
 
     #[test]
@@ -4690,20 +4707,22 @@ mod tests {
         .expect("a fictional schedule");
         assert!(open_pact_core::schedule_widened(Some(&flat), Some(&places)));
         for words in [&EN, &CS] {
-            let on = widened_notes(words, true, true);
-            let kept = widened_notes(words, true, false);
+            let policy = "every 55 minutes";
+            let shown = crate::words::policy_text(words, policy);
+            let on = widened_notes(words, true, Some(policy));
+            let kept = widened_notes(words, true, None);
             // The first note holds for any reason: it names no place and no rate.
             assert_eq!(on[0], words.status.widened_note);
             assert!(!on[0].contains("VPN"));
-            assert_eq!(on.len(), 2);
+            assert_eq!(on.len(), 3);
             assert_eq!(kept, [words.status.widened_note]);
             // The note of the turn-on does not need a wider schedule: a manifest that keeps its
-            // schedule still turns sending on when it is off.
+            // schedule still turns sending on when it is off, and the screen shows the schedule.
             assert_eq!(
-                widened_notes(words, false, true),
-                [words.status.widened_on_note]
+                widened_notes(words, false, Some(policy)),
+                [words.status.widened_on_note.to_owned(), shown]
             );
-            assert!(widened_notes(words, false, false).is_empty());
+            assert!(widened_notes(words, false, None).is_empty());
         }
         assert_eq!(
             EN.status.widened_note,

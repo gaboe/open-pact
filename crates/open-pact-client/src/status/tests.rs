@@ -1233,6 +1233,20 @@ async fn a_system_job_whose_state_shows_a_recent_check_is_a_job_that_works() {
 }
 
 #[tokio::test]
+async fn sending_that_is_off_with_a_saved_system_choice_is_told_apart_from_a_user_device() {
+    let fixture = Fixture::new("auto_off").await;
+    let mut config = DeviceConfig::load(&fixture.home).unwrap();
+    assert!(!config.auto_send);
+    let before = fixture.report(false).await;
+    assert!(!before.schedule.system_job_off, "a user device");
+    config.run_as = crate::device_config::RunAs::System;
+    config.save(&fixture.home).unwrap();
+    let report = fixture.report(false).await;
+    assert!(report.schedule.system_job_off);
+    assert!(!report.schedule.system_job, "no SYSTEM job is on");
+}
+
+#[tokio::test]
 async fn an_outdated_system_job_tells_the_owner_to_update_it_from_an_elevated_prompt() {
     let fixture = Fixture::new("auto_on").await;
     let mut config = DeviceConfig::load(&fixture.home).unwrap();

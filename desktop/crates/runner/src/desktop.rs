@@ -994,7 +994,7 @@ impl Details {
     /// `schedule` is the policy in words and whether the checks are on; none when the signed
     /// rules set no schedule.
     #[cfg(feature = "client")]
-    pub fn with_schedule(mut self, w: &Words, schedule: Option<(&str, bool)>) -> Self {
+    pub fn with_schedule(mut self, w: &Words, schedule: Option<(&str, Option<bool>)>) -> Self {
         if let Some((policy, on)) = schedule {
             self.0.insert(
                 0,
@@ -2921,7 +2921,7 @@ mod copy_text_tests {
         let log = crate::engine::OperationLog::default();
         let runner = runner_with(vec![]);
         let policy = "every 55 min while you are on the company VPN";
-        let on = Details::operations(&EN, &log, &runner).with_schedule(&EN, Some((policy, true)));
+        let on = Details::operations(&EN, &log, &runner).with_schedule(&EN, Some((policy, Some(true))));
         assert!(on.has_content(), "the schedule line is content, not a note");
         assert_eq!(
             on.text(),
@@ -2930,11 +2930,17 @@ mod copy_text_tests {
                 EN.chrome.no_operations
             )
         );
-        let off = Details::operations(&CS, &log, &runner).with_schedule(&CS, Some((policy, false)));
+        let off = Details::operations(&CS, &log, &runner).with_schedule(&CS, Some((policy, Some(false))));
         assert!(
             off.text().starts_with("Automatické kontroly: vypnuté."),
             "{}",
             off.text()
+        );
+        let unknown = Details::operations(&EN, &log, &runner).with_schedule(&EN, Some((policy, None)));
+        assert!(
+            unknown.text().starts_with("Automatic checks: unknown."),
+            "{}",
+            unknown.text()
         );
         let none = Details::operations(&EN, &log, &runner).with_schedule(&EN, None);
         assert_eq!(none.text(), EN.chrome.no_operations);

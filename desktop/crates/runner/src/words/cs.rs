@@ -413,10 +413,14 @@ pub const WORDS: Words = Words {
             )
         },
         hide_other_systems: "Skrýt pravidla pro jiné systémy",
-        schedule_details: |policy: &str, on: bool| {
+        schedule_details: |policy: &str, on: Option<bool>| {
             format!(
                 "Automatické kontroly: {}. Plán podle pravidel firmy: {}.",
-                if on { "zapnuté" } else { "vypnuté" },
+                match on {
+                    Some(true) => "zapnuté",
+                    Some(false) => "vypnuté",
+                    None => "neznámé",
+                },
                 policy.trim_end_matches('.')
             )
         },
