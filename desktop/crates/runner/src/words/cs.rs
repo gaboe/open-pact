@@ -395,6 +395,8 @@ pub const WORDS: Words = Words {
         refresh_status: "Obnovit stav",
         show_every_check: "Zobrazit všechny výsledky",
         hide_every_check: "Skrýt všechny výsledky",
+        show_schedule_details: "Podrobnosti",
+        hide_schedule_details: "Skrýt podrobnosti",
         other_systems_rules: |count: i64| {
             format!(
                 "+ {count} {} pro jiné systémy",
@@ -1074,6 +1076,7 @@ pub const WORDS: Words = Words {
     schedule: ScheduleWords {
         prefix: "Automatické kontroly: ",
         render: Some(policy),
+        summary: Some(summary),
     },
 };
 
@@ -1136,6 +1139,53 @@ fn policy(policy: &Policy) -> String {
             minutes,
         } => format!("{} v jakékoli síti, {AT_ONCE}", every(*minutes)),
         Policy::Clauses(clauses) => clauses.iter().map(clause).collect::<Vec<_>>().join("; "),
+    }
+}
+
+/// The schedule in one sentence from its intervals: "Ve firemní VPN každých 5 minut, jinak jednou
+/// denně." The place form that these shapes do not cover keeps its full sentence.
+fn summary(schedule: &Policy) -> String {
+    match schedule {
+        Policy::Clauses(clauses) => match clauses.as_slice() {
+            [
+                Clause::Vpn { check_minutes, .. },
+                Clause::Always { minutes },
+            ] => format!(
+                "Ve firemní VPN {}, jinak {}.",
+                every(*check_minutes),
+                interval_words(*minutes)
+            ),
+            [Clause::Vpn { check_minutes, .. }] => {
+                format!("Ve firemní VPN {}.", every(*check_minutes))
+            }
+            [Clause::Always { minutes }] => format!("{}.", capitalized(&interval_words(*minutes))),
+            _ => policy(schedule),
+        },
+        Policy::Flat {
+            probe: Some(_),
+            minutes,
+        } => format!("Ve firemní VPN {}.", every(*minutes)),
+        Policy::Flat {
+            probe: None,
+            minutes,
+        } => format!("{}.", capitalized(&interval_words(*minutes))),
+    }
+}
+
+/// "jednou denně" for a day, otherwise the interval of `every`.
+fn interval_words(minutes: u32) -> String {
+    if minutes == 1440 {
+        "jednou denně".to_owned()
+    } else {
+        every(minutes)
+    }
+}
+
+fn capitalized(text: &str) -> String {
+    let mut chars = text.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars).collect(),
+        None => String::new(),
     }
 }
 

@@ -767,7 +767,31 @@ impl AppView {
                             ),
                         ),
                 )
-                .child(note(policy_text(w, &status.schedule.policy))),
+                .child(note(policy_summary(w, &status.schedule.policy)))
+                .child(
+                    div().flex().justify_start().child(
+                        self.in_view(
+                            "schedule-details",
+                            ghost(
+                                "schedule-details",
+                                if self.schedule_details {
+                                    w.status.hide_schedule_details
+                                } else {
+                                    w.status.show_schedule_details
+                                },
+                            )
+                            .debug_selector(|| "schedule-details".to_owned())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.schedule_details = !this.schedule_details;
+                                cx.notify();
+                            })),
+                            cx,
+                        ),
+                    ),
+                )
+                .when(self.schedule_details, |card| {
+                    card.child(note(policy_text(w, &status.schedule.policy)))
+                }),
         );
         view =
             view.child(self.rules_card(w, cx, company, version, verified, review_pending(status)));

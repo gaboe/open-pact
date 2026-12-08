@@ -112,6 +112,9 @@ pub struct ScheduleWords {
     /// The sentence for a schedule that was read back into its parts. A sentence that the words
     /// cannot read stays as the library wrote it.
     pub render: Option<fn(&Policy) -> String>,
+    /// The schedule in one sentence from its intervals alone: the card shows it, and the full
+    /// sentence of `render` waits behind the Details button.
+    pub summary: Option<fn(&Policy) -> String>,
 }
 
 /// The step of the start that the loading screen names.
@@ -424,6 +427,10 @@ pub struct StatusWords {
     pub refresh_status: &'static str,
     pub show_every_check: &'static str,
     pub hide_every_check: &'static str,
+    /// The button that opens the full schedule under its one-sentence summary, and the one that
+    /// closes it again.
+    pub show_schedule_details: &'static str,
+    pub hide_schedule_details: &'static str,
     /// The row that folds the rules that only other systems ask for; the argument is their count.
     pub other_systems_rules: fn(i64) -> String,
     /// The row that folds those rules again, while they are open.
@@ -989,6 +996,18 @@ pub fn policy_text(w: &Words, english: &str) -> String {
     library_text(w, english)
 }
 
+/// The schedule of a signed manifest in one sentence, from its intervals, in the words of the
+/// language. The card shows it; the full sentence of `policy_text` waits behind its Details button.
+/// A text that the words do not read keeps its full sentence.
+pub fn policy_summary(w: &Words, english: &str) -> String {
+    if let Some(summary) = w.schedule.summary
+        && let Some((policy, _)) = schedule::parse(english)
+    {
+        return summary(&policy);
+    }
+    policy_text(w, english)
+}
+
 /// A text that the client library wrote, in the words of the language. The whole text is tried
 /// against the library table first, then each line of it, then each sentence of a line. When a
 /// sentence does not fit, the whole text is tried once more, with parts that may hold a full stop
@@ -1112,6 +1131,8 @@ pub(crate) mod wording_checks {
             EN.status.refresh_status,
             EN.status.show_every_check,
             EN.status.hide_every_check,
+            EN.status.show_schedule_details,
+            EN.status.hide_schedule_details,
             EN.status.hide_other_systems,
             EN.status.send_results_automatically,
             EN.status.last_result,
@@ -1323,6 +1344,14 @@ pub(crate) mod wording_checks {
             (EN.status.refresh_status, CS.status.refresh_status),
             (EN.status.show_every_check, CS.status.show_every_check),
             (EN.status.hide_every_check, CS.status.hide_every_check),
+            (
+                EN.status.show_schedule_details,
+                CS.status.show_schedule_details,
+            ),
+            (
+                EN.status.hide_schedule_details,
+                CS.status.hide_schedule_details,
+            ),
             (EN.status.hide_other_systems, CS.status.hide_other_systems),
             (
                 EN.status.send_results_automatically,
@@ -2584,6 +2613,30 @@ mod tests {
             "{}",
             english[5]
         );
+    }
+
+    /// The card shows the schedule as one sentence from its intervals. The full sentence of
+    /// `policy_text` is unchanged and stays behind the Details button.
+    #[test]
+    fn the_schedule_summary_names_the_intervals_only() {
+        let both = "on the company VPN (vpn.example.org at 10.0.0.1:443) checks every 5 minutes, sends at once on connect or when a result gets worse or a failing control passes again, and at least every hour; on any network every 24 hours, and at once when a result gets worse or a failing control passes again.";
+        assert_eq!(
+            policy_summary(&EN, both),
+            "Every 5 min on the company VPN, otherwise once a day."
+        );
+        assert_eq!(
+            policy_summary(&CS, both),
+            "Ve firemní VPN každých 5 minut, jinak jednou denně."
+        );
+        assert!(policy_text(&EN, both).contains("when it sees that you connected"));
+
+        let any = "every 2 hours on any network, and at once when a result gets worse or a failing control passes again";
+        assert_eq!(policy_summary(&EN, any), "Every 2 h.");
+        assert_eq!(policy_summary(&CS, any), "Každé 2 hodiny.");
+
+        let vpn = "only while vpn.example.test answers at 192.0.2.1:443, every 55 minutes, and at once when a result gets worse or a failing control passes again";
+        assert_eq!(policy_summary(&EN, vpn), "Every 55 min on the company VPN.");
+        assert_eq!(policy_summary(&CS, vpn), "Ve firemní VPN každých 55 minut.");
     }
 
     /// The connect sentence names the limit of the client library: a connect sends unless a claim
