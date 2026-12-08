@@ -434,20 +434,16 @@ impl AppView {
             .filter(|issue| !(pending && runner::status_text::is_new_rules_answer(issue)))
             .count();
         let (mut total, mut to_fix) = ring_shape(rules, &shown, fixed, unmapped, refused);
+        // The one deadline line of the hero: the nearest date. The item's own countdown stays out then.
+        let mut nearest_shown = false;
         // Beside other fixes the waiting rules are one more thing to resolve, as the heading counts.
         if pending && !consent_alone && head.tone == Tone::Warn {
             total += 1;
             to_fix += 1;
             // With a date for the consent, the line under the hero names the nearest of all deadlines.
-            let nearest = shown
-                .iter()
-                .filter_map(|item| item.deadline)
-                .chain(consent_end)
-                .min()
-                .filter(|_| consent_end.is_some())
-                .and_then(|at| (w.time.date)(runner::zone::to_local(at)));
-            if let Some(date) = nearest {
-                head.detail = (w.issue.nearest_deadline)(&date);
+            if let Some(line) = nearest_line(w, &shown, consent_end) {
+                head.detail = line;
+                nearest_shown = true;
             }
         }
         // The ring shows the number of the heading. Its word is the rules' word only when every
@@ -575,12 +571,7 @@ impl AppView {
             .as_deref()
             .and_then(parse_rfc3339)
             .unwrap_or_else(OffsetDateTime::now_utc);
-        let soonest = shown
-            .iter()
-            .enumerate()
-            .filter_map(|(index, item)| Some((index, item.deadline?)))
-            .min_by_key(|(_, deadline)| *deadline)
-            .map(|(index, _)| index);
+        let soonest = soonest_item(&shown, nearest_shown);
         if let Some(index) = soonest {
             let item = &shown[index];
             let fraction = item.deadline.zip(item.grace).and_then(|(deadline, grace)| {
@@ -1397,6 +1388,35 @@ impl AppView {
 /// What "install or update the job" does for a task of the user: the release MSI of the computer
 /// when the status says the helper program of the computer is missing (`machine_msi`), else the
 /// plain schedule call. The row of the task and the card that fixes it both call this.
+/// The one deadline line of a hero that shows waiting rules beside items to fix: the nearest of the
+/// items' ends and the consent end. None without a consent date.
+fn nearest_line(
+    w: &Words,
+    shown: &[IssueView],
+    consent_end: Option<OffsetDateTime>,
+) -> Option<String> {
+    shown
+        .iter()
+        .filter_map(|item| item.deadline)
+        .chain(consent_end)
+        .min()
+        .filter(|_| consent_end.is_some())
+        .and_then(|at| (w.time.date)(runner::zone::to_local(at)))
+        .map(|date| (w.issue.nearest_deadline)(&date))
+}
+
+/// The item whose own countdown shows under the hero: the one whose access ends first. None when the
+/// hero already shows the nearest date, so a deadline is never said twice.
+fn soonest_item(shown: &[IssueView], nearest_shown: bool) -> Option<usize> {
+    shown
+        .iter()
+        .enumerate()
+        .filter_map(|(index, item)| Some((index, item.deadline?)))
+        .min_by_key(|(_, deadline)| *deadline)
+        .map(|(index, _)| index)
+        .filter(|_| !nearest_shown)
+}
+
 fn install_job_operation(machine_msi: bool) -> Operation {
     if machine_msi {
         Operation::InstallForComputer
@@ -1436,10 +1456,11 @@ pub(super) fn split_other_systems<T>(
 mod tests {
     // Named imports: a glob would bring in the `#[gpui::test]` macro in place of `#[test]`.
     use super::{
-        Centre, Operation, centre_of, install_job_operation, is_unmapped_rejection, pal,
-        review_pending, ring_colors, ring_shape,
+        Centre, Operation, centre_of, install_job_operation, is_unmapped_rejection, nearest_line,
+        pal, review_pending, ring_colors, ring_shape, soonest_item,
     };
     use open_pact_client::status::{Issue, Urgency};
+    use open_pact_core::timestamp::parse_rfc3339;
     use runner::lang::Lang;
     use runner::status_text::headline_fixed;
     use runner::status_text::{Device, IssueView, issue_view_local};
@@ -1803,6 +1824,34 @@ mod tests {
             ring_colors(false, total, to_fix, false, true),
             vec![pal().warn, pal().warn]
         );
+    }
+
+    #[test]
+    fn the_mixed_hero_says_one_deadline_the_nearest() {
+        let consent = parse_rfc3339("2026-11-23T10:53:00Z").unwrap();
+        let fix = parse_rfc3339("2026-11-17T10:53:00Z").unwrap();
+        let mut item = rule("firewall");
+        item.deadline = Some(fix);
+        let shown = [item];
+        for lang in [Lang::En, Lang::Cs] {
+            let w = lang.words();
+            let line = nearest_line(w, &shown, Some(consent)).expect("a nearest line");
+            assert_eq!(
+                line,
+                (w.issue.nearest_deadline)(&(w.time.date)(runner::zone::to_local(fix)).unwrap())
+            );
+            assert_eq!(
+                nearest_line(w, &shown, None),
+                None,
+                "no consent date, no line"
+            );
+        }
+        assert_eq!(
+            soonest_item(&shown, true),
+            None,
+            "the line replaces the countdown"
+        );
+        assert_eq!(soonest_item(&shown, false), Some(0));
     }
 
     #[test]

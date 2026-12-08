@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 use anyhow::{Context, bail};
-use open_pact_core::{EntryKind, Manifest, Pseudonym, timestamp::rfc3339_secs};
+use open_pact_core::{EntryKind, Manifest, Os, Pseudonym, timestamp::rfc3339_secs};
 use serde::Serialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -542,6 +542,39 @@ pub async fn heard(
             return Ok(None);
         }
     }
+}
+
+/// Stores the system of the newest claim under the enrolment `device` holds under `manifest`.
+pub async fn remember_os(
+    conn: &mut PgConnection,
+    device: &Pseudonym,
+    manifest: &str,
+    os: Os,
+) -> anyhow::Result<()> {
+    sqlx::query("UPDATE devices SET os = $3 WHERE pseudonym = $1 AND manifest_hash = $2")
+        .bind(device.as_str())
+        .bind(manifest)
+        .bind(os.to_string())
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
+/// The system of the newest claim under the enrolment of `device` under `manifest`, None before a
+/// claim wrote it.
+pub async fn last_os(
+    conn: &mut PgConnection,
+    device: &Pseudonym,
+    manifest: &str,
+) -> anyhow::Result<Option<Os>> {
+    let os: Option<String> =
+        sqlx::query_scalar("SELECT os FROM devices WHERE pseudonym = $1 AND manifest_hash = $2")
+            .bind(device.as_str())
+            .bind(manifest)
+            .fetch_optional(conn)
+            .await?
+            .flatten();
+    Ok(os.and_then(|os| Os::ALL.into_iter().find(|known| known.to_string() == os)))
 }
 
 /// A device that the sweep just reported inactive, as stored.

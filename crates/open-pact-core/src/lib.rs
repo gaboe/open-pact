@@ -29,7 +29,8 @@ pub use crypto::{
 pub use enrol::{EnrolRequest, enrol_statement};
 pub use evaluate::{
     ControlStanding, Decision, Evaluation, FirstFailures, Grace, GraceEnds, NotCollected, Reason,
-    ValueSeen, control_compliance, evaluate, evaluate_under, verified_trust_level,
+    ValueSeen, consent_deadline, control_compliance, evaluate, evaluate_under,
+    verified_trust_level,
 };
 pub use invitation::{InvalidInvitation, Invitation, InvitationCode, InvitationHash};
 pub use lease::vpn_lease;

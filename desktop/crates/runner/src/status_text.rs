@@ -987,6 +987,10 @@ pub fn issue_view_on_device(
     let denied = device
         .last_claim
         .is_some_and(|claim| claim.response == "denied");
+    // The date of new rules that wait for the owner comes from the gateway's structured answer, never
+    // from the span in a stored claim answer: rules of a later manifest can change it. So the item
+    // names no date here.
+    let new_rules = is_new_rules_answer(issue);
     let fix = |button: bool| device.fix_text(w, issue, button);
     let when = |time: OffsetDateTime| (w.time.short_date_time)(zone(time)).unwrap_or_default();
     let raw = || {
@@ -995,10 +999,15 @@ pub fn issue_view_on_device(
             .strip_prefix("Gateway at ")
             .and_then(|rest| rest.split_once(": "))
             .map_or(message, |(_, text)| text);
+        // New rules name no date here: the span at the end of the stored answer is left out too.
+        let title = split_answer(message)
+            .filter(|_| new_rules)
+            .map_or(title, |answer| answer.body);
         IssueView {
             title: library_text(w, title),
             fix: fix(false),
             note: deadline_text(issue)
+                .filter(|_| !new_rules)
                 .map(|note| library_text(w, &note))
                 .filter(|note| !note.is_empty()),
             action,
@@ -1017,6 +1026,7 @@ pub fn issue_view_on_device(
     let deadline = answer
         .span
         .zip(sent_at.or(at))
+        .filter(|_| !new_rules)
         .and_then(|(span, from)| access_deadline(from, span));
     // The control the answer names, and the requirement when the text carries one.
     let subject = match &finding {
@@ -2873,7 +2883,7 @@ mod tests {
     }
 
     #[test]
-    fn a_new_manifest_warning_counts_down_from_the_time_it_was_sent() {
+    fn a_new_manifest_warning_names_no_date_from_its_stored_span() {
         let message = "Gateway at 2026-11-16T10:00:00Z: password_min_length is required by a new manifest that waits for your acceptance; run `open-pact-client accept`, access ends in 24h";
         let view = issue_view_en(
             &issue(message, None),
@@ -2881,10 +2891,7 @@ mod tests {
             at("2026-11-16T11:00:00Z"),
             prague(),
         );
-        assert_eq!(
-            view.note.as_deref(),
-            Some("Fix by 17 Nov, 11:00 (in 23 h), or VPN access stops")
-        );
+        assert_eq!(view.note, None, "no date from a stored answer");
         assert_eq!(
             view.title,
             "password_min_length is required by a new manifest that waits for your acceptance; run `open-pact-client accept`"
