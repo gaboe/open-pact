@@ -2613,20 +2613,20 @@ mod tests {
 
     #[test]
     fn an_app_that_runs_as_administrator_is_told_to_reopen_instead_of_updating() {
-        let found = || Some("0.11.0".to_owned());
+        let found = || Some("99.0.0".to_owned());
         let elevated = UpdateState::None.after_check_as(found(), true);
-        assert_eq!(elevated, UpdateState::Elevated("0.11.0".into()));
+        assert_eq!(elevated, UpdateState::Elevated("99.0.0".into()));
         assert_eq!(elevated.startable(), None);
         assert_eq!(elevated.button(&EN), None);
-        assert!(elevated.text(&EN).unwrap().contains("0.11.0"));
-        assert!(elevated.text(&CS).unwrap().contains("0.11.0"));
+        assert!(elevated.text(&EN).unwrap().contains("99.0.0"));
+        assert!(elevated.text(&CS).unwrap().contains("99.0.0"));
         assert_eq!(
             UpdateState::None.after_check_as(found(), false),
-            UpdateState::Available("0.11.0".into())
+            UpdateState::Available("99.0.0".into())
         );
         // Nothing newer: the offer goes away, and a running update keeps its state.
         assert_eq!(elevated.after_check_as(None, true), UpdateState::None);
-        let running = UpdateState::Running("0.11.0".into());
+        let running = UpdateState::Running("99.0.0".into());
         assert_eq!(running.clone().after_check_as(found(), true), running);
     }
 
