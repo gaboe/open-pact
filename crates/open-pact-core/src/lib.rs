@@ -1,6 +1,7 @@
 mod accept;
 mod builtins;
 mod claim;
+mod client_version;
 mod crypto;
 pub mod dev_key;
 mod enrol;
@@ -21,6 +22,7 @@ pub use claim::{
     Claim, LogCheckpoint, NONCE_EXPIRED, NONCE_UNKNOWN, VerifiedClaim, Virtualized,
     is_nonce_refusal, sign_claim, sign_claim_with, verify_claim,
 };
+pub use client_version::{ClientVersion, Deadline, MinClient};
 pub use crypto::{
     CsrHash, Endorsement, ManifestHash, Pseudonym, PublicKey, Signature, SignedManifest,
 };

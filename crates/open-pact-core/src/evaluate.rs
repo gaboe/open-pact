@@ -5,8 +5,10 @@ use time::{Date, Duration, OffsetDateTime};
 
 use crate::timestamp;
 
+use crate::manifest::RESERVED_CONTROL_ID;
 use crate::{
-    Accepted, Claim, ControlValue, Manifest, ManifestHash, Metadata, Os, Span, TrustLevel,
+    Accepted, Claim, ClientVersion, ControlValue, Manifest, ManifestHash, Metadata, Os, Span,
+    TrustLevel,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -205,6 +207,26 @@ pub enum Reason {
         required: Accepted,
         grace: Grace,
     },
+    /// The client is older than `min_client`. The text has the shape of `Failed`, so every client
+    /// reads the countdown from it. `left` is the time until `by`, or None once `by` has passed.
+    #[error(
+        "{} = {version}, {min} or newer required{}",
+        RESERVED_CONTROL_ID,
+        outdated_tail(.left, .by)
+    )]
+    ClientOutdated {
+        version: ClientVersion,
+        min: ClientVersion,
+        by: OffsetDateTime,
+        left: Option<Duration>,
+    },
+}
+
+fn outdated_tail(left: &Option<Duration>, by: &OffsetDateTime) -> String {
+    match left {
+        Some(left) => format!(", access ends in {}", Remaining(*left)),
+        None => format!(", by {} ended", timestamp::rfc3339_secs(*by)),
+    }
 }
 
 impl Reason {
@@ -225,27 +247,6 @@ impl Reason {
 /// in hardware. Until attestation exists, every claim counts as L0.
 pub fn verified_trust_level(_claim: &Claim) -> TrustLevel {
     TrustLevel::L0
-}
-
-/// `open-pact-client 1.2.3`, or a prerelease such as `open-pact-client 1.2.3-rc.1` (`alpha`, `beta`
-/// or `rc` and a number), with canonical `u32` numbers and nothing else, so the field cannot carry
-/// free text off the device.
-fn is_client_version(client: &str) -> bool {
-    let canonical = |p: &str| p.parse::<u32>().is_ok_and(|n| n.to_string() == p);
-    let Some(version) = client.strip_prefix("open-pact-client ") else {
-        return false;
-    };
-    let (core, pre) = match version.split_once('-') {
-        Some((core, pre)) => (core, Some(pre)),
-        None => (version, None),
-    };
-    let parts: Vec<&str> = core.split('.').collect();
-    parts.len() == 3
-        && parts.iter().all(|p| canonical(p))
-        && pre.is_none_or(|pre| {
-            pre.split_once('.')
-                .is_some_and(|(stage, n)| matches!(stage, "alpha" | "beta" | "rc") && canonical(n))
-        })
 }
 
 /// Evaluate required controls without grace. Missing and unknown values fail.
@@ -318,7 +319,10 @@ pub fn evaluate_under(
     let mut deny = Vec::new();
     let mut warn = Vec::new();
 
-    if !is_client_version(&claim.client) {
+    // `open-pact-client 1.2.3`, or a prerelease such as `open-pact-client 1.2.3-rc.1`, with canonical
+    // numbers and nothing else, so the field cannot carry free text off the device.
+    let client_version = ClientVersion::parse_claim(&claim.client);
+    if client_version.is_none() {
         deny.push(Reason::BadClient);
     }
     for (field, sent) in [
@@ -502,6 +506,38 @@ pub fn evaluate_under(
         }
     }
 
+    // The minimum client version has a fixed end for every device, so it keeps no start of its own
+    // and leaves no stored failure: its standing follows from the manifest and the clock.
+    if let (Some(min), Some(version)) = (&body.min_client, client_version) {
+        match min.standing(version, now) {
+            None => {
+                standing.insert(RESERVED_CONTROL_ID.into(), ControlStanding::Pass);
+            }
+            Some(over) => {
+                let by = min.by.at();
+                let reason = Reason::ClientOutdated {
+                    version,
+                    min: min.version,
+                    by,
+                    left: over.ok(),
+                };
+                match over {
+                    Ok(_) => {
+                        standing.insert(
+                            RESERVED_CONTROL_ID.into(),
+                            ControlStanding::Warn { deadline: Some(by) },
+                        );
+                        warn.push(reason);
+                    }
+                    Err(_) => {
+                        standing.insert(RESERVED_CONTROL_ID.into(), ControlStanding::Fail);
+                        deny.push(reason);
+                    }
+                }
+            }
+        }
+    }
+
     let decision = if deny.is_empty() {
         Decision::Allow { warnings: warn }
     } else {
@@ -634,7 +670,7 @@ mod tests {
             "open-pact-client 1.0.0-alpha.0",
             "open-pact-client 2.0.0-beta.12",
         ] {
-            assert!(is_client_version(ok), "{ok}");
+            assert!(ClientVersion::parse_claim(ok).is_some(), "{ok}");
         }
         for bad in [
             "open-pact-client 0.4.1 sha256:77ac",
@@ -1995,6 +2031,163 @@ grace = "1d"
                 Grace::of(&span, t, t).describe("firewall"),
                 ", access ends in 106751991167d 7h"
             );
+        }
+    }
+
+    mod min_client {
+        use super::*;
+
+        const BY: &str = "2026-10-19T09:00:00Z";
+
+        fn minimum(version: &str, by: &str) -> Manifest {
+            let toml = DEMO.replace(
+                r#"min_trust_level = "L0""#,
+                &format!("min_trust_level = \"L0\"\nmin_client = {{ version = \"{version}\", by = \"{by}\" }}"),
+            );
+            Manifest::parse(toml.as_bytes()).unwrap()
+        }
+
+        fn claim_of(m: &Manifest, client: &str) -> Claim {
+            let mut c = claim(&PASSING);
+            c.manifest = m.hash().clone();
+            c.client = format!("open-pact-client {client}");
+            c
+        }
+
+        fn evaluation(m: &Manifest, client: &str, at: OffsetDateTime) -> Evaluation {
+            let mut c = claim_of(m, client);
+            c.time = at;
+            evaluate(m, &c, at, &FirstFailures::new())
+        }
+
+        #[test]
+        fn an_older_client_is_warned_with_the_time_left_until_by() {
+            let m = minimum("0.11.0", BY);
+            let e = evaluation(&m, "0.10.2", now());
+            assert_eq!(
+                warnings(e.decision),
+                ["client_version = 0.10.2, 0.11.0 or newer required, access ends in 7d"]
+            );
+            let by = timestamp::parse_rfc3339(BY).unwrap();
+            assert_eq!(
+                e.controls["client_version"],
+                ControlStanding::Warn { deadline: Some(by) }
+            );
+            assert!(e.first_failures.is_empty() && e.grace_ends.is_empty());
+        }
+
+        #[test]
+        fn the_countdown_rounds_down_like_the_other_warnings() {
+            let m = minimum("0.11.0", BY);
+            let at = timestamp::parse_rfc3339("2026-10-17T07:30:00Z").unwrap();
+            assert_eq!(
+                warnings(evaluation(&m, "0.10.2", at).decision),
+                ["client_version = 0.10.2, 0.11.0 or newer required, access ends in 2d 1h"]
+            );
+        }
+
+        #[test]
+        fn the_same_deadline_holds_for_every_device() {
+            let m = minimum("0.11.0", BY);
+            let at = timestamp::parse_rfc3339("2026-10-18T09:00:00Z").unwrap();
+            let stored = FirstFailures::from([("os_supported".to_string(), now())]);
+            let mut c = claim_of(&m, "0.10.2");
+            c.time = at;
+            let e = evaluate(&m, &c, at, &stored);
+            assert!(
+                warnings(e.decision).contains(
+                    &"client_version = 0.10.2, 0.11.0 or newer required, access ends in 24h"
+                        .to_string()
+                )
+            );
+        }
+
+        #[test]
+        fn an_older_client_is_denied_from_by_on() {
+            let m = minimum("0.11.0", BY);
+            let by = timestamp::parse_rfc3339(BY).unwrap();
+            for at in [by, by + Duration::days(30)] {
+                let e = evaluation(&m, "0.10.2", at);
+                assert_eq!(
+                    reasons(e.decision),
+                    [
+                        "client_version = 0.10.2, 0.11.0 or newer required, by 2026-10-19T09:00:00Z ended"
+                    ]
+                );
+                assert_eq!(e.controls["client_version"], ControlStanding::Fail);
+            }
+            let just_before = by - Duration::seconds(1);
+            assert!(matches!(
+                evaluation(&m, "0.10.2", just_before).decision,
+                Decision::Allow { .. }
+            ));
+        }
+
+        #[test]
+        fn the_minimum_and_newer_pass_without_a_warning() {
+            let m = minimum("0.11.0", BY);
+            let after = timestamp::parse_rfc3339("2027-01-01T00:00:00Z").unwrap();
+            for client in ["0.11.0", "0.11.1", "1.0.0", "0.12.0-rc.1"] {
+                for at in [now(), after] {
+                    let e = evaluation(&m, client, at);
+                    assert_eq!(e.decision, Decision::Allow { warnings: vec![] }, "{client}");
+                    assert_eq!(e.controls["client_version"], ControlStanding::Pass);
+                }
+            }
+        }
+
+        #[test]
+        fn a_prerelease_of_the_minimum_does_not_pass() {
+            let m = minimum("0.11.0", BY);
+            assert_eq!(
+                warnings(evaluation(&m, "0.11.0-rc.1", now()).decision),
+                ["client_version = 0.11.0-rc.1, 0.11.0 or newer required, access ends in 7d"]
+            );
+            let rc = minimum("0.11.0-rc.1", BY);
+            assert!(
+                evaluation(&rc, "0.11.0-rc.1", now()).controls["client_version"]
+                    == ControlStanding::Pass
+            );
+            assert!(warnings(evaluation(&rc, "0.11.0-beta.2", now()).decision).len() == 1);
+        }
+
+        #[test]
+        fn a_manifest_without_the_key_checks_nothing() {
+            let e = evaluate(&manifest(), &claim(&PASSING), now(), &FirstFailures::new());
+            assert!(!e.controls.contains_key("client_version"));
+            assert_eq!(e.decision, Decision::Allow { warnings: vec![] });
+        }
+
+        #[test]
+        fn the_enforced_manifest_decides_for_a_claim_under_an_older_one() {
+            let enforced = minimum("0.11.0", BY);
+            let consented = manifest();
+            let mut c = claim(&PASSING);
+            c.client = "open-pact-client 0.10.2".into();
+            let e = evaluate_under(
+                &consented,
+                &enforced,
+                &c,
+                now(),
+                &FirstFailures::new(),
+                &NotCollected::new(),
+                &ValueSeen::new(),
+                &FirstFailures::new(),
+            );
+            assert_eq!(
+                warnings(e.decision),
+                ["client_version = 0.10.2, 0.11.0 or newer required, access ends in 7d"]
+            );
+        }
+
+        #[test]
+        fn a_claim_with_a_bad_client_gets_the_envelope_denial_only() {
+            let m = minimum("0.11.0", BY);
+            let mut c = claim_of(&m, "0.10.2");
+            c.client = "hello".into();
+            let e = evaluate(&m, &c, now(), &FirstFailures::new());
+            assert_eq!(reasons(e.decision).len(), 1);
+            assert!(!e.controls.contains_key("client_version"));
         }
     }
 }

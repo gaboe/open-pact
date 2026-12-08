@@ -112,6 +112,8 @@ enum Unit {
 }
 
 /// The result of `log_oldest_record_days@3` for logs that reach back to the Windows install.
+/// The id under which the gateway reports the minimum client version. A control cannot use it.
+pub(crate) const RESERVED_CONTROL_ID: &str = "client_version";
 const SINCE_INSTALL: &str = "since_install";
 const HOUR: u64 = 3600;
 const DAY: u64 = 24 * HOUR;
@@ -538,6 +540,10 @@ pub struct ManifestBody {
     /// When the client sends claims by itself. Without it the owner sends claims by hand.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub schedule: Option<Schedule>,
+    /// The oldest client the gateway accepts, and the deadline for an older one. Without it any
+    /// client version passes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_client: Option<crate::MinClient>,
 }
 
 /// When and where the scheduled job checks and sends. It always names at least one place: the
@@ -1401,6 +1407,11 @@ impl ManifestBody {
         if self.unknown_grace.is_zero() {
             return Err("unknown_grace must not be zero".into());
         }
+        if self.control(RESERVED_CONTROL_ID).is_some() {
+            return Err(format!(
+                "{RESERVED_CONTROL_ID}: this id is reserved for min_client"
+            ));
+        }
         self.log
             .as_ref()
             .ok_or("the manifest needs a [log] section: list witnesses, or set allow_split_views = true")?
@@ -1490,7 +1501,7 @@ pub(crate) fn key_named_by(message: &str) -> Option<String> {
         .unwrap_or(message.len());
     let word = message[..word_end].trim_end_matches('.');
     let rest = &message[word_end..];
-    if matches!(word, "disclosed_metadata" | "unknown_grace")
+    if matches!(word, "disclosed_metadata" | "unknown_grace" | "min_client")
         || (word.starts_with("log.") || word.starts_with("schedule."))
             && word.split('.').all(|part| !part.is_empty())
     {
@@ -1641,6 +1652,79 @@ mod tests {
             key("manifest_version = 1", "manifest_version = 1\nextra = true"),
             None
         );
+    }
+
+    mod min_client {
+        use super::*;
+
+        fn with(line: &str) -> Result<Manifest, Error> {
+            let toml = DEMO.replacen(
+                r#"min_trust_level = "L0""#,
+                &format!("min_trust_level = \"L0\"\n{line}"),
+                1,
+            );
+            assert_ne!(toml, DEMO, "fixture lacks min_trust_level");
+            Manifest::parse(toml.as_bytes())
+        }
+
+        #[test]
+        fn the_key_is_optional_and_the_example_has_none() {
+            assert!(
+                Manifest::parse(DEMO.as_bytes())
+                    .unwrap()
+                    .body()
+                    .min_client
+                    .is_none()
+            );
+            let m = with(r#"min_client = { version = "0.11.0", by = "2026-12-15" }"#).unwrap();
+            let min = m.body().min_client.as_ref().unwrap();
+            assert_eq!(min.version.to_string(), "0.11.0");
+            assert_eq!(min.by.as_str(), "2026-12-15");
+        }
+
+        #[test]
+        fn the_key_round_trips_through_json() {
+            let m =
+                with(r#"min_client = { version = "0.11.0-rc.1", by = "2026-12-15T10:00:00Z" }"#)
+                    .unwrap();
+            let json = serde_json::to_value(m.body()).unwrap();
+            assert_eq!(
+                json["min_client"],
+                serde_json::json!({"version": "0.11.0-rc.1", "by": "2026-12-15T10:00:00Z"})
+            );
+            let back: ManifestBody = serde_json::from_value(json).unwrap();
+            assert_eq!(&back, m.body());
+            let plain =
+                serde_json::to_value(Manifest::parse(DEMO.as_bytes()).unwrap().body()).unwrap();
+            assert!(plain.get("min_client").is_none());
+        }
+
+        #[test]
+        fn a_bad_key_is_refused() {
+            for line in [
+                r#"min_client = { version = "0.11", by = "2026-12-15" }"#,
+                r#"min_client = { version = "0.11.0", by = "soon" }"#,
+                r#"min_client = { version = "0.11.0" }"#,
+                r#"min_client = { by = "2026-12-15" }"#,
+                r#"min_client = { version = "0.11.0", by = "2026-12-15", grace = "7d" }"#,
+                r#"min_client = "0.11.0""#,
+            ] {
+                assert!(with(line).is_err(), "accepted {line}");
+            }
+        }
+
+        #[test]
+        fn a_control_cannot_take_the_reserved_id() {
+            rejects(r#"id = "firewall""#, r#"id = "client_version""#);
+        }
+
+        #[test]
+        fn the_admin_app_can_point_at_the_key() {
+            assert_eq!(
+                key_named_by("min_client: anything").as_deref(),
+                Some("min_client")
+            );
+        }
     }
 
     #[test]
