@@ -2011,9 +2011,9 @@ pub struct Start {
     pub theme: ThemeChoice,
 }
 
-/// The height of the strip above the content on macOS, where the traffic lights sit.
-#[cfg(target_os = "macos")]
-const MAC_TOP_STRIP: f32 = 28.;
+/// The height of the strip above the content on macOS, where the traffic lights sit. The app views
+/// pad their top by it, so their page colour runs under the traffic lights. Other systems pad nothing.
+pub const TOP_INSET: f32 = if cfg!(target_os = "macos") { 28. } else { 0. };
 
 /// The title bar options of an app window. On macOS the title bar is transparent and its title is
 /// hidden, so the app name shows once, in the menu bar. The title stays set for Mission Control,
@@ -2027,8 +2027,9 @@ fn titlebar_options(name: &'static str) -> TitlebarOptions {
     }
 }
 
-/// The root view of an app window. On macOS a strip of the page colour sits above the view, so no
-/// content lies under the traffic lights. The strip is a window drag area.
+/// The root view of an app window. On macOS a transparent strip sits over the top of the view, and
+/// the view pads its top by `TOP_INSET`, so its page colour shows under the traffic lights. The
+/// strip drags the window, and a double click zooms it, as the native title bar does.
 #[cfg(target_os = "macos")]
 struct TopStrip<V: Render> {
     view: Entity<V>,
@@ -2037,20 +2038,21 @@ struct TopStrip<V: Render> {
 #[cfg(target_os = "macos")]
 impl<V: Render + 'static> Render for TopStrip<V> {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .size_full()
-            .flex()
-            .flex_col()
-            .child(
-                div()
-                    .id("top-strip")
-                    .h(px(MAC_TOP_STRIP))
-                    .w_full()
-                    .flex_shrink_0()
-                    .bg(rgb(pal().page))
-                    .window_control_area(WindowControlArea::Drag),
-            )
-            .child(div().flex_1().min_h_0().child(self.view.clone()))
+        div().size_full().relative().child(self.view.clone()).child(
+            div()
+                .absolute()
+                .top_0()
+                .left_0()
+                .w_full()
+                .h(px(TOP_INSET))
+                .on_mouse_down(MouseButton::Left, |event, window, _cx| {
+                    if event.click_count == 2 {
+                        window.titlebar_double_click();
+                    } else {
+                        window.start_window_move();
+                    }
+                }),
+        )
     }
 }
 

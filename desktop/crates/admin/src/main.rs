@@ -1356,7 +1356,8 @@ impl Render for AppView {
             }))
             .flex()
             .flex_col()
-            .bg(rgb(pal().page))
+            .pt(px(runner::desktop::TOP_INSET))
+            .bg(rgb(pal().side))
             .text_color(rgb(pal().ink))
             .text_size(px(15.))
             .children(update_banner(
