@@ -864,7 +864,7 @@ The exit code tells a script what to do:
 
 ### The job tells you when the company requires a newer client
 
-When the gateway answers a claim of the job with the reason `client_version = <yours>, <minimum> or newer required`, the job tells you, even when the app window is closed. The text says "the company requires version X or newer by <date>. Open open-pact to update." While access lasts. After the deadline it says that access to the company network has ended. The text is in Czech when your language is Czech.
+When the gateway answers a claim of the job with the reason `client_version = <yours>, <minimum> or newer required`, the job tells you, even when the app window is closed. While access lasts, the text says "the company requires version X or newer, or access to the company network ends in 5 days. Open open-pact to update." It gives the time left as the gateway gave it, and shows no date. After the deadline it says that access to the company network has ended. The text is in Czech when your language is Czech.
 
 The job tells you once in 24 hours, and at once when the warning becomes a denial. A claim without that reason clears the memory. The job keeps the time of the last notice in its state file, and writes one line "Told the user: ..." to the job log.
 

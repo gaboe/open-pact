@@ -441,7 +441,16 @@ impl Prepared {
     /// Verifies the log, signs the claim, posts it and installs the VPN pair the gateway answers
     /// with. `probe` runs before the first gateway request and again once the claim is ready,
     /// before the first POST; when it returns false, nothing more is sent.
-    pub(crate) async fn send<Probe, Probing>(self, home: &Home, probe: Probe) -> Result<Outcome>
+    ///
+    /// `answered` gets the warnings and the denial reasons of a verified answer, as soon as the
+    /// gateway's verdict is known and before the VPN certificate is handled, so a failure of that
+    /// step cannot lose them.
+    pub(crate) async fn send<Probe, Probing>(
+        self,
+        home: &Home,
+        probe: Probe,
+        answered: impl FnOnce(&[String], &[String]),
+    ) -> Result<Outcome>
     where
         Probe: Fn() -> Probing,
         Probing: Future<Output = bool>,
@@ -596,6 +605,7 @@ impl Prepared {
                 // The gateway accepted the claim and its response verified: only now does a
                 // foreground run keep its value for the job, with the time of the checks.
                 keep_for_job(home, self.surface, os, &self.results, self.measured_at);
+                answered(&warnings, &[]);
                 println!("{}", crate::ui::bold("ACCEPTED", crate::ui::styled()));
                 for w in &warnings {
                     println!("  warning: {w}");
@@ -626,6 +636,7 @@ impl Prepared {
                 );
             }
             Response::Denied { reasons, warnings } => {
+                answered(&warnings, &reasons);
                 println!("{}", crate::ui::bold("DENIED", crate::ui::styled()));
                 for r in &reasons {
                     println!("  {r}");

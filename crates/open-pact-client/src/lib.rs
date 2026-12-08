@@ -5249,7 +5249,9 @@ async fn check_run(
             WizardResume::Complete => {}
         }
     }
-    let outcome = prepared.send(home, || std::future::ready(true)).await?;
+    let outcome = prepared
+        .send(home, || std::future::ready(true), |_, _| {})
+        .await?;
     if matches!(outcome, claim::Outcome::Accepted { .. })
         && let Err(error) = record_verified_send(home)
     {
@@ -9328,7 +9330,7 @@ mod tests {
             pair,
             device_config,
             schedule,
-            Duration::ZERO,
+            (Duration::ZERO, json!([])),
         )
         .await
     }
@@ -9342,7 +9344,7 @@ mod tests {
         pair: impl FnOnce(&KeyPair) -> VpnPair,
         device_config: Option<&str>,
         schedule: Option<&str>,
-        proof_delay: Duration,
+        (proof_delay, warnings): (Duration, Value),
     ) -> ClaimFixture {
         let (company, witness) = (Company::new(), Witness::new());
         let toml = witnessed_manifest(&witness);
@@ -9388,7 +9390,7 @@ mod tests {
         let pair = pair(&vpn_key);
         let mut claim = json!({
             "status": "accepted",
-            "warnings": [],
+            "warnings": warnings,
             "certificate_pem": pair.cert,
             "ca_pem": pair.ca,
         });
@@ -10036,7 +10038,7 @@ mod tests {
         std::thread::sleep(Duration::from_millis(2100));
         let before_send = time::OffsetDateTime::now_utc().unix_timestamp();
         prepared
-            .send(&fixture.home, || std::future::ready(true))
+            .send(&fixture.home, || std::future::ready(true), |_, _| {})
             .await
             .unwrap();
         let kept: Value = fixture
@@ -11703,6 +11705,41 @@ grace = "1d"
             }
         }
         assert_eq!(accepted, [""; 0], "cases that replaced the installed pair");
+    }
+
+    /// The warnings of an accepted answer reach the caller when the answer is verified, also when the
+    /// certificate step that follows fails, and the claim log is not read for them.
+    #[tokio::test]
+    async fn the_answer_reaches_the_caller_before_a_certificate_failure() {
+        let warning = "client_version = 0.10.2, 0.11.0 or newer required, access ends in 5d";
+        let fixture = claim_fixture_slow(
+            None,
+            |signed| signed.to_string(),
+            grown_checkpoint,
+            |vpn| VpnPair {
+                cert: Some("FICTIONAL NOT A CERTIFICATE".into()),
+                ..valid_pair(vpn)
+            },
+            None,
+            None,
+            (Duration::ZERO, json!([warning])),
+        )
+        .await;
+        let prepared = claim::prepare(&fixture.home, false, false, device_config::Surface::Job)
+            .await
+            .unwrap();
+        let mut heard = None;
+        let result = prepared
+            .send(
+                &fixture.home,
+                || std::future::ready(true),
+                |warnings, reasons| heard = Some((warnings.to_vec(), reasons.to_vec())),
+            )
+            .await;
+        assert!(result.is_err(), "the unusable certificate fails the send");
+        assert_eq!(heard, Some((vec![warning.to_owned()], Vec::new())));
+        let finding = notify::find(&[warning.to_owned()], &[]).unwrap();
+        assert_eq!(finding.left.as_deref(), Some("5d"));
     }
 
     #[cfg(any(unix, windows))]
@@ -14886,7 +14923,7 @@ grace = "1d"
             valid_pair,
             None,
             None,
-            Duration::from_secs(600),
+            (Duration::from_secs(600), json!([])),
         )
         .await;
         let mut config = DeviceConfig::load(&fixture.home).unwrap();

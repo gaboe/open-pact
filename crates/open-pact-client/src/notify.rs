@@ -2,22 +2,24 @@
 //!
 //! The gateway answers a claim of an older client with a reason that starts with `client_version = `
 //! (a warning while access still lasts, a denial after the deadline). The job reads that reason from
-//! the answer it just saved, and tells the user, even when the app window is closed. It tells once
+//! the answer it just received, and tells the user, even when the app window is closed. It tells once
 //! in 24 hours, and again at once when a warning becomes a denial. A claim without the reason clears
 //! the memory, so a new requirement is told again.
 //!
 //! Linux has no channel: the job says nothing there. Tests never reach a real channel: `deliver`
 //! does nothing under `cfg(test)`, and the command lines are only built.
 
+#[cfg(any(test, target_os = "macos", windows))]
 use std::path::PathBuf;
 
 use open_pact_core::ClientVersion;
 use serde::{Deserialize, Serialize};
-use time::{Duration, OffsetDateTime};
+use time::Duration;
 
 /// How long a told notice keeps the same notice quiet.
 const QUIET: Duration = Duration::hours(24);
 
+#[cfg(any(test, target_os = "macos", windows))]
 const TITLE: &str = "open-pact";
 const REASON_START: &str = "client_version = ";
 
@@ -35,9 +37,9 @@ pub(crate) struct Told {
 pub(crate) struct Finding {
     pub deny: bool,
     pub min: ClientVersion,
-    /// The day access ends, for a warning. The gateway gives the time left, so the day is the claim
-    /// time plus that time, in UTC.
-    pub by: Option<time::Date>,
+    /// The time left for a warning, as the gateway wrote it ("7d", "2d 5h", "23h", "30m"). The notice
+    /// says it as it is and computes no date from it.
+    pub left: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -48,6 +50,7 @@ pub(crate) enum Language {
 
 /// What a try to show the notice came to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
 pub(crate) enum Delivery {
     Shown,
     /// There is nobody to tell (a SYSTEM job with no signed-in user) or no channel on this OS.
@@ -55,45 +58,69 @@ pub(crate) enum Delivery {
     Failed,
 }
 
-/// The client-version finding in the answer of one claim. `sent_at` is the time of the claim.
-pub(crate) fn find(
-    warnings: &[String],
-    reasons: &[String],
-    sent_at: OffsetDateTime,
-) -> Option<Finding> {
+/// The client-version finding in the answer of one claim.
+pub(crate) fn find(warnings: &[String], reasons: &[String]) -> Option<Finding> {
     // A denial is the stronger news, so a reason wins over a warning.
     reasons
         .iter()
         .map(|text| (true, text))
         .chain(warnings.iter().map(|text| (false, text)))
-        .find_map(|(denied, text)| read(text, denied, sent_at))
+        .find_map(|(denied, text)| read(text, denied))
 }
 
-fn read(text: &str, denied: bool, sent_at: OffsetDateTime) -> Option<Finding> {
+fn read(text: &str, denied: bool) -> Option<Finding> {
     let rest = text.strip_prefix(REASON_START)?;
     let (_version, rest) = rest.split_once(", ")?;
     let (min, tail) = rest.split_once(" or newer required")?;
     let min: ClientVersion = min.parse().ok()?;
-    let left = crate::status::access_span(text).map(|(_, left)| left);
     // "by <time> ended": the deadline passed, whichever list the text came in.
     let ended = tail.starts_with(", by ") && tail.ends_with(" ended");
-    let by = left
-        .filter(|_| !denied && !ended)
-        .and_then(|left| sent_at.to_offset(time::UtcOffset::UTC).checked_add(left))
-        .map(|at| at.date());
+    let left = crate::status::access_span(text)
+        .map(|(span, _)| span.to_owned())
+        .filter(|_| !denied && !ended);
     Some(Finding {
         deny: denied || ended,
         min,
-        by,
+        left,
     })
+}
+
+/// The gateway's span ("2d 5h") in words: "2 days 5 hours", or in Czech "2 dny 5 hodin".
+fn span_words(span: &str, language: Language) -> Option<String> {
+    let mut words = Vec::new();
+    for part in span.split(' ') {
+        let (number, unit) = part.split_at(part.len().checked_sub(1)?);
+        let count: u64 = number.parse().ok()?;
+        let forms = match (language, unit) {
+            (Language::En, "d") => ["day", "days", "days"],
+            (Language::En, "h") => ["hour", "hours", "hours"],
+            (Language::En, "m") => ["minute", "minutes", "minutes"],
+            (Language::Cs, "d") => ["den", "dny", "dní"],
+            (Language::Cs, "h") => ["hodina", "hodiny", "hodin"],
+            (Language::Cs, "m") => ["minuta", "minuty", "minut"],
+            _ => return None,
+        };
+        let form = match (language, count) {
+            (_, 1) => forms[0],
+            (Language::Cs, 2..=4) => forms[1],
+            _ => forms[2],
+        };
+        words.push(format!("{count} {form}"));
+    }
+    (!words.is_empty()).then(|| words.join(" "))
 }
 
 /// The words of the notice.
 pub(crate) fn text(finding: &Finding, language: Language) -> String {
     let min = &finding.min;
-    match (language, finding.deny, finding.by) {
-        (Language::En, false, Some(by)) => format!(
-            "open-pact: the company requires version {min} or newer by {by}. Open open-pact to update."
+    let left = finding
+        .left
+        .as_deref()
+        .filter(|_| !finding.deny)
+        .and_then(|span| span_words(span, language));
+    match (language, finding.deny, left) {
+        (Language::En, false, Some(left)) => format!(
+            "open-pact: the company requires version {min} or newer, or access to the company network ends in {left}. Open open-pact to update."
         ),
         (Language::En, false, None) => format!(
             "open-pact: the company requires version {min} or newer. Open open-pact to update."
@@ -101,8 +128,8 @@ pub(crate) fn text(finding: &Finding, language: Language) -> String {
         (Language::En, true, _) => format!(
             "open-pact: the company requires version {min} or newer. Access to the company network has ended. Open open-pact to update."
         ),
-        (Language::Cs, false, Some(by)) => format!(
-            "open-pact: firma vyžaduje verzi {min} nebo novější do {by}. Pro aktualizaci otevřete open-pact."
+        (Language::Cs, false, Some(left)) => format!(
+            "open-pact: firma vyžaduje verzi {min} nebo novější, jinak za {left} skončí přístup k firemní síti. Pro aktualizaci otevřete open-pact."
         ),
         (Language::Cs, false, None) => format!(
             "open-pact: firma vyžaduje verzi {min} nebo novější. Pro aktualizaci otevřete open-pact."
@@ -332,8 +359,71 @@ fn in_service_session() -> bool {
     ok != 0 && session == 0
 }
 
+/// A string as `WTSSendMessageW` takes it: UTF-16 with a closing NUL. The documentation names both
+/// strings null-terminated, and its byte lengths are counted over the whole buffer, NUL included.
+#[cfg(any(test, windows))]
+fn wide_with_nul(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// The byte length that goes with a `wide_with_nul` buffer.
+#[cfg(any(test, windows))]
+fn byte_len(units: &[u16]) -> Option<u32> {
+    u32::try_from(units.len().checked_mul(2)?).ok()
+}
+
+/// The console session, when a user is logged on in it. `user_of` names the user of a session.
+/// Without a console session, or with one that has no user (the sign-in screen), nobody is told.
+#[cfg(any(test, windows))]
+fn console_session_with_user(
+    console: u32,
+    user_of: impl FnOnce(u32) -> Option<String>,
+) -> Option<u32> {
+    if console == u32::MAX {
+        return None;
+    }
+    user_of(console)
+        .filter(|name| !name.is_empty())
+        .map(|_| console)
+}
+
+/// The user name of a session (`WTSUserName`); empty or `None` when nobody is logged on.
+#[cfg(all(not(test), windows))]
+fn session_user_name(session: u32) -> Option<String> {
+    use windows_sys::Win32::System::RemoteDesktop::{
+        WTS_CURRENT_SERVER_HANDLE, WTSFreeMemory, WTSQuerySessionInformationW, WTSUserName,
+    };
+    let mut buffer: *mut u16 = std::ptr::null_mut();
+    let mut bytes = 0u32;
+    // SAFETY: both out pointers name live locals. On success the call hands over a buffer of `bytes`
+    // bytes that this function frees with WTSFreeMemory.
+    let ok = unsafe {
+        WTSQuerySessionInformationW(
+            WTS_CURRENT_SERVER_HANDLE,
+            session,
+            WTSUserName,
+            &mut buffer,
+            &mut bytes,
+        )
+    };
+    if ok == 0 || buffer.is_null() {
+        return None;
+    }
+    let units = usize::try_from(bytes).ok()? / 2;
+    // SAFETY: the buffer holds `bytes` bytes, so `units` u16 values, until it is freed below.
+    let name = String::from_utf16_lossy(
+        unsafe { std::slice::from_raw_parts(buffer, units) }
+            .split(|unit| *unit == 0)
+            .next()
+            .unwrap_or_default(),
+    );
+    // SAFETY: the buffer came from WTSQuerySessionInformationW and is freed once.
+    unsafe { WTSFreeMemory(buffer.cast()) };
+    Some(name)
+}
+
 /// A message box in the console session, with no wait: the call returns at once and the box stays
-/// until the user closes it. With no signed-in user there is no console session, and nothing is shown.
+/// until the user closes it. With no user logged on in the console session, nothing is sent.
 #[cfg(all(not(test), windows))]
 fn system_message(text: &str) -> Delivery {
     use windows_sys::Win32::System::RemoteDesktop::{
@@ -341,23 +431,26 @@ fn system_message(text: &str) -> Delivery {
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONWARNING, MB_OK};
     // SAFETY: no arguments.
-    let session = unsafe { WTSGetActiveConsoleSessionId() };
-    if session == u32::MAX {
+    let console = unsafe { WTSGetActiveConsoleSessionId() };
+    let Some(session) = console_session_with_user(console, session_user_name) else {
         return Delivery::Nobody;
-    }
-    let mut title: Vec<u16> = TITLE.encode_utf16().collect();
-    let mut message: Vec<u16> = text.encode_utf16().collect();
+    };
+    let mut title = wide_with_nul(TITLE);
+    let mut message = wide_with_nul(text);
+    let (Some(title_bytes), Some(message_bytes)) = (byte_len(&title), byte_len(&message)) else {
+        return Delivery::Failed;
+    };
     let mut response = 0i32;
-    // SAFETY: both buffers live through the call, and their lengths are in bytes as the API wants.
-    // bWait is FALSE, so the call does not wait for an answer, and the timeout is 0.
+    // SAFETY: both buffers are NUL-terminated and live through the call, and their lengths are in
+    // bytes, NUL included. bWait is FALSE, so the call does not wait for an answer.
     let sent = unsafe {
         WTSSendMessageW(
             WTS_CURRENT_SERVER_HANDLE,
             session,
             title.as_mut_ptr(),
-            (title.len() * 2) as u32,
+            title_bytes,
             message.as_mut_ptr(),
-            (message.len() * 2) as u32,
+            message_bytes,
             MB_OK | MB_ICONWARNING,
             0,
             &mut response,
@@ -375,10 +468,6 @@ fn system_message(text: &str) -> Delivery {
 mod tests {
     use super::*;
 
-    fn at(text: &str) -> OffsetDateTime {
-        open_pact_core::timestamp::parse_rfc3339(text).unwrap()
-    }
-
     const WARN: &str = "client_version = 0.10.2, 0.11.0 or newer required, access ends in 7d";
     const DENY: &str =
         "client_version = 0.10.2, 0.11.0 or newer required, by 2026-10-19T09:00:00Z ended";
@@ -391,7 +480,7 @@ mod tests {
         Finding {
             deny: false,
             min: min(),
-            by: Some(time::Date::from_calendar_date(2026, time::Month::October, 26).unwrap()),
+            left: Some("7d".to_owned()),
         }
     }
 
@@ -399,27 +488,31 @@ mod tests {
         Finding {
             deny: true,
             min: min(),
-            by: None,
+            left: None,
         }
     }
 
     #[test]
-    fn a_warning_gives_the_day_from_the_claim_time_and_the_time_left() {
-        let found = find(&[WARN.to_owned()], &[], at("2026-10-19T09:00:00Z")).unwrap();
+    fn a_warning_keeps_the_time_left_as_the_gateway_wrote_it() {
+        let found = find(&[WARN.to_owned()], &[]).unwrap();
         assert_eq!(found, warn_finding());
+        let found = find(
+            &[
+                "client_version = 0.10.2, 0.11.0 or newer required, access ends in 2d 5h"
+                    .to_owned(),
+            ],
+            &[],
+        )
+        .unwrap();
+        assert_eq!(found.left.as_deref(), Some("2d 5h"));
     }
 
     #[test]
     fn a_denial_has_no_day_and_wins_over_a_warning() {
-        let found = find(
-            &[WARN.to_owned()],
-            &[DENY.to_owned()],
-            at("2026-10-20T09:00:00Z"),
-        )
-        .unwrap();
+        let found = find(&[WARN.to_owned()], &[DENY.to_owned()]).unwrap();
         assert_eq!(found, deny_finding());
         // The same text in the warning list still means the deadline passed.
-        let found = find(&[DENY.to_owned()], &[], at("2026-10-20T09:00:00Z")).unwrap();
+        let found = find(&[DENY.to_owned()], &[]).unwrap();
         assert_eq!(found, deny_finding());
     }
 
@@ -430,14 +523,20 @@ mod tests {
             "client_version = 0.10.2, nonsense or newer required, access ends in 7d".to_owned(),
             "client_version = broken".to_owned(),
         ];
-        assert_eq!(find(&other, &other, at("2026-10-19T09:00:00Z")), None);
+        assert_eq!(find(&other, &other), None);
     }
 
     #[test]
     fn the_english_texts() {
         assert_eq!(
             text(&warn_finding(), Language::En),
-            "open-pact: the company requires version 0.11.0 or newer by 2026-10-26. Open open-pact to update."
+            "open-pact: the company requires version 0.11.0 or newer, or access to the company network ends in 7 days. Open open-pact to update."
+        );
+        let mut hours = warn_finding();
+        hours.left = Some("1d 5h".to_owned());
+        assert_eq!(
+            text(&hours, Language::En),
+            "open-pact: the company requires version 0.11.0 or newer, or access to the company network ends in 1 day 5 hours. Open open-pact to update."
         );
         assert_eq!(
             text(&deny_finding(), Language::En),
@@ -449,8 +548,18 @@ mod tests {
     fn the_czech_texts() {
         assert_eq!(
             text(&warn_finding(), Language::Cs),
-            "open-pact: firma vyžaduje verzi 0.11.0 nebo novější do 2026-10-26. Pro aktualizaci otevřete open-pact."
+            "open-pact: firma vyžaduje verzi 0.11.0 nebo novější, jinak za 7 dní skončí přístup k firemní síti. Pro aktualizaci otevřete open-pact."
         );
+        for (span, words) in [
+            ("1d", "1 den"),
+            ("2d 5h", "2 dny 5 hodin"),
+            ("23h", "23 hodin"),
+            ("1h", "1 hodina"),
+            ("30m", "30 minut"),
+            ("4m", "4 minuty"),
+        ] {
+            assert_eq!(span_words(span, Language::Cs).as_deref(), Some(words));
+        }
         assert_eq!(
             text(&deny_finding(), Language::Cs),
             "open-pact: firma vyžaduje verzi 0.11.0 nebo novější. Přístup do firemní sítě skončil. Pro aktualizaci otevřete open-pact."
@@ -586,6 +695,34 @@ mod tests {
             invocation
                 .env
                 .contains(&("OPEN_PACT_NOTICE_TEXT".to_owned(), text.to_owned()))
+        );
+    }
+
+    #[test]
+    fn the_message_box_strings_end_with_a_nul_and_the_lengths_count_it() {
+        let title = wide_with_nul(TITLE);
+        assert_eq!(title.len(), TITLE.len() + 1);
+        assert_eq!(title.last(), Some(&0));
+        assert_eq!(title.iter().filter(|unit| **unit == 0).count(), 1);
+        assert_eq!(byte_len(&title), Some(2 * (TITLE.len() as u32 + 1)));
+        // A character outside the basic plane takes two units.
+        let message = wide_with_nul("řeka 😀.");
+        assert_eq!(message.len(), "řeka 😀.".encode_utf16().count() + 1);
+        assert_eq!(message.last(), Some(&0));
+        assert_eq!(byte_len(&message), Some(message.len() as u32 * 2));
+    }
+
+    #[test]
+    fn a_console_session_needs_a_logged_on_user() {
+        let user = |name: &'static str| move |_: u32| Some(name.to_owned());
+        assert_eq!(console_session_with_user(1, user("anna")), Some(1));
+        // The sign-in screen: a console session with an empty user name.
+        assert_eq!(console_session_with_user(1, user("")), None);
+        assert_eq!(console_session_with_user(1, |_| None), None);
+        // No console session: the user query never runs.
+        assert_eq!(
+            console_session_with_user(u32::MAX, |_| panic!("no session to ask")),
+            None
         );
     }
 
