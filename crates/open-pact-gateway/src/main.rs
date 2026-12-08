@@ -1240,15 +1240,23 @@ async fn device_status(
 ) -> Result<Json<Value>, Reply> {
     let Json(request) = body.map_err(|_| device_denied())?;
     authenticate_device(&app, &request, DeviceAuthPurpose::DeviceStatus).await?;
-    let enrolment = devices::bound(
-        &mut *app.conn().await?,
-        &request.pseudonym,
-        app.manifest.hash().as_str(),
-    )
-    .await
-    .map_err(internal)?
-    .ok_or_else(device_denied)?;
-    Ok(Json(json!({"state": enrolment.state.as_str()})))
+    let mut conn = app.conn().await?;
+    let enforced = app.manifest.hash();
+    let enrolment = devices::bound(&mut conn, &request.pseudonym, enforced.as_str())
+        .await
+        .map_err(internal)?
+        .ok_or_else(device_denied)?;
+    let mut answer = json!({"state": enrolment.state.as_str()});
+    // A device under an older manifest owes its owner's consent to the one the gateway enforces. The
+    // deadline is the end of the grace that the last claim of the device got for the controls the
+    // signed manifest does not collect: the end its warning `access ends in ...` counts down to.
+    if enrolment.manifest != enforced.as_str() {
+        let deadline = grace::consent_deadline(&mut conn, &request.pseudonym, &enrolment.manifest)
+            .await
+            .map_err(internal)?;
+        answer["consent"] = json!({"manifest": enforced, "deadline": deadline.map(results::stamp)});
+    }
+    Ok(Json(answer))
 }
 
 /// Moves an enrolled device to the manifest the gateway enforces, once its owner and device both
@@ -7810,6 +7818,54 @@ grace = "1d"
         }
     }
 
+    /// A device under an older manifest gets the consent the gateway asks of it, with the end of the
+    /// grace of its last claim. A device on the enforced manifest gets none.
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL"]
+    async fn the_device_status_names_the_consent_deadline_of_a_device_under_an_older_manifest() {
+        let a = manifest_a();
+        let (app, db) = test_app_with(DEMO, 10, 100).await;
+        let older = device_on(&db, &a).await;
+        let current = device_on(&db, DEMO).await;
+        let status_of = |owned: &Owned| {
+            let (app, device) = (app.clone(), owned.device.clone());
+            async move {
+                let request = auth_request(&app, &device, DeviceAuthPurpose::DeviceStatus).await;
+                post_json(&app, "/v1/device/status", &request).await
+            }
+        };
+
+        // No claim met the new control yet: the consent is asked, and no grace runs.
+        let (status, body) = status_of(&older).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            body,
+            json!({"state": "approved", "consent": {"manifest": hash_of(DEMO), "deadline": null}})
+        );
+
+        // The claim starts the grace of 1d for the control that the signed manifest lacks.
+        let claim = claim_under(&app, &older.device, &a).await;
+        let (status, body) = send_claim(&app, &older.device, &claim, Some(&a)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(
+            body["warnings"].to_string().contains("access ends in"),
+            "{body}"
+        );
+        let (status, body) = status_of(&older).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["consent"]["manifest"], hash_of(DEMO));
+        let deadline = at(body["consent"]["deadline"].as_str().expect("a deadline"));
+        let left = deadline - OffsetDateTime::now_utc();
+        assert!(
+            left > time::Duration::hours(23) && left <= time::Duration::days(1),
+            "the grace of 1d: {left}"
+        );
+
+        let (status, body) = status_of(&current).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body, json!({"state": "approved"}));
+    }
+
     /// A device that joined under a new manifest keeps the known failure of its older registration
     /// (the grace of 1d that ended stays ended), and a passing control clears the failure under every
     /// registration: a third registration does not bring it back, and an unknown after the pass gets
@@ -8427,9 +8483,16 @@ grace = "1d"
         tx.commit().await.unwrap();
         let request = auth_request(&app, &owned.device, DeviceAuthPurpose::DeviceStatus).await;
         let (status, body) = post_json(&app, "/v1/device/status", &request).await;
+        // Every claim above was denied before a grace started, so the consent has no deadline yet.
         assert_eq!(
             (status, body),
-            (StatusCode::OK, json!({"state": "approved"}))
+            (
+                StatusCode::OK,
+                json!({
+                    "state": "approved",
+                    "consent": {"manifest": hash_of(DEMO), "deadline": null},
+                })
+            )
         );
         let request = auth_request(&app, &owned.device, DeviceAuthPurpose::LogMine).await;
         let (status, body) = post_json(&app, "/v1/log/mine", &request).await;

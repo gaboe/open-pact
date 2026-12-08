@@ -92,6 +92,26 @@ pub async fn load_state(
 const VALUE: &str = "value";
 const NOT_COLLECTED: &str = "not_collected";
 
+/// When access ends if the owner does not consent to the enforced manifest: the earliest end of the
+/// grace that a claim of this registration stored for a control the signed manifest does not collect.
+/// None when no claim has met such a control yet, and when no grace of one ends (the last claim was
+/// denied, or the grace never ends).
+pub async fn consent_deadline(
+    conn: &mut PgConnection,
+    device: &Pseudonym,
+    manifest: &str,
+) -> sqlx::Result<Option<OffsetDateTime>> {
+    sqlx::query_scalar(
+        "SELECT min(grace_ends_at) FROM control_failures \
+         WHERE pseudonym = $1 AND manifest_hash = $2 AND cause = $3",
+    )
+    .bind(device.as_str())
+    .bind(manifest)
+    .bind(NOT_COLLECTED)
+    .fetch_one(conn)
+    .await
+}
+
 /// Stores the failing controls of a claim with the end of each grace that the claim decided.
 /// Two claims of one device racing converge: an insert keeps the earlier start. The end of a grace
 /// follows the newest decision only while the start of the failure stays the same. A failure with a
