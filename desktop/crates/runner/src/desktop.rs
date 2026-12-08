@@ -2011,6 +2011,64 @@ pub struct Start {
     pub theme: ThemeChoice,
 }
 
+/// The height of the strip above the content on macOS, where the traffic lights sit.
+#[cfg(target_os = "macos")]
+const MAC_TOP_STRIP: f32 = 28.;
+
+/// The title bar options of an app window. On macOS the title bar is transparent and its title is
+/// hidden, so the app name shows once, in the menu bar. The title stays set for Mission Control,
+/// the Window menu and accessibility. Windows keeps its title bar.
+fn titlebar_options(name: &'static str) -> TitlebarOptions {
+    let mac = cfg!(target_os = "macos");
+    TitlebarOptions {
+        title: Some(name.into()),
+        appears_transparent: mac,
+        traffic_light_position: mac.then(|| point(px(9.), px(6.))),
+    }
+}
+
+/// The root view of an app window. On macOS a strip of the page colour sits above the view, so no
+/// content lies under the traffic lights. The strip is a window drag area.
+#[cfg(target_os = "macos")]
+struct TopStrip<V: Render> {
+    view: Entity<V>,
+}
+
+#[cfg(target_os = "macos")]
+impl<V: Render + 'static> Render for TopStrip<V> {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .id("top-strip")
+                    .h(px(MAC_TOP_STRIP))
+                    .w_full()
+                    .flex_shrink_0()
+                    .bg(rgb(pal().page))
+                    .window_control_area(WindowControlArea::Drag),
+            )
+            .child(div().flex_1().min_h_0().child(self.view.clone()))
+    }
+}
+
+/// The root of an app window that shows `view`.
+fn window_root<V: Render + 'static>(
+    view: Entity<V>,
+    window: &mut Window,
+    cx: &mut App,
+) -> Entity<Root> {
+    #[cfg(target_os = "macos")]
+    {
+        let frame = cx.new(|_| TopStrip { view });
+        cx.new(|cx| Root::new(frame, window, cx))
+    }
+    #[cfg(not(target_os = "macos"))]
+    cx.new(|cx| Root::new(view, window, cx))
+}
+
 /// `open_urls` gets the URLs that the system asks the app to open: on macOS a link of a registered
 /// scheme, at the start and while the app runs. Windows passes such a link as an argument of a new
 /// process instead, and never calls it.
@@ -2059,17 +2117,14 @@ pub fn launch<V: Render + 'static>(
             .open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
-                    titlebar: Some(TitlebarOptions {
-                        title: Some(name.into()),
-                        ..Default::default()
-                    }),
+                    titlebar: Some(titlebar_options(name)),
                     window_min_size: min_size.map(|(width, height)| size(px(width), px(height))),
                     ..Default::default()
                 },
                 |window, cx| {
                     watch_appearance(window, cx);
                     let view = create(window, cx);
-                    cx.new(|cx| Root::new(view, window, cx))
+                    window_root(view, window, cx)
                 },
             )
             .expect("app window");
@@ -2169,7 +2224,7 @@ fn shoot<V: Render + 'static>(
     let handle = cx
         .open_window(size(px(width), px(height)), |window, cx| {
             let view = create(window, cx);
-            cx.new(|cx| Root::new(view, window, cx))
+            window_root(view, window, cx)
         })
         .expect("snapshot window");
     for _ in 0..3 {
