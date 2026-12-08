@@ -2630,7 +2630,7 @@ mod tests {
     /// not the log of Scoop, and keeps the old text for any other version that Scoop installed.
     #[test]
     fn a_scoop_update_that_ends_with_the_old_version_says_the_package_is_not_published() {
-        let script = scoop_update_script(SCOOP, "0.10.4", 4242, None);
+        let script = scoop_update_script(SCOOP, "99.0.0", 4242, None);
         assert!(script.contains(&format!("$was = '{CURRENT}';")), "{script}");
         let same = script.find("$have -eq $want").unwrap();
         let was = script.find("$have -eq $was").unwrap();
@@ -2645,7 +2645,7 @@ mod tests {
             check_source(Platform::Windows, SCOOP),
             CheckSource::ScoopBucket
         );
-        let state = UpdateState::Failed("0.10.4".into(), CAUSE_NOT_PUBLISHED.into());
+        let state = UpdateState::Failed("99.0.0".into(), CAUSE_NOT_PUBLISHED.into());
         for words in [&EN, &CS] {
             assert_eq!(
                 crate::words::library_text(words, CAUSE_NOT_PUBLISHED),
@@ -2657,7 +2657,7 @@ mod tests {
         }
         assert_ne!(EN.update.not_published, CS.update.not_published);
         // It is a retry of a newer version: the button stays, so the owner tries again later.
-        assert_eq!(state.startable(), Some("0.10.4"));
+        assert_eq!(state.startable(), Some("99.0.0"));
     }
 
     /// A restart file holds the boot counter of Windows: the same counter is the same boot, another
