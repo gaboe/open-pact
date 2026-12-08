@@ -529,7 +529,10 @@ impl AppView {
                     |_, _| review_operation(),
                     true,
                     cx,
-                ),
+                )
+                .probe("consent-review")
+                .role("button")
+                .text(w.status.review_and_sign),
                 cx,
             )
         });
@@ -557,7 +560,11 @@ impl AppView {
                                 .child(head.heading),
                         )
                         .when(!head.detail.is_empty(), |text| {
-                            text.child(note(head.detail))
+                            text.child(
+                                note(head.detail.clone())
+                                    .probe("hero-detail")
+                                    .text(head.detail),
+                            )
                         })
                         .when_some(review_button, |text, button| {
                             text.child(div().flex().pt(px(10.)).child(button))
@@ -1186,7 +1193,12 @@ impl AppView {
                                 .text_color(rgb(pal().blue_ink))
                                 .child(w.status.rules_new_version),
                         )
-                        .child(pill(pill_text, Tone::Info).flex_none()),
+                        .child(
+                            pill(pill_text.clone(), Tone::Info)
+                                .flex_none()
+                                .probe("rules-pill")
+                                .text(pill_text),
+                        ),
                 )
             })
     }

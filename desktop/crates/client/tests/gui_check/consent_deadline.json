@@ -5,7 +5,13 @@
   ],
   "steps": [
     {
-      "wait_for": "text:do 23. 11. 2026"
+      "wait_for": "id:hero-detail"
+    },
+    {
+      "wait_for": "text:Firma je vyžaduje do 23. 11. 2026. Potom skončí přístup k firemní síti."
+    },
+    {
+      "wait_for": "id:consent-review"
     },
     {
       "scroll": [
@@ -13,6 +19,9 @@
         0,
         200
       ]
+    },
+    {
+      "wait_for": "id:rules-pill"
     },
     {
       "wait_for": "text:Čeká na souhlas · do 23. 11."
