@@ -141,6 +141,7 @@ impl AppView {
         let newest = data.sends.first().map(|send| send.destination.as_deref());
         if let Some(destination) = newest {
             let host = destination_text(w, destination);
+            let said = (w.sent.sent_to)(&host);
             page = page.child(
                 div()
                     .id("sent-to")
@@ -156,7 +157,9 @@ impl AppView {
                             .mt(px(2.))
                             .text_color(rgb(pal().ink_2)),
                     )
-                    .child(div().flex_1().min_w_0().child((w.sent.sent_to)(&host))),
+                    .child(div().flex_1().min_w_0().child(said.clone()))
+                    .probe("sent-to")
+                    .text(said),
             );
         }
         if data.damaged {
@@ -229,7 +232,9 @@ impl AppView {
                             .on_click(cx.listener(|this, _, _, cx| {
                                 let shown = this.sent.shown + PAGE;
                                 this.run(Operation::SentData(shown), cx);
-                            })),
+                            }))
+                            .probe("sent-older")
+                            .role("button"),
                         cx,
                     ),
                 ),
@@ -453,6 +458,8 @@ mod tests {
     ) -> (gpui::Entity<AppView>, &mut gpui::VisualTestContext) {
         let open: Vec<usize> = open.into_iter().map(|row| data.sends[row].id).collect();
         cx.update(runner::desktop::init);
+        // The check runs on the tokio runtime, which wakes a GPUI task from its own thread.
+        cx.executor().allow_parking();
         let (view, cx) = cx.add_window_view(|window, cx| {
             let mut app = AppView::new(
                 Screen::Sent(Arc::new(data)),
@@ -476,6 +483,8 @@ mod tests {
         cx: &mut gpui::TestAppContext,
     ) -> (gpui::Entity<AppView>, &mut gpui::VisualTestContext) {
         cx.update(runner::desktop::init);
+        // The check runs on the tokio runtime, which wakes a GPUI task from its own thread.
+        cx.executor().allow_parking();
         let (view, cx) = cx.add_window_view(|window, cx| {
             AppView::new(
                 Screen::Status(Arc::new(samples::report_good())),

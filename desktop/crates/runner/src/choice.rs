@@ -397,7 +397,10 @@ impl<V: Copy + PartialEq + 'static> Render for Choice<V> {
                                 menu
                             });
                             *menu_slot.borrow_mut() = Some(menu.clone());
-                            menu.focus_handle(cx).focus(window, cx);
+                            // The popover moves the focus into itself after this frame, when it opens from a
+                            // render; the menu takes it after that, so the arrows and Enter reach the menu.
+                            let menu_focus = menu.focus_handle(cx);
+                            window.defer(cx, move |window, cx| menu_focus.focus(window, cx));
                             // The listener lives as long as the menu, so it holds only weak
                             // handles: a strong one to the menu, here or through the slot, would
                             // keep the menu alive when the window closes while it is open.
@@ -490,7 +493,7 @@ mod tests {
         fn draw(cx: &mut VisualTestContext) {
             cx.update(|window, cx| window.draw(cx).clear(cx));
         }
-        fn press(cx: &mut VisualTestContext, key: &str) {
+        fn press(cx: &mut VisualTestContext, key: &'static str) {
             cx.update(|window, cx| {
                 window.dispatch_keystroke(Keystroke::parse(key).unwrap(), cx);
             });

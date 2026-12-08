@@ -28,3 +28,7 @@ When a hosted runner never acquires a macOS job, GitHub cancels it, and `rerun-n
 4. In the commit message, give the reason (the yank or the advisory) and the publish date of the new version.
 
 Do not add a `cargo deny` ignore for a yanked crate instead.
+
+## Prove a UI change
+
+UI changes are proven with the rust-gui-testing skill: in desktop/, run OPEN_PACT_GUI_CHECK_SCRIPT=<script.json> OPEN_PACT_GUI_CHECK_OUT=<dir> cargo test -p open-pact-app gui_check -- --nocapture (macOS, client app only); the scripts live in desktop/crates/client/tests/gui_check/.

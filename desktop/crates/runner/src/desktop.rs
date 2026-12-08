@@ -1914,7 +1914,8 @@ pub fn launch<V: Render + 'static>(
             std::future::ready(())
         })
         .detach();
-        cx.open_window(
+        // GPUI opens the window in a task; a failure to open it still stops the app.
+        let opened = cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
                     None,
@@ -1933,8 +1934,11 @@ pub fn launch<V: Render + 'static>(
                 let view = create(window, cx);
                 cx.new(|cx| Root::new(view, window, cx))
             },
-        )
-        .expect("app window");
+        );
+        cx.spawn(async move |_| {
+            opened.await.expect("app window");
+        })
+        .detach();
         cx.activate(true);
     });
 }

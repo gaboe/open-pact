@@ -37,4 +37,5 @@ allow = [
 unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
-allow-git = []
+# rust-gui-testing: the headless GUI check (the gui_check test and the probe tags of the client app).
+allow-git = ["https://github.com/gaboe/rust-gui-testing"]

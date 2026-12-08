@@ -34,6 +34,12 @@ gpui-component.workspace = true
 gpui-platform.workspace = true
 gpui-kit-assets.workspace = true
 gpui-base.workspace = true
+rust-gui-testing-gpui = { git = "https://github.com/gaboe/rust-gui-testing", rev = "c8948f5", default-features = false }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 gpui-apple.workspace = true
+
+# The gui_check test runs on macOS only (headless Metal).
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+rust-gui-testing-gpui = { git = "https://github.com/gaboe/rust-gui-testing", rev = "c8948f5" }
+rust-gui-testing-core = { git = "https://github.com/gaboe/rust-gui-testing", rev = "c8948f5" }

@@ -29,12 +29,15 @@ use runner::{
     update::{self, Platform, UpdateState},
     words::{OpenStep, Words, library_text, policy_text},
 };
+use rust_gui_testing_gpui::ProbeExt;
 use std::{
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::Duration,
 };
 
+#[cfg(all(test, target_os = "macos"))]
+mod gui_check;
 mod rules_view;
 mod sent_view;
 mod status_view;
@@ -2599,7 +2602,12 @@ impl AppView {
                                 .px(px(4.))
                                 .pb(px(8.))
                                 .child(label(w.screen.invitation_label))
-                                .child(Input::new(&self.invitation)),
+                                .child(
+                                    Input::new(&self.invitation)
+                                        .probe("invitation")
+                                        .role("textbox")
+                                        .value(self.invitation.read(cx).value()),
+                                ),
                         )
                     })
                     .child(
@@ -2741,7 +2749,9 @@ impl AppView {
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.screen = Screen::Invitation;
                                         cx.notify();
-                                    })),
+                                    }))
+                                    .probe("cancel")
+                                    .role("button"),
                             )
                             .child(
                                 self.action(
@@ -2778,7 +2788,9 @@ impl AppView {
                                     this.error = None;
                                     this.screen = Screen::Invitation;
                                     cx.notify();
-                                })),
+                                }))
+                                .probe("back")
+                                .role("button"),
                         )
                         .child(self.action(
                             "restart-admin",
@@ -3772,6 +3784,7 @@ impl Render for AppView {
                     .debug_selector(|| "switches".to_owned())
                     .child(switch),
             );
+        let scrolled = self.page_scroll.clone();
         let page = div()
             .id("client")
             .flex()
@@ -3782,7 +3795,10 @@ impl Render for AppView {
             .overflow_y_scroll()
             .track_scroll(&self.page_scroll)
             .p_7()
-            .child(page);
+            .child(page)
+            .probe("client-page")
+            .scroll_y()
+            .scroll_offset(move || scrolled.offset());
         div()
             .size_full()
             .flex()
@@ -5350,7 +5366,7 @@ mod tests {
         for (name, handle) in &headers {
             assert!(stops.contains(handle), "{name} is in the Tab order");
         }
-        let press = |cx: &mut gpui::VisualTestContext, key: &str| {
+        let press = |cx: &mut gpui::VisualTestContext, key: &'static str| {
             cx.update(|window, cx| {
                 window.dispatch_keystroke(Keystroke::parse(key).unwrap(), cx);
                 window.dispatch_event(
@@ -6651,6 +6667,8 @@ mod tests {
         report: crate::Report,
     ) -> (gpui::Entity<AppView>, &mut gpui::VisualTestContext) {
         cx.update(runner::desktop::init);
+        // The check runs on the tokio runtime, which wakes a GPUI task from its own thread.
+        cx.executor().allow_parking();
         cx.add_window_view(|window, cx| {
             let mut app = AppView::new(
                 Screen::Status(std::sync::Arc::new(report)),
@@ -7838,6 +7856,8 @@ mod tests {
             report: crate::Report,
         ) -> (gpui::Entity<AppView>, &mut VisualTestContext) {
             cx.update(runner::desktop::init);
+            // The check runs on the tokio runtime, which wakes a GPUI task from its own thread.
+            cx.executor().allow_parking();
             cx.add_window_view(|window, cx| {
                 let mut app = AppView::new(
                     Screen::Status(std::sync::Arc::new(report)),

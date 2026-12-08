@@ -426,7 +426,9 @@ impl AppView {
                                     .small()
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.run(install_job_operation(this.machine_msi), cx)
-                                    })),
+                                    }))
+                                    .probe("install-job")
+                                    .role("button"),
                                 cx,
                             ),
                         )
@@ -508,7 +510,10 @@ impl AppView {
                                     cx,
                                 )
                                 .ghost()
-                                .small(),
+                                .small()
+                                .probe("sent-data")
+                                .role("button")
+                                .text(w.sent.link),
                                 cx,
                             ),
                         ),
@@ -532,7 +537,14 @@ impl AppView {
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.all_controls = !this.all_controls;
                                                 cx.notify();
-                                            })),
+                                            }))
+                                            .probe("checks")
+                                            .role("button")
+                                            .text(if self.all_controls {
+                                                w.status.hide_every_check
+                                            } else {
+                                                w.status.show_every_check
+                                            }),
                                         cx,
                                     ),
                                 )
@@ -557,7 +569,10 @@ impl AppView {
                                                     this.start(Operation::Check, cx)
                                                 })
                                             }),
-                                        },
+                                        }
+                                        .probe("check")
+                                        .role("button")
+                                        .text(check_now.label),
                                         cx,
                                     ),
                                 ),
@@ -570,9 +585,12 @@ impl AppView {
                                     .w_full()
                                     .min_w_0()
                                     .text_color(rgb(if good { pal().good } else { pal().bad }))
-                                    .child(text),
+                                    .child(text.clone())
+                                    .probe("check-result")
+                                    .text(text),
                             )
-                        }),
+                        })
+                        .probe("check-area"),
                 ),
         );
         let mut view = column().gap(px(10.)).child(result);
@@ -605,7 +623,9 @@ impl AppView {
                                     .small()
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.run(Operation::UpdateCli(command.clone()), cx)
-                                    })),
+                                    }))
+                                    .probe("cli-update")
+                                    .role("button"),
                                 cx,
                             ),
                         )
@@ -861,7 +881,7 @@ impl AppView {
         let top = self.rules_row(w, cx, meta, verified);
         card()
             .gap(px(12.))
-            .child(self.in_view("rules-card", top, cx))
+            .child(self.in_view("rules-card", top.probe("rules-card").role("button"), cx))
             .when(waiting, |column| column.child(self.waiting_banner(w, cx)))
     }
 

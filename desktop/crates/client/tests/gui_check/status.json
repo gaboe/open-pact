@@ -1,0 +1,39 @@
+{
+  "size": [
+    520,
+    460
+  ],
+  "steps": [
+    {
+      "tree": "start"
+    },
+    {
+      "press": "id:checks"
+    },
+    {
+      "wait_for": "text:Hide all results"
+    },
+    {
+      "press": "id:check"
+    },
+    {
+      "wait_for": "text:The check did not finish."
+    },
+    {
+      "scroll": [
+        "id:client-page",
+        0,
+        200
+      ]
+    },
+    {
+      "wait_for": "id:rules-card"
+    },
+    {
+      "tree": "scrolled"
+    },
+    {
+      "png": "scrolled"
+    }
+  ]
+}

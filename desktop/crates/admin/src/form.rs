@@ -654,7 +654,7 @@ impl AppView {
     ) -> Entity<DatePickerState> {
         let picker = cx.new(|cx| DatePickerState::new(window, cx).date_format("%-d %b %Y"));
         if let Some(day) = manifest::parse_date(value) {
-            // The picker takes chrono values, and the apps link `time` only. The text gives the
+            // The picker takes jiff values, and the apps link `time` only. The text gives the
             // picker's own midnight type, which the variant fixes.
             let midnight = format!("{}T00:00:00", open_pact_core::timestamp::date_text(&day));
             let day = DateTime::Single(midnight.parse().ok());
@@ -665,7 +665,9 @@ impl AppView {
             window,
             |this, _, event: &DatePickerEvent, window, cx| {
                 let DatePickerEvent::Change(value) = event;
-                let picked = value.start().map(|day| day.format("%Y-%m-%d").to_string());
+                let picked = value
+                    .start()
+                    .map(|day| day.strftime("%Y-%m-%d").to_string());
                 let result = valid_from_draft(&this.draft, picked);
                 this.edit_field(Field::ValidFrom, result, Rebuild::No, window, cx);
             },

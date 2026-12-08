@@ -2282,7 +2282,7 @@ mod tests {
         });
         cx.update(|window, cx| window.focus(&row, cx));
         draw_frames(cx);
-        let press = |cx: &mut gpui::VisualTestContext, key: &str| {
+        let press = |cx: &mut gpui::VisualTestContext, key: &'static str| {
             cx.update(|window, cx| {
                 window.dispatch_keystroke(Keystroke::parse(key).unwrap(), cx);
                 window.dispatch_event(
@@ -2464,7 +2464,7 @@ mod tests {
 
     /// Presses `key` and lets go of it, then draws the frames that the press asked for.
     #[cfg(debug_assertions)]
-    fn press_key(cx: &mut gpui::VisualTestContext, key: &str) {
+    fn press_key(cx: &mut gpui::VisualTestContext, key: &'static str) {
         use gpui::{KeyUpEvent, Keystroke, PlatformInput};
         cx.update(|window, cx| {
             window.dispatch_keystroke(Keystroke::parse(key).unwrap(), cx);
