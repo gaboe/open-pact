@@ -124,12 +124,47 @@ pub(super) fn shown_check<'a>(
 /// enforces and this device has not signed. An unreadable local manifest is another problem: it
 /// keeps its own issue and says nothing about a new version.
 pub(super) fn review_pending(status: &Report) -> bool {
-    status.issues.iter().any(is_waiting_manifest)
+    status
+        .issues
+        .iter()
+        .any(runner::status_text::is_waiting_manifest)
 }
 
-fn is_waiting_manifest(issue: &open_pact_client::status::Issue) -> bool {
-    runner::status_text::issue_action(issue) == Some(IssueAction::Review)
-        && !runner::status_text::is_local_manifest_unavailable(issue)
+/// What reviewing a waiting manifest runs: the strip of the rules card and the card of the item
+/// both start it, so they cannot drift apart.
+pub(super) fn review_operation() -> Operation {
+    Operation::Changes
+}
+
+/// What an item card shows beyond its text and its fix button.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct ItemExtra {
+    /// The muted line under the title: the short fingerprint of the manifest the automatic check found.
+    pub detail: Option<String>,
+    /// The card also has the button that shows the changes of the manifest.
+    pub changes_button: bool,
+    /// The card's button is the review of a waiting manifest, named as the strip names it.
+    pub review_and_sign: bool,
+}
+
+/// The extras of one listed item, and its title without the fingerprint that moved to the detail.
+pub(super) fn item_extra(issue: &open_pact_client::status::Issue, title: &mut String) -> ItemExtra {
+    if let Some(hash) = runner::status_text::job_changed_hash(issue) {
+        // A fingerprint is no title: it is 71 characters that wrap into the headline.
+        *title = title
+            .replace(hash, "")
+            .trim_end_matches([':', ' '])
+            .to_owned();
+        return ItemExtra {
+            detail: Some(runner::status_text::short_hash(hash)),
+            changes_button: true,
+            review_and_sign: false,
+        };
+    }
+    ItemExtra {
+        review_and_sign: runner::status_text::is_waiting_manifest(issue),
+        ..ItemExtra::default()
+    }
 }
 
 /// What the last status said about the company's rules, with the fingerprint of the version it
@@ -323,11 +358,16 @@ impl AppView {
             .last_claim
             .as_ref()
             .and_then(|claim| claim.sent_at.as_deref());
-        let shown: Vec<IssueView> = status
-            .issues
-            .iter()
-            .map(|issue| issue_view_local(w, issue, sent_at, self.clock.as_deref(), &device))
-            .collect();
+        let (shown, extras): (Vec<IssueView>, Vec<ItemExtra>) =
+            runner::status_text::listed_issues(status)
+                .into_iter()
+                .map(|issue| {
+                    let mut view =
+                        issue_view_local(w, issue, sent_at, self.clock.as_deref(), &device);
+                    let extra = item_extra(issue, &mut view.title);
+                    (view, extra)
+                })
+                .unzip();
         // One decision for the results and the line under the button: see `shown_check`.
         let shown_check = shown_check(status, self.last_check.as_ref(), self.check_line.as_ref());
         let last_check = shown_check.local;
@@ -727,15 +767,19 @@ impl AppView {
             let hide_note = soonest.is_some_and(|first| {
                 first == i || (item.deadline.is_some() && item.note == shown[first].note)
             });
-            view = view.child(self.item_card(status, i, item, hide_note, cx));
+            view = view.child(self.item_card(status, i, item, &extras[i], hide_note, cx));
         }
 
         if let Some(check) = last_check.filter(|check| !check.accepted) {
             view = view.child(rejection_panel(w, check));
         }
 
+        // The company rules come right after what is to fix, then the automatic checks.
+        view =
+            view.child(self.rules_card(w, cx, company, version, verified, review_pending(status)));
         view = view.child(
             card()
+                .debug_selector(|| "auto-checks".to_owned())
                 .gap(px(6.))
                 .child(
                     div()
@@ -769,8 +813,6 @@ impl AppView {
                 )
                 .child(note(policy_text(w, &status.schedule.policy))),
         );
-        view =
-            view.child(self.rules_card(w, cx, company, version, verified, review_pending(status)));
         if self.all_controls {
             let mut every_rows: Vec<(String, (AnyElement, AnyElement))> = Vec::new();
             if let Some(check) = last_check {
@@ -1032,15 +1074,14 @@ impl AppView {
         status: &Report,
         index: usize,
         item: &IssueView,
+        extra: &ItemExtra,
         hide_note: bool,
         cx: &mut Context<Self>,
     ) -> Div {
         let w = self.lang.words();
-        // The strip at the top of the screen carries the button that reviews a waiting manifest.
-        let waiting = review_pending(status);
         let machine_msi = self.machine_msi;
-        let shown = issue_action_shown(&status.schedule, item.action)
-            .filter(|action| !(waiting && matches!(action, IssueAction::Review)));
+        let review_and_sign = extra.review_and_sign;
+        let shown = issue_action_shown(&status.schedule, item.action);
         let button = shown.map(|action| {
             let check_now = check_button(w, self.running_check);
             let is_check = matches!(action, IssueAction::CheckNow);
@@ -1052,7 +1093,7 @@ impl AppView {
                     IssueAction::TurnOffJob => Operation::Schedule(false),
                     IssueAction::Retry => Operation::Status,
                     IssueAction::CheckNow => Operation::Check,
-                    IssueAction::Review => Operation::Changes,
+                    IssueAction::Review => review_operation(),
                     IssueAction::SetMinLength(min) => Operation::SetMinLength(min),
                 };
                 view.update(cx, |this, cx| this.start(operation, cx))
@@ -1062,6 +1103,8 @@ impl AppView {
                     check_now.label.to_string()
                 } else if machine_msi && matches!(action, IssueAction::InstallJob) {
                     w.status.install_for_computer_administrator.to_string()
+                } else if review_and_sign && matches!(action, IssueAction::Review) {
+                    w.status.review_and_sign.to_string()
                 } else {
                     action.label(w)
                 })
@@ -1080,6 +1123,17 @@ impl AppView {
                     focus_on_click: is_check,
                     on_click: Box::new(on_click),
                 },
+                cx,
+            )
+        });
+        let changes_button = extra.changes_button.then(|| {
+            self.in_view(
+                format!("issue-changes-{index}"),
+                Button::new(("issue-changes", index))
+                    .label(w.issue.review_changes)
+                    .small()
+                    .debug_selector(move || format!("issue-changes-{index}"))
+                    .on_click(cx.listener(|this, _, _, cx| this.run(review_operation(), cx))),
                 cx,
             )
         });
@@ -1109,6 +1163,16 @@ impl AppView {
                         head.child(div().flex_none().child(pill(w.issue.to_fix, Tone::Warn)))
                     }),
             )
+            .when_some(extra.detail.clone(), |card, text| {
+                let selector = format!("item-detail-{index}:{text}");
+                card.child(
+                    div()
+                        .debug_selector(move || selector.clone())
+                        .text_size(px(12.))
+                        .text_color(rgb(pal().muted))
+                        .child(text),
+                )
+            })
             .when(waiting, |card| {
                 card.child(
                     div()
@@ -1175,7 +1239,13 @@ impl AppView {
                             .child(text),
                     )
                 })
-                .when_some(button, |card, button| card.child(actions().child(button))),
+                .when(button.is_some() || changes_button.is_some(), |card| {
+                    card.child(
+                        actions()
+                            .when_some(button, |row, button| row.child(button))
+                            .when_some(changes_button, |row, button| row.child(button)),
+                    )
+                }),
         };
         card.when_some(item.fix.clone(), |card, fix| {
             card.child(
@@ -1273,6 +1343,75 @@ mod tests {
             deadline: String::new(),
         });
         assert!(review_pending(&report));
+    }
+
+    #[test]
+    fn the_not_signed_card_has_the_review_action_and_the_strip_name() {
+        let report = runner::samples::report_card_waiting();
+        let issue = &report.issues[0];
+        assert_eq!(
+            runner::status_text::issue_action(issue),
+            Some(runner::status_text::IssueAction::Review)
+        );
+        let mut title = "Your company changed its rules".to_owned();
+        let extra = super::item_extra(issue, &mut title);
+        assert!(extra.review_and_sign);
+        assert!(!extra.changes_button);
+        assert_eq!(title, "Your company changed its rules");
+        // The card and the strip of the rules card start the same operation.
+        assert!(matches!(super::review_operation(), Operation::Changes));
+    }
+
+    #[test]
+    fn one_card_names_the_manifest_that_waits_and_another_one_when_it_differs() {
+        use runner::status_text::listed_issues;
+        let same = runner::samples::report_card_waiting_job();
+        assert_eq!(same.issues.len(), 2);
+        let listed = listed_issues(&same);
+        assert_eq!(listed.len(), 1);
+        assert!(runner::status_text::is_waiting_manifest(listed[0]));
+        let older = runner::samples::report_card_waiting_job_older();
+        assert_eq!(listed_issues(&older).len(), 2);
+        // The heading counts the cards that are listed.
+        let w = Lang::En.words();
+        assert_eq!(
+            runner::status_text::headline_fixed(&same, w, 0).heading,
+            w.issue.fix_one
+        );
+        assert_eq!(
+            runner::status_text::headline_fixed(&older, w, 0).heading,
+            (w.issue.fix_many)(2)
+        );
+    }
+
+    #[test]
+    fn a_fingerprint_is_no_title_but_a_short_muted_line() {
+        let report = runner::samples::report_card_waiting_job_older();
+        let issue = &report.issues[1];
+        let hash = runner::status_text::job_changed_hash(issue).expect("the job note");
+        assert!(hash.len() > 64);
+        for lang in [Lang::En, Lang::Cs] {
+            let w = lang.words();
+            let mut view = issue_view_local(w, issue, None, None, &Device::default());
+            assert!(
+                view.title.contains(hash),
+                "the library puts it in the title"
+            );
+            let extra = super::item_extra(issue, &mut view.title);
+            assert!(!view.title.contains("sha256"), "{}", view.title);
+            assert!(!view.title.ends_with([':', ' ']), "{}", view.title);
+            assert_eq!(extra.detail.as_deref(), Some("sha256:b2f4c9e07a31"));
+            assert!(extra.changes_button);
+            assert!(!extra.review_and_sign);
+        }
+        assert_eq!(
+            runner::status_text::short_hash("sha256:0123456789abcdef"),
+            "sha256:0123456789ab"
+        );
+        assert_eq!(
+            runner::status_text::short_hash("0123456789abcdef"),
+            "0123456789ab"
+        );
     }
 
     #[test]

@@ -4589,6 +4589,18 @@ fn snapshots(output: PathBuf) {
             Screen::Status(Arc::new(samples::report_card_waiting())),
         ),
         (
+            "client-b-waiting-job",
+            Screen::Status(Arc::new(samples::report_card_waiting_job())),
+        ),
+        (
+            "client-b-waiting-job-cs",
+            Screen::Status(Arc::new(samples::report_card_waiting_job())),
+        ),
+        (
+            "client-b-waiting-job-older-cs",
+            Screen::Status(Arc::new(samples::report_card_waiting_job_older())),
+        ),
+        (
             "client-s-language-open",
             Screen::Status(Arc::new(samples::report_card_good())),
         ),
@@ -4771,6 +4783,7 @@ fn snapshots(output: PathBuf) {
             _ if name.starts_with("client-r-rules") && name.contains("-420") => (420., 2800.),
             _ if name.starts_with("client-r-rules") => (520., 2500.),
             _ if name.starts_with("client-s-") => (520., 560.),
+            _ if name.starts_with("client-b-waiting-job") => (520., 1500.),
             _ if name.contains("-420") => (420., 1500.),
             _ if name.contains("-460") => (460., 1100.),
             _ if name.starts_with("client-t-sent-expanded") || name == "client-t-sent-raw" => {
@@ -5907,6 +5920,54 @@ mod tests {
         }
     }
 
+    /// The status lists what is to fix first, each card with its own button, then the company
+    /// rules, then the automatic checks. A manifest that waits and that the last automatic check
+    /// names too is one card; another manifest from the check is a second card.
+    #[cfg(feature = "snapshot")]
+    #[gpui::test]
+    fn the_fixes_come_first_and_then_the_company_rules(cx: &mut gpui::TestAppContext) {
+        cx.update(runner::desktop::init);
+        let (_view, cx) = check_window(cx, samples::report_card_waiting_job());
+        draw(cx);
+        let review = cx
+            .debug_bounds("issue-action-0")
+            .expect("the not-signed card has its review button");
+        assert!(
+            cx.debug_bounds("issue-action-1").is_none(),
+            "one card for one manifest"
+        );
+        let hero = cx.debug_bounds("checks").expect("the hero is drawn");
+        let rules = cx.debug_bounds("rules").expect("the rules card is drawn");
+        let auto = cx
+            .debug_bounds("auto-checks")
+            .expect("the automatic checks card is drawn");
+        let refresh = cx
+            .debug_bounds("refresh")
+            .expect("the refresh button is drawn");
+        assert!(hero.bottom() <= review.top(), "the hero comes first");
+        assert!(
+            review.bottom() <= rules.top(),
+            "the card to fix is above the rules"
+        );
+        assert!(
+            rules.bottom() <= auto.top(),
+            "the rules are above the automatic checks"
+        );
+        assert!(auto.bottom() <= refresh.top());
+
+        let (_view, cx) = check_window(cx, samples::report_card_waiting_job_older());
+        draw(cx);
+        let second = cx
+            .debug_bounds("issue-action-1")
+            .expect("the check's own card");
+        assert!(
+            cx.debug_bounds("issue-changes-1").is_some(),
+            "it can show the changes"
+        );
+        let rules = cx.debug_bounds("rules").expect("the rules card is drawn");
+        assert!(second.bottom() <= rules.top());
+    }
+
     /// A read of the company history that a test controls: it ends when the test says.
     #[cfg(feature = "snapshot")]
     #[derive(Clone, Default)]
@@ -6703,7 +6764,7 @@ mod tests {
             zones
                 .into_iter()
                 .find(|(_, handle)| cx.update(|window, cx| handle.contains_focused(window, cx)))
-                .map(|(name, _)| name)
+                .map(|(name, _)| name.to_string())
         };
         let mut seen = Vec::new();
         let mut reached = std::collections::BTreeSet::new();

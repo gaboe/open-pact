@@ -25,9 +25,8 @@ pub fn fixed_count(w: &Words, status: &Report, now: Option<&str>, device: &Devic
         .last_claim
         .as_ref()
         .and_then(|claim| claim.sent_at.as_deref());
-    status
-        .issues
-        .iter()
+    listed_issues(status)
+        .into_iter()
         .filter(|issue| {
             issue_view_local(w, issue, sent_at, now, device)
                 .rows
@@ -49,11 +48,11 @@ pub fn headline_fixed(status: &Report, w: &Words, fixed: usize) -> Headline {
         }
     });
     // The heading counts every row the screen lists under it. A failed VPN probe alone gets its own heading.
-    let off_vpn = status.issues.iter().any(is_vpn_probe);
-    let count = status.issues.len().saturating_sub(fixed);
+    let listed = listed_issues(status);
+    let off_vpn = listed.iter().copied().any(is_vpn_probe);
+    let count = listed.len().saturating_sub(fixed);
     let waiting = fixed > 0 && count == 0;
-    let fixes = status
-        .issues
+    let fixes = listed
         .iter()
         .filter(|issue| !is_vpn_probe(issue))
         .count()
@@ -165,6 +164,53 @@ pub fn is_local_manifest_unavailable(issue: &Issue) -> bool {
     issue
         .message
         .starts_with("The signed local manifest is unavailable")
+}
+
+/// The status names a manifest the gateway enforces and this device has not signed. An unreadable
+/// local manifest has the same fix command but says nothing about a new version.
+pub fn is_waiting_manifest(issue: &Issue) -> bool {
+    issue_action(issue) == Some(IssueAction::Review) && !is_local_manifest_unavailable(issue)
+}
+
+/// The start of the item that the saved note of the automatic check makes, with the fingerprint of
+/// the manifest it found after it.
+pub const JOB_CHANGED_PREFIX: &str = "The job last reported a changed manifest: ";
+
+/// The fingerprint that the automatic check found in a changed manifest, when the item is that one.
+pub fn job_changed_hash(issue: &Issue) -> Option<&str> {
+    issue.message.strip_prefix(JOB_CHANGED_PREFIX)
+}
+
+/// The items the screen lists. The item of the automatic check that names the manifest which waits
+/// for this owner says the same as the not-signed item, so it is left out; a check that saw another
+/// manifest keeps its own item. The heading counts these items, and so do the cards.
+pub fn listed_issues(status: &Report) -> Vec<&Issue> {
+    let waiting = status
+        .issues
+        .iter()
+        .any(is_waiting_manifest)
+        .then(|| status.manifest.as_ref().and_then(|m| m.enforced.as_ref()))
+        .flatten();
+    status
+        .issues
+        .iter()
+        .filter(|issue| {
+            !job_changed_hash(issue)
+                .zip(waiting)
+                .is_some_and(|(found, waiting)| found == waiting.as_str())
+        })
+        .collect()
+}
+
+/// The first 12 hex characters of a manifest fingerprint after its `sha256:` mark.
+pub fn short_hash(hash: &str) -> String {
+    let (mark, hex) = hash.split_once(':').unwrap_or(("", hash));
+    let short: String = hex.chars().take(12).collect();
+    if mark.is_empty() {
+        short
+    } else {
+        format!("{mark}:{short}")
+    }
 }
 
 pub fn issue_action(issue: &Issue) -> Option<IssueAction> {

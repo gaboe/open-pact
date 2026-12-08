@@ -295,7 +295,7 @@ impl AppView {
                     self.button(
                         "changes",
                         w.status.review_and_sign,
-                        |_, _| Operation::Changes,
+                        |_, _| super::status_view::review_operation(),
                         true,
                         cx,
                     )

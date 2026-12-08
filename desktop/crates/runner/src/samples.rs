@@ -608,6 +608,37 @@ pub fn report_card_waiting() -> Report {
     report
 }
 
+/// A manifest waits for the owner, and the last automatic check named the same manifest in a card
+/// of its own. The status screen shows one card for it.
+pub fn report_card_waiting_job() -> Report {
+    let mut report = report_card_waiting();
+    let waiting = hash("b2f4c9e07a31");
+    let note = format!(
+        "The job last reported a changed manifest: {}",
+        waiting.as_str()
+    );
+    report.issues.push(issue(
+        Urgency::Action,
+        &note,
+        "Refresh status online, then review the manifest if it still differs.",
+        Some("open-pact-client status --online"),
+        "Unknown; the saved job note has no grace deadline.",
+    ));
+    if let Some(manifest) = report.manifest.as_mut() {
+        manifest.enforced = Some(waiting);
+    }
+    report
+}
+
+/// The same, but the automatic check saw an older manifest than the one that waits now: two cards.
+pub fn report_card_waiting_job_older() -> Report {
+    let mut report = report_card_waiting_job();
+    if let Some(manifest) = report.manifest.as_mut() {
+        manifest.enforced = Some(hash("c7d1e5a98b02"));
+    }
+    report
+}
+
 /// Everything passes, but the gateway could not be asked which manifest it enforces: the status
 /// failed to confirm the agreement.
 pub fn report_gateway_unknown() -> Report {
