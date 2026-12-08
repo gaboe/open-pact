@@ -4162,13 +4162,12 @@ impl Render for AppView {
             w,
             &self.update,
             self.busy,
-            None,
             cx.listener(|this, _, _, cx| this.start_app_update(cx)),
-            cx.listener(|this, _, _, cx| {
+            Some(Box::new(cx.listener(|this, _, _, cx| {
                 if !this.busy {
                     runner::desktop::restart_app(&this.update, cx, &this.runner);
                 }
-            }),
+            }))),
         );
         // The cards of the status screen lie on a warm page; every other screen stays white.
         let page_color = match &self.screen {

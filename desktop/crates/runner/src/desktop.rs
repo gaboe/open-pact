@@ -179,26 +179,20 @@ pub fn banner(text: impl Into<SharedString>, color: u32, wash: u32) -> Div {
         .child(text.into())
 }
 
+/// The click handler of the restart button of an installed update.
+pub type RestartClick = Box<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
+
 /// A slim strip at the top of the window while an update is on offer, running, or failed. While
-/// the window runs a step (`busy`) the button is disabled. `restart_hint` is a reason the restart
-/// has to wait: the banner adds it to its text and disables the restart button.
+/// the window runs a step (`busy`) the button is disabled. `restart` is the button of an installed
+/// update; a window without it (the admin app) shows the text of the installed update and no button.
 pub fn update_banner(
     w: &Words,
     state: &UpdateState,
     busy: bool,
-    restart_hint: Option<&str>,
     update: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-    restart: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    restart: Option<RestartClick>,
 ) -> Option<Div> {
-    let mut text = state.text(w)?;
-    let hold = if state.restartable() {
-        restart_hint
-    } else {
-        None
-    };
-    if let Some(hint) = hold {
-        text = format!("{text} {hint}");
-    }
+    let text = state.text(w)?;
     let (ink, _, wash) = tone_colors(if matches!(state, UpdateState::Failed(..)) {
         Tone::Bad
     } else {
@@ -218,19 +212,23 @@ pub fn update_banner(
             .text_size(px(13.))
             .font_weight(FontWeight::SEMIBOLD)
             .child(div().flex_1().min_w_0().child(text))
-            .when_some(state.button(w), |strip, label| {
-                let button = Button::new("update")
-                    .debug_selector(|| "update-banner-button".to_owned())
-                    .label(label)
-                    .small()
-                    .primary()
-                    .disabled(state.running() || busy || hold.is_some());
-                strip.child(if state.restartable() {
-                    button.on_click(restart)
-                } else {
-                    button.on_click(update)
-                })
-            }),
+            .when_some(
+                state
+                    .button(w)
+                    .filter(|_| restart.is_some() || !state.restartable()),
+                |strip, label| {
+                    let button = Button::new("update")
+                        .debug_selector(|| "update-banner-button".to_owned())
+                        .label(label)
+                        .small()
+                        .primary()
+                        .disabled(state.running() || busy);
+                    strip.child(match restart {
+                        Some(restart) if state.restartable() => button.on_click(restart),
+                        _ => button.on_click(update),
+                    })
+                },
+            ),
     )
 }
 
@@ -2854,16 +2852,16 @@ mod copy_text_tests {
 
 #[cfg(all(test, feature = "snapshot"))]
 mod banner_tests {
-    use super::update_banner;
+    use super::{RestartClick, update_banner};
     use crate::update::UpdateState;
     use crate::words::EN;
-    use gpui::{Context, IntoElement, Render, Window, div, prelude::*};
+    use gpui::{App, ClickEvent, Context, IntoElement, Render, Window, div, prelude::*};
     use std::{cell::Cell, rc::Rc};
 
     struct Banner {
         state: UpdateState,
         busy: bool,
-        hint: Option<&'static str>,
+        wired: bool,
         updated: Rc<Cell<u32>>,
         restarted: Rc<Cell<u32>>,
     }
@@ -2871,58 +2869,54 @@ mod banner_tests {
     impl Render for Banner {
         fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
             let (updated, restarted) = (self.updated.clone(), self.restarted.clone());
+            let restart = self.wired.then(|| {
+                Box::new(move |_: &ClickEvent, _: &mut Window, _: &mut App| {
+                    restarted.set(restarted.get() + 1)
+                }) as RestartClick
+            });
             div().children(update_banner(
                 &EN,
                 &self.state,
                 self.busy,
-                self.hint,
                 move |_, _, _| updated.set(updated.get() + 1),
-                move |_, _, _| restarted.set(restarted.get() + 1),
+                restart,
             ))
         }
     }
 
-    /// Clicks the banner button in a window and returns how often each callback ran.
+    /// Clicks the banner button and returns how often each callback ran. `None` when the banner
+    /// draws no button.
     fn click(
         cx: &mut gpui::TestAppContext,
         state: UpdateState,
         busy: bool,
-        hint: Option<&'static str>,
-    ) -> (u32, u32) {
+        wired: bool,
+    ) -> Option<(u32, u32)> {
         cx.update(crate::desktop::init);
         let (updated, restarted) = (Rc::new(Cell::new(0)), Rc::new(Cell::new(0)));
         let (_, cx) = cx.add_window_view(|_, _| Banner {
             state,
             busy,
-            hint,
+            wired,
             updated: updated.clone(),
             restarted: restarted.clone(),
         });
         cx.update(|window, cx| window.draw(cx).clear(cx));
-        let bounds = cx
-            .debug_bounds("update-banner-button")
-            .expect("the banner draws its button");
+        let bounds = cx.debug_bounds("update-banner-button")?;
         cx.simulate_click(bounds.center(), gpui::Modifiers::none());
-        (updated.get(), restarted.get())
+        Some((updated.get(), restarted.get()))
     }
 
-    /// The button of an installed update runs the restart and never the update. A step that runs,
-    /// or a reason to wait, disables it: the click runs neither.
+    /// An installed update restarts the app only where the window wires the restart. A step that
+    /// runs disables the button, and a window without the restart draws no button for it.
     #[gpui::test]
-    fn the_installed_banner_wires_the_restart_and_a_hold_disables_it(
-        cx: &mut gpui::TestAppContext,
-    ) {
+    fn the_installed_banner_restarts_only_where_the_window_wires_it(cx: &mut gpui::TestAppContext) {
         let done = || UpdateState::Done("0.1.1".into());
-        assert_eq!(click(cx, done(), false, None), (0, 1));
-        assert_eq!(click(cx, done(), true, None), (0, 0));
-        assert_eq!(click(cx, done(), false, Some("Wait.")), (0, 0));
-        assert_eq!(
-            click(cx, UpdateState::Available("0.1.1".into()), false, None),
-            (1, 0)
-        );
-        assert_eq!(
-            click(cx, UpdateState::Available("0.1.1".into()), true, None),
-            (0, 0)
-        );
+        let offer = || UpdateState::Available("0.1.1".into());
+        assert_eq!(click(cx, done(), false, true), Some((0, 1)));
+        assert_eq!(click(cx, done(), true, true), Some((0, 0)));
+        assert_eq!(click(cx, done(), false, false), None);
+        assert_eq!(click(cx, offer(), false, true), Some((1, 0)));
+        assert_eq!(click(cx, offer(), true, true), Some((0, 0)));
     }
 }
