@@ -11,7 +11,7 @@ use gpui_component::{
 use gpui_kit_assets::IconName;
 use open_pact_client::{
     AcceptPreview, ApprovedSetup, ClaimReport, JoinChoices, JoinPreview, JoinStep, Session,
-    StepState, UninstallPlan, WAITING_FOR_JOB, status::Report,
+    StepState, UninstallFailure, UninstallPlan, UninstallStep, WAITING_FOR_JOB, status::Report,
 };
 use open_pact_core::{DeviceStatus, Manifest, Schedule};
 use runner::desktop::{CopyNote, Details, StripCopy, copy_text};
@@ -22,7 +22,7 @@ use runner::{
     engine::{self, Engine, Opened, Progress, Reply, owns_progress},
     lang::{self, Lang},
     ownership::{self, OtherCopy},
-    rejection::{held_manifest, requirement_label, result_value},
+    rejection::{held_manifest, requirement_label},
     status_text::*,
     text::*,
     theme::ThemeChoice,
@@ -100,6 +100,8 @@ struct Removed {
     verified: bool,
     /// A TPM key that this account cannot delete stays. Open-pact is not removed while it does.
     key_kept: bool,
+    /// A step failed. The result screen keeps a button that makes a new list and tries again.
+    failed: bool,
 }
 
 /// What became of a join link that the system gave the app.
@@ -114,10 +116,16 @@ enum LinkStep {
 /// button is worded when drawn, in the language that is shown.
 #[derive(Clone, Debug, PartialEq)]
 enum CheckLine {
-    /// The company accepted the result. The text is the time of day.
+    /// The company accepted the result. The text is the time (RFC 3339) of the check.
     Accepted(String),
-    /// The company did not accept it.
+    /// The company did not accept it. The text is the time (RFC 3339) of the check.
     Rejected(String),
+    /// The SYSTEM job of this device measures and sends. The text is the time (RFC 3339) of its
+    /// last check, which the job wrote after this click asked it to run.
+    SystemJobDone(String),
+    /// The SYSTEM job did not record a newer check within the wait. The text is the time (RFC 3339)
+    /// of its last check when the click asked it, or empty.
+    SystemJobLate(String),
     /// The check did not finish.
     Failed(CheckFailure),
 }
@@ -145,20 +153,65 @@ fn check_failure(error: &str) -> CheckFailure {
 /// The line under the Check now button, and whether it is good news.
 fn check_line_text(w: &Words, line: &CheckLine) -> (String, bool) {
     match line {
-        CheckLine::Accepted(at) => ((w.status.check_accepted)(at), true),
-        CheckLine::Rejected(at) => ((w.status.check_rejected)(at), false),
+        CheckLine::Accepted(at) => ((w.status.check_accepted)(&clock_time(at)), true),
+        CheckLine::Rejected(at) => ((w.status.check_rejected)(&clock_time(at)), false),
+        CheckLine::SystemJobDone(at) => ((w.status.system_job_works)(&job_time(w, at)), true),
+        CheckLine::SystemJobLate(_) => (w.status.system_job_late.to_owned(), false),
         CheckLine::Failed(CheckFailure::HomeBusy) => (w.status.check_failed_busy.to_owned(), false),
         CheckLine::Failed(CheckFailure::Unknown) => (w.status.check_failed.to_owned(), false),
     }
 }
 
-/// The time of day of the check that just ended, from the reply of that check alone: a status that
-/// is read afterwards may already show the claim of a later check. Without a readable time it is
-/// the time now.
+/// A time of the SYSTEM job in the shown language: the date and time, or the text as it is when it
+/// cannot be read.
+fn job_time(w: &Words, rfc3339: &str) -> String {
+    open_pact_core::timestamp::parse_rfc3339(rfc3339)
+        .and_then(|time| (w.time.short_date_time)(runner::zone::to_local(time)))
+        .unwrap_or_else(|| rfc3339.to_owned())
+}
+
+fn route_of(system_measures: bool) -> CheckRoute {
+    if system_measures {
+        CheckRoute::SystemJob
+    } else {
+        CheckRoute::Claim
+    }
+}
+
+/// Whether the SYSTEM job takes this operation instead of the window measuring. Both Check now and
+/// the accept of new rules end in a check, and on a device whose job measures and sends, neither
+/// may make a claim from the window.
+fn job_handles(operation: &Operation, route: CheckRoute) -> bool {
+    route == CheckRoute::SystemJob && matches!(operation, Operation::Check | Operation::Accept(_))
+}
+
+/// How long Check now waits for the SYSTEM job to record a newer check.
+const SYSTEM_CHECK_WAIT: Duration = Duration::from_secs(120);
+
+/// Which way Check now goes: the app checks and sends a claim itself, or it asks the SYSTEM job,
+/// which is then the one source that measures and sends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CheckRoute {
+    Claim,
+    SystemJob,
+}
+
+/// The time (RFC 3339) of the check that just ended, from the reply of that check alone: a status
+/// that is read afterwards may already show the claim of a later check. Without a readable time it
+/// is the time now.
 fn answered_at(check: &ClaimReport) -> String {
-    let at = open_pact_core::timestamp::parse_rfc3339(&check.sent_at)
-        .unwrap_or_else(time::OffsetDateTime::now_utc);
-    time_of_day(runner::zone::to_local(at))
+    match open_pact_core::timestamp::parse_rfc3339(&check.sent_at) {
+        Some(_) => check.sent_at.clone(),
+        None => open_pact_core::timestamp::rfc3339_secs(time::OffsetDateTime::now_utc()),
+    }
+}
+
+/// The time of day of a time (RFC 3339) in the shown zone, or the text as it is when it cannot be
+/// read.
+fn clock_time(rfc3339: &str) -> String {
+    open_pact_core::timestamp::parse_rfc3339(rfc3339)
+        .map(|time| time_of_day(runner::zone::to_local(time)))
+        .unwrap_or_else(|| rfc3339.to_owned())
 }
 
 /// The time of day of an instant that is already in the shown zone, such as `14:32`.
@@ -427,7 +480,12 @@ enum Outcome {
     NeedsElevation,
     /// The administrator copy of the app started.
     Restarted,
+    /// The MSI program goes after this app quits: the elevated script waits for the app to exit.
+    ProgramRemoving,
     Check(ClaimReport, Report),
+    /// Check now on a device whose SYSTEM job measures and sends: the status, and how the wait for
+    /// the job ended. No claim was made here.
+    SystemCheck(Report, open_pact_client::SystemCheck),
     /// The owner closed the administrator prompt: nothing was changed.
     NotChanged,
     /// The password length step wrote nothing: the note says why.
@@ -448,11 +506,11 @@ enum Outcome {
     SentData(open_pact_client::SentData, usize),
     /// The accept signed and moved the device, and the check ran at once. `warning`: automatic
     /// sending did not turn on (the failure and the command to retry). `check`: the claim of the
-    /// check, or why the check failed.
+    /// check, or why the check failed; `None` where the SYSTEM job checks and this app does not.
     Accepted {
         status: Report,
         warning: Option<String>,
-        check: Result<ClaimReport, String>,
+        check: Option<Result<ClaimReport, String>>,
     },
     /// The accept signed nothing: the company published another manifest than the one shown.
     /// The text says so; the preview is read again.
@@ -525,28 +583,179 @@ fn removed_title(removed: &Removed, w: &Words) -> &'static str {
     }
 }
 
+/// The client program that the uninstall really ran: the installed copy when it is there, else the
+/// bundled one, which the app runs from its own folder.
+fn uninstall_program(installed: &Path, bundled: &Path) -> PathBuf {
+    if installed.is_file() {
+        installed.to_path_buf()
+    } else {
+        bundled.to_path_buf()
+    }
+}
+
+/// How the owner types the client program: its full path, in single quotes when it holds a
+/// character that a shell reads, and with `&` in front on Windows, where PowerShell runs a quoted
+/// path only that way. Single quotes keep `$` and `&` as they are.
+fn client_command_text(cli: &Path) -> String {
+    let path = cli.display().to_string();
+    let plain = |c: char| c.is_alphanumeric() || "/\\:._-~+@%".contains(c);
+    if path.chars().all(plain) {
+        path
+    } else if cfg!(windows) {
+        format!("& '{}'", path.replace('\'', "''"))
+    } else {
+        format!("'{}'", path.replace('\'', "'\\''"))
+    }
+}
+
+/// Whether the approved list names a SYSTEM job of this install. Only then does the removal ask for
+/// administrator rights.
+fn elevated_removal_needed(plan: &UninstallPlan) -> bool {
+    plan.system_job.is_some()
+}
+
+/// The install type of the running app, as the app decides it at start. The copy of the command
+/// line client in LOCALAPPDATA never decides it: an MSI install has its client in Program Files.
+fn running_install() -> update::WindowsInstall {
+    let exe = std::env::current_exe().unwrap_or_default();
+    update::windows_install_here(&exe.to_string_lossy())
+}
+
+/// How an uninstall reaches the parts that need administrator rights. An MSI install removes its
+/// program and its SYSTEM job in one elevated script. Any other install removes only the SYSTEM job,
+/// through the prompt of that job.
+#[derive(Debug, PartialEq, Eq)]
+enum UninstallRoute {
+    /// The per-user steps only: no administrator step.
+    PerUser,
+    /// The SYSTEM job first, through its own prompt.
+    SystemJob,
+    /// The MSI install: the per-user steps, then one elevated script for the rest.
+    MsiScript,
+}
+
+fn uninstall_route(install: update::WindowsInstall, plan: &UninstallPlan) -> UninstallRoute {
+    if install == update::WindowsInstall::Msi {
+        UninstallRoute::MsiScript
+    } else if elevated_removal_needed(plan) {
+        UninstallRoute::SystemJob
+    } else {
+        UninstallRoute::PerUser
+    }
+}
+
+/// The removal of an MSI install. The per-user steps run first, without administrator rights, and a
+/// failed step keeps the program. Otherwise one elevated script removes the SYSTEM job and the
+/// program, and the app quits once the script has started.
+async fn remove_through_msi(
+    runner: &Runner,
+    session: &Session,
+    plan: &UninstallPlan,
+    notes: &[RemovalNote],
+    program: &Path,
+    program_left: &str,
+) -> Result<Outcome, String> {
+    let outcome = remove_everything(session, plan, notes, program, None).await?;
+    let Outcome::Uninstalled(removed) = outcome else {
+        return Ok(outcome);
+    };
+    if removed.failed {
+        return Ok(Outcome::Uninstalled(removed));
+    }
+    let started = match ownership::msi_product_code() {
+        Some(code) => {
+            let (run, home) = (runner.clone(), session.home().to_path_buf());
+            let system = plan.system_job.is_some();
+            engine::blocking(move || engine::remove_msi_program(&run, &home, system, &code)).await
+        }
+        None => Err(
+            "The Windows Installer product of open-pact is not in the registry. Remove open-pact in Windows Settings, or ask IT.".to_owned(),
+        ),
+    };
+    Ok(match started {
+        Ok(()) => Outcome::ProgramRemoving,
+        Err(error) => Outcome::Uninstalled(program_not_removed(removed, error, program_left)),
+    })
+}
+
+/// The MSI removal that did not start: the program stays, so the list names it, and the error names
+/// the exact commands for IT.
+fn program_not_removed(mut removed: Removed, error: String, program_left: &str) -> Removed {
+    removed.failed = true;
+    removed.left.push(program_left.to_owned());
+    removed.notes.extend(library_notes(vec![error]));
+    removed
+}
+
+/// The failed step of the elevated removal, when it did not finish. The error holds the exact
+/// command for IT, and the step is listed with the other failed steps.
+fn system_job_failure(result: Result<(), String>) -> Option<UninstallFailure> {
+    let error = result.err()?;
+    Some(UninstallFailure {
+        left: UninstallStep::StopJob {
+            job: "SYSTEM job".into(),
+            location: "SYSTEM job in Windows Task Scheduler".into(),
+            identity: None,
+        },
+        error,
+        key_of_another_home: false,
+    })
+}
+
+/// The text of a run that the library refused before any step ran. The failed SYSTEM job step is
+/// not in that run, so its reason and its command for IT join the text here.
+fn refused_removal_text(error: String, system: Option<UninstallFailure>) -> String {
+    match system {
+        None => error,
+        Some(failure) => format!("{error}\n{}: {}", failure.left, failure.error),
+    }
+}
+
 async fn remove_everything(
     session: &Session,
     plan: &UninstallPlan,
     app_notes: &[RemovalNote],
+    program: &Path,
+    system: Option<UninstallFailure>,
 ) -> Result<Outcome, String> {
-    let finished = session
-        .uninstall(plan)
-        .await
-        .map_err(|e| format!("{e:#}"))?;
+    let mut finished = match session.uninstall(plan).await {
+        Ok(finished) => finished,
+        Err(error) => return Err(refused_removal_text(format!("{error:#}"), system)),
+    };
+    // The SYSTEM job ran before this run. Its failure is listed with the other failed steps.
+    finished.failed.extend(system);
     // `finished` holds what the run really removed. What is left, and what stays, come from a new
     // read of the disk, never from the list before the run.
     let mut removed = Removed {
         done: finished.done.iter().map(ToString::to_string).collect(),
         ..Removed::default()
     };
+    removed.failed = !finished.failed.is_empty();
     removed
         .notes
         .extend(finished.kept.iter().cloned().map(RemovalNote::Kept));
+    // The owner may have no terminal command: the next steps name the program the app runs.
+    let client = client_command_text(program);
+    // A step that failed does not stop the run. The screen says why, and what to do next, in the
+    // words of the client library, below the title that says that open-pact is only partly removed.
+    removed.notes.extend(library_notes(
+        finished
+            .failed
+            .iter()
+            .flat_map(|failure| {
+                let mut lines = vec![format!("{}: {}", failure.left, failure.error)];
+                lines.extend(failure.next_step(&client));
+                lines
+            })
+            .collect(),
+    ));
     match session.uninstall_plan() {
         Ok(left) => {
             removed.verified = true;
             removed.left = left.steps.iter().map(ToString::to_string).collect();
+            // The SYSTEM job is a note of the list, not a step: a new read that still finds it keeps
+            // the result from saying that open-pact is removed.
+            removed.left.extend(left.system_job.clone());
             // A TPM key that this account cannot delete stays: the screen never says that
             // open-pact is removed while it is there.
             removed.key_kept = left.key_note.is_some();
@@ -594,12 +803,20 @@ impl Outcome {
             }
             Self::Status(status)
             | Self::Scheduled(status, _)
-            | Self::ComputerInstalled(status, _)
-            | Self::Joined(status, _, _) => verdict_text(w, status.verdict),
+            | Self::ComputerInstalled(status, _) => verdict_text(w, status.verdict),
+            // The registration shows its own result: the verdict is the one of the rules.
+            Self::Joined(status, _, _) => (e.joined)(status.approval.state),
             Self::NeedsElevation => e.needs_admin.into(),
             Self::Restarted => e.restarted.into(),
+            Self::ProgramRemoving => e.removing_program.into(),
             Self::Check(check, _) if check.accepted => e.accepted.into(),
             Self::Check(check, _) => (e.denied)(&check.reasons.join("; ")),
+            Self::SystemCheck(_, end) if end.finished => (w.status.system_job_works)(
+                &end.last_check
+                    .as_deref()
+                    .map_or_else(String::new, |at| job_time(w, at)),
+            ),
+            Self::SystemCheck(..) => w.status.system_job_late.into(),
             Self::NotChanged => w.issue.not_changed.into(),
             Self::Refused(notice) => notice.text(w),
             Self::Rechecked(check, _, _, _) if check.accepted => e.accepted.into(),
@@ -610,8 +827,8 @@ impl Outcome {
             Self::Rules(_) => w.status.company_rules.into(),
             Self::SentData(..) => w.sent.title.into(),
             Self::Accepted { status, check, .. } => match check {
-                Ok(_) => verdict_text(w, status.verdict),
-                Err(error) => format!(
+                None | Some(Ok(_)) => verdict_text(w, status.verdict),
+                Some(Err(error)) => format!(
                     "{}; {}",
                     verdict_text(w, status.verdict),
                     (e.check_failed)(error)
@@ -793,6 +1010,9 @@ fn screen_without_tool(package: bool) -> MissingTool {
     }
 }
 
+/// How often the status screen reads the status again without a click.
+const STATUS_PERIOD: Duration = Duration::from_secs(15 * 60);
+
 struct AppView {
     engine: Engine,
     runner: Runner,
@@ -820,6 +1040,8 @@ struct AppView {
     /// What the Copy button of the Terminal strip says after a click.
     copy_note: CopyNote,
     all_controls: bool,
+    /// Whether the rules that only other systems ask for are open in the all-results list.
+    other_systems_open: bool,
     last_check: Option<ClaimReport>,
     /// Operation::Check runs now. Only its button shows the loading state.
     running_check: bool,
@@ -861,6 +1083,8 @@ struct AppView {
     removal_output: Option<String>,
     /// The device runs its scheduled job as SYSTEM. Only an elevated process can install it.
     system_job: bool,
+    /// The SYSTEM job is the one thing that measures and sends here: Check now asks it to run.
+    system_measures: bool,
     /// Turning automatic sending on goes through the machine client and the administrator prompt:
     /// a SYSTEM job, or a SYSTEM choice that is still pending.
     system_route: bool,
@@ -958,6 +1182,8 @@ struct AppView {
     /// The drop-downs of the language and of the appearance, at the top right of every screen.
     language_choice: Entity<runner::choice::Choice<Lang>>,
     theme_choice: Entity<runner::choice::Choice<ThemeChoice>>,
+    /// The timer of the status period. The window owns it: dropping the window ends it.
+    status_clock: Option<Task<()>>,
 }
 
 impl AppView {
@@ -1000,6 +1226,7 @@ impl AppView {
             terminal: false,
             copy_note: CopyNote::default(),
             all_controls: false,
+            other_systems_open: false,
             last_check: None,
             running_check: false,
             check_line: None,
@@ -1018,6 +1245,7 @@ impl AppView {
             system_pending: false,
             removal_output: None,
             system_job: false,
+            system_measures: false,
             system_route: false,
             elevated: update::running_elevated(),
             enable_blocked: false,
@@ -1050,6 +1278,7 @@ impl AppView {
             version_wanted: false,
             version_refresh: false,
             detail_number: false,
+            status_clock: None,
             #[cfg(test)]
             last_started: None,
             // A test never reads the company: it gives the app a fake where it needs one.
@@ -1200,12 +1429,10 @@ impl AppView {
         steps: Arc<Mutex<Vec<JoinStep>>>,
         open_step: Arc<Mutex<Option<OpenStep>>>,
     ) -> Reply<Outcome> {
-        #[cfg(test)]
-        {
-            refuse_outside_temp(&self.installed);
-            refuse_outside_temp(&self.bundled);
-        }
         let words = self.lang.words();
+        let on_job = job_handles(&operation, self.check_route());
+        // The words of the MSI removal line, read here because the operation runs on another thread.
+        let program_left = words.engine.program_left;
         let engine = self.engine.with_words(words);
         let progress: Progress = Arc::new(move |step| {
             *open_step.lock().unwrap_or_else(|e| e.into_inner()) = Some(step);
@@ -1288,9 +1515,9 @@ impl AppView {
                                 }
                                 // The screen shows the saved state, not what the join hoped for. It
                                 // comes from one read, which also gives the reason when it is unknown.
-                                return failed_join(
+                                return failed_join_of(
+                                    &error,
                                     failure,
-                                    join_scripts(&error),
                                     read_status(&session).await,
                                     reason,
                                 );
@@ -1315,6 +1542,15 @@ impl AppView {
             }
             Operation::Status => engine.call("Status", Outcome::summary, async move {
                 read_status(&session_of(&installed)?).await
+            }),
+            Operation::Check if on_job => engine.call("Check", Outcome::summary, async move {
+                let session = session_of(&installed)?;
+                let end = session
+                    .check_on_system_job(SYSTEM_CHECK_WAIT)
+                    .await
+                    .map_err(|e| format!("{e:#}"))?;
+                let status = status_of(&session).await?;
+                Ok(Outcome::SystemCheck(status, end))
             }),
             Operation::Check => engine.call("Check", Outcome::summary, async move {
                 let session = session_of(&installed)?;
@@ -1379,6 +1615,30 @@ impl AppView {
                     Ok(Outcome::SentData(sent, shown))
                 })
             }
+            // The job is the one source that measures and sends on this device: the accept only
+            // signs, and the job is asked to check under the new rules. No claim is made here.
+            Operation::Accept(shown) if on_job => {
+                engine.call("Accept", Outcome::summary, async move {
+                    let session = session_of(&installed)?;
+                    let warning = match session.accept_with(Some(shown), on_step()).await {
+                        Ok(warning) => warning,
+                        Err(error)
+                            if format!("{error:#}") == open_pact_client::MANIFEST_CHANGED =>
+                        {
+                            return Ok(Outcome::AcceptRefused(format!("{error:#}")));
+                        }
+                        Err(error) => return Err(format!("{error:#}")),
+                    };
+                    // Best effort: a request that fails leaves the job to check when it is due.
+                    let _ = session.check_on_system_job(Duration::ZERO).await;
+                    let status = status_of(&session).await?;
+                    Ok(Outcome::Accepted {
+                        status,
+                        warning,
+                        check: None,
+                    })
+                })
+            }
             Operation::Accept(shown) => engine.call("Accept", Outcome::summary, async move {
                 let session = session_of(&installed)?;
                 // The check runs at once under the same lock, so that the screen shows the result
@@ -1397,7 +1657,7 @@ impl AppView {
                 Ok(Outcome::Accepted {
                     status,
                     warning,
-                    check,
+                    check: Some(check),
                 })
             }),
             Operation::Schedule(enabled) => engine.call(
@@ -1503,7 +1763,57 @@ impl AppView {
                 engine.call("Remove open-pact", Outcome::summary, async move {
                     let session = session_of(&installed)?;
                     let (plan, notes) = (&view.0, &view.1);
-                    match remove_everything(&session, plan, notes).await {
+                    let program = uninstall_program(&installed, &bundled);
+                    // The SYSTEM job is removed by a prompt of its own, or by the MSI script. Either way the
+                    // list is checked before the prompt.
+                    if elevated_removal_needed(plan)
+                        && let Err(error) = session.check_uninstall_plan(plan)
+                    {
+                        return Ok(after_failed_removal(
+                            format!("{error:#}"),
+                            session.uninstall_plan().map_err(|e| format!("{e:#}")),
+                            app_notes(&runner),
+                        ));
+                    }
+                    let run = match uninstall_route(running_install(), plan) {
+                        UninstallRoute::MsiScript => {
+                            remove_through_msi(
+                                &runner,
+                                &session,
+                                plan,
+                                notes,
+                                &program,
+                                program_left,
+                            )
+                            .await
+                        }
+                        route => {
+                            // The SYSTEM job needs the administrator prompt, so it goes first.
+                            let system = if route == UninstallRoute::SystemJob {
+                                let (run, home) = (runner.clone(), session.home().to_path_buf());
+                                match engine::blocking(move || {
+                                    engine::remove_system_job(&run, &home)
+                                })
+                                .await
+                                {
+                                    // The task changed while the prompt waited. Nothing was removed,
+                                    // so the run stops here and keeps the user task.
+                                    Err(error) if error == engine::SYSTEM_JOB_CHANGED => {
+                                        return Ok(after_failed_removal(
+                                            error,
+                                            session.uninstall_plan().map_err(|e| format!("{e:#}")),
+                                            app_notes(&runner),
+                                        ));
+                                    }
+                                    result => system_job_failure(result),
+                                }
+                            } else {
+                                None
+                            };
+                            remove_everything(&session, plan, notes, &program, system).await
+                        }
+                    };
+                    match run {
                         Ok(outcome) => Ok(outcome),
                         // Show what is left, not the list that was approved before this run.
                         // When no new list can be made, no run button stays on the screen.
@@ -1531,6 +1841,27 @@ impl AppView {
                 })
             }
         }
+    }
+
+    /// The timer of the status period: one tick per STATUS_PERIOD, for as long as the window lives.
+    fn status_clock(cx: &mut Context<Self>) -> Task<()> {
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(STATUS_PERIOD).await;
+                if this.update(cx, |view, cx| view.status_tick(cx)).is_err() {
+                    break;
+                }
+            }
+        })
+    }
+
+    /// One tick of the status period. It reads the status like the reload button, and only on the
+    /// status screen. A tick while an operation runs starts nothing and shows no busy note.
+    fn status_tick(&mut self, cx: &mut Context<Self>) {
+        if self.busy || self.update.running() || !matches!(self.screen, Screen::Status(_)) {
+            return;
+        }
+        self.run(Operation::Status, cx);
     }
 
     fn run(&mut self, operation: Operation, cx: &mut Context<Self>) {
@@ -1583,6 +1914,13 @@ impl AppView {
 
     /// Starts `operation`. False when the app refused the click: it is busy, or the operation
     /// waits for the system.
+    /// Where Check now goes. On a device whose SYSTEM job measures and sends, this window never
+    /// checks and never sends a claim: it would be a second, weaker source (it cannot read the
+    /// administrator-only values, so it would send `unknown`).
+    fn check_route(&self) -> CheckRoute {
+        route_of(self.system_measures)
+    }
+
     fn start(&mut self, operation: Operation, cx: &mut Context<Self>) -> bool {
         // The install for the whole computer and the update of the app read one outcome file each,
         // and both come from this window: they never run at once, and neither does any other step
@@ -1639,6 +1977,16 @@ impl AppView {
         *self.open_step.lock().unwrap_or_else(|e| e.into_inner()) = None;
         if matches!(operation, Operation::Join(..)) {
             self.screen = Screen::Joining(Vec::new());
+        }
+        #[cfg(test)]
+        {
+            refuse_outside_temp(&self.installed);
+            refuse_outside_temp(&self.bundled);
+        }
+        // A test answers the window with `on_reply`: no call starts and no task waits on a runtime
+        // thread, which could wake the GPUI test scheduler from there.
+        if cfg!(test) {
+            return true;
         }
         let progress = Arc::new(Mutex::new(Vec::<JoinStep>::new()));
         let incoming = progress.clone();
@@ -1706,6 +2054,11 @@ impl AppView {
                     CheckLine::Rejected(at)
                 })
             }
+            Ok(Outcome::SystemCheck(_, end)) if self.running_check => Some(if end.finished {
+                CheckLine::SystemJobDone(end.last_check.clone().unwrap_or_default())
+            } else {
+                CheckLine::SystemJobLate(end.last_check.clone().unwrap_or_default())
+            }),
             Err(error) if self.running_check => Some(CheckLine::Failed(check_failure(error))),
             _ => None,
         };
@@ -1817,6 +2170,8 @@ impl AppView {
             Ok(Outcome::NeedsElevation) => self.screen = Screen::NeedsAdmin,
             // The administrator copy runs now: this instance has nothing left to do.
             Ok(Outcome::Restarted) => cx.quit(),
+            // The elevated script waits for this app to exit before it removes the program.
+            Ok(Outcome::ProgramRemoving) => cx.quit(),
             Ok(Outcome::Check(check, status)) => {
                 // A denied claim is a result, not a failure: show which checks failed.
                 if !check.accepted {
@@ -1825,6 +2180,8 @@ impl AppView {
                 self.last_check = Some(check);
                 self.show_status(status);
             }
+            // The job measured and sent. This window shows its status and holds no claim of its own.
+            Ok(Outcome::SystemCheck(status, _)) => self.show_status(status),
             Ok(Outcome::NotChanged) => self.error = Some(Notice::NotChanged),
             Ok(Outcome::Refused(notice)) => self.error = Some(notice),
             Ok(Outcome::Rechecked(check, status, note, reading)) => {
@@ -1872,7 +2229,7 @@ impl AppView {
                 self.show_status(status);
                 let sending = warning.map(Notice::SendingNotOn);
                 let failed = match check {
-                    Ok(check) => {
+                    Some(Ok(check)) => {
                         // A denied claim is a result, not a failure: show which checks failed.
                         if !check.accepted {
                             self.all_controls = true;
@@ -1880,7 +2237,8 @@ impl AppView {
                         self.last_check = Some(check);
                         None
                     }
-                    Err(error) => Some(Notice::Text(error)),
+                    Some(Err(error)) => Some(Notice::Text(error)),
+                    None => None,
                 };
                 self.error = match (sending, failed) {
                     (Some(sending), Some(failed)) => {
@@ -1899,11 +2257,11 @@ impl AppView {
                 self.others = others;
             }
             Ok(Outcome::UninstallPreview(plan, notes)) => {
-                self.removable = !plan.steps.is_empty();
+                self.removable = plan.has_work() || self.msi;
                 self.screen = Screen::Uninstall(Arc::new((plan, notes)));
             }
             Ok(Outcome::UninstallFailed(error, plan, notes)) => {
-                self.removable = !plan.steps.is_empty();
+                self.removable = plan.has_work() || self.msi;
                 self.screen = Screen::Uninstall(Arc::new((plan, notes)));
                 self.error = Some(Notice::Text(error));
             }
@@ -2089,7 +2447,12 @@ impl AppView {
                     .iter()
                     .any(|issue| issue.message.contains("password_min_length")) =>
             {
-                Device::of(status, self.last_check.as_ref(), self.manifest.as_ref())
+                let shown = status_view::shown_check(
+                    status,
+                    self.last_check.as_ref(),
+                    self.check_line.as_ref(),
+                );
+                Device::of(status, shown.local, self.manifest.as_ref())
                     .password_requirement("password_min_length")
             }
             _ => None,
@@ -2141,7 +2504,11 @@ impl AppView {
             // The held manifest tells the rule version for the lock line, even when the gateway
             // cannot confirm it; it judges nothing.
             held: self.manifest.as_ref(),
-            ..Device::of(status, self.last_check.as_ref(), self.manifest.as_ref())
+            ..Device::of(
+                status,
+                status_view::shown_check(status, self.last_check.as_ref(), None).local,
+                self.manifest.as_ref(),
+            )
         }
     }
 
@@ -2208,11 +2575,23 @@ impl AppView {
 
     /// The device status that the app found when it opened, with the other copies of the tool.
     fn adopt(&mut self, opened: Opened) {
-        self.removable = opened.removable;
+        self.removable = opened.removable || self.msi;
         self.others = opened.others;
         self.active = opened.active;
         self.error = opened.warning.map(Notice::Text);
         self.show_status(opened.status);
+    }
+
+    /// Whether the Install screen offers "Also add it to Terminal". An MSI install already has its
+    /// folder on the PATH of the computer, so the option would list the tool a second time.
+    fn terminal_offered(&self) -> bool {
+        !self.msi
+    }
+
+    /// What the Install button asks for: the tool on the PATH of the user only when the option shows
+    /// and is checked.
+    fn terminal_wanted(&self) -> bool {
+        self.terminal_offered() && self.also_terminal
     }
 
     /// What the app knows about the helper program of the computer, for the status rules.
@@ -2301,6 +2680,7 @@ impl AppView {
             self.machine_msi_present = present;
         }
         self.system_job = status.schedule.system_job;
+        self.system_measures = status.schedule.measures_in_system_job();
         self.system_pending = status.schedule.system_job_pending;
         let machine = self.machine();
         self.system_route = job_install_with(&status.schedule, machine) == JobInstall::System;
@@ -2532,21 +2912,23 @@ impl AppView {
                             w.screen.system_job_elsewhere
                         }))
                     })
-                    .child(
-                        column()
-                            .gap_1()
-                            .child(
-                                Checkbox::new("also-terminal")
-                                    .label(w.screen.also_terminal)
-                                    .checked(self.also_terminal)
-                                    .disabled(self.busy)
-                                    .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                                        this.also_terminal = *checked;
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(note(w.screen.path_note).pl(px(26.))),
-                    )
+                    .when(self.terminal_offered(), |screen| {
+                        screen.child(
+                            column()
+                                .gap_1()
+                                .child(
+                                    Checkbox::new("also-terminal")
+                                        .label(w.screen.also_terminal)
+                                        .checked(self.also_terminal)
+                                        .disabled(self.busy)
+                                        .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                            this.also_terminal = *checked;
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(note(w.screen.path_note).pl(px(26.))),
+                        )
+                    })
                     .child(
                         actions()
                             .child(
@@ -2562,7 +2944,7 @@ impl AppView {
                             .child(self.action(
                                 "install",
                                 w.screen.install_continue,
-                                |this, _| Operation::Install(this.also_terminal),
+                                |this, _| Operation::Install(this.terminal_wanted()),
                                 cx,
                             )),
                     )
@@ -2607,7 +2989,8 @@ impl AppView {
                                         .probe("invitation")
                                         .role("textbox")
                                         .value(self.invitation.read(cx).value()),
-                                ),
+                                )
+                                .child(runner::desktop::note(w.screen.invitation_source)),
                         )
                     })
                     .child(
@@ -2629,9 +3012,9 @@ impl AppView {
                                     "continue",
                                     w.screen.continue_button,
                                     |this, cx| {
-                                        Operation::Preview(
-                                            this.invitation.read(cx).value().to_string(),
-                                        )
+                                        Operation::Preview(pasted_invitation(
+                                            &this.invitation.read(cx).value(),
+                                        ))
                                     },
                                     cx,
                                 ))
@@ -2661,7 +3044,7 @@ impl AppView {
                 for control in preview.controls.iter().take(shown) {
                     let (name, requirement) = if w.check.translated {
                         (
-                            control_label(w, &control.id),
+                            control_label(w, &control.id, runner::rejection::this_os()),
                             requirement_label(w, &control.id, &control.requirement),
                         )
                     } else {
@@ -2826,7 +3209,13 @@ impl AppView {
                     .chain(app_notes.iter().cloned())
                     .map(|note| note.text(w))
                     .collect();
-                let nothing = plan.steps.is_empty();
+                // An MSI install always has its program left until the run removes it, so the run stays.
+                let msi = self.msi;
+                let mut steps = steps;
+                if msi {
+                    steps.push(w.engine.program_left.to_owned());
+                }
+                let nothing = !plan.has_work() && !msi;
                 let view = view.clone();
                 column()
                     .gap(px(14.))
@@ -2834,6 +3223,9 @@ impl AppView {
                     .child(div().text_color(rgb(pal().ink_2)).child(w.remove.intro))
                     .child(if nothing {
                         note(w.remove.nothing_left).into_any_element()
+                    } else if steps.is_empty() {
+                        // Only the SYSTEM job is left: its note below says so.
+                        div().into_any_element()
                     } else {
                         plan_list(w.remove.list_heading, steps).into_any_element()
                     })
@@ -2905,11 +3297,20 @@ impl AppView {
                 })
                 .children(removed.notes.iter().map(|removal| note(removal.text(w))))
                 .child(
-                    actions().child(
-                        Button::new("close")
-                            .label(w.remove.close)
-                            .on_click(cx.listener(|_, _, _, cx| cx.quit())),
-                    ),
+                    actions()
+                        .child(
+                            Button::new("close")
+                                .label(w.remove.close)
+                                .on_click(cx.listener(|_, _, _, cx| cx.quit())),
+                        )
+                        .when(removed.failed, |actions| {
+                            actions.child(self.action(
+                                "uninstall-again",
+                                w.remove.new_list,
+                                |_, _| Operation::UninstallPreview,
+                                cx,
+                            ))
+                        }),
                 ),
             Screen::Approve(approved) => column()
                 .gap(px(14.))
@@ -3209,6 +3610,12 @@ fn invitation_field_open(open: bool, text: &str) -> bool {
     open || !text.is_empty()
 }
 
+/// The invitation that a pasted text names: the opi1 text of a join link, or the text itself.
+/// A link that does not decode stays as pasted, so that the decoder gives its refusal.
+fn pasted_invitation(text: &str) -> String {
+    runner::link::invitation(text.trim()).unwrap_or_else(|_| text.to_string())
+}
+
 fn join_failure(error: &anyhow::Error, invitation: &str) -> Result<Outcome, String> {
     if error.is::<open_pact_client::NeedsElevation>() {
         Ok(Outcome::NeedsElevation)
@@ -3223,7 +3630,8 @@ fn join_failure(error: &anyhow::Error, invitation: &str) -> Result<Outcome, Stri
             invitation.to_owned(),
         ))
     } else {
-        Err(format!("{error:#}"))
+        // The cause alone: the scripts for IT wait in the Details for IT, see `join_scripts`.
+        Err(open_pact_client::failure_of(error).cause)
     }
 }
 
@@ -3394,17 +3802,21 @@ fn join_operation(preview: &open_pact_client::JoinPreview, invitation: &str) -> 
     )
 }
 
-fn failed_join(
+/// The failed join of `Operation::Join` for `error`. An invitation refusal names its cause
+/// alone, as a refusal that needs administrator rights does: its answer waits for IT, and the
+/// install advice stays off the main screen.
+fn failed_join_of(
+    error: &anyhow::Error,
     failure: Result<Outcome, String>,
-    scripts: Vec<String>,
     saved: Result<Outcome, String>,
     reason: Option<String>,
 ) -> Result<Outcome, String> {
-    failed_join_as(failure, scripts, false, saved, reason)
+    let administrator = open_pact_client::is_invitation_refused(error);
+    failed_join_as(failure, join_scripts(error), administrator, saved, reason)
 }
 
-/// `failed_join`, where `administrator` says the failure is a refusal that needs administrator
-/// rights.
+/// Keeps the cause of a failed join on the main screen, with `administrator` saying whether the
+/// cause stands alone: a refusal that needs administrator rights, or a refused invitation.
 fn failed_join_as(
     failure: Result<Outcome, String>,
     scripts: Vec<String>,
@@ -3865,10 +4277,12 @@ fn main() {
         std::env::current_exe()
             .and_then(|exe| runner::link::register_windows(&exe))
             .map(|how| match how {
-                runner::link::Registration::Machine { .. } => {
-                    "The machine install registers open-pact:// links (HKLM)".to_owned()
-                }
-                runner::link::Registration::User => "open-pact:// links open this app".to_owned(),
+                runner::link::Registration::Machine { .. } => runner::engine::Said::of(|w| {
+                    library_text(w, "The machine install registers open-pact:// links (HKLM)")
+                }),
+                runner::link::Registration::User => runner::engine::Said::of(|w| {
+                    library_text(w, "open-pact:// links open this app")
+                }),
             })
             .map_err(|e| e.to_string()),
     );
@@ -3877,7 +4291,8 @@ fn main() {
     #[cfg(windows)]
     engine.log.record(
         "Register the restart after an upgrade",
-        runner::restart::at_start(runner::restart::register_application_restart),
+        runner::restart::at_start(runner::restart::register_application_restart)
+            .map(|text| runner::engine::Said::of(|w| library_text(w, &text))),
     );
     // A second process that was given a link hands it to this window with a message; the link goes
     // into the same queue as a link of the command line.
@@ -3933,6 +4348,7 @@ fn main() {
                 app.language_load = language_load;
                 app.old_copy = old_copy;
                 app.package = package;
+                app.status_clock = Some(AppView::status_clock(cx));
                 let exe = std::env::current_exe().unwrap_or_default();
                 app.windows = cfg!(windows);
                 app.msi = cfg!(windows)
@@ -4298,6 +4714,7 @@ fn snapshots(output: PathBuf) {
                 ],
                 verified: true,
                 key_kept: false,
+                failed: false,
             }),
         ),
         (
@@ -4316,6 +4733,7 @@ fn snapshots(output: PathBuf) {
                 ],
                 verified: true,
                 key_kept: false,
+                failed: false,
             }),
         ),
         ("client-1b-invitation-removable", Screen::Invitation),
@@ -4658,9 +5076,9 @@ mod tests {
     use super::status_after_read;
     use super::{
         Enrolment, IncomingStep, LinkDecision, LinkNotice, MissingTool, Notice, Outcome, Reason,
-        Removed, Screen, Unreadable, after_failed_removal, failed_join, incoming_step,
-        join_failure, link_decision, link_waits, remove_everything, removed_title,
-        screen_without_tool, waiting_for_job_note,
+        Removed, Screen, Unreadable, after_failed_removal, client_command_text, failed_join_as,
+        incoming_step, join_failure, link_decision, link_waits, remove_everything, removed_title,
+        screen_without_tool, uninstall_program, waiting_for_job_note,
     };
     #[cfg(feature = "snapshot")]
     use crate::{rules_view, status_view};
@@ -4836,6 +5254,12 @@ mod tests {
         let changes = Outcome::Changes(samples::changes(), false);
         assert_eq!(changes.summary(&EN), "4 changes");
         assert_eq!(changes.summary(&CS), "4 změny");
+        // The registration log line shows the approval, not the verdict of the rules.
+        let mut approved = samples::report(open_pact_client::status::Verdict::ActionNeeded, 1);
+        approved.approval.state = Some(open_pact_core::DeviceStatus::Approved);
+        let joined = Outcome::Joined(approved, None, None);
+        assert_eq!(joined.summary(&EN), "registered, approved");
+        assert_eq!(joined.summary(&CS), "zaregistrováno, schváleno");
         let failed = Outcome::UninstallLost(
             "The restart as administrator was cancelled or did not start: x".into(),
         );
@@ -4883,6 +5307,36 @@ mod tests {
     }
 
     #[test]
+    fn a_refused_invitation_shows_its_advice_alone() {
+        let answer =
+            "Gateway answer (403 Forbidden): {\"reasons\":[\"invalid or used invitation\"]}";
+        let refusal = open_pact_client::invitation_refusal(
+            open_pact_client::ItText::say(open_pact_client::INVITATION_REFUSED)
+                .then_script("", answer),
+        );
+        let Err(why) = join_failure(&refusal, "opi1:fictional") else {
+            panic!("a refused invitation is a text");
+        };
+        assert_eq!(why, open_pact_client::INVITATION_REFUSED);
+        let Ok(super::Outcome::JoinFailed(_, shown, scripts, alone, _)) = super::failed_join_of(
+            &refusal,
+            Err(why),
+            Ok(super::Outcome::Status(runner::samples::report_good())),
+            None,
+        ) else {
+            panic!("a failed join with its status");
+        };
+        assert!(alone, "the refusal names its cause alone");
+        assert_eq!(shown, open_pact_client::INVITATION_REFUSED);
+        assert!(
+            scripts
+                .iter()
+                .any(|script| script.contains("Gateway answer (403 Forbidden)")),
+            "the answer waits for IT"
+        );
+    }
+
+    #[test]
     fn a_refusal_for_lack_of_elevation_maps_to_the_administrator_step() {
         let refusal = anyhow::Error::new(open_pact_client::NeedsElevation);
         assert!(matches!(
@@ -4909,6 +5363,19 @@ mod tests {
         assert!(!invitation_field_open(false, ""));
         assert!(invitation_field_open(true, ""));
         assert!(invitation_field_open(false, "opi1:abc"));
+    }
+
+    #[test]
+    fn a_pasted_join_link_gives_the_invitation_of_its_opi1_line() {
+        use crate::pasted_invitation;
+        let opi1 = runner::samples::invitation_text();
+        let link = runner::link::link(&opi1);
+        assert_eq!(pasted_invitation(&link), opi1);
+        assert_eq!(pasted_invitation(&format!("  {link}\n")), opi1);
+        assert_eq!(pasted_invitation(&opi1), opi1);
+        // A link that holds no usable invitation stays as pasted, so the decoder refuses it.
+        let junk = "open-pact://join?invitation=junk";
+        assert_eq!(pasted_invitation(junk), junk);
     }
 
     #[test]
@@ -5037,9 +5504,10 @@ mod tests {
         let unknown = Ok(Outcome::Unreadable(Unreadable::read(Reason::Failed(
             "denied".into(),
         ))));
-        match failed_join(
+        match failed_join_as(
             Err("the gateway said no".into()),
             Vec::new(),
+            false,
             unknown,
             Some("no_usable_tpm".into()),
         ) {
@@ -5052,9 +5520,10 @@ mod tests {
             _ => panic!("an unknown state must leave the Joining screen"),
         }
         // A status that failed to load is unknown too.
-        let lost = failed_join(
+        let lost = failed_join_as(
             Err("the gateway said no".into()),
             Vec::new(),
+            false,
             Err("no home".into()),
             Some("software_key_asked".into()),
         );
@@ -5068,9 +5537,10 @@ mod tests {
             _ => panic!("a status that failed to load must leave the Joining screen"),
         }
         // A refusal for lack of elevation is not a failed join: it passes through.
-        let elevation = failed_join(
+        let elevation = failed_join_as(
             Ok(Outcome::NeedsElevation),
             Vec::new(),
+            false,
             Err("ignored".into()),
             None,
         );
@@ -6383,6 +6853,51 @@ mod tests {
     }
 
     #[test]
+    fn check_now_asks_the_system_job_only_where_the_job_measures_and_sends() {
+        use super::{CheckLine, CheckRoute, Operation, check_line_text, route_of};
+        use runner::samples;
+        let route = |report: open_pact_client::status::Report| {
+            route_of(report.schedule.measures_in_system_job())
+        };
+        assert_eq!(
+            route(samples::report_system_job_works()),
+            CheckRoute::SystemJob
+        );
+        // A job that is missing, not ours, or not chosen measures nothing: the app checks itself.
+        assert_eq!(
+            route(samples::report_system_job_not_ours()),
+            CheckRoute::Claim
+        );
+        assert_eq!(route(samples::report_good()), CheckRoute::Claim);
+        let mut missing = samples::report_system_job_works();
+        missing.schedule.job_status = Some(open_pact_client::JobStatus::Missing);
+        assert_eq!(route(missing), CheckRoute::Claim);
+        let mut pending = samples::report_system_job_works();
+        pending.schedule.system_job_pending = true;
+        assert_eq!(route(pending), CheckRoute::Claim);
+        // Both ends in a check: on a device whose job measures, neither Check now nor the accept of
+        // new rules goes the window's way. Any other operation stays with the window.
+        let shown = samples::hash("a");
+        for operation in [Operation::Check, Operation::Accept(shown.clone())] {
+            assert!(super::job_handles(&operation, CheckRoute::SystemJob));
+            assert!(!super::job_handles(&operation, CheckRoute::Claim));
+        }
+        assert!(!super::job_handles(
+            &Operation::Status,
+            CheckRoute::SystemJob
+        ));
+        // The line of the job gives its last check, in each language, and never an "ask IT" text.
+        let done = CheckLine::SystemJobDone("2026-11-16T14:30:00Z".into());
+        let (english, good) = check_line_text(&EN, &done);
+        assert!(good && english.starts_with("The background job runs as the system. Last check: "));
+        let (czech, good) = check_line_text(&CS, &done);
+        assert!(good && czech.starts_with("Úloha na pozadí běží jako systém. Poslední kontrola: "));
+        assert!(!english.contains("IT") && !czech.contains("IT"));
+        let (late, good) = check_line_text(&CS, &CheckLine::SystemJobLate(String::new()));
+        assert!(!good && late.contains("zatím kontrolu nedokončila"));
+    }
+
+    #[test]
     fn a_check_result_line_says_what_the_company_decided_in_each_language() {
         use super::{CheckFailure, CheckLine, check_line_text};
         let accepted = CheckLine::Accepted("14:32".into());
@@ -6761,9 +7276,10 @@ mod tests {
     #[test]
     fn a_failed_join_with_a_known_state_shows_that_state_and_the_reason() {
         let joined = samples::report_good();
-        let outcome = failed_join(
+        let outcome = failed_join_as(
             Err("the gateway said no".into()),
             Vec::new(),
+            false,
             Ok(Outcome::Status(joined)),
             Some("no_usable_tpm".into()),
         );
@@ -6897,7 +7413,13 @@ mod tests {
             device: "pseudonym:7bfd0e4453f4".into(),
         });
 
-        let removed = match block_on(remove_everything(&session, &plan, &[])) {
+        let removed = match block_on(remove_everything(
+            &session,
+            &plan,
+            &[],
+            std::path::Path::new("/fictional/open-pact-client"),
+            None,
+        )) {
             Ok(Outcome::Uninstalled(removed)) => removed,
             Ok(other) => panic!("the removal ran, but the outcome is {}", other.summary(&EN)),
             Err(error) => panic!("the removal ran, but it failed: {error}"),
@@ -6928,6 +7450,89 @@ mod tests {
             removed.notes
         );
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn the_client_program_is_typed_with_its_full_path() {
+        assert_eq!(
+            client_command_text(std::path::Path::new("/opt/open-pact/open-pact-client")),
+            "/opt/open-pact/open-pact-client"
+        );
+        let spaced = client_command_text(std::path::Path::new("/Program Files/open-pact-client"));
+        assert!(
+            spaced.contains("'/Program Files/open-pact-client'"),
+            "{spaced}"
+        );
+        // `$` and `&` stay literal inside single quotes, and a quote inside is doubled or closed.
+        let odd = client_command_text(std::path::Path::new("/Users/A&B$x/open-pact-client"));
+        assert!(odd.contains("'/Users/A&B$x/open-pact-client'"), "{odd}");
+    }
+
+    #[test]
+    fn the_uninstall_names_the_bundled_client_when_no_installed_copy_exists() {
+        let dir = std::env::temp_dir().join(format!("open-pact-app-prog-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let installed = dir.join("open-pact-client");
+        let bundled = dir.join("Open Pact.app/Contents/MacOS/open-pact-client");
+        assert_eq!(uninstall_program(&installed, &bundled), bundled);
+        std::fs::write(&installed, "x").unwrap();
+        assert_eq!(uninstall_program(&installed, &bundled), installed);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_removal_step_names_the_full_client_path_and_keeps_the_retry() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = std::env::temp_dir().join(format!(
+            "open-pact-app-fail-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let home = base.join("client");
+        let locked = home.join("vpn/111-22");
+        std::fs::create_dir_all(&locked).unwrap();
+        std::fs::write(home.join("claims.jsonl"), "x").unwrap();
+        std::fs::write(locked.join("ca.pem"), "x").unwrap();
+        let session = open_pact_client::Session::open(
+            Some(home.clone()),
+            PathBuf::from("/fictional/open-pact-client"),
+        )
+        .unwrap();
+        let plan = session.uninstall_plan().unwrap();
+        // A file in a folder that cannot be written is a step that fails.
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o555)).unwrap();
+        // No installed copy: the app ran the bundled one, and the next step names that path.
+        let program = uninstall_program(
+            std::path::Path::new("/fictional/installed/open-pact-client"),
+            std::path::Path::new("/fictional/Open Pact.app/Contents/MacOS/open-pact-client"),
+        );
+        let outcome = block_on(remove_everything(&session, &plan, &[], &program, None));
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let removed = match outcome {
+            Ok(Outcome::Uninstalled(removed)) => removed,
+            Ok(other) => panic!("outcome {}", other.summary(&EN)),
+            Err(error) => panic!("failed: {error}"),
+        };
+        let _ = std::fs::remove_dir_all(&base);
+
+        assert!(removed.failed, "the screen keeps the retry button");
+        let notes: Vec<String> = removed.notes.iter().map(|note| note.text(&EN)).collect();
+        assert!(
+            notes.iter().any(|note| note
+                .contains("'/fictional/Open Pact.app/Contents/MacOS/open-pact-client' uninstall")),
+            "{notes:?}"
+        );
+        assert!(
+            notes
+                .iter()
+                .all(|note| !note.contains("`open-pact-client uninstall`")
+                    && !note.contains("/fictional/open-pact-client")),
+            "{notes:?}"
+        );
     }
 
     #[test]
@@ -7107,6 +7712,23 @@ mod tests {
                     .chain(status.schedule.job_fix.clone())
                     .collect(),
                 _ => panic!("the status screen"),
+            }
+        }
+
+        /// An MSI install has the tool on the PATH of the computer: the Install screen offers no
+        /// second entry, and Install never asks for it, whatever the box held before.
+        #[gpui::test]
+        fn an_msi_install_does_not_offer_the_terminal_option(cx: &mut TestAppContext) {
+            for (msi, offered, wanted) in [(false, true, true), (true, false, false)] {
+                let (view, cx, _) = window(cx);
+                view.update(cx, |app, _| {
+                    app.msi = msi;
+                    app.also_terminal = true;
+                    assert_eq!(app.terminal_offered(), offered);
+                    assert_eq!(app.terminal_wanted(), wanted);
+                    app.also_terminal = false;
+                    assert!(!app.terminal_wanted());
+                });
             }
         }
 
@@ -7738,6 +8360,29 @@ mod tests {
         }
 
         #[gpui::test]
+        fn a_refused_invitation_shows_its_advice_alone(cx: &mut TestAppContext) {
+            let (view, cx, _runner) = window(cx);
+            let answer =
+                "Gateway answer (403 Forbidden): {\"reasons\":[\"invalid or used invitation\"]}";
+            view.update(cx, |app, cx| {
+                app.finish(
+                    Ok(Outcome::JoinFailed(
+                        missing_client_report(),
+                        open_pact_client::INVITATION_REFUSED.to_owned(),
+                        vec![answer.to_owned()],
+                        true,
+                        None,
+                    )),
+                    cx,
+                );
+                let Some(Notice::Text(text)) = &app.error else {
+                    panic!("an error text");
+                };
+                assert_eq!(text, open_pact_client::INVITATION_REFUSED);
+            });
+        }
+
+        #[gpui::test]
         fn a_failed_join_shows_its_cause_without_the_script(cx: &mut TestAppContext) {
             let (view, cx, runner) = window(cx);
             let why = "The job was not installed: The machine client is not installed at C:\\Fictional\\open-pact-client.exe. What you approved stays. Status shows what is left to fix.".to_owned();
@@ -7844,10 +8489,80 @@ mod tests {
         }
     }
 
+    /// The status period: a tick reads the status on the status screen, and a tick during an
+    /// operation starts nothing and says nothing.
+    mod status_tick {
+        use super::super::{AppView, Screen};
+        use gpui::{TestAppContext, VisualTestContext};
+        use runner::{Runner, engine::Engine, lang::Lang, samples};
+
+        fn window(cx: &mut TestAppContext) -> (gpui::Entity<AppView>, &mut VisualTestContext) {
+            cx.update(runner::desktop::init);
+            // The check runs on the tokio runtime, which wakes a GPUI task from its own thread.
+            cx.executor().allow_parking();
+            cx.add_window_view(|window, cx| {
+                let mut app = AppView::new(
+                    Screen::Status(std::sync::Arc::new(samples::report_good())),
+                    Engine::start(&runner::words::EN).expect("the background runtime"),
+                    Runner::default(),
+                    crate::test_tool(),
+                    crate::test_tool(),
+                    window,
+                    cx,
+                );
+                app.lang = Lang::En;
+                app
+            })
+        }
+
+        #[gpui::test]
+        fn a_tick_on_the_status_screen_starts_a_status_read(cx: &mut TestAppContext) {
+            let (view, cx) = window(cx);
+            view.update_in(cx, |app, _, cx| {
+                app.last_started = None;
+                app.status_tick(cx);
+                assert_eq!(
+                    app.last_started,
+                    Some(std::mem::discriminant(&crate::Operation::Status))
+                );
+                assert!(app.busy, "the status read runs");
+            });
+        }
+
+        #[gpui::test]
+        fn a_tick_while_an_operation_runs_starts_nothing_and_says_nothing(cx: &mut TestAppContext) {
+            let (view, cx) = window(cx);
+            view.update_in(cx, |app, _, cx| {
+                app.busy = true;
+                app.last_started = None;
+                let operation = app.operation;
+                app.status_tick(cx);
+                assert!(app.last_started.is_none(), "nothing started");
+                assert_eq!(app.operation, operation, "no operation counted up");
+                assert_eq!(app.error, None, "no busy note");
+            });
+        }
+
+        #[gpui::test]
+        fn a_tick_while_the_installer_still_runs_starts_nothing(cx: &mut TestAppContext) {
+            let (view, cx) = window(cx);
+            view.update_in(cx, |app, _, cx| {
+                app.update =
+                    crate::UpdateState::StillRunning("0.1.1".into(), crate::update::Attempt::NONE);
+                app.busy = false;
+                app.last_started = None;
+                app.status_tick(cx);
+                assert!(app.last_started.is_none(), "nothing started");
+                assert!(!app.busy, "no status read runs beside the installer");
+                assert_eq!(app.error, None, "no busy note");
+            });
+        }
+    }
+
     /// Tests of the Check now button that run in a normal `cargo test`: the dev-dependencies of this
     /// crate switch the test support of the window library on.
     mod check_button {
-        use super::super::{AppView, CheckLine, Notice, Outcome, Screen, time_of_day};
+        use super::super::{AppView, CheckLine, Notice, Outcome, Screen};
         use gpui::{Modifiers, TestAppContext, VisualTestContext, px, size};
         use runner::{Runner, engine::Engine, lang::Lang, samples};
 
@@ -8082,6 +8797,249 @@ mod tests {
             cx.update(|window, cx| assert_eq!(window.focused(cx), Some(other.clone())));
         }
 
+        /// On a device whose SYSTEM job measures and sends, Check now goes the job's way: the window
+        /// holds no claim of its own after it, and its line is the job's last check.
+        #[cfg(debug_assertions)]
+        #[gpui::test]
+        fn check_now_on_a_system_job_device_asks_the_job_and_keeps_no_claim(
+            cx: &mut TestAppContext,
+        ) {
+            let (view, cx) = window(cx, samples::report_system_job_works());
+            draw(cx);
+            view.update_in(cx, |view, _, _| {
+                view.last_check = None;
+                view.system_measures = true;
+                assert_eq!(view.check_route(), crate::CheckRoute::SystemJob);
+            });
+            let finished = open_pact_client::SystemCheck {
+                finished: true,
+                last_check: Some("2026-11-16T14:35:00Z".into()),
+            };
+            answer(
+                &view,
+                cx,
+                Ok(Outcome::SystemCheck(
+                    samples::report_system_job_works(),
+                    finished,
+                )),
+            );
+            view.update_in(cx, |view, _, _| {
+                assert_eq!(
+                    view.check_line,
+                    Some(CheckLine::SystemJobDone("2026-11-16T14:35:00Z".into()))
+                );
+                assert!(view.last_check.is_none(), "no claim was made here");
+            });
+            let late = open_pact_client::SystemCheck {
+                finished: false,
+                last_check: None,
+            };
+            answer(
+                &view,
+                cx,
+                Ok(Outcome::SystemCheck(
+                    samples::report_system_job_works(),
+                    late,
+                )),
+            );
+            view.update_in(cx, |view, _, _| {
+                assert_eq!(
+                    view.check_line,
+                    Some(CheckLine::SystemJobLate(String::new()))
+                );
+                assert!(view.last_check.is_none());
+            });
+        }
+
+        /// What the window shows of a check, as the test reads it.
+        fn shown(
+            view: &gpui::Entity<AppView>,
+            cx: &mut VisualTestContext,
+        ) -> (Option<String>, bool, Option<CheckLine>) {
+            view.read_with(cx, |view, _| {
+                let Screen::Status(status) = &view.screen else {
+                    panic!("the status screen");
+                };
+                let shown = crate::status_view::shown_check(
+                    status,
+                    view.last_check.as_ref(),
+                    view.check_line.as_ref(),
+                );
+                (
+                    shown.local.map(|check| check.sent_at.clone()),
+                    shown.job_results,
+                    shown.line,
+                )
+            })
+        }
+
+        /// A status of a device whose SYSTEM job last checked at `job_at` and holds one result.
+        fn job_status(job_at: &str) -> crate::Report {
+            let mut status = samples::report_system_job_works();
+            status.schedule.system_job_last_check = Some(job_at.into());
+            status
+                .schedule
+                .system_job_results
+                .insert("disk_encryption".into(), "on".into());
+            status
+        }
+
+        /// The SYSTEM job sends a claim of its own run a few seconds after it writes its time: one
+        /// measurement, shown with the job's time in the list, the footer and under the button.
+        #[test]
+        fn a_claim_of_the_job_run_is_not_a_second_measurement() {
+            let mut status = job_status("2026-11-16T14:00:58Z");
+            let mut claim = status.last_claim.take().expect("the sample has a claim");
+            claim.sent_at = Some("2026-11-16T14:01:02Z".into());
+            claim.results = status.schedule.system_job_results.clone();
+            status.last_claim = Some(claim);
+            let shown = crate::status_view::shown_check(&status, None, None);
+            assert!(shown.job_results);
+            assert_eq!(shown.checked_at, Some("2026-11-16T14:00:58Z"));
+            assert_eq!(
+                shown.line,
+                Some(CheckLine::SystemJobDone("2026-11-16T14:00:58Z".into()))
+            );
+        }
+
+        /// The window decides alone what it shows: a refresh, the answer of the schedule switch
+        /// and a check of the job only store their data, and the newest measurement wins.
+        #[cfg(debug_assertions)]
+        #[gpui::test]
+        fn the_open_window_shows_the_newest_measurement_of_a_system_job_device(
+            cx: &mut TestAppContext,
+        ) {
+            let (view, cx) = window(cx, samples::report_good());
+            draw(cx);
+            // A local check at 14:30, rejected, and its line, from before the job took over.
+            view.update_in(cx, |view, _, _| {
+                let mut check = samples::current_state_check();
+                check.sent_at = "2026-11-16T14:00:00Z".into();
+                view.last_check = Some(check);
+                view.check_line = Some(CheckLine::Rejected("2026-11-16T14:00:00Z".into()));
+            });
+            // The schedule switch answers; the job measured later, without a claim.
+            view.update_in(cx, |view, _, cx| {
+                view.busy = true;
+                view.on_reply(
+                    Ok(Outcome::Scheduled(job_status("2026-11-16T14:15:00Z"), None)),
+                    cx,
+                );
+                assert!(view.system_measures);
+                assert!(view.last_check.is_some(), "the outcome only stores");
+            });
+            let job_line = CheckLine::SystemJobDone("2026-11-16T14:15:00Z".into());
+            assert_eq!(shown(&view, cx), (None, true, Some(job_line.clone())));
+            // A refresh gives the same, and neither clears the stored line.
+            view.update_in(cx, |view, _, cx| {
+                view.busy = true;
+                view.on_reply(Ok(Outcome::Status(job_status("2026-11-16T14:15:00Z"))), cx);
+                assert!(view.check_line.is_some() && view.last_check.is_some());
+            });
+            assert_eq!(shown(&view, cx), (None, true, Some(job_line)));
+            // A newer check of this window wins over the job: the list and the line are its own.
+            view.update_in(cx, |view, _, _| {
+                let mut check = samples::current_state_check();
+                check.sent_at = "2026-11-16T14:20:00Z".into();
+                view.last_check = Some(check);
+                view.check_line = Some(CheckLine::Rejected("2026-11-16T14:20:00Z".into()));
+            });
+            assert_eq!(
+                shown(&view, cx),
+                (
+                    Some("2026-11-16T14:20:00Z".into()),
+                    false,
+                    Some(CheckLine::Rejected("2026-11-16T14:20:00Z".into()))
+                )
+            );
+            // At the same time the job wins the tie.
+            view.update_in(cx, |view, _, cx| {
+                view.busy = true;
+                view.on_reply(Ok(Outcome::Status(job_status("2026-11-16T14:20:00Z"))), cx);
+            });
+            assert_eq!(
+                shown(&view, cx),
+                (
+                    None,
+                    true,
+                    Some(CheckLine::SystemJobDone("2026-11-16T14:20:00Z".into()))
+                )
+            );
+            // A device without a job that measures keeps the check of its own window.
+            view.update_in(cx, |view, _, cx| {
+                view.busy = true;
+                view.on_reply(Ok(Outcome::Status(samples::report_good())), cx);
+                assert!(!view.system_measures);
+            });
+            let (local, job_results, line) = shown(&view, cx);
+            assert_eq!(local.as_deref(), Some("2026-11-16T14:20:00Z"));
+            assert!(!job_results);
+            assert_eq!(
+                line,
+                Some(CheckLine::Rejected("2026-11-16T14:20:00Z".into()))
+            );
+        }
+
+        /// An accept on a device whose job measures made no claim here: no claim, no failure note.
+        #[cfg(debug_assertions)]
+        #[gpui::test]
+        fn an_accept_on_a_system_job_device_shows_no_claim_of_the_window(cx: &mut TestAppContext) {
+            let (view, cx) = window(cx, samples::report_system_job_works());
+            draw(cx);
+            view.update_in(cx, |view, _, _| view.last_check = None);
+            answer(
+                &view,
+                cx,
+                Ok(Outcome::Accepted {
+                    status: samples::report_system_job_works(),
+                    warning: None,
+                    check: None,
+                }),
+            );
+            view.read_with(cx, |view, _| {
+                assert!(view.last_check.is_none(), "the window made no claim");
+                assert_eq!(view.error, None);
+            });
+        }
+
+        /// The line of a click that waited for the job gives way to a newer time of the job that a
+        /// refresh reads, and it stays while the job has no newer check.
+        #[cfg(debug_assertions)]
+        #[gpui::test]
+        fn a_refresh_replaces_the_late_line_of_a_system_job_check(cx: &mut TestAppContext) {
+            let (view, cx) = window(cx, samples::report_system_job_works());
+            draw(cx);
+            let late = open_pact_client::SystemCheck {
+                finished: false,
+                last_check: Some("2026-11-16T14:30:00Z".into()),
+            };
+            answer(
+                &view,
+                cx,
+                Ok(Outcome::SystemCheck(
+                    samples::report_system_job_works(),
+                    late,
+                )),
+            );
+            let late_line = CheckLine::SystemJobLate("2026-11-16T14:30:00Z".into());
+            view.update_in(cx, |view, _, _| {
+                assert_eq!(view.check_line, Some(late_line.clone()));
+            });
+            assert_eq!(shown(&view, cx).2, Some(late_line.clone()));
+            view.update_in(cx, |view, _, cx| {
+                view.busy = true;
+                let mut fresh = samples::report_system_job_works();
+                fresh.schedule.system_job_last_check = Some("2026-11-16T14:40:00Z".into());
+                view.on_reply(Ok(Outcome::Status(fresh)), cx);
+                assert_eq!(view.check_line, Some(late_line), "stored, not cleared");
+            });
+            assert_eq!(
+                shown(&view, cx).2,
+                Some(CheckLine::SystemJobDone("2026-11-16T14:40:00Z".into())),
+                "the footer reads the new time"
+            );
+        }
+
         /// An accept that signed the manifest shows the claim of the check that ran at once.
         #[cfg(debug_assertions)]
         #[gpui::test]
@@ -8094,7 +9052,7 @@ mod tests {
                 Ok(Outcome::Accepted {
                     status: samples::report_good(),
                     warning: None,
-                    check: Ok(samples::denied_check()),
+                    check: Some(Ok(samples::denied_check())),
                 }),
             );
             draw(cx);
@@ -8117,7 +9075,7 @@ mod tests {
                 Ok(Outcome::Accepted {
                     status: samples::report_good(),
                     warning: Some("sending is off".into()),
-                    check: Err("check failed".into()),
+                    check: Some(Err("check failed".into())),
                 }),
             );
             draw(cx);
@@ -8144,7 +9102,7 @@ mod tests {
                 Ok(Outcome::Accepted {
                     status: samples::report_good(),
                     warning: None,
-                    check: Ok(samples::current_state_check()),
+                    check: Some(Ok(samples::current_state_check())),
                 }),
             );
             draw(cx);
@@ -8366,9 +9324,7 @@ mod tests {
                 cx,
                 Ok(Outcome::Check(samples::current_state_check(), status())),
             );
-            let at = time_of_day(runner::zone::to_local(
-                open_pact_core::timestamp::parse_rfc3339("2026-11-16T14:30:00Z").expect("a time"),
-            ));
+            let at = "2026-11-16T14:30:00Z".to_owned();
             view.update_in(cx, |view, _, _| {
                 assert_eq!(view.check_line, Some(CheckLine::Accepted(at.clone())));
             });
@@ -8631,5 +9587,109 @@ mod tests {
             .expect("a notice");
         assert!(text.contains(EN.issue.result_unknown), "{text}");
         assert!(text.contains("The gateway did not answer."), "{text}");
+    }
+
+    #[test]
+    fn only_a_system_job_of_this_install_asks_for_administrator_rights() {
+        use super::{UninstallPlan, elevated_removal_needed};
+        let mut plan = UninstallPlan::default();
+        assert!(!elevated_removal_needed(&plan));
+        plan.system_job = Some(
+            "A SYSTEM job (org.open-pact.report.0123456789abcdef) runs for this device. It stays."
+                .into(),
+        );
+        assert!(elevated_removal_needed(&plan));
+    }
+
+    #[test]
+    fn a_refused_run_keeps_the_administrator_failure_and_its_command() {
+        use super::{refused_removal_text, system_job_failure};
+        let error = "uac-cancelled-task. Run this exact command from an elevated PowerShell prompt: & 'C:\\Program Files\\open-pact-client\\open-pact-client.exe' --home 'C:\\Users\\Fictional\\.config\\open-pact' schedule off";
+        let failure = system_job_failure(Err(error.into()));
+        let text = refused_removal_text("The run was refused.".into(), failure);
+        assert!(text.starts_with("The run was refused."), "{text}");
+        assert!(text.contains("uac-cancelled-task"), "{text}");
+        assert!(text.contains("schedule off"), "{text}");
+        assert_eq!(
+            refused_removal_text("The run was refused.".into(), None),
+            "The run was refused."
+        );
+    }
+
+    #[test]
+    fn a_cancelled_administrator_removal_is_one_failed_step_with_the_command() {
+        use super::{UninstallStep, system_job_failure};
+        let command = "& 'C:\\Program Files\\open-pact-client\\open-pact-client.exe' --home 'C:\\Users\\Fictional\\.config\\open-pact' schedule off";
+        let error = format!(
+            "uac-cancelled-task. Run this exact command from an elevated PowerShell prompt: {command}"
+        );
+        let failure = system_job_failure(Err(error.clone())).expect("one failed step");
+        assert_eq!(failure.error, error);
+        assert!(failure.error.contains(command));
+        assert!(matches!(failure.left, UninstallStep::StopJob { .. }));
+        assert!(system_job_failure(Ok(())).is_none());
+    }
+
+    /// The running app decides the install: its own program folder, not the client copy that the
+    /// app keeps in LOCALAPPDATA, which a ZIP install has too.
+    #[test]
+    fn the_running_app_decides_the_install_not_the_helper_copy() {
+        use crate::update::{WindowsInstall, windows_install};
+        let msi = [r"C:\Program Files\open-pact-client".to_owned()];
+        assert_eq!(
+            windows_install(r"C:\Program Files\open-pact-client\open-pact.exe", &msi),
+            WindowsInstall::Msi
+        );
+        assert_eq!(
+            windows_install(
+                r"C:\Users\Fictional\AppData\Local\open-pact\open-pact-client.exe",
+                &msi
+            ),
+            WindowsInstall::Zip
+        );
+    }
+
+    #[test]
+    fn an_msi_install_removes_its_program_in_one_elevated_script() {
+        use super::{UninstallPlan, UninstallRoute, uninstall_route};
+        use crate::update::WindowsInstall;
+        let mut plan = UninstallPlan::default();
+        assert_eq!(
+            uninstall_route(WindowsInstall::Msi, &plan),
+            UninstallRoute::MsiScript
+        );
+        assert_eq!(
+            uninstall_route(WindowsInstall::Zip, &plan),
+            UninstallRoute::PerUser
+        );
+        plan.system_job = Some(
+            "A SYSTEM job (org.open-pact.report.0123456789abcdef) runs for this device. It stays."
+                .into(),
+        );
+        assert_eq!(
+            uninstall_route(WindowsInstall::Msi, &plan),
+            UninstallRoute::MsiScript
+        );
+        assert_eq!(
+            uninstall_route(WindowsInstall::Zip, &plan),
+            UninstallRoute::SystemJob
+        );
+        assert_eq!(
+            uninstall_route(WindowsInstall::Scoop, &plan),
+            UninstallRoute::SystemJob
+        );
+    }
+
+    #[test]
+    fn an_msi_removal_that_did_not_start_keeps_the_program_and_lists_it() {
+        use super::{Removed, program_not_removed};
+        let removed = program_not_removed(
+            Removed::default(),
+            "uac-cancelled-task. Run these exact commands from an elevated PowerShell prompt: msiexec.exe /x '{E1B7C572-13D3-4628-AFF3-453C870603F6}' /passive /norestart".into(),
+            "Remove the program (MSI)",
+        );
+        assert!(removed.failed);
+        assert_eq!(removed.left, vec!["Remove the program (MSI)".to_owned()]);
+        assert_eq!(removed.notes.len(), 1);
     }
 }

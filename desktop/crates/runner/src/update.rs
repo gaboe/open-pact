@@ -1120,19 +1120,67 @@ impl CheckError {
     }
 }
 
+/// How much of an answer without a version the log of the check keeps.
+const ANSWER_KEPT: usize = 400;
+
+/// The first `max` bytes of `text`, cut at a character boundary.
+fn head_of(text: &str, max: usize) -> &str {
+    let mut end = text.len().min(max);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
+/// Replaces the whole answer in the log of the check by what was found in it.
+fn log_answer(runner: &Runner, index: usize, latest: Option<&str>, answer: &str) {
+    let kept = match latest {
+        Some(version) => format!("latest release: {version}"),
+        None => format!(
+            "{}\n(no version found; the answer is cut to {ANSWER_KEPT} bytes)",
+            head_of(answer, ANSWER_KEPT)
+        ),
+    };
+    runner.replace_stdout(index, kept);
+}
+
 /// The newer version GitHub lists, when there is one.
 pub fn check(runner: &Runner) -> Result<Option<String>, CheckError> {
     let exe = std::env::current_exe().unwrap_or_default();
     let source = check_source(Platform::current(), &exe.to_string_lossy());
     let call = source_invocation(Platform::current(), source);
-    let log = runner
-        .run(std::path::Path::new(&call.program), &call.args)
-        .map_err(CheckError::Run)?;
+    check_call(runner, &call, source)
+}
+
+/// Runs the check `call` and logs its answer. A check that fails or breaks off logs the start of
+/// its answer, cut, as a check without a version does: the release document never stays in the log.
+fn check_call(
+    runner: &Runner,
+    call: &Invocation,
+    source: CheckSource,
+) -> Result<Option<String>, CheckError> {
+    let (index, outcome) = runner.run_logged(std::path::Path::new(&call.program), &call.args);
+    let log = match outcome {
+        Ok(log) => log,
+        Err(error) => {
+            let answer = runner
+                .logs()
+                .get(index)
+                .map(|entry| entry.stdout.clone())
+                .unwrap_or_default();
+            log_answer(runner, index, None, &answer);
+            return Err(CheckError::Run(error));
+        }
+    };
     let latest = match source {
         CheckSource::Release => latest_version(&log.stdout),
         CheckSource::ScoopBucket => manifest_version(&log.stdout),
-    }
-    .ok_or(CheckError::NoUsableVersion)?;
+    };
+    // The log keeps the version that was found, not the whole answer of the server: hundreds of
+    // lines of release files bury what IT looks for. An answer that gives no version keeps its
+    // start, cut.
+    log_answer(runner, log.index, latest.as_deref(), &log.stdout);
+    let latest = latest.ok_or(CheckError::NoUsableVersion)?;
     Ok(newer(&latest, CURRENT).then_some(latest))
 }
 
@@ -2240,6 +2288,81 @@ mod tests {
     use super::*;
     use crate::words::{CS, EN};
 
+    #[cfg(unix)]
+    fn logged_answer(latest: Option<&str>, answer: &str) -> String {
+        let runner = Runner::default();
+        let call = Invocation::new("/bin/echo", &["a long answer"]);
+        let log = runner
+            .run(std::path::Path::new(&call.program), &call.args)
+            .unwrap();
+        log_answer(&runner, log.index, latest, answer);
+        let logs = runner.logs();
+        assert_eq!(logs.len(), 1);
+        assert_eq!(logs[0].exit, Some(0));
+        logs[0].stdout.clone()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_log_of_the_update_check_holds_the_version_and_not_the_release_document() {
+        let release = format!(
+            r#"{{"tag_name":"v0.10.4","assets":[{}]}}"#,
+            vec![r#"{"name":"a-very-long-file-name.zip"}"#; 200].join(",")
+        );
+        let version = latest_version(&release);
+        assert_eq!(version.as_deref(), Some("0.10.4"));
+        assert_eq!(
+            logged_answer(version.as_deref(), &release),
+            "latest release: 0.10.4"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_check_logs_the_start_of_its_answer_cut() {
+        let runner = Runner::default();
+        let release = format!(
+            r#"{{"tag_name":"v999.0.0","assets":[{}]}}"#,
+            vec![r#"{"name":"a-very-long-file-name.zip"}"#; 200].join(",")
+        );
+        let script = format!("printf '%s' '{release}'; exit 18");
+        let call = Invocation::new("/bin/sh", &["-c", script.as_str()]);
+        let result = check_call(&runner, &call, CheckSource::Release);
+        assert!(matches!(result, Err(CheckError::Run(_))), "{result:?}");
+        let logs = runner.logs();
+        assert_eq!(logs.len(), 1);
+        assert_eq!(logs[0].exit, Some(18));
+        assert!(logs[0].stdout.contains("cut to"), "{:?}", logs[0].stdout);
+        assert!(logs[0].stdout.len() < 500, "{}", logs[0].stdout.len());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn two_overlapping_checks_each_replace_their_own_log_entry() {
+        let runner = Runner::default();
+        let call = Invocation::new("/bin/echo", &["same call"]);
+        let path = std::path::Path::new(&call.program);
+        // Both checks have started; the first one ends after the second one made its entry.
+        let first = runner.run(path, &call.args).unwrap().index;
+        let second = runner.run(path, &call.args).unwrap().index;
+        assert_ne!(first, second);
+        log_answer(&runner, first, Some("1"), "{}");
+        log_answer(&runner, second, Some("2"), "{}");
+        let logs = runner.logs();
+        assert_eq!(logs[first].stdout, "latest release: 1");
+        assert_eq!(logs[second].stdout, "latest release: 2");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_answer_with_no_version_is_logged_cut() {
+        let answer = "é".repeat(1000);
+        let logged = logged_answer(None, &answer);
+        assert!(logged.starts_with("éééé"));
+        assert!(logged.len() < ANSWER_KEPT + 100, "{}", logged.len());
+        assert!(logged.contains("no version found"));
+    }
+
     const SCOOP: &str = r"C:\Users\fictional\scoop\apps\open-pact-desktop\current\open-pact.exe";
 
     #[test]
@@ -2507,7 +2630,7 @@ mod tests {
     /// not the log of Scoop, and keeps the old text for any other version that Scoop installed.
     #[test]
     fn a_scoop_update_that_ends_with_the_old_version_says_the_package_is_not_published() {
-        let script = scoop_update_script(SCOOP, "0.10.4", 4242, None);
+        let script = scoop_update_script(SCOOP, "99.0.0", 4242, None);
         assert!(script.contains(&format!("$was = '{CURRENT}';")), "{script}");
         let same = script.find("$have -eq $want").unwrap();
         let was = script.find("$have -eq $was").unwrap();
@@ -2522,7 +2645,7 @@ mod tests {
             check_source(Platform::Windows, SCOOP),
             CheckSource::ScoopBucket
         );
-        let state = UpdateState::Failed("0.10.4".into(), CAUSE_NOT_PUBLISHED.into());
+        let state = UpdateState::Failed("99.0.0".into(), CAUSE_NOT_PUBLISHED.into());
         for words in [&EN, &CS] {
             assert_eq!(
                 crate::words::library_text(words, CAUSE_NOT_PUBLISHED),
@@ -2534,7 +2657,7 @@ mod tests {
         }
         assert_ne!(EN.update.not_published, CS.update.not_published);
         // It is a retry of a newer version: the button stays, so the owner tries again later.
-        assert_eq!(state.startable(), Some("0.10.4"));
+        assert_eq!(state.startable(), Some("99.0.0"));
     }
 
     /// A restart file holds the boot counter of Windows: the same counter is the same boot, another
@@ -4438,12 +4561,16 @@ mod tests {
         let dir = folder.path();
         let mine = dir.join(App::Client.outcome_file(ProcessId::this()));
         let call = script_call(
-            r#"printf '%s' '{"outcome":"failed","version":"0.10.3","error":"The installer stopped with code 1603."}' > "$OPEN_PACT_UPDATE_OUTCOME"; sleep 2; exit 1"#,
+            r#"printf '%s' '{"outcome":"failed","version":"0.10.3","error":"The installer stopped with code 1603."}' > "$OPEN_PACT_UPDATE_OUTCOME"; sleep 5; exit 1"#,
             &mine,
         );
         let wait = Duration::from_millis(200);
         let finished = run_waiting(&Runner::default(), &call, wait, wait).unwrap();
         let state = finished.state("0.10.3".into());
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !mine.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
         assert!(mine.exists(), "the script wrote its failure before the end");
         let tick = |state: &UpdateState| {
             state
@@ -4544,6 +4671,7 @@ mod tests {
                 exit: Some(1),
                 end: crate::End::Killed,
                 stdin: Some("input".into()),
+                index: 0,
             },
         );
         assert!(!attempt_is_live(attempt));

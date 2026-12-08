@@ -201,6 +201,8 @@ pub struct CommandLog {
     pub exit: Option<i32>,
     pub end: End,
     pub stdin: Option<String>,
+    /// The place of this call in the log of its runner.
+    pub index: usize,
 }
 
 /// How a command ended, for the Terminal.
@@ -442,12 +444,32 @@ impl Runner {
         Ok(())
     }
 
+    /// Replaces what the log keeps of the output of one call, the one whose `CommandLog::index`
+    /// is `index`, for a command whose whole output is no use to the reader. Calls with the same
+    /// program and arguments that overlap in time keep their own entries.
+    pub fn replace_stdout(&self, index: usize, stdout: String) {
+        let mut log = self.log.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = log.get_mut(index) {
+            entry.stdout = stdout;
+        }
+    }
+
     pub fn logs(&self) -> Vec<CommandLog> {
         self.log.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     pub fn run(&self, program: &Path, args: &[String]) -> Result<CommandLog, String> {
         self.stream(program, args, |_| {})
+    }
+
+    /// Like `run`, and it gives the index of the log entry of the call, also when the call fails.
+    pub fn run_logged(
+        &self,
+        program: &Path,
+        args: &[String],
+    ) -> (usize, Result<CommandLog, String>) {
+        let (index, outcome) = self.execute_indexed(program, args, None, |_| {});
+        (index, outcome.and_then(strict))
     }
 
     pub fn stream(
@@ -493,8 +515,19 @@ impl Runner {
         program: &Path,
         args: &[String],
         input: Option<String>,
-        mut line: impl FnMut(&str),
+        line: impl FnMut(&str),
     ) -> Result<CommandLog, String> {
+        self.execute_indexed(program, args, input, line).1
+    }
+
+    /// Like `execute`, and it gives the index of the log entry of the call, also when the call fails.
+    fn execute_indexed(
+        &self,
+        program: &Path,
+        args: &[String],
+        input: Option<String>,
+        mut line: impl FnMut(&str),
+    ) -> (usize, Result<CommandLog, String>) {
         let mut entry = CommandLog {
             program: program.display().to_string(),
             args: self.shown_args.clone().unwrap_or_else(|| args.to_vec()),
@@ -504,6 +537,7 @@ impl Runner {
         let index = {
             let mut log = self.log.lock().unwrap_or_else(|e| e.into_inner());
             let index = log.len();
+            entry.index = index;
             log.push(entry.clone());
             index
         };
@@ -685,6 +719,7 @@ impl Runner {
                     exit: entry.exit,
                     end: entry.end,
                     stdin: None,
+                    index: entry.index,
                 };
                 std::thread::spawn(move || {
                     let mut child = child;
@@ -732,7 +767,7 @@ impl Runner {
             entry.stderr = error.clone();
         }
         self.log.lock().unwrap_or_else(|e| e.into_inner())[index] = entry.clone();
-        result.map(|()| entry)
+        (index, result.map(|()| entry))
     }
 
     pub fn json<T: DeserializeOwned>(&self, program: &Path, args: &[String]) -> Result<T, String> {

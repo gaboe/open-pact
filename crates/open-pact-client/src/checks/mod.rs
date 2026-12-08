@@ -78,6 +78,16 @@ fn check_version(input: &CheckInput<'_>, id: &str) -> u32 {
         .unwrap_or(1)
 }
 
+/// Whether the signed rule says that the control does not apply to this system: its requirement
+/// for `os` is exactly `n/a`. The client then reports `n/a` and reads nothing.
+fn requires_only_not_applicable(control: &Control, os: Os) -> bool {
+    matches!(
+        control.required.get(&os),
+        Some(open_pact_core::Accepted::Values(values))
+            if values.0.len() == 1 && values.0.contains("n/a")
+    )
+}
+
 /// Whether the signed output of the control lists `since_install`.
 #[cfg(any(target_os = "windows", test))]
 fn declares_since_install(input: &CheckInput<'_>) -> bool {
@@ -505,8 +515,11 @@ pub(crate) fn run(
                 device_config,
                 run,
             };
-            let value =
-                std::panic::catch_unwind(|| check(&input)).unwrap_or_else(|_| "unknown".into());
+            let value = if requires_only_not_applicable(control, os) {
+                ControlValue::from("n/a")
+            } else {
+                std::panic::catch_unwind(|| check(&input)).unwrap_or_else(|_| "unknown".into())
+            };
             Some(((*id).to_string(), value))
         })
         .collect()
@@ -683,6 +696,7 @@ mod tests {
         ] {
             let mut later = manifest.body().control(id).unwrap().clone();
             later.check = format!("builtin:{id}@2");
+            later.required.remove(&Os::Macos);
             let first = manifest.body().control(id).unwrap().clone();
             // Version 2 runs the reader on the log. An `unknown` or `n/a` in place of the reader
             // cannot read the number from the fixture, and a reader that skips the parse cannot
@@ -728,6 +742,8 @@ mod tests {
         let first = manifest.body().control(id).unwrap().clone();
         let mut later = first.clone();
         later.check = format!("builtin:{id}@2");
+        // The example manifest says `n/a` for macOS, and then nothing is read. Ask for a number.
+        later.required.remove(&Os::Macos);
         let record = |days: i64| {
             let at = time::OffsetDateTime::now_utc()
                 - time::Duration::days(days)
@@ -762,6 +778,24 @@ mod tests {
         };
         assert_eq!(on_macos(&later, &text)[id], ControlValue::Integer(12));
         assert_eq!(on_macos(&later, "not json")[id], "unknown");
+        // A signed requirement of exactly `n/a` reports `n/a` and reads nothing.
+        let mut not_here = later.clone();
+        not_here.required.insert(
+            Os::Macos,
+            open_pact_core::Accepted::Values(open_pact_core::AcceptedValues(
+                ["n/a".to_string()].into(),
+            )),
+        );
+        assert_eq!(on_macos(&not_here, &text)[id], "n/a");
+        assert_eq!(on_macos(&not_here, "not json")[id], "n/a");
+        let mut also_text = not_here.clone();
+        also_text.required.insert(
+            Os::Macos,
+            open_pact_core::Accepted::Values(open_pact_core::AcceptedValues(
+                ["n/a".to_string(), "unknown".to_string()].into(),
+            )),
+        );
+        assert_eq!(on_macos(&also_text, "not json")[id], "unknown");
         // Version 1 stays not applicable on macOS, whatever the log holds.
         assert_eq!(on_macos(&first, &text)[id], "n/a");
         // Off macOS both versions run the same check.

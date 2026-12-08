@@ -269,6 +269,12 @@ pub struct Plan {
 }
 
 impl Plan {
+    /// Whether the list has work left: a step, or a SYSTEM job that only the administrator prompt
+    /// removes. Every caller that asks whether to offer the run uses this one.
+    pub fn has_work(&self) -> bool {
+        !self.steps.is_empty() || self.system_job.is_some()
+    }
+
     /// Which device IT removes at the gateway. The list before the run has it: the run deletes
     /// the enrolment, and a list made after it no longer knows the device.
     pub fn gateway_note(&self) -> Option<String> {
@@ -759,6 +765,13 @@ fn stores_of(paths: &[PathBuf]) -> Vec<KeyStore> {
         .collect()
 }
 
+/// Before the elevated step of the list runs: the job and the key are still what the list says. It
+/// changes nothing; `run` checks the same again under its own lock.
+pub(crate) fn check(home: &Home, plan: &Plan, executable: &Path) -> Result<()> {
+    let _lock = home_lock::exclusive(&home.0)?;
+    unchanged(home, plan, executable)
+}
+
 /// Before anything changes: the job and the key are still what the list says. A job or a key that
 /// the list does not name, and that is here now, is not the list the owner approved. A job that is
 /// registered differently, or a key marker that is another file or holds other content than when
@@ -826,9 +839,60 @@ fn unchanged(home: &Home, plan: &Plan, executable: &Path) -> Result<()> {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Run {
     pub done: Vec<Step>,
+    /// The steps that failed, each with what is left of it and why. The run goes on past a failed
+    /// step, so the later steps ran. An empty list means that every step finished.
+    pub failed: Vec<Failure>,
     /// Folders that another folder or a link replaced since the list was made. They stay with
     /// everything in them. They are part of what is left, not of what the owner keeps.
     pub kept: Vec<PathBuf>,
+}
+
+/// A step that stopped on an error: what is left of it, and why it stopped.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Failure {
+    pub left: Step,
+    pub error: String,
+    /// The step is the delete of a TPM key whose name is not this home's: the key belongs to
+    /// another registration and must stay.
+    #[serde(skip)]
+    pub key_of_another_home: bool,
+}
+
+impl Failure {
+    /// What the owner does next to finish what this step left.
+    pub fn next_step(&self, client: &str) -> Option<String> {
+        if self.key_of_another_home
+            && matches!(
+                self.left,
+                Step::DeleteDeviceKey {
+                    store: KeyStore::Tpm,
+                    ..
+                }
+            )
+        {
+            return Some(
+                "The TPM key named in the marker belongs to another registration and must stay. Do not delete it. Remove the marker file only after you check which key is this home's.".into(),
+            );
+        }
+        match &self.left {
+            Step::DeleteDeviceKey {
+                store: KeyStore::Tpm,
+                tpm_key,
+                ..
+            } => Some(match tpm_key {
+                Some(name) => format!(
+                    "Run `{client} delete-device-key` as the account that joined, or as administrator: `certutil -csp \"Microsoft Platform Crypto Provider\" -delkey {name}`. The marker file stays until the key is gone, because it holds the key name."
+                ),
+                None => format!(
+                    "Run `{client} delete-device-key` as the account that joined, or as administrator."
+                ),
+            }),
+            Step::DeleteDeviceKey { .. } => Some(format!("Run `{client} delete-device-key`.")),
+            _ => Some(format!(
+                "Fix the error above, then run `{client} uninstall` again."
+            )),
+        }
+    }
 }
 
 /// The folders of the list that are other folders now. The home itself must be the one of the
@@ -868,9 +932,10 @@ fn inside(relative: &str, swapped: &[String]) -> bool {
 }
 
 /// Does the steps of `plan`, in order, and gives the ones that changed something, each with what
-/// it really removed. A step whose target is gone already does nothing. A failure stops the run,
-/// and its error names what was done, down to the files of a step that it removed before it
-/// failed, and what is left. The run holds the uninstall lock, so no command that writes the job
+/// it really removed. A step whose target is gone already does nothing. A failed step does not
+/// stop the run: the later steps run, and `Run::failed` names what each failed step left. The
+/// key marker of a key that was not deleted stays, because it is the only record of the key
+/// name. The run holds the uninstall lock, so no command that writes the job
 /// or the claim files runs during it. The home is protected for the whole run, so a link at it
 /// stops the run before anything is removed; the empty home goes last, through the handle that
 /// was opened when the run began. Before the first change the run reads who the home and the
@@ -881,40 +946,29 @@ pub(crate) async fn run(home: &Home, plan: &Plan, executable: &Path) -> Result<R
     unchanged(home, plan, executable)?;
     let swapped = swapped_folders(home, plan)?;
     let mut done = Vec::new();
+    let mut failed = Vec::new();
     for step in &plan.steps {
         let (changed, stopped) = execute(home, step, executable, &swapped).await;
         done.extend(changed);
         if let Some((error, left)) = stopped {
-            let after: Vec<String> = plan
-                .steps
-                .iter()
-                .skip_while(|candidate| *candidate != step)
-                .skip(1)
-                .map(ToString::to_string)
-                .collect();
-            let mut not_done = vec![left.to_string()];
-            not_done.extend(after);
-            bail!(
-                "{error:#}\nDone: {}\nNot done: {}",
-                list_or_none(done.iter().map(ToString::to_string)),
-                not_done.join(" ")
+            let key_of_another_home = matches!(
+                &left,
+                Step::DeleteDeviceKey { store: KeyStore::Tpm, tpm_key: Some(name), .. }
+                    if !DeviceKey::tpm_key_is_of_home(&home.0, name)
             );
+            failed.push(Failure {
+                left,
+                error: format!("{error:#}"),
+                key_of_another_home,
+            });
         }
     }
     drop(protection);
     Ok(Run {
         done,
+        failed,
         kept: swapped.iter().map(|name| home.0.join(name)).collect(),
     })
-}
-
-fn list_or_none(items: impl Iterator<Item = String>) -> String {
-    let items: Vec<String> = items.collect();
-    if items.is_empty() {
-        "nothing".into()
-    } else {
-        items.join(" ")
-    }
 }
 
 /// What a step did: the part that changed something, and when it stopped on an error, that error
@@ -1292,6 +1346,19 @@ mod tests {
             folder_ids: Vec::new(),
             tpm_owner: None,
         }
+    }
+
+    /// A SYSTEM job alone is work left: the run asks for administrator rights to remove it.
+    #[test]
+    fn a_system_job_alone_is_work_left() {
+        let mut plan = Plan::default();
+        assert!(!plan.has_work());
+        plan.system_job = Some(
+            "A SYSTEM job (org.open-pact.report.0123456789abcdef) runs for this device. It stays."
+                .into(),
+        );
+        assert!(plan.steps.is_empty());
+        assert!(plan.has_work());
     }
 
     #[test]
@@ -2054,17 +2121,118 @@ mod tests {
         std::fs::create_dir(home.file("claims.jsonl")).unwrap();
         std::fs::write(home.file("claims.jsonl/inner"), "x").unwrap();
 
-        let error = format!(
-            "{:#}",
-            run(&home, &approved, &executable()).await.unwrap_err()
+        let finished = run(&home, &approved, &executable()).await.unwrap();
+
+        assert!(
+            finished
+                .done
+                .iter()
+                .any(|step| step.to_string().contains("claim.lock")),
+            "{finished:?}"
+        );
+        assert!(!home.file("claim.lock").exists());
+        let [failure] = finished.failed.as_slice() else {
+            panic!("one failed step: {finished:?}");
+        };
+        let left = failure.left.to_string();
+        assert!(
+            left.contains("claims.jsonl") && !left.contains("claim.lock"),
+            "what is left excludes what went: {left}"
+        );
+    }
+
+    /// Runs an uninstall of a home whose TPM marker names `name_of(home)`. This computer is no
+    /// Windows, so the key step fails. Gives the failure, and checks that the files still went.
+    async fn failed_key_step(name_of: impl FnOnce(&Home) -> String) -> (Failure, String) {
+        let (_dir, home) = joined_home(false);
+        let name = name_of(&home);
+        let name = name.as_str();
+        std::fs::write(home.file(KeyStore::Tpm.marker()), name).unwrap();
+        let identities = DeviceKey::marker_identities(&home.0).unwrap();
+        let mut list = plan_from(Facts {
+            home: home.0.clone(),
+            entries: list_home(&home.0).unwrap(),
+            job: None,
+            system_job: None,
+            tpm_key: Some(name.into()),
+            enrolled: None,
+            package: None,
+            job_identity: None,
+            tpm_deletable: true,
+            identities,
+            lock_file: None,
+            home_id: None,
+            folder_ids: Vec::new(),
+            tpm_owner: None,
+        });
+        list.identity = PlanIdentity::default();
+        assert!(
+            list.steps.iter().any(|step| matches!(
+                step,
+                Step::DeleteDeviceKey {
+                    store: KeyStore::Tpm,
+                    ..
+                }
+            )),
+            "{:?}",
+            list.steps
         );
 
-        let (done, not_done) = error.split_once("Not done:").expect(&error);
-        assert!(done.contains("claim.lock"), "{error}");
-        assert!(!home.file("claim.lock").exists());
+        let finished = run(&home, &list, &executable()).await.unwrap();
+
+        // The key step failed, and the files after it still went.
+        let [failure] = finished.failed.as_slice() else {
+            panic!("one failed step: {finished:?}");
+        };
+        assert!(matches!(failure.left, Step::DeleteDeviceKey { .. }));
         assert!(
-            not_done.contains("claims.jsonl") && !not_done.contains("claim.lock"),
-            "what is left excludes what went: {error}"
+            !home.file("enrolment.json").exists(),
+            "the rest of the list ran"
+        );
+        assert!(!home.file("claims.jsonl").exists());
+        // The marker is the only record of the key name, so it stays, and so does the home.
+        assert_eq!(
+            std::fs::read_to_string(home.file(KeyStore::Tpm.marker())).unwrap(),
+            name
+        );
+        (failure.clone(), name.to_string())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_key_that_cannot_be_deleted_does_not_stop_the_files_and_keeps_its_marker() {
+        let (failure, name) = failed_key_step(|home| {
+            crate::device_key::tpm_key_name(
+                std::fs::canonicalize(&home.0).unwrap().as_os_str(),
+                &uuid::Uuid::from_u128(7),
+            )
+        })
+        .await;
+        assert!(!failure.key_of_another_home);
+        let next = failure.next_step("open-pact-client").unwrap();
+        assert!(
+            next.contains("delete-device-key") && next.contains(&format!("-delkey {name}")),
+            "{next}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_next_step_of_a_key_of_another_home_names_no_key_and_no_delete_command() {
+        let other = crate::device_key::tpm_key_name(
+            std::ffi::OsStr::new("/fictional/other-home"),
+            &uuid::Uuid::from_u128(9),
+        );
+        let (failure, name) = failed_key_step(|_| other).await;
+        assert!(failure.key_of_another_home);
+        let next = failure.next_step("open-pact-client").unwrap();
+        assert!(
+            next.contains("another registration")
+                && next.contains("must stay")
+                && !next.contains(&name)
+                && !next.contains("certutil")
+                && !next.contains("delete-device-key"),
+            "{next}"
         );
     }
 
@@ -2313,5 +2481,19 @@ mod tests {
         drop(_jobs);
         let _jobs = schedule::FakeJobs::always(schedule::fake_no_job());
         unchanged(&home, &plan, &executable()).unwrap();
+    }
+
+    #[test]
+    fn a_user_job_the_list_did_not_name_is_refused_before_the_prompt() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home(dir.path().join("client"));
+        std::fs::create_dir_all(&home.0).unwrap();
+        let plan = Plan::default();
+        let _jobs = schedule::FakeJobs::always(schedule::fake_user_job(Some("registration-a")));
+        let error = check(&home, &plan, &executable()).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("is not in the list you approved"),
+            "{error:#}"
+        );
     }
 }

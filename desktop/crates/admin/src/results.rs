@@ -2,6 +2,7 @@
 //! the detail panel of one result. It only runs `claims list` and `claims show` through kubectl.
 use super::*;
 use crate::look::th;
+use open_pact_core::Os;
 use runner::results::{
     self, Claim, ClaimControl, ClaimDetail, ClaimList, ControlStatus, Filters, OLD_GATEWAY, Period,
     ResultFilter,
@@ -620,12 +621,12 @@ fn detail_body(detail: &ClaimDetail) -> Div {
         body = body.child(note("This result lists no checks."));
     }
     for control in detail.ordered() {
-        body = body.child(control_block(control));
+        body = body.child(control_block(control, detail.os));
     }
     body
 }
 
-fn control_block(control: &ClaimControl) -> Div {
+fn control_block(control: &ClaimControl, os: Option<Os>) -> Div {
     let (words, tone) = results::status_tag(control.status);
     let mut facts = format!(
         "Value {} · Required {} · Grace {}",
@@ -658,7 +659,7 @@ fn control_block(control: &ClaimControl) -> Div {
                         .flex_1()
                         .min_w_0()
                         .font_weight(FontWeight::SEMIBOLD)
-                        .child(control.name()),
+                        .child(control.name(os)),
                 )
                 .child(pill(words, tone)),
         )

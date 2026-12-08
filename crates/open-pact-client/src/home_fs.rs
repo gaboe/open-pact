@@ -306,6 +306,15 @@ pub(crate) fn read(path: &Path) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
+/// Reads at most `limit` bytes of a file of the home. A file that a user can write and a process with
+/// more rights reads must not be read whole.
+pub(crate) fn read_limited(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    open_read(path)?.take(limit).read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
 /// One name in a folder, and whether it is a folder. A link is no folder.
 #[derive(Debug)]
 pub(crate) struct Entry {

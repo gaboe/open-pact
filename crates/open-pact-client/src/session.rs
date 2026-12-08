@@ -89,6 +89,11 @@ impl Session {
         self
     }
 
+    /// The installed `open-pact-client` that this session runs, by its full path.
+    pub fn cli(&self) -> &Path {
+        &self.cli
+    }
+
     /// Where this session keeps its files.
     pub fn home(&self) -> &Path {
         &self.home.0
@@ -219,7 +224,7 @@ impl Session {
             .await
         }));
         let run = Self::until(cancel, flow).await?;
-        run.finished.map_err(|text| anyhow!(text))
+        run.finished
     }
 
     /// Sends the claim for the signed manifest and gives what the gateway answered.
@@ -239,6 +244,15 @@ impl Session {
         })
         .await?;
         run.report.map_err(|text| anyhow!(text))
+    }
+
+    /// Check now on a device whose SYSTEM job measures and sends: asks the job to run and waits up to
+    /// `wait` for it to record a newer last check. It runs no check here and sends no claim.
+    pub async fn check_on_system_job(
+        &self,
+        wait: std::time::Duration,
+    ) -> Result<crate::SystemCheck> {
+        crate::system_check::run(&self.home, wait).await
     }
 
     /// The changes of the manifest the gateway enforces against the one this device signed. Makes
@@ -342,7 +356,13 @@ impl Session {
             if on {
                 crate::schedule::turn_on(&self.home, None, false, &self.cli, None).await
             } else {
-                crate::schedule::turn_off(&self.home, false, &self.cli).await
+                crate::schedule::turn_off(
+                    &self.home,
+                    false,
+                    &self.cli,
+                    crate::schedule::OffScope::AnyJob,
+                )
+                .await
             }
         })
         .await
@@ -351,6 +371,12 @@ impl Session {
     /// What `uninstall` would do on this computer: the list the owner approves. Changes nothing.
     pub fn uninstall_plan(&self) -> Result<crate::UninstallPlan> {
         crate::uninstall::plan(&self.home, &self.cli)
+    }
+
+    /// Before the elevated step of an approved list: checks that the job and the key are still the
+    /// ones the list names. A job that the list does not name is refused here. Changes nothing.
+    pub fn check_uninstall_plan(&self, plan: &crate::UninstallPlan) -> Result<()> {
+        crate::uninstall::check(&self.home, plan, &self.cli)
     }
 
     /// Does the steps of `plan` and gives the ones that finished. Call it only after the owner

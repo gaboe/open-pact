@@ -128,6 +128,16 @@ pub const WORDS: Words = Words {
                 "Přesun úlohy na pozadí",
             ),
             ("Remove open-pact", "Odebrání open-pact"),
+            ("Company rules", "Pravidla firmy"),
+            (
+                "Install for the whole computer",
+                "Instalace pro celý počítač",
+            ),
+            ("Sent data", "Odeslaná data"),
+            (
+                "Receive links of a second start",
+                "Příjem odkazů z druhého spuštění",
+            ),
             ("Remove another copy", "Odebrání jiné kopie"),
             (
                 "Replace the installed command line tool",
@@ -378,9 +388,20 @@ pub const WORDS: Words = Words {
         },
         check_failed: "Kontrola neskončila.",
         check_failed_busy: "Kontrola neskončila. Jiná úloha aplikace ještě běží.",
+        system_job_works: |at: &str| {
+            format!("Úloha na pozadí běží jako systém. Poslední kontrola: {at}.")
+        },
+        system_job_late: "Úloha na pozadí zatím kontrolu nedokončila. Za chvíli obnovte stav.",
         refresh_status: "Obnovit stav",
         show_every_check: "Zobrazit všechny výsledky",
         hide_every_check: "Skrýt všechny výsledky",
+        other_systems_rules: |count: i64| {
+            format!(
+                "+ {count} {} pro jiné systémy",
+                plural(count, "pravidlo", "pravidla", "pravidel")
+            )
+        },
+        hide_other_systems: "Skrýt pravidla pro jiné systémy",
         send_results_automatically: "Automatické kontroly",
         last_result: "Poslední výsledek",
         last_scheduled_result: "Poslední automatický výsledek",
@@ -534,6 +555,9 @@ pub const WORDS: Words = Words {
         fix_below: "Opravte položky níže a potom stiskněte Zkontrolovat teď.",
         fix_below_one: "Opravte položku níže a potom stiskněte Zkontrolovat teď.",
         fix_below_unfixed: "Opravte položky bez označení Opraveno a pak stiskněte Zkontrolovat teď.",
+        fix_below_system: "Opravte položky níže.",
+        fix_below_one_system: "Opravte položku níže.",
+        fix_below_unfixed_system: "Opravte položky bez označení Opraveno.",
         connect_vpn: "Připojte se k firemní VPN, aby se další kontrola dostala k firmě.",
         tell_it_now: "Ihned informujte IT",
         keep_checkpoint: "Něco na tomto počítači neodpovídá záznamům firmy. Nic nemažte ani nepřeinstalovávejte. Ihned informujte IT.",
@@ -542,6 +566,10 @@ pub const WORDS: Words = Words {
         access_ends: |left: &str, when: &str| {
             format!("Opravte do {when} ({left}), jinak přestane fungovat VPN")
         },
+        would_also_block: |left: &str, when: &str| {
+            format!("Také by zablokovalo VPN: {when} ({left})")
+        },
+        also_blocks_since: |when: &str| format!("Také by blokoval VPN od {when}"),
         access_ended: |when: &str| format!("Přístup k VPN skončil {when}"),
         refused_by_gateway: |when: &str| format!("Firma to odmítla {when}"),
         now_on_device: |value: &str, checked: &str| {
@@ -750,6 +778,7 @@ pub const WORDS: Words = Words {
             ("Malware scan age", "Poslední úplná kontrola na viry"),
             ("Active threats", "Aktivní hrozby"),
             ("Pre-boot login", "Heslo při spuštění"),
+            ("BitLocker startup PIN", "PIN BitLockeru při spuštění"),
             ("Password policy", "Minimální délka hesla"),
             ("Password set", "Heslo"),
             ("Automatic login", "Automatické přihlášení"),
@@ -917,6 +946,7 @@ pub const WORDS: Words = Words {
         join_title: "Registrace u firmy",
         invitation_label: "Pozvánka",
         invitation_disclosure: "Mám řádek s pozvánkou",
+        invitation_source: "Pozvánku vám pošle IT firmy, pro kterou pracujete. Je to odkaz open-pact://join… nebo text začínající opi1:.",
         continue_button: "Pokračovat",
         and_more: |count: usize| format!("a dalších {count}"),
         show_all: "Zobrazit vše",
@@ -1013,6 +1043,8 @@ pub const WORDS: Words = Words {
             )
         },
         needs_admin: "potřebuje práva správce; nic nebylo odesláno",
+        removing_program: "Odinstalovávám program…",
+        program_left: "Odebrat program (MSI)",
         restarted: "spustila se kopie aplikace se správcovskými právy",
         denied: |reasons: &str| format!("zamítnuto: {reasons}"),
         check_failed: |why: &str| format!("kontrola selhala: {why}"),
@@ -1027,6 +1059,16 @@ pub const WORDS: Words = Words {
         failed: |why: &str| format!("selhalo: {why}"),
         manifest_changed: "firma změnila pravidla; nic jste neodsouhlasili",
         waits_for_approval: |steps: usize| format!("kroků čekajících na schválení: {steps}"),
+        joined: |approval| {
+            use open_pact_core::DeviceStatus;
+            match approval {
+                Some(DeviceStatus::Approved) => "zaregistrováno, schváleno",
+                Some(DeviceStatus::Pending) => "zaregistrováno, čeká na schválení",
+                Some(DeviceStatus::Revoked) => "zaregistrováno, zrušeno",
+                None => "zaregistrováno",
+            }
+            .into()
+        },
         unknown: |why: &str| format!("neznámé: {why}"),
     },
     schedule: ScheduleWords {
@@ -1551,8 +1593,8 @@ const LIBRARY: &[(&str, &str)] = &[
         "Nastavte heslo, které odemyká šifrovaný disk (LUKS) před spuštěním systému.",
     ),
     (
-        "Require a BitLocker startup PIN.",
-        "Požádejte IT o zapnutí PINu BitLockeru při spuštění.",
+        "This is not the Windows Hello PIN or the account password. It is the PIN BitLocker asks for before Windows starts. Set it as an administrator with manage-bde -protectors -add C: -TPMAndPIN.",
+        "Toto není PIN Windows Hello ani heslo k účtu. Jde o PIN, který BitLocker chce před startem Windows. Nastavíte ho jako správce příkazem manage-bde -protectors -add C: -TPMAndPIN.",
     ),
     (
         "Install security data updates in System Settings > General > Software Update > Automatic Updates.",
@@ -1728,8 +1770,6 @@ const LIBRARY: &[(&str, &str)] = &[
         "Run uninstall again for a new list.",
         "Stiskněte Vytvořit nový seznam.",
     ),
-    ("Done: {}", "Hotovo: {}"),
-    ("Not done: {}", "Nehotovo: {}"),
     (
         "read who the home folder is",
         "zjištění, komu patří složka open-pact",
@@ -2060,6 +2100,10 @@ const LIBRARY: &[(&str, &str)] = &[
     (
         "The tool is installed, but Terminal setup failed: {words}. Add {} to your PATH by hand.",
         "Nástroj je nainstalován, ale nastavení Terminálu selhalo: {}. Přidejte {} do PATH ručně.",
+    ),
+    (
+        "The invitation was refused. It has expired or it was already used. Get a new invitation from the join page and try again.",
+        "Pozvánka byla odmítnuta. Vypršela, nebo už byla použita. Získejte novou pozvánku na stránce pro připojení a zkuste to znovu.",
     ),
     // The notes of the Terminal strip that the app writes itself.
     (

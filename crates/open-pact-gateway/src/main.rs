@@ -29,10 +29,11 @@ mod testdb;
 mod testentra;
 #[cfg(test)]
 mod testwitness;
+mod tls;
 mod translog;
 mod witness;
 
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::fmt::Display;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -48,10 +49,11 @@ use axum::{
 };
 use clap::{Parser, Subcommand};
 use open_pact_core::{
-    Checkpoint, Claim, CsrHash, Decision, Endorsement, EnrolRequest, Entry, EntryKind, Evaluation,
-    FirstFailures, Frontier, Invitation, LogCheckpoint, LogHash, LogKey, LogPolicy, Manifest,
-    ManifestHistory, MerkleCache, NotCollected, Note, NoteSignature, Pseudonym, PublicKey, Reason,
-    SigningKey, WitnessKey, root, verified_trust_level, verify_claim,
+    Checkpoint, Claim, ControlStanding, CsrHash, Decision, Endorsement, EnrolRequest, Entry,
+    EntryKind, Evaluation, FirstFailures, Frontier, Invitation, LogCheckpoint, LogHash, LogKey,
+    LogPolicy, Manifest, ManifestHistory, MerkleCache, NotCollected, Note, NoteSignature,
+    Pseudonym, PublicKey, Reason, SigningKey, ValueSeen, WitnessKey, root, verified_trust_level,
+    verify_claim,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -482,6 +484,14 @@ fn denied(reasons: Vec<String>) -> Reply {
     (
         StatusCode::FORBIDDEN,
         Json(json!({"status": "denied", "reasons": reasons})),
+    )
+}
+
+/// A denial of a claim, with the failures that have a grace left: the client shows every open item.
+fn denied_with(reasons: Vec<String>, warnings: &[String]) -> Reply {
+    (
+        StatusCode::FORBIDDEN,
+        Json(json!({"status": "denied", "reasons": reasons, "warnings": warnings})),
     )
 }
 
@@ -1673,12 +1683,17 @@ async fn claim(
         app.manifest.clone()
     };
     let now = OffsetDateTime::now_utc();
-    let (first_failures, stored_not_collected) = if enrolled {
-        grace::load_with_causes(&mut tx, &claim.device, manifest_hash)
+    let (first_failures, stored_not_collected, stored_value_seen, value_starts) = if enrolled {
+        grace::load_state(&mut tx, &claim.device, manifest_hash)
             .await
             .map_err(internal)?
     } else {
-        (FirstFailures::new(), NotCollected::new())
+        (
+            FirstFailures::new(),
+            NotCollected::new(),
+            ValueSeen::new(),
+            FirstFailures::new(),
+        )
     };
 
     let Evaluation {
@@ -1686,6 +1701,7 @@ async fn claim(
         controls,
         first_failures,
         not_collected,
+        value_seen,
         grace_ends,
         omitted,
     } = evaluate_under(
@@ -1695,21 +1711,34 @@ async fn claim(
         now,
         &first_failures,
         &stored_not_collected,
+        &stored_value_seen,
+        &value_starts,
     );
     clock.mark(metrics::Stage::Evaluate);
-    let oversharing = matches!(&decision, Decision::Deny { reasons } if reasons.iter().any(Reason::breaks_disclosure_contract));
+    let oversharing = matches!(&decision, Decision::Deny { reasons, .. } if reasons.iter().any(Reason::breaks_disclosure_contract));
     let strings = |rs: &[Reason]| rs.iter().map(ToString::to_string).collect::<Vec<_>>();
     let nearest_deadline = nearest_grace_deadline(&decision, now);
     let (warnings, decision_reasons) = match &decision {
         Decision::Allow { warnings } => (strings(warnings), vec![]),
-        Decision::Deny { reasons } => (vec![], strings(reasons)),
+        // A claim that disclosed too much returns no warning: a warning can quote its data too.
+        Decision::Deny { reasons, warnings } if !oversharing => {
+            (strings(warnings), strings(reasons))
+        }
+        Decision::Deny { reasons, .. } => (vec![], strings(reasons)),
     };
+    let decided = decision_reasons.len();
     reasons.extend(decision_reasons);
     reasons.extend(foreign);
     let csr = match (&claim.csr_sha256, &csr_pem) {
         (None, None) => None,
         (Some(hash), Some(pem)) => match keys::bare_csr_der(pem) {
-            Ok(der) if CsrHash::of(&der) == *hash => Some(pem),
+            Ok(der) if CsrHash::of(&der) == *hash => match keys::verified_csr(pem) {
+                Ok(_) => Some(pem),
+                Err(e) => {
+                    reasons.push(e);
+                    None
+                }
+            },
             Ok(_) => {
                 reasons.push("csr_pem does not match the claim's csr_sha256".into());
                 None
@@ -1743,6 +1772,10 @@ async fn claim(
         }
     }
     clock.mark(metrics::Stage::Certificate);
+    // Only a claim that nothing rejected may clear a known failure: the checks before the controls,
+    // the foreign checkpoint, the certificate request and the issuing. A control that still fails
+    // leaves a pass of another control standing, so the reasons of the decision do not count.
+    let admitted = reasons.len() == decided;
     if enrolled {
         let (result, listed) = devices::claim_outcome(&warnings, &reasons, oversharing);
         // A claim that ends denied, here or at the certificate step, leaves no grace to count.
@@ -1755,13 +1788,21 @@ async fn claim(
         // refuses before it (time window, disclosure, client, manifest) writes no start, so it
         // cannot give an old wait the cause of a failing value.
         if let Some(omitted) = &omitted {
+            let cleared: BTreeSet<String> = controls
+                .iter()
+                .filter(|(_, standing)| matches!(standing, ControlStanding::Pass))
+                .map(|(id, _)| id.clone())
+                .filter(|_| admitted)
+                .collect();
             grace::save(
                 &mut tx,
                 &claim.device,
                 manifest_hash,
                 &first_failures,
                 &not_collected,
+                &value_seen,
                 &grace_ends,
+                &cleared,
             )
             .await
             .map_err(internal)?;
@@ -1837,7 +1878,7 @@ async fn claim(
     send_active(&app, &claim.device, came_back).await;
     clock.mark(metrics::Stage::Siem);
     if !reasons.is_empty() {
-        return Err(denied(reasons));
+        return Err(denied_with(reasons, &warnings));
     }
     let policy = consented.body().log.as_ref();
     let (checkpoint, served) = app.checkpoint(Mode::Claim { policy }).await?;
@@ -7311,6 +7352,7 @@ grace = "1d"
         assert_eq!(nearest_grace_deadline(&clean, now), None);
         let denied = open_pact_core::Decision::Deny {
             reasons: vec![warning(left(time::Duration::minutes(1)))],
+            warnings: vec![],
         };
         assert_eq!(nearest_grace_deadline(&denied, now), None);
     }
@@ -7364,12 +7406,14 @@ grace = "1d"
             "a warning with a day of grace left still gets the interval: {left}"
         );
 
-        sqlx::query(
-            "UPDATE control_failures SET first_failed_at = now() - interval '23 hours 30 minutes'",
-        )
-        .execute(&db)
-        .await
-        .unwrap();
+        for table in ["control_failures", "known_failures"] {
+            sqlx::query(&format!(
+                "UPDATE {table} SET first_failed_at = now() - interval '23 hours 30 minutes'"
+            ))
+            .execute(&db)
+            .await
+            .unwrap();
+        }
         let (status, body) = send_with_csr(&app, &owned, &[("firewall", "off")]).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         let left = certificate_end(&body) - OffsetDateTime::now_utc();
@@ -7384,6 +7428,32 @@ grace = "1d"
                 .await
                 .unwrap();
         assert_eq!(stored, Some(certificate_end(&body)));
+    }
+
+    /// A denied claim lists the failures that still have a grace beside the one that denied it, so
+    /// the device shows every open item at once.
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL"]
+    async fn a_denied_claim_also_lists_the_failures_with_a_grace() {
+        let (app, db) = test_app_with(DEMO, 10, 100).await;
+        let owned = device_on(&db, DEMO).await;
+        let (status, body) = send_with_csr(
+            &app,
+            &owned,
+            &[("disk_encryption", "none"), ("firewall", "off")],
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert_eq!(body["status"], "denied", "{body}");
+        assert_eq!(
+            body["reasons"],
+            json!(["disk_encryption = none, full required"])
+        );
+        let warnings = body["warnings"].to_string();
+        assert!(
+            warnings.contains("firewall = off") && warnings.contains("access ends in"),
+            "{body}"
+        );
     }
 
     /// IT shortens the send interval and the gateway enforces the new text. A device that has not
@@ -7606,6 +7676,478 @@ grace = "1d"
             );
             assert_eq!(stored.as_deref(), Some("value"), "{cause:?}");
         }
+    }
+
+    /// A device that joined under a new manifest keeps the known failure of its older registration
+    /// (the grace of 1d that ended stays ended), and a passing control clears the failure under every
+    /// registration: a third registration does not bring it back, and an unknown after the pass gets
+    /// the grace of an unknown.
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL"]
+    async fn a_known_failure_follows_the_device_across_registrations_until_a_pass() {
+        let (a, b) = (manifest_a(), manifest_a_with_retention("3mo"));
+        let (app, db) = test_app_with(DEMO, 10, 100).await;
+        let owned = device_on(&db, &a).await;
+        known_failure(&db, &owned, &a, "30 hours", true).await;
+        another_enrolment(&db, &owned, &hash_of(&a), &b, 2).await;
+        another_enrolment(&db, &owned, &hash_of(&a), DEMO, 1).await;
+
+        // Under the registration in use, an unknown inherits the ended grace of the older one.
+        let mut claim = claim_under(&app, &owned.device, DEMO).await;
+        claim.results.insert("firewall".into(), "unknown".into());
+        let (status, body) = send_claim(&app, &owned.device, &claim, None).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+
+        // A pass clears the failure under all registrations.
+        let mut claim = claim_under(&app, &owned.device, DEMO).await;
+        claim.results.insert("firewall".into(), "on".into());
+        let (status, body) = send_claim(&app, &owned.device, &claim, None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            known_rows(&db, &owned, "firewall").await,
+            0,
+            "the pass clears the known failure of the device"
+        );
+
+        let mut claim = claim_under(&app, &owned.device, DEMO).await;
+        claim.results.insert("firewall".into(), "unknown".into());
+        let (status, body) = send_claim(&app, &owned.device, &claim, None).await;
+        assert_eq!(status, StatusCode::OK, "an unknown after a pass: {body}");
+    }
+
+    /// R3-1: a claim that is denied for its registration saves nothing that deletes rows. A result of
+    /// a registration not in use, with a passing value, must not clear the known failure of the
+    /// registration in use.
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL"]
+    async fn a_claim_denied_for_its_registration_does_not_clear_a_known_failure() {
+        let a = manifest_a();
+        let (app, db) = test_app_with(DEMO, 10, 100).await;
+        let owned = device_on(&db, &a).await;
+        another_enrolment(&db, &owned, &hash_of(&a), DEMO, 1).await;
+        known_failure(&db, &owned, DEMO, "30 hours", true).await;
+
+        let claim = claim_under(&app, &owned.device, &a).await;
+        let (status, body) = send_claim(&app, &owned.device, &claim, Some(&a)).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert!(
+            body["reasons"].to_string().contains("enrolment in use"),
+            "{body}"
+        );
+        assert_eq!(known_rows(&db, &owned, "firewall").await, 1, "{body}");
+
+        let mut claim = claim_under(&app, &owned.device, DEMO).await;
+        claim.results.insert("firewall".into(), "unknown".into());
+        let (status, body) = send_claim(&app, &owned.device, &claim, None).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert!(
+            body["reasons"].to_string().contains("grace 1d ended"),
+            "{body}"
+        );
+    }
+
+    /// R3-2: a control the manifest does not require on the claim's OS was not evaluated. It is not a
+    /// pass, so the known failure stored under another manifest stays.
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL"]
+    async fn a_control_without_a_requirement_on_the_os_does_not_clear_a_known_failure() {
+        let required = r#"required = { macos = "on", windows = "on", linux = "on" }"#;
+        let (head, tail) = DEMO.split_once(required).unwrap();
+        let b = format!(
+            "{head}{}{tail}",
+            r#"required = { macos = "on", windows = "on" }"#
+        );
+        let (app, db) = test_app_with(&b, 10, 100).await;
+        let owned = device_on(&db, DEMO).await;
+        another_enrolment(&db, &owned, &hash_of(DEMO), &b, 1).await;
+        known_failure(&db, &owned, DEMO, "30 hours", true).await;
+
+        let mut claim = claim_under(&app, &owned.device, &b).await;
+        claim.results.insert("firewall".into(), "unknown".into());
+        let (status, body) = send_claim(&app, &owned.device, &claim, None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(known_rows(&db, &owned, "firewall").await, 1, "{body}");
+    }
+
+    /// DEMO without the firewall control: the registration of a manifest that does not collect it.
+    fn demo_without_firewall() -> String {
+        let block = "[[control]]\nid = \"firewall\"\nsource = \"company_policy\"\ncheck = \"builtin:firewall@1\"\noutput = [\"on\", \"off\", \"unknown\"]\nrequired = { macos = \"on\", windows = \"on\", linux = \"on\" }\ngrace = \"1d\"\n";
+        assert!(DEMO.contains(block));
+        DEMO.replace(block, "")
+    }
+
+    /// R4-1: a registration that waits for the owner's acceptance holds a `not_collected` row. Accepting
+    /// the manifest deletes the registrations that go, and the known failure of the device, which
+    /// belongs to no registration, stays: the first unknown after the acceptance reads it.
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL"]
+    async fn accepting_a_manifest_keeps_the_known_failure_of_the_device() {
+        let (a, b) = (demo_without_firewall(), manifest_a());
+        let (app, db) = test_app_with(DEMO, 10, 100).await;
+        let owned = device_on(&db, &a).await;
+        another_enrolment(&db, &owned, &hash_of(&a), &b, 1).await;
+
+        let claim = claim_under(&app, &owned.device, &a).await;
+        let (status, body) = send_claim(&app, &owned.device, &claim, Some(&a)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let waiting: Vec<(String, Option<String>)> = sqlx::query_as(
+            "SELECT manifest_hash, cause FROM control_failures WHERE pseudonym = $1 AND control = 'firewall'",
+        )
+        .bind(owned.pseudonym.as_str())
+        .fetch_all(&db)
+        .await
+        .unwrap();
+        assert_eq!(waiting, [(hash_of(&a), Some("not_collected".to_string()))]);
+        known_failure(&db, &owned, &b, "30 hours", true).await;
+
+        let (status, body) = post_accept(&app, &accept_request(&app, &owned, &a).await).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let known: Vec<bool> = sqlx::query_scalar(
+            "SELECT first_failed_at < now() - interval '29 hours' FROM known_failures WHERE pseudonym = $1 AND control = 'firewall'",
+        )
+        .bind(owned.pseudonym.as_str())
+        .fetch_all(&db)
+        .await
+        .unwrap();
+        assert_eq!(
+            known,
+            [true],
+            "the acceptance leaves the known failure, with its start"
+        );
+
+        let mut claim = claim_under(&app, &owned.device, DEMO).await;
+        claim.results.insert("firewall".into(), "unknown".into());
+        let (status, body) = send_claim(&app, &owned.device, &claim, None).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert!(
+            body["reasons"].to_string().contains("grace 1d ended"),
+            "{body}"
+        );
+    }
+
+    /// R4-2: a claim of the right registration that the gateway rejects at the certificate request
+    /// clears nothing, though its controls pass.
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL"]
+    async fn a_claim_rejected_at_its_certificate_request_does_not_clear_a_known_failure() {
+        let a = demo_without_firewall();
+        let (app, db) = test_app_with(DEMO, 10, 100).await;
+        let owned = device_on(&db, &a).await;
+        another_enrolment(&db, &owned, &hash_of(&a), DEMO, 1).await;
+        known_failure(&db, &owned, &a, "30 hours", true).await;
+
+        let mut claim = claim_under(&app, &owned.device, DEMO).await;
+        claim.results.insert("firewall".into(), "on".into());
+        claim.csr_sha256 = Some(CsrHash::of(&bare_csr().1));
+        let (status, body) = send_claim(&app, &owned.device, &claim, None).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert!(
+            body["reasons"]
+                .to_string()
+                .contains("the claim signs csr_sha256 but the request has no csr_pem"),
+            "{body}"
+        );
+        assert_eq!(known_rows(&db, &owned, "firewall").await, 1, "{body}");
+
+        let mut claim = claim_under(&app, &owned.device, DEMO).await;
+        claim.results.insert("firewall".into(), "unknown".into());
+        let (status, body) = send_claim(&app, &owned.device, &claim, None).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert!(
+            body["reasons"].to_string().contains("grace 1d ended"),
+            "{body}"
+        );
+    }
+
+    /// R6-1: a registration that waits for the owner's acceptance holds a `not_collected` row for a
+    /// control. When the device also has a known failure of that control, the known failure decides:
+    /// the first unknown reads its start, not a new wait.
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL"]
+    async fn a_known_failure_beats_a_wait_for_the_same_control() {
+        let (app, db) = test_app_with(DEMO, 10, 100).await;
+        let owned = device_on(&db, DEMO).await;
+        sqlx::query(
+            "INSERT INTO control_failures (pseudonym, manifest_hash, control, first_failed_at, grace_ends_at, cause) \
+             VALUES ($1, $2, 'firewall', now() - interval '2 hours', NULL, 'not_collected')",
+        )
+        .bind(owned.pseudonym.as_str())
+        .bind(hash_of(DEMO))
+        .execute(&db)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO known_failures (pseudonym, control, first_failed_at) VALUES ($1, 'firewall', now() - interval '30 hours')",
+        )
+        .bind(owned.pseudonym.as_str())
+        .execute(&db)
+        .await
+        .unwrap();
+
+        let mut claim = claim_under(&app, &owned.device, DEMO).await;
+        claim.results.insert("firewall".into(), "unknown".into());
+        let (status, body) = send_claim(&app, &owned.device, &claim, None).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert!(
+            body["reasons"].to_string().contains("grace 1d ended"),
+            "{body}"
+        );
+    }
+
+    /// R6-2: the first known failing value of a control writes the earliest start the device already
+    /// has for it, under any registration. Deleting the other registration then leaves that start.
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL"]
+    async fn the_first_known_failure_takes_the_earliest_start_of_the_device() {
+        let (a, b) = (manifest_a(), manifest_a_with_retention("3mo"));
+        let (app, db) = test_app_with(DEMO, 10, 100).await;
+        let owned = device_on(&db, &a).await;
+        another_enrolment(&db, &owned, &hash_of(&a), &b, 1).await;
+        known_failure(&db, &owned, &a, "10 hours", false).await;
+        known_failure(&db, &owned, &b, "30 hours", false).await;
+
+        let (pem, der) = bare_csr();
+        let mut claim = claim_under(&app, &owned.device, &a).await;
+        claim.results.insert("firewall".into(), "off".into());
+        claim.csr_sha256 = Some(CsrHash::of(&der));
+        let jws = open_pact_core::sign_claim(&claim, &owned.device).unwrap();
+        let (status, body) = post_json(
+            &app,
+            "/v1/claim",
+            &json!({"jws": jws, "csr_pem": pem, "manifest_toml": a}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert!(
+            body["reasons"].to_string().contains("grace 1d ended"),
+            "{body}"
+        );
+        assert!(
+            body.get("certificate_pem").is_none_or(Value::is_null),
+            "no certificate: {body}"
+        );
+        let agree: Vec<bool> = sqlx::query_scalar(
+            "SELECT first_failed_at < now() - interval '29 hours' \
+                 AND grace_ends_at IS NULL \
+             FROM control_failures WHERE pseudonym = $1 AND manifest_hash = $2 AND control = 'firewall'",
+        )
+        .bind(owned.pseudonym.as_str())
+        .bind(hash_of(&a))
+        .fetch_all(&db)
+        .await
+        .unwrap();
+        assert_eq!(
+            agree,
+            [true],
+            "the stored start is the earliest and the grace stored as ended, with no end to come"
+        );
+        let start: Vec<bool> = sqlx::query_scalar(
+            "SELECT first_failed_at < now() - interval '29 hours' FROM known_failures WHERE pseudonym = $1 AND control = 'firewall'",
+        )
+        .bind(owned.pseudonym.as_str())
+        .fetch_all(&db)
+        .await
+        .unwrap();
+        assert_eq!(
+            start,
+            [true],
+            "the known failure starts at the earliest start"
+        );
+
+        sqlx::query("DELETE FROM devices WHERE pseudonym = $1 AND manifest_hash = $2")
+            .bind(owned.pseudonym.as_str())
+            .bind(hash_of(&b))
+            .execute(&db)
+            .await
+            .unwrap();
+        let mut claim = claim_under(&app, &owned.device, &a).await;
+        claim.results.insert("firewall".into(), "unknown".into());
+        let (status, body) = send_claim(&app, &owned.device, &claim, Some(&a)).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert!(
+            body["reasons"].to_string().contains("grace 1d ended"),
+            "{body}"
+        );
+    }
+
+    /// R8-1: a wait of the registration in use, which the active manifest no longer needs, never
+    /// hides the earlier failing value of another registration of the device.
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL"]
+    async fn a_wait_of_the_registration_in_use_does_not_hide_the_earliest_start_of_the_device() {
+        let (a, b) = (manifest_a(), manifest_a_with_retention("3mo"));
+        let (app, db) = test_app_with(DEMO, 10, 100).await;
+        let owned = device_on(&db, &a).await;
+        another_enrolment(&db, &owned, &hash_of(&a), &b, 1).await;
+        known_failure(&db, &owned, &a, "10 hours", false).await;
+        known_failure(&db, &owned, &b, "30 hours", false).await;
+        sqlx::query(
+            "UPDATE control_failures SET cause = 'not_collected' \
+             WHERE pseudonym = $1 AND manifest_hash = $2",
+        )
+        .bind(owned.pseudonym.as_str())
+        .bind(hash_of(&a))
+        .execute(&db)
+        .await
+        .unwrap();
+
+        let (pem, der) = bare_csr();
+        let mut claim = claim_under(&app, &owned.device, &a).await;
+        claim.results.insert("firewall".into(), "off".into());
+        claim.csr_sha256 = Some(CsrHash::of(&der));
+        let jws = open_pact_core::sign_claim(&claim, &owned.device).unwrap();
+        let (status, body) = post_json(
+            &app,
+            "/v1/claim",
+            &json!({"jws": jws, "csr_pem": pem, "manifest_toml": a}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert!(
+            body.get("certificate_pem").is_none_or(Value::is_null),
+            "no certificate: {body}"
+        );
+        let own: Vec<(bool, bool)> = sqlx::query_as(
+            "SELECT a.first_failed_at = b.first_failed_at, a.grace_ends_at IS NULL \
+             FROM control_failures a, control_failures b \
+             WHERE a.pseudonym = $1 AND b.pseudonym = $1 AND a.manifest_hash = $2 \
+               AND b.manifest_hash = $3 AND a.control = 'firewall' AND b.control = 'firewall'",
+        )
+        .bind(owned.pseudonym.as_str())
+        .bind(hash_of(&a))
+        .bind(hash_of(&b))
+        .fetch_all(&db)
+        .await
+        .unwrap();
+        assert_eq!(
+            own,
+            [(true, true)],
+            "the registration in use takes the start of the other one"
+        );
+        let known: Vec<bool> = sqlx::query_scalar(
+            "SELECT k.first_failed_at = b.first_failed_at \
+             FROM known_failures k, control_failures b \
+             WHERE k.pseudonym = $1 AND b.pseudonym = $1 AND b.manifest_hash = $2 \
+               AND k.control = 'firewall' AND b.control = 'firewall'",
+        )
+        .bind(owned.pseudonym.as_str())
+        .bind(hash_of(&b))
+        .fetch_all(&db)
+        .await
+        .unwrap();
+        assert_eq!(
+            known,
+            [true],
+            "the known failure starts at the earliest start"
+        );
+    }
+
+    /// A claim with a bad request signature and the same claim with a good one, both blocked by a
+    /// control without grace (`disk_encryption`), while `firewall` passes.
+    async fn blocked_claim_with_csr(
+        app: &Router,
+        owned: &Owned,
+        csr_pem: &str,
+        csr_der: &[u8],
+    ) -> (StatusCode, Value) {
+        let mut claim = claim_under(app, &owned.device, DEMO).await;
+        claim.results.insert("firewall".into(), "on".into());
+        claim
+            .results
+            .insert("disk_encryption".into(), "none".into());
+        claim.csr_sha256 = Some(CsrHash::of(csr_der));
+        let jws = open_pact_core::sign_claim(&claim, &owned.device).unwrap();
+        post_json(app, "/v1/claim", &json!({"jws": jws, "csr_pem": csr_pem})).await
+    }
+
+    /// R6-3: a request whose signature is bad clears nothing, though another control blocks the
+    /// certificate and the request is never handed to the CA. A good request still clears the passing
+    /// control when another control fails.
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL"]
+    async fn a_bad_request_signature_clears_nothing_and_a_good_one_clears_the_passing_control() {
+        let (app, db) = test_app_with(DEMO, 10, 100).await;
+        let owned = device_on(&db, DEMO).await;
+        known_failure(&db, &owned, DEMO, "30 hours", true).await;
+
+        let (pem, _) = bare_csr();
+        let mut lines: Vec<String> = pem.lines().map(str::to_string).collect();
+        let last_body = lines.len() - 2;
+        let flipped = if lines[last_body].starts_with('A') {
+            "B"
+        } else {
+            "A"
+        };
+        lines[last_body].replace_range(0..1, flipped);
+        let tampered = lines.join("\n") + "\n";
+        let der = keys::bare_csr_der(&tampered).expect("a bare request with a bad signature");
+        let (status, body) = blocked_claim_with_csr(&app, &owned, &tampered, &der).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert_eq!(known_rows(&db, &owned, "firewall").await, 1, "{body}");
+
+        let (pem, der) = bare_csr();
+        let (status, body) = blocked_claim_with_csr(&app, &owned, &pem, &der).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert_eq!(known_rows(&db, &owned, "firewall").await, 0, "{body}");
+    }
+
+    /// R3-4: a row of the registration in use that never saw a value does not hide the known failure
+    /// of another registration of the device.
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL"]
+    async fn an_own_row_without_a_known_value_does_not_hide_a_known_failure() {
+        let (a, b) = (manifest_a(), manifest_a_with_retention("3mo"));
+        let (app, db) = test_app_with(&a, 10, 100).await;
+        let owned = device_on(&db, &a).await;
+        another_enrolment(&db, &owned, &hash_of(&a), &b, 1).await;
+        known_failure(&db, &owned, &a, "31 hours", false).await;
+        known_failure(&db, &owned, &b, "30 hours", true).await;
+
+        let mut claim = claim_under(&app, &owned.device, &a).await;
+        claim.results.insert("firewall".into(), "unknown".into());
+        let (status, body) = send_claim(&app, &owned.device, &claim, None).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert!(
+            body["reasons"].to_string().contains("grace 1d ended"),
+            "{body}"
+        );
+    }
+
+    /// A stored failure of the firewall under the registration with hash of `toml`, begun `ago` ago.
+    async fn known_failure(db: &PgPool, owned: &Owned, toml: &str, ago: &str, seen: bool) {
+        sqlx::query(
+            "INSERT INTO control_failures (pseudonym, manifest_hash, control, first_failed_at, grace_ends_at, cause) \
+             VALUES ($1, $2, 'firewall', now() - $3::interval, NULL, 'value')",
+        )
+        .bind(owned.pseudonym.as_str())
+        .bind(hash_of(toml))
+        .bind(ago)
+        .execute(db)
+        .await
+        .unwrap();
+        if seen {
+            sqlx::query(
+                "INSERT INTO known_failures (pseudonym, control, first_failed_at) \
+                 VALUES ($1, 'firewall', now() - $2::interval) ON CONFLICT DO NOTHING",
+            )
+            .bind(owned.pseudonym.as_str())
+            .bind(ago)
+            .execute(db)
+            .await
+            .unwrap();
+        }
+    }
+
+    /// The known failure of the device for a control: one row at most, whatever the registrations.
+    async fn known_rows(db: &PgPool, owned: &Owned, control: &str) -> i64 {
+        sqlx::query_scalar(
+            "SELECT count(*) FROM known_failures WHERE pseudonym = $1 AND control = $2",
+        )
+        .bind(owned.pseudonym.as_str())
+        .bind(control)
+        .fetch_one(db)
+        .await
+        .unwrap()
     }
 
     /// A claim the gateway refuses outright writes nothing to `control_failures`: only a claim that
@@ -7921,10 +8463,14 @@ grace = "1d"
 
     /// Ends the grace of every control that failed so far.
     async fn end_graces(db: &PgPool) {
-        sqlx::query("UPDATE control_failures SET first_failed_at = now() - interval '2 days'")
+        for table in ["control_failures", "known_failures"] {
+            sqlx::query(&format!(
+                "UPDATE {table} SET first_failed_at = now() - interval '2 days'"
+            ))
             .execute(db)
             .await
             .unwrap();
+        }
     }
 
     /// F1: a device with an approved enrolment under A1 in use and one under A2, older. The gateway

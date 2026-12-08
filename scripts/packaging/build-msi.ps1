@@ -31,11 +31,16 @@ if ((($printed -split '\s+')[-1]) -ne $Version) { throw "$Exe prints '$printed',
 $upgradeCode = Get-UpgradeCode -Wxs $wxs
 $codes = Get-MsiVersionCodes -Version $Version -UpgradeCode $upgradeCode -Script $versionScript
 
-& wix build -arch x64 -d "Exe=$Exe" -d "Job=$Job" -d "App=$App" -d "Icon=$icon" -d "ProductVersion=$($codes.ProductVersion)" -d "ProductCode=$($codes.ProductCode)" -o $Out $wxs
+& wix build -arch x64 -ext WixToolset.Util.wixext/5.0.2 -d "Exe=$Exe" -d "Job=$Job" -d "App=$App" -d "Icon=$icon" -d "ProductVersion=$($codes.ProductVersion)" -d "ProductCode=$($codes.ProductCode)" -d "ReleaseOrder=$($codes.ReleaseOrder)" -o $Out $wxs
 if ($LASTEXITCODE -ne 0) { throw "wix build exits with $LASTEXITCODE." }
 
 $database = Get-MsiDatabase -Path $Out
-foreach ($table in 'CustomAction', 'Binary', 'MsiPatchCertificate', 'LockPermissions', 'MsiLockPermissionsEx') {
+# The one custom action is the unelevated launch of the app; its binary comes from the Util extension.
+$actions = Get-MsiRows -Database $database -Table 'CustomAction' -Columns 'Action'
+if ($actions.Count -ne 1 -or ([string]$actions[0][0]) -cne 'LaunchApp') { throw "$Out has $($actions.Count) CustomAction rows, expected only LaunchApp." }
+$binaries = Get-MsiRows -Database $database -Table 'Binary' -Columns 'Name'
+if ($binaries.Count -ne 1 -or ([string]$binaries[0][0]) -cne 'Wix4UtilCA_X64') { throw "$Out has $($binaries.Count) Binary rows, expected only Wix4UtilCA_X64." }
+foreach ($table in 'MsiPatchCertificate', 'LockPermissions', 'MsiLockPermissionsEx') {
     $rows = Get-MsiRows -Database $database -Table $table -Columns '*'
     if ($rows.Count -ne 0) { throw "$Out has $($rows.Count) $table rows; the machine package has none." }
 }
@@ -51,12 +56,14 @@ $shortcutName = (([string]$shortcuts[0][1]) -split '\|')[-1]
 if (([string]$shortcuts[0][0]) -cne 'ProgramMenuFolder' -or $shortcutName -cne 'open-pact' -or ([string]$shortcuts[0][2]) -cne '[#AppExe]') {
     throw "$Out has the shortcut $($shortcuts[0][1]) in $($shortcuts[0][0]) to $($shortcuts[0][2]), expected open-pact in ProgramMenuFolder to [#AppExe]."
 }
-# The open-pact:// link: three values in HKLM, written by the app file's component.
+# The open-pact:// link and the release record: values in HKLM, written by the package.
 $registry = Get-MsiRows -Database $database -Table 'Registry' -Columns 'Root,Key,Name,Value'
 $expectedRegistry = @(
     @('2', 'Software\Classes\open-pact', '', 'URL:open-pact'),
     @('2', 'Software\Classes\open-pact', 'URL Protocol', ''),
-    @('2', 'Software\Classes\open-pact\shell\open\command', '', '"[#AppExe]" "%1"')
+    @('2', 'Software\Classes\open-pact\shell\open\command', '', '"[#AppExe]" "%1"'),
+    @('2', 'SOFTWARE\open-pact\open-pact-client', 'ReleaseOrder', [string]$codes.ReleaseOrder),
+    @('2', 'SOFTWARE\open-pact\open-pact-client', 'ProductVersion', $codes.ProductVersion)
 )
 foreach ($want in $expectedRegistry) {
     $found = @($registry | Where-Object { ([string]$_[0]) -eq $want[0] -and ([string]$_[1]) -ieq $want[1] -and ([string]$_[2]) -ceq $want[2] -and ([string]$_[3]) -ceq $want[3] })

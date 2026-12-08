@@ -2,9 +2,9 @@
 //! the gateway's text, written by the `Reason` Display of the core. What a manifest requires is
 //! never read out of that text: it comes from the manifest, through the core. No UI code lives here.
 
-use crate::manifest::{builtin, value_label};
+use crate::manifest::{Builtin, builtin, value_label};
 use crate::status_text::access_deadline;
-use crate::text::{Tone, humanize};
+use crate::text::{Tone, control_label, humanize};
 use crate::words::{Words, translate};
 use open_pact_core::{Accepted, AcceptedValues, ControlValue, Manifest, Os, control_compliance};
 use std::collections::BTreeMap;
@@ -136,13 +136,6 @@ fn split_grace<'a>(
     Some((reason, None))
 }
 
-fn control_name(w: &Words, id: &str) -> String {
-    builtin(id).map_or_else(
-        || humanize(id),
-        |known| translate(w.check.names, known.name),
-    )
-}
-
 /// A control id is one word of lowercase letters, digits and underscores.
 fn is_id(text: &str) -> bool {
     !text.is_empty()
@@ -164,18 +157,27 @@ fn body_row(w: &Words, body: &str) -> Option<(String, String)> {
     {
         let (value, required) = rest.split_once(", ")?;
         let required = required.strip_suffix(" required")?;
-        return Some((control_name(w, id), measured(w, id, value, required)?));
+        return Some((
+            control_label(w, id, this_os()),
+            measured(w, id, value, required)?,
+        ));
     }
     if let Some((id, os)) = body.split_once(" missing, required on ")
         && is_id(id)
     {
-        return Some((control_name(w, id), (w.check.not_reported_on)(os)));
+        return Some((
+            control_label(w, id, this_os()),
+            (w.check.not_reported_on)(os),
+        ));
     }
     if let Some((id, _)) =
         body.split_once(" is required by a new manifest that waits for your acceptance")
         && is_id(id)
     {
-        return Some((control_name(w, id), w.check.new_rule_waits.into()));
+        return Some((
+            control_label(w, id, this_os()),
+            w.check.new_rule_waits.into(),
+        ));
     }
     None
 }
@@ -249,6 +251,15 @@ pub const fn this_os() -> Option<Os> {
     }
 }
 
+/// The name of built-in `known` on `os`. On Windows the startup check asks for the BitLocker PIN,
+/// which is neither the account password nor the Windows Hello PIN.
+pub fn name_on(known: &Builtin, os: Option<Os>) -> &'static str {
+    match (known.id, os) {
+        ("preboot_auth", Some(Os::Windows)) => "BitLocker startup PIN",
+        _ => known.name,
+    }
+}
+
 /// What the manifest requires of control `id` on `os`, and whether `value` meets it. Both come
 /// from the core: the requirement is the one the manifest declares, and the verdict is the
 /// evaluation of the core. `None` when the manifest has no requirement for the control on that OS.
@@ -271,8 +282,10 @@ pub fn judge(
 /// for `null` that no control names.
 fn readable_value(w: &Words, id: &str, value: &str) -> Option<String> {
     let label = value_label(id, value, true);
-    let named = label != humanize(value);
-    (named || !(value.contains('_') || value == "null")).then(|| translate(w.check.values, &label))
+    let words = translate(w.check.values, &label);
+    // A label that the table has a row for is a name, also when it reads as the plain value.
+    let named = label != humanize(value) || words != label;
+    (named || !(value.contains('_') || value == "null")).then_some(words)
 }
 
 /// A value a device measured, as a short phrase such as "4 characters", "On" or "Never cleared". A
@@ -660,5 +673,27 @@ mod tests {
             ),
             ReasonRow::raw("firewall = off, on required, access ends in 2h")
         );
+    }
+
+    #[test]
+    fn the_startup_check_is_named_for_bitlocker_only_on_windows() {
+        let known = builtin("preboot_auth").unwrap();
+        assert_eq!(name_on(known, Some(Os::Windows)), "BitLocker startup PIN");
+        assert_eq!(name_on(known, Some(Os::Macos)), "Pre-boot login");
+        assert_eq!(name_on(known, Some(Os::Linux)), "Pre-boot login");
+        assert_eq!(name_on(known, None), "Pre-boot login");
+        assert_eq!(
+            translate(
+                crate::words::CS.check.names,
+                name_on(known, Some(Os::Windows))
+            ),
+            "PIN BitLockeru při spuštění",
+        );
+    }
+
+    #[test]
+    fn other_checks_keep_their_name_on_windows() {
+        let known = builtin("firewall").unwrap();
+        assert_eq!(name_on(known, Some(Os::Windows)), known.name);
     }
 }

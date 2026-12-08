@@ -345,9 +345,20 @@ pub const WORDS: Words = Words {
         },
         check_failed: "The check did not finish.",
         check_failed_busy: "The check did not finish. Another task of the app is still running.",
+        system_job_works: |at: &str| {
+            format!("The background job runs as the system. Last check: {at}.")
+        },
+        system_job_late: "The background job has not finished its check yet. Refresh the status in a moment.",
         refresh_status: "Refresh status",
         show_every_check: "Show all results",
         hide_every_check: "Hide all results",
+        other_systems_rules: |count: i64| {
+            format!(
+                "+ {count} {} for other systems",
+                if count == 1 { "rule" } else { "rules" }
+            )
+        },
+        hide_other_systems: "Hide rules for other systems",
         send_results_automatically: "Automatic checks",
         last_result: "Last result",
         last_scheduled_result: "Last automatic result",
@@ -494,6 +505,9 @@ pub const WORDS: Words = Words {
         fix_below: "Fix the items below, then press Check now.",
         fix_below_one: "Fix the item below, then press Check now.",
         fix_below_unfixed: "Fix the items not marked Fixed, then press Check now.",
+        fix_below_system: "Fix the items below.",
+        fix_below_one_system: "Fix the item below.",
+        fix_below_unfixed_system: "Fix the items not marked Fixed.",
         connect_vpn: "Connect to the company VPN, so that the next check reaches your company.",
         tell_it_now: "Tell IT now",
         keep_checkpoint: "Something on this computer does not match your company's records. Do not delete or reinstall anything. Tell IT now.",
@@ -502,6 +516,10 @@ pub const WORDS: Words = Words {
         access_ends: |left: &str, when: &str| {
             format!("Fix by {when} ({left}), or VPN access stops")
         },
+        would_also_block: |left: &str, when: &str| {
+            format!("Would also block VPN on {when} ({left})")
+        },
+        also_blocks_since: |when: &str| format!("Would also have blocked VPN since {when}"),
         access_ended: |when: &str| format!("VPN access stopped {when}"),
         refused_by_gateway: |when: &str| format!("Your company refused this on {when}"),
         now_on_device: |value: &str, checked: &str| {
@@ -745,6 +763,7 @@ pub const WORDS: Words = Words {
         join_title: "Join your company",
         invitation_label: "Invitation",
         invitation_disclosure: "I have an invitation line",
+        invitation_source: "The IT team of the company you work for sends you the invitation. It is an open-pact://join… link or text that starts with opi1:.",
         continue_button: "Continue",
         and_more: |count: usize| format!("and {count} more"),
         show_all: "Show all",
@@ -832,6 +851,8 @@ pub const WORDS: Words = Words {
             )
         },
         needs_admin: "needs administrator rights; nothing was sent",
+        removing_program: "Removing the program…",
+        program_left: "Remove the program (MSI)",
         restarted: "the administrator copy of the app started",
         denied: |reasons: &str| format!("denied: {reasons}"),
         check_failed: |why: &str| format!("check failed: {why}"),
@@ -841,6 +862,16 @@ pub const WORDS: Words = Words {
         failed: |why: &str| format!("failed: {why}"),
         manifest_changed: "your company changed its rules; you agreed to nothing",
         waits_for_approval: |steps: usize| format!("{steps} steps wait for approval"),
+        joined: |approval| {
+            use open_pact_core::DeviceStatus;
+            match approval {
+                Some(DeviceStatus::Approved) => "registered, approved",
+                Some(DeviceStatus::Pending) => "registered, waiting for approval",
+                Some(DeviceStatus::Revoked) => "registered, revoked",
+                None => "registered",
+            }
+            .into()
+        },
         unknown: |why: &str| format!("unknown: {why}"),
     },
     schedule: ScheduleWords {
@@ -1464,10 +1495,6 @@ const LIBRARY: &[(&str, &str)] = &[
     (
         "Install macOS security updates and restore the XProtect scan service if it was disabled.",
         "Install macOS updates: System Settings > General > Software Update. If this stays red, tell IT.",
-    ),
-    (
-        "Require a BitLocker startup PIN.",
-        "Ask IT to turn on a BitLocker PIN at startup.",
     ),
     (
         "Increase the Security and System event log sizes in Event Viewer. Keep enough history for the required number of days.",

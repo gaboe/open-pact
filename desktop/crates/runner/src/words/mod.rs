@@ -416,9 +416,18 @@ pub struct StatusWords {
     pub check_failed: &'static str,
     /// The failure when another task of the app holds the home of the client.
     pub check_failed_busy: &'static str,
+    /// The line of a device whose SYSTEM job measures and sends: when the job last checked. The
+    /// argument is a date and time.
+    pub system_job_works: fn(&str) -> String,
+    /// Check now asked the SYSTEM job to run and the job has not recorded a check yet.
+    pub system_job_late: &'static str,
     pub refresh_status: &'static str,
     pub show_every_check: &'static str,
     pub hide_every_check: &'static str,
+    /// The row that folds the rules that only other systems ask for; the argument is their count.
+    pub other_systems_rules: fn(i64) -> String,
+    /// The row that folds those rules again, while they are open.
+    pub hide_other_systems: &'static str,
     pub send_results_automatically: &'static str,
     pub last_result: &'static str,
     pub last_scheduled_result: &'static str,
@@ -571,12 +580,22 @@ pub struct IssueWords {
     pub fix_below: &'static str,
     pub fix_below_one: &'static str,
     pub fix_below_unfixed: &'static str,
+    /// The three lines above for a device whose job runs as SYSTEM: the job checks and sends by
+    /// itself, so they do not send the person to Check now.
+    pub fix_below_system: &'static str,
+    pub fix_below_one_system: &'static str,
+    pub fix_below_unfixed_system: &'static str,
     pub connect_vpn: &'static str,
     pub tell_it_now: &'static str,
     pub keep_checkpoint: &'static str,
     pub not_checked_yet: &'static str,
     pub press_check_now: &'static str,
     pub access_ends: fn(&str, &str) -> String,
+    /// The same item under a denial: access has stopped already, so this one is a second reason
+    /// that would block on its own when its grace ends.
+    pub would_also_block: fn(&str, &str) -> String,
+    /// The same item under a denial after its grace ended: still a second reason, never the end of access.
+    pub also_blocks_since: fn(&str) -> String,
     pub access_ended: fn(&str) -> String,
     pub refused_by_gateway: fn(&str) -> String,
     /// The rows of an item that shows the device apart from the company verdict.
@@ -723,6 +742,7 @@ pub struct ScreenWords {
     pub join_title: &'static str,
     pub invitation_label: &'static str,
     pub invitation_disclosure: &'static str,
+    pub invitation_source: &'static str,
     pub continue_button: &'static str,
     pub and_more: fn(usize) -> String,
     pub show_all: &'static str,
@@ -776,6 +796,10 @@ pub struct EngineWords {
     /// The arguments are the company and whether its key matches the invitation.
     pub preview: fn(&str, bool) -> String,
     pub needs_admin: &'static str,
+    /// The MSI program is removed by the elevated script; the app quits after it starts.
+    pub removing_program: &'static str,
+    /// A line of the result: the MSI program stays, and the next step removes it.
+    pub program_left: &'static str,
     pub restarted: &'static str,
     pub denied: fn(&str) -> String,
     /// The argument is the error of a check that ran after a write.
@@ -786,6 +810,8 @@ pub struct EngineWords {
     pub failed: fn(&str) -> String,
     pub manifest_changed: &'static str,
     pub waits_for_approval: fn(usize) -> String,
+    /// The result of the registration, not the verdict of the rules: the approval of the device.
+    pub joined: fn(Option<open_pact_core::DeviceStatus>) -> String,
     pub unknown: fn(&str) -> String,
 }
 
@@ -1086,6 +1112,7 @@ pub(crate) mod wording_checks {
             EN.status.refresh_status,
             EN.status.show_every_check,
             EN.status.hide_every_check,
+            EN.status.hide_other_systems,
             EN.status.send_results_automatically,
             EN.status.last_result,
             EN.status.last_scheduled_result,
@@ -1163,6 +1190,9 @@ pub(crate) mod wording_checks {
             EN.issue.fix_below,
             EN.issue.fix_below_one,
             EN.issue.fix_below_unfixed,
+            EN.issue.fix_below_system,
+            EN.issue.fix_below_one_system,
+            EN.issue.fix_below_unfixed_system,
             EN.issue.connect_vpn,
             EN.issue.tell_it_now,
             EN.issue.keep_checkpoint,
@@ -1217,6 +1247,7 @@ pub(crate) mod wording_checks {
             EN.screen.join_title,
             EN.screen.invitation_label,
             EN.screen.invitation_disclosure,
+            EN.screen.invitation_source,
             EN.screen.continue_button,
             EN.screen.show_all,
             EN.screen.company_key,
@@ -1250,6 +1281,8 @@ pub(crate) mod wording_checks {
             EN.engine.not_installed,
             EN.engine.accepted,
             EN.engine.needs_admin,
+            EN.engine.removing_program,
+            EN.engine.program_left,
             EN.engine.restarted,
             EN.engine.manifest_changed,
         ];
@@ -1290,6 +1323,7 @@ pub(crate) mod wording_checks {
             (EN.status.refresh_status, CS.status.refresh_status),
             (EN.status.show_every_check, CS.status.show_every_check),
             (EN.status.hide_every_check, CS.status.hide_every_check),
+            (EN.status.hide_other_systems, CS.status.hide_other_systems),
             (
                 EN.status.send_results_automatically,
                 CS.status.send_results_automatically,
@@ -1409,6 +1443,12 @@ pub(crate) mod wording_checks {
             (EN.issue.fix_below, CS.issue.fix_below),
             (EN.issue.fix_below_one, CS.issue.fix_below_one),
             (EN.issue.fix_below_unfixed, CS.issue.fix_below_unfixed),
+            (EN.issue.fix_below_system, CS.issue.fix_below_system),
+            (EN.issue.fix_below_one_system, CS.issue.fix_below_one_system),
+            (
+                EN.issue.fix_below_unfixed_system,
+                CS.issue.fix_below_unfixed_system,
+            ),
             (EN.issue.connect_vpn, CS.issue.connect_vpn),
             (EN.issue.tell_it_now, CS.issue.tell_it_now),
             (EN.issue.keep_checkpoint, CS.issue.keep_checkpoint),
@@ -1480,6 +1520,7 @@ pub(crate) mod wording_checks {
                 EN.screen.invitation_disclosure,
                 CS.screen.invitation_disclosure,
             ),
+            (EN.screen.invitation_source, CS.screen.invitation_source),
             (EN.screen.continue_button, CS.screen.continue_button),
             (EN.screen.show_all, CS.screen.show_all),
             (EN.screen.company_key, CS.screen.company_key),
@@ -1522,6 +1563,8 @@ pub(crate) mod wording_checks {
             (EN.engine.not_installed, CS.engine.not_installed),
             (EN.engine.accepted, CS.engine.accepted),
             (EN.engine.needs_admin, CS.engine.needs_admin),
+            (EN.engine.removing_program, CS.engine.removing_program),
+            (EN.engine.program_left, CS.engine.program_left),
             (EN.engine.restarted, CS.engine.restarted),
             (EN.engine.manifest_changed, CS.engine.manifest_changed),
             (EN.sent.link, CS.sent.link),
@@ -1635,6 +1678,16 @@ pub(crate) mod wording_checks {
                 cs.status.check_failed_busy.to_owned(),
                 "StatusWords::check_failed_busy",
             ),
+            (
+                (en.status.system_job_works)("14:32"),
+                (cs.status.system_job_works)("14:32"),
+                "StatusWords::system_job_works",
+            ),
+            (
+                en.status.system_job_late.to_owned(),
+                cs.status.system_job_late.to_owned(),
+                "StatusWords::system_job_late",
+            ),
         ] {
             assert_ne!(english, czech, "{name}");
             assert!(!english.contains('{') && !czech.contains('{'), "{name}");
@@ -1678,6 +1731,16 @@ pub(crate) mod wording_checks {
             (en.issue.access_ends)("x", "y"),
             (cs.issue.access_ends)("x", "y"),
             "IssueWords::access_ends"
+        );
+        assert_ne!(
+            (en.issue.would_also_block)("x", "y"),
+            (cs.issue.would_also_block)("x", "y"),
+            "IssueWords::would_also_block"
+        );
+        assert_ne!(
+            (en.issue.also_blocks_since)("x"),
+            (cs.issue.also_blocks_since)("x"),
+            "IssueWords::also_blocks_since"
         );
         assert_ne!(
             (en.issue.access_ended)("x"),
@@ -1902,6 +1965,18 @@ pub(crate) mod wording_checks {
             (en.engine.device_key_file)("/x", None),
             (en.engine.device_key_file)("/x", Some("no_usable_tpm")),
         );
+        for state in [
+            None,
+            Some(open_pact_core::DeviceStatus::Pending),
+            Some(open_pact_core::DeviceStatus::Approved),
+            Some(open_pact_core::DeviceStatus::Revoked),
+        ] {
+            assert_ne!(
+                (en.engine.joined)(state),
+                (cs.engine.joined)(state),
+                "EngineWords::joined {state:?}"
+            );
+        }
         assert_ne!(
             (en.engine.opened)("x", 2),
             (cs.engine.opened)("x", 2),
@@ -2078,6 +2153,7 @@ mod tests {
             (CS.engine.steps_done_left)(1, 2),
             (CS.engine.failed)("fictional error"),
             (CS.engine.waits_for_approval)(2),
+            (CS.engine.joined)(Some(open_pact_core::DeviceStatus::Approved)),
             (CS.engine.unknown)("fictional reason"),
             (CS.menu.quit)("open-pact"),
             (CS.update.check_newer)("0.1.1"),
@@ -2228,6 +2304,35 @@ mod tests {
             assert!(
                 gone.is_empty(),
                 "the library no longer writes ({language}): {gone:#?}"
+            );
+        }
+    }
+
+    /// The names that the client app gives its operations, as the Terminal strip shows them.
+    fn operation_names_of(source: &str) -> Vec<String> {
+        let mut names = Vec::new();
+        for opener in ["engine.call(", "engine.log.record("] {
+            for part in source.split(opener).skip(1) {
+                let part = part.trim_start();
+                if let Some((name, _)) =
+                    part.strip_prefix('"').and_then(|rest| rest.split_once('"'))
+                {
+                    names.push(name.to_owned());
+                }
+            }
+        }
+        names
+    }
+
+    #[test]
+    fn every_operation_name_of_the_client_app_has_a_czech_name() {
+        let names = operation_names_of(include_str!("../../../client/src/main.rs"));
+        assert!(names.len() > 10, "{names:?}");
+        for name in names {
+            assert_ne!(
+                translate(CS.chrome.operations, &name),
+                name,
+                "no Czech name for the operation: {name}"
             );
         }
     }
@@ -2730,9 +2835,10 @@ mod tests {
                 with_english += 1;
             }
         }
-        // The English words rewrite 17 fix hints in plain words, and taking one out of the table fails here.
+        // The English words rewrite 16 fix hints in plain words. The Windows startup hint keeps the
+        // client's English text, so it has no English entry; taking a rewrite out of the table fails here.
         assert!(
-            with_english >= 17,
+            with_english >= 16,
             "only {with_english} fix hints keep an English text"
         );
     }

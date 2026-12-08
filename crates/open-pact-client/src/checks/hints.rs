@@ -220,7 +220,9 @@ fn fix_hint_text(check: &str, value: &str, os: Os, version: u32) -> Option<&'sta
         ("preboot_auth", Os::Linux) => {
             Some("Use a passphrase to unlock the LUKS root volume before boot.")
         }
-        ("preboot_auth", Os::Windows) => Some("Require a BitLocker startup PIN."),
+        ("preboot_auth", Os::Windows) => Some(
+            "This is not the Windows Hello PIN or the account password. It is the PIN BitLocker asks for before Windows starts. Set it as an administrator with manage-bde -protectors -add C: -TPMAndPIN.",
+        ),
         ("antimalware_signature_age_days", Os::Macos) => Some(
             "Install security data updates in System Settings > General > Software Update > Automatic Updates.",
         ),
@@ -362,6 +364,24 @@ mod tests {
     /// The hint under the version-1 rule, the one a control without `@2` runs.
     fn fix_hint(check: &str, value: &str, os: Os) -> Option<Cow<'static, str>> {
         fix_hint_for(check, value, os, None)
+    }
+
+    #[test]
+    fn the_startup_hint_names_bitlocker_only_on_windows() {
+        assert_eq!(
+            fix_hint("preboot_auth", "none", Os::Windows).as_deref(),
+            Some(
+                "This is not the Windows Hello PIN or the account password. It is the PIN BitLocker asks for before Windows starts. Set it as an administrator with manage-bde -protectors -add C: -TPMAndPIN."
+            ),
+        );
+        assert_eq!(
+            fix_hint("preboot_auth", "none", Os::Macos).as_deref(),
+            Some("Enable FileVault in System Settings > Privacy & Security > FileVault."),
+        );
+        assert_eq!(
+            fix_hint("preboot_auth", "none", Os::Linux).as_deref(),
+            Some("Use a passphrase to unlock the LUKS root volume before boot."),
+        );
     }
 
     fn minimum(min: i32) -> Accepted {

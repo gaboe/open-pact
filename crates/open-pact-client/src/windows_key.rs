@@ -23,6 +23,10 @@ use windows_sys::Win32::{
 
 const PLATFORM: &str = "Microsoft Platform Crypto Provider";
 const FLAGS: u32 = NCRYPT_MACHINE_KEY_FLAG | NCRYPT_SILENT_FLAG;
+/// The flags of `NCryptDeleteKey`. The Platform Crypto Provider answers NTE_BAD_FLAGS (0x80090009)
+/// to `NCRYPT_SILENT_FLAG` there, measured on a real TPM (see `examples/windows_tpm_attestation.rs`):
+/// flags 0 delete the key. A key that these calls make has no UI policy, so nothing shows.
+const DELETE_FLAGS: u32 = 0;
 
 struct Handle(usize);
 impl Drop for Handle {
@@ -318,12 +322,11 @@ impl WindowsKey {
         match result {
             Ok(public) => Ok(Self { key, public }),
             Err(error) => {
-                check(unsafe { NCryptDeleteKey(key.0, NCRYPT_SILENT_FLAG) })
-                    .with_context(|| {
-                        format!(
-                            "clean up failed CNG creation after {error:#}; retry with delete-device-key"
-                        )
-                    })?;
+                check(unsafe { NCryptDeleteKey(key.0, DELETE_FLAGS) }).with_context(|| {
+                    format!(
+                        "clean up failed CNG creation after {error:#}; retry with delete-device-key"
+                    )
+                })?;
                 // NCryptDeleteKey freed the handle, so the destructor must not free it again.
                 std::mem::forget(key);
                 if marker_created {
@@ -449,7 +452,8 @@ impl WindowsKey {
                 check(NTE_PERM)?;
             }
             Self::export_public(&key)?;
-            check(unsafe { NCryptDeleteKey(key.0, NCRYPT_SILENT_FLAG) })?;
+            check(unsafe { NCryptDeleteKey(key.0, DELETE_FLAGS) })
+                .with_context(|| format!("delete TPM key {id}"))?;
             std::mem::forget(key);
             remove_marker()
         })();

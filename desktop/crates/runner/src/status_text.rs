@@ -1,6 +1,7 @@
 //! Plain-words wording for the typed reports of the client library. No UI code lives here.
 
-use crate::rejection::{judge, this_os, time_left};
+use crate::manifest::builtin;
+use crate::rejection::{judge, name_on, this_os, time_left};
 pub use crate::text::control_label;
 use crate::text::{Headline, Tone, humanize, readable_local};
 use crate::words::{Words, library_text, translate};
@@ -77,15 +78,19 @@ pub fn headline_fixed(status: &Report, w: &Words, fixed: usize) -> Headline {
                 last,
                 // The line speaks of the items that still need a fix, not of the fixed ones.
                 (fixes > 0 || (!off_vpn && !waiting)).then(|| {
-                    if fixed > 0 && fixes > 0 {
-                        words.fix_below_unfixed.into()
-                    } else if fixes == 1 {
-                        words.fix_below_one.into()
-                    } else {
-                        words.fix_below.into()
-                    }
+                    // A SYSTEM job checks and sends by itself: no "then press Check now".
+                    let system = status.schedule.system_job;
+                    let line = match (fixed > 0 && fixes > 0, fixes == 1, system) {
+                        (true, _, false) => words.fix_below_unfixed,
+                        (true, _, true) => words.fix_below_unfixed_system,
+                        (false, true, false) => words.fix_below_one,
+                        (false, true, true) => words.fix_below_one_system,
+                        (false, false, false) => words.fix_below,
+                        (false, false, true) => words.fix_below_system,
+                    };
+                    line.into()
                 }),
-                waiting.then(|| words.press_check_now.into()),
+                (waiting && !status.schedule.system_job).then(|| words.press_check_now.into()),
                 off_vpn.then(|| words.connect_vpn.into()),
             ]
             .into_iter()
@@ -666,9 +671,26 @@ impl<'a> Device<'a> {
 /// The held manifest is the one the status reports as signed by this device, and the gateway
 /// enforces the same one. A manifest file that changed after the status was made is no judge.
 fn holds_signed(status: &Report, held: &Manifest) -> bool {
-    status.manifest.as_ref().is_some_and(|evidence| {
-        evidence.enforced.as_ref() == Some(&evidence.signed) && evidence.signed == *held.hash()
-    })
+    status
+        .manifest
+        .as_ref()
+        .is_some_and(|evidence| evidence.enforced.as_ref() == Some(&evidence.signed))
+        && is_signed_by(status, held)
+}
+
+/// Whether the status reports `held` as the manifest this device signed. The gateway answer is not
+/// needed: a status that could not reach the gateway still names the signed hash.
+pub fn is_signed_by(status: &Report, held: &Manifest) -> bool {
+    status
+        .manifest
+        .as_ref()
+        .is_some_and(|evidence| evidence.signed == *held.hash())
+}
+
+/// The local manifest that groups the rules of other systems in the all-results list. It is the
+/// held manifest when it is the one the owner signed, whether or not the gateway confirms it.
+pub fn grouping_manifest<'a>(status: &Report, device: &Device<'a>) -> Option<&'a Manifest> {
+    device.held.filter(|held| is_signed_by(status, held))
 }
 
 /// The item of a status whose claim log belongs to another device. The client reports it with
@@ -774,6 +796,10 @@ pub(crate) fn access_deadline(at: OffsetDateTime, span: &str) -> Option<OffsetDa
 
 /// The name of the control of a finding: the catalog name of the language, or the id made readable.
 fn finding_name(w: &Words, id: &str) -> String {
+    // A check that this computer names differently takes the name of the check table.
+    if builtin(id).is_some_and(|known| name_on(known, this_os()) != known.name) {
+        return control_label(w, id, this_os());
+    }
     w.issue
         .control_names
         .iter()
@@ -837,6 +863,11 @@ pub fn issue_view_on_device(
 ) -> IssueView {
     let words = &w.issue;
     let action = issue_action(issue);
+    // Access is denied already: an item with a grace is then no countdown to the end of access
+    // but a second reason that would block on its own.
+    let denied = device
+        .last_claim
+        .is_some_and(|claim| claim.response == "denied");
     let fix = |button: bool| device.fix_text(w, issue, button);
     let when = |time: OffsetDateTime| (w.time.short_date_time)(zone(time)).unwrap_or_default();
     let raw = || {
@@ -883,7 +914,9 @@ pub fn issue_view_on_device(
                 |finding| finding_title(w, finding),
             ),
             Some(match time_left(w, deadline, now) {
+                Some(left) if denied => (words.would_also_block)(&left, &when(deadline)),
                 Some(left) => (words.access_ends)(&left, &when(deadline)),
+                None if denied => (words.also_blocks_since)(&when(deadline)),
                 None => (words.access_ended)(&when(deadline)),
             }),
         ),
@@ -1024,7 +1057,7 @@ pub fn issue_view_local(
 pub fn change_name(w: &Words, id: &str) -> String {
     match w.status.change_names.iter().find(|(known, _)| *known == id) {
         Some((_, name)) => (*name).to_owned(),
-        None => control_label(w, id),
+        None => control_label(w, id, this_os()),
     }
 }
 
@@ -1307,16 +1340,28 @@ fn check_text(w: &Words, id: &str, check: &str) -> String {
 
 /// The title, value and verdict of one control of a claim. A control the manifest does not require
 /// here has no verdict and reads as fine.
-pub fn result_control(w: &Words, control: &ControlReport) -> (String, String, bool) {
-    let value = match &control.value {
-        ControlValue::Null => String::new(),
-        other => crate::rejection::result_value(w, &control.id, &other.to_string()),
-    };
+/// `os` is the system of the device the claim belongs to, so its check names match that device.
+pub fn result_control(
+    w: &Words,
+    control: &ControlReport,
+    os: Option<Os>,
+) -> (String, String, bool) {
     (
-        control_label(w, &control.id),
-        value,
+        control_label(w, &control.id, os),
+        result_shown(w, &control.id, &control.value),
         control.ok.unwrap_or(true),
     )
+}
+
+/// A value of "All results" in the words of the language. A number has its unit, the same as in
+/// the cards of what to fix.
+pub fn result_shown(w: &Words, id: &str, value: &ControlValue) -> String {
+    match value {
+        ControlValue::Null | ControlValue::Integer(_) => {
+            crate::rejection::measured_value(w, id, value)
+        }
+        other => crate::rejection::result_value(w, id, &other.to_string()),
+    }
 }
 
 /// The verdict of a status in the words of the language, for the operation log.
@@ -1853,6 +1898,8 @@ mod tests {
         assert!(!shown(Missing, JobStatus::Missing));
         assert!(!shown(Unprotected, JobStatus::Missing));
         assert!(!shown(Current, JobStatus::Current));
+        // A job whose own state shows a recent check needs no administrator step.
+        assert!(!shown(Current, JobStatus::SystemWorks));
         let mut user = system_schedule(false, None, None);
         user.system_job = false;
         assert_eq!(job_install(&user), JobInstall::User);
@@ -2318,13 +2365,40 @@ mod tests {
         assert_eq!(deadline_text(&shown.issues[0]), None);
     }
 
+    /// The fresh check of a Windows device names its startup check by the BitLocker PIN, in both
+    /// languages; a Mac device keeps the catalog name.
+    #[test]
+    fn a_windows_startup_check_result_takes_the_bitlocker_name() {
+        let report = ControlReport {
+            id: "preboot_auth".into(),
+            value: ControlValue::Text("hardware_only".into()),
+            ok: Some(false),
+        };
+        assert_eq!(
+            result_control(&EN, &report, Some(Os::Windows)).0,
+            "BitLocker startup PIN"
+        );
+        assert_eq!(
+            result_control(&CS, &report, Some(Os::Windows)).0,
+            "PIN BitLockeru při spuštění"
+        );
+        assert_eq!(
+            result_control(&EN, &report, Some(Os::Macos)).0,
+            "Password at startup"
+        );
+        assert_eq!(
+            result_control(&CS, &report, Some(Os::Macos)).0,
+            "Heslo při spuštění"
+        );
+    }
+
     #[test]
     fn control_results_read_plainly() {
         let check = samples::denied_check();
-        let (title, value, ok) = result_control(&EN, &check.controls[0]);
+        let (title, value, ok) = result_control(&EN, &check.controls[0], this_os());
         assert_eq!(
             (title.as_str(), value.as_str(), ok),
-            ("Minimum password length", "4", false)
+            ("Minimum password length", "4 characters", false)
         );
         let unrequired = ControlReport {
             id: "disk_encryption".into(),
@@ -2332,7 +2406,7 @@ mod tests {
             ok: None,
         };
         assert_eq!(
-            result_control(&EN, &unrequired),
+            result_control(&EN, &unrequired, this_os()),
             ("Disk encryption".into(), "on".into(), true)
         );
     }
@@ -2447,10 +2521,10 @@ mod tests {
     #[test]
     fn czech_control_results_use_the_catalog_names_and_unknown_ids_stay_readable() {
         let check = samples::denied_check();
-        let (title, value, ok) = result_control(&CS, &check.controls[0]);
+        let (title, value, ok) = result_control(&CS, &check.controls[0], this_os());
         assert_eq!(
             (title.as_str(), value.as_str(), ok),
-            ("Minimální délka hesla", "4", false)
+            ("Minimální délka hesla", "4 znaky", false)
         );
         // A control that the catalog does not know keeps its readable id in both languages.
         let future = ControlReport {
@@ -2458,8 +2532,8 @@ mod tests {
             value: ControlValue::Text("on".into()),
             ok: None,
         };
-        assert_eq!(result_control(&CS, &future).0, "Future rule");
-        assert_eq!(result_control(&EN, &future).0, "Future rule");
+        assert_eq!(result_control(&CS, &future, this_os()).0, "Future rule");
+        assert_eq!(result_control(&EN, &future, this_os()).0, "Future rule");
     }
 
     #[test]
@@ -2476,13 +2550,66 @@ mod tests {
             value: ControlValue::Text("none".into()),
             ok: Some(false),
         };
-        assert_eq!(result_control(&CS, &none).1, "Žádné");
-        assert_eq!(result_control(&EN, &none).1, "none");
+        assert_eq!(result_control(&CS, &none, this_os()).1, "Žádné");
+        assert_eq!(result_control(&EN, &none, this_os()).1, "none");
         assert_eq!(
             requirement_label(&CS, "full_disk_encryption", "on"),
             "Zapnuto"
         );
         assert_eq!(requirement_label(&EN, "full_disk_encryption", "on"), "On");
+    }
+
+    #[test]
+    fn every_result_of_all_results_has_its_unit_like_the_cards_to_fix() {
+        let number = |id: &str, value: i32| ControlReport {
+            id: id.into(),
+            value: ControlValue::Integer(value),
+            ok: Some(true),
+        };
+        for (id, value, unit) in [
+            ("os_patch_age_days", 48, "stáří 48 dní"),
+            ("uptime_days", 3, "3 dny"),
+            ("password_min_length", 10, "10 znaků"),
+            ("screen_lock", 5, "5 minut"),
+        ] {
+            let shown = result_control(&CS, &number(id, value), this_os()).1;
+            assert_eq!(shown, unit, "{id}");
+            assert_eq!(
+                shown,
+                crate::rejection::measured_value(&CS, id, &ControlValue::Integer(value))
+            );
+        }
+        // The list that reads a claim without a check holds the same words.
+        assert_eq!(
+            result_shown(&CS, "password_min_length", &ControlValue::Integer(10)),
+            "10 znaků"
+        );
+    }
+
+    #[test]
+    fn a_stored_result_of_a_log_that_was_never_cleared_keeps_its_words() {
+        assert_eq!(
+            result_shown(&CS, "log_cleared", &ControlValue::Null),
+            "Nikdy nevymazáno"
+        );
+        assert_eq!(
+            result_shown(&EN, "log_cleared", &ControlValue::Null),
+            "Never cleared"
+        );
+    }
+
+    #[test]
+    fn the_value_hardware_only_of_the_startup_rule_reads_in_czech() {
+        use crate::rejection::measured_value;
+        let text = |value: &str| ControlValue::Text(value.into());
+        assert_eq!(
+            measured_value(&CS, "preboot_auth", &text("hardware_only")),
+            "Jen čip, bez hesla"
+        );
+        assert_ne!(
+            measured_value(&CS, "preboot_auth", &text("user_secret")),
+            "user secret"
+        );
     }
 
     #[test]
@@ -2548,6 +2675,66 @@ mod tests {
             view.note.as_deref(),
             Some("Fix by 18 Nov, 20:10 (in 2 days), or VPN access stops")
         );
+    }
+
+    #[test]
+    fn a_warning_under_a_denial_says_it_would_also_block() {
+        let mut status = samples::report_current_state();
+        let claim = status.last_claim.as_mut().expect("a last claim");
+        claim.response = "denied".into();
+        let warning = issue(
+            "Gateway at 2026-11-16T14:10:35Z: firewall = off, on required, access ends in 2d 5h",
+            None,
+        );
+        let device = Device {
+            last_claim: status.last_claim.as_ref(),
+            ..Device::default()
+        };
+        let view = issue_view_on_device(
+            &EN,
+            &warning,
+            None,
+            at("2026-11-16T15:00:00Z"),
+            prague(),
+            &device,
+        );
+        assert_eq!(
+            view.note.as_deref(),
+            Some("Would also block VPN on 18 Nov, 20:10 (in 2 days)")
+        );
+    }
+
+    fn denied_warning_note(message: &str, now: &str) -> Option<String> {
+        let mut status = samples::report_current_state();
+        let claim = status.last_claim.as_mut().expect("a last claim");
+        claim.response = "denied".into();
+        let device = Device {
+            last_claim: status.last_claim.as_ref(),
+            ..Device::default()
+        };
+        issue_view_on_device(&EN, &issue(message, None), None, at(now), prague(), &device).note
+    }
+
+    #[test]
+    fn a_warning_under_a_denial_never_says_access_stopped_after_its_deadline() {
+        let note = denied_warning_note(
+            "Gateway at 2026-11-16T14:10:35Z: firewall = off, on required, access ends in 2d 5h",
+            "2026-11-18T19:11:00Z",
+        )
+        .expect("a note");
+        assert_eq!(note, "Would also have blocked VPN since 18 Nov, 20:10");
+        assert!(!note.contains("stopped"));
+    }
+
+    #[test]
+    fn a_warning_with_a_zero_grace_under_a_denial_never_says_access_stopped() {
+        let note = denied_warning_note(
+            "Gateway at 2026-11-16T14:10:35Z: firewall = off, on required, access ends in 0m",
+            "2026-11-16T15:00:00Z",
+        )
+        .expect("a note");
+        assert!(note.starts_with("Would also"), "{note}");
+        assert!(!note.contains("stopped"));
     }
 
     #[test]
@@ -3736,8 +3923,8 @@ mod tests {
         assert!(
             view.note
                 .as_deref()
-                .is_some_and(|note| note.starts_with("Fix by")),
-            "{:?}",
+                .is_some_and(|note| note.starts_with("Would also block")),
+            "a warning under a denial: {:?}",
             view.note
         );
         let czech = view_on(
@@ -4127,6 +4314,53 @@ mod tests {
     }
 
     #[test]
+    fn a_system_job_device_is_not_sent_to_check_now_after_the_fix_line() {
+        let mut status = report(Verdict::ActionNeeded, 2);
+        status.schedule.system_job = true;
+        let detail = headline(&status, &EN).detail;
+        assert!(detail.ends_with("Fix the items below."), "{detail}");
+        assert!(!detail.contains("Check now"), "{detail}");
+        let one = headline(&report_with_system(1), &EN).detail;
+        assert!(one.ends_with("Fix the item below."), "{one}");
+        let czech = headline(&status, &CS).detail;
+        assert!(czech.ends_with("Opravte položky níže."), "{czech}");
+        assert!(!czech.contains("Zkontrolovat teď"), "{czech}");
+        let unfixed = headline_fixed(&status, &EN, 1).detail;
+        assert!(
+            unfixed.ends_with("Fix the items not marked Fixed."),
+            "{unfixed}"
+        );
+
+        // Any other device keeps the hint.
+        status.schedule.system_job = false;
+        let detail = headline(&status, &EN).detail;
+        assert!(
+            detail.ends_with("Fix the items below, then press Check now."),
+            "{detail}"
+        );
+    }
+
+    #[test]
+    fn a_system_job_device_with_every_item_fixed_is_not_sent_to_check_now() {
+        let mut status = report_with_system(1);
+        let detail = headline_fixed(&status, &EN, 1);
+        assert_eq!(detail.heading, "Fixes wait for the company check");
+        assert!(!detail.detail.contains("Check now"), "{}", detail.detail);
+        let czech = headline_fixed(&status, &CS, 1).detail;
+        assert!(!czech.contains("Zkontrolovat teď"), "{czech}");
+
+        status.schedule.system_job = false;
+        let other = headline_fixed(&status, &EN, 1).detail;
+        assert!(other.contains("Check now"), "{other}");
+    }
+
+    fn report_with_system(count: usize) -> Report {
+        let mut status = report(Verdict::ActionNeeded, count);
+        status.schedule.system_job = true;
+        status
+    }
+
+    #[test]
     fn a_fixed_item_drops_the_grace_that_ends_unless_fixed() {
         let status = samples::report_current_state();
         let check = check_of("2026-11-16T14:30:00Z", 12, true);
@@ -4137,7 +4371,7 @@ mod tests {
         assert!(
             open.note
                 .as_deref()
-                .is_some_and(|note| note.ends_with("or VPN access stops")),
+                .is_some_and(|note| note.starts_with("Would also block VPN on")),
             "{:?}",
             open.note
         );
@@ -4486,6 +4720,20 @@ mod tests {
             device.length_to_raise("password_min_length"),
             mac_button_length(12)
         );
+    }
+
+    #[test]
+    fn other_systems_group_by_the_signed_local_manifest_without_a_gateway_answer() {
+        let held = manifest_requiring(12);
+        let other = manifest_requiring(14);
+        // The gateway is unreachable: no enforced hash, so no manifest for judging.
+        let status = status_signing(&held, false);
+        let device = Device::of(&status, None, Some(&held));
+        assert!(device.manifest.is_none());
+        assert!(grouping_manifest(&status, &device).is_some());
+        // A local manifest with another hash than the signed one groups nothing.
+        let device = Device::of(&status, None, Some(&other));
+        assert!(grouping_manifest(&status, &device).is_none());
     }
 
     #[test]

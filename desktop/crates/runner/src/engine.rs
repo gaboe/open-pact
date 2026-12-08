@@ -529,6 +529,78 @@ pub fn install_system_job(runner: &Runner, log: &OperationLog, home: &Path) -> R
     result
 }
 
+/// Removes the SYSTEM job of `home` through the UAC prompt, before the uninstall removes the rest.
+/// The machine client removes only the job of this home. The exact command for IT is named only
+/// after the machine client passed its check; otherwise the error names the Windows-tools procedure.
+pub fn remove_system_job(runner: &Runner, home: &Path) -> Result<(), String> {
+    let machine = open_pact_client::machine::usable_machine_executable()
+        .map_err(|error| system_job_by_hand(&format!("{error:#}"), None))?;
+    let command = ownership::system_off_command_text(&machine, home);
+    let call = ownership::elevated_system_off(&machine, home);
+    let log = runner
+        .with_timeout(Duration::from_secs(300))
+        .stream_any(Path::new(&call.program), &call.args, |_| {})
+        .map_err(|error| system_job_by_hand(&error, Some(&command)))?;
+    system_job_result(&log, &command)
+}
+
+/// The outcome of the elevated `schedule off --system`. Exit 0 removed the job. Exit 3 means the
+/// client found no SYSTEM job of this home to remove, because the task changed while the prompt
+/// waited: nothing was removed, so the IT command is not named (it would refuse again).
+fn system_job_result(log: &crate::CommandLog, command: &str) -> Result<(), String> {
+    match log.exit {
+        Some(0) => Ok(()),
+        Some(3) => Err(SYSTEM_JOB_CHANGED.to_owned()),
+        _ => Err(system_job_by_hand(
+            &crate::command_error(log),
+            Some(command),
+        )),
+    }
+}
+
+pub const SYSTEM_JOB_CHANGED: &str =
+    "The task changed while waiting for administrator approval; nothing was removed.";
+
+/// The error of a SYSTEM job that was not removed. `command` is the exact command for IT, and it is
+/// given only when the machine client passed its check. Without it the error names the procedure.
+fn system_job_by_hand(cause: &str, command: Option<&str>) -> String {
+    match command {
+        Some(command) => {
+            format!("{cause}. Run this exact command from an elevated PowerShell prompt: {command}")
+        }
+        None => format!(
+            "{cause}. Remove the SYSTEM job with the Windows tools, as docs/windows-machine-install.md (Remove a task without the package) describes."
+        ),
+    }
+}
+
+/// Removes the MSI program of this computer through one UAC prompt. The elevated script runs `schedule
+/// off` for `home` when a SYSTEM job exists, waits for this app to exit, and then runs `msiexec /x`.
+/// The app does not wait for the script: it quits after the start. A cancelled prompt or a failed start
+/// names the exact commands for IT.
+pub fn remove_msi_program(
+    runner: &Runner,
+    home: &Path,
+    system_job: bool,
+    product_code: &str,
+) -> Result<(), String> {
+    let machine = open_pact_client::machine::usable_machine_executable()
+        .map_err(|error| format!("{error:#}"))?;
+    let script =
+        ownership::msi_removal_script(&machine, home, system_job, std::process::id(), product_code);
+    let commands = ownership::msi_removal_commands_text(&machine, home, system_job, product_code);
+    let call = ownership::elevated_msi_removal(&script);
+    runner
+        .with_timeout(Duration::from_secs(300))
+        .run(Path::new(&call.program), &call.args)
+        .map(|_| ())
+        .map_err(|error| {
+            format!(
+                "{error}. Run these exact commands from an elevated PowerShell prompt: {commands}"
+            )
+        })
+}
+
 /// The call that starts the machine client as administrator, or why it must not start. An elevated
 /// app starts nothing. Before the call exists, `checked_machine` runs the protection check on the
 /// client and its folders (Program Files, the folder, the file); a client that is missing, writable
@@ -636,7 +708,7 @@ pub async fn inspect(
     // run button exists only for a list that was made.
     let removable = session
         .uninstall_plan()
-        .map_or(true, |plan| !plan.steps.is_empty());
+        .map_or(true, |plan| plan.has_work());
     progress(OpenStep::Copies);
     let others =
         tokio::task::spawn_blocking(move || find_other_copies(&runner, &installed, &bundled))
@@ -747,6 +819,24 @@ pub async fn install(
 mod tests {
     use super::*;
     use crate::status_text::verdict_word;
+
+    #[test]
+    fn a_scoped_system_off_exit_3_is_the_refusal_and_any_other_failure_stays_a_failure() {
+        let log = |exit: Option<i32>| crate::CommandLog {
+            stderr: "some failure\n".into(),
+            exit,
+            ..crate::CommandLog::default()
+        };
+        assert_eq!(system_job_result(&log(Some(0)), "cmd"), Ok(()));
+        assert_eq!(
+            system_job_result(&log(Some(3)), "cmd"),
+            Err(SYSTEM_JOB_CHANGED.to_owned())
+        );
+        let other = system_job_result(&log(Some(1)), "cmd").unwrap_err();
+        assert!(!other.contains(SYSTEM_JOB_CHANGED), "{other}");
+        assert!(other.contains("Run this exact command"), "{other}");
+        assert!(other.contains("cmd"), "{other}");
+    }
 
     #[test]
     fn the_bundled_version_is_known_only_from_a_check_that_succeeded_and_printed_one() {
@@ -1310,5 +1400,23 @@ mod tests {
             "Nástroj je nainstalován, ale nastavení Terminálu selhalo: cannot write. Try again. Přidejte /home/fictional/.local/bin do PATH ručně."
         );
         assert_eq!(library_text(&crate::words::CS, "Done."), "Hotovo.");
+    }
+
+    #[test]
+    fn a_failed_check_names_the_windows_tools_and_no_command() {
+        let error = system_job_by_hand(
+            "The machine client at C:\\Program Files was not installed.",
+            None,
+        );
+        assert!(error.contains("docs/windows-machine-install.md"), "{error}");
+        assert!(!error.contains("schedule off"), "{error}");
+        let command = r"& 'C:\Program Files\open-pact-client\open-pact-client.exe' --home 'C:\Users\Fictional\.config\open-pact' schedule off";
+        let error = system_job_by_hand("The run stopped.", Some(command));
+        assert!(
+            error.ends_with(&format!(
+                "Run this exact command from an elevated PowerShell prompt: {command}"
+            )),
+            "{error}"
+        );
     }
 }

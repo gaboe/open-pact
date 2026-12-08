@@ -69,6 +69,7 @@ mod secure_enclave;
 mod sent_data;
 mod session;
 pub mod status;
+mod system_check;
 mod timings;
 mod ui;
 mod uninstall;
@@ -122,7 +123,8 @@ use sha2::{Digest, Sha256};
 pub use checks::fix_hint_for_rule_requiring;
 pub use host::{Host, InputSource, InterruptFuture, Interrupted, with_host};
 pub use it_text::{
-    AdministratorNeeded, Failure, ItError, ItText, failure_of, is_administrator_needed,
+    AdministratorNeeded, Failure, InvitationRefused, ItError, ItText, failure_of,
+    invitation_refusal, is_administrator_needed, is_invitation_refused,
 };
 pub use json_out::{ClaimReport, ControlReport, JoinStep, StepState, WAITING_FOR_JOB};
 pub use schedule::CONNECT_REUSE_SECS;
@@ -132,7 +134,11 @@ pub use schedule::Retarget;
 pub use sent_data::{ClaimOrigin, SendResult, Sent, SentData};
 pub use session::{Cancelled, JoinChoices, Session};
 pub use status::{EnrolmentChanged, Options as StatusOptions};
-pub use uninstall::{Enrolled, Plan as UninstallPlan, Run as UninstallRun, Step as UninstallStep};
+pub use system_check::SystemCheck;
+pub use uninstall::{
+    Enrolled, Failure as UninstallFailure, Plan as UninstallPlan, Run as UninstallRun,
+    Step as UninstallStep,
+};
 pub use update::Notice;
 
 /// What a command line asks for, after a parser read it. The CLI maps its arguments to this and
@@ -421,6 +427,9 @@ enum Response {
     },
     Denied {
         reasons: Vec<String>,
+        /// Failures that still have a grace; an older gateway sends none.
+        #[serde(default)]
+        warnings: Vec<String>,
     },
 }
 
@@ -1264,6 +1273,42 @@ fn check_scheme(gateway: &str, insecure_dev: bool) -> Result<()> {
     }
 }
 
+/// The TLS settings of every HTTPS client of this crate. The provider is aws-lc-rs, whose default
+/// group list starts with the hybrid X25519MLKEM768 key exchange. The roots are the Mozilla set of
+/// the webpki-roots crate plus `extra_roots`, the same trust as reqwest 0.12. The operating system
+/// store plays no part: it is a different trust policy, and it can be empty.
+fn tls_config(
+    extra_roots: &[rustls::pki_types::CertificateDer<'static>],
+) -> Result<rustls::ClientConfig> {
+    let mut config = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()?
+    .with_root_certificates(root_store(extra_roots)?)
+    .with_no_client_auth();
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Ok(config)
+}
+
+fn root_store(
+    extra_roots: &[rustls::pki_types::CertificateDer<'static>],
+) -> Result<rustls::RootCertStore> {
+    let mut roots = rustls::RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    for root in extra_roots {
+        roots.add(root.clone())?;
+    }
+    Ok(roots)
+}
+
+/// A reqwest builder that uses [`tls_config`]. reqwest ignores roots added to a client with
+/// preconfigured TLS, so a root goes in `extra_roots`.
+pub(crate) fn client_builder(
+    extra_roots: &[rustls::pki_types::CertificateDer<'static>],
+) -> Result<reqwest::ClientBuilder> {
+    Ok(reqwest::Client::builder().use_preconfigured_tls(tls_config(extra_roots)?))
+}
+
 const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const HTTP_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -1274,7 +1319,7 @@ fn http_client() -> Result<reqwest::Client> {
 }
 
 fn http_client_with(connect: Duration, request: Duration) -> Result<reqwest::Client> {
-    Ok(reqwest::Client::builder()
+    Ok(client_builder(&[])?
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(connect)
         .timeout(request)
@@ -1561,6 +1606,22 @@ fn write_temporary(
         let _ = home_fs::remove_file(&temporary);
     }
     result
+}
+
+/// What the gateway says for an unknown, an expired, a used and someone else's invitation.
+const INVALID_INVITATION_REASON: &str = "invalid or used invitation";
+
+/// The last line of a refused invitation, the one an app shows. It does not tell the causes apart.
+pub const INVITATION_REFUSED: &str = "The invitation was refused. It has expired or it was already used. Get a new invitation from the join page and try again.";
+
+/// Whether the gateway refused the enrolment because of the invitation.
+fn invitation_refused(status: reqwest::StatusCode, body: &Value) -> bool {
+    status == reqwest::StatusCode::FORBIDDEN
+        && body["reasons"].as_array().is_some_and(|reasons| {
+            reasons
+                .iter()
+                .any(|reason| reason == INVALID_INVITATION_REASON)
+        })
 }
 
 /// The client's folder inside the user's profile: `.config/open-pact`.
@@ -2000,6 +2061,18 @@ impl std::fmt::Display for JobChanged {
 }
 
 impl std::error::Error for JobChanged {}
+
+/// `schedule off --system` found no SYSTEM job of this home. It changed nothing.
+#[derive(Debug)]
+pub struct SystemJobRefused;
+
+impl std::fmt::Display for SystemJobRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("This home has no SYSTEM job to remove. Nothing was changed.")
+    }
+}
+
+impl std::error::Error for SystemJobRefused {}
 
 /// The executable that a read of the job registration names. The registration does not depend on
 /// it: the id of the job comes from the home.
@@ -2685,13 +2758,12 @@ fn last_claim_denied(home: &Home) -> bool {
         return false;
     };
     records.last().is_some_and(|record| {
-        record.status == Some(403)
-            && record.response().is_ok_and(|response| {
-                matches!(
-                    serde_json::from_slice::<Response>(&response),
-                    Ok(Response::Denied { reasons }) if !open_pact_core::is_nonce_refusal(&reasons)
-                )
-            })
+        record.status == Some(403) && record.response().is_ok_and(|response| {
+            matches!(
+                serde_json::from_slice::<Response>(&response),
+                Ok(Response::Denied { reasons, .. }) if !open_pact_core::is_nonce_refusal(&reasons)
+            )
+        })
     })
 }
 
@@ -4551,11 +4623,49 @@ async fn join(
         Err(error) => return Err(error.into()),
     };
     let status = resp.status();
-    let body: Value = resp.json().await?;
+    // A refusal whose body breaks off is still a refusal: the body counts as empty, and the keys
+    // line still comes. Only a success needs the whole body.
+    let text = match resp.text().await {
+        Ok(text) => text,
+        Err(_) if !status.is_success() => String::new(),
+        Err(error) => return Err(error.into()),
+    };
+    let parsed = serde_json::from_str::<Value>(&text);
     if !status.is_success() {
-        println!("Enrolment refused ({status}): {body}");
+        // A gateway in front of the server can refuse with text or HTML: the keys line still comes.
+        let body = parsed.unwrap_or(Value::String(text));
+        // Only a revoked device makes the keys useless: the gateway refuses its pseudonym for
+        // good, so the next join needs a new device key. Any other refusal keeps the keys. One
+        // message, so that the JSON error line carries the refusal and what happened to the keys.
+        let note = if refused_as_revoked(&body) {
+            drop(device);
+            match DeviceKey::delete(&home.0) {
+                Ok(()) => "The gateway revoked this device, so its device key was deleted. The next join makes a new one.".to_string(),
+                Err(error) => format!(
+                    "The gateway revoked this device. Its device key could not be deleted: {error:#} Run `{} delete-device-key` to delete it.",
+                    client_command(&home.0)
+                ),
+            }
+        } else {
+            keys_stay_line(&home.0)
+        };
+        if invitation_refused(status, &body) {
+            // One text for an unknown, an expired and a used invitation, as the gateway answers
+            // them alike. The last line is what an app shows. The raw answer goes to IT: an app
+            // keeps it for the details, the command line prints it above the advice.
+            let answer = format!("Gateway answer ({status}): {body} {note}");
+            if json_out::keeps_scripts_aside() {
+                json_out::keep_for_it(answer);
+            } else {
+                println!("{answer}");
+            }
+            println!("{INVITATION_REFUSED} {note}");
+        } else {
+            println!("Enrolment refused ({status}): {body} {note}");
+        }
         return Ok(ExitCode::FAILURE);
     }
+    let body: Value = parsed.context("decode the enrolment response")?;
     home.write("manifest.toml", published.toml.as_bytes())?;
     let log_entries = match (
         body["manifest_log_index"].as_u64(),
@@ -4640,6 +4750,23 @@ fn device_code(device: &Pseudonym) -> String {
     device.as_str().trim_start_matches("pseudonym:")[..12].to_string()
 }
 
+/// Whether the gateway refused an enrolment because the device is revoked.
+fn refused_as_revoked(body: &Value) -> bool {
+    body["reasons"]
+        .as_array()
+        .is_some_and(|reasons| reasons.iter().any(|reason| reason == "device revoked"))
+}
+
+/// The line after a refused enrolment that keeps the keys: nothing was registered, and the next
+/// join uses the keys that are in the home.
+fn keys_stay_line(home: &Path) -> String {
+    format!(
+        "Nothing was registered. The keys stay in {}; the next join uses them again. To remove them, run `{} uninstall`.",
+        uninstall::shown(home),
+        client_command(home)
+    )
+}
+
 /// The JSON result of an uninstall, the same object for an empty list and for a list that ran.
 /// `removed` holds what was really removed. `kept` is what is in the home now, as a new read of
 /// the disk says it. `verified` is false when that read failed: `kept` is then the list from
@@ -4691,7 +4818,9 @@ async fn uninstall_command(
     }
     if plan.steps.is_empty() {
         if json {
-            println!("{}", uninstall_report(&[], &plan, &plan.kept, true, None));
+            let mut report = uninstall_report(&[], &plan, &plan.kept, true, None);
+            report["failed"] = serde_json::json!([]);
+            println!("{report}");
         } else {
             println!("Nothing of open-pact is left in {}.", home.0.display());
             for note in plan.notes() {
@@ -4729,6 +4858,7 @@ async fn uninstall_command(
         uninstall::run(home, &plan, executable).await?
     };
     let removed = run.done;
+    let failed = run.failed;
     // What is in the home now comes from a new read, not from the list before the run. A folder
     // that the run left because it was swapped stays where it is, and the report says so.
     let after = uninstall::plan(home, executable);
@@ -4745,10 +4875,9 @@ async fn uninstall_command(
         Err(_) => (plan.kept.clone(), false),
     };
     if json {
-        println!(
-            "{}",
-            uninstall_report(&removed, &plan, &kept, verified, after.as_ref().ok())
-        );
+        let mut report = uninstall_report(&removed, &plan, &kept, verified, after.as_ref().ok());
+        report["failed"] = failed_report(&failed, &client_command(&home.0));
+        println!("{report}");
     } else {
         for step in &removed {
             println!("Done. {step}");
@@ -4780,8 +4909,41 @@ async fn uninstall_command(
                 }
             }
         }
+        if !failed.is_empty() {
+            println!("Not everything was removed. What is left:");
+            let client = client_command(&home.0);
+            for failure in &failed {
+                println!("  - {}", failure.left);
+                println!("    Why: {}", failure.error);
+                if let Some(next) = failure.next_step(&client) {
+                    println!("    Next: {next}");
+                }
+            }
+        }
     }
-    Ok(ExitCode::SUCCESS)
+    // Something is left: the exit code says so, also under --json.
+    Ok(if failed.is_empty() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    })
+}
+
+/// The `failed` array of the JSON result of an uninstall: each step that stopped on an error,
+/// what is left of it, why, and the next step of the owner. Empty when every step finished.
+fn failed_report(failed: &[uninstall::Failure], client: &str) -> Value {
+    Value::Array(
+        failed
+            .iter()
+            .map(|failure| {
+                serde_json::json!({
+                    "left": failure.left,
+                    "error": failure.error,
+                    "next": failure.next_step(client),
+                })
+            })
+            .collect(),
+    )
 }
 
 /// The command prefix the owner types next: with `--home` only when join used another home.
@@ -6149,7 +6311,7 @@ fn join_stage(home: &Home, enrolment: &Enrolment) -> JoinStage {
 /// the run said about why it did not finish.
 struct JoinRun {
     code: ExitCode,
-    finished: Result<JoinResult, String>,
+    finished: Result<JoinResult, anyhow::Error>,
 }
 
 /// The wizard with its questions answered by the caller. It runs under [`json_out::scope`] and
@@ -6203,9 +6365,19 @@ async fn join_run(
         _ => {
             let text = json_out::last_note().unwrap_or_else(|| "join did not finish".to_owned());
             json_out::error(&text);
+            // The raw answers of a refused invitation ride along: the cause is the text, the answers
+            // are the scripts.
+            let for_it = json_out::take_for_it();
+            let error = if for_it.is_empty() {
+                anyhow::anyhow!(text)
+            } else {
+                invitation_refusal(
+                    ItText::say(INVITATION_REFUSED).then_script("", for_it.join("\n")),
+                )
+            };
             JoinRun {
                 code,
-                finished: Err(text),
+                finished: Err(error),
             }
         }
     })
@@ -6459,9 +6631,9 @@ pub(crate) fn home_access(command: &Command) -> HomeAccess {
         },
         Command::Schedule { command } => match command {
             schedule::Command::On { dry_run: true, .. }
-            | schedule::Command::Off { dry_run: true } => HomeAccess::Reads,
+            | schedule::Command::Off { dry_run: true, .. } => HomeAccess::Reads,
             schedule::Command::On { dry_run: false, .. }
-            | schedule::Command::Off { dry_run: false } => HomeAccess::Writes,
+            | schedule::Command::Off { dry_run: false, .. } => HomeAccess::Writes,
             schedule::Command::Status | schedule::Command::Probe { .. } => HomeAccess::Reads,
             schedule::Command::Run { system: true, .. } => HomeAccess::Own,
             schedule::Command::Run { system: false, .. } => HomeAccess::Tick,
@@ -7781,7 +7953,7 @@ mod tests {
     #[tokio::test]
     async fn a_body_with_no_length_is_read_in_chunks_and_stops_at_the_limit() {
         let (url, _) = chunked_body(None).await;
-        let response = reqwest::get(&url).await.unwrap();
+        let response = http_client().unwrap().get(&url).send().await.unwrap();
 
         // A reader that buffers the whole body never returns from a body that has no end.
         let error = tokio::time::timeout(Duration::from_secs(20), read_limited(response, 1 << 20))
@@ -7795,7 +7967,7 @@ mod tests {
     #[tokio::test]
     async fn a_body_within_the_limit_is_read_whole() {
         let (url, written) = chunked_body(Some(3)).await;
-        let response = reqwest::get(&url).await.unwrap();
+        let response = http_client().unwrap().get(&url).send().await.unwrap();
 
         let body = read_limited(response, 1 << 20).await.unwrap();
 
@@ -13536,7 +13708,10 @@ grace = "1d"
             },
         };
         let off = |dry_run| Command::Schedule {
-            command: schedule::Command::Off { dry_run },
+            command: schedule::Command::Off {
+                dry_run,
+                system: false,
+            },
         };
         let run_tick = |system| Command::Schedule {
             command: schedule::Command::Run {
@@ -13668,7 +13843,10 @@ grace = "1d"
                 },
             },
             Command::Schedule {
-                command: schedule::Command::Off { dry_run: false },
+                command: schedule::Command::Off {
+                    dry_run: false,
+                    system: false,
+                },
             },
             Command::Log {
                 command: LogCommand::Prove { index: None },
@@ -13731,7 +13909,10 @@ grace = "1d"
         let lock_file = home_lock::lock_path(&home);
         for command in [
             Command::Schedule {
-                command: schedule::Command::Off { dry_run: true },
+                command: schedule::Command::Off {
+                    dry_run: true,
+                    system: false,
+                },
             },
             Command::Uninstall {
                 dry_run: true,
@@ -14175,6 +14356,26 @@ grace = "1d"
             _legacy_folders: Default::default(),
         });
         context
+    }
+
+    #[tokio::test]
+    async fn a_scoped_schedule_off_with_no_job_changes_nothing_and_succeeds() {
+        let fixture = claim_fixture().await;
+        let _jobs = schedule::FakeJobs::always(schedule::fake_no_job());
+        let mut config = DeviceConfig::load(&fixture.home).unwrap();
+        config.auto_send = true;
+        config.save(&fixture.home).unwrap();
+        schedule::run(
+            &fixture.home,
+            schedule::Command::Off {
+                dry_run: false,
+                system: true,
+            },
+            std::path::Path::new("/fictional/open-pact-client"),
+        )
+        .await
+        .unwrap();
+        assert!(DeviceConfig::load(&fixture.home).unwrap().auto_send);
     }
 
     #[test]
@@ -15569,7 +15770,10 @@ grace = "1d"
                 },
             },
             Command::Schedule {
-                command: schedule::Command::Off { dry_run: true },
+                command: schedule::Command::Off {
+                    dry_run: true,
+                    system: false,
+                },
             },
             Command::Log {
                 command: LogCommand::Head,
@@ -16123,6 +16327,24 @@ grace = "1d"
         assert_eq!(last["manifest_hash"], enrolment.manifest.as_str());
     }
 
+    #[test]
+    fn a_refused_invitation_reads_as_one_plain_sentence_whatever_the_cause() {
+        use reqwest::StatusCode;
+        let refused = json!({"status":"denied","reasons":["invalid or used invitation"]});
+        assert!(invitation_refused(StatusCode::FORBIDDEN, &refused));
+        assert!(!invitation_refused(StatusCode::BAD_REQUEST, &refused));
+        assert!(!invitation_refused(
+            StatusCode::FORBIDDEN,
+            &json!({"status":"denied","reasons":["manifest not accepted"]})
+        ));
+        assert!(!invitation_refused(
+            StatusCode::FORBIDDEN,
+            &json!({"status":"denied"})
+        ));
+        assert!(!INVITATION_REFUSED.contains('{'));
+        assert!(INVITATION_REFUSED.contains("join page"));
+    }
+
     #[tokio::test]
     async fn join_json_reports_a_refused_enrolment_as_an_error_line() {
         let witness = Witness::new();
@@ -16183,6 +16405,280 @@ grace = "1d"
             "{lines:?}"
         );
         assert!(lines.iter().all(|line| line.get("result").is_none()));
+    }
+
+    /// A join with a software key that the gateway refuses with `body`. Gives the home folder.
+    async fn refused_join(body: Value) -> tempfile::TempDir {
+        refused_join_with(403, body.to_string()).await.0
+    }
+
+    /// As `refused_join`, with the raw body of the refusal, and the JSON lines the join wrote.
+    async fn refused_join_with(
+        status: u16,
+        body: String,
+    ) -> (tempfile::TempDir, json_out::testing::Capture) {
+        let witness = Witness::new();
+        let toml = witnessed_manifest(&witness);
+        let company = Company::new();
+        let published = Company::published(&toml, &company.key);
+        let log = company.log.vkey();
+        let mut checkpoint = company.sign(&Checkpoint {
+            origin: company.log.origin().into(),
+            size: 1,
+            root: LogHash([3; 32]),
+        });
+        witness.cosign(
+            &mut checkpoint,
+            u64::try_from(time::OffsetDateTime::now_utc().unix_timestamp()).unwrap(),
+        );
+        let checkpoint = checkpoint.to_string();
+        let gateway = FakeGateway::start(move |line, _| match line {
+            "GET /v1/manifest" => (200, published.clone()),
+            "GET /v1/log/key" => (200, format!("{log}\n")),
+            "GET /v1/log/checkpoint" => (200, checkpoint.clone()),
+            "POST /v1/enroll" => (status, body.clone()),
+            _ => not_found(),
+        })
+        .await;
+        let invitation = Invitation::new(
+            &gateway.url,
+            &PublicKey::from(&company.key),
+            &company.log,
+            open_pact_core::InvitationCode::from_bytes([7; 32]),
+        )
+        .encode();
+        let dir = tempfile::tempdir().unwrap();
+        let (capture, json) = json_capture();
+        let code = join_json(
+            &Home(dir.path().to_path_buf()),
+            Some(&invitation),
+            true,
+            JoinOptions {
+                insecure_dev: false,
+                executable: &std::env::current_exe().unwrap(),
+                no_wait: false,
+                poll_interval: Duration::from_millis(1),
+            },
+            json,
+        )
+        .await;
+        assert_eq!(code, ExitCode::FAILURE);
+        (dir, capture)
+    }
+
+    #[tokio::test]
+    async fn a_refusal_without_json_still_says_that_the_keys_stay() {
+        let (dir, capture) = refused_join_with(403, "Forbidden".into()).await;
+
+        assert!(dir.path().join("owner-dev.pem").exists());
+        assert!(dir.path().join("device-dev.pem").exists());
+        let lines = capture.lines();
+        let error = lines.last().unwrap()["error"].as_str().unwrap().to_string();
+        assert!(
+            error.contains("Enrolment refused")
+                && error.contains("Forbidden")
+                && error.contains("Nothing was registered")
+                && error.contains("the next join uses them"),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refusal_whose_body_breaks_off_still_says_that_the_keys_stay() {
+        // 599: the gateway sends 403 and a length of 100, then closes after 9 bytes.
+        let (dir, capture) = refused_join_with(599, "Forbidden".into()).await;
+
+        assert!(dir.path().join("owner-dev.pem").exists());
+        assert!(dir.path().join("device-dev.pem").exists());
+        let lines = capture.lines();
+        let error = lines.last().unwrap()["error"].as_str().unwrap().to_string();
+        assert!(
+            error.contains("Enrolment refused")
+                && error.contains("403")
+                && error.contains("the next join uses them"),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refused_join_keeps_the_keys_for_the_next_join() {
+        let dir = refused_join(json!({"status":"denied","reasons":["invalid invitation"]})).await;
+
+        assert!(dir.path().join("owner-dev.pem").exists());
+        assert!(dir.path().join("device-dev.pem").exists());
+        let line = keys_stay_line(dir.path());
+        assert!(
+            line.contains("Nothing was registered") && line.contains("the next join uses them"),
+            "{line}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_join_for_a_revoked_device_deletes_the_device_key_and_keeps_the_owner_key() {
+        let dir = refused_join(json!({"status":"denied","reasons":["device revoked"]})).await;
+
+        assert!(
+            !dir.path().join("device-dev.pem").exists(),
+            "the revoked key is useless"
+        );
+        assert!(dir.path().join("owner-dev.pem").exists());
+    }
+
+    #[test]
+    fn only_the_reason_device_revoked_counts_as_a_revoked_refusal() {
+        assert!(refused_as_revoked(&json!({"reasons":["device revoked"]})));
+        assert!(!refused_as_revoked(
+            &json!({"reasons":["invalid invitation"]})
+        ));
+        assert!(!refused_as_revoked(&json!({"status":"denied"})));
+    }
+
+    /// Runs `join --json` on a refused invitation and gives every line it printed.
+    async fn refused_join_lines() -> Vec<serde_json::Value> {
+        let witness = Witness::new();
+        let toml = witnessed_manifest(&witness);
+        let company = Company::new();
+        let published = Company::published(&toml, &company.key);
+        let log = company.log.vkey();
+        let mut checkpoint = company.sign(&Checkpoint {
+            origin: company.log.origin().into(),
+            size: 1,
+            root: LogHash([3; 32]),
+        });
+        witness.cosign(
+            &mut checkpoint,
+            u64::try_from(time::OffsetDateTime::now_utc().unix_timestamp()).unwrap(),
+        );
+        let checkpoint = checkpoint.to_string();
+        let gateway = FakeGateway::start(move |line, _| match line {
+            "GET /v1/manifest" => (200, published.clone()),
+            "GET /v1/log/key" => (200, format!("{log}\n")),
+            "GET /v1/log/checkpoint" => (200, checkpoint.clone()),
+            "POST /v1/enroll" => (
+                403,
+                json!({"status":"denied","reasons":["invalid or used invitation"]}).to_string(),
+            ),
+            _ => not_found(),
+        })
+        .await;
+        let invitation = Invitation::new(
+            &gateway.url,
+            &PublicKey::from(&company.key),
+            &company.log,
+            open_pact_core::InvitationCode::from_bytes([7; 32]),
+        )
+        .encode();
+        let dir = tempfile::tempdir().unwrap();
+        let (capture, json) = json_capture();
+
+        let code = join_json(
+            &Home(dir.path().to_path_buf()),
+            Some(&invitation),
+            true,
+            JoinOptions {
+                insecure_dev: false,
+                executable: &std::env::current_exe().unwrap(),
+                no_wait: false,
+                poll_interval: Duration::from_millis(1),
+            },
+            json,
+        )
+        .await;
+
+        assert_eq!(code, ExitCode::FAILURE);
+        capture.lines()
+    }
+
+    #[tokio::test]
+    async fn join_json_shows_the_advice_for_a_refused_invitation_and_keeps_the_raw_answer_for_it() {
+        let lines = refused_join_lines().await;
+        let last = lines.last().unwrap();
+        // The app shows the last line of the run: the advice, not the raw gateway answer.
+        assert!(
+            last["error"]
+                .as_str()
+                .unwrap()
+                .starts_with(INVITATION_REFUSED),
+            "{lines:?}"
+        );
+        assert!(lines.iter().all(|line| line.get("result").is_none()));
+    }
+
+    #[tokio::test]
+    async fn a_refused_invitation_in_json_keeps_the_retained_keys_note() {
+        let lines = refused_join_lines().await;
+        let error = lines.last().unwrap()["error"].as_str().unwrap().to_owned();
+        // The note tells the owner that the keys stay on disk and how to remove them.
+        assert!(error.contains("Nothing was registered"), "{lines:?}");
+        assert!(error.contains("uninstall"), "{lines:?}");
+    }
+
+    #[tokio::test]
+    async fn session_join_gives_the_raw_refusal_to_it_and_the_advice_as_the_cause() {
+        let witness = Witness::new();
+        let toml = witnessed_manifest(&witness);
+        let company = Company::new();
+        let published = Company::published(&toml, &company.key);
+        let log = company.log.vkey();
+        let mut checkpoint = company.sign(&Checkpoint {
+            origin: company.log.origin().into(),
+            size: 1,
+            root: LogHash([3; 32]),
+        });
+        witness.cosign(
+            &mut checkpoint,
+            u64::try_from(time::OffsetDateTime::now_utc().unix_timestamp()).unwrap(),
+        );
+        let checkpoint = checkpoint.to_string();
+        let gateway = FakeGateway::start(move |line, _| match line {
+            "GET /v1/manifest" => (200, published.clone()),
+            "GET /v1/log/key" => (200, format!("{log}\n")),
+            "GET /v1/log/checkpoint" => (200, checkpoint.clone()),
+            "POST /v1/enroll" => (
+                403,
+                json!({"status":"denied","reasons":["invalid or used invitation"]}).to_string(),
+            ),
+            _ => not_found(),
+        })
+        .await;
+        let invitation = Invitation::new(
+            &gateway.url,
+            &PublicKey::from(&company.key),
+            &company.log,
+            open_pact_core::InvitationCode::from_bytes([7; 32]),
+        )
+        .encode();
+        let dir = tempfile::tempdir().unwrap();
+        let session = crate::Session::open(
+            Some(dir.path().to_path_buf()),
+            std::env::current_exe().unwrap(),
+        )
+        .unwrap();
+        let choices = crate::JoinChoices {
+            software_key: true,
+            no_wait: false,
+            auto_send: false,
+            manifest_hash: None,
+            approved: None,
+            key_store: None,
+            key_reuse: false,
+        };
+
+        let error = session
+            .join(&invitation, choices, std::future::pending(), |_| {})
+            .await
+            .unwrap_err();
+
+        let failure = failure_of(&error);
+        assert_eq!(failure.cause, INVITATION_REFUSED);
+        // IT gets the raw answer of the gateway, and the owner never sees it in the cause.
+        assert!(
+            failure.scripts.iter().any(|script| {
+                script.contains("Gateway answer (403 Forbidden)")
+                    && script.contains("invalid or used invitation")
+            }),
+            "{failure:?}"
+        );
     }
 
     #[tokio::test]

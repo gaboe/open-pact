@@ -439,6 +439,38 @@ fn validate_user_home_in(path: &Path, profiles: Option<&ProfileList>) -> Result<
     Ok(path.to_path_buf())
 }
 
+/// The SID of the account whose profile folder is `path`, from the profile list. The SYSTEM job
+/// gives this account, and no other, read access to its state folder and the right to start its
+/// task. `None` where Windows keeps no list, for a path that no account owns or that more than one
+/// entry names, and for an entry that is not the SID of a local, domain or Entra account.
+pub(crate) fn profile_sid(path: &Path) -> Option<String> {
+    profile_sid_in(registered_profiles().ok().flatten()?, path)
+}
+
+fn profile_sid_in(profiles: ProfileList, path: &Path) -> Option<String> {
+    // Two entries for one folder (an edit by an administrator, a migration tool) leave it unclear
+    // whose profile it is, so nobody gets the right.
+    let mut matching = profiles
+        .entries
+        .iter()
+        .filter(|entry| same_windows_path(&entry.path, path));
+    let entry = matching.next()?;
+    matching
+        .next()
+        .is_none()
+        .then(|| entry.sid.clone())
+        .filter(|sid| is_account_sid(sid))
+}
+
+/// `S-1-5-21-…` or `S-1-12-1-…`: digits and dashes only, so the SID is safe in a script.
+pub(crate) fn is_account_sid(sid: &str) -> bool {
+    (sid.starts_with("S-1-5-21-") || sid.starts_with("S-1-12-1-"))
+        && sid
+            .split('-')
+            .skip(1)
+            .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
+}
+
 /// The profile that a SYSTEM job reads when no `--user-home` names one: the `ProfileImagePath` of
 /// the SID of the token of this process. `USERPROFILE` is the caller's own word, and a standard
 /// user can point it at the profile of another account, so it is never the source on Windows.
@@ -776,6 +808,50 @@ pub(crate) fn machine_fix(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_sid_of_a_profile_comes_from_the_list_and_only_in_the_shape_of_an_account() {
+        let profile = std::path::PathBuf::from(r"C:\Users\fictional");
+        let listed = |sid: &str| super::ProfileList {
+            own_sid: None,
+            entries: vec![super::ProfileEntry {
+                sid: sid.into(),
+                path: profile.clone(),
+            }],
+        };
+        assert_eq!(
+            super::profile_sid_in(listed("S-1-5-21-1-2-3-1001"), &profile).as_deref(),
+            Some("S-1-5-21-1-2-3-1001")
+        );
+        assert_eq!(
+            super::profile_sid_in(
+                listed("S-1-5-21-1-2-3-1001"),
+                std::path::Path::new(r"C:\Users\other")
+            ),
+            None
+        );
+        // Two entries for one folder: unclear whose it is, so no reader.
+        let twice = super::ProfileList {
+            own_sid: None,
+            entries: ["S-1-5-21-1-2-3-1001", "S-1-5-21-1-2-3-1002"]
+                .into_iter()
+                .map(|sid| super::ProfileEntry {
+                    sid: sid.into(),
+                    path: profile.clone(),
+                })
+                .collect(),
+        };
+        assert_eq!(super::profile_sid_in(twice, &profile), None);
+        // A SID that is not an account, or that holds a character a script reads, is no reader.
+        for bad in [
+            "S-1-5-18",
+            "S-1-5-21-1'; calc; '",
+            "S-1-5-21-",
+            "BUILTIN\\Users",
+        ] {
+            assert_eq!(super::profile_sid_in(listed(bad), &profile), None, "{bad}");
+        }
+    }
+
     use super::*;
 
     fn version(text: &str) -> Version {

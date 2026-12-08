@@ -120,7 +120,6 @@ impl std::error::Error for NeedsElevation {}
 
 /// The name of a TPM key: `open-pact-<sha256 of the home path>-<uuid>`. The code that creates the
 /// key and the code that deletes it share this form.
-#[cfg(any(windows, test))]
 pub(super) fn tpm_key_name(home_path: &std::ffi::OsStr, unique: &uuid::Uuid) -> String {
     format!(
         "open-pact-{}-{unique}",
@@ -131,7 +130,6 @@ pub(super) fn tpm_key_name(home_path: &std::ffi::OsStr, unique: &uuid::Uuid) -> 
 /// Whether `name` is a TPM key name that was made for the home at `home_path`: the hash in it is
 /// the hash of that path. A marker can be rewritten, so a delete checks this before it deletes the
 /// key that the marker names.
-#[cfg(any(windows, test))]
 pub(super) fn tpm_key_belongs_to(name: &str, home_path: &std::ffi::OsStr) -> bool {
     let Some(rest) = name.strip_prefix("open-pact-") else {
         return false;
@@ -553,6 +551,12 @@ impl DeviceKey {
         stores: &[KeyStore],
     ) -> Result<bool> {
         Self::same_identities(home, approved, stores)
+    }
+
+    /// Whether the TPM key `name` was made for `home` (its name holds the hash of this home's
+    /// path). A marker can hold the name of another home's key.
+    pub(crate) fn tpm_key_is_of_home(home: &Path, name: &str) -> bool {
+        std::fs::canonicalize(home).is_ok_and(|path| tpm_key_belongs_to(name, path.as_os_str()))
     }
 
     /// The account that may delete the TPM key of `home`, in words: the account that made the

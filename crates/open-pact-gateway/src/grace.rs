@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 
-use open_pact_core::{FirstFailures, GraceEnds, NotCollected, Pseudonym};
+use open_pact_core::{FirstFailures, GraceEnds, NotCollected, Pseudonym, ValueSeen};
 use sqlx::PgConnection;
 use time::OffsetDateTime;
 
@@ -16,29 +16,77 @@ pub async fn load(
 /// The stored starts, and which of them began because the signed manifest does not collect the
 /// control. A row with no cause (written before the column, or by an older pod) is a failure by
 /// value.
+#[cfg(test)]
 pub async fn load_with_causes(
     conn: &mut PgConnection,
     device: &Pseudonym,
     manifest: &str,
 ) -> sqlx::Result<(FirstFailures, NotCollected)> {
-    let rows: Vec<(String, OffsetDateTime, Option<String>)> = sqlx::query_as(
-        "SELECT control, first_failed_at, cause FROM control_failures WHERE pseudonym = $1 AND manifest_hash = $2",
+    let (failures, waiting, ..) = load_state(conn, device, manifest).await?;
+    Ok((failures, waiting))
+}
+
+/// The stored starts, the causes of them, which failures showed a known failing value, and the
+/// device's value starts. A value start of a control is the earliest of its known failure and every
+/// row with the cause `value` under any registration. The start of a control is the one value the
+/// decision uses and `save` writes back: the known failure's start when there is one, else the
+/// earliest start the device holds under any registration (a wait for acceptance keeps its own start
+/// while the active manifest does not collect the control; once it collects it again, the evaluation
+/// takes the value start, so a wait never hides it). The known failure of a device and control (`known_failures`) has one owner, the device: it belongs to
+/// no registration, so it is read the same under every one, and a registration that goes takes
+/// nothing with it. Per control: a known failure decides, with its stored start as it is, also when
+/// this registration waits for the owner's acceptance of the control; a row that never saw a known
+/// value keeps its own start and cause.
+pub async fn load_state(
+    conn: &mut PgConnection,
+    device: &Pseudonym,
+    manifest: &str,
+) -> sqlx::Result<(FirstFailures, NotCollected, ValueSeen, FirstFailures)> {
+    let own: Vec<(String, OffsetDateTime, Option<String>)> = sqlx::query_as(
+        "SELECT control, first_failed_at, cause FROM control_failures \
+         WHERE pseudonym = $1 AND manifest_hash = $2",
     )
     .bind(device.as_str())
     .bind(manifest)
+    .fetch_all(&mut *conn)
+    .await?;
+    let known: Vec<(String, OffsetDateTime)> =
+        sqlx::query_as("SELECT control, first_failed_at FROM known_failures WHERE pseudonym = $1")
+            .bind(device.as_str())
+            .fetch_all(&mut *conn)
+            .await?;
+    let known: FirstFailures = known.into_iter().collect();
+    let earliest: Vec<(String, OffsetDateTime)> = sqlx::query_as(
+        "SELECT control, min(first_failed_at) FROM control_failures \
+         WHERE pseudonym = $1 AND COALESCE(cause, 'value') = 'value' GROUP BY control",
+    )
+    .bind(device.as_str())
     .fetch_all(conn)
     .await?;
-    let waiting = rows
-        .iter()
-        .filter(|(_, _, cause)| cause.as_deref() == Some(NOT_COLLECTED))
-        .map(|(control, ..)| control.clone())
-        .collect();
-    Ok((
-        rows.into_iter()
-            .map(|(control, start, _)| (control, start))
-            .collect(),
-        waiting,
-    ))
+    let (mut failures, mut waiting, mut seen) =
+        (FirstFailures::new(), NotCollected::new(), ValueSeen::new());
+    for (control, start, cause) in own {
+        if known.contains_key(&control) {
+            continue;
+        }
+        if cause.as_deref() == Some(NOT_COLLECTED) {
+            waiting.insert(control.clone());
+            failures.insert(control, start);
+        }
+    }
+    let mut value_starts: FirstFailures = earliest.into_iter().collect();
+    for (control, start) in known {
+        seen.insert(control.clone());
+        let earliest = value_starts.entry(control).or_insert(start);
+        *earliest = (*earliest).min(start);
+    }
+    for (control, start) in &value_starts {
+        failures.entry(control.clone()).or_insert(*start);
+    }
+    for control in &seen {
+        failures.insert(control.clone(), value_starts[control]);
+    }
+    Ok((failures, waiting, seen, value_starts))
 }
 
 const VALUE: &str = "value";
@@ -49,13 +97,23 @@ const NOT_COLLECTED: &str = "not_collected";
 /// follows the newest decision only while the start of the failure stays the same. A failure with a
 /// different cause than the stored one takes the start and the end of this claim: the stored start
 /// belongs to the old cause. A stored row with no cause has the cause `value`.
+///
+/// A control with a known failing value also gets one `known_failures` row for the device. Its start
+/// is the start `failures` carries (`load_state` chose the earliest of the device), and a later
+/// write only moves it earlier. The registration's own row takes that start, so its end follows it. A control in `cleared` (judged passing by a claim that nothing
+/// rejected) loses that row and its rows under every registration: only a pass clears a known
+/// failure. A claim that nothing accepted
+/// passes an empty `cleared`: it may add a failure and never removes a known one.
+#[allow(clippy::too_many_arguments)]
 pub async fn save(
     conn: &mut PgConnection,
     device: &Pseudonym,
     manifest: &str,
     failures: &FirstFailures,
     not_collected: &NotCollected,
+    value_seen: &ValueSeen,
     ends: &GraceEnds,
+    cleared: &BTreeSet<String>,
 ) -> sqlx::Result<()> {
     let controls: Vec<String> = failures.keys().cloned().collect();
     sqlx::query(
@@ -66,8 +124,19 @@ pub async fn save(
     .bind(&controls)
     .execute(&mut *conn)
     .await?;
+    let cleared: Vec<String> = cleared.iter().cloned().collect();
+    for table in ["known_failures", "control_failures"] {
+        sqlx::query(&format!(
+            "DELETE FROM {table} WHERE pseudonym = $1 AND control = ANY($2)"
+        ))
+        .bind(device.as_str())
+        .bind(&cleared)
+        .execute(&mut *conn)
+        .await?;
+    }
     let (mut decided, mut starts, mut deadlines, mut causes) =
         (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let (mut known, mut known_starts) = (Vec::new(), Vec::new());
     for (control, end) in ends {
         if let Some(start) = failures.get(control) {
             decided.push(control.clone());
@@ -78,14 +147,34 @@ pub async fn save(
             } else {
                 VALUE
             });
+            if value_seen.contains(control) {
+                known.push(control.clone());
+                known_starts.push(*start);
+            }
         }
     }
     sqlx::query(
+        "INSERT INTO known_failures (pseudonym, control, first_failed_at) \
+         SELECT $1, k.control, k.start \
+         FROM unnest($2::text[], $3::timestamptz[]) AS k(control, start) \
+         ON CONFLICT (pseudonym, control) DO UPDATE SET \
+             first_failed_at = LEAST(known_failures.first_failed_at, EXCLUDED.first_failed_at)",
+    )
+    .bind(device.as_str())
+    .bind(&known)
+    .bind(&known_starts)
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query(
         "INSERT INTO control_failures (pseudonym, manifest_hash, control, first_failed_at, grace_ends_at, cause) \
-         SELECT $1, $2, * FROM unnest($3::text[], $4::timestamptz[], $5::timestamptz[], $6::text[]) \
+         SELECT $1, $2, d.control, COALESCE(k.first_failed_at, d.start), d.deadline, d.cause \
+         FROM unnest($3::text[], $4::timestamptz[], $5::timestamptz[], $6::text[]) AS d(control, start, deadline, cause) \
+         LEFT JOIN known_failures k ON k.pseudonym = $1 AND k.control = d.control AND d.control = ANY($7) \
          ON CONFLICT (pseudonym, manifest_hash, control) DO UPDATE SET \
              first_failed_at = EXCLUDED.first_failed_at, grace_ends_at = EXCLUDED.grace_ends_at, cause = EXCLUDED.cause \
-         WHERE COALESCE(control_failures.cause, 'value') <> EXCLUDED.cause OR control_failures.first_failed_at = EXCLUDED.first_failed_at",
+         WHERE COALESCE(control_failures.cause, 'value') <> EXCLUDED.cause \
+             OR control_failures.first_failed_at >= EXCLUDED.first_failed_at \
+             OR control_failures.control = ANY($7)",
     )
     .bind(device.as_str())
     .bind(manifest)
@@ -93,6 +182,7 @@ pub async fn save(
     .bind(&starts)
     .bind(&deadlines)
     .bind(&causes)
+    .bind(&known)
     .execute(conn)
     .await?;
     Ok(())
@@ -164,12 +254,18 @@ mod tests {
             "m",
             &both,
             &NotCollected::new(),
+            &ValueSeen::new(),
             &ends_for(&both),
+            &BTreeSet::new(),
         )
         .await
         .unwrap();
         assert_eq!(load(&mut conn, &device, "m").await.unwrap(), both);
-        assert!(load(&mut conn, &device, "other").await.unwrap().is_empty());
+        assert_eq!(
+            load(&mut conn, &device, "other").await.unwrap(),
+            both,
+            "the start of a control is the device's earliest, whatever the registration"
+        );
 
         let later = FirstFailures::from([("firewall".into(), t0 + Duration::hours(1))]);
         save(
@@ -178,7 +274,9 @@ mod tests {
             "m",
             &later,
             &NotCollected::new(),
+            &ValueSeen::new(),
             &ends_for(&later),
+            &BTreeSet::from(["screen_lock".to_string()]),
         )
         .await
         .unwrap();
@@ -194,11 +292,175 @@ mod tests {
             "m",
             &FirstFailures::new(),
             &NotCollected::new(),
+            &ValueSeen::new(),
             &GraceEnds::new(),
+            &BTreeSet::from(["firewall".to_string()]),
         )
         .await
         .unwrap();
         assert!(load(&mut conn, &device, "m").await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL"]
+    async fn the_known_failure_mark_ratchets_and_a_new_cause_or_a_pass_clears_it() {
+        let db = testdb::fresh().await;
+        let device = Pseudonym::of(&PublicKey::from(&dev_key::generate()));
+        testdb::enrolled_device(&db, device.as_str(), "m").await;
+        let mut conn = db.acquire().await.unwrap();
+        let t0: OffsetDateTime =
+            open_pact_core::timestamp::parse_rfc3339("2026-10-12T09:00:00Z").unwrap();
+        let start = FirstFailures::from([("firewall".into(), t0)]);
+        let seen = ValueSeen::from(["firewall".to_string()]);
+
+        // A row an older pod wrote has no mark: not seen.
+        sqlx::query(
+            "INSERT INTO control_failures (pseudonym, manifest_hash, control, first_failed_at) VALUES ($1, 'm', 'firewall', $2)",
+        )
+        .bind(device.as_str())
+        .bind(t0)
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+        assert_eq!(state(&mut conn, &device).await.2, ValueSeen::new());
+
+        // A known failing value of the same failure sets the mark and keeps the start.
+        let later = FirstFailures::from([("firewall".into(), t0)]);
+        save(
+            &mut conn,
+            &device,
+            "m",
+            &later,
+            &NotCollected::new(),
+            &seen,
+            &ends_for(&later),
+            &BTreeSet::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            state(&mut conn, &device).await,
+            (start.clone(), NotCollected::new(), seen.clone())
+        );
+
+        // A racing claim that does not know the mark cannot clear it.
+        save(
+            &mut conn,
+            &device,
+            "m",
+            &start,
+            &NotCollected::new(),
+            &ValueSeen::new(),
+            &ends_for(&start),
+            &BTreeSet::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            state(&mut conn, &device).await.2,
+            seen,
+            "the mark survives an unknown"
+        );
+
+        // A known failure beats a wait for the same control: the stored start and mark stay.
+        let t2 = t0 + Duration::days(2);
+        let waiting = NotCollected::from(["firewall".to_string()]);
+        let by_acceptance = FirstFailures::from([("firewall".into(), t2)]);
+        save(
+            &mut conn,
+            &device,
+            "m",
+            &by_acceptance,
+            &waiting,
+            &ValueSeen::new(),
+            &ends_for(&by_acceptance),
+            &BTreeSet::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            state(&mut conn, &device).await,
+            (start.clone(), NotCollected::new(), seen.clone())
+        );
+
+        // A pass deletes the row, so a later failure starts with no mark.
+        save(
+            &mut conn,
+            &device,
+            "m",
+            &FirstFailures::new(),
+            &NotCollected::new(),
+            &ValueSeen::new(),
+            &GraceEnds::new(),
+            &BTreeSet::from(["firewall".to_string()]),
+        )
+        .await
+        .unwrap();
+        assert_eq!(state(&mut conn, &device).await.2, ValueSeen::new());
+    }
+
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL"]
+    async fn a_new_registration_reads_the_known_failures_of_the_older_one_and_a_pass_clears_all() {
+        let db = testdb::fresh().await;
+        let device = Pseudonym::of(&PublicKey::from(&dev_key::generate()));
+        let mut conn = db.acquire().await.unwrap();
+        let t0: OffsetDateTime =
+            open_pact_core::timestamp::parse_rfc3339("2026-10-12T09:00:00Z").unwrap();
+        let known = FirstFailures::from([("firewall".into(), t0), ("screen_lock".into(), t0)]);
+        let seen = ValueSeen::from(["firewall".to_string()]);
+        for manifest in ["m", "m2", "m3"] {
+            testdb::enrolled_device(&db, device.as_str(), manifest).await;
+        }
+        save(
+            &mut conn,
+            &device,
+            "m",
+            &known,
+            &NotCollected::new(),
+            &seen,
+            &ends_for(&known),
+            &BTreeSet::new(),
+        )
+        .await
+        .unwrap();
+
+        let (read, waiting, read_seen, _) = load_state(&mut conn, &device, "m2").await.unwrap();
+        assert_eq!(
+            read, known,
+            "a known failure and the earliest start of the device are read across registrations"
+        );
+        assert!(waiting.is_empty());
+        assert_eq!(read_seen, seen);
+        assert_eq!(load(&mut conn, &device, "m").await.unwrap(), known);
+
+        // The new registration passes the control: no registration brings the failure back.
+        save(
+            &mut conn,
+            &device,
+            "m2",
+            &FirstFailures::new(),
+            &NotCollected::new(),
+            &ValueSeen::new(),
+            &GraceEnds::new(),
+            &BTreeSet::from(["firewall".to_string(), "screen_lock".to_string()]),
+        )
+        .await
+        .unwrap();
+        for manifest in ["m", "m2", "m3"] {
+            assert!(
+                load(&mut conn, &device, manifest).await.unwrap().is_empty(),
+                "{manifest}"
+            );
+        }
+    }
+
+    async fn state(
+        conn: &mut PgConnection,
+        device: &Pseudonym,
+    ) -> (FirstFailures, NotCollected, ValueSeen) {
+        let (failures, waiting, seen, _) = load_state(conn, device, "m").await.unwrap();
+        (failures, waiting, seen)
     }
 
     fn ends_for(failures: &FirstFailures) -> GraceEnds {
@@ -228,7 +490,9 @@ mod tests {
             "m",
             &start,
             &NotCollected::new(),
+            &ValueSeen::new(),
             &GraceEnds::from([("firewall".into(), Some(end_1))]),
+            &BTreeSet::new(),
         )
         .await
         .unwrap();
@@ -238,7 +502,9 @@ mod tests {
             "m",
             &start,
             &NotCollected::new(),
+            &ValueSeen::new(),
             &GraceEnds::from([("firewall".into(), Some(end_7))]),
+            &BTreeSet::new(),
         )
         .await
         .unwrap();
@@ -255,7 +521,9 @@ mod tests {
             "m",
             &later,
             &NotCollected::new(),
+            &ValueSeen::new(),
             &moved,
+            &BTreeSet::new(),
         )
         .await
         .unwrap();
@@ -287,7 +555,9 @@ mod tests {
             "m",
             &by_value,
             &NotCollected::new(),
+            &ValueSeen::new(),
             &ends_for(&by_value),
+            &BTreeSet::new(),
         )
         .await
         .unwrap();
@@ -300,9 +570,18 @@ mod tests {
         let by_acceptance = FirstFailures::from([("firewall".into(), t2)]);
         let end = t2 + Duration::days(1);
         let ends = GraceEnds::from([("firewall".into(), Some(end))]);
-        save(&mut conn, &device, "m", &by_acceptance, &waiting, &ends)
-            .await
-            .unwrap();
+        save(
+            &mut conn,
+            &device,
+            "m",
+            &by_acceptance,
+            &waiting,
+            &ValueSeen::new(),
+            &ends,
+            &BTreeSet::new(),
+        )
+        .await
+        .unwrap();
         assert_eq!(
             load_with_causes(&mut conn, &device, "m").await.unwrap(),
             (by_acceptance.clone(), waiting.clone()),
@@ -320,7 +599,9 @@ mod tests {
             "m",
             &racing,
             &waiting,
+            &ValueSeen::new(),
             &ends_for(&racing),
+            &BTreeSet::new(),
         )
         .await
         .unwrap();
@@ -370,7 +651,9 @@ mod tests {
             "m",
             &later,
             &NotCollected::new(),
+            &ValueSeen::new(),
             &ends_for(&later),
+            &BTreeSet::new(),
         )
         .await
         .unwrap();
@@ -389,7 +672,9 @@ mod tests {
             "m",
             &by_acceptance,
             &waiting,
+            &ValueSeen::new(),
             &ends_for(&by_acceptance),
+            &BTreeSet::new(),
         )
         .await
         .unwrap();
@@ -611,7 +896,9 @@ mod tests {
                 "m",
                 &failures,
                 &NotCollected::new(),
+                &ValueSeen::new(),
                 &ends_for(&failures),
+                &BTreeSet::new(),
             )
             .await
             .unwrap();
@@ -642,7 +929,9 @@ mod tests {
             "m",
             &stale,
             &NotCollected::new(),
+            &ValueSeen::new(),
             &GraceEnds::new(),
+            &BTreeSet::new(),
         )
         .await
         .unwrap();

@@ -242,8 +242,8 @@ mod proto {
     }
 
     fn hmac_sha256(key: &[u8], data: &[u8]) -> Vec<u8> {
-        let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, key);
-        ring::hmac::sign(&key, data).as_ref().to_vec()
+        let key = aws_lc_rs::hmac::Key::new(aws_lc_rs::hmac::HMAC_SHA256, key);
+        aws_lc_rs::hmac::sign(&key, data).as_ref().to_vec()
     }
 
     /// KDFa with SHA-256 (TPM 2.0 Part 1, 11.4.10.2).
@@ -568,7 +568,7 @@ mod proto {
     /// Verifies an RSASSA-PKCS1-v1_5 signature, raw or as TPMT_SIGNATURE, and returns the hash
     /// algorithm that it used. A raw signature is tried with SHA-256, then SHA-1.
     fn verify_rsa(public: &Public, message: &[u8], signature: &[u8]) -> Result<&'static str> {
-        use ring::signature::{
+        use aws_lc_rs::signature::{
             RSA_PKCS1_2048_8192_SHA1_FOR_LEGACY_USE_ONLY as SHA1,
             RSA_PKCS1_2048_8192_SHA256 as SHA256, RsaParameters,
         };
@@ -597,7 +597,7 @@ mod proto {
             (r.tpm2b()?, vec![candidate])
         };
         let exponent = exponent.to_be_bytes();
-        let key = ring::signature::RsaPublicKeyComponents {
+        let key = aws_lc_rs::signature::RsaPublicKeyComponents {
             n: modulus.as_slice(),
             e: trim(&exponent),
         };
@@ -1253,7 +1253,8 @@ mod proto {
 
     /// ECDSA P-256 verification of an r||s signature over a SHA-1 digest, through BCrypt.
     fn verify_ecdsa_sha1(x: &[u8], y: &[u8], message: &[u8], signature: &[u8]) -> Result<bool> {
-        let digest = ring::digest::digest(&ring::digest::SHA1_FOR_LEGACY_USE_ONLY, message);
+        let digest =
+            aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA1_FOR_LEGACY_USE_ONLY, message);
         let mut blob = BCRYPT_ECDSA_PUBLIC_P256_MAGIC.to_le_bytes().to_vec();
         blob.extend_from_slice(&32u32.to_le_bytes());
         blob.extend_from_slice(x);

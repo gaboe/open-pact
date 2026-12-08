@@ -7,8 +7,117 @@ use gpui_component::Icon;
 use gpui_kit_assets::IconName;
 use open_pact_core::timestamp::parse_rfc3339;
 use runner::rejection::this_os;
-use runner::status_text::is_unmapped_rejection;
+use runner::status_text::{grouping_manifest, is_unmapped_rejection};
 use time::OffsetDateTime;
+
+/// What the open window shows for the last check of this device: the results, the time in the
+/// footer and the line under the Check now button.
+pub(super) struct ShownCheck<'a> {
+    /// The check of this window, when it is the newest source. Its controls fill the list.
+    pub local: Option<&'a ClaimReport>,
+    /// The list shows what the SYSTEM job measured.
+    pub job_results: bool,
+    /// The time (RFC 3339) of the newest source.
+    pub checked_at: Option<&'a str>,
+    /// The line under the button.
+    pub line: Option<crate::CheckLine>,
+}
+
+/// The one place that decides what the window shows of the checks. Each outcome of the window only
+/// stores its data; this reads the sources and takes the newest by the time it measured: the check
+/// of this window, what the SYSTEM job measured (only while the job measures and sends on this
+/// device), and the last claim the status reports. The job wins a tie, then the window's check.
+pub(super) fn shown_check<'a>(
+    status: &'a Report,
+    local: Option<&'a ClaimReport>,
+    line: Option<&'a crate::CheckLine>,
+) -> ShownCheck<'a> {
+    use crate::CheckLine;
+    let claim = status.last_claim.as_ref();
+    let on_job = status.schedule.measures_in_system_job();
+    let job_text = status
+        .schedule
+        .system_job_last_check
+        .as_deref()
+        .filter(|_| on_job);
+    let job_listed = on_job && !status.schedule.system_job_results.is_empty();
+    let job_at = job_text.and_then(parse_rfc3339);
+    // The job sends a claim of its own run, signed a few seconds after it wrote its time: the same
+    // measurement, so the claim is not a second source (the job's time is the one shown).
+    let claim =
+        claim.filter(|claim| !(job_listed && claim.results == status.schedule.system_job_results));
+    let local = local.filter(|check| !check_is_superseded(&check.sent_at, claim));
+    // Listed from the weakest to the strongest: a later source wins a tie.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Source {
+        Claim,
+        Local,
+        Job,
+    }
+    let mut newest: Option<(Source, Option<OffsetDateTime>)> = None;
+    let candidates = [
+        (
+            Source::Claim,
+            claim.is_some(),
+            claim
+                .and_then(|c| c.sent_at.as_deref())
+                .and_then(parse_rfc3339),
+        ),
+        (
+            Source::Local,
+            local.is_some(),
+            local.and_then(|c| parse_rfc3339(&c.sent_at)),
+        ),
+        (Source::Job, job_text.is_some() || job_listed, job_at),
+    ];
+    for (source, present, at) in candidates {
+        if present && newest.is_none_or(|(_, best)| at >= best) {
+            newest = Some((source, at));
+        }
+    }
+    let source = newest.map(|(source, _)| source);
+    let job_line = || job_text.map(|at| CheckLine::SystemJobDone(at.to_owned()));
+    // The job's time beats a time of the click when it is newer (or equal, for the check of a
+    // window). A time that cannot be read is kept as it is.
+    let job_newer = |at: Option<OffsetDateTime>, ties: bool| match (job_at, at) {
+        (Some(job), Some(at)) => job > at || (ties && job == at),
+        (Some(_), None) => true,
+        _ => false,
+    };
+    let line = match line {
+        None => job_line(),
+        // A failure has no measured time; it stays until the next check or screen.
+        Some(failed @ CheckLine::Failed(_)) => Some(failed.clone()),
+        Some(CheckLine::Accepted(at) | CheckLine::Rejected(at)) => {
+            let time = parse_rfc3339(at);
+            let overtaken = time.is_some() && check_is_superseded(at, claim);
+            if overtaken || (time.is_some() && job_newer(time, true)) {
+                job_line()
+            } else {
+                line.cloned()
+            }
+        }
+        Some(CheckLine::SystemJobDone(at) | CheckLine::SystemJobLate(at)) => {
+            if !on_job {
+                None
+            } else if job_newer(parse_rfc3339(at), false) {
+                job_line()
+            } else {
+                line.cloned()
+            }
+        }
+    };
+    ShownCheck {
+        local: local.filter(|_| source == Some(Source::Local)),
+        job_results: job_listed && source == Some(Source::Job),
+        checked_at: match source {
+            Some(Source::Local) => local.map(|check| check.sent_at.as_str()),
+            Some(Source::Job) => job_text,
+            _ => None,
+        },
+        line,
+    }
+}
 
 /// The icon of an item: the control it is about, else the job or the VPN, else a neutral one.
 /// A manifest waits for the owner: the status names the review of a manifest the gateway
@@ -219,11 +328,9 @@ impl AppView {
             .iter()
             .map(|issue| issue_view_local(w, issue, sent_at, self.clock.as_deref(), &device))
             .collect();
-        // A check that the status has overtaken is not shown: the status holds the last claim.
-        let last_check = self
-            .last_check
-            .as_ref()
-            .filter(|check| !check_is_superseded(&check.sent_at, status.last_claim.as_ref()));
+        // One decision for the results and the line under the button: see `shown_check`.
+        let shown_check = shown_check(status, self.last_check.as_ref(), self.check_line.as_ref());
+        let last_check = shown_check.local;
         let refused = last_check.is_some_and(|check| !check.accepted)
             || status
                 .last_claim
@@ -445,7 +552,7 @@ impl AppView {
         let count = rows.len();
         // The device key is a file: the card says where, in plain info style, not as an error.
         let key_line = self.key_file.as_ref().map(|path| {
-            (w.engine.device_key_file)(&path.display().to_string(), self.key_reason.as_deref())
+            (w.engine.device_key_file)(&runner::text::shown_path(path), self.key_reason.as_deref())
         });
         result = result.child(div().flex().flex_col().px(px(18.)).py(px(4.)).children(
             rows.into_iter().enumerate().map(|(index, (key, value))| {
@@ -469,16 +576,16 @@ impl AppView {
         }
 
         // The footer: when the device was last checked, and the two buttons.
-        let checked = last_check
-            .map(|check| check.sent_at.as_str())
+        let checked = shown_check
+            .checked_at
             .or(sent_at)
             .and_then(parse_rfc3339)
             .and_then(|time| (w.time.short_date_time)(runner::zone::to_local(time)))
             .map(|when| (w.issue.checked_at)(&when));
         let check_now = check_button(w, self.running_check);
         let view_for_check = cx.entity();
-        let check_line = self
-            .check_line
+        let check_line = shown_check
+            .line
             .as_ref()
             .map(|line| check_line_text(w, line));
         result = result.child(
@@ -685,30 +792,84 @@ impl AppView {
         view =
             view.child(self.rules_card(w, cx, company, version, verified, review_pending(status)));
         if self.all_controls {
-            let mut every = table();
+            let mut every_rows: Vec<(String, (AnyElement, AnyElement))> = Vec::new();
             if let Some(check) = last_check {
                 for control in &check.controls {
-                    let (name, value, ok) = result_control(w, control);
-                    every = every.child(row(
-                        name,
-                        div()
-                            .text_color(rgb(if ok { pal().good } else { pal().bad }))
-                            .child(value),
+                    let (name, value, ok) = result_control(w, control, this_os());
+                    let value = div()
+                        .text_color(rgb(if ok { pal().good } else { pal().bad }))
+                        .child(value);
+                    every_rows.push((
+                        control.id.clone(),
+                        (name.into_any_element(), value.into_any_element()),
+                    ));
+                }
+            } else if shown_check.job_results {
+                // The job may have measured without sending (off the VPN, with a plan that sends
+                // on it only), so its own values are newer than the last claim.
+                for (id, value) in &status.schedule.system_job_results {
+                    every_rows.push((
+                        id.clone(),
+                        (
+                            control_label(w, id, this_os()).into_any_element(),
+                            runner::status_text::result_shown(w, id, value).into_any_element(),
+                        ),
                     ));
                 }
             } else if let Some(claim) = status.last_claim.as_ref() {
                 for (id, value) in &claim.results {
-                    every = every.child(row(
-                        control_label(w, id),
-                        result_value(w, id, &value.to_string()),
+                    every_rows.push((
+                        id.clone(),
+                        (
+                            control_label(w, id, this_os()).into_any_element(),
+                            runner::status_text::result_shown(w, id, value).into_any_element(),
+                        ),
                     ));
+                }
+            }
+            let (shown_rows, other_rows) =
+                split_other_systems(every_rows, grouping_manifest(status, &device), this_os());
+            let mut every = table();
+            for (_, (name, value)) in shown_rows {
+                every = every.child(row(name, value));
+            }
+            if !other_rows.is_empty() {
+                let count = i64::try_from(other_rows.len()).unwrap_or(i64::MAX);
+                let label = if self.other_systems_open {
+                    w.status.hide_other_systems.to_owned()
+                } else {
+                    (w.status.other_systems_rules)(count)
+                };
+                every = every.child(
+                    self.in_view(
+                        "other-systems",
+                        Button::new("other-systems")
+                            .label(label)
+                            .ghost()
+                            .small()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.other_systems_open = !this.other_systems_open;
+                                cx.notify();
+                            })),
+                        cx,
+                    ),
+                );
+                if self.other_systems_open {
+                    for (_, (name, value)) in other_rows {
+                        every = every.child(row(name, value));
+                    }
                 }
             }
             let mut every_card = card()
                 .gap(px(10.))
                 .child(label(w.status.every_check))
                 .child(every);
-            for limitation in &status.limitations {
+            // The certificate sentence is a note for IT: the CLI text and the JSON keep it.
+            for limitation in status
+                .limitations
+                .iter()
+                .filter(|text| *text != open_pact_client::status::CERTIFICATE_LIMITATION)
+            {
                 every_card = every_card.child(note(library_text(w, limitation)));
             }
             view = view.child(every_card);
@@ -1064,6 +1225,33 @@ fn install_job_operation(machine_msi: bool) -> Operation {
     }
 }
 
+/// A row of the all-results list, with the id of its control first.
+type IdRow<T> = (String, T);
+
+/// Splits the rows of the all-results list into the rows to show and the rows of rules that only
+/// other systems ask for. A row is one of those when the manifest's requirement for `os` is exactly
+/// `n/a`. A row that the manifest does not name, or a list without an OS, stays shown.
+pub(super) fn split_other_systems<T>(
+    rows: Vec<IdRow<T>>,
+    manifest: Option<&open_pact_core::Manifest>,
+    os: Option<open_pact_core::Os>,
+) -> (Vec<IdRow<T>>, Vec<IdRow<T>>) {
+    let (other, shown): (Vec<IdRow<T>>, Vec<IdRow<T>>) = rows.into_iter().partition(|(id, _)| {
+        let (Some(manifest), Some(os)) = (manifest, os) else {
+            return false;
+        };
+        manifest.body().controls.iter().any(|control| {
+            control.id == *id
+                && matches!(
+                    control.required.get(&os),
+                    Some(open_pact_core::Accepted::Values(values))
+                        if values.0.len() == 1 && values.0.contains("n/a")
+                )
+        })
+    });
+    (shown, other)
+}
+
 #[cfg(test)]
 mod tests {
     // Named imports: a glob would bring in the `#[gpui::test]` macro in place of `#[test]`.
@@ -1277,5 +1465,92 @@ mod tests {
         );
         assert_eq!(ring_colors(false, 0, 1, false, true), vec![pal().warn]);
         assert_eq!(ring_colors(true, 0, 0, false, true), vec![pal().ring_track]);
+    }
+}
+
+#[cfg(test)]
+mod other_systems_tests {
+    use super::split_other_systems;
+    use open_pact_core::{Manifest, Os};
+    use runner::lang::Lang;
+
+    /// A fictional manifest: the firewall is required on Windows only, the password length on
+    /// macOS only, so each OS has one rule for the other systems.
+    fn fixture() -> Manifest {
+        let text = runner::samples::manifest_text(
+            "[[control]]
+id = \"firewall\"
+check = \"builtin:firewall@1\"
+output = [\"on\", \"off\", \"unknown\", \"n/a\"]
+required = { macos = \"n/a\", windows = \"on\", linux = \"n/a\" }
+grace = \"1d\"
+
+[[control]]
+id = \"password_min_length\"
+check = \"builtin:password_min_length@1\"
+output = { integer = { min = 0, max = 2147483647 }, values = [\"n/a\"] }
+required = { macos = { min = 10 }, windows = \"n/a\", linux = \"n/a\" }
+grace = \"1d\"
+",
+        );
+        Manifest::parse(text.as_bytes()).expect("a fictional manifest")
+    }
+
+    fn ids(rows: &[(String, ())]) -> Vec<&str> {
+        rows.iter().map(|(id, _)| id.as_str()).collect()
+    }
+
+    fn rows() -> Vec<(String, ())> {
+        ["firewall", "password_min_length", "not_in_manifest"]
+            .map(|id| (id.to_owned(), ()))
+            .to_vec()
+    }
+
+    #[test]
+    fn on_macos_the_windows_rule_is_folded_and_the_macos_rule_stays() {
+        let manifest = fixture();
+        let (shown, other) = split_other_systems(rows(), Some(&manifest), Some(Os::Macos));
+        assert_eq!(ids(&shown), ["password_min_length", "not_in_manifest"]);
+        assert_eq!(ids(&other), ["firewall"]);
+    }
+
+    #[test]
+    fn on_windows_the_macos_and_linux_rules_are_folded() {
+        let manifest = fixture();
+        let (shown, other) = split_other_systems(rows(), Some(&manifest), Some(Os::Windows));
+        assert_eq!(ids(&shown), ["firewall", "not_in_manifest"]);
+        assert_eq!(ids(&other), ["password_min_length"]);
+    }
+
+    #[test]
+    fn on_linux_the_windows_and_macos_rules_are_folded() {
+        let manifest = fixture();
+        let (shown, other) = split_other_systems(rows(), Some(&manifest), Some(Os::Linux));
+        assert_eq!(ids(&shown), ["not_in_manifest"]);
+        assert_eq!(ids(&other), ["firewall", "password_min_length"]);
+    }
+
+    #[test]
+    fn without_a_manifest_or_an_os_nothing_is_folded() {
+        let manifest = fixture();
+        let (shown, other) = split_other_systems(rows(), None, Some(Os::Macos));
+        assert_eq!(shown.len(), 3);
+        assert!(other.is_empty());
+        let (shown, other) = split_other_systems(rows(), Some(&manifest), None);
+        assert_eq!(shown.len(), 3);
+        assert!(other.is_empty());
+    }
+
+    #[test]
+    fn the_row_text_is_czech_and_english_with_the_plural_forms() {
+        let cs = &Lang::Cs.words().status;
+        assert_eq!((cs.other_systems_rules)(1), "+ 1 pravidlo pro jiné systémy");
+        assert_eq!((cs.other_systems_rules)(3), "+ 3 pravidla pro jiné systémy");
+        assert_eq!((cs.other_systems_rules)(6), "+ 6 pravidel pro jiné systémy");
+        assert_eq!(cs.hide_other_systems, "Skrýt pravidla pro jiné systémy");
+        let en = &Lang::En.words().status;
+        assert_eq!((en.other_systems_rules)(1), "+ 1 rule for other systems");
+        assert_eq!((en.other_systems_rules)(6), "+ 6 rules for other systems");
+        assert_eq!(en.hide_other_systems, "Hide rules for other systems");
     }
 }

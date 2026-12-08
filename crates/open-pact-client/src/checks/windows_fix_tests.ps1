@@ -248,6 +248,45 @@ try {
         if ($actual.ContainsKey('screen_savers')) { Assert ($actual.screen_savers -like '0|*') "Expected interactive user's disabled timer, got $($actual.screen_savers)" }
         else { Assert ($actual.screen_active -eq '0') "Expected interactive user's disabled timer, got SYSTEM $($actual.screen_active)" }
     }
+    Case '12 an administrator or SYSTEM reads BitLocker through WMI and gets the Shell codes' {
+        $admin = $true
+        $script:state = @{Conversion=1; Protection=1}
+        function Get-CimInstance { return [pscustomobject]@{DriveLetter='C:'} }
+        function Invoke-CimMethod {
+            param($InputObject, $MethodName)
+            if ($MethodName -eq 'GetConversionStatus') { return [pscustomobject]@{ReturnValue=0; ConversionStatus=$script:state.Conversion} }
+            return [pscustomobject]@{ReturnValue=0; ProtectionStatus=$script:state.Protection}
+        }
+        function New-Object { throw 'The Shell object must not be needed' }
+        foreach ($case in @(
+            @{Conversion=1; Protection=1; Code='1'},
+            @{Conversion=1; Protection=0; Code='5'},
+            @{Conversion=0; Protection=0; Code='2'},
+            @{Conversion=2; Protection=1; Code='3'},
+            @{Conversion=3; Protection=1; Code='4'}
+        )) {
+            $script:state = $case
+            $actual = (Tokens @(Section 'bitlocker')).bitlocker
+            Assert ($actual -eq $case.Code) "Conversion $($case.Conversion) and protection $($case.Protection): expected $($case.Code), got '$actual'"
+        }
+    }
+    Case '13 a failed WMI read falls back to the Shell property, and a standard user never asks WMI' {
+        $admin = $true
+        function Get-CimInstance { throw 'No WMI' }
+        function New-Object {
+            param($ComObject)
+            $self = [pscustomobject]@{} | Add-Member ScriptMethod ExtendedProperty { param($n) return '1' } -PassThru
+            return [pscustomobject]@{} | Add-Member ScriptMethod NameSpace { param($d) return [pscustomobject]@{Self=$self} }.GetNewClosure() -PassThru
+        }
+        $actual = (Tokens @(Section 'bitlocker')).bitlocker
+        Assert ($actual -eq '1') "Expected the Shell code when WMI fails, got '$actual'"
+        $admin = $false
+        $script:asked = $false
+        function Get-CimInstance { $script:asked = $true; throw 'No WMI' }
+        $actual = (Tokens @(Section 'bitlocker')).bitlocker
+        Assert (-not $script:asked) 'A standard user must not query Win32_EncryptableVolume'
+        Assert ($actual -eq '1') "Expected the Shell code for a standard user, got '$actual'"
+    }
 } finally { Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue }
 if ($failures.Count -gt 0) { throw "$($failures.Count) Windows fix regressions failed: $($failures -join ', ')" }
 Write-Output 'Windows fix source fixtures passed'

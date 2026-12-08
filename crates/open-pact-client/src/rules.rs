@@ -47,8 +47,8 @@ pub struct RulesTerms {
 
 #[derive(Debug, Serialize)]
 pub struct SystemRules {
-    /// `macos`, `windows` or `linux`.
-    pub os: String,
+    /// The system of this section.
+    pub os: open_pact_core::Os,
     /// This computer runs this system.
     pub here: bool,
     pub controls: Vec<SystemControl>,
@@ -87,7 +87,7 @@ pub(crate) fn terms_of(
         systems: order
             .into_iter()
             .map(|os| SystemRules {
-                os: os.to_string(),
+                os,
                 here: os == here,
                 controls: body
                     .controls
@@ -1044,14 +1044,18 @@ mod tests {
         assert_eq!(terms.issuer, manifest.body().issuer);
         assert_eq!(terms.gateway, "https://pact.example.com");
         assert_eq!(terms.retention, manifest.body().claim_retention.to_string());
-        let systems: Vec<(&str, bool)> = terms
+        let systems: Vec<(open_pact_core::Os, bool)> = terms
             .systems
             .iter()
-            .map(|system| (system.os.as_str(), system.here))
+            .map(|system| (system.os, system.here))
             .collect();
         assert_eq!(
             systems,
-            [("windows", true), ("macos", false), ("linux", false)]
+            [
+                (open_pact_core::Os::Windows, true),
+                (open_pact_core::Os::Macos, false),
+                (open_pact_core::Os::Linux, false),
+            ]
         );
         for system in &terms.systems {
             assert_eq!(system.controls.len(), manifest.body().controls.len());

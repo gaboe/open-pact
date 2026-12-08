@@ -171,6 +171,6 @@ fn signed_null_claim_passes_but_a_clearing_time_does_not() {
     );
     claim.results.insert("log_cleared".into(), "null".into());
     assert!(
-        matches!(evaluate(&manifest, &claim, claim.time, &FirstFailures::new()).decision, Decision::Deny { reasons } if reasons.iter().any(|r| r.breaks_disclosure_contract()))
+        matches!(evaluate(&manifest, &claim, claim.time, &FirstFailures::new()).decision, Decision::Deny { reasons, .. } if reasons.iter().any(|r| r.breaks_disclosure_contract()))
     );
 }

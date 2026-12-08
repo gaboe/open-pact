@@ -487,6 +487,41 @@ async fn an_unreachable_gateway_retains_local_evidence_and_reports_unknown_live_
 }
 
 #[tokio::test]
+async fn the_deadline_note_shows_only_when_a_deadline_is_unknown() {
+    let fixture = Fixture::new("grace_warning").await;
+    let mut report = fixture.report(true).await;
+    assert!(
+        report
+            .issues
+            .iter()
+            .all(|issue| !issue.deadline.starts_with("Exact deadline unknown"))
+    );
+    assert!(
+        !report
+            .limitations
+            .iter()
+            .any(|text| text == DEADLINE_LIMITATION)
+    );
+    assert!(
+        report
+            .limitations
+            .iter()
+            .any(|text| text == CERTIFICATE_LIMITATION)
+    );
+    report.issues[0].deadline = "Exact deadline unknown; the claim time is unreadable.".into();
+    report.finish();
+    report.finish();
+    assert_eq!(
+        report
+            .limitations
+            .iter()
+            .filter(|text| *text == DEADLINE_LIMITATION)
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
 async fn a_relative_deadline_becomes_an_absolute_time() {
     let fixture = Fixture::new("grace_warning").await;
     let report = fixture.report(true).await;
@@ -569,6 +604,36 @@ fn a_stored_nonce_refusal_is_no_verdict() {
             outcome == "unknown",
             "{reasons:?}"
         );
+    }
+}
+
+/// A denial lists the failures with a grace beside the one that denied; an older gateway sends none.
+#[test]
+fn a_stored_denial_keeps_its_warnings() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("claims.jsonl");
+    for (body, warnings) in [
+        (
+            json!({"status":"denied","reasons":["disk_encryption = none, full required"],"warnings":["firewall = off, on required, access ends in 23h"]}),
+            vec!["firewall = off, on required, access ends in 23h"],
+        ),
+        (
+            json!({"status":"denied","reasons":["disk_encryption = none, full required"]}),
+            vec![],
+        ),
+    ] {
+        locallog::append_with_status(
+            &path,
+            b"sent",
+            &serde_json::to_vec(&body).unwrap(),
+            Some(403),
+        )
+        .unwrap();
+        let record = locallog::read(&path).unwrap().pop().unwrap();
+        let (shown, shown_warnings, reasons) = outcome_of(&record).unwrap();
+        assert_eq!(shown, "denied");
+        assert_eq!(shown_warnings, warnings);
+        assert_eq!(reasons, ["disk_encryption = none, full required"]);
     }
 }
 
@@ -1119,6 +1184,52 @@ async fn a_system_job_without_inspection_cannot_produce_ok() {
             .iter()
             .any(|line| line.contains("SYSTEM job installation is unconfirmed"))
     );
+}
+
+#[tokio::test]
+async fn a_system_job_whose_state_shows_a_recent_check_is_a_job_that_works() {
+    let fixture = Fixture::new("auto_on").await;
+    let mut config = DeviceConfig::load(&fixture.home).unwrap();
+    config.auto_send = true;
+    config.run_as = crate::device_config::RunAs::System;
+    config.save(&fixture.home).unwrap();
+    let last = fixture.now.unix_timestamp() - 300;
+    let report = collect_with(
+        &fixture.home,
+        true,
+        false,
+        &std::env::current_exe().unwrap(),
+        fixture.now,
+        |_, _| {
+            Ok(JobInspection::system_works_fixture(
+                crate::machine::MachineClient::Missing,
+                last,
+            ))
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(report.schedule.job_status, Some(JobStatus::SystemWorks));
+    let shown = OffsetDateTime::from_unix_timestamp(last).unwrap();
+    assert_eq!(
+        report.schedule.system_job_last_check.as_deref(),
+        Some(timestamp(shown).as_str())
+    );
+    // No line asks IT to inspect the task, and the app is told to ask the job, not to measure.
+    assert!(
+        !report
+            .limitations
+            .iter()
+            .any(|line| line.contains("unconfirmed")),
+        "{:?}",
+        report.limitations
+    );
+    assert!(report.schedule.job_fix.is_none());
+    assert!(report.schedule.measures_in_system_job());
+    // A job that is missing measures nothing: the app checks itself.
+    let mut missing = report;
+    missing.schedule.job_status = Some(JobStatus::Missing);
+    assert!(!missing.schedule.measures_in_system_job());
 }
 
 #[tokio::test]

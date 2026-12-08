@@ -14,7 +14,7 @@ use open_pact_client::{
     CheckedVersion, CompanyRules, Comparison, FailReason, History, RulesTerms, SystemControl,
     SystemRules, VersionCheck,
 };
-use open_pact_core::{ControlValue, DeviceStatus, ManifestHash, Schedule};
+use open_pact_core::{ControlValue, DeviceStatus, ManifestHash, Os, Schedule};
 use std::collections::BTreeMap;
 
 /// A fictional invitation, as the gateway page at /join gives it.
@@ -93,6 +93,8 @@ fn base() -> Report {
             job_status: None,
             system_job: false,
             system_job_pending: false,
+            system_job_last_check: None,
+            system_job_results: Default::default(),
             pending_job_status: None,
             machine_client: None,
             machine_fix: None,
@@ -247,15 +249,24 @@ pub fn report_system_job_not_ours() -> Report {
     report
 }
 
+/// A SYSTEM job for the whole computer that a standard user cannot inspect, whose state shows a check.
+pub fn report_system_job_works() -> Report {
+    let mut report = online();
+    report.schedule.system_job = true;
+    report.schedule.job =
+        "SYSTEM job; its own state shows a recent check; the task itself is not inspected".into();
+    report.schedule.job_status = Some(JobStatus::SystemWorks);
+    report.schedule.system_job_last_check = Some("2026-11-16T14:30:00Z".into());
+    report.schedule.machine_client = Some(open_pact_client::machine::MachineState::Current);
+    report
+}
+
 /// Four items with buttons: an out of date job, a failed VPN probe, and two gateway findings.
 pub fn report_needs_action() -> Report {
     let mut report = online();
     report.schedule.job = "out of date; OS checked now".into();
     report.schedule.job_status = Some(JobStatus::Outdated);
-    report.limitations = vec![
-        "Exact grace deadlines are unavailable; the gateway returns text, not first-failure times."
-            .into(),
-    ];
+    report.limitations = vec![open_pact_client::status::CERTIFICATE_LIMITATION.into()];
     let finding = |text: &str, fix: &str| {
         issue(
             Urgency::Warning,
@@ -661,10 +672,7 @@ pub fn report_vpn_only() -> Report {
         .warnings
         .clear();
     report.issues = vec![vpn_issue()];
-    report.limitations = vec![
-        "Exact grace deadlines are unavailable; the gateway returns text, not first-failure times."
-            .into(),
-    ];
+    report.limitations = vec![open_pact_client::status::CERTIFICATE_LIMITATION.into()];
     report
 }
 
@@ -885,11 +893,8 @@ pub fn rules_terms() -> RulesTerms {
         requirement: requirement.into(),
         grace: grace.into(),
     };
-    let system = |os: &str, here: bool, controls: Vec<SystemControl>| SystemRules {
-        os: os.into(),
-        here,
-        controls,
-    };
+    let system =
+        |os: Os, here: bool, controls: Vec<SystemControl>| SystemRules { os, here, controls };
     RulesTerms {
         issuer: "Example Corp".into(),
         gateway: "https://pact.example.com".into(),
@@ -906,7 +911,7 @@ pub fn rules_terms() -> RulesTerms {
         schedule: Some(schedule),
         systems: vec![
             system(
-                "macos",
+                Os::Macos,
                 true,
                 vec![
                     control("disk_encryption", "Disk encryption", "one of full", "3d"),
@@ -922,7 +927,7 @@ pub fn rules_terms() -> RulesTerms {
                 ],
             ),
             system(
-                "windows",
+                Os::Windows,
                 false,
                 vec![
                     control("disk_encryption", "Disk encryption", "one of full", "3d"),
@@ -938,7 +943,7 @@ pub fn rules_terms() -> RulesTerms {
                 ],
             ),
             system(
-                "linux",
+                Os::Linux,
                 false,
                 vec![
                     control("disk_encryption", "Disk encryption", "one of full", "7d"),

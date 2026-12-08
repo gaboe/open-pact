@@ -3,6 +3,7 @@
 use crate::admin::FailingControl;
 use crate::words::{Words, library_text, translate};
 use crate::zone;
+use open_pact_core::Os;
 use open_pact_core::timestamp::parse_rfc3339;
 use serde_json::Value;
 use time::OffsetDateTime;
@@ -21,6 +22,21 @@ pub struct Headline {
     pub tone: Tone,
     pub heading: String,
     pub detail: String,
+}
+
+/// A path as the window shows it. On Windows a join of `.config/open-pact` leaves a forward slash
+/// between backslashes, so every separator is shown as a backslash. Display only: the stored path,
+/// and the task id that is made from it, stay as they are.
+pub fn shown_path(path: &std::path::Path) -> String {
+    separators_shown(&path.display().to_string(), cfg!(windows))
+}
+
+fn separators_shown(path: &str, windows: bool) -> String {
+    if windows {
+        path.replace('/', "\\")
+    } else {
+        path.to_owned()
+    }
 }
 
 pub fn short_hash(hash: &str) -> String {
@@ -120,9 +136,11 @@ fn failing_for(w: &Words, first_failed_at: &str, now: OffsetDateTime) -> Option<
 
 /// The name of a control in the words of the language: the name of the built-in catalog in the
 /// table of the words, else the id made readable.
-pub fn control_label(w: &Words, id: &str) -> String {
+/// The name of a control in the words of the language, as the system `os` names it. The
+/// startup check of Windows has its own name there (see `name_on`). `None` is the catalog name.
+pub fn control_label(w: &Words, id: &str, os: Option<Os>) -> String {
     crate::manifest::builtin(id)
-        .map(|known| translate(w.check.names, known.name))
+        .map(|known| translate(w.check.names, crate::rejection::name_on(known, os)))
         .unwrap_or_else(|| humanize(id))
 }
 
@@ -275,7 +293,36 @@ pub fn step_detail(w: &Words, detail: Option<&Value>) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_windows_path_is_shown_with_backslashes_only() {
+        assert_eq!(
+            super::separators_shown(r"C:\Users\x\.config/open-pact\device-tpm.key", true),
+            r"C:\Users\x\.config\open-pact\device-tpm.key"
+        );
+        assert_eq!(
+            super::separators_shown("/home/x/.config/open-pact", false),
+            "/home/x/.config/open-pact"
+        );
+    }
+
     use super::*;
+
+    #[test]
+    fn the_startup_check_takes_the_name_of_the_section_it_is_in() {
+        let w = &crate::words::CS;
+        assert_eq!(
+            control_label(w, "preboot_auth", Some(Os::Windows)),
+            "PIN BitLockeru při spuštění"
+        );
+        assert_eq!(
+            control_label(w, "preboot_auth", Some(Os::Macos)),
+            "Heslo při spuštění"
+        );
+        assert_eq!(
+            control_label(w, "preboot_auth", Some(Os::Linux)),
+            "Heslo při spuštění"
+        );
+    }
     use crate::words::{CS, EN};
     use serde_json::json;
     use time::UtcOffset;

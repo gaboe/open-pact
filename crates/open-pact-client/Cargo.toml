@@ -28,7 +28,7 @@ serde_json.workspace = true
 semver = "1"
 tokio = { workspace = true, features = ["process", "sync"] }
 clap = { version = "4", features = ["derive"] }
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
 time = "0.3"
 anyhow = "1"
 toml = "1.1.8"
@@ -36,15 +36,21 @@ uuid = { version = "1", features = ["v4"] }
 base64 = "0.23.1"
 sha2 = "0.11.0"
 hex = "0.4.3"
-rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring", "pem"] }
-x509-parser = { version = "0.18", features = ["verify"] }
-ring = "0.17"
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "aws_lc_rs", "pem"] }
+x509-parser = { version = "0.18", features = ["verify-aws"] }
+aws-lc-rs = "1"
+# The trust roots of every HTTPS client: the Mozilla set that reqwest 0.12 shipped, not the system store.
+webpki-roots = "1.0.11"
+# reqwest builds on this rustls. prefer-post-quantum puts the hybrid X25519MLKEM768 key exchange
+# first in its default provider, and Cargo unifies the feature across the dependency graph.
+rustls = { version = "0.23", default-features = false, features = ["std", "aws-lc-rs", "prefer-post-quantum", "tls12"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 core-foundation = "0.10"
+plist = "1.10.5"
 security-framework = "3.7"
 security-framework-sys = "2.17"
 
@@ -55,7 +61,6 @@ windows-sys = { version = "0.61", features = ["Wdk_Foundation", "Wdk_Storage_Fil
 winresource = "0.1"
 
 [dev-dependencies]
-rustls = { version = "0.23", default-features = false, features = ["std", "ring", "tls12"] }
 p256 = "0.14.0"
 ed25519-dalek = "3.0.0"
 tempfile = "3"

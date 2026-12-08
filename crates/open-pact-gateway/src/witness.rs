@@ -268,7 +268,7 @@ impl Owners {
             wanted: AtomicU64::new(0),
             current,
             changed: watch::channel(0).0,
-            http: reqwest::Client::builder().timeout(PUSH_TIMEOUT).build()?,
+            http: crate::tls::client_builder().timeout(PUSH_TIMEOUT).build()?,
             db,
             read_db,
             observe,

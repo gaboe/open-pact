@@ -286,7 +286,7 @@ class WingetTest(unittest.TestCase):
         self.assertIn(f'InstallerSha256: "{self.MSI_HASH}"', installer)
         self.assertIn(f'ProductCode: "{product_code}"', installer)
         self.assertIn(f'UpgradeCode: "{self.upgrade_code()}"', installer)
-        self.assertIn('DisplayVersion: "1.2.399"', installer)
+        self.assertIn(f'DisplayVersion: "{VERSION}"', installer)
         self.assertIn("InstallerType: wix", installer)
         self.assertIn("Scope: machine", installer)
         self.assertIn("Architecture: x64", installer)
@@ -321,7 +321,7 @@ class WingetTest(unittest.TestCase):
             'InstallerUrl: "https://github.com/gaboe/open-pact/releases/download/v1.2.3-rc.1/open-pact-client-x86_64-pc-windows-msvc.msi"',
             installer,
         )
-        self.assertIn('DisplayVersion: "1.2.301"', installer)
+        self.assertIn('DisplayVersion: "1.2.3"', installer)
 
     def test_the_test_flag_needs_a_winget_directory(self):
         with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
@@ -399,42 +399,52 @@ class VersionGateTest(unittest.TestCase):
 
 
 class MsiVersionTest(unittest.TestCase):
-    def test_each_row_of_the_scheme(self):
+    def test_the_product_version_is_the_release_version(self):
         cases = {
-            "0.9.0-rc.1": "0.9.1",
-            "0.9.0-rc.2": "0.9.2",
-            "0.9.0": "0.9.99",
-            "0.9.1-rc.1": "0.9.101",
-            "0.9.1": "0.9.199",
-            "0.0.1": "0.0.199",
-            "0.0.2-rc.1": "0.0.201",
-            "0.0.2": "0.0.299",
-            "0.0.3": "0.0.399",
+            "0.11.0": "0.11.0",
+            "0.11.0-rc.2": "0.11.0",
+            "0.0.2-rc.1": "0.0.2",
+            "0.0.3": "0.0.3",
         }
         for version, product in cases.items():
             with self.subTest(version=version):
                 self.assertEqual(gate.msi_version(version), product)
 
-    def test_the_releases_sort_in_release_order(self):
-        releases = []
-        for patch in range(4):
-            releases += [f"1.2.{patch}-rc.{number}" for number in range(1, 99)]
-            releases.append(f"1.2.{patch}")
-        keys = [tuple(int(part) for part in gate.msi_version(version).split(".")) for version in releases]
-        self.assertEqual(keys, sorted(keys))
-        self.assertEqual(len(set(keys)), len(keys))
+    def test_an_rc_and_its_stable_release_get_distinct_product_codes(self):
+        upgrade = "{E1B7C572-13D3-4628-AFF3-453C870603F6}"
+        codes = {gate.msi_product_code(upgrade, version) for version in ("0.11.0-rc.1", "0.11.0-rc.2", "0.11.0")}
+        self.assertEqual(len(codes), 3)
 
-    def test_the_largest_values_fit_the_build_field(self):
-        self.assertEqual(gate.msi_version("255.255.654"), "255.255.65499")
-        self.assertEqual(gate.msi_version("255.255.654-rc.98"), "255.255.65498")
+    def test_the_largest_values_are_accepted(self):
+        self.assertEqual(gate.msi_version("255.255.65535"), "255.255.65535")
 
     def test_values_outside_the_scheme_are_refused(self):
         for version in (
-            "256.0.0", "0.256.0", "0.0.655", "0.0.654-rc.99", "0.0.0-rc.0",
+            "256.0.0", "0.256.0", "0.0.65536", "0.0.0-rc.0",
             "0.0.1-beta.1", "1.2", "01.2.3", "1.2.3-rc.01",
         ):
             with self.subTest(version=version), self.assertRaises(SystemExit):
                 gate.msi_version(version)
+
+
+
+class ReleaseOrderTest(unittest.TestCase):
+    def test_a_stable_release_ranks_above_every_rc_of_its_version(self):
+        self.assertEqual(gate.release_order("0.11.0"), 99)
+        self.assertEqual(gate.release_order("0.11.0-rc.1"), 1)
+        self.assertEqual(gate.release_order("0.11.0-rc.2"), 2)
+        self.assertEqual(gate.release_order("0.11.0-rc.98"), 98)
+        orders = [gate.release_order(f"0.11.0-rc.{n}") for n in (1, 2, 10, 98)] + [gate.release_order("0.11.0")]
+        self.assertEqual(orders, sorted(orders))
+
+    def test_an_rc_number_above_the_limit_is_refused(self):
+        for version in ("0.11.0-rc.99", "0.11.0-rc.100"):
+            with self.subTest(version=version), self.assertRaises(SystemExit):
+                gate.release_order(version)
+
+    def test_a_version_outside_the_scheme_has_no_order(self):
+        with self.assertRaises(SystemExit):
+            gate.release_order("0.11.0-beta.1")
 
 
 class MsiProductCodeTest(unittest.TestCase):
@@ -453,9 +463,10 @@ class MsiProductCodeTest(unittest.TestCase):
             text=True,
             check=True,
         ).stdout
-        version, code = out.split()
-        self.assertEqual(version, "0.9.1")
+        version, code, order = out.split()
+        self.assertEqual(version, "0.9.0")
         self.assertEqual(code, gate.msi_product_code(self.UPGRADE, "0.9.0-rc.1"))
+        self.assertEqual(order, "1")
 
 
 class TagSchemeTest(unittest.TestCase):
@@ -484,7 +495,7 @@ class WixSourceTest(unittest.TestCase):
         self.assertEqual(len(codes), 1)
         self.assertRegex(codes.pop(), r"^\{[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}\}$")
 
-    def test_the_release_source_has_the_client_the_job_program_and_the_app_and_no_custom_action(self):
+    def test_the_release_source_has_the_client_the_job_program_and_the_app(self):
         text = (self.WIX / "open-pact-client.wxs").read_text()
         self.assertEqual(text.count("<File "), 3)
         self.assertIn('Name="open-pact-client-job.exe"', text)
@@ -493,9 +504,26 @@ class WixSourceTest(unittest.TestCase):
         self.assertIn('Name="open-pact-client.exe"', text)
         self.assertIn('Name="open-pact.exe"', text)
         self.assertIn("ARPPRODUCTICON", text)
-        for forbidden in ("CustomAction", "Binary", "InstallExecuteSequence"):
-            self.assertNotIn(forbidden, text)
         self.assertIn('Name="PATH"', text)
+
+    def test_the_release_source_launches_the_app_unelevated_after_a_full_ui_install_only(self):
+        package = ET.parse(self.WIX / "open-pact-client.wxs").getroot()
+        action = next(a for a in package.iter(self.NS + "CustomAction") if a.get("Id") == "LaunchApp")
+        self.assertEqual(action.get("DllEntry"), "WixUnelevatedShellExec")
+        self.assertEqual(action.get("BinaryRef"), "Wix4UtilCA_X64")
+        self.assertEqual(action.get("Execute"), "immediate")
+        self.assertEqual(action.get("Return"), "ignore")
+        target = next(p for p in package.iter(self.NS + "Property") if p.get("Id") == "WixUnelevatedShellExecTarget")
+        self.assertEqual(target.get("Value"), "[#AppExe]")
+        scheduled = [c for c in package.iter(self.NS + "Custom") if c.get("Action") == "LaunchApp"]
+        self.assertEqual(len(scheduled), 1)
+        custom = scheduled[0]
+        parents = {child: parent for parent in package.iter() for child in parent}
+        self.assertEqual(parents[custom].tag, self.NS + "InstallExecuteSequence")
+        self.assertEqual(set(custom.attrib), {"Action", "After", "Condition"})
+        self.assertEqual(custom.get("After"), "InstallFinalize")
+        self.assertEqual(custom.get("Condition"), "UILevel = 5 AND NOT Installed AND NOT REMOVE")
+        self.assertFalse((custom.text or "").strip())
 
     def test_the_release_source_registers_the_link_in_hklm_from_the_app_component(self):
         package = ET.parse(self.WIX / "open-pact-client.wxs").getroot()
@@ -507,6 +535,25 @@ class WixSourceTest(unittest.TestCase):
         command = key.find(self.NS + "RegistryKey")
         self.assertEqual(command.get("Key"), r"shell\open\command")
         self.assertEqual([v.get("Value") for v in command.findall(self.NS + "RegistryValue")], ['"[#AppExe]" "%1"'])
+
+    def test_the_release_source_refuses_a_lower_release_of_the_installed_version(self):
+        text = (self.WIX / "open-pact-client.wxs").read_text()
+        self.assertIn('Name="ReleaseOrder" Type="raw" Bitness="always64"', text)
+        self.assertIn('Name="ProductVersion" Type="raw" Bitness="always64"', text)
+        condition = re.search(r"<Launch Condition='([^']*)'\s+Message=\"([^\"]*)\"", text)
+        self.assertTrue(condition, "the release source has a launch condition")
+        self.assertEqual(
+            condition.group(1),
+            'Installed OR REMOVE OR NOT INSTALLEDRELEASEORDER'
+            ' OR INSTALLEDPRODUCTVERSION &lt;&gt; "$(var.ProductVersion)"'
+            ' OR INSTALLEDRELEASEORDER &lt;= $(var.ReleaseOrder)',
+        )
+        self.assertEqual(condition.group(2), "A newer build of this open-pact version is already installed.")
+        package = ET.fromstring(text)
+        component = next(c for c in package.iter(self.NS + "Component") if c.get("Id") == "InstallRecord")
+        values = {v.get("Name"): (v.get("Root"), v.get("Type"), v.get("Value")) for v in component.findall(self.NS + "RegistryValue")}
+        self.assertEqual(values["ReleaseOrder"], ("HKLM", "string", "$(var.ReleaseOrder)"))
+        self.assertEqual(values["ProductVersion"], ("HKLM", "string", "$(var.ProductVersion)"))
 
     def test_the_fail_late_fixture_is_the_release_source_plus_its_failing_action(self):
         release = (self.WIX / "open-pact-client.wxs").read_text().splitlines()

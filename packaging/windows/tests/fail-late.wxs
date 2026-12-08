@@ -5,15 +5,27 @@
   The SYSTEM job runs the client file this package installs, so the folder is one
   that no released client names. The job program has no console window: the app
   copies it beside its own copy of the client for the per-user job. Build it
-  with scripts/packaging/build-msi.ps1, which passes the six defines.
+  with scripts/packaging/build-msi.ps1, which passes the seven defines.
 -->
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
   <Package Name="open-pact client" Manufacturer="open-pact"
            Version="$(var.ProductVersion)" ProductCode="$(var.ProductCode)"
            UpgradeCode="{E1B7C572-13D3-4628-AFF3-453C870603F6}" Scope="perMachine" Compressed="yes"
            InstallerVersion="500">
-    <MajorUpgrade Schedule="afterInstallInitialize"
+    <MajorUpgrade Schedule="afterInstallInitialize" AllowSameVersionUpgrades="yes"
                   DowngradeErrorMessage="A newer open-pact client is already installed." />
+    <Property Id="INSTALLEDRELEASEORDER">
+      <RegistrySearch Id="InstalledReleaseOrder" Root="HKLM" Key="SOFTWARE\open-pact\open-pact-client"
+                      Name="ReleaseOrder" Type="raw" Bitness="always64" />
+    </Property>
+    <Property Id="INSTALLEDPRODUCTVERSION">
+      <RegistrySearch Id="InstalledProductVersion" Root="HKLM" Key="SOFTWARE\open-pact\open-pact-client"
+                      Name="ProductVersion" Type="raw" Bitness="always64" />
+    </Property>
+    <!-- An rc and the stable release of one X.Y.Z share the ProductVersion, so MajorUpgrade cannot
+         order them. The package records its ReleaseOrder, and refuses to replace a higher one. -->
+    <Launch Condition='Installed OR REMOVE OR NOT INSTALLEDRELEASEORDER OR INSTALLEDPRODUCTVERSION &lt;&gt; "$(var.ProductVersion)" OR INSTALLEDRELEASEORDER &lt;= $(var.ReleaseOrder)'
+            Message="A newer build of this open-pact version is already installed." />
     <MediaTemplate EmbedCab="yes" />
     <Icon Id="OpenPact.ico" SourceFile="$(var.Icon)" />
     <Property Id="ARPPRODUCTICON" Value="OpenPact.ico" />
@@ -45,16 +57,24 @@
         <Component Id="InstallRecord" Guid="*" Bitness="always64">
           <RegistryValue Root="HKLM" Key="SOFTWARE\open-pact\open-pact-client" Name="InstallLocation"
                          Type="string" Value="[InstallFolder]" KeyPath="yes" />
+          <RegistryValue Root="HKLM" Key="SOFTWARE\open-pact\open-pact-client" Name="ProductVersion"
+                         Type="string" Value="$(var.ProductVersion)" />
+          <RegistryValue Root="HKLM" Key="SOFTWARE\open-pact\open-pact-client" Name="ReleaseOrder"
+                         Type="string" Value="$(var.ReleaseOrder)" />
         </Component>
       </Directory>
     </StandardDirectory>
     <StandardDirectory Id="ProgramMenuFolder" />
+    <!-- Starts the app as the user who ran a full-UI install. A failed launch never fails the install. -->
+    <Property Id="WixUnelevatedShellExecTarget" Value="[#AppExe]" />
+    <CustomAction Id="LaunchApp" DllEntry="WixUnelevatedShellExec" BinaryRef="Wix4UtilCA_X64" Execute="immediate" Return="ignore" />
     <!-- Test fixture only: fails the install after the file copy, to prove the rollback. -->
     <SetProperty Id="FailLateExe" Value="[SystemFolder]cmd.exe" Sequence="execute" Before="FailLate" />
     <CustomAction Id="FailLate" Property="FailLateExe" ExeCommand="/c exit 1"
                   Execute="deferred" Impersonate="no" Return="check" />
     <InstallExecuteSequence>
       <Custom Action="FailLate" After="InstallFiles" />
+      <Custom Action="LaunchApp" After="InstallFinalize" Condition="UILevel = 5 AND NOT Installed AND NOT REMOVE" />
     </InstallExecuteSequence>
     <Feature Id="Main">
       <ComponentRef Id="Client" />

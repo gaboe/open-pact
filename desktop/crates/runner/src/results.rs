@@ -5,6 +5,7 @@
 use crate::admin::Admin;
 use crate::manifest::{self, Span};
 use crate::text::{Tone, humanize, readable_local, short_hash};
+use open_pact_core::Os;
 use open_pact_core::timestamp::rfc3339_secs;
 use serde::Deserialize;
 use serde_json::Value;
@@ -140,6 +141,9 @@ pub struct Claim {
     pub result: Option<String>,
     #[serde(default)]
     pub failed_controls: Vec<String>,
+    /// The system of the device; null when the gateway sends none, so the catalog name is shown.
+    #[serde(default)]
+    pub os: Option<Os>,
 }
 
 /// The short code of a device pseudonym, the same 12 characters the Devices screen shows.
@@ -158,7 +162,7 @@ impl Claim {
     }
 
     pub fn failed_text(&self) -> String {
-        failed_checks_text(&self.failed_controls)
+        failed_checks_text(&self.failed_controls, self.os)
     }
 }
 
@@ -206,7 +210,7 @@ pub struct ClaimDetail {
     pub device_note: Option<String>,
     pub manifest_hash: String,
     #[serde(default)]
-    pub os: Option<String>,
+    pub os: Option<Os>,
     #[serde(default)]
     pub client_version: Option<String>,
     #[serde(default)]
@@ -248,19 +252,22 @@ pub fn order_controls(controls: &[ClaimControl]) -> Vec<&ClaimControl> {
 
 /// The plain name of a check. The manifest editor's catalog names a built-in check; any other id
 /// stays as the gateway wrote it.
-pub fn check_name(id: &str) -> String {
-    manifest::builtin(id).map_or_else(|| id.to_owned(), |known| known.name.to_owned())
+pub fn check_name(id: &str, os: Option<Os>) -> String {
+    manifest::builtin(id).map_or_else(
+        || id.to_owned(),
+        |known| crate::rejection::name_on(known, os).to_owned(),
+    )
 }
 
 /// Up to three plain names, then "+N" for the rest. A result with no failed check shows a dash.
-pub fn failed_checks_text(ids: &[String]) -> String {
+pub fn failed_checks_text(ids: &[String], os: Option<Os>) -> String {
     if ids.is_empty() {
         return "–".into();
     }
     let mut text = ids
         .iter()
         .take(3)
-        .map(|id| check_name(id))
+        .map(|id| check_name(id, os))
         .collect::<Vec<_>>()
         .join(", ");
     if ids.len() > 3 {
@@ -297,8 +304,8 @@ fn time_or_dash(time: Option<&str>) -> String {
 }
 
 impl ClaimControl {
-    pub fn name(&self) -> String {
-        check_name(&self.id)
+    pub fn name(&self, os: Option<Os>) -> String {
+        check_name(&self.id, os)
     }
 
     pub fn value_text(&self) -> String {

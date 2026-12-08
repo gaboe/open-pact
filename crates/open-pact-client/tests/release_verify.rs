@@ -1,6 +1,8 @@
 //! The release verifier on the real v0.7.1 release (public data of this repository) and on
 //! releases signed by a fictional Sigstore (example-org, version 9.9.9) that this file builds.
 
+use aws_lc_rs::rand::SystemRandom;
+use aws_lc_rs::signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use open_pact_client::release_verify::{
@@ -10,8 +12,6 @@ use rcgen::{
     BasicConstraints, CertificateParams, CustomExtension, DnType, ExtendedKeyUsagePurpose, IsCa,
     Issuer, KeyPair, KeyUsagePurpose, PublicKeyData, SanType, date_time_ymd, string::Ia5String,
 };
-use ring::rand::SystemRandom;
-use ring::signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
@@ -394,12 +394,8 @@ fn der_uri_san(uri: &str) -> Vec<u8> {
 
 fn sign(key: &KeyPair, message: &[u8]) -> Vec<u8> {
     let random = SystemRandom::new();
-    let pair = EcdsaKeyPair::from_pkcs8(
-        &ECDSA_P256_SHA256_ASN1_SIGNING,
-        &key.serialize_der(),
-        &random,
-    )
-    .unwrap();
+    let pair =
+        EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &key.serialize_der()).unwrap();
     pair.sign(&random, message).unwrap().as_ref().to_vec()
 }
 

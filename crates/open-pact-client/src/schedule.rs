@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions};
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
@@ -61,6 +61,9 @@ pub enum Command {
     },
     Off {
         dry_run: bool,
+        /// Remove only the SYSTEM job of this home. When the home has no such job, the command
+        /// changes nothing and fails with `SystemJobRefused`.
+        system: bool,
     },
     Status,
     Run {
@@ -71,6 +74,25 @@ pub enum Command {
         address: String,
         name: Option<String>,
     },
+}
+
+/// Which OS job `schedule off` may remove: any job of this home, or only its SYSTEM job.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OffScope {
+    AnyJob,
+    SystemJob,
+}
+
+/// Decides what a scoped `schedule off` does with the task it found. `Ok(false)` goes on with the
+/// removal, `Ok(true)` means the home has no task at all, so there is nothing to remove. A task
+/// that is not the SYSTEM job of this client (a user task, or a SYSTEM task with other actions)
+/// fails with `SystemJobRefused`.
+fn scoped_off(scope: OffScope, task: &SystemTask) -> Result<bool> {
+    match (scope, task) {
+        (OffScope::AnyJob, _) | (OffScope::SystemJob, SystemTask::Ours { .. }) => Ok(false),
+        (OffScope::SystemJob, SystemTask::Missing) => Ok(true),
+        (OffScope::SystemJob, _) => Err(crate::SystemJobRefused.into()),
+    }
 }
 
 enum Operation {
@@ -142,6 +164,11 @@ struct State {
     /// The results of the last check, whether or not a claim followed.
     #[serde(default)]
     last_observed_compliance: Option<BTreeMap<String, bool>>,
+    /// What each control found at the last check, whether or not a claim followed. The account that
+    /// a SYSTEM job runs for reads it, so the app shows the values that the job measured, not only
+    /// the ones of the last claim.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_results: Option<BTreeMap<String, open_pact_core::ControlValue>>,
     /// A news the job owes besides a pass or fail change: a log event, a forced removal.
     #[serde(default)]
     event_pending: bool,
@@ -158,6 +185,11 @@ struct State {
     /// When each control that fails now first failed on this device, for the local grace.
     #[serde(default)]
     first_failed: BTreeMap<String, i64>,
+    /// The controls of `first_failed` that showed a known failing value (not `unknown`) since their
+    /// start. An `unknown` of such a control keeps the control's own grace, as the gateway counts it.
+    /// A file without the field has no mark: today's `unknown_grace` for an `unknown`.
+    #[serde(default)]
+    value_seen: BTreeSet<String>,
     /// A removal at grace expiry failed and its claim was already forced, so the next check that
     /// fails the same way does not force another.
     #[serde(default)]
@@ -206,13 +238,24 @@ impl State {
     }
 
     /// Notes when each control first failed on this device, and forgets a control that passes or
-    /// is no longer required.
-    fn observe_failures(&mut self, compliance: &BTreeMap<String, bool>, now: i64) {
+    /// is no longer required. A known failing value in `results` marks the failure: an `unknown`
+    /// after it keeps the grace of the control. The mark goes with the start.
+    fn observe_failures(
+        &mut self,
+        compliance: &BTreeMap<String, bool>,
+        results: &BTreeMap<String, open_pact_core::ControlValue>,
+        now: i64,
+    ) {
         self.first_failed
             .retain(|id, _| compliance.get(id) == Some(&false));
+        self.value_seen
+            .retain(|id| self.first_failed.contains_key(id));
         for (id, compliant) in compliance {
             if !compliant {
                 self.first_failed.entry(id.clone()).or_insert(now);
+                if results.get(id).is_some_and(|value| value != "unknown") {
+                    self.value_seen.insert(id.clone());
+                }
             }
         }
     }
@@ -667,17 +710,18 @@ const NAMED_PROBE_LIMIT: Duration = Duration::from_secs(5);
 async fn named_up(
     address: std::net::SocketAddr,
     name: &str,
-    roots: Vec<reqwest::Certificate>,
+    roots: Vec<rustls::pki_types::CertificateDer<'static>>,
 ) -> bool {
-    let mut builder = reqwest::Client::builder()
+    let Ok(builder) = crate::client_builder(&roots) else {
+        return false;
+    };
+    let Ok(client) = builder
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(NAMED_PROBE_LIMIT)
-        .resolve(name, address);
-    for root in roots {
-        builder = builder.add_root_certificate(root);
-    }
-    let Ok(client) = builder.build() else {
+        .resolve(name, address)
+        .build()
+    else {
         return false;
     };
     client
@@ -921,6 +965,11 @@ struct Job {
     /// Where the OS sends the job's output. Task Scheduler cannot, so the job also writes its own
     /// notes there.
     log: String,
+    /// The bundle id of the app that holds the program, when it is inside one. macOS shows the
+    /// job under that app's name in Login Items.
+    bundle: Option<String>,
+    /// The account that a SYSTEM job runs for. Only it may start the task from its own session.
+    reader_sid: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -939,6 +988,28 @@ impl RegistrationAction {
     fn installs(self) -> bool {
         matches!(self, Self::Install(_))
     }
+}
+
+/// The bundle id of the enclosing `.app` of `program`, read from its `Contents/Info.plist`.
+/// `None` when the program is not inside an app, or the app has no readable bundle id.
+#[cfg(target_os = "macos")]
+fn associated_bundle(program: &Path) -> Option<String> {
+    let app = program
+        .ancestors()
+        .find(|dir| dir.extension().is_some_and(|ext| ext == "app"))?;
+    let info = plist::Value::from_file(app.join("Contents").join("Info.plist")).ok()?;
+    let value = info
+        .as_dictionary()?
+        .get("CFBundleIdentifier")?
+        .as_string()?
+        .trim();
+    (!value.is_empty()).then(|| value.to_owned())
+}
+
+/// Only macOS shows a job under its app, so the other systems never read the bundle.
+#[cfg(not(target_os = "macos"))]
+fn associated_bundle(_program: &Path) -> Option<String> {
+    None
 }
 
 /// The id of the OS job of `home`: the first 16 hex digits of the SHA-256 of the home path.
@@ -961,7 +1032,15 @@ impl Job {
                 "run".into(),
             ],
             log: text(&home.join(JOB_LOG))?.into(),
+            bundle: associated_bundle(executable),
+            reader_sid: None,
         })
+    }
+
+    /// The SYSTEM task lets this account, and no other non-administrator, start it.
+    fn with_reader(mut self, sid: Option<String>) -> Self {
+        self.reader_sid = sid.filter(|sid| crate::machine::is_account_sid(sid));
+        self
     }
 
     /// The per-user task of Windows runs `open-pact-client-job.exe`, which has no console, when it
@@ -992,6 +1071,7 @@ impl Job {
     /// The job runs as SYSTEM, so `~` paths come from `user_home`, not from the
     /// SYSTEM profile.
     fn for_system(mut self, user_home: &Path) -> Result<Self> {
+        validate_windows_home(user_home)?;
         self.argv.extend([
             "--system".into(),
             "--user-home".into(),
@@ -1007,13 +1087,19 @@ impl Job {
             .map(|arg| format!("<string>{}</string>", xml(arg)))
             .collect::<Vec<_>>()
             .join("\n");
+        let associated = self.bundle.as_ref().map_or_else(String::new, |bundle| {
+            format!(
+                "<key>AssociatedBundleIdentifiers</key><array><string>{}</string></array>\n",
+                xml(bundle)
+            )
+        });
         format!(
             r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
 <key>Label</key><string>{}</string>
 <key>ProgramArguments</key><array>{args}</array>
-<key>StartInterval</key><integer>{WAKE_SECS}</integer>
+{associated}<key>StartInterval</key><integer>{WAKE_SECS}</integer>
 <key>RunAtLoad</key><true/>
 <key>StandardOutPath</key><string>{log}</string>
 <key>StandardErrorPath</key><string>{log}</string>
@@ -1386,7 +1472,14 @@ fn register(job: &Job, action: RegistrationAction) -> Result<()> {
                                 execute(
                                     &schtasks.to_string_lossy(),
                                     &args.iter().map(String::as_str).collect::<Vec<_>>(),
-                                )
+                                )?;
+                                match job.reader_sid.as_deref() {
+                                    Some(sid) => windows_powershell_write(
+                                        &windows_task_security_script(job, sid)?,
+                                    )
+                                    .map(|_| ()),
+                                    None => Ok(()),
+                                }
                             },
                             |xml| {
                                 windows_powershell_write(&windows_restore_task_script(job, xml))
@@ -1409,8 +1502,10 @@ fn register(job: &Job, action: RegistrationAction) -> Result<()> {
 }
 
 fn validate_windows_home(home: &Path) -> Result<()> {
-    if text(home)?.contains('%') {
-        bail!("choose a home path without %");
+    // `%` expands in the task action, and `$(Arg0)` in it takes the arguments that a caller of
+    // `Run` passes, which the account that may start the SYSTEM task now is.
+    if text(home)?.contains(['%', '$']) {
+        bail!("choose a home path without % or $");
     }
     Ok(())
 }
@@ -1435,23 +1530,30 @@ pub(crate) fn powershell_literal(value: &str) -> String {
 
 /// Runs a PowerShell script that only reads or checks. A test may run it on Windows.
 pub(crate) fn windows_powershell(script: &str) -> Result<String> {
-    windows_powershell_real(script)
+    windows_powershell_real(script, None)
 }
 
 /// Runs a PowerShell script that registers, removes or changes a task or a state folder. A test
 /// never changes the real machine: it uses `FakeJobs`, and it panics if it reaches this.
 fn windows_powershell_write(script: &str) -> Result<String> {
+    windows_powershell_write_refusing(script, None)
+}
+
+/// Runs `script` like `windows_powershell_write`. When the script exits with `refused_exit`, the run fails
+/// with `SystemJobRefused`.
+fn windows_powershell_write_refusing(script: &str, refused_exit: Option<i32>) -> Result<String> {
     #[cfg(test)]
     {
+        let _ = refused_exit;
         panic!(
             "a test reached the real PowerShell that changes the OS: use FakeJobs ({script:.40})"
         );
     }
     #[cfg(not(test))]
-    windows_powershell_real(script)
+    windows_powershell_real(script, refused_exit)
 }
 
-fn windows_powershell_real(script: &str) -> Result<String> {
+fn windows_powershell_real(script: &str, refused_exit: Option<i32>) -> Result<String> {
     let script =
         format!("[Console]::OutputEncoding = New-Object Text.UTF8Encoding($false);\n{script}");
     let mut command = std::process::Command::new(crate::machine::system_powershell());
@@ -1465,6 +1567,9 @@ fn windows_powershell_real(script: &str) -> Result<String> {
     // A GUI caller has no console: without this flag each probe flashes a PowerShell window.
     crate::child_window::hide(&mut command);
     let output = command.output().context("start Windows scheduler helper")?;
+    if refused_exit.is_some() && output.status.code() == refused_exit {
+        return Err(crate::SystemJobRefused.into());
+    }
     if !output.status.success() {
         bail!(
             "Windows scheduler helper failed with code {:?}; run from an elevated prompt. {} {}",
@@ -1517,10 +1622,13 @@ function ProtectedDirectory($path) {
     }
     AssertProtected $path
 }
-function ResetSystemStateDirectory($path) {
+# `$reader` is the SID of the one account the job runs for. It gets read and execute on the folder
+# and its files, no write, so the app of that user can show what the job last did. No other user
+# and no group gets a right.
+function ResetSystemStateDirectory($path, $reader = $null) {
     if (-not [IO.Directory]::Exists($path)) {
         ProtectedDirectory $path
-        return
+        if (-not $reader) { return }
     }
     $item = Get-Item -LiteralPath $path -Force
     if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Protected path is a reparse point' }
@@ -1534,6 +1642,11 @@ function ResetSystemStateDirectory($path) {
     foreach ($sid in @('S-1-5-18','S-1-5-32-544')) {
         $identity = New-Object Security.Principal.SecurityIdentifier($sid)
         $rule = New-Object Security.AccessControl.FileSystemAccessRule($identity,'FullControl','ContainerInherit,ObjectInherit','None','Allow')
+        [void]$acl.AddAccessRule($rule)
+    }
+    if ($reader) {
+        $identity = New-Object Security.Principal.SecurityIdentifier($reader)
+        $rule = New-Object Security.AccessControl.FileSystemAccessRule($identity,'ReadAndExecute','ContainerInherit,ObjectInherit','None','Allow')
         [void]$acl.AddAccessRule($rule)
     }
     $acl.SetOwner((New-Object Security.Principal.SecurityIdentifier('S-1-5-32-544')))
@@ -1561,11 +1674,11 @@ fn system_job_log_in(program_data: &Path, absolute: &Path) -> Result<PathBuf> {
 
 /// Checks Program Files, the folder and the file of the machine client, and prepares the protected
 /// state folder of the SYSTEM job. Returns the state folder.
-fn windows_protected_paths(home: &Home, machine: &Path) -> Result<PathBuf> {
+fn windows_protected_paths(home: &Home, machine: &Path, reader: Option<&str>) -> Result<PathBuf> {
     let absolute = &home.0;
     validate_windows_home(absolute)?;
     let hash = hex::encode(Sha256::digest(text(absolute)?.as_bytes()));
-    let script = windows_protected_paths_script(&hash, &powershell_literal(text(machine)?));
+    let script = windows_protected_paths_script(&hash, &powershell_literal(text(machine)?), reader);
     let output = windows_powershell(&script)?;
     let mut lines = output.lines();
     let state = PathBuf::from(lines.next().context("protected state path missing")?);
@@ -1605,7 +1718,12 @@ Write-Output (Join-Path (Join-Path $data 'system') '{hash}')
     )
 }
 
-fn windows_protected_paths_script(hash: &str, machine: &str) -> String {
+/// `reader` is the SID of the account that the job runs for: it may read the job's state folder.
+/// Only a SID of the shape of an account reaches the script.
+fn windows_protected_paths_script(hash: &str, machine: &str, reader: Option<&str>) -> String {
+    let reader = reader
+        .filter(|sid| crate::machine::is_account_sid(sid))
+        .map_or_else(|| "$null".to_owned(), powershell_literal);
     format!(
         r#"{ASSERT_PROTECTED}{PROTECTED_DIRECTORY}
 $machine = {machine}
@@ -1618,7 +1736,7 @@ ProtectedDirectory $data
 $data = Join-Path $data 'system'
 ProtectedDirectory $data
 $data = Join-Path $data '{hash}'
-ResetSystemStateDirectory $data
+ResetSystemStateDirectory $data {reader}
 Write-Output $data
 "#
     )
@@ -1645,7 +1763,7 @@ function IsOurs($task, $machine) {{
     if ($path -match '[\x00-\x1f\x7f]' -or $arguments -match '[\x00-\x1f\x7f]') {{ return $false }}
     # One path rule for Rust and PowerShell (`same_windows_path`): a leading \\?\ and the case of
     # the letters do not tell two paths apart.
-    return (NormalPath $path) -ieq (NormalPath $machine)
+    return [string]::Equals((NormalPath $path), (NormalPath $machine), [System.StringComparison]::OrdinalIgnoreCase)
 }}
 # The SHA-256 of the whole task XML, so two reads tell any change of the definition apart.
 function TaskXmlHash($task) {{
@@ -1664,6 +1782,71 @@ try {{ $task = $folder.GetTask({id}) }} catch {{
 "#,
         id = powershell_literal(&job.id)
     )
+}
+
+/// The security descriptor of the SYSTEM task: full control for SYSTEM and the administrators, and
+/// read and execute (the right to start it) for the account that the job runs for. A standard user
+/// can then ask for a run, but cannot change, disable or delete the task.
+fn system_task_sddl(sid: &str) -> String {
+    format!("D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FRFX;;;{sid})")
+}
+
+/// The script that gives the task that descriptor, and writes only when the task has another one.
+/// The descriptor is part of the definition of a current SYSTEM task, so every path that finds the
+/// task (an install, an update, a refresh, a `schedule on --system` with no change) runs it through
+/// `apply_task_security`. It runs after a create, so the task of a user that a plant left never
+/// keeps its own descriptor.
+fn windows_task_security_script(job: &Job, sid: &str) -> Result<String> {
+    if !crate::machine::is_account_sid(sid) {
+        bail!("the account SID is not the SID of an account");
+    }
+    let query = windows_task_query_script(job);
+    Ok(format!(
+        r#"{query}
+if ($null -eq $task) {{ throw 'the SYSTEM task is not there to set its security' }}
+if (-not (IsSystemTask $task)) {{ throw 'the task is not a SYSTEM task, so its security stays as it is' }}
+# The decision found the task current, but this read is the one that writes: it must still run the machine client with the arguments of this home.
+if (-not (IsOurs $task {machine})) {{ throw 'the task is not the SYSTEM task of the machine client, so its security stays as it is' }}
+if (-not [string]::Equals((([string]@($task.Definition.Actions)[0].Arguments).Trim()), (([string]{arguments}).Trim()), [System.StringComparison]::OrdinalIgnoreCase)) {{ throw 'the task runs other arguments than the machine client of this home, so its security stays as it is' }}
+$want = New-Object Security.AccessControl.RawSecurityDescriptor({sddl})
+$have = New-Object Security.AccessControl.RawSecurityDescriptor($task.GetSecurityDescriptor(4))
+if ($have.GetSddlForm('Access') -ne $want.GetSddlForm('Access')) {{ $task.SetSecurityDescriptor({sddl}, 0) }}
+"#,
+        sddl = powershell_literal(&system_task_sddl(sid)),
+        machine = powershell_literal(job.argv.first().map_or("", String::as_str)),
+        arguments = powershell_literal(&windows_task_arguments(job)),
+    ))
+}
+
+/// The profile whose account gets the right to start the SYSTEM task, when `schedule on --system`
+/// changes nothing else. An install or an update sets the right as it writes the task. An
+/// unchanged task is the one of an older client, which never set it.
+fn task_security_profile(
+    change: Change,
+    desired: Option<&Applied>,
+    os: open_pact_core::Os,
+    elevated: bool,
+) -> Option<&Path> {
+    let desired = desired.filter(|desired| desired.run_as == RunAs::System)?;
+    (change == Change::None && os == open_pact_core::Os::Windows && elevated)
+        .then_some(desired.user_home.as_deref())
+        .flatten()
+}
+
+/// Gives the existing SYSTEM task the descriptor for the account that owns `profile`, when it has
+/// another one. It is the one owner of that check. Without a single account for the profile, the
+/// task keeps the descriptor it has. Both paths are checked as an install checks them: the
+/// scheduler expands `%` and `$` in the action.
+fn apply_task_security(home: &Home, machine: &Path, profile: &Path) -> Result<()> {
+    validate_windows_home(&home.0)?;
+    validate_windows_home(profile)?;
+    let Some(sid) = crate::machine::profile_sid(profile) else {
+        return Ok(());
+    };
+    let job = Job::new(machine, &home.0)?
+        .for_system(profile)?
+        .with_reader(Some(sid.clone()));
+    windows_powershell_write(&windows_task_security_script(&job, &sid)?).map(drop)
 }
 
 fn windows_require_elevation_script() -> &'static str {
@@ -1827,6 +2010,10 @@ fn ps_bool(value: bool) -> &'static str {
     if value { "$true" } else { "$false" }
 }
 
+/// The exit code of the removal script when the SYSTEM task is not this client's own. The Rust side maps it
+/// to `SystemJobRefused`, so the CLI exits with 3 and nothing is changed.
+const SYSTEM_TASK_REFUSED_EXIT: i32 = 3;
+
 /// The script that removes the task of `job`. It deletes a task only after it checked, in this same
 /// call, that the task is a user's or the machine client's own: a SYSTEM task that does not run
 /// `machine` alone is never deleted. Task Scheduler offers no compare-and-delete, so a task that an
@@ -1836,6 +2023,10 @@ fn windows_uninstall_script(job: &Job, system: bool, machine: &Path) -> String {
     format!(
         r#"{query}
 $machine = {machine}
+# A SYSTEM task that does not run the machine client alone is left as it is, and the exit code tells the
+# caller why. A user task passes: a plain `schedule off` removes the user task and the SYSTEM leftovers of
+# the home in one run, and the scoped `--system` command already refused a user task before this call.
+if ({system} -and $null -ne $task -and (IsSystemTask $task) -and -not (IsOurs $task $machine)) {{ exit {refused} }}
 if ($null -ne $task -and (IsSystemTask $task)) {{
     if (-not {system}) {{ throw 'run `schedule on` or `schedule off` from an elevated prompt' }}
     if (-not (IsOurs $task $machine)) {{ throw 'a SYSTEM task for this home does not run the machine client alone, so open-pact does not change it' }}
@@ -1868,6 +2059,7 @@ try {{
 throw 'scheduled task remains: {name}'
 "#,
         system = if system { "$true" } else { "$false" },
+        refused = SYSTEM_TASK_REFUSED_EXIT,
         id = powershell_literal(&job.id),
         name = job.id,
         machine = powershell_literal(&machine.to_string_lossy()),
@@ -2040,8 +2232,15 @@ fn windows_resume_task(job: &Job, machine: &Path) -> Result<()> {
 }
 
 fn windows_uninstall(job: &Job, system: bool, machine: &Path) -> Result<()> {
-    windows_powershell_write(&windows_uninstall_script(job, system, machine))
-        .context("run `schedule on` or `schedule off` from an elevated prompt")?;
+    let script = windows_uninstall_script(job, system, machine);
+    let refused = system.then_some(SYSTEM_TASK_REFUSED_EXIT);
+    windows_powershell_write_refusing(&script, refused).map_err(|error| {
+        if error.is::<crate::SystemJobRefused>() {
+            error
+        } else {
+            error.context("run `schedule on` or `schedule off` from an elevated prompt")
+        }
+    })?;
     Ok(())
 }
 
@@ -2232,9 +2431,10 @@ fn with_resume<S: SystemRemovalSteps>(
     }
     match steps.resume_task() {
         Ok(()) => error,
-        Err(resume) => anyhow::anyhow!(
-            "{error:#}\nThe SYSTEM job could not be turned on again, so it may stay disabled: {resume:#}"
-        ),
+        // `context` keeps the type of `error`: a `SystemJobRefused` still exits with 3.
+        Err(resume) => error.context(format!(
+            "The SYSTEM job could not be turned on again, so it may stay disabled: {resume:#}"
+        )),
     }
 }
 
@@ -2267,6 +2467,11 @@ fn run_system_removal<S: SystemRemovalSteps>(steps: &S) -> Result<()> {
     };
     let mut failures = Vec::new();
     if let Err(error) = steps.remove_task() {
+        // The SYSTEM task is not this client's own: nothing of it or of the home state goes, and the
+        // refusal reaches the caller unchanged.
+        if error.is::<crate::SystemJobRefused>() {
+            return Err(with_resume(steps, was_enabled, error));
+        }
         failures.push(format!("task {}: {error:#}", steps.task_label()));
     }
     if let Some(state) = state
@@ -2344,13 +2549,18 @@ pub(crate) async fn tick(
     if state != before || !state_home.file(STATE).exists() {
         save(state_home, STATE, &state)?;
     }
-    // A wake with nothing due ends here: no check and no gateway request.
-    if plan(schedule, &state, place, woke, check_floor_secs()).idle() {
+    // A wake with nothing due ends here: no check and no gateway request. A request of the user for
+    // a check now makes the wake check once; the claim that follows still obeys the schedule.
+    let requested = request_applies(home, state_home) && check_requested(home, woke);
+    if plan(schedule, &state, place, woke, check_floor_secs()).idle() && !requested {
         return Ok(());
     }
     let Some(_claim_lock) = claim::try_lock(home)? else {
         return Ok(());
     };
+    if requested {
+        clear_check_request(home);
+    }
     let config = DeviceConfig::load_or_migrate(home, false)?;
     let manifest = home.signed_manifest()?;
     if !authorization.owner_consented
@@ -2365,8 +2575,9 @@ pub(crate) async fn tick(
     let compliance = prepared.compliance().clone();
     let now = time::OffsetDateTime::now_utc().unix_timestamp();
     state.last_check = Some(woke);
+    state.last_results = Some(prepared.results().clone());
     state.observe_compliance(&compliance);
-    state.observe_failures(&compliance, now);
+    state.observe_failures(&compliance, prepared.results(), now);
     state.event_pending |= state.new_events(events);
     if authorization.self_removal {
         let lapsed = lapsed_controls(&manifest, &compliance, prepared.results(), &state, now);
@@ -2410,7 +2621,8 @@ pub(crate) async fn tick(
 
 /// The controls that fail now and whose grace has ended on this device, so the gateway would deny
 /// them too. Grace counts from the first check that saw the failure; `0d` ends at once, and a result
-/// that cannot be read counts against `unknown_grace`.
+/// that cannot be read counts against `unknown_grace`, unless a known failing value of the same
+/// failure was seen: then it keeps the control's own grace from the first failure.
 fn lapsed_controls(
     manifest: &Manifest,
     compliance: &BTreeMap<String, bool>,
@@ -2425,7 +2637,7 @@ fn lapsed_controls(
         .filter_map(|(id, _)| {
             let control = body.control(id)?;
             let unknown = results.get(id).is_none_or(|value| value == "unknown");
-            let span = if unknown {
+            let span = if unknown && !state.value_seen.contains(id) {
                 &body.unknown_grace
             } else {
                 &control.grace
@@ -2665,11 +2877,12 @@ impl WindowsTaskState {
     /// The task is enabled and wakes every minute: one enabled trigger of the right type and
     /// interval.
     fn shape_matches(&self) -> bool {
-        self.enabled
-            && self.triggers == 1
-            && self.trigger_enabled
-            && self.trigger_type == Some(1)
-            && self.repetition.as_deref() == Some(WAKE_ISO)
+        self.starts() && self.repetition.as_deref() == Some(WAKE_ISO)
+    }
+
+    /// The task is enabled and starts on one enabled time trigger, whatever its repeat interval.
+    fn starts(&self) -> bool {
+        self.enabled && self.triggers == 1 && self.trigger_enabled && self.trigger_type == Some(1)
     }
 }
 
@@ -3452,7 +3665,17 @@ pub(crate) async fn change_job(
     executable: &Path,
     user_home: Option<&Path>,
 ) -> Result<()> {
-    change_job_approved(home, wanted, dry_run, executable, user_home, None).await
+    change_job_approved(
+        home,
+        wanted,
+        dry_run,
+        executable,
+        user_home,
+        None,
+        OffScope::AnyJob,
+    )
+    .await?;
+    Ok(())
 }
 
 /// Refuses to remove a job that is registered differently than the list the owner approved says.
@@ -3482,7 +3705,8 @@ async fn change_job_approved(
     executable: &Path,
     user_home: Option<&Path>,
     approved: Option<&device_config::StoppedJob>,
-) -> Result<()> {
+    scope: OffScope,
+) -> Result<bool> {
     let home_exists = home.0.try_exists()?;
     let requested_system = wanted == Wanted::On(RunAs::System);
     if user_home.is_some() && !requested_system {
@@ -3554,7 +3778,11 @@ async fn change_job_approved(
     })?;
     let task = observed.system_task(&machine, &home.0, None);
     if dry_run && requested_system && matches!(task, SystemTask::NotOurs { .. }) {
-        return preview_blocked_install(user_home);
+        return preview_blocked_install(user_home).map(|()| false);
+    }
+    if scoped_off(scope, &task)? {
+        println!("no changes");
+        return Ok(true);
     }
     refuse_not_ours(&home.0, wanted, &task, explicit_profile.as_deref())?;
     let system = needs_system_cleanup(requested_system, wanted == Wanted::Off, &observed);
@@ -3605,12 +3833,14 @@ async fn change_job_approved(
         Some(lock(&home)?)
     };
     let observed = observe(&home, desired.as_ref(), elevated, executable)?;
-    refuse_not_ours(
-        &home.0,
-        wanted,
-        &observed.system_task(&machine, &home.0, None),
-        explicit_profile.as_deref(),
-    )?;
+    let task_now = observed.system_task(&machine, &home.0, None);
+    // The check runs under the home lock, so no other process can change the task between the
+    // check and the removal.
+    if scoped_off(scope, &task_now)? {
+        println!("no changes");
+        return Ok(true);
+    }
+    refuse_not_ours(&home.0, wanted, &task_now, explicit_profile.as_deref())?;
     if !dry_run && let Some(approved) = approved {
         verify_approved_stop(&home, executable, approved)?;
     }
@@ -3623,7 +3853,7 @@ async fn change_job_approved(
         Change::Remove => println!("schedule: remove"),
     }
     if dry_run {
-        return Ok(());
+        return Ok(false);
     }
     match change {
         Change::Install | Change::Update => {
@@ -3671,9 +3901,16 @@ async fn change_job_approved(
             {
                 save(&home, APPLIED, desired)?;
             }
+            // A task of an older client has the definition that this one writes, so it gets here
+            // without an install. Its right to be started by the account of the job is set now.
+            if let Some(profile) =
+                task_security_profile(change, desired.as_ref(), crate::current_os()?, elevated)
+            {
+                apply_task_security(&home, &machine, profile)?;
+            }
         }
     }
-    Ok(())
+    Ok(false)
 }
 
 /// `schedule on`: needs a manifest that defines automatic sending.
@@ -3710,8 +3947,13 @@ pub(crate) async fn turn_on(
 }
 
 /// `schedule off`: removes the job and remembers the owner's no.
-pub(crate) async fn turn_off(home: &Home, dry_run: bool, executable: &Path) -> Result<()> {
-    turn_off_checked(home, dry_run, executable, None).await
+pub(crate) async fn turn_off(
+    home: &Home,
+    dry_run: bool,
+    executable: &Path,
+    scope: OffScope,
+) -> Result<()> {
+    turn_off_checked(home, dry_run, executable, None, scope).await
 }
 
 /// `schedule off` for the job that a join approved to stop: it removes only a job that is
@@ -3721,7 +3963,7 @@ pub(crate) async fn turn_off_approved(
     executable: &Path,
     approved: &device_config::StoppedJob,
 ) -> Result<()> {
-    turn_off_checked(home, false, executable, Some(approved)).await
+    turn_off_checked(home, false, executable, Some(approved), OffScope::AnyJob).await
 }
 
 async fn turn_off_checked(
@@ -3729,8 +3971,22 @@ async fn turn_off_checked(
     dry_run: bool,
     executable: &Path,
     approved: Option<&device_config::StoppedJob>,
+    scope: OffScope,
 ) -> Result<()> {
-    change_job_approved(home, Wanted::Off, dry_run, executable, None, approved).await?;
+    if change_job_approved(
+        home,
+        Wanted::Off,
+        dry_run,
+        executable,
+        None,
+        approved,
+        scope,
+    )
+    .await?
+    {
+        // A scoped `schedule off` with no SYSTEM job changed nothing, so it records nothing.
+        return Ok(());
+    }
     if !dry_run && home.0.is_dir() {
         let _claim_lock = claim::lock(home).await?;
         let mut config = DeviceConfig::load(home)?;
@@ -4233,6 +4489,9 @@ pub enum JobStatus {
     Leftover,
     Absent,
     SystemUnconfirmed,
+    /// A SYSTEM job that a process without administrator rights could not inspect, and whose own
+    /// state folder it could read: the job checked recently. The task itself stays unconfirmed.
+    SystemWorks,
     /// A SYSTEM task for this home that does not run the machine client alone. open-pact never
     /// changes it.
     NotOurs,
@@ -4258,6 +4517,8 @@ struct SystemInspection {
     /// Why an elevated process could not read the task, when it tried. The machine client is read
     /// first and stays in the report either way.
     query_error: Option<String>,
+    /// When the job last checked, from its state folder, when this process could read it.
+    last_check: Option<i64>,
 }
 
 #[cfg(test)]
@@ -4297,8 +4558,23 @@ impl JobInspection {
                 receipt: None,
                 task_id: "org.open-pact.report.0123456789abcdef".into(),
                 query_error: None,
+                last_check: None,
             }),
         }
+    }
+}
+
+#[cfg(test)]
+impl JobInspection {
+    /// A SYSTEM job that a standard user cannot inspect but whose state shows a check at `last_check`.
+    pub(crate) fn system_works_fixture(machine: MachineClient, last_check: i64) -> Self {
+        let mut inspection = Self::system_fixture(machine, "missing");
+        inspection.job = JobStatus::SystemWorks;
+        if let Some(system) = inspection.system.as_mut() {
+            system.task = None;
+            system.last_check = Some(last_check);
+        }
+        inspection
     }
 }
 
@@ -4309,6 +4585,11 @@ impl From<JobStatus> for JobInspection {
 }
 
 impl JobInspection {
+    /// When the SYSTEM job last checked, in Unix seconds, when this process could read its state.
+    pub(crate) fn last_check(&self) -> Option<i64> {
+        self.system.as_ref().and_then(|system| system.last_check)
+    }
+
     /// Whether this is a SYSTEM job, which carries the machine client beside the task.
     pub(crate) fn is_system(&self) -> bool {
         self.system.is_some()
@@ -4360,6 +4641,10 @@ impl JobInspection {
                 ))
             });
         };
+        // A job that checked recently needs no fix. The status says when.
+        if self.job == JobStatus::SystemWorks {
+            return None;
+        }
         let machine = crate::machine::machine_path();
         let usable = system.machine_state.usable();
         // A line that runs the machine client appears only after its protection check passed.
@@ -4478,8 +4763,19 @@ pub(crate) fn inspect_system_job(home: &Home) -> Result<JobInspection> {
         elevated,
         &machine,
         fallback.as_deref(),
+        StateReading {
+            last_check: read_system_job_last_check(&home),
+            now: time::OffsetDateTime::now_utc().unix_timestamp(),
+        },
         |home| observe(home, None, false, &machine),
     )
+}
+
+/// What the state folder of the SYSTEM job showed, and the time it was read.
+#[derive(Clone, Copy)]
+struct StateReading {
+    last_check: Option<i64>,
+    now: i64,
 }
 
 /// The SYSTEM job from the machine client that was read and, for an elevated process, the task. A
@@ -4490,18 +4786,41 @@ fn system_job_from(
     elevated: bool,
     machine: &Path,
     fallback: Option<&Path>,
+    reading: StateReading,
     observe_task: impl FnOnce(&Home) -> Result<Observed>,
 ) -> Result<JobInspection> {
     let machine_state =
         crate::machine::machine_state(&machine_client, &crate::machine::running_version());
+    let StateReading { last_check, now } = reading;
     let task_id = task_id(&home.0)?;
     let mut query_error = None;
     let (job, task) = if elevated {
         match observe_task(home) {
             Ok(observed) => {
                 let task = observed.system_task(machine, &home.0, fallback);
+                // A task of ours that is enabled and still checked lately runs, only its wake or its
+                // definition differs: the job measures, as it does for a standard user's reading.
+                // It must still start on its trigger with the command of this home: a disabled
+                // trigger or other arguments leave the old time standing for a while only.
+                let runs = match (&task, observed.windows_task.as_ref()) {
+                    (SystemTask::Ours { profile, .. }, Some(state)) => {
+                        state.starts()
+                            && profile
+                                .as_deref()
+                                .or(fallback)
+                                .and_then(|profile| {
+                                    system_arguments(machine, &home.0, profile).ok()
+                                })
+                                .zip(state.actions.first())
+                                .is_some_and(|(expected, action)| {
+                                    arguments_match(&action.args, &expected)
+                                })
+                    }
+                    _ => false,
+                } && last_check.is_some_and(|last| system_state_is_fresh(last, now));
                 let job = match &task {
                     SystemTask::Missing => JobStatus::Missing,
+                    SystemTask::Ours { current: false, .. } if runs => JobStatus::SystemWorks,
                     SystemTask::User | SystemTask::Ours { current: false, .. } => {
                         JobStatus::Outdated
                     }
@@ -4515,6 +4834,10 @@ fn system_job_from(
                 (JobStatus::SystemUnconfirmed, None)
             }
         }
+    } else if last_check.is_some_and(|last| system_state_is_fresh(last, now)) {
+        // The job's own state folder lets its account read it. The task still cannot be read, but a
+        // recent check shows that the job runs.
+        (JobStatus::SystemWorks, None)
     } else {
         (JobStatus::SystemUnconfirmed, None)
     };
@@ -4531,8 +4854,143 @@ fn system_job_from(
             receipt,
             task_id,
             query_error,
+            last_check,
         }),
     })
+}
+
+/// The file in the home of the user that asks the SYSTEM job to check at its next wake, whatever the
+/// schedule says. It holds the Unix time of the request. It gives the job no data and no power but
+/// that one early check, so it is safe in a folder that the user writes: a request that is old, or
+/// from the future, counts for nothing, and the job deletes the request that it acted on. A request
+/// that it did not act on stays, and counts for nothing once it is old.
+pub(crate) const CHECK_REQUEST: &str = "check-now.request";
+
+/// How long a request waits for the job. The job wakes every minute.
+const CHECK_REQUEST_MAX_AGE_SECS: i64 = 10 * 60;
+
+/// Whether the content of the request file asks for a check at `now`.
+fn check_request_is_fresh(content: &[u8], now: i64) -> bool {
+    std::str::from_utf8(content)
+        .ok()
+        .and_then(|text| text.trim().parse::<i64>().ok())
+        .is_some_and(|at| {
+            at <= now.saturating_add(CLOCK_SKEW_SECS)
+                && now.saturating_sub(at) <= CHECK_REQUEST_MAX_AGE_SECS
+        })
+}
+
+/// The longest request file that the job reads. A request is a Unix time, so a longer file is not one.
+const CHECK_REQUEST_MAX_BYTES: u64 = 32;
+
+/// Whether the user asked this job to check now. The file stays until `clear_check_request`. It is
+/// read through a limit: the user writes the file and the job reads it as SYSTEM on every wake.
+fn check_requested(home: &Home, now: i64) -> bool {
+    crate::home_fs::read_limited(&home.file(CHECK_REQUEST), CHECK_REQUEST_MAX_BYTES + 1).is_ok_and(
+        |content| {
+            content.len() as u64 <= CHECK_REQUEST_MAX_BYTES && check_request_is_fresh(&content, now)
+        },
+    )
+}
+
+/// Only a SYSTEM job reads the request: it keeps its state apart from the home of the user. The job
+/// of a user, on any system, never acts on a file that no app of that system writes.
+fn request_applies(home: &Home, state_home: &Home) -> bool {
+    state_home.0 != home.0
+}
+
+/// Deletes the request that the job acted on, so it does not check again for it.
+fn clear_check_request(home: &Home) {
+    let _ = crate::home_fs::remove_file(&home.file(CHECK_REQUEST));
+}
+
+/// Asks the SYSTEM job of `home` to check now: writes the request, then starts the task. It
+/// returns at once and never checks or sends anything itself. The account that the job runs for may
+/// start the task (see `system_task_sddl`), so no administrator is needed.
+pub(crate) fn request_system_run(home: &Home) -> Result<()> {
+    request_system_run_with(
+        home,
+        crate::current_os()?,
+        time::OffsetDateTime::now_utc().unix_timestamp(),
+        run_schtasks,
+    )
+}
+
+/// `request_system_run` with the clock and the start of `schtasks.exe` given.
+fn request_system_run_with(
+    home: &Home,
+    os: open_pact_core::Os,
+    now: i64,
+    run: impl FnOnce(&Path, &[String]) -> Result<()>,
+) -> Result<()> {
+    if os != open_pact_core::Os::Windows {
+        bail!("A SYSTEM job exists only on Windows");
+    }
+    let id = task_id(&schedule_home(&home.0, true)?)?;
+    home.write(CHECK_REQUEST, now.to_string().as_bytes())?;
+    let args = ["/Run".to_owned(), "/TN".to_owned(), id];
+    run(&crate::machine::system_schtasks(), &args)
+}
+
+fn run_schtasks(program: &Path, args: &[String]) -> Result<()> {
+    let output = crate::child_window::hide(&mut std::process::Command::new(program))
+        .args(args)
+        .output()
+        .with_context(|| format!("start {}", program.display()))?;
+    if !output.status.success() {
+        bail!(
+            "schtasks.exe could not start the background job (code {:?}). {} {}",
+            output.status.code(),
+            String::from_utf8_lossy(&output.stderr).trim(),
+            String::from_utf8_lossy(&output.stdout).trim()
+        );
+    }
+    Ok(())
+}
+
+/// How old the last check of the SYSTEM job may be and still show that the job runs. The job checks
+/// every few minutes to hours on the VPN and not at all off it when the schedule sends from the VPN
+/// only, so the limit is generous. The status prints the time, so an old one is visible.
+const SYSTEM_STATE_FRESH_SECS: i64 = 3 * 24 * 60 * 60;
+
+/// A check at `last` counts as recent at `now`. A time in the future does not: a wrong clock shows
+/// no news.
+fn system_state_is_fresh(last: i64, now: i64) -> bool {
+    last <= now.saturating_add(CLOCK_SKEW_SECS)
+        && now.saturating_sub(last) <= SYSTEM_STATE_FRESH_SECS
+}
+
+const CLOCK_SKEW_SECS: i64 = 5 * 60;
+
+/// When the SYSTEM job last checked, from the state folder of the job. The folder lets the account
+/// that the job runs for read it. No process starts. `None` when the folder or the file cannot be
+/// read, which is what any other account sees.
+pub(crate) fn read_system_job_last_check(home: &Home) -> Option<i64> {
+    read_system_job_state(home)?.last_check
+}
+
+/// What the SYSTEM job measured at its last check, from the same state folder: the value of each
+/// control. Empty when the state cannot be read or the job has not recorded a check yet.
+pub(crate) fn read_system_job_results(
+    home: &Home,
+) -> BTreeMap<String, open_pact_core::ControlValue> {
+    read_system_job_state(home)
+        .and_then(|seen| seen.last_results)
+        .unwrap_or_default()
+}
+
+/// The two facts of the job state that the account of the job may read.
+#[derive(Deserialize)]
+struct SystemJobSeen {
+    last_check: Option<i64>,
+    #[serde(default)]
+    last_results: Option<BTreeMap<String, open_pact_core::ControlValue>>,
+}
+
+fn read_system_job_state(home: &Home) -> Option<SystemJobSeen> {
+    let folder = system_job_log_path(home).ok()?;
+    let folder = Home(folder.parent()?.to_path_buf());
+    folder.read_json::<SystemJobSeen>(STATE).ok().flatten()
 }
 
 /// The text that tells the owner how to stop a SYSTEM job: the removal block when the task is not
@@ -4759,6 +5217,7 @@ async fn status(home: &Home, executable: &Path) -> Result<()> {
                     JobStatus::Missing => println!("The job is not installed."),
                     JobStatus::Outdated => println!("The job is out of date."),
                     JobStatus::NotOurs => println!("The job is not the machine client's."),
+                    JobStatus::SystemWorks => println!("The job runs as SYSTEM."),
                     _ => {}
                 }
                 if let Some(fix) = inspection.task_fix(&home.0, false) {
@@ -4825,7 +5284,19 @@ pub(crate) async fn run(home: &Home, command: Command, executable: &Path) -> Res
             };
             turn_on(home, run_as, dry_run, executable, user_home.as_deref()).await
         }
-        Command::Off { dry_run } => turn_off(home, dry_run, executable).await,
+        Command::Off { dry_run, system } => {
+            turn_off(
+                home,
+                dry_run,
+                executable,
+                if system {
+                    OffScope::SystemJob
+                } else {
+                    OffScope::AnyJob
+                },
+            )
+            .await
+        }
         Command::Status => status(home, executable).await,
         Command::Run { system, user_home } => {
             // The home lock of a user tick is held by the dispatch of `run`.
@@ -5090,7 +5561,8 @@ fn retarget_user_job_with(
 /// A package upgrade replaces the machine client in place, so the SYSTEM task runs the new file
 /// at its next wake but keeps the definition the old client wrote. The SYSTEM wake compares its
 /// own task with the definition this client installs and rewrites it in place when they differ.
-/// Only a task that is already ours, once per client version. `true` when it rewrote the task.
+/// Only a task that is already ours, once per client version. A current task gets its security
+/// descriptor checked too. `true` when it rewrote the task.
 fn refresh_system_job(
     home: &Home,
     state_home: &Home,
@@ -5102,6 +5574,9 @@ fn refresh_system_job(
         state_home,
         machine,
         profile,
+        // A rewrite and a task that is already current both end here: the descriptor is part of
+        // the definition, and a task of an older client has none for the account of the job.
+        || apply_task_security(home, machine, profile),
         |desired| observe(home, Some(desired), false, machine),
         |job, seen| {
             windows_powershell_write(&windows_refresh_system_script(job, machine, seen)).map(drop)
@@ -5114,6 +5589,7 @@ fn refresh_system_job_with(
     state_home: &Home,
     machine: &Path,
     profile: &Path,
+    secure: impl FnOnce() -> Result<()>,
     observe_job: impl FnOnce(&Applied) -> Result<Observed>,
     rewrite: impl FnOnce(&Job, &WindowsTaskState) -> Result<()>,
 ) -> Result<bool> {
@@ -5139,11 +5615,13 @@ fn refresh_system_job_with(
         user_home: Some(profile.clone()),
     };
     let observed = observe_job(&desired)?;
-    if !matches!(
-        observed.system_task(machine, &home.0, Some(&profile)),
-        SystemTask::Ours { current: false, .. }
-    ) {
-        return Ok(false);
+    match observed.system_task(machine, &home.0, Some(&profile)) {
+        SystemTask::Ours { current: true, .. } => {
+            secure()?;
+            return Ok(false);
+        }
+        SystemTask::Ours { current: false, .. } => {}
+        _ => return Ok(false),
     }
     // A task that an administrator turned off stays off: the rewrite would enable it again.
     let Some(seen) = observed.windows_task.as_ref().filter(|task| task.enabled) else {
@@ -5152,6 +5630,7 @@ fn refresh_system_job_with(
     let mut job = Job::new(machine, &home.0)?.for_system(&profile)?;
     job.log = text(&state_home.file(JOB_LOG))?.into();
     rewrite(&job, seen)?;
+    secure()?;
     Ok(true)
 }
 
@@ -5274,8 +5753,26 @@ async fn operate(
         validate_system_install(true, os)?;
         windows_require_elevation()?;
     }
+    // The one account that the SYSTEM job runs for: its SID gets read access to the job's state.
+    let reader_sid = match &command {
+        Operation::Install {
+            system: true,
+            user_home,
+            ..
+        }
+        | Operation::Run {
+            system: true,
+            user_home,
+            ..
+        } => user_home.as_deref().and_then(crate::machine::profile_sid),
+        _ => None,
+    };
     let protected_paths = if os == open_pact_core::Os::Windows && (system_run || system_install) {
-        Some(windows_protected_paths(&home, machine)?)
+        Some(windows_protected_paths(
+            &home,
+            machine,
+            reader_sid.as_deref(),
+        )?)
     } else {
         None
     };
@@ -5384,6 +5881,7 @@ async fn operate(
                         .context("a SYSTEM install needs the user home")?,
                 )?;
                 job.log = text(&install_state.file(JOB_LOG))?.into();
+                job = job.with_reader(reader_sid.clone());
             } else {
                 job = job.for_user_os(os);
             }
@@ -5440,6 +5938,30 @@ async fn operate(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_scoped_schedule_off_removes_only_our_system_job_and_refuses_any_other_task() {
+        let ours = SystemTask::Ours {
+            profile: None,
+            current: true,
+        };
+        let not_ours = SystemTask::NotOurs {
+            action: "cmd.exe".into(),
+        };
+        // No task at all: nothing to remove, and it is not a failure.
+        assert!(scoped_off(OffScope::SystemJob, &SystemTask::Missing).unwrap());
+        // A user task, or a SYSTEM task that is not ours: refused with the exit code 3.
+        for task in [&SystemTask::User, &not_ours] {
+            let error = scoped_off(OffScope::SystemJob, task).unwrap_err();
+            assert!(error.is::<crate::SystemJobRefused>(), "{error:#}");
+        }
+        // Our SYSTEM job goes on with the removal.
+        assert!(!scoped_off(OffScope::SystemJob, &ours).unwrap());
+        // The unscoped command keeps its old behaviour for every task.
+        for task in [&SystemTask::Missing, &SystemTask::User, &not_ours, &ours] {
+            assert!(!scoped_off(OffScope::AnyJob, task).unwrap());
+        }
+    }
 
     /// The refusal of a change of the SYSTEM task without administrator rights names its cause, so
     /// an app that shows only the cause never shows an empty one.
@@ -5530,7 +6052,9 @@ mod tests {
     fn every_built_powershell_script_defines_its_called_helpers() {
         let job = Job::new(Path::new("client.exe"), Path::new("fixture-home")).unwrap();
         let scripts = [
-            windows_protected_paths_script("fixture-hash", "'machine.exe'"),
+            windows_protected_paths_script("fixture-hash", "'machine.exe'", None),
+            windows_protected_paths_script("fixture-hash", "'machine.exe'", Some(FICTIONAL_SID)),
+            windows_task_security_script(&job, FICTIONAL_SID).unwrap(),
             windows_task_query_script(&job),
             windows_uninstall_script(&job, false, Path::new("machine.exe")),
             windows_clear_for_system_script(&job, Path::new("machine.exe")),
@@ -5989,24 +6513,71 @@ esac
                 ("os_supported".to_owned(), false),
             ])
         };
-        state.observe_failures(&failing(false), 100);
-        state.observe_failures(&failing(false), 500);
+        state.observe_failures(&failing(false), &BTreeMap::new(), 100);
+        state.observe_failures(&failing(false), &BTreeMap::new(), 500);
         assert_eq!(
             state.first_failed["firewall"], 100,
             "the first failure stands"
         );
-        state.observe_failures(&failing(true), 600);
+        state.observe_failures(&failing(true), &BTreeMap::new(), 600);
         assert!(
             !state.first_failed.contains_key("firewall"),
             "a pass clears it"
         );
-        state.observe_failures(&failing(false), 700);
+        state.observe_failures(&failing(false), &BTreeMap::new(), 700);
         assert_eq!(state.first_failed["firewall"], 700);
-        state.observe_failures(&BTreeMap::from([("firewall".to_owned(), false)]), 800);
+        state.observe_failures(
+            &BTreeMap::from([("firewall".to_owned(), false)]),
+            &BTreeMap::new(),
+            800,
+        );
         assert!(
             !state.first_failed.contains_key("os_supported"),
             "a control the manifest no longer requires is forgotten"
         );
+    }
+
+    #[test]
+    fn an_unknown_after_a_known_failure_keeps_the_control_grace_locally() {
+        const DAY: i64 = 86_400;
+        let manifest = Manifest::parse(include_bytes!("../../../examples/manifest.toml")).unwrap();
+        let failing = BTreeMap::from([("firewall".to_owned(), false)]);
+        let value = |text: &str| BTreeMap::from([("firewall".to_owned(), text.into())]);
+        let mut state = State::default();
+        state.observe_failures(&failing, &value("off"), T - 2 * DAY);
+        assert!(state.value_seen.contains("firewall"));
+        // Two days on, the control reads unknown: its own one day has ended, not unknown_grace.
+        state.observe_failures(&failing, &value("unknown"), T);
+        assert_eq!(state.first_failed["firewall"], T - 2 * DAY);
+        assert!(
+            state.value_seen.contains("firewall"),
+            "an unknown keeps the mark"
+        );
+        assert_eq!(
+            lapsed_controls(&manifest, &failing, &value("unknown"), &state, T),
+            ["firewall"]
+        );
+
+        // A pass clears the start and the mark: a later unknown gets unknown_grace again.
+        state.observe_failures(
+            &BTreeMap::from([("firewall".to_owned(), true)]),
+            &value("on"),
+            T,
+        );
+        assert!(state.value_seen.is_empty() && state.first_failed.is_empty());
+        state.observe_failures(&failing, &value("unknown"), T + 1);
+        assert!(
+            state.value_seen.is_empty(),
+            "a never-known failure has no mark"
+        );
+        assert!(
+            lapsed_controls(&manifest, &failing, &value("unknown"), &state, T + 2 * DAY).is_empty()
+        );
+
+        // A state file from an earlier client has no mark: today's behaviour.
+        let old: State =
+            serde_json::from_str(r#"{"vpn_up":true,"first_failed":{"firewall":1}}"#).unwrap();
+        assert!(old.value_seen.is_empty());
     }
 
     fn probe() -> open_pact_core::Probe {
@@ -8125,6 +8696,7 @@ esac
                 receipt: receipt.map(PathBuf::from),
                 task_id: "org.open-pact.report.0123456789abcdef".into(),
                 query_error: None,
+                last_check: None,
             }),
         }
     }
@@ -8684,6 +9256,10 @@ esac
             true,
             Path::new(MACHINE),
             None,
+            StateReading {
+                last_check: None,
+                now: 0,
+            },
             |_| bail!("access is denied"),
         )
         .unwrap();
@@ -8702,6 +9278,10 @@ esac
             false,
             Path::new(MACHINE),
             None,
+            StateReading {
+                last_check: None,
+                now: 0,
+            },
             |_| panic!("a standard user cannot read the task"),
         )
         .unwrap();
@@ -9415,6 +9995,11 @@ esac
         let error = validate_windows_home(Path::new(r"C:\Example%USERNAME%\pact")).unwrap_err();
         assert!(error.to_string().contains("choose a home path without %"));
         validate_windows_home(Path::new(r"C:\Example user\pact")).unwrap();
+        // `$(Arg0)` in the task action takes the arguments that a caller of `Run` passes.
+        for home in [r"C:\Example\h$(Arg0)", r"C:\Users\a$(\pact"] {
+            let error = validate_windows_home(Path::new(home)).unwrap_err();
+            assert!(error.to_string().contains("without % or $"), "{home}");
+        }
     }
 
     #[cfg(unix)]
@@ -9568,7 +10153,7 @@ Write-Output 'limited_uninstall_removed_task_without_protected_access'
 
     #[test]
     fn no_script_gives_standard_users_a_right_on_a_protected_folder() {
-        let install = windows_protected_paths_script("fixture-hash", "'machine.exe'");
+        let install = windows_protected_paths_script("fixture-hash", "'machine.exe'", None);
         // The machine client's folder inherits Program Files. Nothing here adds a rule for it.
         for script in [
             install.as_str(),
@@ -9587,6 +10172,521 @@ Write-Output 'limited_uninstall_removed_task_without_protected_access'
         let file = install.find("AssertProtected $machine").unwrap();
         assert!(program < file && file < install.find("ProtectedDirectory $data").unwrap());
         assert!(install.contains("$machine = 'machine.exe'"));
+    }
+
+    const FICTIONAL_SID: &str = "S-1-5-21-1111111111-2222222222-3333333333-1001";
+
+    #[test]
+    fn the_state_folder_script_gives_read_to_the_one_account_and_no_write_to_anyone() {
+        let script =
+            windows_protected_paths_script("fixture-hash", "'machine.exe'", Some(FICTIONAL_SID));
+        assert!(
+            script.contains(&format!(
+                "ResetSystemStateDirectory $data '{FICTIONAL_SID}'"
+            )),
+            "{script}"
+        );
+        // The rule is read and execute, inherited by the files, for the SID that the script is given.
+        assert!(PROTECTED_DIRECTORY.contains(
+            "FileSystemAccessRule($identity,'ReadAndExecute','ContainerInherit,ObjectInherit','None','Allow')"
+        ));
+        assert!(PROTECTED_DIRECTORY.contains("SecurityIdentifier($reader)"));
+        // No group of users, and no right beyond reading.
+        for forbidden in [
+            "S-1-5-32-545",
+            "S-1-1-0",
+            "S-1-5-11",
+            "BUILTIN\\Users",
+            "Modify",
+            "'Write",
+        ] {
+            assert!(!script.contains(forbidden), "{forbidden}");
+        }
+        // Without an account the script grants nothing, and a text that is no SID is no account.
+        let without = windows_protected_paths_script("fixture-hash", "'machine.exe'", None);
+        assert!(
+            without.contains("ResetSystemStateDirectory $data $null"),
+            "{without}"
+        );
+        let bad = windows_protected_paths_script(
+            "fixture-hash",
+            "'machine.exe'",
+            Some("S-1-5-21-1'; calc; '"),
+        );
+        assert!(
+            bad.contains("ResetSystemStateDirectory $data $null"),
+            "{bad}"
+        );
+        // The rule is no write right, so the check of the folder still accepts it: it flags only
+        // the write bits.
+        const READ_AND_EXECUTE: u32 = 0x0012_00A9;
+        const WRITE_BITS: u32 = 0x000D_0156;
+        assert_eq!(READ_AND_EXECUTE & WRITE_BITS, 0);
+        assert!(ASSERT_PROTECTED.contains("0xD0156"));
+    }
+
+    #[test]
+    fn the_task_security_lets_the_account_start_the_task_and_nothing_else() {
+        let job = Job::new(Path::new("client.exe"), Path::new("fixture-home")).unwrap();
+        assert_eq!(
+            system_task_sddl(FICTIONAL_SID),
+            format!("D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FRFX;;;{FICTIONAL_SID})")
+        );
+        let script = windows_task_security_script(&job, FICTIONAL_SID).unwrap();
+        assert!(
+            script.contains(&format!(
+                "$task.SetSecurityDescriptor('D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FRFX;;;{FICTIONAL_SID})', 0)"
+            )),
+            "{script}"
+        );
+        // It stops at a task that is not a SYSTEM task, and at a missing one.
+        assert!(script.contains("-not (IsSystemTask $task)"));
+        assert!(script.contains("$null -eq $task"));
+        // The descriptor is set on the task, never on its folder, and it grants no group.
+        assert!(
+            !script.contains("S-1-5-32-545")
+                && !script.contains(";;;WD)")
+                && !script.contains(";;;AU)")
+        );
+        assert!(windows_task_security_script(&job, "S-1-5-21-1'; calc; '").is_err());
+        assert!(windows_task_security_script(&job, "S-1-5-18").is_err());
+        // The owner's SID is the account of the job, and a SID that is no account is dropped.
+        assert_eq!(
+            job.clone()
+                .with_reader(Some(FICTIONAL_SID.into()))
+                .reader_sid
+                .as_deref(),
+            Some(FICTIONAL_SID)
+        );
+        assert_eq!(job.with_reader(Some("S-1-1-0".into())).reader_sid, None);
+    }
+
+    #[test]
+    fn a_standard_user_sees_that_the_system_job_works_when_its_state_is_readable_and_fresh() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home(dir.path().to_path_buf());
+        let now = 1_800_000_000;
+        let inspect = |last: Option<i64>| {
+            system_job_from(
+                &home,
+                MachineClient::Missing,
+                false,
+                Path::new(MACHINE),
+                None,
+                StateReading {
+                    last_check: last,
+                    now,
+                },
+                |_| panic!("a standard user cannot read the task"),
+            )
+            .unwrap()
+        };
+        let fresh = inspect(Some(now - 60));
+        assert_eq!(fresh.job, JobStatus::SystemWorks);
+        assert_eq!(fresh.last_check(), Some(now - 60));
+        // Unreadable, old and future state show nothing: the job stays unconfirmed.
+        assert_eq!(inspect(None).job, JobStatus::SystemUnconfirmed);
+        assert_eq!(
+            inspect(Some(now - SYSTEM_STATE_FRESH_SECS - 1)).job,
+            JobStatus::SystemUnconfirmed
+        );
+        assert_eq!(inspect(Some(now + 3_600)).job, JobStatus::SystemUnconfirmed);
+        // An elevated process still reads the task, whatever the state says.
+        let elevated = system_job_from(
+            &home,
+            MachineClient::Missing,
+            true,
+            Path::new(MACHINE),
+            None,
+            StateReading {
+                last_check: Some(now),
+                now,
+            },
+            |_| bail!("access is denied"),
+        )
+        .unwrap();
+        assert_eq!(elevated.job, JobStatus::SystemUnconfirmed);
+    }
+
+    #[test]
+    fn an_enabled_task_of_ours_with_another_wake_still_measures_while_it_checks() {
+        let (_dir, home, _state, profile, _listed) = system_wake_home();
+        let args = machine_args(&home.0, &profile);
+        let now = 1_800_000_000;
+        let inspect = |enabled: bool, last: Option<i64>| {
+            let mut task = task_state(&[(MACHINE, &args)]);
+            task.repetition = Some("PT5M".into());
+            task.enabled = enabled;
+            system_job_from(
+                &home,
+                MachineClient::Missing,
+                true,
+                Path::new(MACHINE),
+                Some(&profile),
+                StateReading {
+                    last_check: last,
+                    now,
+                },
+                |_| Ok(observed_task("system", &task)),
+            )
+            .unwrap()
+            .job
+        };
+        // The task runs the machine client, so the job measures: the app asks it and sends nothing.
+        assert_eq!(inspect(true, Some(now - 60)), JobStatus::SystemWorks);
+        // A task that is off, or that has not checked lately, measures nothing.
+        assert_eq!(inspect(false, Some(now - 60)), JobStatus::Outdated);
+        // A task whose trigger is off, or whose arguments name another home, measures nothing
+        // either, although its old time is fresh.
+        for (name, change) in [
+            (
+                "trigger off",
+                Box::new(|task: &mut WindowsTaskState| task.trigger_enabled = false)
+                    as Box<dyn Fn(&mut WindowsTaskState)>,
+            ),
+            (
+                "other arguments",
+                Box::new(|task| task.actions[0].args.push_str(" --other")),
+            ),
+        ] {
+            let mut task = task_state(&[(MACHINE, &args)]);
+            task.repetition = Some("PT5M".into());
+            change(&mut task);
+            let job = system_job_from(
+                &home,
+                MachineClient::Missing,
+                true,
+                Path::new(MACHINE),
+                Some(&profile),
+                StateReading {
+                    last_check: Some(now - 60),
+                    now,
+                },
+                |_| Ok(observed_task("system", &task)),
+            )
+            .unwrap()
+            .job;
+            assert_eq!(job, JobStatus::Outdated, "{name}");
+        }
+        assert_eq!(inspect(true, None), JobStatus::Outdated);
+        assert_eq!(
+            inspect(true, Some(now - SYSTEM_STATE_FRESH_SECS - 1)),
+            JobStatus::Outdated
+        );
+    }
+
+    #[test]
+    fn a_system_wake_checks_the_task_security_of_a_current_and_of_a_rewritten_task() {
+        for (name, outdated) in [("current", false), ("outdated", true)] {
+            let (_dir, home, state, profile, _listed) = system_wake_home();
+            let args = machine_args(&home.0, &profile);
+            let mut task = task_state(&[(MACHINE, &args)]);
+            if outdated {
+                task.repetition = Some("PT5M".into());
+            }
+            let secure_calls = std::cell::Cell::new(0);
+            let rewrite_calls = std::cell::Cell::new(0);
+            let result = refresh_system_job_with(
+                &home,
+                &state,
+                Path::new(MACHINE),
+                &profile,
+                || {
+                    secure_calls.set(secure_calls.get() + 1);
+                    Ok(())
+                },
+                |_| Ok(observed_task("system", &task)),
+                |_, _| {
+                    rewrite_calls.set(rewrite_calls.get() + 1);
+                    Ok(())
+                },
+            );
+            assert_eq!(result.unwrap(), outdated, "{name}");
+            assert_eq!(secure_calls.get(), 1, "{name}: security");
+            assert_eq!(
+                rewrite_calls.get(),
+                usize::from(outdated),
+                "{name}: rewrite"
+            );
+        }
+        // A task that is not ours, a user task and a missing one keep the descriptor they have.
+        for name in ["another program", "a user task", "missing"] {
+            let (_dir, home, state, profile, _listed) = system_wake_home();
+            let args = machine_args(&home.0, &profile);
+            let observed = match name {
+                "another program" => observed_task(
+                    "system",
+                    &task_state(&[(r"C:\other\open-pact-client.exe", &args)]),
+                ),
+                "a user task" => observed_task("user", &task_state(&[(MACHINE, &args)])),
+                _ => Observed::default(),
+            };
+            refresh_system_job_with(
+                &home,
+                &state,
+                Path::new(MACHINE),
+                &profile,
+                || unreachable!("{name}: no descriptor is set"),
+                |_| Ok(observed),
+                |_, _| unreachable!(),
+            )
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn a_home_with_a_scheduler_expansion_is_refused_before_the_task_security_is_written() {
+        for bad in [r"C:\Example%USERNAME%\pact", r"C:\Example$(Arg0)\pact"] {
+            let bad = Path::new(bad);
+            let ok = Home(PathBuf::from(r"C:\Example user\pact"));
+            // The profile of an old task, and the state folder: both are checked before any script.
+            assert!(apply_task_security(&ok, Path::new(MACHINE), bad).is_err());
+            assert!(
+                apply_task_security(&Home(bad.to_path_buf()), Path::new(MACHINE), &ok.0).is_err()
+            );
+            assert!(
+                Job::new(Path::new(MACHINE), &ok.0)
+                    .unwrap()
+                    .for_system(bad)
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn the_task_security_script_writes_only_when_the_descriptor_differs() {
+        let job = Job::new(Path::new("client.exe"), Path::new("fixture-home")).unwrap();
+        let script = windows_task_security_script(&job, FICTIONAL_SID).unwrap();
+        let read = script.find("$task.GetSecurityDescriptor(4)").unwrap();
+        let compare = script.find("GetSddlForm('Access') -ne").unwrap();
+        let write = script.find("$task.SetSecurityDescriptor(").unwrap();
+        assert!(read < compare && compare < write, "{script}");
+    }
+
+    #[test]
+    fn arguments_that_differ_inside_a_quoted_word_do_not_match() {
+        assert!(!arguments_match(
+            r#"schedule run --home "fictional  folder""#,
+            r#"schedule run --home "fictional folder""#
+        ));
+        assert!(arguments_match(
+            r#"schedule run --home "fictional folder""#,
+            r#"schedule run --home "fictional folder""#
+        ));
+    }
+
+    #[test]
+    fn the_task_security_script_writes_only_to_the_task_that_it_reads_as_ours() {
+        let job = Job::new(Path::new("client.exe"), Path::new("fixture-home")).unwrap();
+        let script = windows_task_security_script(&job, FICTIONAL_SID).unwrap();
+        let query = script.find("$task = $folder.GetTask(").unwrap();
+        let ours = script.find("-not (IsOurs $task 'client.exe')").unwrap();
+        let arguments = script
+            .find(&format!(
+                "[string]::Equals((([string]@($task.Definition.Actions)[0].Arguments).Trim()), (([string]{}).Trim()), [System.StringComparison]::OrdinalIgnoreCase)",
+                powershell_literal(&windows_task_arguments(&job))
+            ))
+            .unwrap();
+        let write = script.find("$task.SetSecurityDescriptor(").unwrap();
+        // The arguments compare as they are: spaces inside a quoted argument tell two paths apart.
+        assert!(!script.contains("Squash"), "{script}");
+        // No culture comparison of the paths or the arguments is left before the write.
+        assert!(
+            !script.contains(" -ine ") && !script.contains(" -ieq "),
+            "{script}"
+        );
+        // The task that this script reads is the one it writes: it is ours, with our arguments.
+        assert!(
+            query < ours && ours < arguments && arguments < write,
+            "{script}"
+        );
+    }
+
+    #[test]
+    fn the_last_check_is_read_from_the_state_of_the_job() {
+        #[derive(Deserialize)]
+        struct Seen {
+            last_check: Option<i64>,
+        }
+        let state = State {
+            last_check: Some(1_800_000_000),
+            ..State::default()
+        };
+        let json = serde_json::to_string(&state).unwrap();
+        assert_eq!(
+            serde_json::from_str::<Seen>(&json).unwrap().last_check,
+            Some(1_800_000_000)
+        );
+        // The state file of a job that never checked has none.
+        let json = serde_json::to_string(&State::default()).unwrap();
+        assert_eq!(
+            serde_json::from_str::<Seen>(&json).unwrap().last_check,
+            None
+        );
+    }
+
+    #[test]
+    fn a_request_for_a_check_is_fresh_for_ten_minutes_and_never_from_the_future() {
+        let now = 1_800_000_000;
+        let at = |time: i64| time.to_string().into_bytes();
+        assert!(check_request_is_fresh(&at(now), now));
+        assert!(check_request_is_fresh(
+            &at(now - CHECK_REQUEST_MAX_AGE_SECS),
+            now
+        ));
+        assert!(!check_request_is_fresh(
+            &at(now - CHECK_REQUEST_MAX_AGE_SECS - 1),
+            now
+        ));
+        assert!(!check_request_is_fresh(&at(now + CLOCK_SKEW_SECS + 1), now));
+        for junk in [&b""[..], b"soon", b"-", b"\xff\xfe"] {
+            assert!(!check_request_is_fresh(junk, now));
+        }
+    }
+
+    #[test]
+    fn the_request_for_a_system_run_writes_the_request_and_starts_the_task_without_a_check() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home(dir.path().to_path_buf());
+        let now = 1_800_000_000;
+        // Another system has no SYSTEM job: nothing starts and nothing is written.
+        let refused = request_system_run_with(&home, open_pact_core::Os::Macos, now, |_, _| {
+            panic!("no task starts on another system")
+        });
+        assert!(refused.is_err());
+        assert!(!home.file(CHECK_REQUEST).exists());
+        let mut started = Vec::new();
+        request_system_run_with(&home, open_pact_core::Os::Windows, now, |program, args| {
+            started.push((program.to_path_buf(), args.to_vec()));
+            Ok(())
+        })
+        .unwrap();
+        let [(program, args)] = started.as_slice() else {
+            panic!("the task starts once: {started:?}");
+        };
+        assert!(
+            program
+                .to_string_lossy()
+                .to_ascii_lowercase()
+                .ends_with("schtasks.exe")
+        );
+        let id = task_id(&schedule_home(&home.0, true).unwrap()).unwrap();
+        assert_eq!(args, &["/Run".to_owned(), "/TN".to_owned(), id]);
+        // The job finds the request, and clears it once it has read it.
+        assert!(check_requested(&home, now + 30));
+        assert!(!check_requested(
+            &home,
+            now + CHECK_REQUEST_MAX_AGE_SECS + 1
+        ));
+        clear_check_request(&home);
+        assert!(!home.file(CHECK_REQUEST).exists());
+        assert!(!check_requested(&home, now + 30));
+        // A task that does not start is an error, and the request stays for the next wake.
+        let failed = request_system_run_with(&home, open_pact_core::Os::Windows, now, |_, _| {
+            bail!("access is denied")
+        });
+        assert!(failed.is_err());
+    }
+
+    #[test]
+    fn a_request_file_that_is_longer_than_a_time_counts_for_nothing_and_is_read_in_part() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home(dir.path().to_path_buf());
+        let now = 1_800_000_000;
+        home.write(CHECK_REQUEST, now.to_string().as_bytes())
+            .unwrap();
+        assert!(check_requested(&home, now));
+        // A fresh time, then padding: no request, and no more than the limit is read to know it.
+        let mut padded = now.to_string().into_bytes();
+        padded.resize(1_000_000, b' ');
+        home.write(CHECK_REQUEST, &padded).unwrap();
+        assert!(!check_requested(&home, now));
+        let read = crate::home_fs::read_limited(&home.file(CHECK_REQUEST), 8).unwrap();
+        assert_eq!(read.len(), 8);
+    }
+
+    #[test]
+    fn only_a_system_job_acts_on_a_request_of_the_user() {
+        let user = Home(PathBuf::from("user-home"));
+        let state = Home(PathBuf::from("protected-state"));
+        assert!(
+            request_applies(&user, &state),
+            "the SYSTEM job keeps its state apart"
+        );
+        assert!(
+            !request_applies(&user, &user),
+            "the job of a user shares the home"
+        );
+    }
+
+    #[test]
+    fn an_unchanged_system_task_gets_its_security_and_no_other_change_does() {
+        let profile = PathBuf::from(r"C:\Users\fictional");
+        let system = Applied {
+            run_as: RunAs::System,
+            executable: PathBuf::from(r"C:\Program Files\open-pact\machine.exe"),
+            user_home: Some(profile.clone()),
+        };
+        let windows = open_pact_core::Os::Windows;
+        // The task of an older client: nothing differs, so it never went through an install.
+        assert_eq!(
+            task_security_profile(Change::None, Some(&system), windows, true),
+            Some(profile.as_path())
+        );
+        // An install and an update set it as they write the task; a removal has no task.
+        for change in [Change::Install, Change::Update, Change::Remove] {
+            assert_eq!(
+                task_security_profile(change, Some(&system), windows, true),
+                None
+            );
+        }
+        // Not elevated, not Windows, and the job of a user: no SYSTEM task to change.
+        assert_eq!(
+            task_security_profile(Change::None, Some(&system), windows, false),
+            None
+        );
+        assert_eq!(
+            task_security_profile(Change::None, Some(&system), open_pact_core::Os::Macos, true),
+            None
+        );
+        let user_job = Applied {
+            run_as: RunAs::User,
+            user_home: None,
+            ..system.clone()
+        };
+        assert_eq!(
+            task_security_profile(Change::None, Some(&user_job), windows, true),
+            None
+        );
+        assert_eq!(
+            task_security_profile(Change::None, None, windows, true),
+            None
+        );
+    }
+
+    #[test]
+    fn the_job_state_keeps_what_the_check_found_for_the_account_that_reads_it() {
+        let mut state = State {
+            last_check: Some(1_800_000_000),
+            ..State::default()
+        };
+        state.last_results = Some(BTreeMap::from([
+            (
+                "disk_encryption".to_owned(),
+                open_pact_core::ControlValue::from("on"),
+            ),
+            (
+                "password_min_length".to_owned(),
+                open_pact_core::ControlValue::Integer(12),
+            ),
+        ]));
+        let seen: SystemJobSeen =
+            serde_json::from_str(&serde_json::to_string(&state).unwrap()).unwrap();
+        assert_eq!(seen.last_check, Some(1_800_000_000));
+        assert_eq!(seen.last_results, state.last_results);
+        // A state of an older client has no results: the reader sees none, not a failure.
+        let old: SystemJobSeen = serde_json::from_str(r#"{"last_check":5}"#).unwrap();
+        assert_eq!(old.last_results, None);
     }
 
     /// The tests that set the console interrupt flag take this lock, so they never overlap.
@@ -9650,6 +10750,92 @@ Write-Output 'limited_uninstall_removed_task_without_protected_access'
             removable_files_remaining(&home).len(),
             HOME_REMOVE_FILES.len()
         );
+    }
+
+    #[test]
+    fn the_system_removal_script_checks_the_task_before_any_change() {
+        let job = Job::new(Path::new("client.exe"), Path::new("fixture-home")).unwrap();
+        let script = windows_uninstall_script(&job, true, Path::new("machine.exe"));
+        let guard_line = script
+            .lines()
+            .find(|line| line.contains("exit 3"))
+            .expect("the SYSTEM removal refuses a task that is not its own");
+        assert!(
+            guard_line.contains("IsSystemTask $task")
+                && guard_line.contains("IsOurs $task $machine"),
+            "{guard_line}"
+        );
+        let guard = script.find("exit 3").unwrap();
+        assert!(guard < script.find("$task.Enabled = $false").unwrap());
+        assert!(guard < script.find("DeleteTask(").unwrap());
+    }
+
+    #[test]
+    fn a_system_removal_refused_for_a_task_that_is_not_ours_keeps_the_state() {
+        struct RefusedRemoval {
+            state_removed: std::cell::Cell<bool>,
+            resumed: std::cell::Cell<bool>,
+            resume_fails: bool,
+        }
+        impl SystemRemovalSteps for RefusedRemoval {
+            type Lock = ();
+            fn end_task(&self) -> Result<bool> {
+                Ok(true)
+            }
+            fn existing_state(&self) -> Result<Option<PathBuf>> {
+                Ok(Some(PathBuf::from("fictional-state")))
+            }
+            fn lock_state(&self, _state: &Path) -> Result<()> {
+                Ok(())
+            }
+            fn remove_task(&self) -> Result<()> {
+                Err(crate::SystemJobRefused.into())
+            }
+            fn remove_state(&self, _state: &Path) -> std::io::Result<()> {
+                self.state_removed.set(true);
+                Ok(())
+            }
+            fn resume_task(&self) -> Result<()> {
+                self.resumed.set(true);
+                if self.resume_fails {
+                    return Err(anyhow::anyhow!("fixture resume failed"));
+                }
+                Ok(())
+            }
+            fn task_label(&self) -> String {
+                "fictional-task".to_owned()
+            }
+        }
+        // A resume that fails too must not turn the refusal (exit 3) into a plain failure (exit 1).
+        for resume_fails in [false, true] {
+            let steps = RefusedRemoval {
+                state_removed: std::cell::Cell::new(false),
+                resumed: std::cell::Cell::new(false),
+                resume_fails,
+            };
+            let error = run_system_removal(&steps).unwrap_err();
+            assert!(error.is::<crate::SystemJobRefused>(), "{error:#}");
+            assert!(!steps.state_removed.get());
+            assert!(steps.resumed.get());
+            assert_eq!(
+                format!("{error:#}").contains("fixture resume failed"),
+                resume_fails,
+                "{error:#}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_system_removal_script_still_removes_a_user_task_of_the_home() {
+        let job = Job::new(Path::new("client.exe"), Path::new("fixture-home")).unwrap();
+        let script = windows_uninstall_script(&job, true, Path::new("machine.exe"));
+        let guard_line = script.lines().find(|line| line.contains("exit 3")).unwrap();
+        // Only a SYSTEM task that is not ours is refused; a user task goes on to the removal.
+        assert!(
+            guard_line.contains("(IsSystemTask $task) -and -not (IsOurs $task $machine)"),
+            "{guard_line}"
+        );
+        assert!(!guard_line.contains("-not ((IsSystemTask"), "{guard_line}");
     }
 
     #[test]
@@ -10387,6 +11573,90 @@ Write-Output 'refused'
         assert_eq!(xml("<>'\"&"), "&lt;&gt;&apos;&quot;&amp;");
     }
 
+    /// A temp folder with `open-pact.app` whose Info.plist says `info`, and the program inside it.
+    #[cfg(target_os = "macos")]
+    fn app_program(info: &str) -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let app = dir.path().join("open-pact.app").join("Contents");
+        std::fs::create_dir_all(app.join("Helpers")).unwrap();
+        std::fs::write(app.join("Info.plist"), info).unwrap();
+        let program = app.join("Helpers").join("open-pact-client");
+        (dir, program)
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn launchd_names_the_app_that_holds_the_program() {
+        let (_dir, program) = app_program(
+            "<plist><dict><key>CFBundleIdentifier</key>\n<string>org.open-pact.open-pact</string></dict></plist>",
+        );
+        let plist = Job::new(&program, Path::new("/home/example/pact"))
+            .unwrap()
+            .plist();
+        assert!(plist.contains(
+            "<key>AssociatedBundleIdentifiers</key><array><string>org.open-pact.open-pact</string></array>"
+        ));
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn launchd_names_the_app_from_a_binary_info_plist() {
+        let (_dir, program) = app_program("");
+        let info = program
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("Info.plist");
+        let mut dict = plist::Dictionary::new();
+        dict.insert(
+            "CFBundleIdentifier".into(),
+            "org.example.fictional-app".into(),
+        );
+        plist::to_file_binary(&info, &dict).unwrap();
+        let plist = Job::new(&program, Path::new("/home/example/pact"))
+            .unwrap()
+            .plist();
+        assert!(plist.contains(
+            "<key>AssociatedBundleIdentifiers</key><array><string>org.example.fictional-app</string></array>"
+        ));
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn launchd_ignores_a_nested_bundle_identifier_key() {
+        let (_dir, program) = app_program(
+            "<plist version=\"1.0\"><dict>\
+             <key>Metadata</key><dict>\
+             <key>CFBundleIdentifier</key><string>org.example.other</string>\
+             </dict>\
+             <key>CFBundleIdentifier</key><string>org.open-pact.open-pact</string>\
+             </dict></plist>",
+        );
+        let plist = Job::new(&program, Path::new("/home/example/pact"))
+            .unwrap()
+            .plist();
+        assert!(plist.contains(
+            "<key>AssociatedBundleIdentifiers</key><array><string>org.open-pact.open-pact</string></array>"
+        ));
+        assert!(!plist.contains("org.example.other"));
+    }
+
+    #[test]
+    fn launchd_names_no_app_for_a_program_outside_a_bundle() {
+        assert!(!job().plist().contains("AssociatedBundleIdentifiers"));
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn launchd_names_no_app_when_the_bundle_has_no_identifier() {
+        let (_dir, program) = app_program("not a plist");
+        let plist = Job::new(&program, Path::new("/home/example/pact"))
+            .unwrap()
+            .plist();
+        assert!(!plist.contains("AssociatedBundleIdentifiers"));
+    }
+
     #[test]
     fn systemd_has_a_one_minute_timer_and_quotes_arguments() {
         assert!(job().timer().contains("OnUnitActiveSec=1min"));
@@ -10506,7 +11776,12 @@ Write-Output 'refused'
 
     /// A certificate for `name` issued by a fictional CA. Returns the CA as a root that only a test
     /// may trust, and the server config that presents the certificate.
-    fn tls_identity(name: &str) -> (reqwest::Certificate, std::sync::Arc<rustls::ServerConfig>) {
+    fn tls_identity(
+        name: &str,
+    ) -> (
+        rustls::pki_types::CertificateDer<'static>,
+        std::sync::Arc<rustls::ServerConfig>,
+    ) {
         let mut ca_params = rcgen::CertificateParams::new(vec![]).unwrap();
         ca_params
             .distinguished_name
@@ -10518,14 +11793,14 @@ Write-Output 'refused'
         ];
         let ca_key = rcgen::KeyPair::generate().unwrap();
         let ca = ca_params.self_signed(&ca_key).unwrap();
-        let root = reqwest::Certificate::from_der(ca.der()).unwrap();
+        let root = ca.der().clone();
         let leaf_key = rcgen::KeyPair::generate().unwrap();
         let leaf = rcgen::CertificateParams::new(vec![name.to_owned()])
             .unwrap()
             .signed_by(&leaf_key, &rcgen::Issuer::from_params(&ca_params, &ca_key))
             .unwrap();
         let config = rustls::ServerConfig::builder_with_provider(std::sync::Arc::new(
-            rustls::crypto::ring::default_provider(),
+            rustls::crypto::aws_lc_rs::default_provider(),
         ))
         .with_safe_default_protocol_versions()
         .unwrap()
@@ -10539,7 +11814,12 @@ Write-Output 'refused'
     }
 
     /// A TLS server that answers HTTP on every connection, with a certificate for `name`.
-    fn serve_tls(name: &str) -> (std::net::SocketAddr, reqwest::Certificate) {
+    fn serve_tls(
+        name: &str,
+    ) -> (
+        std::net::SocketAddr,
+        rustls::pki_types::CertificateDer<'static>,
+    ) {
         use std::io::{Read, Write};
         let (root, config) = tls_identity(name);
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -10589,6 +11869,59 @@ Write-Output 'refused'
             .await,
             "the production probe does not trust the fictional CA"
         );
+    }
+
+    /// The reqwest client must offer the hybrid X25519MLKEM768 key exchange, and a server that
+    /// supports it must end up using it. The server thread reports the group it negotiated.
+    #[tokio::test]
+    async fn reqwest_client_negotiates_x25519_mlkem768() {
+        let (root, config) = tls_identity("pq.example.org");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let server = std::thread::spawn(move || {
+            // A client that fails before it connects must fail the test, not hang it.
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            let mut tcp = loop {
+                match listener.accept() {
+                    Ok((tcp, _)) => break tcp,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        assert!(
+                            std::time::Instant::now() < deadline,
+                            "the client never connected"
+                        );
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(e) => panic!("accept failed: {e}"),
+                }
+            };
+            tcp.set_nonblocking(false).unwrap();
+            tcp.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            let mut conn = rustls::ServerConnection::new(config).unwrap();
+            while conn.is_handshaking() {
+                conn.complete_io(&mut tcp).unwrap();
+            }
+            conn.negotiated_key_exchange_group().unwrap().name()
+        });
+        // The server closes after the handshake, so the request itself may fail.
+        let _ = named_up(address, "pq.example.org", vec![root]).await;
+        assert_eq!(server.join().unwrap(), rustls::NamedGroup::X25519MLKEM768);
+    }
+
+    /// The HTTPS clients offer the hybrid key exchange first and trust the Mozilla roots, never
+    /// the system store (which a container image without CA certificates does not have).
+    #[test]
+    fn client_tls_config_prefers_x25519_mlkem768_and_trusts_the_webpki_roots() {
+        let config = crate::tls_config(&[]).unwrap();
+        assert_eq!(
+            config.crypto_provider().kx_groups[0].name(),
+            rustls::NamedGroup::X25519MLKEM768
+        );
+        assert!(!crate::root_store(&[]).unwrap().is_empty());
+        let (root, _) = tls_identity("roots.example.org");
+        let with_extra = crate::root_store(&[root]).unwrap();
+        assert_eq!(with_extra.len(), crate::root_store(&[]).unwrap().len() + 1);
+        crate::http_client().expect("the client builds");
     }
 
     #[tokio::test]
@@ -10666,6 +11999,10 @@ Write-Output 'refused'
         );
         let saved: State = state_home.read_json(STATE).unwrap().unwrap();
         let woke = saved.last_check.expect("the check started");
+        assert!(
+            saved.last_results.is_some(),
+            "the values of the check are saved with its time"
+        );
         assert!(
             woke <= before + 1,
             "last_check {woke} is after the wake at {before}: it was taken after the probe"
@@ -11563,7 +12900,7 @@ Write-Output 'refused'
         // One path rule for both boundaries: the action and the machine path both lose a leading
         // \\?\ and compare without case, as `same_windows_path` does in Rust.
         assert!(query.contains(r"StartsWith('\\?\', [StringComparison]::OrdinalIgnoreCase)"));
-        assert!(query.contains("(NormalPath $path) -ieq (NormalPath $machine)"));
+        assert!(query.contains("[string]::Equals((NormalPath $path), (NormalPath $machine), [System.StringComparison]::OrdinalIgnoreCase)"));
         assert!(!query.contains("$path -eq $machine"));
     }
 
@@ -11586,7 +12923,7 @@ Write-Output 'refused'
                     script.contains(&format!("$machine = {literal}")),
                     "{script}"
                 );
-                assert!(script.contains("(NormalPath $path) -ieq (NormalPath $machine)"));
+                assert!(script.contains("[string]::Equals((NormalPath $path), (NormalPath $machine), [System.StringComparison]::OrdinalIgnoreCase)"));
                 assert!(script.contains("function NormalPath"));
                 assert!(
                     script.find("function NormalPath").unwrap()
@@ -11672,6 +13009,7 @@ Write-Output 'refused'
             &state,
             Path::new(MACHINE),
             &profile,
+            || Ok(()),
             |desired| {
                 *observed_for.borrow_mut() = Some(desired.clone());
                 Ok(observed_task("system", &old))
@@ -11718,6 +13056,7 @@ Write-Output 'refused'
             &state,
             Path::new(MACHINE),
             &profile,
+            || Ok(()),
             |_| unreachable!("one look for each client version"),
             |_, _| unreachable!("one rewrite for each client version"),
         );
@@ -11748,6 +13087,7 @@ Write-Output 'refused'
                 &state,
                 Path::new(MACHINE),
                 &profile,
+                || Ok(()),
                 |_| Ok(observed),
                 |_, _| unreachable!("{name}: nothing to rewrite"),
             );
@@ -11771,6 +13111,7 @@ Write-Output 'refused'
             &state,
             Path::new(MACHINE),
             &profile,
+            || Ok(()),
             |_| unreachable!("a user job is not looked at"),
             |_, _| unreachable!("a user job is not rewritten"),
         );
@@ -11788,6 +13129,7 @@ Write-Output 'refused'
             &state,
             Path::new(MACHINE),
             &profile,
+            || Ok(()),
             |_| Ok(observed_task("system", &old)),
             |_, _| bail!("the scheduler refused"),
         );
@@ -11804,6 +13146,7 @@ Write-Output 'refused'
             &state,
             Path::new(MACHINE),
             &profile,
+            || Ok(()),
             |_| unreachable!("one attempt for each client version"),
             |_, _| unreachable!(),
         );
@@ -11816,6 +13159,7 @@ Write-Output 'refused'
             &state,
             Path::new(MACHINE),
             &profile,
+            || Ok(()),
             |_| {
                 looked.set(true);
                 Ok(Observed::default())
@@ -11937,6 +13281,7 @@ Write-Output 'refused'
             &state,
             Path::new(MACHINE),
             &profile,
+            || Ok(()),
             |_| Ok(observed_task("system", &off)),
             |_, _| unreachable!("a disabled task is not rewritten, because the rewrite enables it"),
         );

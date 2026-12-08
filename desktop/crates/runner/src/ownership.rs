@@ -387,6 +387,32 @@ pub fn elevated_system_schedule(machine: &Path, home: &Path, profile: &Path) -> 
         windows_arg(&home.to_string_lossy()),
         windows_arg(&profile.to_string_lossy()),
     );
+    elevated_machine_client(machine, &arguments)
+}
+
+/// `schedule off` in an elevated process, the mirror of `elevated_system_schedule`. It removes the
+/// SYSTEM job of this home only, through the same UAC prompt and the same wrapper.
+pub fn elevated_system_off(machine: &Path, home: &Path) -> Invocation {
+    let arguments = format!(
+        "--home {} schedule off --system",
+        windows_arg(&home.to_string_lossy())
+    );
+    elevated_machine_client(machine, &arguments)
+}
+
+/// The command of `elevated_system_off`, as the owner types it in an elevated PowerShell prompt.
+pub fn system_off_command_text(machine: &Path, home: &Path) -> String {
+    format!(
+        "& {} --home {} schedule off --system",
+        powershell_literal(&machine.to_string_lossy()),
+        powershell_literal(&home.to_string_lossy()),
+    )
+}
+
+/// Runs the machine client with `arguments` through the `runas` verb. The wrapper ends with the
+/// client's exit code. A cancelled prompt, a launch that fails and a child without an exit code all
+/// end it with a nonzero exit code.
+fn elevated_machine_client(machine: &Path, arguments: &str) -> Invocation {
     let line = format!(
         "$ErrorActionPreference = 'Stop'; \
          $info = New-Object System.Diagnostics.ProcessStartInfo; \
@@ -398,7 +424,7 @@ pub fn elevated_system_schedule(machine: &Path, home: &Path, profile: &Path) -> 
          if ($null -eq $run -or $null -eq $run.ExitCode) {{ [Console]::Error.WriteLine('The administrator process gave no exit code.'); exit 1 }}; \
          exit $run.ExitCode",
         exe = powershell_literal(&machine.to_string_lossy()),
-        arguments = powershell_literal(&arguments),
+        arguments = powershell_literal(arguments),
         cancelled = crate::update::CAUSE_UAC_CANCELLED_TASK,
     );
     shell_invocation(Platform::Windows, &line)
@@ -501,6 +527,137 @@ pub fn msi_client_present() -> bool {
 /// The program of the client that the MSI installs.
 const MSI_CLIENT_FILE: &str = "open-pact-client.exe";
 
+/// The GUID of a packed ProductCode, as Windows Installer writes it: the packing is its own inverse,
+/// so `packed_upgrade_code` unpacks too. Braces, dashes and upper case, as the registry names it.
+pub fn product_code_of_packed(packed: &str) -> Option<String> {
+    let digits = packed_upgrade_code(packed)?;
+    Some(format!(
+        "{{{}-{}-{}-{}-{}}}",
+        &digits[0..8],
+        &digits[8..12],
+        &digits[12..16],
+        &digits[16..20],
+        &digits[20..32]
+    ))
+}
+
+/// The ProductCode of the open-pact MSI product. Windows Installer names each installed product as a
+/// value under `UpgradeCodes\<packed UpgradeCode>`, packed like the code. `None` when no such product
+/// is installed, and off Windows.
+pub fn msi_product_code() -> Option<String> {
+    #[cfg(windows)]
+    {
+        use winreg::RegKey;
+        use winreg::enums::{HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_64KEY};
+        let packed = packed_upgrade_code(MSI_UPGRADE_CODE)?;
+        RegKey::predef(HKEY_LOCAL_MACHINE)
+            .open_subkey_with_flags(
+                format!(r"SOFTWARE\Classes\Installer\UpgradeCodes\{packed}"),
+                KEY_READ | KEY_WOW64_64KEY,
+            )
+            .ok()?
+            .enum_values()
+            .flatten()
+            .find_map(|(name, _)| product_code_of_packed(&name))
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+/// The PowerShell text that the elevated process runs to remove the MSI program. It runs `schedule
+/// off` for this home when a SYSTEM job exists, waits until the app (`pid`) has exited, then runs
+/// `msiexec /x` for the product. The app has already quit when this runs, so a failed step cannot be
+/// shown by the app: the script shows one message box with the step, its exit code and the commands
+/// for IT, then ends with that exit code. A failed `schedule off` ends the script before the program
+/// goes, so a SYSTEM job never stays without its program. Nothing is shown on success.
+pub fn msi_removal_script(
+    machine: &Path,
+    home: &Path,
+    system_job: bool,
+    pid: u32,
+    product_code: &str,
+) -> String {
+    let commands = msi_removal_commands_text(machine, home, system_job, product_code);
+    let mut lines = vec![
+        "$ErrorActionPreference = 'Stop'".to_owned(),
+        format!(
+            "function Stop-WithFailure([string]$step, [int]$code) {{ Add-Type -AssemblyName System.Windows.Forms; [void][System.Windows.Forms.MessageBox]::Show('open-pact could not remove the MSI program. It stopped at ' + $step + ', exit code ' + $code + '. Run these exact commands from an elevated PowerShell prompt: ' + {}, 'open-pact', [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Error); exit $code }}",
+            powershell_literal(&commands),
+        ),
+    ];
+    if system_job {
+        // A client that cannot start throws, so the call sits in a try that reaches Stop-WithFailure.
+        // The reset keeps a value left by an earlier command from passing the check after a client that did not start.
+        lines.push("$LASTEXITCODE = 1".to_owned());
+        lines.push(format!(
+            "try {{ & {} --home {} schedule off --system }} catch {{ Stop-WithFailure 'schedule off' 1 }}",
+            powershell_literal(&machine.to_string_lossy()),
+            powershell_literal(&home.to_string_lossy()),
+        ));
+        lines.push(
+            "if (-not $? -or $LASTEXITCODE -ne 0) { Stop-WithFailure 'schedule off' $LASTEXITCODE }".to_owned(),
+        );
+    }
+    lines.push(format!(
+        "Wait-Process -Id {pid} -Timeout 120 -ErrorAction SilentlyContinue"
+    ));
+    lines.push(format!(
+        "try {{ $msi = Start-Process -FilePath (Join-Path ([Environment]::SystemDirectory) 'msiexec.exe') -ArgumentList '/x', {}, '/passive', '/norestart' -Wait -PassThru }} catch {{ Stop-WithFailure 'msiexec' 1 }}",
+        powershell_literal(product_code),
+    ));
+    // 1641 and 3010 mean that the removal succeeded and Windows asks for a restart.
+    lines.push("if (@(0, 1641, 3010) -notcontains $msi.ExitCode) { Stop-WithFailure 'msiexec' $msi.ExitCode }".to_owned());
+    lines.push("exit 0".to_owned());
+    lines.join("\n")
+}
+
+/// The commands that IT runs from an elevated PowerShell prompt when the MSI program stays: the steps
+/// of `msi_removal_script`, without the wait.
+pub fn msi_removal_commands_text(
+    machine: &Path,
+    home: &Path,
+    system_job: bool,
+    product_code: &str,
+) -> String {
+    let msi = format!(
+        "msiexec.exe /x {} /passive /norestart",
+        powershell_literal(product_code)
+    );
+    if !system_job {
+        return msi;
+    }
+    // The MSI goes only after the schedule off step succeeded: a failed step leaves the SYSTEM job registered.
+    // The reset and the $? check cover a client that does not start, which leaves $LASTEXITCODE unchanged.
+    format!(
+        "$LASTEXITCODE = 1; {}; if ($? -and $LASTEXITCODE -eq 0) {{ {msi} }}",
+        system_off_command_text(machine, home)
+    )
+}
+
+/// Starts the MSI removal `script` in an elevated PowerShell through the `runas` verb, which shows the
+/// UAC prompt. The script travels as a base64 argument, so no quoting of its own reaches the command
+/// line. The wrapper does not wait: the app quits, and the script waits for the app. It ends with 0
+/// once the process started, and with 1 when the prompt was cancelled or the launch failed.
+pub fn elevated_msi_removal(script: &str) -> Invocation {
+    let line = format!(
+        "$ErrorActionPreference = 'Stop'; \
+         $info = New-Object System.Diagnostics.ProcessStartInfo; \
+         $info.FileName = Join-Path ([Environment]::SystemDirectory) 'WindowsPowerShell\\v1.0\\powershell.exe'; \
+         $info.Arguments = '-NoProfile -ExecutionPolicy Bypass -EncodedCommand ' + [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes({script})); \
+         $info.Verb = 'runas'; $info.UseShellExecute = $true; \
+         try {{ $run = [System.Diagnostics.Process]::Start($info); $null = $run.Handle }} \
+         catch {{ $e = $_.Exception; while ($e -and $e -isnot [System.ComponentModel.Win32Exception]) {{ $e = $e.InnerException }}; \
+         if ($e -and $e.NativeErrorCode -eq 1223) {{ [Console]::Error.WriteLine('{cancelled}'); exit 1 }}; \
+         [Console]::Error.WriteLine('The administrator process did not start: ' + $_.Exception.Message); exit 1 }}; \
+         exit 0",
+        script = powershell_literal(script),
+        cancelled = crate::update::CAUSE_UAC_CANCELLED_TASK,
+    );
+    shell_invocation(Platform::Windows, &line)
+}
+
 /// The folder that the MSI installs to, under Program Files.
 #[cfg(windows)]
 const MSI_FOLDER: &str = "open-pact-client";
@@ -512,12 +669,17 @@ const INSTALL_RECORD_KEY: &str = r"SOFTWARE\open-pact\open-pact-client";
 
 /// Starts `exe` again with the `runas` verb, which shows the UAC prompt. The wrapper ends with 0
 /// once the process started, and with 1 when the user cancelled the prompt or the launch failed.
-/// It does not wait for the new process. `link` is a join link that the app accepted: the new process
-/// gets it as its argument, so the join goes on where it stopped.
+/// It does not wait for the new process. The new process gets `--after-pid` with the id of this one
+/// and waits for it to end before it claims the window of its install, so it never meets the mutex
+/// of the process that is still closing. `link` is a join link that the app accepted: the new
+/// process gets it as its next argument, so the join goes on where it stopped.
 pub fn elevated_restart(exe: &Path, link: Option<&str>) -> Invocation {
-    let arguments = link
-        .map(|link| format!(" -ArgumentList {}", powershell_literal(link)))
-        .unwrap_or_default();
+    let mut words = vec![
+        powershell_literal(crate::single_window::AFTER_PID),
+        powershell_literal(&std::process::id().to_string()),
+    ];
+    words.extend(link.map(powershell_literal));
+    let arguments = format!(" -ArgumentList {}", words.join(","));
     let line = format!(
         "$ErrorActionPreference = 'Stop'; \
          try {{ Start-Process -FilePath {exe}{arguments} -Verb RunAs }} \
@@ -705,6 +867,33 @@ mod tests {
             r#""C:\Users\Fictional Name\\""#
         );
         assert_eq!(windows_arg(r#"a"b"#), r#""a\"b""#);
+    }
+
+    #[test]
+    fn the_removal_of_the_system_job_runs_schedule_off_for_this_home_only() {
+        let home = Path::new(r"C:\Users\O'Fictional Name\.config\open-pact");
+        let call = elevated_system_off(
+            Path::new(r"C:\Program Files\open-pact-client\open-pact-client.exe"),
+            home,
+        );
+        let line = call.args.last().unwrap();
+        assert!(line.contains(&powershell_literal(
+            r#"--home "C:\Users\O'Fictional Name\.config\open-pact" schedule off --system"#
+        )));
+        assert!(line.contains("$info.Verb = 'runas'"));
+        assert!(line.contains("uac-cancelled-task"));
+    }
+
+    #[test]
+    fn the_command_for_it_quotes_a_path_with_a_space_and_an_apostrophe() {
+        let text = system_off_command_text(
+            Path::new(r"C:\Program Files\O'Fictional\open-pact-client.exe"),
+            Path::new(r"C:\Users\Fictional Name\.config\open-pact"),
+        );
+        assert_eq!(
+            text,
+            r"& 'C:\Program Files\O''Fictional\open-pact-client.exe' --home 'C:\Users\Fictional Name\.config\open-pact' schedule off --system"
+        );
     }
 
     #[test]
@@ -951,16 +1140,17 @@ mod tests {
 
     #[test]
     fn the_restart_starts_the_app_with_the_runas_verb_and_fails_when_it_does_not_start() {
+        let pid = std::process::id();
         let call = elevated_restart(Path::new(r"C:\Users\O'Fictional\open-pact.exe"), None);
         assert_eq!(call.program, crate::update::windows_powershell());
         assert_eq!(&call.args[..2], ["-NoProfile", "-Command"]);
-        let expected = concat!(
-            "$ErrorActionPreference = 'Stop'; ",
-            r"try { Start-Process -FilePath 'C:\Users\O''Fictional\open-pact.exe' -Verb RunAs } ",
-            "catch { [Console]::Error.WriteLine('The administrator process did not start: ' + $_.Exception.Message); exit 1 }; ",
-            "exit 0",
+        let expected = format!(
+            "$ErrorActionPreference = 'Stop'; \
+             try {{ Start-Process -FilePath 'C:\\Users\\O''Fictional\\open-pact.exe' -ArgumentList '--after-pid','{pid}' -Verb RunAs }} \
+             catch {{ [Console]::Error.WriteLine('The administrator process did not start: ' + $_.Exception.Message); exit 1 }}; \
+             exit 0"
         );
-        assert_eq!(call.args.last().unwrap(), expected);
+        assert_eq!(call.args.last().unwrap(), &expected);
     }
 
     #[test]
@@ -968,9 +1158,10 @@ mod tests {
         let link = "open-pact://join?invitation=opi1%3AeyJ";
         let call = elevated_restart(Path::new(r"C:\Users\Fictional\open-pact.exe"), Some(link));
         let line = call.args.last().unwrap();
-        assert!(line.contains(
-            r"Start-Process -FilePath 'C:\Users\Fictional\open-pact.exe' -ArgumentList 'open-pact://join?invitation=opi1%3AeyJ' -Verb RunAs"
-        ));
+        let pid = std::process::id();
+        assert!(line.contains(&format!(
+            r"Start-Process -FilePath 'C:\Users\Fictional\open-pact.exe' -ArgumentList '--after-pid','{pid}','open-pact://join?invitation=opi1%3AeyJ' -Verb RunAs"
+        )));
     }
 
     #[test]
@@ -982,7 +1173,7 @@ mod tests {
         assert!(real.args.last().unwrap().contains("opi1%3AeyJfictional"));
         let line = shown.args.last().unwrap();
         assert!(!line.contains("opi1") && !line.contains("eyJ"), "{line}");
-        assert!(line.contains(&format!("-ArgumentList '{}'", crate::link::HIDDEN_LINK)));
+        assert!(line.contains(&format!(",'{}' -Verb", crate::link::HIDDEN_LINK)));
         assert_eq!(shown.program, real.program);
         assert_eq!(shown.args[..2], real.args[..2]);
         // Without a link the two are the same command.
@@ -1155,6 +1346,118 @@ mod tests {
                 OtherCopy::new(root.join("brew/bin/open-pact-client"), Source::Homebrew),
                 OtherCopy::new(loose, Source::Other),
             ]
+        );
+    }
+
+    #[test]
+    fn a_packed_product_code_unpacks_to_the_guid_of_the_registry() {
+        assert_eq!(
+            product_code_of_packed("275C7B1E3D318264FA3F54C37860306F").as_deref(),
+            Some("{E1B7C572-13D3-4628-AFF3-453C870603F6}")
+        );
+        assert_eq!(product_code_of_packed("not packed"), None);
+    }
+
+    #[test]
+    fn the_msi_script_runs_schedule_off_only_with_a_system_job_then_waits_then_msiexec() {
+        let machine = Path::new(r"C:\Program Files\open-pact-client\open-pact-client.exe");
+        let home = Path::new(r"C:\Users\O'Fictional Name\.config\open-pact");
+        let code = "{E1B7C572-13D3-4628-AFF3-453C870603F6}";
+        let with_job = msi_removal_script(machine, home, true, 4242, code);
+        let off = with_job
+            .find("schedule off --system }")
+            .expect("schedule off call");
+        let wait = with_job
+            .find("Wait-Process -Id 4242")
+            .expect("wait for the app");
+        let msi = with_job.find("$msi = Start-Process").expect("msiexec call");
+        assert!(off < wait && wait < msi, "{with_job}");
+        assert!(with_job.contains(&powershell_literal(
+            r"C:\Users\O'Fictional Name\.config\open-pact"
+        )));
+        assert!(with_job.contains(&format!("'/x', {}", powershell_literal(code))));
+        assert!(with_job.contains("'/passive', '/norestart'"));
+        let without = msi_removal_script(machine, home, false, 4242, code);
+        assert!(!without.contains("schedule off"), "{without}");
+        assert!(without.contains("Wait-Process -Id 4242"));
+    }
+
+    #[test]
+    fn the_msi_script_reports_a_failed_step_once_with_the_commands_and_accepts_the_success_codes() {
+        let machine = Path::new(r"C:\Program Files\open-pact-client\open-pact-client.exe");
+        let home = Path::new(r"C:\Users\O'Fictional Name\.config\open-pact");
+        let code = "{E1B7C572-13D3-4628-AFF3-453C870603F6}";
+        let script = msi_removal_script(machine, home, true, 4242, code);
+        assert!(script.contains(
+            "if (-not $? -or $LASTEXITCODE -ne 0) { Stop-WithFailure 'schedule off' $LASTEXITCODE }"
+        ));
+        assert!(script.contains("\n$LASTEXITCODE = 1\ntry { & "), "{script}");
+        assert!(script.contains(
+            "if (@(0, 1641, 3010) -notcontains $msi.ExitCode) { Stop-WithFailure 'msiexec' $msi.ExitCode }"
+        ));
+        let commands = msi_removal_commands_text(machine, home, true, code);
+        assert!(script.contains(&powershell_literal(&commands)), "{script}");
+        assert!(script.contains("Run these exact commands from an elevated PowerShell prompt: "));
+        assert_eq!(script.matches("MessageBox]::Show").count(), 1);
+        assert!(script.trim_end().ends_with("exit 0"), "{script}");
+    }
+
+    #[test]
+    fn the_msi_wrapper_passes_the_script_encoded_and_does_not_wait_for_it() {
+        let call = elevated_msi_removal("exit 0");
+        let line = call.args.last().unwrap();
+        assert!(line.contains("-EncodedCommand "));
+        assert!(line.contains("$info.Verb = 'runas'"));
+        assert!(line.contains("uac-cancelled-task"));
+        assert!(line.contains("1223"));
+        assert!(!line.contains("WaitForExit"));
+    }
+
+    #[test]
+    fn the_commands_for_it_name_the_schedule_step_only_with_a_system_job() {
+        let machine = Path::new(r"C:\Program Files\open-pact-client\open-pact-client.exe");
+        let home = Path::new(r"C:\Users\Fictional\.config\open-pact");
+        let code = "{E1B7C572-13D3-4628-AFF3-453C870603F6}";
+        let text = msi_removal_commands_text(machine, home, true, code);
+        assert!(text.contains("schedule off --system"), "{text}");
+        assert!(text.starts_with("$LASTEXITCODE = 1; & '"), "{text}");
+        assert!(text.ends_with(
+            "; if ($? -and $LASTEXITCODE -eq 0) { msiexec.exe /x '{E1B7C572-13D3-4628-AFF3-453C870603F6}' /passive /norestart }"
+        ));
+        assert!(!msi_removal_commands_text(machine, home, false, code).contains("schedule off"));
+    }
+
+    #[test]
+    fn the_commands_for_it_run_msiexec_only_when_the_schedule_step_succeeded() {
+        let machine = Path::new(r"C:Program Filesopen-pact-clientopen-pact-client.exe");
+        let home = Path::new(r"C:UsersFictional.configopen-pact");
+        let code = "{E1B7C572-13D3-4628-AFF3-453C870603F6}";
+        let text = msi_removal_commands_text(machine, home, true, code);
+        let off = text.find("schedule off --system").unwrap();
+        let gate = text
+            .find("if ($? -and $LASTEXITCODE -eq 0) { msiexec.exe")
+            .unwrap();
+        assert!(off < gate, "{text}");
+        assert_eq!(text.matches("msiexec.exe").count(), 1);
+        assert!(!text.contains("\n"));
+    }
+
+    #[test]
+    fn the_msi_script_turns_a_thrown_step_into_the_failure_message() {
+        let machine = Path::new(r"C:Program Filesopen-pact-clientopen-pact-client.exe");
+        let home = Path::new(r"C:UsersFictional.configopen-pact");
+        let script = msi_removal_script(machine, home, true, 4242, "{CODE}");
+        assert!(
+            script.contains("schedule off --system } catch { Stop-WithFailure 'schedule off' 1 }"),
+            "{script}"
+        );
+        assert!(script.contains("try { & '"), "{script}");
+        assert!(script.contains(
+            "try { $msi = Start-Process -FilePath (Join-Path ([Environment]::SystemDirectory) 'msiexec.exe')"
+        ), "{script}");
+        assert!(
+            script.contains("-Wait -PassThru } catch { Stop-WithFailure 'msiexec' 1 }"),
+            "{script}"
         );
     }
 }

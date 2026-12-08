@@ -88,6 +88,13 @@ pub struct ScheduleEvidence {
     pub system_job: bool,
     /// The owner chose a SYSTEM job in the wizard and it is not installed yet.
     pub system_job_pending: bool,
+    /// When the SYSTEM job last checked, read from its state folder. Only the account that the job
+    /// runs for and the administrators can read it. The app shows it as the result of the job.
+    pub system_job_last_check: Option<String>,
+    /// What the SYSTEM job measured at that check, control by control. The app lists these as the
+    /// result of the job: the job may have measured without sending, so the last claim can be older.
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub system_job_results: std::collections::BTreeMap<String, open_pact_core::ControlValue>,
     /// The SYSTEM task that a pending choice waits for. `job_status` stays the job that runs now.
     pub pending_job_status: Option<JobStatus>,
     /// The machine client of a SYSTEM job, which is a fact of its own beside the task.
@@ -103,6 +110,20 @@ pub struct ScheduleEvidence {
     /// Why `last_job_log_line` is empty although a SYSTEM job writes a log: only an elevated
     /// prompt reads it.
     pub last_job_log_note: Option<String>,
+}
+
+impl ScheduleEvidence {
+    /// Whether the SYSTEM job is the only thing on this device that measures and sends. Then the
+    /// app shows the last result of the job, and its Check now button asks the job to run. A job
+    /// that is missing, out of date or not ours measures nothing, so the app checks itself.
+    pub fn measures_in_system_job(&self) -> bool {
+        self.system_job
+            && !self.system_job_pending
+            && matches!(
+                self.job_status,
+                Some(JobStatus::SystemWorks | JobStatus::SystemUnconfirmed | JobStatus::Current)
+            )
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -275,7 +296,11 @@ async fn collect_with_pending(
         exit_code: 3,
         online_command: None,
         current_compliance: "unknown; status does not run checks or send a claim",
-        approval: ApprovalEvidence { state: None, live: false, source: "not enrolled".into() },
+        approval: ApprovalEvidence {
+            state: None,
+            live: false,
+            source: "not enrolled".into(),
+        },
         last_claim: None,
         manifest: None,
         schedule: ScheduleEvidence {
@@ -292,6 +317,8 @@ async fn collect_with_pending(
                 && config.auto_send
                 && config.run_as == crate::device_config::RunAs::System,
             system_job_pending: !config_damaged && config.system_job_pending,
+            system_job_last_check: None,
+            system_job_results: Default::default(),
             pending_job_status: None,
             machine_client: None,
             machine_fix: None,
@@ -300,17 +327,22 @@ async fn collect_with_pending(
             last_scheduled_claim: tick
                 .last_success
                 .and_then(|time| OffsetDateTime::from_unix_timestamp(time).ok())
-                .map(|time| ScheduledClaim { answered_at: timestamp(time), response: None }),
+                .map(|time| ScheduledClaim {
+                    answered_at: timestamp(time),
+                    response: None,
+                }),
             last_job_note: tick.last_note.clone(),
             last_job_log_note: job_log_note,
-            last_job_log_line: job_log.and_then(|text| text.lines().rev().find(|line| !line.trim().is_empty()).map(|line| line.chars().take(512).collect())),
+            last_job_log_line: job_log.and_then(|text| {
+                text.lines()
+                    .rev()
+                    .find(|line| !line.trim().is_empty())
+                    .map(|line| line.chars().take(512).collect())
+            }),
         },
         log: "not verified by status; manual alarms are not saved".into(),
         issues: Vec::new(),
-        limitations: vec![
-            "An accepted saved response does not prove a verified certificate install.".into(),
-            "Exact grace deadlines are unavailable; the gateway returns text, not first-failure times.".into(),
-        ],
+        limitations: vec![CERTIFICATE_LIMITATION.into()],
         update: None,
     };
     let command = crate::client_command(&home.0);
@@ -843,12 +875,12 @@ pub(crate) fn outcome_of(record: &locallog::Record) -> Result<Outcome> {
             ("accepted", warnings, Vec::new())
         }
         // The gateway looked at no result: this is no verdict, like a lost answer.
-        Some(Response::Denied { reasons }) if open_pact_core::is_nonce_refusal(&reasons) => (
+        Some(Response::Denied { reasons, .. }) if open_pact_core::is_nonce_refusal(&reasons) => (
             "unknown; the gateway refused the nonce",
             Vec::new(),
             Vec::new(),
         ),
-        Some(Response::Denied { reasons }) => ("denied", Vec::new(), reasons),
+        Some(Response::Denied { reasons, warnings }) => ("denied", warnings, reasons),
         _ => (
             "unknown; response incomplete or unusable",
             Vec::new(),
@@ -876,6 +908,15 @@ fn access_span(message: &str) -> Option<(&str, time::Duration)> {
     }
     (1..=2).contains(&parts).then_some((span, total))
 }
+
+/// A fact for IT in the text and JSON of the status. The desktop card leaves it out.
+pub const CERTIFICATE_LIMITATION: &str =
+    "An accepted saved response does not prove a verified certificate install.";
+/// Shown only when an issue has no exact deadline.
+pub const DEADLINE_LIMITATION: &str =
+    "Exact grace deadlines are unavailable; the gateway returns text, not first-failure times.";
+/// What the deadline of an issue starts with when the gateway text gives no end time.
+const UNKNOWN_DEADLINE: &str = "Exact deadline unknown";
 
 /// The end counts from `sent_at`, the claim send time, which is never later than the gateway's
 /// evaluation, so the shown end is never later than the real end. `response_time` only names when
@@ -1083,9 +1124,21 @@ impl Report {
             JobStatus::SystemUnconfirmed => {
                 "SYSTEM job; installation and protected state not inspected"
             }
+            JobStatus::SystemWorks => {
+                "SYSTEM job; its own state shows a recent check; the task itself is not inspected"
+            }
             JobStatus::NotOurs => "a SYSTEM task that is not the machine client's; OS checked now",
         }
         .into();
+        self.schedule.system_job_last_check = inspection
+            .last_check()
+            .and_then(|time| OffsetDateTime::from_unix_timestamp(time).ok())
+            .map(timestamp);
+        self.schedule.system_job_results = if inspection.is_system() {
+            crate::schedule::read_system_job_results(home)
+        } else {
+            Default::default()
+        };
         self.schedule.machine_client = inspection.machine_state();
         self.schedule.machine_fix = inspection.machine_fix();
         self.schedule.job_fix = inspection
@@ -1207,6 +1260,17 @@ impl Report {
 
     fn finish(&mut self) {
         self.issues.sort_by_key(|issue| issue.urgency);
+        if self
+            .issues
+            .iter()
+            .any(|issue| issue.deadline.starts_with(UNKNOWN_DEADLINE))
+            && !self
+                .limitations
+                .iter()
+                .any(|text| text == DEADLINE_LIMITATION)
+        {
+            self.limitations.push(DEADLINE_LIMITATION.into());
+        }
         (self.verdict, self.exit_code) = if self
             .issues
             .iter()

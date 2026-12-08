@@ -1878,6 +1878,130 @@ pub fn set_menus(cx: &mut App, name: &str, words: &MenuWords) {
     ]);
 }
 
+/// What a window adds around its content, in logical pixels: the title bar and the borders in
+/// height, the borders in width. It only sizes the first window, so it needs to be an upper bound,
+/// not exact: the real window is read and corrected once it exists (`clamp_to_work_area`).
+const FRAME: (f32, f32) = (16., 48.);
+
+/// The size the window opens with: `wanted`, made smaller until it and its frame fit in `work`, the
+/// work area of the screen (no taskbar, no dock). It never goes below `min` while the screen has
+/// room for `min`.
+pub fn fit_to_work_area(
+    wanted: (f32, f32),
+    work: (f32, f32),
+    min: Option<(f32, f32)>,
+) -> (f32, f32) {
+    let room = ((work.0 - FRAME.0).max(1.), (work.1 - FRAME.1).max(1.));
+    let min = min.unwrap_or((0., 0.));
+    (
+        wanted.0.min(room.0).max(min.0.min(room.0)),
+        wanted.1.min(room.1).max(min.1.min(room.1)),
+    )
+}
+
+/// The content minimum, kept as long as the work area leaves room for it. Windows adds the frame
+/// to the minimum, so a minimum as large as the work area would keep the window off the screen:
+/// each side is at most half of the work area.
+#[cfg(any(windows, test))]
+pub fn min_for_work_area(min: (f32, f32), work: (f32, f32)) -> (f32, f32) {
+    (min.0.min(work.0 / 2.), min.1.min(work.1 / 2.))
+}
+
+/// A rectangle in screen pixels, the edges as in the Win32 `RECT`.
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Rect {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+}
+
+/// `outer`, the whole window with its frame, moved and made smaller until it lies inside `work`,
+/// the work area of its monitor. A window that already lies inside is returned as it is.
+#[cfg(any(windows, test))]
+pub fn clamp_to_work_area(outer: Rect, work: Rect) -> Rect {
+    let width = (outer.right - outer.left).min(work.right - work.left);
+    let height = (outer.bottom - outer.top).min(work.bottom - work.top);
+    let left = outer.left.clamp(work.left, work.right - width);
+    let top = outer.top.clamp(work.top, work.bottom - height);
+    Rect {
+        left,
+        top,
+        right: left + width,
+        bottom: top + height,
+    }
+}
+
+/// Moves and shrinks `window` into the work area of its monitor when its outer rectangle, frame
+/// included, is not inside it. The real rectangle is read, so no guess of the frame is needed. A
+/// window without a Win32 handle, or a call that fails, leaves the window where it is.
+#[cfg(windows)]
+fn fit_window_to_work_area(window: &Window) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows_sys::Win32::Foundation::RECT;
+    use windows_sys::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetWindowRect, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos,
+    };
+    let Ok(handle) = HasWindowHandle::window_handle(window) else {
+        return;
+    };
+    let RawWindowHandle::Win32(handle) = handle.as_raw() else {
+        return;
+    };
+    let hwnd = handle.hwnd.get() as _;
+    let empty = RECT {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    let mut outer = empty;
+    let mut info = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        rcMonitor: empty,
+        rcWork: empty,
+        dwFlags: 0,
+    };
+    // SAFETY: `hwnd` is the live window handle of `window`; `outer` and `info` outlive the calls
+    // and `info.cbSize` is set.
+    let read = unsafe {
+        GetWindowRect(hwnd, &mut outer) != 0
+            && GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut info) != 0
+    };
+    if !read {
+        return;
+    }
+    let rect = |r: RECT| Rect {
+        left: r.left,
+        top: r.top,
+        right: r.right,
+        bottom: r.bottom,
+    };
+    let (before, after) = (
+        rect(outer),
+        clamp_to_work_area(rect(outer), rect(info.rcWork)),
+    );
+    if before == after {
+        return;
+    }
+    // SAFETY: as above; the call moves the window and does not keep the pointer.
+    unsafe {
+        SetWindowPos(
+            hwnd,
+            std::ptr::null_mut(),
+            after.left,
+            after.top,
+            after.right - after.left,
+            after.bottom - after.top,
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+    }
+}
+
 /// How long the quit waits for a save that is still pending.
 const SAVE_WAIT_AT_QUIT: std::time::Duration = std::time::Duration::from_secs(2);
 
@@ -1914,14 +2038,27 @@ pub fn launch<V: Render + 'static>(
             std::future::ready(())
         })
         .detach();
+        // On Windows the first size fits the work area and the minimum keeps room for the frame;
+        // macOS keeps the size it has always had.
+        #[cfg(windows)]
+        let (width, height, min_size) = match cx.primary_display() {
+            Some(display) => {
+                let area = display.visible_bounds().size;
+                let work = (f32::from(area.width), f32::from(area.height));
+                let (width, height) = fit_to_work_area((width, height), work, min_size);
+                (
+                    width,
+                    height,
+                    min_size.map(|min| min_for_work_area(min, work)),
+                )
+            }
+            None => (width, height, min_size),
+        };
+        let bounds = Bounds::centered(None, size(px(width), px(height)), cx);
         // GPUI opens the window in a task; a failure to open it still stops the app.
         let opened = cx.open_window(
             WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
-                    None,
-                    size(px(width), px(height)),
-                    cx,
-                ))),
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
                 titlebar: Some(TitlebarOptions {
                     title: Some(name.into()),
                     ..Default::default()
@@ -1935,8 +2072,13 @@ pub fn launch<V: Render + 'static>(
                 cx.new(|cx| Root::new(view, window, cx))
             },
         );
-        cx.spawn(async move |_| {
-            opened.await.expect("app window");
+        cx.spawn(async move |cx| {
+            let handle = opened.await.expect("app window");
+            // The window exists now, so its real outer rectangle can be read.
+            #[cfg(windows)]
+            let _ = handle.update(cx, |_, window, _| fit_window_to_work_area(window));
+            #[cfg(not(windows))]
+            let _ = (handle, cx);
         })
         .detach();
         cx.activate(true);
@@ -2092,14 +2234,143 @@ fn shoot<V: Render + 'static>(
 #[cfg(test)]
 mod tests {
     use super::{
-        CheckOutcome, CheckPrompt, RingArc, SIDEBAR_MIN, SIDEBAR_WIDTH, app_menu,
-        appearance_is_dark, check_outcome_as, check_prompt, exit_line, may_check_now,
-        record_frame_failure, ring_arcs, sidebar_max_for, take_frame_failure, weighted_arcs,
+        CheckOutcome, CheckPrompt, Rect, RingArc, SIDEBAR_MIN, SIDEBAR_WIDTH, app_menu,
+        appearance_is_dark, check_outcome_as, check_prompt, clamp_to_work_area, exit_line,
+        fit_to_work_area, may_check_now, min_for_work_area, record_frame_failure, ring_arcs,
+        sidebar_max_for, take_frame_failure, weighted_arcs,
     };
     use crate::update::{CheckError, UpdateState};
     use crate::words::{CS, EN};
     use crate::{CommandLog, End};
     use gpui::{MenuItem, PromptLevel, px};
+
+    #[test]
+    fn a_window_that_would_stick_out_of_the_screen_is_made_smaller() {
+        // A 4K screen at 300 %: the work area is 1280 x 672 logical pixels.
+        assert_eq!(
+            fit_to_work_area((520., 680.), (1280., 672.), Some((360., 420.))),
+            (520., 624.)
+        );
+        // The admin app on a 1280 x 720 screen with a taskbar.
+        assert_eq!(
+            fit_to_work_area((1360., 860.), (1280., 672.), None),
+            (1264., 624.)
+        );
+    }
+
+    #[test]
+    fn a_window_that_fits_keeps_its_size() {
+        assert_eq!(
+            fit_to_work_area((520., 680.), (1920., 1040.), Some((360., 420.))),
+            (520., 680.)
+        );
+    }
+
+    #[test]
+    fn a_screen_smaller_than_the_minimum_wins_over_the_minimum() {
+        assert_eq!(
+            fit_to_work_area((520., 680.), (800., 400.), Some((360., 420.))),
+            (520., 352.)
+        );
+        assert_eq!(
+            fit_to_work_area((520., 680.), (0., 0.), Some((360., 420.))),
+            (1., 1.)
+        );
+    }
+
+    #[test]
+    fn the_minimum_never_exceeds_half_of_the_work_area() {
+        // 1080p at 300 %: 640 x 312 logical, the client minimum is 360 x 420.
+        assert_eq!(min_for_work_area((360., 420.), (640., 312.)), (320., 156.));
+        assert_eq!(
+            min_for_work_area((360., 420.), (1920., 1040.)),
+            (360., 420.)
+        );
+    }
+
+    const WORK: Rect = Rect {
+        left: 0,
+        top: 0,
+        right: 3840,
+        bottom: 2160,
+    };
+
+    #[test]
+    fn a_window_inside_the_work_area_is_unchanged() {
+        let outer = Rect {
+            left: 100,
+            top: 100,
+            right: 1000,
+            bottom: 900,
+        };
+        assert_eq!(clamp_to_work_area(outer, WORK), outer);
+    }
+
+    #[test]
+    fn a_top_taskbar_moves_the_window_below_it() {
+        // The taskbar is 144 px high, the window starts 44 px too high.
+        let work = Rect { top: 144, ..WORK };
+        let outer = Rect {
+            left: 100,
+            top: 100,
+            right: 1000,
+            bottom: 900,
+        };
+        let fitted = clamp_to_work_area(outer, work);
+        assert_eq!(
+            fitted,
+            Rect {
+                left: 100,
+                top: 144,
+                right: 1000,
+                bottom: 944
+            }
+        );
+    }
+
+    #[test]
+    fn a_bottom_taskbar_moves_the_window_above_it() {
+        let work = Rect {
+            bottom: 2016,
+            ..WORK
+        };
+        let outer = Rect {
+            left: 100,
+            top: 1500,
+            right: 1000,
+            bottom: 2100,
+        };
+        let fitted = clamp_to_work_area(outer, work);
+        assert_eq!(
+            fitted,
+            Rect {
+                left: 100,
+                top: 1416,
+                right: 1000,
+                bottom: 2016
+            }
+        );
+    }
+
+    #[test]
+    fn a_window_taller_than_the_work_area_is_shrunk_to_it() {
+        let work = Rect { top: 144, ..WORK };
+        let outer = Rect {
+            left: 100,
+            top: 50,
+            right: 1000,
+            bottom: 2400,
+        };
+        assert_eq!(
+            clamp_to_work_area(outer, work),
+            Rect {
+                left: 100,
+                top: 144,
+                right: 1000,
+                bottom: 2160
+            }
+        );
+    }
 
     fn action_names(items: &[MenuItem]) -> Vec<String> {
         items

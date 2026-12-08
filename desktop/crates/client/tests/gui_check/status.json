@@ -17,7 +17,7 @@
       "press": "id:check"
     },
     {
-      "wait_for": "text:The check did not finish."
+      "wait_for": "text:Checking…"
     },
     {
       "scroll": [

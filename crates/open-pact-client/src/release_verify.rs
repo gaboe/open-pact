@@ -713,7 +713,10 @@ fn reject_unknown_critical(leaf: &X509Certificate<'_>) -> Result<(), ReleaseVeri
 
 /// ECDSA P-256 over SHA-256, DER signature, key as the uncompressed point.
 fn verify_p256(point: &[u8], message: &[u8], signature: &[u8]) -> Result<(), ()> {
-    ring::signature::UnparsedPublicKey::new(&ring::signature::ECDSA_P256_SHA256_ASN1, point)
-        .verify(message, signature)
-        .map_err(|_| ())
+    aws_lc_rs::signature::UnparsedPublicKey::new(
+        &aws_lc_rs::signature::ECDSA_P256_SHA256_ASN1,
+        point,
+    )
+    .verify(message, signature)
+    .map_err(|_| ())
 }
