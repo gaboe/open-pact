@@ -84,6 +84,7 @@ fn base() -> Report {
             signed: hash("97e1594a7b1c"),
             enforced: None,
             agreement: "unknown; gateway not checked".into(),
+            consent_deadline: None,
         }),
         schedule: ScheduleEvidence {
             owner_consented: Some(true),
@@ -198,6 +199,7 @@ fn online() -> Report {
         signed: manifest().hash().clone(),
         enforced: Some(manifest().hash().clone()),
         agreement: "yes; gateway checked now".into(),
+        consent_deadline: None,
     });
     report.last_claim = Some(ClaimEvidence {
         sent_at: Some("2026-11-16T14:10:35Z".into()),
@@ -620,22 +622,33 @@ pub fn report_card_waiting() -> Report {
 }
 
 /// New rules wait for the owner and the last answer of the gateway refused them nothing yet: the
-/// only open item. The answer names a time, but the client shows no date from it.
+/// only open item. The gateway's structured answer names the end of the grace, so the client shows
+/// the date; the text of the claim answer is never read for it.
 pub fn report_pending_rules() -> Report {
+    let mut report = report_pending_rules_undated();
+    if let Some(manifest) = report.manifest.as_mut() {
+        manifest.consent_deadline = Some("2026-11-23T10:53:00Z".into());
+    }
+    report
+}
+
+/// The same waiting rules when the gateway named no end for the consent: no date is shown, whatever
+/// the text of the claim answer says.
+pub fn report_pending_rules_undated() -> Report {
     let mut report = report_card_waiting();
     report.issues.push(issue(
         Urgency::Warning,
         "Gateway at 2026-11-16T10:53:00Z: password_min_length is required by a new manifest that waits for your acceptance; run `open-pact-client accept`, access ends in 7d",
         "Review the changes and sign if you agree.",
         None,
-        "about 2026-11-23T10:53:00Z (gateway said 'access ends in 7d' at 2026-11-16T10:53:00Z)",
+        "Exact deadline unknown here; `status --online` gives the consent deadline.",
     ));
     report
 }
 
 /// The waiting rules after a denial: access already ended, and the consent is the way back.
 pub fn report_pending_denied() -> Report {
-    let mut report = report_pending_rules();
+    let mut report = report_pending_rules_undated();
     if let Some(claim) = report.last_claim.as_mut() {
         claim.response = "denied".into();
         claim.reasons = vec![
@@ -652,6 +665,7 @@ pub fn report_pending_and_fix() -> Report {
     report.issues.extend(report_pending_rules().issues);
     if let Some(manifest) = report.manifest.as_mut() {
         manifest.enforced = Some(hash("b2"));
+        manifest.consent_deadline = Some("2026-11-23T10:53:00Z".into());
     }
     report
 }

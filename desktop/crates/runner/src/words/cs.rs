@@ -527,7 +527,15 @@ pub const WORDS: Words = Words {
         rules_valid_from: |date: &str| format!("platí verze z {date}"),
         rules_new_version: "Nová verze",
         rules_waiting_pill: "Čeká na souhlas",
+        rules_waiting_pill_dated: |date: &str| format!("Čeká na souhlas · do {date}"),
         pending_notice_title: "Odsouhlaste nová pravidla firmy.",
+        pending_notice_title_dated: |date: &str| {
+            // A short Czech date ends in a dot already.
+            format!(
+                "Odsouhlaste nová pravidla do {date}{}",
+                if date.ends_with('.') { "" } else { "." }
+            )
+        },
         pending_notice_body: "Přečtěte si, co se mění.",
         rules_checks_heading: "Co firma kontroluje",
         rules_col_rule: "Pravidlo",
@@ -666,6 +674,10 @@ pub const WORDS: Words = Words {
         fixes_wait: "Opravy čekají na kontrolu firmy",
         pending_title: "Odsouhlaste nová pravidla firmy",
         pending_body: "Firma je vyžaduje.",
+        pending_body_dated: |date: &str| {
+            format!("Firma je vyžaduje do {date}. Potom skončí přístup k firemní síti.")
+        },
+        nearest_deadline: |date: &str| format!("Nejbližší termín {date}."),
         resolve_many: |count: i64| {
             format!("Vyřešte {count} {}", plural(count, "věc", "věci", "věcí"))
         },

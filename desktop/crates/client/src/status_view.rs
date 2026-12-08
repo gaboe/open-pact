@@ -381,6 +381,10 @@ impl AppView {
         // asks for the consent. Alone they turn the hero blue.
         let pending = review_pending(status);
         let consent_alone = runner::status_text::consent_alone(status, fixed);
+        // The date comes from the gateway's structured answer, never from the text of a claim answer.
+        let consent_end = runner::status_text::consent_deadline(status);
+        let consent_date =
+            consent_end.and_then(|end| (w.time.short_date)(runner::zone::to_local(end)));
         let sent_at = status
             .last_claim
             .as_ref()
@@ -431,10 +435,20 @@ impl AppView {
             .count();
         let (mut total, mut to_fix) = ring_shape(rules, &shown, fixed, unmapped, refused);
         // Beside other fixes the waiting rules are one more thing to resolve, as the heading counts.
-        // The one deadline line is the note of the item that ends first, under the hero.
         if pending && !consent_alone && head.tone == Tone::Warn {
             total += 1;
             to_fix += 1;
+            // With a date for the consent, the line under the hero names the nearest of all deadlines.
+            let nearest = shown
+                .iter()
+                .filter_map(|item| item.deadline)
+                .chain(consent_end)
+                .min()
+                .filter(|_| consent_end.is_some())
+                .and_then(|at| (w.time.date)(runner::zone::to_local(at)));
+            if let Some(date) = nearest {
+                head.detail = (w.issue.nearest_deadline)(&date);
+            }
         }
         // The ring shows the number of the heading. Its word is the rules' word only when every
         // counted item is a failed rule. A refusal can add a failing segment with no item, so the
@@ -833,7 +847,10 @@ impl AppView {
                 self.waiting_banner(
                     w,
                     cx,
-                    w.status.pending_notice_title,
+                    match &consent_date {
+                        Some(date) => (w.status.pending_notice_title_dated)(date),
+                        None => w.status.pending_notice_title.to_owned(),
+                    },
                     w.status.pending_notice_body,
                 )
                 .debug_selector(|| "pending-notice".to_owned()),
@@ -906,7 +923,11 @@ impl AppView {
             .chain(valid_from)
             .collect::<Vec<_>>()
             .join(" · ");
-        view = view.child(self.rules_card(w, cx, meta, verified, pending));
+        let pill = match &consent_date {
+            Some(date) => (w.status.rules_waiting_pill_dated)(date),
+            None => w.status.rules_waiting_pill.to_owned(),
+        };
+        view = view.child(self.rules_card(w, cx, meta, verified, pending.then_some(pill)));
         if self.all_controls {
             let mut every_rows: Vec<(String, (AnyElement, AnyElement))> = Vec::new();
             if let Some(check) = last_check {
@@ -1149,14 +1170,14 @@ impl AppView {
         cx: &mut Context<Self>,
         meta: String,
         verified: bool,
-        waiting: bool,
+        waiting: Option<String>,
     ) -> Div {
         let top = self.rules_row(w, cx, meta, verified);
         card()
             .gap(px(12.))
-            .when(waiting, |card| card.border_color(rgb(pal().blue)))
+            .when(waiting.is_some(), |card| card.border_color(rgb(pal().blue)))
             .child(self.in_view("rules-card", top.probe("rules-card").role("button"), cx))
-            .when(waiting, |card| {
+            .when_some(waiting, |card, pill_text| {
                 card.child(
                     div()
                         .debug_selector(|| "rules-pending".to_owned())
@@ -1174,7 +1195,7 @@ impl AppView {
                                 .text_color(rgb(pal().blue_ink))
                                 .child(w.status.rules_new_version),
                         )
-                        .child(pill(w.status.rules_waiting_pill, Tone::Info).flex_none()),
+                        .child(pill(pill_text, Tone::Info).flex_none()),
                 )
             })
     }
@@ -1502,9 +1523,10 @@ mod tests {
     fn waiting_rules_alone_give_the_blue_hero_with_no_date_and_no_fix_count() {
         let w = Lang::En.words();
         // The gateway answer of the sample names "access ends in 7d" for an unknown manifest: the
-        // client takes no date from the text of an answer, so no date is shown.
+        // client takes no date from the text of an answer, so no date is shown unless the gateway's
+        // structured answer names one.
         for report in [
-            runner::samples::report_pending_rules(),
+            runner::samples::report_pending_rules_undated(),
             runner::samples::report_card_waiting(),
         ] {
             let head = headline_fixed(&report, w, 0);
@@ -1519,7 +1541,7 @@ mod tests {
         let (_, to_fix) = ring_shape(0, &[], 0, 0, false);
         assert_eq!(to_fix, 0);
         let cs = headline_fixed(
-            &runner::samples::report_pending_rules(),
+            &runner::samples::report_pending_rules_undated(),
             Lang::Cs.words(),
             0,
         );
@@ -1529,6 +1551,68 @@ mod tests {
             !cs.detail.chars().any(|c| c.is_ascii_digit()),
             "{}",
             cs.detail
+        );
+    }
+
+    #[test]
+    fn waiting_rules_alone_show_the_date_the_gateway_names() {
+        // The consent deadline of the CLI is 2026-11-23T10:53:00Z; the claim answer says 7d too.
+        let report = runner::samples::report_pending_rules();
+        for lang in [Lang::En, Lang::Cs] {
+            let w = lang.words();
+            let head = headline_fixed(&report, w, 0);
+            assert_eq!(head.tone, Tone::Info);
+            assert_eq!(head.heading, w.issue.pending_title);
+            let date = (w.time.date)(runner::zone::to_local(
+                runner::status_text::consent_deadline(&report).unwrap(),
+            ))
+            .unwrap();
+            assert_eq!(head.detail, (w.issue.pending_body_dated)(&date));
+            assert_ne!(head.detail, w.issue.pending_body);
+        }
+        let cs = headline_fixed(&report, Lang::Cs.words(), 0);
+        assert!(
+            cs.detail.starts_with("Firma je vyžaduje do "),
+            "{}",
+            cs.detail
+        );
+        // A date that the CLI gives for no waiting rules is not shown.
+        let mut good = runner::samples::report_card_good();
+        good.manifest.as_mut().unwrap().consent_deadline = Some("2026-11-23T10:53:00Z".into());
+        assert_eq!(runner::status_text::consent_deadline(&good), None);
+        // The undated sample shows no date whatever its claim answer says.
+        assert_eq!(
+            runner::status_text::consent_deadline(&runner::samples::report_pending_rules_undated()),
+            None
+        );
+    }
+
+    #[test]
+    fn the_notice_the_pill_and_the_nearest_line_have_a_dated_and_an_undated_text() {
+        for lang in [Lang::En, Lang::Cs] {
+            let w = lang.words();
+            for (undated, dated) in [
+                (
+                    w.status.rules_waiting_pill.to_owned(),
+                    (w.status.rules_waiting_pill_dated)("15. 12."),
+                ),
+                (
+                    w.status.pending_notice_title.to_owned(),
+                    (w.status.pending_notice_title_dated)("15. 12."),
+                ),
+            ] {
+                assert!(!undated.chars().any(|c| c.is_ascii_digit()), "{undated}");
+                assert!(dated.contains("15. 12."), "{dated}");
+            }
+        }
+        let cs = Lang::Cs.words();
+        assert_eq!(
+            (cs.status.pending_notice_title_dated)("15. 12."),
+            "Odsouhlaste nová pravidla do 15. 12."
+        );
+        assert_eq!(
+            (cs.status.rules_waiting_pill_dated)("15. 12."),
+            "Čeká na souhlas · do 15. 12."
         );
     }
 

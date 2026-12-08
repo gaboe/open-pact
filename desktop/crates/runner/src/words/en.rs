@@ -482,7 +482,9 @@ pub const WORDS: Words = Words {
         rules_valid_from: |date: &str| format!("version from {date} applies"),
         rules_new_version: "New version",
         rules_waiting_pill: "Waiting for your consent",
+        rules_waiting_pill_dated: |date: &str| format!("Waiting for your consent · by {date}"),
         pending_notice_title: "Accept the company's new rules.",
+        pending_notice_title_dated: |date: &str| format!("Accept the new rules by {date}."),
         pending_notice_body: "Read what changes.",
         rules_checks_heading: "What the company checks",
         rules_col_rule: "Rule",
@@ -616,6 +618,12 @@ pub const WORDS: Words = Words {
         fixes_wait: "Fixes wait for the company check",
         pending_title: "Accept the company's new rules",
         pending_body: "The company requires them.",
+        pending_body_dated: |date: &str| {
+            format!(
+                "The company requires them by {date}. After that, access to the company network ends."
+            )
+        },
+        nearest_deadline: |date: &str| format!("Nearest deadline {date}."),
         resolve_many: |count: i64| format!("Resolve {count} things"),
         could_not_be_read: |name: &str| format!("The app could not check {name}"),
         finding: |name: &str, value: &str, required: &str| {

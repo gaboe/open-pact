@@ -545,8 +545,12 @@ pub struct StatusWords {
     pub rules_new_version: &'static str,
     /// The blue pill beside it.
     pub rules_waiting_pill: &'static str,
+    /// The same pill with the date the company requires the consent by.
+    pub rules_waiting_pill_dated: fn(&str) -> String,
     /// The blue notice under the hero when other fixes exist too: its title and its line.
     pub pending_notice_title: &'static str,
+    /// The same title with the date.
+    pub pending_notice_title_dated: fn(&str) -> String,
     pub pending_notice_body: &'static str,
     pub rules_checks_heading: &'static str,
     pub rules_col_rule: &'static str,
@@ -651,8 +655,12 @@ pub struct IssueWords {
     /// The hero when the new company rules are the only open item, and its line.
     pub pending_title: &'static str,
     pub pending_body: &'static str,
+    /// The same line with the date the company requires the consent by.
+    pub pending_body_dated: fn(&str) -> String,
     /// The hero when the new rules wait beside other fixes: the count of every open item.
     pub resolve_many: fn(i64) -> String,
+    /// The line under that hero when the consent has a date: the nearest of all deadlines.
+    pub nearest_deadline: fn(&str) -> String,
     pub could_not_be_read: fn(&str) -> String,
     pub finding: fn(&str, &str, &str) -> String,
     pub at_least: fn(&str, &str) -> String,
@@ -1797,6 +1805,26 @@ pub(crate) mod wording_checks {
                 "StatusWords::rules_valid_from",
                 (en.status.rules_valid_from)("x"),
                 (cs.status.rules_valid_from)("x"),
+            ),
+            (
+                "IssueWords::pending_body_dated",
+                (en.issue.pending_body_dated)("x"),
+                (cs.issue.pending_body_dated)("x"),
+            ),
+            (
+                "IssueWords::nearest_deadline",
+                (en.issue.nearest_deadline)("x"),
+                (cs.issue.nearest_deadline)("x"),
+            ),
+            (
+                "StatusWords::rules_waiting_pill_dated",
+                (en.status.rules_waiting_pill_dated)("x"),
+                (cs.status.rules_waiting_pill_dated)("x"),
+            ),
+            (
+                "StatusWords::pending_notice_title_dated",
+                (en.status.pending_notice_title_dated)("x"),
+                (cs.status.pending_notice_title_dated)("x"),
             ),
         ] {
             assert_ne!(en_text, cs_text, "{name}");

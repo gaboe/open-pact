@@ -60,6 +60,7 @@ pub fn headline_fixed(status: &Report, w: &Words, fixed: usize) -> Headline {
             .last_claim
             .as_ref()
             .is_some_and(|claim| claim.response == "denied");
+        let date = consent_deadline(status).and_then(|end| (w.time.date)(zone::to_local(end)));
         return if denied {
             Headline {
                 tone: Tone::Warn,
@@ -70,7 +71,10 @@ pub fn headline_fixed(status: &Report, w: &Words, fixed: usize) -> Headline {
             Headline {
                 tone: Tone::Info,
                 heading: words.pending_title.into(),
-                detail: words.pending_body.into(),
+                detail: match date {
+                    Some(date) => (words.pending_body_dated)(&date),
+                    None => words.pending_body.into(),
+                },
             }
         };
     }
@@ -210,6 +214,23 @@ const NEW_RULES_WAIT: &str = " is required by a new manifest that waits for your
 /// The gateway answer "<id> is required by a new manifest that waits for your acceptance ...".
 pub fn is_new_rules_answer(issue: &Issue) -> bool {
     split_answer(&issue.message).is_some_and(|answer| answer.body.contains(NEW_RULES_WAIT))
+}
+
+/// When access ends if the owner does not consent to the waiting rules, as the CLI took it from the
+/// gateway's structured answer. Never read from the text of a claim answer. `None` when no rules
+/// wait, and when the gateway named no time.
+pub fn consent_deadline(status: &Report) -> Option<OffsetDateTime> {
+    status
+        .issues
+        .iter()
+        .any(is_waiting_manifest)
+        .then_some(())?;
+    status
+        .manifest
+        .as_ref()?
+        .consent_deadline
+        .as_deref()
+        .and_then(parse_rfc3339)
 }
 
 /// The number the heading names: the listed items that are not fixed, and one more for the waiting
@@ -4756,6 +4777,7 @@ mod tests {
             signed: manifest.hash().clone(),
             enforced: enforced.then(|| manifest.hash().clone()),
             agreement: "same".into(),
+            consent_deadline: None,
         });
         status
     }
