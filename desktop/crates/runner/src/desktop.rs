@@ -2921,7 +2921,8 @@ mod copy_text_tests {
         let log = crate::engine::OperationLog::default();
         let runner = runner_with(vec![]);
         let policy = "every 55 min while you are on the company VPN";
-        let on = Details::operations(&EN, &log, &runner).with_schedule(&EN, Some((policy, Some(true))));
+        let on =
+            Details::operations(&EN, &log, &runner).with_schedule(&EN, Some((policy, Some(true))));
         assert!(on.has_content(), "the schedule line is content, not a note");
         assert_eq!(
             on.text(),
@@ -2930,13 +2931,15 @@ mod copy_text_tests {
                 EN.chrome.no_operations
             )
         );
-        let off = Details::operations(&CS, &log, &runner).with_schedule(&CS, Some((policy, Some(false))));
+        let off =
+            Details::operations(&CS, &log, &runner).with_schedule(&CS, Some((policy, Some(false))));
         assert!(
             off.text().starts_with("Automatické kontroly: vypnuté."),
             "{}",
             off.text()
         );
-        let unknown = Details::operations(&EN, &log, &runner).with_schedule(&EN, Some((policy, None)));
+        let unknown =
+            Details::operations(&EN, &log, &runner).with_schedule(&EN, Some((policy, None)));
         assert!(
             unknown.text().starts_with("Automatic checks: unknown."),
             "{}",

@@ -3360,8 +3360,8 @@ impl AppView {
                             changes.schedule_widened,
                             changes.schedule.as_deref().filter(|_| turns_on),
                         )
-                            .into_iter()
-                            .map(note),
+                        .into_iter()
+                        .map(note),
                     )
                     .child(
                         actions()
