@@ -1313,7 +1313,7 @@ async fn accept_manifest(
         sqlx::query(
             "UPDATE devices SET manifest_hash = $1, owner_signature = $2, \
              accept_owner_signature = $3, accept_device_signature = $4, \
-             consent_manifest = NULL, consent_until = NULL, consent_claim = NULL \
+             consent_manifest = NULL, consent_until = NULL \
              WHERE pseudonym = $5 AND manifest_hash = $6",
         )
         .bind(current.as_str())
@@ -1687,7 +1687,6 @@ async fn claim(
                     &claim.device,
                     manifest_hash,
                     Some((app.manifest.hash().as_str(), None)),
-                    None,
                 )
                 .await
                 .map_err(internal)?;
@@ -1857,35 +1856,26 @@ async fn claim(
         .await
         .map_err(internal)?;
     }
-    let mut stored_id = None;
     if enrolled && !oversharing {
         let payload =
             stored_claim(claim, certificate_pem.as_deref(), access_until).map_err(internal)?;
-        stored_id = Some(
-            claims::store(
-                &mut tx,
-                &app.kek,
-                &consented.body().claim_retention,
-                now,
-                &claim.device,
-                &payload,
-                verified.jws(),
-                reasons.is_empty(),
-            )
-            .await
-            .map_err(internal)?,
-        );
-    }
-    if enrolled {
-        devices::record_consent(
+        claims::store(
             &mut tx,
+            &app.kek,
+            &consented.body().claim_retention,
+            now,
             &claim.device,
-            manifest_hash,
-            consent_pair,
-            stored_id,
+            &payload,
+            verified.jws(),
+            reasons.is_empty(),
         )
         .await
         .map_err(internal)?;
+    }
+    if enrolled {
+        devices::record_consent(&mut tx, &claim.device, manifest_hash, consent_pair)
+            .await
+            .map_err(internal)?;
     }
     let came_back = if enrolled {
         record_heard(
