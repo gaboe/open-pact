@@ -562,6 +562,10 @@ async fn collect_with_pending(
                             .and_then(|consent| consent.deadline.as_deref())
                             .and_then(open_pact_core::timestamp::parse_rfc3339)
                             .map(timestamp);
+                        // A date from the gateway replaces the warning that waits for it.
+                        if evidence.consent_deadline.is_some() {
+                            report.issues.retain(|issue| issue.deadline != UNKNOWN_HERE);
+                        }
                     }
                     // The known date of the consent is the one the gateway named for this manifest.
                     let deadline = report
@@ -974,6 +978,9 @@ pub const DEADLINE_LIMITATION: &str =
     "Exact grace deadlines are unavailable; the gateway returns text, not first-failure times.";
 /// What the deadline of an issue starts with when the gateway text gives no end time.
 const UNKNOWN_DEADLINE: &str = "Exact deadline unknown";
+/// The deadline of a warning of new company rules when `status --online` has no consent date to show.
+const UNKNOWN_HERE: &str =
+    "Exact deadline unknown here; `status --online` gives the consent deadline.";
 
 /// The end counts from `sent_at`, the claim send time, which is never later than the gateway's
 /// evaluation, so the shown end is never later than the real end. `response_time` only names when
@@ -987,7 +994,7 @@ fn warning_deadline(
     // The time of new company rules is no text to parse: `status --online` takes it from the
     // gateway's structured answer, as `consent_deadline` of the manifest evidence.
     if message.contains(NEW_RULES_WAIT) {
-        return "Exact deadline unknown here; `status --online` gives the consent deadline.".into();
+        return UNKNOWN_HERE.into();
     }
     let Some((span, left)) = access_span(message) else {
         return "Exact deadline unknown; the gateway warning gives no time.".into();

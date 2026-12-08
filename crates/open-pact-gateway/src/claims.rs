@@ -105,12 +105,12 @@ pub async fn store(
     claim: &Value,
     jws: &str,
     allowed: bool,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<i64> {
     let delete_after = deadline(retention, now)?;
     let period = period_of(delete_after);
     let key = period_key(conn, kek, period).await?;
-    sqlx::query(
-        "INSERT INTO claims (received_at, delete_after, period, sealed, allowed) VALUES ($1, $2, $3, $4, $5)",
+    let id: i64 = sqlx::query_scalar(
+        "INSERT INTO claims (received_at, delete_after, period, sealed, allowed) VALUES ($1, $2, $3, $4, $5) RETURNING id",
     )
     .bind(now)
     .bind(delete_after)
@@ -120,9 +120,9 @@ pub async fn store(
         &sealed_body(device.as_str(), claim, Some(jws)),
     ))
     .bind(allowed)
-    .execute(conn)
+    .fetch_one(conn)
     .await?;
-    Ok(())
+    Ok(id)
 }
 
 /// Seals claims stored in plaintext by earlier versions, each with its [`legacy_deadline`] and
@@ -303,25 +303,31 @@ pub struct Purged {
 /// current retention is shorter. Then deletes the key of every month that has ended and no
 /// remaining claim uses. Store never creates the key of an ended month, so a claim in flight keeps
 /// its key. One transaction with a `retention_purge` log entry that holds only the counts; appends
-/// nothing when nothing was deleted. A device whose newest claim is past the cutoff loses its consent pair.
+/// nothing when nothing was deleted. A device loses its consent pair with the stored claim that set it.
 pub async fn purge(db: &PgPool, retention: &Span, now: OffsetDateTime) -> anyhow::Result<Purged> {
     let cutoff = retention
         .before(now)
         .context("claim_retention reaches before the calendar")?;
     let mut tx = db.begin().await?;
     translog::lock(&mut tx).await?;
-    let claims = sqlx::query("DELETE FROM claims WHERE delete_after <= $1 OR received_at < $2")
-        .bind(now)
-        .bind(cutoff)
-        .execute(&mut *tx)
-        .await?
-        .rows_affected();
-    // A device whose newest claim is past retention keeps no consent pair: the claim that set it is gone.
-    sqlx::query(
-        "UPDATE devices SET consent_manifest = NULL, consent_until = NULL \
-         WHERE consent_manifest IS NOT NULL AND last_claim_at < $1",
+    let gone: Vec<i64> = sqlx::query_scalar(
+        "DELETE FROM claims WHERE delete_after <= $1 OR received_at < $2 RETURNING id",
     )
+    .bind(now)
     .bind(cutoff)
+    .fetch_all(&mut *tx)
+    .await?;
+    let claims = gone.len() as u64;
+    // The pair of a device goes with the claim that set it. The rows lock in the order of
+    // `devices::lock_all` (one device, oldest enrolment first; devices in pseudonym order), so this
+    // statement never waits on a claim of the same device in a cycle.
+    sqlx::query(
+        "UPDATE devices SET consent_manifest = NULL, consent_until = NULL, consent_claim = NULL \
+         WHERE (pseudonym, manifest_hash) IN (\
+           SELECT pseudonym, manifest_hash FROM devices WHERE consent_claim = ANY($1) \
+           ORDER BY pseudonym, enrolled_at, manifest_hash FOR UPDATE)",
+    )
+    .bind(&gone)
     .execute(&mut *tx)
     .await?;
     let period_keys = sqlx::query(
@@ -392,23 +398,41 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "needs TEST_DATABASE_URL"]
-    async fn a_device_past_retention_loses_its_consent_pair() {
+    async fn a_claim_that_leaves_the_store_takes_its_consent_pair() {
         let db = testdb::fresh().await;
         let short: Span = "1h".to_string().try_into().unwrap();
         let old = Pseudonym::of(&PublicKey::from(&dev_key::generate()));
         let recent = Pseudonym::of(&PublicKey::from(&dev_key::generate()));
-        for (device, seen) in [
-            (&old, "2026-10-15T08:00:00Z"),
-            (&recent, "2026-10-15T09:30:00Z"),
+        // Each pair names the claim that set it. The old claim leaves the store at its own deadline.
+        let old_claim: i64 = sqlx::query_scalar(
+            "INSERT INTO claims (received_at, delete_after) VALUES ($1, $2) RETURNING id",
+        )
+        .bind(at("2026-10-15T08:00:00Z"))
+        .bind(at("2026-10-15T09:00:00Z"))
+        .fetch_one(&db)
+        .await
+        .unwrap();
+        let recent_claim: i64 = sqlx::query_scalar(
+            "INSERT INTO claims (received_at, delete_after) VALUES ($1, $2) RETURNING id",
+        )
+        .bind(at("2026-10-15T09:30:00Z"))
+        .bind(at("2026-10-15T10:30:00Z"))
+        .fetch_one(&db)
+        .await
+        .unwrap();
+        for (device, seen, claim) in [
+            (&old, "2026-10-15T08:00:00Z", old_claim),
+            (&recent, "2026-10-15T09:30:00Z", recent_claim),
         ] {
             sqlx::query(
                 "INSERT INTO devices (pseudonym, manifest_hash, owner_key, owner_signature, salt, state, \
-                 last_claim_at, consent_manifest, consent_until) \
-                 VALUES ($1, 'sha256:a', '{}'::jsonb, 'sig', '00', 'approved', $2, 'sha256:b', $3)",
+                 last_claim_at, consent_manifest, consent_until, consent_claim) \
+                 VALUES ($1, 'sha256:a', '{}'::jsonb, 'sig', '00', 'approved', $2, 'sha256:b', $3, $4)",
             )
             .bind(device.as_str())
             .bind(at(seen))
             .bind(at("2026-10-16T00:00:00Z"))
+            .bind(claim)
             .execute(&db)
             .await
             .unwrap();

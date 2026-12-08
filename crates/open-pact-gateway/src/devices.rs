@@ -545,23 +545,26 @@ pub async fn heard(
 }
 
 /// Stores what the claim evaluation said about the owner's consent to the manifest `enforced`:
-/// `until` is the earliest end of the grace of a control the signed manifest does not collect. None
-/// clears the pair, as does a claim with no such control.
+/// `until` is the earliest end of the grace of a control the signed manifest does not collect. `claim`
+/// is the id of the stored claim that said it, so purge clears the pair with that claim. None clears
+/// the pair, as does a claim with no such control.
 pub async fn record_consent(
     conn: &mut PgConnection,
     device: &Pseudonym,
     manifest: &str,
     enforced: Option<(&str, Option<OffsetDateTime>)>,
+    claim: Option<i64>,
 ) -> anyhow::Result<()> {
     let (hash, until) = enforced.map_or((None, None), |(hash, until)| (Some(hash), until));
     sqlx::query(
-        "UPDATE devices SET consent_manifest = $3, consent_until = $4 \
+        "UPDATE devices SET consent_manifest = $3, consent_until = $4, consent_claim = $5 \
          WHERE pseudonym = $1 AND manifest_hash = $2",
     )
     .bind(device.as_str())
     .bind(manifest)
     .bind(hash)
     .bind(until)
+    .bind(claim)
     .execute(conn)
     .await?;
     Ok(())

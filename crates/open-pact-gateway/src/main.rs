@@ -1313,7 +1313,7 @@ async fn accept_manifest(
         sqlx::query(
             "UPDATE devices SET manifest_hash = $1, owner_signature = $2, \
              accept_owner_signature = $3, accept_device_signature = $4, \
-             consent_manifest = NULL, consent_until = NULL \
+             consent_manifest = NULL, consent_until = NULL, consent_claim = NULL \
              WHERE pseudonym = $5 AND manifest_hash = $6",
         )
         .bind(current.as_str())
@@ -1681,6 +1681,16 @@ async fn claim(
                 devices::record_refusal(&mut tx, &claim.device, manifest_hash, at, &reasons)
                     .await
                     .map_err(internal)?;
+                // The consent of the manifest in use is unknown now: the claim wrote no pair.
+                devices::record_consent(
+                    &mut tx,
+                    &claim.device,
+                    manifest_hash,
+                    Some((app.manifest.hash().as_str(), None)),
+                    None,
+                )
+                .await
+                .map_err(internal)?;
                 let came_back = record_heard(
                     &mut tx,
                     &claim.device,
@@ -1791,6 +1801,7 @@ async fn claim(
     // the foreign checkpoint, the certificate request and the issuing. A control that still fails
     // leaves a pass of another control standing, so the reasons of the decision do not count.
     let admitted = reasons.len() == decided;
+    let mut consent_pair = None;
     if enrolled {
         let (result, listed) = devices::claim_outcome(&warnings, &reasons, oversharing);
         // A claim that ends denied, here or at the certificate step, leaves no grace to count.
@@ -1829,14 +1840,11 @@ async fn claim(
         // The consent deadline of the device status replays this evaluation, also when the gateway
         // refused the envelope before it. A denied claim stores no deadline, under the manifest
         // enforced now.
-        let consent = if claim_denied {
+        consent_pair = if claim_denied {
             Some((app.manifest.hash().as_str(), None))
         } else {
             consent_replay(&decision, now).map(|until| (app.manifest.hash().as_str(), until))
         };
-        devices::record_consent(&mut tx, &claim.device, manifest_hash, consent)
-            .await
-            .map_err(internal)?;
         devices::record_claim(
             &mut tx,
             &claim.device,
@@ -1849,18 +1857,32 @@ async fn claim(
         .await
         .map_err(internal)?;
     }
+    let mut stored_id = None;
     if enrolled && !oversharing {
         let payload =
             stored_claim(claim, certificate_pem.as_deref(), access_until).map_err(internal)?;
-        claims::store(
+        stored_id = Some(
+            claims::store(
+                &mut tx,
+                &app.kek,
+                &consented.body().claim_retention,
+                now,
+                &claim.device,
+                &payload,
+                verified.jws(),
+                reasons.is_empty(),
+            )
+            .await
+            .map_err(internal)?,
+        );
+    }
+    if enrolled {
+        devices::record_consent(
             &mut tx,
-            &app.kek,
-            &consented.body().claim_retention,
-            now,
             &claim.device,
-            &payload,
-            verified.jws(),
-            reasons.is_empty(),
+            manifest_hash,
+            consent_pair,
+            stored_id,
         )
         .await
         .map_err(internal)?;

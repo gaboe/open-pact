@@ -449,6 +449,10 @@ async fn the_consent_deadline_comes_from_the_gateway_answer_for_the_enforced_man
                 "{state}: {text}"
             );
             assert!(!text.contains("Deadline: Unknown"), "{state}: {text}");
+            assert!(
+                !text.contains("Exact deadline unknown here"),
+                "{state}: {text}"
+            );
         }
         assert_eq!(
             report.render().contains("Consent deadline: "),
