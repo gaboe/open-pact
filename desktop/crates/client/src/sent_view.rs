@@ -458,8 +458,6 @@ mod tests {
     ) -> (gpui::Entity<AppView>, &mut gpui::VisualTestContext) {
         let open: Vec<usize> = open.into_iter().map(|row| data.sends[row].id).collect();
         cx.update(runner::desktop::init);
-        // The check runs on the tokio runtime, which wakes a GPUI task from its own thread.
-        cx.executor().allow_parking();
         let (view, cx) = cx.add_window_view(|window, cx| {
             let mut app = AppView::new(
                 Screen::Sent(Arc::new(data)),
@@ -483,8 +481,6 @@ mod tests {
         cx: &mut gpui::TestAppContext,
     ) -> (gpui::Entity<AppView>, &mut gpui::VisualTestContext) {
         cx.update(runner::desktop::init);
-        // The check runs on the tokio runtime, which wakes a GPUI task from its own thread.
-        cx.executor().allow_parking();
         let (view, cx) = cx.add_window_view(|window, cx| {
             AppView::new(
                 Screen::Status(Arc::new(samples::report_good())),

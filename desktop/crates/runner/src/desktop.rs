@@ -2067,18 +2067,16 @@ pub fn launch<V: Render + 'static>(
                 ..Default::default()
             },
             |window, cx| {
+                // Before the first frame, so the window never paints at its unfitted rectangle.
+                #[cfg(windows)]
+                fit_window_to_work_area(window);
                 watch_appearance(window, cx);
                 let view = create(window, cx);
                 cx.new(|cx| Root::new(view, window, cx))
             },
         );
-        cx.spawn(async move |cx| {
-            let handle = opened.await.expect("app window");
-            // The window exists now, so its real outer rectangle can be read.
-            #[cfg(windows)]
-            let _ = handle.update(cx, |_, window, _| fit_window_to_work_area(window));
-            #[cfg(not(windows))]
-            let _ = (handle, cx);
+        cx.spawn(async move |_cx| {
+            opened.await.expect("app window");
         })
         .detach();
         cx.activate(true);

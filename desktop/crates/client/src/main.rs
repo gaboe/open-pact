@@ -2988,7 +2988,7 @@ impl AppView {
                                     Input::new(&self.invitation)
                                         .probe("invitation")
                                         .role("textbox")
-                                        .value(self.invitation.read(cx).value()),
+                                        .value(|| self.invitation.read(cx).value().to_string()),
                                 )
                                 .child(runner::desktop::note(w.screen.invitation_source)),
                         )
@@ -7182,8 +7182,6 @@ mod tests {
         report: crate::Report,
     ) -> (gpui::Entity<AppView>, &mut gpui::VisualTestContext) {
         cx.update(runner::desktop::init);
-        // The check runs on the tokio runtime, which wakes a GPUI task from its own thread.
-        cx.executor().allow_parking();
         cx.add_window_view(|window, cx| {
             let mut app = AppView::new(
                 Screen::Status(std::sync::Arc::new(report)),
@@ -8498,8 +8496,6 @@ mod tests {
 
         fn window(cx: &mut TestAppContext) -> (gpui::Entity<AppView>, &mut VisualTestContext) {
             cx.update(runner::desktop::init);
-            // The check runs on the tokio runtime, which wakes a GPUI task from its own thread.
-            cx.executor().allow_parking();
             cx.add_window_view(|window, cx| {
                 let mut app = AppView::new(
                     Screen::Status(std::sync::Arc::new(samples::report_good())),
@@ -8571,8 +8567,6 @@ mod tests {
             report: crate::Report,
         ) -> (gpui::Entity<AppView>, &mut VisualTestContext) {
             cx.update(runner::desktop::init);
-            // The check runs on the tokio runtime, which wakes a GPUI task from its own thread.
-            cx.executor().allow_parking();
             cx.add_window_view(|window, cx| {
                 let mut app = AppView::new(
                     Screen::Status(std::sync::Arc::new(report)),
