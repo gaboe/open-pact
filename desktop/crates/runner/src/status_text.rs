@@ -809,6 +809,11 @@ fn finding_name(w: &Words, id: &str) -> String {
 
 fn finding_title(w: &Words, finding: &Finding) -> String {
     let words = &w.issue;
+    if finding.id == "client_version"
+        && let Some(minimum) = finding.required.strip_suffix(" or newer")
+    {
+        return (w.check.version_too_old)(finding.value, minimum);
+    }
     let name = finding_name(w, finding.id);
     if finding.value == "unknown" {
         return (words.could_not_be_read)(&name);

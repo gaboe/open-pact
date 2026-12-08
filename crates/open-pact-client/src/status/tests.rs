@@ -1828,3 +1828,46 @@ fn the_status_hint_of_a_macos_screen_lock_follows_the_rule_version() {
         "{v2}"
     );
 }
+
+#[test]
+fn an_outdated_client_warning_gets_the_update_hint_and_its_countdown() {
+    let reason = open_pact_core::Reason::ClientOutdated {
+        version: "0.10.2".parse().unwrap(),
+        min: "0.11.0".parse().unwrap(),
+        by: open_pact_core::timestamp::parse_rfc3339("2026-11-23T10:00:00Z").unwrap(),
+        left: Some(time::Duration::days(5) + time::Duration::hours(3)),
+    };
+    let message = reason.to_string();
+    assert_eq!(
+        message,
+        "client_version = 0.10.2, 0.11.0 or newer required, access ends in 5d 3h"
+    );
+    assert_eq!(
+        access_span(&message),
+        Some(("5d 3h", time::Duration::hours(123)))
+    );
+    let evidence = ClaimEvidence {
+        sent_at: None,
+        response_at: "2026-11-18T07:00:00Z".into(),
+        response: "allowed".into(),
+        warnings: vec![message.clone()],
+        reasons: Vec::new(),
+        manifest: None,
+        os: Some(Os::Macos),
+        results: std::collections::BTreeMap::new(),
+    };
+    assert_eq!(
+        finding_hint(None, &evidence, &message),
+        OUTDATED_CLIENT_HINT
+    );
+    let deadline = warning_deadline(
+        &message,
+        "2026-11-18T07:00:00Z",
+        "2026-11-18T07:00:01Z",
+        open_pact_core::timestamp::parse_rfc3339("2026-11-18T07:00:02Z").unwrap(),
+    );
+    assert!(
+        deadline.starts_with("about 2026-11-23T10:00:00Z"),
+        "{deadline}"
+    );
+}

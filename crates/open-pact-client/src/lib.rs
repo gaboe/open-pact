@@ -5467,6 +5467,18 @@ fn manifest_change_list(old: &Manifest, new: &Manifest) -> Vec<ManifestChange> {
         format!("{:?}", was.min_trust_level),
         format!("{:?}", now.min_trust_level),
     );
+    let minimum_words = |manifest: &open_pact_core::ManifestBody| {
+        manifest.min_client.as_ref().map_or_else(
+            || "none".to_owned(),
+            |min| format!("{} by {}", min.version, min.by.as_str()),
+        )
+    };
+    term(
+        "min_client",
+        "minimum client version",
+        minimum_words(was),
+        minimum_words(now),
+    );
     let schedule_words = |manifest: &open_pact_core::ManifestBody| {
         manifest.schedule.as_ref().map_or_else(
             || "none".to_owned(),
@@ -11394,6 +11406,21 @@ grace = "1d"
             .map(|entry| entry.unwrap().file_name())
             .collect();
         assert_eq!(names, ["enrolment.json"]);
+    }
+
+    #[test]
+    fn manifest_changes_list_the_minimum_client_version() {
+        let old = Manifest::parse(DEMO_MANIFEST.as_bytes()).unwrap();
+        let new_toml = DEMO_MANIFEST.replace(
+            r#"min_trust_level = "L0""#,
+            "min_trust_level = \"L0\"\nmin_client = { version = \"0.11.0\", by = \"2026-12-15\" }",
+        );
+        let new = Manifest::parse(new_toml.as_bytes()).unwrap();
+        assert_eq!(
+            manifest_changes(&old, &new),
+            ["minimum client version: 0.11.0 by 2026-12-15 (was none)"]
+        );
+        assert!(manifest_changes(&new, &new).is_empty());
     }
 
     #[test]

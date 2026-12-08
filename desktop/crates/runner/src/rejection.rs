@@ -157,6 +157,13 @@ fn body_row(w: &Words, body: &str) -> Option<(String, String)> {
     {
         let (value, required) = rest.split_once(", ")?;
         let required = required.strip_suffix(" required")?;
+        if id == "client_version" {
+            let minimum = required.strip_suffix(" or newer")?;
+            return Some((
+                w.check.app_version.into(),
+                (w.check.version_too_old)(value, minimum),
+            ));
+        }
         return Some((
             control_label(w, id, this_os()),
             measured(w, id, value, required)?,
@@ -642,6 +649,36 @@ mod tests {
         assert_eq!(grace.tone(hour_before), Tone::Warn);
         assert_eq!(grace.text(&EN, ends_at()), "Time to fix is over");
         assert_eq!(grace.tone(ends_at()), Tone::Bad);
+    }
+
+    #[test]
+    fn an_outdated_client_reason_from_the_core_shows_its_version_and_countdown() {
+        let reason = open_pact_core::Reason::ClientOutdated {
+            version: "0.10.2".parse().unwrap(),
+            min: "0.11.0".parse().unwrap(),
+            by: parse_rfc3339("2026-11-17T14:10:35Z").unwrap(),
+            left: Some(Duration::hours(24)),
+        }
+        .to_string();
+        let row = row(&reason);
+        assert_eq!(row.name, "App version");
+        assert_eq!(
+            row.detail.as_deref(),
+            Some("App version 0.10.2; 0.11.0 or newer is required")
+        );
+        let hour_later = parse_rfc3339("2026-11-16T15:10:35Z").unwrap();
+        assert_eq!(
+            row.grace.unwrap().text(&EN, hour_later),
+            "Fix in 23 h (17 Nov, 15:10)"
+        );
+        let ended = open_pact_core::Reason::ClientOutdated {
+            version: "0.10.2".parse().unwrap(),
+            min: "0.11.0".parse().unwrap(),
+            by: parse_rfc3339("2026-11-17T14:10:35Z").unwrap(),
+            left: None,
+        }
+        .to_string();
+        assert_eq!(super::reason_row(&EN, &ended, None, prague).name, ended);
     }
 
     #[test]

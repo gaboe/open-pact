@@ -691,6 +691,8 @@ pub struct CheckWords {
     pub in_minutes: fn(i64) -> String,
     pub app_version: &'static str,
     pub app_version_detail: &'static str,
+    /// The app is older than the company's minimum: its version, then the version required.
+    pub version_too_old: fn(&str, &str) -> String,
     pub not_reported_on: fn(&str) -> String,
     pub new_rule_waits: &'static str,
     pub unreadable_value: &'static str,

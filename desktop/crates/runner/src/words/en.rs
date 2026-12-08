@@ -678,6 +678,9 @@ pub const WORDS: Words = Words {
         in_minutes: |minutes: i64| format!("in {minutes} min"),
         app_version: "App version",
         app_version_detail: "Your company cannot read the app version. Update open-pact or tell IT.",
+        version_too_old: |version: &str, minimum: &str| {
+            format!("App version {version}; {minimum} or newer is required")
+        },
         not_reported_on: |os: &str| format!("Not checked, but required on {os}"),
         new_rule_waits: "New company rule. Review it and agree to it.",
         unreadable_value: "Could not check",
@@ -1201,6 +1204,10 @@ const LIBRARY: &[(&str, &str)] = &[
     (
         "Fix the reported item. Tell IT if the cause is unclear.",
         "Fix this item. If you do not know how, tell IT.",
+    ),
+    (
+        "Update open-pact-client to the required version or newer.",
+        "Update open-pact to the newest version.",
     ),
     ("Review now.", "Do this now."),
     ("Not applicable before enrolment.", ""),

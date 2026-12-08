@@ -735,6 +735,9 @@ pub const WORDS: Words = Words {
         in_minutes: |minutes: i64| format!("za {minutes} min"),
         app_version: "Verze aplikace",
         app_version_detail: "Firma nemůže přečíst verzi aplikace. Aktualizujte open-pact nebo informujte IT.",
+        version_too_old: |version: &str, minimum: &str| {
+            format!("Verze aplikace {version}; vyžadována je verze {minimum} nebo novější")
+        },
         not_reported_on: |os: &str| format!("Nezkontrolováno, ale na {os} povinné"),
         new_rule_waits: "Nové pravidlo firmy. Projděte si ho a odsouhlaste ho.",
         unreadable_value: "Nepodařilo se zkontrolovat",
@@ -1328,6 +1331,10 @@ const LIBRARY: &[(&str, &str)] = &[
     (
         "Fix the reported item. Tell IT if the cause is unclear.",
         "Opravte tuto položku. Pokud nevíte jak, informujte IT.",
+    ),
+    (
+        "Update open-pact-client to the required version or newer.",
+        "Aktualizujte open-pact na nejnovější verzi.",
     ),
     // Their deadlines.
     ("Review now.", "Udělejte to hned."),

@@ -1439,6 +1439,9 @@ impl Report {
     }
 }
 
+/// The fix for a client older than the manifest's `min_client`.
+pub const OUTDATED_CLIENT_HINT: &str = "Update open-pact-client to the required version or newer.";
+
 /// The fix text of one gateway finding. It follows the rule version of the control, so a
 /// `screen_lock@1` item never gets the text of `screen_lock@2`.
 fn finding_hint(
@@ -1446,6 +1449,9 @@ fn finding_hint(
     evidence: &ClaimEvidence,
     message: &str,
 ) -> std::borrow::Cow<'static, str> {
+    if message.starts_with("client_version = ") {
+        return std::borrow::Cow::Borrowed(OUTDATED_CLIENT_HINT);
+    }
     manifest
         .filter(|manifest| Some(manifest.hash()) == evidence.manifest.as_ref())
         .and_then(|manifest| {
