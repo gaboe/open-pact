@@ -1225,13 +1225,7 @@ fn check_call(
         }
     };
     let latest = match source {
-        CheckSource::Release => match latest_version(&log.stdout) {
-            Ok(version) => Some(version),
-            Err(error) => {
-                log_answer(runner, log.index, None, error);
-                return Err(CheckError::Run(error.to_owned()));
-            }
-        },
+        CheckSource::Release => latest_version(&log.stdout).ok(),
         CheckSource::ScoopBucket => manifest_version(&log.stdout),
     };
     // The log keeps the version that was found, not the whole answer of the server: hundreds of
@@ -2369,6 +2363,24 @@ mod tests {
         assert_eq!(
             logged_answer(version.as_ref().ok().map(String::as_str), redirect_url),
             "latest release: 0.10.4"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_redirect_without_a_tag_keeps_the_translated_error_and_the_url_in_the_log() {
+        let runner = Runner::default();
+        let url = "https://github.com/gaboe/homebrew-tap/releases";
+        let call = Invocation::new("/bin/echo", &[url]);
+        let result = check_call(&runner, &call, CheckSource::Release);
+        assert_eq!(result, Err(CheckError::NoUsableVersion));
+        let logs = runner.logs();
+        assert_eq!(logs.len(), 1);
+        assert!(logs[0].stdout.contains(url), "{:?}", logs[0].stdout);
+        assert!(
+            logs[0].stdout.contains("no version found"),
+            "{:?}",
+            logs[0].stdout
         );
     }
 
