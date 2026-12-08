@@ -1985,6 +1985,9 @@ fn nearest_grace_deadline(
                 }
                 _ => None,
             },
+            open_pact_core::Reason::ClientOutdated {
+                by, left: Some(_), ..
+            } => Some(*by),
             _ => None,
         })
         .min()
@@ -7428,6 +7431,86 @@ grace = "1d"
                 .await
                 .unwrap();
         assert_eq!(stored, Some(certificate_end(&body)));
+    }
+
+    fn demo_with_minimum(by: OffsetDateTime) -> String {
+        let text = DEMO.replacen(
+            r#"min_trust_level = "L0""#,
+            &format!(
+                "min_trust_level = \"L0\"\nmin_client = {{ version = \"99.0.0\", by = \"{}\" }}",
+                open_pact_core::timestamp::rfc3339_secs(by)
+            ),
+            1,
+        );
+        assert_ne!(text, DEMO);
+        text
+    }
+
+    /// An old client is warned until the deadline of `min_client`, with a certificate that ends no
+    /// later, and denied after it. The deadline is the same for every device and stores no failure.
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL"]
+    async fn an_old_client_is_warned_until_the_minimum_deadline_and_denied_after_it() {
+        let by = OffsetDateTime::now_utc() + time::Duration::minutes(30);
+        let manifest = demo_with_minimum(by);
+        let (app, db) = test_app_with(&manifest, 10, 100).await;
+        let owned = device_on(&db, &manifest).await;
+        let (pem, der) = bare_csr();
+        let mut claim = claim_under(&app, &owned.device, &manifest).await;
+        claim.csr_sha256 = Some(CsrHash::of(&der));
+        let jws = open_pact_core::sign_claim(&claim, &owned.device).unwrap();
+        let (status, body) =
+            post_json(&app, "/v1/claim", &json!({"jws": jws, "csr_pem": pem})).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let warnings = body["warnings"].to_string();
+        assert!(
+            warnings.contains("client_version = 0.0.1, 99.0.0 or newer required, access ends in "),
+            "{body}"
+        );
+        assert!(
+            certificate_end(&body) <= by,
+            "the certificate outlives the deadline"
+        );
+        let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM control_failures")
+            .fetch_one(&db)
+            .await
+            .unwrap();
+        assert_eq!(rows, 0, "a fixed deadline stores no failure");
+
+        let ended = demo_with_minimum(OffsetDateTime::now_utc() - time::Duration::minutes(1));
+        let (app, db) = test_app_with(&ended, 10, 100).await;
+        let owned = device_on(&db, &ended).await;
+        let claim = claim_under(&app, &owned.device, &ended).await;
+        let jws = open_pact_core::sign_claim(&claim, &owned.device).unwrap();
+        let (status, body) = post_json(&app, "/v1/claim", &json!({"jws": jws})).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert!(
+            body["reasons"]
+                .to_string()
+                .contains("client_version = 0.0.1, 99.0.0 or newer required, by "),
+            "{body}"
+        );
+    }
+
+    #[test]
+    fn the_minimum_client_deadline_bounds_the_certificate() {
+        let now = at("2026-11-17T09:00:00Z");
+        let by = now + time::Duration::minutes(40);
+        let outdated = |left: Option<time::Duration>| open_pact_core::Reason::ClientOutdated {
+            version: "0.10.2".parse().unwrap(),
+            min: "0.11.0".parse().unwrap(),
+            by,
+            left,
+        };
+        let allowed = open_pact_core::Decision::Allow {
+            warnings: vec![outdated(Some(time::Duration::minutes(40)))],
+        };
+        assert_eq!(nearest_grace_deadline(&allowed, now), Some(by));
+        let denied = open_pact_core::Decision::Deny {
+            reasons: vec![outdated(None)],
+            warnings: vec![],
+        };
+        assert_eq!(nearest_grace_deadline(&denied, now), None);
     }
 
     /// A denied claim lists the failures that still have a grace beside the one that denied it, so

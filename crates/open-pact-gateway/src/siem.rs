@@ -19,6 +19,8 @@ use rustls::{
 };
 use serde_json::{Value, json};
 
+/// The id of the minimum client version in the standings, which the manifest never gives a control.
+const RESERVED_CONTROL_ID: &str = "client_version";
 const CAPACITY: usize = 1024;
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long `devices approve` and `devices revoke` wait for one event before they give up.
@@ -76,6 +78,17 @@ pub fn event(
         body[format!("result_{}", control.id)] = json!(value);
         body[format!("status_{}", control.id)] = json!(status);
         body[format!("deadline_{}", control.id)] =
+            json!(deadline.map(open_pact_core::timestamp::rfc3339_secs));
+    }
+    // The minimum client version is not a control, but IT filters it like one.
+    if manifest.body().min_client.is_some() {
+        let (status, deadline) = match standings.get(RESERVED_CONTROL_ID) {
+            Some(ControlStanding::Warn { deadline }) => ("warn", *deadline),
+            Some(ControlStanding::Fail) => ("fail", None),
+            _ => ("pass", None),
+        };
+        body[format!("status_{RESERVED_CONTROL_ID}")] = json!(status);
+        body[format!("deadline_{RESERVED_CONTROL_ID}")] =
             json!(deadline.map(open_pact_core::timestamp::rfc3339_secs));
     }
     json!({"open_pact": body})
@@ -774,6 +787,33 @@ mod tests {
 
     fn at(text: &str) -> OffsetDateTime {
         open_pact_core::timestamp::parse_rfc3339(text).unwrap()
+    }
+
+    #[test]
+    fn event_reports_the_minimum_client_version_only_when_the_manifest_sets_it() {
+        let text = include_str!("../../../examples/manifest.toml").replacen(
+            r#"min_trust_level = "L0""#,
+            "min_trust_level = \"L0\"\nmin_client = { version = \"0.11.0\", by = \"2026-10-21\" }",
+            1,
+        );
+        let manifest = Manifest::parse(text.as_bytes()).unwrap();
+        let claim = claim_of(&manifest, "linux", json!({}));
+        let by = at("2026-10-22T00:00:00Z");
+        let warn = BTreeMap::from([(
+            "client_version".to_owned(),
+            ControlStanding::Warn { deadline: Some(by) },
+        )]);
+        let body = event(&manifest, &claim, "", &[], &[], None, &warn)["open_pact"].clone();
+        assert_eq!(body["status_client_version"], "warn");
+        assert_eq!(body["deadline_client_version"], "2026-10-22T00:00:00Z");
+        assert_eq!(body["access_ends"], "2026-10-22T00:00:00Z");
+        let fail = BTreeMap::from([("client_version".to_owned(), ControlStanding::Fail)]);
+        let body = event(&manifest, &claim, "", &[], &[], None, &fail)["open_pact"].clone();
+        assert_eq!(body["status_client_version"], "fail");
+        assert!(body["deadline_client_version"].is_null());
+        let plain = Manifest::parse(include_bytes!("../../../examples/manifest.toml")).unwrap();
+        let body = event(&plain, &claim, "", &[], &[], None, &BTreeMap::new())["open_pact"].clone();
+        assert!(body.get("status_client_version").is_none());
     }
 
     #[test]
