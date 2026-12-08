@@ -210,6 +210,8 @@ pub struct UpdateWords {
     pub scoop_global: fn(&str) -> String,
     pub update_button: &'static str,
     pub retry_button: &'static str,
+    /// The button of the banner that restarts the app into the version that is installed.
+    pub restart_button: &'static str,
     /// The dialog of "Check for Updates…": a newer release exists. The argument is the version.
     pub check_newer: fn(&str) -> String,
     /// The detail of that dialog. The argument is the running version.
@@ -343,6 +345,10 @@ pub struct TimeWords {
     pub offset: fn(UtcOffset) -> String,
     /// The date and time without the year, such as `19 Nov, 13:00`, for the status and the check rows.
     pub short_date_time: fn(OffsetDateTime) -> Option<String>,
+    /// The date with the year, such as `15 Dec 2026`, for a deadline in a heading.
+    pub date: fn(OffsetDateTime) -> Option<String>,
+    /// The date without the year, such as `15 Dec`, for a deadline in a pill or a notice.
+    pub short_date: fn(OffsetDateTime) -> Option<String>,
 }
 
 /// The offset of a zone from UTC: `UTC` for zero, `UTC+1` for one hour east, `UTC-3:30` for three
@@ -428,7 +434,9 @@ pub struct StatusWords {
     pub other_systems_rules: fn(i64) -> String,
     /// The row that folds those rules again, while they are open.
     pub hide_other_systems: &'static str,
-    pub send_results_automatically: &'static str,
+    /// The line of the Details for IT about automatic checks: the schedule of the company rules in
+    /// words, and whether the checks are on (none: not known, the saved state is unreadable).
+    pub schedule_details: fn(&str, Option<bool>) -> String,
     pub last_result: &'static str,
     pub last_scheduled_result: &'static str,
     pub none_saved_yet: &'static str,
@@ -474,7 +482,7 @@ pub struct StatusWords {
     pub removed_item: &'static str,
     pub widened_note: &'static str,
     /// Added to `widened_note` when the manifest adds a schedule to a device that had none:
-    /// agreeing turns automatic checks on, and the switch turns them off again.
+    /// agreeing turns automatic checks on.
     pub widened_on_note: &'static str,
     /// Starts the warning that the status screen shows when the accept signed but automatic checks
     /// did not turn on. The library's note follows it.
@@ -531,6 +539,15 @@ pub struct StatusWords {
     pub rules_verified: &'static str,
     /// The version of the company rules on the company rules card, as in "verze 4".
     pub rules_card_version: fn(i64) -> String,
+    /// The line under the company rules card title while a new version waits: the version in force.
+    pub rules_valid_from: fn(&str) -> String,
+    /// The blue line of the company rules card that names the version that waits.
+    pub rules_new_version: &'static str,
+    /// The blue pill beside it.
+    pub rules_waiting_pill: &'static str,
+    /// The blue notice under the hero when other fixes exist too: its title and its line.
+    pub pending_notice_title: &'static str,
+    pub pending_notice_body: &'static str,
     pub rules_checks_heading: &'static str,
     pub rules_col_rule: &'static str,
     pub rules_col_requires: &'static str,
@@ -577,6 +594,8 @@ pub struct IssueWords {
     pub fix_many: fn(i64) -> String,
     /// The caption under the number of the ring: what the number counts.
     pub ring_rules: fn(i64) -> &'static str,
+    /// The caption of the ring when the count is that of the heading, which counts the consent too.
+    pub ring_things: fn(i64) -> &'static str,
     pub fix_below: &'static str,
     pub fix_below_one: &'static str,
     pub fix_below_unfixed: &'static str,
@@ -629,6 +648,11 @@ pub struct IssueWords {
     pub read_now_note: &'static str,
     /// The heading when every item waits only for the company check.
     pub fixes_wait: &'static str,
+    /// The hero when the new company rules are the only open item, and its line.
+    pub pending_title: &'static str,
+    pub pending_body: &'static str,
+    /// The hero when the new rules wait beside other fixes: the count of every open item.
+    pub resolve_many: fn(i64) -> String,
     pub could_not_be_read: fn(&str) -> String,
     pub finding: fn(&str, &str, &str) -> String,
     pub at_least: fn(&str, &str) -> String,
@@ -691,6 +715,8 @@ pub struct CheckWords {
     pub in_minutes: fn(i64) -> String,
     pub app_version: &'static str,
     pub app_version_detail: &'static str,
+    /// The app is older than the company's minimum: its version, then the version required.
+    pub version_too_old: fn(&str, &str) -> String,
     pub not_reported_on: fn(&str) -> String,
     pub new_rule_waits: &'static str,
     pub unreadable_value: &'static str,
@@ -1113,7 +1139,6 @@ pub(crate) mod wording_checks {
             EN.status.show_every_check,
             EN.status.hide_every_check,
             EN.status.hide_other_systems,
-            EN.status.send_results_automatically,
             EN.status.last_result,
             EN.status.last_scheduled_result,
             EN.status.none_saved_yet,
@@ -1163,6 +1188,8 @@ pub(crate) mod wording_checks {
             EN.status.rules_state_in_force,
             EN.status.rules_state_waiting,
             EN.status.rules_verified,
+            EN.status.rules_new_version,
+            EN.status.pending_notice_body,
             EN.status.rules_waiting_title,
             EN.status.rules_waiting_body,
             EN.status.rules_checks_heading,
@@ -1200,6 +1227,10 @@ pub(crate) mod wording_checks {
             EN.issue.press_check_now,
             EN.issue.fixed_waiting,
             EN.issue.fixes_wait,
+            EN.issue.pending_title,
+            EN.issue.pending_body,
+            EN.status.rules_waiting_pill,
+            EN.status.pending_notice_title,
             EN.issue.five_minutes_or_less,
             EN.issue.install_job,
             EN.issue.turn_off_job,
@@ -1314,6 +1345,35 @@ pub(crate) mod wording_checks {
     }
 
     #[test]
+    fn the_details_line_says_the_schedule_of_the_rules_and_whether_the_checks_are_on() {
+        let policy = "every 55 min.";
+        assert_eq!(
+            (EN.status.schedule_details)(policy, Some(true)),
+            "Automatic checks: on. Schedule of the company rules: every 55 min."
+        );
+        assert_eq!(
+            (EN.status.schedule_details)(policy, Some(false)),
+            "Automatic checks: off. Schedule of the company rules: every 55 min."
+        );
+        assert_eq!(
+            (EN.status.schedule_details)(policy, None),
+            "Automatic checks: unknown. Schedule of the company rules: every 55 min."
+        );
+        assert_eq!(
+            (CS.status.schedule_details)(policy, None),
+            "Automatické kontroly: neznámé. Plán podle pravidel firmy: every 55 min."
+        );
+        assert_eq!(
+            (CS.status.schedule_details)(policy, Some(true)),
+            "Automatické kontroly: zapnuté. Plán podle pravidel firmy: every 55 min."
+        );
+        assert_eq!(
+            (CS.status.schedule_details)(policy, Some(false)),
+            "Automatické kontroly: vypnuté. Plán podle pravidel firmy: every 55 min."
+        );
+    }
+
+    #[test]
     fn every_czech_static_text_differs_from_its_english_text() {
         // A const table: its pairs are read at compile time, so no pair takes stack in the test
         // thread, whatever the number of texts.
@@ -1324,10 +1384,6 @@ pub(crate) mod wording_checks {
             (EN.status.show_every_check, CS.status.show_every_check),
             (EN.status.hide_every_check, CS.status.hide_every_check),
             (EN.status.hide_other_systems, CS.status.hide_other_systems),
-            (
-                EN.status.send_results_automatically,
-                CS.status.send_results_automatically,
-            ),
             (EN.status.last_result, CS.status.last_result),
             (
                 EN.status.last_scheduled_result,
@@ -1401,6 +1457,8 @@ pub(crate) mod wording_checks {
             ),
             (EN.status.rules_state_waiting, CS.status.rules_state_waiting),
             (EN.status.rules_verified, CS.status.rules_verified),
+            (EN.status.rules_new_version, CS.status.rules_new_version),
+            (EN.status.pending_notice_body, CS.status.pending_notice_body),
             (EN.status.rules_waiting_title, CS.status.rules_waiting_title),
             (EN.status.rules_waiting_body, CS.status.rules_waiting_body),
             (
@@ -1459,6 +1517,13 @@ pub(crate) mod wording_checks {
             (EN.issue.now_label, CS.issue.now_label),
             (EN.issue.required_label, CS.issue.required_label),
             (EN.issue.fixes_wait, CS.issue.fixes_wait),
+            (EN.issue.pending_title, CS.issue.pending_title),
+            (EN.issue.pending_body, CS.issue.pending_body),
+            (EN.status.rules_waiting_pill, CS.status.rules_waiting_pill),
+            (
+                EN.status.pending_notice_title,
+                CS.status.pending_notice_title,
+            ),
             (EN.issue.five_minutes_or_less, CS.issue.five_minutes_or_less),
             (EN.issue.install_job, CS.issue.install_job),
             (EN.issue.turn_off_job, CS.issue.turn_off_job),
@@ -1722,6 +1787,20 @@ pub(crate) mod wording_checks {
             (cs.issue.last_other)("x", "y"),
             "IssueWords::last_other"
         );
+        for (name, en_text, cs_text) in [
+            (
+                "IssueWords::resolve_many",
+                (en.issue.resolve_many)(3),
+                (cs.issue.resolve_many)(3),
+            ),
+            (
+                "StatusWords::rules_valid_from",
+                (en.status.rules_valid_from)("x"),
+                (cs.status.rules_valid_from)("x"),
+            ),
+        ] {
+            assert_ne!(en_text, cs_text, "{name}");
+        }
         assert_ne!(
             (en.issue.fix_many)(3),
             (cs.issue.fix_many)(3),
@@ -2124,6 +2203,7 @@ mod tests {
             (EN.chrome.settings_damaged, CS.chrome.settings_damaged),
             (EN.update.update_button, CS.update.update_button),
             (EN.update.retry_button, CS.update.retry_button),
+            (EN.update.restart_button, CS.update.restart_button),
             (
                 EN.update.app_update_brings_cli,
                 CS.update.app_update_brings_cli,

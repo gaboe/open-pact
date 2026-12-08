@@ -144,9 +144,7 @@ pub const WORDS: Words = Words {
         failed: |version: &str, error: &str| {
             format!("The update to {version} did not work: {error}")
         },
-        done: |version: &str| {
-            format!("open-pact {version} is installed. Quit the app and open it again to use it.")
-        },
+        done: |version: &str| format!("open-pact {version} is installed."),
         restart_windows: |version: &str| {
             format!("open-pact {version} is installed. Restart Windows to finish the update.")
         },
@@ -162,6 +160,7 @@ pub const WORDS: Words = Words {
         },
         update_button: "Update",
         retry_button: "Try again",
+        restart_button: "Restart open-pact",
         check_newer: |version: &str| format!("open-pact {version} is available."),
         check_newer_detail: |current: &str| format!("You have {current}."),
         check_later_button: "Later",
@@ -302,7 +301,7 @@ pub const WORDS: Words = Words {
     setup: SetupWords {
         plan_heading: "When you press Agree and join, the app will:",
         schedule_note: |policy: &str| {
-            format!("{policy} You can turn automatic checks off later on the main screen.")
+            format!("{policy} Your agreement includes these automatic checks.")
         },
         no_schedule: "Your company did not turn on automatic checks. Press Check now to send a result.",
         approve_title: "Finish setting up this computer",
@@ -333,6 +332,16 @@ pub const WORDS: Words = Words {
             ))
             .ok()
         },
+        date: |time| {
+            time.format(format_description!(
+                "[day padding:none] [month repr:short] [year]"
+            ))
+            .ok()
+        },
+        short_date: |time| {
+            time.format(format_description!("[day padding:none] [month repr:short]"))
+                .ok()
+        },
     },
     status: StatusWords {
         check_now: "Check now",
@@ -359,7 +368,17 @@ pub const WORDS: Words = Words {
             )
         },
         hide_other_systems: "Hide rules for other systems",
-        send_results_automatically: "Automatic checks",
+        schedule_details: |policy: &str, on: Option<bool>| {
+            format!(
+                "Automatic checks: {}. Schedule of the company rules: {}.",
+                match on {
+                    Some(true) => "on",
+                    Some(false) => "off",
+                    None => "unknown",
+                },
+                policy.trim_end_matches('.')
+            )
+        },
         last_result: "Last result",
         last_scheduled_result: "Last automatic result",
         none_saved_yet: "None yet",
@@ -424,7 +443,7 @@ pub const WORDS: Words = Words {
         removed_item: "removed",
         widened_note: "The new rules change when the app checks or sends results. When automatic checks are on, they follow the new rules once you agree.",
         sending_not_on: "The manifest is signed, but automatic checks did not turn on.",
-        widened_on_note: "Agreeing turns automatic checks on with the schedule shown. The switch on the main screen turns them off again.",
+        widened_on_note: "Agreeing turns automatic checks on with the schedule shown.",
         later: "Later",
         review_and_sign: "Review and agree",
         company_rules: "Company rules",
@@ -460,6 +479,11 @@ pub const WORDS: Words = Words {
         rules_agreed_unknown: "Agreed version unknown",
         rules_verified: "Verified",
         rules_card_version: |number: i64| format!("version {number}"),
+        rules_valid_from: |date: &str| format!("version from {date} applies"),
+        rules_new_version: "New version",
+        rules_waiting_pill: "Waiting for your consent",
+        pending_notice_title: "Accept the company's new rules.",
+        pending_notice_body: "Read what changes.",
         rules_checks_heading: "What the company checks",
         rules_col_rule: "Rule",
         rules_col_requires: "Company requires",
@@ -475,7 +499,7 @@ pub const WORDS: Words = Words {
         rules_sent_keep: "How long",
         rules_kept_for: |time: &str| format!("the company keeps results for {time}"),
         rules_schedule: |policy: &str| {
-            format!("{policy} The switch on the main screen turns automatic checks on or off.")
+            format!("{policy} Your agreement to the rules includes these automatic checks.")
         },
         rules_history_heading: "Version history",
         rules_version_name: |number: i64| format!("Version {number}"),
@@ -502,6 +526,7 @@ pub const WORDS: Words = Words {
         fix_one: "Fix 1 thing",
         fix_many: |count: i64| format!("Fix {count} things"),
         ring_rules: |count: i64| if count == 1 { "rule" } else { "rules" },
+        ring_things: |count: i64| if count == 1 { "thing" } else { "things" },
         fix_below: "Fix the items below, then press Check now.",
         fix_below_one: "Fix the item below, then press Check now.",
         fix_below_unfixed: "Fix the items not marked Fixed, then press Check now.",
@@ -589,6 +614,9 @@ pub const WORDS: Words = Words {
         checked_at: |when: &str| format!("checked {when}"),
         read_now_note: "read now",
         fixes_wait: "Fixes wait for the company check",
+        pending_title: "Accept the company's new rules",
+        pending_body: "The company requires them.",
+        resolve_many: |count: i64| format!("Resolve {count} things"),
         could_not_be_read: |name: &str| format!("The app could not check {name}"),
         finding: |name: &str, value: &str, required: &str| {
             format!("{name} is {value}, it must be {required}")
@@ -678,6 +706,9 @@ pub const WORDS: Words = Words {
         in_minutes: |minutes: i64| format!("in {minutes} min"),
         app_version: "App version",
         app_version_detail: "Your company cannot read the app version. Update open-pact or tell IT.",
+        version_too_old: |version: &str, minimum: &str| {
+            format!("App version {version}; {minimum} or newer is required")
+        },
         not_reported_on: |os: &str| format!("Not checked, but required on {os}"),
         new_rule_waits: "New company rule. Review it and agree to it.",
         unreadable_value: "Could not check",
@@ -1040,6 +1071,15 @@ const LIBRARY: &[(&str, &str)] = &[
         "Automatic checks are on, but your company's rules do not say when to run them.",
     ),
     (
+        "Automatic sending is off, but the signed manifest has a schedule.",
+        "Automatic checks are off, but your company's rules set a schedule for them.",
+    ),
+    ("Turn automatic sending on.", "Turn automatic checks on."),
+    (
+        "No automatic claim runs until sending is on.",
+        "No automatic check runs until you turn them on.",
+    ),
+    (
         "The OS job could not be inspected.",
         "The app could not check the background task.",
     ),
@@ -1201,6 +1241,10 @@ const LIBRARY: &[(&str, &str)] = &[
     (
         "Fix the reported item. Tell IT if the cause is unclear.",
         "Fix this item. If you do not know how, tell IT.",
+    ),
+    (
+        "Update open-pact-client to the required version or newer.",
+        "Update open-pact to the newest version.",
     ),
     ("Review now.", "Do this now."),
     ("Not applicable before enrolment.", ""),

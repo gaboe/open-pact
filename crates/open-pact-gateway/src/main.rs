@@ -1985,6 +1985,9 @@ fn nearest_grace_deadline(
                 }
                 _ => None,
             },
+            open_pact_core::Reason::ClientOutdated {
+                by, left: Some(_), ..
+            } => Some(*by),
             _ => None,
         })
         .min()
@@ -7428,6 +7431,135 @@ grace = "1d"
                 .await
                 .unwrap();
         assert_eq!(stored, Some(certificate_end(&body)));
+    }
+
+    fn demo_with_minimum(by: OffsetDateTime) -> String {
+        let text = DEMO.replacen(
+            r#"min_trust_level = "L0""#,
+            &format!(
+                "min_trust_level = \"L0\"\nmin_client = {{ version = \"99.0.0\", by = \"{}\" }}",
+                open_pact_core::timestamp::rfc3339_secs(by)
+            ),
+            1,
+        );
+        assert_ne!(text, DEMO);
+        text
+    }
+
+    /// An old client is warned until the deadline of `min_client`, with a certificate that ends no
+    /// later, and denied after it. The deadline is the same for every device and stores no failure.
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL"]
+    async fn an_old_client_is_warned_until_the_minimum_deadline_and_denied_after_it() {
+        let by = OffsetDateTime::now_utc() + time::Duration::minutes(30);
+        let manifest = demo_with_minimum(by);
+        let (app, db) = test_app_with(&manifest, 10, 100).await;
+        let owned = device_on(&db, &manifest).await;
+        let (pem, der) = bare_csr();
+        let mut claim = claim_under(&app, &owned.device, &manifest).await;
+        claim.csr_sha256 = Some(CsrHash::of(&der));
+        let jws = open_pact_core::sign_claim(&claim, &owned.device).unwrap();
+        let (status, body) =
+            post_json(&app, "/v1/claim", &json!({"jws": jws, "csr_pem": pem})).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let warnings = body["warnings"].to_string();
+        assert!(
+            warnings.contains("client_version = 0.0.1, 99.0.0 or newer required, access ends in "),
+            "{body}"
+        );
+        assert!(
+            certificate_end(&body) <= by,
+            "the certificate outlives the deadline"
+        );
+        let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM control_failures")
+            .fetch_one(&db)
+            .await
+            .unwrap();
+        assert_eq!(rows, 0, "a fixed deadline stores no failure");
+
+        let ended = demo_with_minimum(OffsetDateTime::now_utc() - time::Duration::minutes(1));
+        let (app, db) = test_app_with(&ended, 10, 100).await;
+        let owned = device_on(&db, &ended).await;
+        let claim = claim_under(&app, &owned.device, &ended).await;
+        let jws = open_pact_core::sign_claim(&claim, &owned.device).unwrap();
+        let (status, body) = post_json(&app, "/v1/claim", &json!({"jws": jws})).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert!(
+            body["reasons"]
+                .to_string()
+                .contains("client_version = 0.0.1, 99.0.0 or newer required, by "),
+            "{body}"
+        );
+    }
+
+    /// The SIEM event reports the client version result of the enforced manifest, also for a device
+    /// whose signed manifest is older and has no `min_client`: warn with the deadline before `by`,
+    /// fail after it. A claim with an unreadable client version breaks the disclosure contract and is
+    /// not exported at all, so `siem::event` never meets it.
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL"]
+    async fn the_siem_event_carries_the_client_version_result_for_a_device_on_an_older_manifest() {
+        for (case, by, status, verdict) in [
+            (
+                "before by",
+                OffsetDateTime::now_utc() + time::Duration::hours(2),
+                "warn",
+                StatusCode::OK,
+            ),
+            (
+                "after by",
+                OffsetDateTime::now_utc() - time::Duration::minutes(1),
+                "fail",
+                StatusCode::FORBIDDEN,
+            ),
+        ] {
+            let enforced = demo_with_minimum(by);
+            let sink = temporary_sink("siem-client-version");
+            let exporter = siem::Exporter::file_for_test(sink.clone());
+            let (app, db) =
+                test_app_configured(&enforced, 10, 100, 10, false, Some(exporter)).await;
+            // The device holds the manifest without the key and the gateway sends it along.
+            let owned = device_on(&db, DEMO).await;
+            let claim = claim_under(&app, &owned.device, DEMO).await;
+            let (code, body) = send_claim(&app, &owned.device, &claim, Some(DEMO)).await;
+            assert_eq!(code, verdict, "{case}: {body}");
+            let sent = settled_events(&sink, 1).await;
+            let event = &sent[0]["open_pact"];
+            assert_eq!(event["status_client_version"], status, "{case}: {event}");
+            if status == "warn" {
+                assert_eq!(
+                    event["deadline_client_version"],
+                    open_pact_core::timestamp::rfc3339_secs(by),
+                    "{case}"
+                );
+            } else {
+                assert!(
+                    event["deadline_client_version"].is_null(),
+                    "{case}: {event}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_minimum_client_deadline_bounds_the_certificate() {
+        let now = at("2026-11-17T09:00:00Z");
+        let by = now + time::Duration::minutes(40);
+        let outdated = |left: Option<time::Duration>| open_pact_core::Reason::ClientOutdated {
+            version: "0.10.2".parse().unwrap(),
+            min: "0.11.0".parse().unwrap(),
+            by,
+            left,
+        };
+        let allowed = open_pact_core::Decision::Allow {
+            warnings: vec![outdated(Some(time::Duration::minutes(40)))],
+        };
+        assert_eq!(nearest_grace_deadline(&allowed, now), Some(by));
+        let denied = open_pact_core::Decision::Deny {
+            reasons: vec![outdated(None)],
+            warnings: vec![],
+        };
+        assert_eq!(nearest_grace_deadline(&denied, now), None);
     }
 
     /// A denied claim lists the failures that still have a grace beside the one that denied it, so

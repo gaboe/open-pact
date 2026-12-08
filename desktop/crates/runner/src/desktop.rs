@@ -179,11 +179,18 @@ pub fn banner(text: impl Into<SharedString>, color: u32, wash: u32) -> Div {
         .child(text.into())
 }
 
-/// A slim strip at the top of the window while an update is on offer, running, or failed.
+/// The click handler of the restart button of an installed update.
+pub type RestartClick = Box<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
+
+/// A slim strip at the top of the window while an update is on offer, running, or failed. While
+/// the window runs a step (`busy`) the button is disabled. `restart` is the button of an installed
+/// update; a window without it (the admin app) shows the text of the installed update and no button.
 pub fn update_banner(
     w: &Words,
     state: &UpdateState,
+    busy: bool,
     update: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    restart: Option<RestartClick>,
 ) -> Option<Div> {
     let text = state.text(w)?;
     let (ink, _, wash) = tone_colors(if matches!(state, UpdateState::Failed(..)) {
@@ -205,16 +212,23 @@ pub fn update_banner(
             .text_size(px(13.))
             .font_weight(FontWeight::SEMIBOLD)
             .child(div().flex_1().min_w_0().child(text))
-            .when_some(state.button(w), |strip, label| {
-                strip.child(
-                    Button::new("update")
+            .when_some(
+                state
+                    .button(w)
+                    .filter(|_| restart.is_some() || !state.restartable()),
+                |strip, label| {
+                    let button = Button::new("update")
+                        .debug_selector(|| "update-banner-button".to_owned())
                         .label(label)
                         .small()
                         .primary()
-                        .disabled(state.running())
-                        .on_click(update),
-                )
-            }),
+                        .disabled(state.running() || busy);
+                    strip.child(match restart {
+                        Some(restart) if state.restartable() => button.on_click(restart),
+                        _ => button.on_click(update),
+                    })
+                },
+            ),
     )
 }
 
@@ -537,6 +551,27 @@ pub fn watch_outcome<V: 'static>(
     .detach();
 }
 
+/// The click on the restart button: starts the same install again after this process has ended,
+/// then quits. Nothing happens unless an update is installed and waits for a reopen. A launch that
+/// fails stays in the log and leaves the app open.
+pub fn restart_app<V: 'static>(current: &UpdateState, cx: &mut Context<V>, runner: &crate::Runner) {
+    if !current.restartable() {
+        return;
+    }
+    let exe = std::env::current_exe().unwrap_or_default();
+    let Some(call) = update::relaunch_invocation(
+        Platform::current(),
+        &exe.display().to_string(),
+        std::process::id(),
+    ) else {
+        return;
+    };
+    match runner.start_detached(std::path::Path::new(&call.program), &call.args) {
+        Ok(()) => cx.quit(),
+        Err(error) => runner.note("Restart open-pact", &error),
+    }
+}
+
 /// Starts the update command when the banner offers one, and shows its progress in the banner.
 /// `current` is the view's own state and `state` reaches it again when the command ends. The
 /// command is in the Terminal log.
@@ -806,6 +841,9 @@ enum Block {
         outcome: String,
         failed: bool,
     },
+    /// The automatic checks of the company rules: the schedule in words, and whether it is on.
+    #[cfg(feature = "client")]
+    Schedule(String),
     /// A blank line between the operations and the commands.
     #[cfg(feature = "client")]
     Gap,
@@ -824,6 +862,8 @@ impl Block {
             | Block::Stdout(text)
             | Block::Stderr(text)
             | Block::Exit(text) => text.clone(),
+            #[cfg(feature = "client")]
+            Block::Schedule(text) => text.clone(),
             #[cfg(feature = "client")]
             Block::Operation {
                 at, name, outcome, ..
@@ -873,6 +913,8 @@ impl Block {
                         }))
                         .child(outcome.clone()),
                 ),
+            #[cfg(feature = "client")]
+            Block::Schedule(text) => div().text_color(rgb(pal().term_ink)).child(text.clone()),
             #[cfg(feature = "client")]
             Block::Gap => div().h(px(8.)),
             Block::Stdin(text) | Block::Stdout(text) | Block::Exit(text) => {
@@ -946,6 +988,24 @@ impl Details {
         }
         command_blocks(w, &logs, &mut blocks);
         Self(blocks)
+    }
+
+    /// Puts the line about the automatic checks of the company rules first, above the operations.
+    /// `schedule` is the policy in words and whether the checks are on; none when the signed
+    /// rules set no schedule.
+    #[cfg(feature = "client")]
+    pub fn with_schedule(mut self, w: &Words, schedule: Option<(&str, Option<bool>)>) -> Self {
+        if let Some((policy, on)) = schedule {
+            self.0.insert(
+                0,
+                Block::Schedule((w.status.schedule_details)(
+                    &crate::words::policy_text(w, policy),
+                    on,
+                )),
+            );
+            self.0.insert(1, Block::Gap);
+        }
+        self
     }
 
     /// The text of every drawn block, one block after the other. Copy copies this.
@@ -2011,6 +2071,66 @@ pub struct Start {
     pub theme: ThemeChoice,
 }
 
+/// The height of the strip above the content on macOS, where the traffic lights sit. The app views
+/// pad their top by it, so their page colour runs under the traffic lights. Other systems pad nothing.
+pub const TOP_INSET: f32 = if cfg!(target_os = "macos") { 28. } else { 0. };
+
+/// The title bar options of an app window. On macOS the title bar is transparent and its title is
+/// hidden, so the app name shows once, in the menu bar. The title stays set for Mission Control,
+/// the Window menu and accessibility. Windows keeps its title bar.
+fn titlebar_options(name: &'static str) -> TitlebarOptions {
+    let mac = cfg!(target_os = "macos");
+    TitlebarOptions {
+        title: Some(name.into()),
+        appears_transparent: mac,
+        traffic_light_position: mac.then(|| point(px(9.), px(6.))),
+    }
+}
+
+/// The root view of an app window. On macOS a transparent strip sits over the top of the view, and
+/// the view pads its top by `TOP_INSET`, so its page colour shows under the traffic lights. The
+/// strip drags the window, and a double click zooms it, as the native title bar does.
+#[cfg(target_os = "macos")]
+struct TopStrip<V: Render> {
+    view: Entity<V>,
+}
+
+#[cfg(target_os = "macos")]
+impl<V: Render + 'static> Render for TopStrip<V> {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div().size_full().relative().child(self.view.clone()).child(
+            div()
+                .absolute()
+                .top_0()
+                .left_0()
+                .w_full()
+                .h(px(TOP_INSET))
+                .on_mouse_down(MouseButton::Left, |event, window, _cx| {
+                    if event.click_count == 2 {
+                        window.titlebar_double_click();
+                    } else {
+                        window.start_window_move();
+                    }
+                }),
+        )
+    }
+}
+
+/// The root of an app window that shows `view`.
+fn window_root<V: Render + 'static>(
+    view: Entity<V>,
+    window: &mut Window,
+    cx: &mut App,
+) -> Entity<Root> {
+    #[cfg(target_os = "macos")]
+    {
+        let frame = cx.new(|_| TopStrip { view });
+        cx.new(|cx| Root::new(frame, window, cx))
+    }
+    #[cfg(not(target_os = "macos"))]
+    cx.new(|cx| Root::new(view, window, cx))
+}
+
 /// `open_urls` gets the URLs that the system asks the app to open: on macOS a link of a registered
 /// scheme, at the start and while the app runs. Windows passes such a link as an argument of a new
 /// process instead, and never calls it.
@@ -2059,10 +2179,9 @@ pub fn launch<V: Render + 'static>(
         let opened = cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
-                titlebar: Some(TitlebarOptions {
-                    title: Some(name.into()),
-                    ..Default::default()
-                }),
+                titlebar: Some(titlebar_options(name)),
+                // The strip above owns the drag and the double click, so AppKit does not handle them too.
+                app_owns_titlebar_drag: cfg!(target_os = "macos"),
                 window_min_size: min_size.map(|(width, height)| size(px(width), px(height))),
                 ..Default::default()
             },
@@ -2072,7 +2191,7 @@ pub fn launch<V: Render + 'static>(
                 fit_window_to_work_area(window);
                 watch_appearance(window, cx);
                 let view = create(window, cx);
-                cx.new(|cx| Root::new(view, window, cx))
+                window_root(view, window, cx)
             },
         );
         cx.spawn(async move |_cx| {
@@ -2170,7 +2289,7 @@ fn shoot<V: Render + 'static>(
     let handle = cx
         .open_window(size(px(width), px(height)), |window, cx| {
             let view = create(window, cx);
-            cx.new(|cx| Root::new(view, window, cx))
+            window_root(view, window, cx)
         })
         .expect("snapshot window");
     for _ in 0..3 {
@@ -2799,6 +2918,40 @@ mod copy_text_tests {
 
     #[cfg(feature = "client")]
     #[test]
+    fn the_details_start_with_the_schedule_of_the_rules_and_whether_it_is_on() {
+        let log = crate::engine::OperationLog::default();
+        let runner = runner_with(vec![]);
+        let policy = "every 55 min while you are on the company VPN";
+        let on =
+            Details::operations(&EN, &log, &runner).with_schedule(&EN, Some((policy, Some(true))));
+        assert!(on.has_content(), "the schedule line is content, not a note");
+        assert_eq!(
+            on.text(),
+            format!(
+                "Automatic checks: on. Schedule of the company rules: {policy}.\n\n{}",
+                EN.chrome.no_operations
+            )
+        );
+        let off =
+            Details::operations(&CS, &log, &runner).with_schedule(&CS, Some((policy, Some(false))));
+        assert!(
+            off.text().starts_with("Automatické kontroly: vypnuté."),
+            "{}",
+            off.text()
+        );
+        let unknown =
+            Details::operations(&EN, &log, &runner).with_schedule(&EN, Some((policy, None)));
+        assert!(
+            unknown.text().starts_with("Automatic checks: unknown."),
+            "{}",
+            unknown.text()
+        );
+        let none = Details::operations(&EN, &log, &runner).with_schedule(&EN, None);
+        assert_eq!(none.text(), EN.chrome.no_operations);
+    }
+
+    #[cfg(feature = "client")]
+    #[test]
     fn operations_text_words_a_running_and_a_failed_operation_in_the_shown_language() {
         let log = crate::engine::OperationLog::default();
         log.begin("Check the copy");
@@ -2813,5 +2966,76 @@ mod copy_text_tests {
         let czech = Details::operations(&CS, &log, &runner).text();
         assert!(czech.contains("\nprobíhá…"), "{czech}");
         assert!(czech.contains("selhalo:"), "{czech}");
+    }
+}
+
+#[cfg(all(test, feature = "snapshot"))]
+mod banner_tests {
+    use super::{RestartClick, update_banner};
+    use crate::update::UpdateState;
+    use crate::words::EN;
+    use gpui::{App, ClickEvent, Context, IntoElement, Render, Window, div, prelude::*};
+    use std::{cell::Cell, rc::Rc};
+
+    struct Banner {
+        state: UpdateState,
+        busy: bool,
+        wired: bool,
+        updated: Rc<Cell<u32>>,
+        restarted: Rc<Cell<u32>>,
+    }
+
+    impl Render for Banner {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let (updated, restarted) = (self.updated.clone(), self.restarted.clone());
+            let restart = self.wired.then(|| {
+                Box::new(move |_: &ClickEvent, _: &mut Window, _: &mut App| {
+                    restarted.set(restarted.get() + 1)
+                }) as RestartClick
+            });
+            div().children(update_banner(
+                &EN,
+                &self.state,
+                self.busy,
+                move |_, _, _| updated.set(updated.get() + 1),
+                restart,
+            ))
+        }
+    }
+
+    /// Clicks the banner button and returns how often each callback ran. `None` when the banner
+    /// draws no button.
+    fn click(
+        cx: &mut gpui::TestAppContext,
+        state: UpdateState,
+        busy: bool,
+        wired: bool,
+    ) -> Option<(u32, u32)> {
+        cx.update(crate::desktop::init);
+        let (updated, restarted) = (Rc::new(Cell::new(0)), Rc::new(Cell::new(0)));
+        let (_, cx) = cx.add_window_view(|_, _| Banner {
+            state,
+            busy,
+            wired,
+            updated: updated.clone(),
+            restarted: restarted.clone(),
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        let bounds = cx.debug_bounds("update-banner-button")?;
+        cx.simulate_click(bounds.center(), gpui::Modifiers::none());
+        Some((updated.get(), restarted.get()))
+    }
+
+    /// An installed update restarts the app only where the window wires the restart. A step that
+    /// runs disables the button, and a window without the restart draws no button for it.
+    #[gpui::test]
+    fn the_installed_banner_restarts_only_where_the_window_wires_it(cx: &mut gpui::TestAppContext) {
+        let done = || UpdateState::Done("0.1.1".into());
+        let offer = || UpdateState::Available("0.1.1".into());
+        assert_eq!(click(cx, done(), false, true), Some((0, 1)));
+        assert_eq!(click(cx, done(), true, true), Some((0, 0)));
+        assert_eq!(click(cx, done(), false, false), None);
+        assert_eq!(click(cx, offer(), false, true), Some((1, 0)));
+        assert_eq!(click(cx, offer(), true, true), Some((0, 0)));
     }
 }

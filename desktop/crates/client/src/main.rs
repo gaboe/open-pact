@@ -6,7 +6,6 @@ use gpui_component::{
     button::{Button, ButtonVariants},
     checkbox::Checkbox,
     input::{Input, InputState},
-    switch::Switch,
 };
 use gpui_kit_assets::IconName;
 use open_pact_client::{
@@ -3368,9 +3367,13 @@ impl AppView {
                     ))
                     .child(list)
                     .children(
-                        widened_notes(w, changes.schedule_widened, turns_on)
-                            .into_iter()
-                            .map(note),
+                        widened_notes(
+                            w,
+                            changes.schedule_widened,
+                            changes.schedule.as_deref().filter(|_| turns_on),
+                        )
+                        .into_iter()
+                        .map(note),
                     )
                     .child(
                         actions()
@@ -3452,6 +3455,7 @@ fn rejection_panel(w: &Words, check: &ClaimReport) -> Div {
             })
     });
     div()
+        .debug_selector(|| "rejection-panel".to_owned())
         .flex()
         .flex_col()
         .rounded(px(10.))
@@ -4173,7 +4177,13 @@ impl Render for AppView {
         let banner = update_banner(
             w,
             &self.update,
+            self.busy,
             cx.listener(|this, _, _, cx| this.start_app_update(cx)),
+            Some(Box::new(cx.listener(|this, _, _, cx| {
+                if !this.busy {
+                    runner::desktop::restart_app(&this.update, cx, &this.runner);
+                }
+            }))),
         );
         // The cards of the status screen lie on a warm page; every other screen stays white.
         let page_color = match &self.screen {
@@ -4215,6 +4225,7 @@ impl Render for AppView {
             .size_full()
             .flex()
             .flex_col()
+            .pt(px(runner::desktop::TOP_INSET))
             .bg(rgb(page_color))
             .text_color(rgb(pal().ink))
             .text_size(px(15.))
@@ -4224,7 +4235,10 @@ impl Render for AppView {
             .child(terminal_drawer_with(
                 w,
                 self.terminal,
-                || Details::operations(w, &self.engine.log, &self.runner),
+                || {
+                    Details::operations(w, &self.engine.log, &self.runner)
+                        .with_schedule(w, self.schedule_line())
+                },
                 StripCopy {
                     note: self.copy_note.outcome(),
                     on_copy: Box::new({
@@ -4605,6 +4619,42 @@ fn snapshots(output: PathBuf) {
             Screen::Status(Arc::new(samples::report_card_waiting())),
         ),
         (
+            "client-b-pending",
+            Screen::Status(Arc::new(samples::report_pending_rules())),
+        ),
+        (
+            "client-b-pending-cs",
+            Screen::Status(Arc::new(samples::report_pending_rules())),
+        ),
+        (
+            "client-b-pending-fix",
+            Screen::Status(Arc::new(samples::report_pending_and_fix())),
+        ),
+        (
+            "client-b-pending-fix-cs",
+            Screen::Status(Arc::new(samples::report_pending_and_fix())),
+        ),
+        (
+            "client-b-pending-denied",
+            Screen::Status(Arc::new(samples::report_pending_denied())),
+        ),
+        (
+            "client-b-pending-denied-cs",
+            Screen::Status(Arc::new(samples::report_pending_denied())),
+        ),
+        (
+            "client-b-waiting-job",
+            Screen::Status(Arc::new(samples::report_card_waiting_job())),
+        ),
+        (
+            "client-b-waiting-job-cs",
+            Screen::Status(Arc::new(samples::report_card_waiting_job())),
+        ),
+        (
+            "client-b-waiting-job-older-cs",
+            Screen::Status(Arc::new(samples::report_card_waiting_job_older())),
+        ),
+        (
             "client-s-language-open",
             Screen::Status(Arc::new(samples::report_card_good())),
         ),
@@ -4787,6 +4837,8 @@ fn snapshots(output: PathBuf) {
             _ if name.starts_with("client-r-rules") && name.contains("-420") => (420., 2800.),
             _ if name.starts_with("client-r-rules") => (520., 2500.),
             _ if name.starts_with("client-s-") => (520., 560.),
+            _ if name.starts_with("client-b-waiting-job") => (520., 1500.),
+            _ if name.starts_with("client-b-pending") => (520., 1500.),
             _ if name.contains("-420") => (420., 1500.),
             _ if name.contains("-460") => (460., 1100.),
             _ if name.starts_with("client-t-sent-expanded") || name == "client-t-sent-raw" => {
@@ -4883,7 +4935,10 @@ fn snapshots(output: PathBuf) {
                     if name.starts_with("client-b-update") || name.starts_with("client-c") {
                         app.update = UpdateState::Available("0.1.1".into());
                     }
-                    if name.starts_with("client-b-fix") || name.starts_with("client-b-good") {
+                    if name.starts_with("client-b-fix")
+                        || name.starts_with("client-b-good")
+                        || name.starts_with("client-b-pending")
+                    {
                         app.manifest = Some(samples::manifest_card());
                     }
                     if name.starts_with("client-b-dashboard") {
@@ -5923,6 +5978,117 @@ mod tests {
         }
     }
 
+    /// The status lists the hero, the consent notice, the update of the CLI, what is to fix, the
+    /// rejection, and the company rules, in this order. There is no card or switch for the automatic checks: the schedule is the company's. The waiting rules
+    /// are no card to fix; the automatic check that names the same manifest is no card either.
+    #[cfg(feature = "snapshot")]
+    #[gpui::test]
+    fn the_cards_come_in_order_and_the_waiting_rules_are_no_fix(cx: &mut gpui::TestAppContext) {
+        cx.update(runner::desktop::init);
+        let mut report = samples::report_pending_and_fix();
+        report.update = samples::report_with_update(Some("brew upgrade open-pact")).update;
+        let (view, cx) = check_window(cx, report);
+        view.update_in(cx, |view, _, _| {
+            view.last_check = Some(samples::denied_check())
+        });
+        draw(cx);
+        let bounds = |cx: &mut gpui::VisualTestContext, name: &'static str| {
+            cx.debug_bounds(name)
+                .unwrap_or_else(|| panic!("{name} is drawn"))
+        };
+        let hero = bounds(cx, "check");
+        let notice = bounds(cx, "pending-notice");
+        let update = bounds(cx, "cli-update");
+        let first = bounds(cx, "item-card-0");
+        let second = bounds(cx, "item-card-1");
+        let rejection = bounds(cx, "rejection-panel");
+        let rules = bounds(cx, "rules");
+        let pending = bounds(cx, "rules-pending");
+        let refresh = bounds(cx, "refresh");
+        assert!(
+            cx.debug_bounds("item-card-2").is_none(),
+            "the waiting rules and their answer are no cards"
+        );
+        assert!(
+            hero.bottom() <= notice.top(),
+            "the notice is under the hero"
+        );
+        assert!(
+            notice.bottom() <= update.top(),
+            "the update comes after the notice"
+        );
+        assert!(update.bottom() <= first.top());
+        assert!(first.bottom() <= second.top());
+        assert!(second.bottom() <= rejection.top());
+        assert!(rejection.bottom() <= rules.top());
+        assert!(
+            rules.bottom() <= pending.bottom(),
+            "the line is in the rules card"
+        );
+        assert!(
+            cx.debug_bounds("auto-checks").is_none() && cx.debug_bounds("schedule").is_none(),
+            "no card and no switch for the automatic checks"
+        );
+        assert!(rules.bottom() <= refresh.top());
+    }
+
+    /// Waiting rules alone: the review button is in the hero, Check now is the secondary button,
+    /// there is no notice and no card to fix, and the rules card holds the blue line.
+    #[cfg(feature = "snapshot")]
+    #[gpui::test]
+    fn waiting_rules_alone_put_the_review_button_in_the_hero(cx: &mut gpui::TestAppContext) {
+        cx.update(runner::desktop::init);
+        let (view, cx) = check_window(cx, samples::report_card_waiting_job());
+        draw(cx);
+        let review = cx
+            .debug_bounds("changes")
+            .expect("the hero has the review button");
+        let rules = cx.debug_bounds("rules").expect("the rules card is drawn");
+        let pending = cx
+            .debug_bounds("rules-pending")
+            .expect("the blue line is drawn");
+        let check = cx.debug_bounds("check").expect("Check now is drawn");
+        assert!(cx.debug_bounds("pending-notice").is_none());
+        assert!(cx.debug_bounds("item-card-0").is_none(), "no card to fix");
+        assert!(
+            review.bottom() <= check.top(),
+            "the review button is above Check now"
+        );
+        assert!(check.bottom() <= rules.top());
+        assert!(rules.top() <= pending.top());
+        // The click starts the review of the changes.
+        cx.simulate_click(review.center(), gpui::Modifiers::none());
+        view.read_with(cx, |view, _| {
+            assert_eq!(
+                view.last_started,
+                Some(std::mem::discriminant(&crate::Operation::Changes))
+            );
+        });
+    }
+
+    /// Beside other fixes the notice has the button, and the click starts the same review.
+    #[cfg(feature = "snapshot")]
+    #[gpui::test]
+    fn the_notice_beside_other_fixes_starts_the_review(cx: &mut gpui::TestAppContext) {
+        cx.update(runner::desktop::init);
+        let (view, cx) = check_window(cx, samples::report_pending_and_fix());
+        draw(cx);
+        let notice = cx
+            .debug_bounds("pending-notice")
+            .expect("the notice is drawn");
+        let review = cx
+            .debug_bounds("changes")
+            .expect("the notice has the review button");
+        assert!(notice.contains(&review.center()));
+        cx.simulate_click(review.center(), gpui::Modifiers::none());
+        view.read_with(cx, |view, _| {
+            assert_eq!(
+                view.last_started,
+                Some(std::mem::discriminant(&crate::Operation::Changes))
+            );
+        });
+    }
+
     /// A read of the company history that a test controls: it ends when the test says.
     #[cfg(feature = "snapshot")]
     #[derive(Clone, Default)]
@@ -6719,7 +6885,7 @@ mod tests {
             zones
                 .into_iter()
                 .find(|(_, handle)| cx.update(|window, cx| handle.contains_focused(window, cx)))
-                .map(|(name, _)| name)
+                .map(|(name, _)| name.to_string())
         };
         let mut seen = Vec::new();
         let mut reached = std::collections::BTreeSet::new();

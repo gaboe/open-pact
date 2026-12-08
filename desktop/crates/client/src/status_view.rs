@@ -124,12 +124,55 @@ pub(super) fn shown_check<'a>(
 /// enforces and this device has not signed. An unreadable local manifest is another problem: it
 /// keeps its own issue and says nothing about a new version.
 pub(super) fn review_pending(status: &Report) -> bool {
-    status.issues.iter().any(is_waiting_manifest)
+    status
+        .issues
+        .iter()
+        .any(runner::status_text::is_waiting_manifest)
 }
 
-fn is_waiting_manifest(issue: &open_pact_client::status::Issue) -> bool {
-    runner::status_text::issue_action(issue) == Some(IssueAction::Review)
-        && !runner::status_text::is_local_manifest_unavailable(issue)
+/// The device holds the manifest it signed: the badge of the rules card. A waiting new version
+/// changes nothing here, because the badge speaks of the signed one.
+pub(super) fn manifest_verified(held: Option<&open_pact_core::Manifest>, status: &Report) -> bool {
+    held.zip(status.manifest.as_ref())
+        .is_some_and(|(held, evidence)| held.hash() == &evidence.signed)
+}
+
+/// What reviewing a waiting manifest runs: the strip of the rules card and the card of the item
+/// both start it, so they cannot drift apart.
+pub(super) fn review_operation() -> Operation {
+    Operation::Changes
+}
+
+/// What an item card shows beyond its text and its fix button.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct ItemExtra {
+    /// The muted line under the title: the short fingerprint of the manifest the automatic check found.
+    pub detail: Option<String>,
+    /// The card also has the button that shows the changes of the manifest.
+    pub changes_button: bool,
+}
+
+/// The extras of one listed item, and its title without the fingerprint that moved to the detail.
+/// The changes button opens the comparison of the local manifest with the manifest the gateway
+/// enforces now, so it belongs only to a card that names that very manifest: `comparable` is the
+/// enforced manifest, and only while the local manifest is readable.
+pub(super) fn item_extra(
+    issue: &open_pact_client::status::Issue,
+    title: &mut String,
+    comparable: Option<&open_pact_core::ManifestHash>,
+) -> ItemExtra {
+    if let Some(hash) = runner::status_text::job_changed_hash(issue) {
+        // A fingerprint is no title: it is 71 characters that wrap into the headline.
+        *title = title
+            .replace(hash, "")
+            .trim_end_matches([':', ' '])
+            .to_owned();
+        return ItemExtra {
+            detail: Some(runner::status_text::short_hash(hash)),
+            changes_button: comparable.is_some_and(|enforced| enforced.as_str() == hash),
+        };
+    }
+    ItemExtra::default()
 }
 
 /// What the last status said about the company's rules, with the fingerprint of the version it
@@ -221,6 +264,12 @@ fn centre_of(tone: Tone, to_fix: usize) -> Centre {
     }
 }
 
+/// Whether every item the ring counts is a failed rule: no VPN probe, job, gateway answer or
+/// unmapped rejection.
+fn only_rules_counted(shown: &[IssueView], unmapped: usize) -> bool {
+    unmapped == 0 && shown.iter().all(|item| item.control.is_some())
+}
+
 /// The segments of the ring and how many of them are to fix. A segment is the result of a rule: an
 /// item that names a control. A stale background job, an unreachable gateway, a failed VPN probe, an
 /// update notice and the approval state are the state of the app or the network, so the ring does
@@ -260,6 +309,18 @@ impl AppView {
 
     /// The content of the status screen of a device that has not been revoked, or the revoked
     /// notice with the removal button.
+    /// The schedule of the signed company rules in words, and whether automatic checks are on,
+    /// for the Details for IT. None when there is no status or the rules set no schedule.
+    pub(super) fn schedule_line(&self) -> Option<(&str, Option<bool>)> {
+        let Screen::Status(status) = &self.screen else {
+            return None;
+        };
+        status.schedule.policy_defined.then_some((
+            status.schedule.policy.as_str(),
+            status.schedule.owner_consented,
+        ))
+    }
+
     pub(super) fn status_content(&mut self, status: &Arc<Report>, cx: &mut Context<Self>) -> Div {
         // A check just ended: the focus comes back to the Check now button, once.
         let refocus_check = std::mem::take(&mut self.refocus_check);
@@ -312,22 +373,32 @@ impl AppView {
             .held
             .or(device.manifest)
             .map(|manifest| manifest.body().issuer.clone());
-        let verified = device
-            .held
-            .zip(status.manifest.as_ref())
-            .is_some_and(|(held, evidence)| held.hash() == &evidence.signed);
+        let verified = manifest_verified(device.held, status);
         let version = self.card_version(status);
         let fixed = self.fixed_items(status);
-        let head = headline_fixed(status, w, fixed);
+        let mut head = headline_fixed(status, w, fixed);
+        // New company rules wait for the consent: they are no item to fix, so the hero or a notice
+        // asks for the consent. Alone they turn the hero blue.
+        let pending = review_pending(status);
+        let consent_alone = runner::status_text::consent_alone(status, fixed);
         let sent_at = status
             .last_claim
             .as_ref()
             .and_then(|claim| claim.sent_at.as_deref());
-        let shown: Vec<IssueView> = status
-            .issues
-            .iter()
-            .map(|issue| issue_view_local(w, issue, sent_at, self.clock.as_deref(), &device))
-            .collect();
+        let (shown, extras): (Vec<IssueView>, Vec<ItemExtra>) =
+            runner::status_text::listed_issues(status)
+                .into_iter()
+                .map(|issue| {
+                    let mut view =
+                        issue_view_local(w, issue, sent_at, self.clock.as_deref(), &device);
+                    let comparable = device
+                        .held
+                        .and(status.manifest.as_ref())
+                        .and_then(|manifest| manifest.enforced.as_ref());
+                    let extra = item_extra(issue, &mut view.title, comparable);
+                    (view, extra)
+                })
+                .unzip();
         // One decision for the results and the line under the button: see `shown_check`.
         let shown_check = shown_check(status, self.last_check.as_ref(), self.check_line.as_ref());
         let last_check = shown_check.local;
@@ -336,6 +407,12 @@ impl AppView {
                 .last_claim
                 .as_ref()
                 .is_some_and(|claim| claim.response == "denied");
+
+        // Access already ended: the hero is not the calm blue consent, but the consent stays its button.
+        if consent_alone && refused && head.tone == Tone::Info {
+            head.tone = Tone::Warn;
+        }
+        let pending_alone = consent_alone && !refused;
 
         // The hero: one segment per judged rule, the items to fix last.
         let rules = device.manifest.map_or(0, |manifest| {
@@ -350,56 +427,102 @@ impl AppView {
             .issues
             .iter()
             .filter(|issue| is_unmapped_rejection(&issue.message))
+            .filter(|issue| !(pending && runner::status_text::is_new_rules_answer(issue)))
             .count();
-        let (total, to_fix) = ring_shape(rules, &shown, fixed, unmapped, refused);
+        let (mut total, mut to_fix) = ring_shape(rules, &shown, fixed, unmapped, refused);
+        // Beside other fixes the waiting rules are one more thing to resolve, as the heading counts.
+        // The one deadline line is the note of the item that ends first, under the hero.
+        if pending && !consent_alone && head.tone == Tone::Warn {
+            total += 1;
+            to_fix += 1;
+        }
+        // The ring shows the number of the heading. Its word is the rules' word only when every
+        // counted item is a failed rule. A refusal can add a failing segment with no item, so the
+        // count is never below the segments.
+        let centre_count = runner::status_text::item_count(status, fixed).max(to_fix);
+        let centre_word = if !pending && only_rules_counted(&shown, unmapped) {
+            w.issue.ring_rules
+        } else {
+            w.issue.ring_things
+        };
         let bad = refused || head.tone == Tone::Bad;
         let fix_color = if bad { pal().bad } else { pal().warn };
-        let centre_kind = centre_of(head.tone, to_fix);
-        let colors = ring_colors(
-            head.tone == Tone::Idle,
-            total,
-            to_fix,
-            bad,
-            head.tone == Tone::Good,
-        );
-        let centre =
-            if centre_kind == Centre::Empty {
-                div().into_any_element()
-            } else if centre_kind == Centre::Check {
-                Icon::new(IconName::Check)
-                    .w(px(28.))
-                    .h(px(28.))
-                    .text_color(rgb(pal().good))
-                    .into_any_element()
-            } else if centre_kind == Centre::Notice {
-                Icon::new(IconName::TriangleAlert)
-                    .w(px(28.))
-                    .h(px(28.))
-                    .text_color(rgb(if bad { pal().bad } else { pal().warn_text }))
-                    .into_any_element()
+        let centre_kind = if pending_alone {
+            Centre::Notice
+        } else {
+            centre_of(head.tone, to_fix)
+        };
+        let colors = if pending_alone {
+            vec![pal().blue; total.max(1)]
+        } else {
+            ring_colors(
+                head.tone == Tone::Idle,
+                total,
+                to_fix,
+                bad,
+                head.tone == Tone::Good,
+            )
+        };
+        let centre = if centre_kind == Centre::Empty {
+            div().into_any_element()
+        } else if centre_kind == Centre::Check {
+            Icon::new(IconName::Check)
+                .w(px(28.))
+                .h(px(28.))
+                .text_color(rgb(pal().good))
+                .into_any_element()
+        } else if centre_kind == Centre::Notice && pending_alone {
+            Icon::new(IconName::Info)
+                .w(px(28.))
+                .h(px(28.))
+                .text_color(rgb(pal().blue))
+                .into_any_element()
+        } else if centre_kind == Centre::Notice {
+            Icon::new(IconName::TriangleAlert)
+                .w(px(28.))
+                .h(px(28.))
+                .text_color(rgb(if bad { pal().bad } else { pal().warn_text }))
+                .into_any_element()
+        } else {
+            let ink = rgb(if fix_color == pal().bad {
+                pal().bad_ink
             } else {
-                let ink = rgb(if fix_color == pal().bad {
-                    pal().bad_ink
-                } else {
-                    pal().warn_ink
-                });
-                div()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .text_color(ink)
-                    .child(
-                        div()
-                            .text_size(px(22.))
-                            .line_height(px(22.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(to_fix.to_string()),
-                    )
-                    .child(div().text_size(px(10.)).line_height(px(10.)).child(
-                        (w.issue.ring_rules)(i64::try_from(to_fix).unwrap_or(i64::MAX)),
-                    ))
-                    .into_any_element()
-            };
+                pal().warn_ink
+            });
+            div()
+                .flex()
+                .flex_col()
+                .items_center()
+                .text_color(ink)
+                .child(
+                    div()
+                        .text_size(px(22.))
+                        .line_height(px(22.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(centre_count.to_string()),
+                )
+                .child(
+                    div()
+                        .text_size(px(10.))
+                        .line_height(px(10.))
+                        .child(centre_word(i64::try_from(centre_count).unwrap_or(i64::MAX))),
+                )
+                .into_any_element()
+        };
+        // Alone, the waiting rules put their button in the hero.
+        let review_button = consent_alone.then(|| {
+            self.in_view(
+                "changes",
+                self.button(
+                    "changes",
+                    w.status.review_and_sign,
+                    |_, _| review_operation(),
+                    true,
+                    cx,
+                ),
+                cx,
+            )
+        });
         // The check result card: the headline and the ring, then the settings rows and the footer.
         let mut result = card().p_0().child(
             div()
@@ -425,6 +548,9 @@ impl AppView {
                         )
                         .when(!head.detail.is_empty(), |text| {
                             text.child(note(head.detail))
+                        })
+                        .when_some(review_button, |text, button| {
+                            text.child(div().flex().pt(px(10.)).child(button))
                         }),
                 ),
         );
@@ -462,7 +588,6 @@ impl AppView {
         }
 
         // The settings.
-        let consented = status.schedule.owner_consented == Some(true);
         let last_result = status
             .last_claim
             .as_ref()
@@ -662,7 +787,8 @@ impl AppView {
                                             id: ElementId::from("check"),
                                             button: Button::new("check")
                                                 .label(check_now.label)
-                                                .primary()
+                                                // The consent is the main button while it shows, also after a denial.
+                                                .when(!consent_alone, |button| button.primary())
                                                 .debug_selector(|| "check".to_owned())
                                                 .loading(check_now.loading)
                                                 // Without an icon the button shows no spinner, only a dimmed label.
@@ -701,6 +827,18 @@ impl AppView {
                 ),
         );
         let mut view = column().gap(px(10.)).child(result);
+        // Beside other fixes the consent is a blue notice right under the hero.
+        if pending && !consent_alone {
+            view = view.child(
+                self.waiting_banner(
+                    w,
+                    cx,
+                    w.status.pending_notice_title,
+                    w.status.pending_notice_body,
+                )
+                .debug_selector(|| "pending-notice".to_owned()),
+            );
+        }
         if let Some(cli) = &status.update {
             let (text, command) = update::cli_notice(w, &cli.latest, cli.command);
             let command = command.map(str::to_owned);
@@ -726,6 +864,7 @@ impl AppView {
                             self.in_view(
                                 "cli-update",
                                 Button::new("cli-update")
+                                    .debug_selector(|| "cli-update".to_owned())
                                     .label(w.update.update_button)
                                     .small()
                                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -747,50 +886,27 @@ impl AppView {
             let hide_note = soonest.is_some_and(|first| {
                 first == i || (item.deadline.is_some() && item.note == shown[first].note)
             });
-            view = view.child(self.item_card(status, i, item, hide_note, cx));
+            view = view.child(self.item_card(status, i, item, &extras[i], hide_note, cx));
         }
 
         if let Some(check) = last_check.filter(|check| !check.accepted) {
             view = view.child(rejection_panel(w, check));
         }
 
-        view = view.child(
-            card()
-                .gap(px(6.))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            Icon::new(IconName::Timer)
-                                .flex_none()
-                                .size_4()
-                                .text_color(rgb(pal().ink_2)),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child(w.status.send_results_automatically),
-                        )
-                        .child(
-                            self.in_view(
-                                "schedule",
-                                Switch::new("schedule")
-                                    .checked(consented)
-                                    .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                                        this.run(Operation::Schedule(*checked), cx)
-                                    })),
-                                cx,
-                            ),
-                        ),
-                )
-                .child(note(policy_text(w, &status.schedule.policy))),
-        );
-        view =
-            view.child(self.rules_card(w, cx, company, version, verified, review_pending(status)));
+        // The company rules come right after what is to fix. They set the automatic checks: the
+        // schedule is in the rules, and the Details for IT say whether it is on.
+        let valid_from = pending
+            .then(|| device.held.map(|held| held.body().valid_from))
+            .flatten()
+            .and_then(|date| (w.time.short_date)(date.midnight().assume_utc()))
+            .map(|date| (w.status.rules_valid_from)(&date));
+        let meta = company
+            .into_iter()
+            .chain(version.map(|number| (w.status.rules_card_version)(number)))
+            .chain(valid_from)
+            .collect::<Vec<_>>()
+            .join(" · ");
+        view = view.child(self.rules_card(w, cx, meta, verified, pending));
         if self.all_controls {
             let mut every_rows: Vec<(String, (AnyElement, AnyElement))> = Vec::new();
             if let Some(check) = last_check {
@@ -1024,26 +1140,43 @@ impl AppView {
     }
 
     /// The company rules card: the company and its version, the badge when this computer holds the
-    /// version it signed, and the waiting strip. A click on the top row opens the Company rules.
+    /// version it signed, and, while a new version waits, a blue line under a
+    /// divider. The consent itself is asked in the hero or the notice, not here. A click on the top
+    /// row opens the Company rules.
     fn rules_card(
         &self,
         w: &Words,
         cx: &mut Context<Self>,
-        company: Option<String>,
-        version: Option<i64>,
+        meta: String,
         verified: bool,
         waiting: bool,
     ) -> Div {
-        let meta = company
-            .into_iter()
-            .chain(version.map(|number| (w.status.rules_card_version)(number)))
-            .collect::<Vec<_>>()
-            .join(" · ");
         let top = self.rules_row(w, cx, meta, verified);
         card()
             .gap(px(12.))
+            .when(waiting, |card| card.border_color(rgb(pal().blue)))
             .child(self.in_view("rules-card", top.probe("rules-card").role("button"), cx))
-            .when(waiting, |column| column.child(self.waiting_banner(w, cx)))
+            .when(waiting, |card| {
+                card.child(
+                    div()
+                        .debug_selector(|| "rules-pending".to_owned())
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .pt(px(12.))
+                        .border_t_1()
+                        .border_color(rgb(pal().rule_2))
+                        .child(
+                            div()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(pal().blue_ink))
+                                .child(w.status.rules_new_version),
+                        )
+                        .child(pill(w.status.rules_waiting_pill, Tone::Info).flex_none()),
+                )
+            })
     }
 
     /// One item to fix: its icon and name, the pill, the two columns, the fix hint and the button.
@@ -1052,15 +1185,13 @@ impl AppView {
         status: &Report,
         index: usize,
         item: &IssueView,
+        extra: &ItemExtra,
         hide_note: bool,
         cx: &mut Context<Self>,
     ) -> Div {
         let w = self.lang.words();
-        // The strip at the top of the screen carries the button that reviews a waiting manifest.
-        let waiting = review_pending(status);
         let machine_msi = self.machine_msi;
-        let shown = issue_action_shown(&status.schedule, item.action)
-            .filter(|action| !(waiting && matches!(action, IssueAction::Review)));
+        let shown = issue_action_shown(&status.schedule, item.action);
         let button = shown.map(|action| {
             let check_now = check_button(w, self.running_check);
             let is_check = matches!(action, IssueAction::CheckNow);
@@ -1072,7 +1203,7 @@ impl AppView {
                     IssueAction::TurnOffJob => Operation::Schedule(false),
                     IssueAction::Retry => Operation::Status,
                     IssueAction::CheckNow => Operation::Check,
-                    IssueAction::Review => Operation::Changes,
+                    IssueAction::Review => review_operation(),
                     IssueAction::SetMinLength(min) => Operation::SetMinLength(min),
                 };
                 view.update(cx, |this, cx| this.start(operation, cx))
@@ -1103,8 +1234,20 @@ impl AppView {
                 cx,
             )
         });
+        let changes_button = extra.changes_button.then(|| {
+            self.in_view(
+                format!("issue-changes-{index}"),
+                Button::new(("issue-changes", index))
+                    .label(w.issue.review_changes)
+                    .small()
+                    .debug_selector(move || format!("issue-changes-{index}"))
+                    .on_click(cx.listener(|this, _, _, cx| this.run(review_operation(), cx))),
+                cx,
+            )
+        });
         let waiting = item.rows.as_ref().is_some_and(|rows| rows.fixed);
         let mut card = card()
+            .debug_selector(move || format!("item-card-{index}"))
             .gap(px(10.))
             .child(
                 div()
@@ -1129,6 +1272,16 @@ impl AppView {
                         head.child(div().flex_none().child(pill(w.issue.to_fix, Tone::Warn)))
                     }),
             )
+            .when_some(extra.detail.clone(), |card, text| {
+                let selector = format!("item-detail-{index}:{text}");
+                card.child(
+                    div()
+                        .debug_selector(move || selector.clone())
+                        .text_size(px(12.))
+                        .text_color(rgb(pal().muted))
+                        .child(text),
+                )
+            })
             .when(waiting, |card| {
                 card.child(
                     div()
@@ -1195,7 +1348,13 @@ impl AppView {
                             .child(text),
                     )
                 })
-                .when_some(button, |card, button| card.child(actions().child(button))),
+                .when(button.is_some() || changes_button.is_some(), |card| {
+                    card.child(
+                        actions()
+                            .when_some(button, |row, button| row.child(button))
+                            .when_some(changes_button, |row, button| row.child(button)),
+                    )
+                }),
         };
         card.when_some(item.fix.clone(), |card, fix| {
             card.child(
@@ -1261,7 +1420,6 @@ mod tests {
     };
     use open_pact_client::status::{Issue, Urgency};
     use runner::lang::Lang;
-    #[cfg(feature = "snapshot")]
     use runner::status_text::headline_fixed;
     use runner::status_text::{Device, IssueView, issue_view_local};
     use runner::text::Tone;
@@ -1293,6 +1451,204 @@ mod tests {
             deadline: String::new(),
         });
         assert!(review_pending(&report));
+    }
+
+    #[test]
+    fn the_not_signed_item_is_no_card_to_fix_but_its_review_starts_the_review() {
+        let report = runner::samples::report_card_waiting();
+        let issue = &report.issues[0];
+        assert_eq!(
+            runner::status_text::issue_action(issue),
+            Some(runner::status_text::IssueAction::Review)
+        );
+        assert!(runner::status_text::is_waiting_manifest(issue));
+        // New rules have a consent of their own: no card to fix and no fix in the count.
+        assert!(runner::status_text::listed_issues(&report).is_empty());
+        // The hero and the notice start the review operation.
+        assert!(matches!(super::review_operation(), Operation::Changes));
+    }
+
+    #[test]
+    fn the_gateway_answers_about_the_waiting_rules_are_no_cards_either() {
+        use runner::status_text::listed_issues;
+        let alone = runner::samples::report_pending_rules();
+        assert_eq!(alone.issues.len(), 2);
+        assert!(listed_issues(&alone).is_empty());
+        // Without the not-signed item the same answer stays a listed item, as before.
+        let mut stale = runner::samples::report_pending_rules();
+        stale.issues.remove(0);
+        assert_eq!(listed_issues(&stale).len(), 1);
+    }
+
+    #[test]
+    fn one_job_card_is_hidden_for_the_manifest_that_waits_and_kept_for_another_one() {
+        use runner::status_text::listed_issues;
+        let same = runner::samples::report_card_waiting_job();
+        assert_eq!(same.issues.len(), 2);
+        assert!(listed_issues(&same).is_empty());
+        let older = runner::samples::report_card_waiting_job_older();
+        let listed = listed_issues(&older);
+        assert_eq!(listed.len(), 1);
+        assert!(runner::status_text::job_changed_hash(listed[0]).is_some());
+        // The heading counts the waiting rules and the cards that are listed.
+        let w = Lang::En.words();
+        assert_eq!(
+            runner::status_text::headline_fixed(&older, w, 0).heading,
+            (w.issue.resolve_many)(2)
+        );
+    }
+
+    #[test]
+    fn waiting_rules_alone_give_the_blue_hero_with_no_date_and_no_fix_count() {
+        let w = Lang::En.words();
+        // The gateway answer of the sample names "access ends in 7d" for an unknown manifest: the
+        // client takes no date from the text of an answer, so no date is shown.
+        for report in [
+            runner::samples::report_pending_rules(),
+            runner::samples::report_card_waiting(),
+        ] {
+            let head = headline_fixed(&report, w, 0);
+            assert_eq!(head.tone, Tone::Info);
+            assert_eq!(head.heading, w.issue.pending_title);
+            assert_eq!(head.detail, w.issue.pending_body);
+            assert!(!head.heading.contains("Fix"));
+            assert!(!head.detail.chars().any(|c| c.is_ascii_digit()));
+            assert!(!head.detail.contains("ends"), "{}", head.detail);
+        }
+        // No ring segment is to fix, and Czech has its own words.
+        let (_, to_fix) = ring_shape(0, &[], 0, 0, false);
+        assert_eq!(to_fix, 0);
+        let cs = headline_fixed(
+            &runner::samples::report_pending_rules(),
+            Lang::Cs.words(),
+            0,
+        );
+        assert_eq!(cs.heading, "Odsouhlaste nová pravidla firmy");
+        assert!(!cs.detail.contains("skončí"), "{}", cs.detail);
+        assert!(
+            !cs.detail.chars().any(|c| c.is_ascii_digit()),
+            "{}",
+            cs.detail
+        );
+    }
+
+    #[test]
+    fn waiting_rules_after_a_denial_are_no_calm_blue_consent() {
+        let report = runner::samples::report_pending_denied();
+        assert!(runner::status_text::consent_alone(&report, 0));
+        for lang in [Lang::En, Lang::Cs] {
+            let w = lang.words();
+            let head = headline_fixed(&report, w, 0);
+            assert_eq!(head.tone, Tone::Warn, "denied keeps the warning tone");
+            assert_eq!(head.heading, w.issue.pending_title);
+            // The line is the denial; no sentence says that access will end later.
+            assert!(
+                head.detail.contains("10:53") || head.detail.contains("16"),
+                "{}",
+                head.detail
+            );
+            assert_ne!(head.detail, w.issue.pending_body);
+        }
+        let cs = headline_fixed(&report, Lang::Cs.words(), 0);
+        assert!(!cs.detail.contains("Potom skončí"), "{}", cs.detail);
+        // The consent stays the one thing the heading counts, so the ring shows one segment and
+        // reads "1 thing", the number of the heading.
+        assert_eq!(runner::status_text::item_count(&report, 0), 1);
+        let (total, to_fix) = ring_shape(0, &[], 0, 0, true);
+        assert_eq!((total, to_fix), (1, 1));
+    }
+
+    #[test]
+    fn the_ring_number_is_the_number_of_the_heading() {
+        let w = Lang::En.words();
+        let report = runner::samples::report_pending_and_fix();
+        let count = runner::status_text::item_count(&report, 0);
+        assert_eq!(count, 3);
+        assert_eq!(
+            headline_fixed(&report, w, 0).heading,
+            (w.issue.resolve_many)(3)
+        );
+        assert_eq!((w.issue.ring_things)(3), "things");
+        assert_eq!((Lang::Cs.words().issue.ring_things)(3), "věci");
+        // Without waiting rules the count and the word stay those of the rules.
+        let fix = runner::samples::report_card_fix();
+        assert_eq!(runner::status_text::item_count(&fix, 0), 2);
+    }
+
+    #[test]
+    fn the_signed_version_is_verified_while_the_consent_is_pending() {
+        let card = runner::samples::manifest_card();
+        for report in [
+            runner::samples::report_card_waiting(),
+            runner::samples::report_pending_rules(),
+            runner::samples::report_pending_and_fix(),
+        ] {
+            assert!(review_pending(&report));
+            assert!(super::manifest_verified(Some(&card), &report));
+            assert!(!super::manifest_verified(None, &report));
+        }
+        // Another held manifest is not the signed one.
+        let other = runner::samples::manifest();
+        assert!(!super::manifest_verified(
+            Some(&other),
+            &runner::samples::report_card_waiting()
+        ));
+    }
+
+    #[test]
+    fn waiting_rules_and_one_fix_count_two_things() {
+        let w = Lang::En.words();
+        let mut report = runner::samples::report_pending_and_fix();
+        // Two fixes in the sample; keep one.
+        report.issues.remove(1);
+        assert_eq!(runner::status_text::listed_issues(&report).len(), 1);
+        let head = headline_fixed(&report, w, 0);
+        assert_eq!(head.tone, Tone::Warn);
+        assert_eq!(head.heading, "Resolve 2 things");
+        assert_eq!(
+            headline_fixed(&report, Lang::Cs.words(), 0).heading,
+            "Vyřešte 2 věci"
+        );
+        // The not-signed item and its answer are no fix: the two fixes of the sample make three.
+        let both = runner::samples::report_pending_and_fix();
+        assert_eq!(headline_fixed(&both, w, 0).heading, "Resolve 3 things");
+    }
+
+    #[test]
+    fn a_fingerprint_is_no_title_but_a_short_muted_line() {
+        let report = runner::samples::report_card_waiting_job_older();
+        let issue = &report.issues[1];
+        let hash = runner::status_text::job_changed_hash(issue).expect("the job note");
+        assert!(hash.len() > 64);
+        for lang in [Lang::En, Lang::Cs] {
+            let w = lang.words();
+            let mut view = issue_view_local(w, issue, None, None, &Device::default());
+            assert!(
+                view.title.contains(hash),
+                "the library puts it in the title"
+            );
+            let named = runner::samples::hash("b2f4c9e07a31");
+            let extra = super::item_extra(issue, &mut view.title, Some(&named));
+            assert!(!view.title.contains("sha256"), "{}", view.title);
+            assert!(!view.title.ends_with([':', ' ']), "{}", view.title);
+            assert_eq!(extra.detail.as_deref(), Some("sha256:b2f4c9e07a31"));
+            // The button opens the comparison with the manifest the gateway enforces now: only
+            // for the manifest the card names, and only while the local manifest is readable.
+            assert!(extra.changes_button);
+            let mut other = view.title.clone();
+            let another = runner::samples::hash("c7d1e5a98b02");
+            assert!(!super::item_extra(issue, &mut other, Some(&another)).changes_button);
+            let mut unreadable = view.title.clone();
+            assert!(!super::item_extra(issue, &mut unreadable, None).changes_button);
+        }
+        assert_eq!(
+            runner::status_text::short_hash("sha256:0123456789abcdef"),
+            "sha256:0123456789ab"
+        );
+        assert_eq!(
+            runner::status_text::short_hash("0123456789abcdef"),
+            "0123456789ab"
+        );
     }
 
     #[test]
@@ -1407,6 +1763,21 @@ mod tests {
         assert_eq!(centre_of(Tone::Idle, 0), Centre::Empty);
         // No rule fails, so the ring is not red or amber by count, and still no check mark.
         assert_eq!(ring_colors(false, 0, 0, false, false), vec![pal().warn]);
+    }
+
+    #[test]
+    fn the_ring_says_rules_only_when_every_counted_item_is_a_rule() {
+        let rules = [rule("firewall"), rule("disk_encryption")];
+        assert!(super::only_rules_counted(&rules, 0));
+        let mixed = [rule("firewall"), view("The signed VPN probe failed.")];
+        assert!(!super::only_rules_counted(&mixed, 0));
+        assert!(!super::only_rules_counted(&rules, 1));
+    }
+
+    #[test]
+    fn a_denied_consent_alone_keeps_the_consent_as_the_main_button() {
+        let report = runner::samples::report_pending_denied();
+        assert!(runner::status_text::consent_alone(&report, 0));
     }
 
     #[test]

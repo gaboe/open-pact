@@ -88,6 +88,10 @@ pub struct ScheduleEvidence {
     pub system_job: bool,
     /// The owner chose a SYSTEM job in the wizard and it is not installed yet.
     pub system_job_pending: bool,
+    /// Sending is off and the saved choice is a SYSTEM job: turning it on again is the elevated
+    /// SYSTEM step, never the plain `schedule on`. Not part of the JSON document.
+    #[serde(skip)]
+    pub system_job_off: bool,
     /// When the SYSTEM job last checked, read from its state folder. Only the account that the job
     /// runs for and the administrators can read it. The app shows it as the result of the job.
     pub system_job_last_check: Option<String>,
@@ -317,6 +321,9 @@ async fn collect_with_pending(
                 && config.auto_send
                 && config.run_as == crate::device_config::RunAs::System,
             system_job_pending: !config_damaged && config.system_job_pending,
+            system_job_off: !config_damaged
+                && !config.auto_send
+                && config.run_as == crate::device_config::RunAs::System,
             system_job_last_check: None,
             system_job_results: Default::default(),
             pending_job_status: None,
@@ -433,16 +440,7 @@ async fn collect_with_pending(
     });
     if let Some(manifest) = &manifest {
         report.schedule.policy_defined = manifest.body().schedule.is_some();
-        report.schedule.policy = manifest
-            .body()
-            .schedule
-            .as_ref()
-            .map(|schedule| {
-                let line = schedule.to_string();
-                line.strip_prefix("Automatic claims: ")
-                    .unwrap_or(&line)
-                    .to_string()
-            })
+        report.schedule.policy = crate::schedule_policy(manifest.body())
             .unwrap_or_else(|| "none; the signed manifest defines no automatic sending".into());
         if manifest
             .body()
@@ -471,6 +469,34 @@ async fn collect_with_pending(
                 &command,
                 "schedule off",
                 "No automatic claim can run under this manifest.",
+            );
+        } else if !config.auto_send
+            && !config_damaged
+            && manifest.body().schedule.is_some()
+            && !config.system_job_pending
+            && !config.join_is_unfinished()
+            // A recorded job with sending off is a leftover: its own issue says how to remove it.
+            && !home.file(crate::schedule::APPLIED).exists()
+        {
+            // The company's rules set the schedule and signing them agrees to it, so a schedule that
+            // is off is a state to fix; the next accept turns it on as well.
+            // A SYSTEM job turns on only through its elevated step: the item has no button, so the
+            // app never runs the plain `schedule on` as the user.
+            let (fix, action) = if config.run_as == crate::device_config::RunAs::System {
+                (
+                    "From an elevated prompt, install the job for the signed schedule.",
+                    "schedule on --system",
+                )
+            } else {
+                ("Turn automatic sending on.", "schedule on")
+            };
+            report.issue(
+                Urgency::Action,
+                "Automatic sending is off, but the signed manifest has a schedule.",
+                fix,
+                &command,
+                action,
+                "No automatic claim runs until sending is on.",
             );
         }
     }
@@ -890,7 +916,7 @@ pub(crate) fn outcome_of(record: &locallog::Record) -> Result<Outcome> {
 }
 
 /// The gateway prints the time left as "23h", "30m", "3d" or "2d 5h" and rounds it down.
-fn access_span(message: &str) -> Option<(&str, time::Duration)> {
+pub(crate) fn access_span(message: &str) -> Option<(&str, time::Duration)> {
     const MARK: &str = "access ends in ";
     let span = &message[message.rfind(MARK)? + MARK.len()..];
     let mut total = time::Duration::ZERO;
@@ -1439,6 +1465,9 @@ impl Report {
     }
 }
 
+/// The fix for a client older than the manifest's `min_client`.
+pub const OUTDATED_CLIENT_HINT: &str = "Update open-pact-client to the required version or newer.";
+
 /// The fix text of one gateway finding. It follows the rule version of the control, so a
 /// `screen_lock@1` item never gets the text of `screen_lock@2`.
 fn finding_hint(
@@ -1446,6 +1475,9 @@ fn finding_hint(
     evidence: &ClaimEvidence,
     message: &str,
 ) -> std::borrow::Cow<'static, str> {
+    if message.starts_with("client_version = ") {
+        return std::borrow::Cow::Borrowed(OUTDATED_CLIENT_HINT);
+    }
     manifest
         .filter(|manifest| Some(manifest.hash()) == evidence.manifest.as_ref())
         .and_then(|manifest| {

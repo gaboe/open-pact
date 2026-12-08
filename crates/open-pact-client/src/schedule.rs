@@ -197,6 +197,10 @@ struct State {
     /// The client version that last ran this job, so the job log names each version once.
     #[serde(default)]
     client_version: Option<String>,
+    /// When the job last told the user that the company requires a newer client, so it tells once
+    /// in 24 hours. Cleared by a claim that the gateway answers without the client-version reason.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    version_notice: Option<crate::notify::Told>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -2591,7 +2595,20 @@ pub(crate) async fn tick(
     if let Some(trigger) = due {
         save(state_home, STATE, &state)?;
         let outcome = prepared
-            .send(home, || may_send(schedule, executable))
+            .send(
+                home,
+                || may_send(schedule, executable),
+                |warnings, reasons| {
+                    notify_outdated_client(
+                        home,
+                        state_home,
+                        &mut state,
+                        warnings,
+                        reasons,
+                        crate::notify::deliver,
+                    );
+                },
+            )
             .await?;
         // The first send of a join that was approved is spent when a claim is accepted, whichever
         // command sent it. The claim lock of this run is held.
@@ -2617,6 +2634,37 @@ pub(crate) async fn tick(
     }
     save(state_home, STATE, &state)?;
     Ok(())
+}
+
+/// Tells the user that the company requires a newer client, when the answer to the claim that was
+/// just received says so (see `notify`). A notice that was shown is saved at once: the run may still
+/// fail after it, and the next claim must not tell again within the quiet time.
+fn notify_outdated_client(
+    home: &Home,
+    state_home: &Home,
+    state: &mut State,
+    warnings: &[String],
+    reasons: &[String],
+    show: impl FnOnce(&str) -> crate::notify::Delivery,
+) {
+    let finding = crate::notify::find(warnings, reasons);
+    let now = time::OffsetDateTime::now_utc().unix_timestamp();
+    let shown = crate::notify::after_claim(
+        &mut state.version_notice,
+        finding.as_ref(),
+        now,
+        crate::notify::language(),
+        show,
+    );
+    if let Some(text) = shown {
+        job_log(home, &format!("Told the user: {text}"));
+        if let Err(error) = save(state_home, STATE, state) {
+            job_log(
+                home,
+                &format!("warning: could not save the notice time: {error:#}"),
+            );
+        }
+    }
 }
 
 /// The controls that fail now and whose grace has ended on this device, so the gateway would deny
@@ -6379,6 +6427,46 @@ esac
             ..State::default()
         };
         lapsed_controls(&manifest, &compliance, &results, &state, T)
+    }
+
+    /// The answer of the claim in hand tells the user, and the time of the notice is saved at once.
+    /// Without the finding, or with a notice told lately, nothing is shown.
+    #[test]
+    fn the_notice_runs_on_the_answer_in_hand_and_saves_its_time() {
+        use crate::notify::Delivery;
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home(dir.path().to_path_buf());
+        let state_dir = tempfile::tempdir().unwrap();
+        let state_home = Home(state_dir.path().to_path_buf());
+        let mut state = State::default();
+        let warning = "client_version = 0.10.2, 0.11.0 or newer required, access ends in 2d 5h";
+        let mut shown = Vec::new();
+        let mut run = |state: &mut State, warnings: &[String], reasons: &[String]| {
+            notify_outdated_client(&home, &state_home, state, warnings, reasons, |text| {
+                shown.push(text.to_owned());
+                Delivery::Shown
+            });
+        };
+        run(
+            &mut state,
+            &["firewall = off, access ends in 1d".to_owned()],
+            &[],
+        );
+        assert!(state.version_notice.is_none());
+        run(&mut state, &[warning.to_owned()], &[]);
+        assert!(state.version_notice.is_some());
+        let saved: State = state_home.read_json(STATE).unwrap().unwrap();
+        assert_eq!(saved.version_notice, state.version_notice);
+        // Told lately: quiet.
+        run(&mut state, &[warning.to_owned()], &[]);
+        assert_eq!(shown.len(), 1);
+        assert!(shown[0].contains("2 days 5 hours") || shown[0].contains("2 dny 5 hodin"));
+        assert!(
+            std::fs::read_to_string(home.file(JOB_LOG))
+                .unwrap()
+                .contains("Told the user")
+        );
+        assert!(!home.file("claims.jsonl").exists());
     }
 
     /// A removal that fails at grace expiry still asks for the claim, once per run of failures.

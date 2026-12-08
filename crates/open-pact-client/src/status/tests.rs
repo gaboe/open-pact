@@ -1233,6 +1233,35 @@ async fn a_system_job_whose_state_shows_a_recent_check_is_a_job_that_works() {
 }
 
 #[tokio::test]
+async fn sending_that_is_off_with_a_saved_system_choice_is_told_apart_from_a_user_device() {
+    let fixture = Fixture::new("auto_off").await;
+    let mut config = DeviceConfig::load(&fixture.home).unwrap();
+    assert!(!config.auto_send);
+    let before = fixture.report(false).await;
+    assert!(!before.schedule.system_job_off, "a user device");
+    config.run_as = crate::device_config::RunAs::System;
+    config.save(&fixture.home).unwrap();
+    let report = fixture.report(false).await;
+    assert!(report.schedule.system_job_off);
+    assert!(!report.schedule.system_job, "no SYSTEM job is on");
+    // The item about the off sending has no plain `schedule on` for the app to run as the user.
+    let item = report
+        .issues
+        .iter()
+        .find(|issue| {
+            issue.message == "Automatic sending is off, but the signed manifest has a schedule."
+        })
+        .expect("the signed schedule is listed as off");
+    assert!(
+        item.command
+            .as_deref()
+            .is_some_and(|command| command.ends_with("schedule on --system")),
+        "{:?}",
+        item.command
+    );
+}
+
+#[tokio::test]
 async fn an_outdated_system_job_tells_the_owner_to_update_it_from_an_elevated_prompt() {
     let fixture = Fixture::new("auto_on").await;
     let mut config = DeviceConfig::load(&fixture.home).unwrap();
@@ -1826,5 +1855,48 @@ fn the_status_hint_of_a_macos_screen_lock_follows_the_rule_version() {
     assert!(
         v2.contains("Turn display off") && v2.contains("add up"),
         "{v2}"
+    );
+}
+
+#[test]
+fn an_outdated_client_warning_gets_the_update_hint_and_its_countdown() {
+    let reason = open_pact_core::Reason::ClientOutdated {
+        version: "0.10.2".parse().unwrap(),
+        min: "0.11.0".parse().unwrap(),
+        by: open_pact_core::timestamp::parse_rfc3339("2026-11-23T10:00:00Z").unwrap(),
+        left: Some(time::Duration::days(5) + time::Duration::hours(3)),
+    };
+    let message = reason.to_string();
+    assert_eq!(
+        message,
+        "client_version = 0.10.2, 0.11.0 or newer required, access ends in 5d 3h"
+    );
+    assert_eq!(
+        access_span(&message),
+        Some(("5d 3h", time::Duration::hours(123)))
+    );
+    let evidence = ClaimEvidence {
+        sent_at: None,
+        response_at: "2026-11-18T07:00:00Z".into(),
+        response: "allowed".into(),
+        warnings: vec![message.clone()],
+        reasons: Vec::new(),
+        manifest: None,
+        os: Some(Os::Macos),
+        results: std::collections::BTreeMap::new(),
+    };
+    assert_eq!(
+        finding_hint(None, &evidence, &message),
+        OUTDATED_CLIENT_HINT
+    );
+    let deadline = warning_deadline(
+        &message,
+        "2026-11-18T07:00:00Z",
+        "2026-11-18T07:00:01Z",
+        open_pact_core::timestamp::parse_rfc3339("2026-11-18T07:00:02Z").unwrap(),
+    );
+    assert!(
+        deadline.starts_with("about 2026-11-23T10:00:00Z"),
+        "{deadline}"
     );
 }

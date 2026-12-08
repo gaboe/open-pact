@@ -176,9 +176,7 @@ pub const WORDS: Words = Words {
         failed: |version: &str, error: &str| {
             format!("Aktualizace na verzi {version} se nezdařila: {error}")
         },
-        done: |version: &str| {
-            format!("open-pact {version} je nainstalován. Ukončete aplikaci a znovu ji otevřete.")
-        },
+        done: |version: &str| format!("open-pact {version} je nainstalován."),
         restart_windows: |version: &str| {
             format!(
                 "open-pact {version} je nainstalován. Restartujte Windows, aby se aktualizace dokončila."
@@ -196,6 +194,7 @@ pub const WORDS: Words = Words {
         },
         update_button: "Aktualizovat",
         retry_button: "Zkusit znovu",
+        restart_button: "Restartovat open-pact",
         check_newer: |version: &str| format!("open-pact {version} je k dispozici."),
         check_newer_detail: |current: &str| format!("Máte verzi {current}."),
         check_later_button: "Později",
@@ -343,7 +342,7 @@ pub const WORDS: Words = Words {
     setup: SetupWords {
         plan_heading: "Po stisknutí Souhlasit a zaregistrovat aplikace provede tyto kroky:",
         schedule_note: |policy: &str| {
-            format!("{policy} Automatické kontroly můžete později vypnout na hlavní obrazovce.")
+            format!("{policy} Váš souhlas zahrnuje tyto automatické kontroly.")
         },
         no_schedule: "Firma nezapnula automatické kontroly. Výsledek odešlete tlačítkem Zkontrolovat teď.",
         approve_title: "Dokončete nastavení tohoto počítače",
@@ -376,6 +375,18 @@ pub const WORDS: Words = Words {
             ))
             .ok()
         },
+        date: |time| {
+            time.format(format_description!(
+                "[day padding:none]. [month padding:none]. [year]"
+            ))
+            .ok()
+        },
+        short_date: |time| {
+            time.format(format_description!(
+                "[day padding:none]. [month padding:none]."
+            ))
+            .ok()
+        },
     },
     status: StatusWords {
         check_now: "Zkontrolovat teď",
@@ -402,7 +413,17 @@ pub const WORDS: Words = Words {
             )
         },
         hide_other_systems: "Skrýt pravidla pro jiné systémy",
-        send_results_automatically: "Automatické kontroly",
+        schedule_details: |policy: &str, on: Option<bool>| {
+            format!(
+                "Automatické kontroly: {}. Plán podle pravidel firmy: {}.",
+                match on {
+                    Some(true) => "zapnuté",
+                    Some(false) => "vypnuté",
+                    None => "neznámé",
+                },
+                policy.trim_end_matches('.')
+            )
+        },
         last_result: "Poslední výsledek",
         last_scheduled_result: "Poslední automatický výsledek",
         none_saved_yet: "Zatím žádný",
@@ -467,7 +488,7 @@ pub const WORDS: Words = Words {
         removed_item: "odebráno",
         widened_note: "Nová pravidla mění, kdy aplikace kontroluje nebo odesílá výsledky. Když jsou automatické kontroly zapnuté, po vašem souhlasu se řídí novými pravidly.",
         sending_not_on: "Manifest je podepsaný, ale automatické kontroly se nezapnuly.",
-        widened_on_note: "Souhlasem se automatické kontroly zapnou s ukázaným plánem. Přepínač na hlavní obrazovce je znovu vypne.",
+        widened_on_note: "Souhlasem se automatické kontroly zapnou s ukázaným plánem.",
         later: "Později",
         review_and_sign: "Zkontrolovat a souhlasit",
         company_rules: "Pravidla firmy",
@@ -503,6 +524,11 @@ pub const WORDS: Words = Words {
         rules_agreed_unknown: "Odsouhlasená verze není známa",
         rules_verified: "Ověřeno",
         rules_card_version: |number: i64| format!("verze {number}"),
+        rules_valid_from: |date: &str| format!("platí verze z {date}"),
+        rules_new_version: "Nová verze",
+        rules_waiting_pill: "Čeká na souhlas",
+        pending_notice_title: "Odsouhlaste nová pravidla firmy.",
+        pending_notice_body: "Přečtěte si, co se mění.",
         rules_checks_heading: "Co firma kontroluje",
         rules_col_rule: "Pravidlo",
         rules_col_requires: "Firma vyžaduje",
@@ -525,7 +551,7 @@ pub const WORDS: Words = Words {
         rules_sent_keep: "Jak dlouho",
         rules_kept_for: |time: &str| format!("firma výsledky uchovává {time}"),
         rules_schedule: |policy: &str| {
-            format!("{policy} Přepínač na hlavní obrazovce automatické kontroly zapíná a vypíná.")
+            format!("{policy} Souhlas s pravidly zahrnuje tyto automatické kontroly.")
         },
         rules_history_heading: "Historie verzí",
         rules_version_name: |number: i64| format!("Verze {number}"),
@@ -552,6 +578,7 @@ pub const WORDS: Words = Words {
         fix_one: "Opravte 1 věc",
         fix_many: |count: i64| format!("Opravte {count} {}", plural(count, "věc", "věci", "věcí")),
         ring_rules: |count: i64| plural(count, "pravidlo", "pravidla", "pravidel"),
+        ring_things: |count: i64| plural(count, "věc", "věci", "věcí"),
         fix_below: "Opravte položky níže a potom stiskněte Zkontrolovat teď.",
         fix_below_one: "Opravte položku níže a potom stiskněte Zkontrolovat teď.",
         fix_below_unfixed: "Opravte položky bez označení Opraveno a pak stiskněte Zkontrolovat teď.",
@@ -637,6 +664,11 @@ pub const WORDS: Words = Words {
         checked_at: |when: &str| format!("zkontrolováno {when}"),
         read_now_note: "přečteno teď",
         fixes_wait: "Opravy čekají na kontrolu firmy",
+        pending_title: "Odsouhlaste nová pravidla firmy",
+        pending_body: "Firma je vyžaduje.",
+        resolve_many: |count: i64| {
+            format!("Vyřešte {count} {}", plural(count, "věc", "věci", "věcí"))
+        },
         could_not_be_read: |name: &str| format!("Aplikace nemohla zkontrolovat: {name}"),
         finding: |name: &str, value: &str, required: &str| {
             format!("{name}: {value}, musí být {required}")
@@ -735,6 +767,9 @@ pub const WORDS: Words = Words {
         in_minutes: |minutes: i64| format!("za {minutes} min"),
         app_version: "Verze aplikace",
         app_version_detail: "Firma nemůže přečíst verzi aplikace. Aktualizujte open-pact nebo informujte IT.",
+        version_too_old: |version: &str, minimum: &str| {
+            format!("Verze aplikace {version}; vyžadována je verze {minimum} nebo novější")
+        },
         not_reported_on: |os: &str| format!("Nezkontrolováno, ale na {os} povinné"),
         new_rule_waits: "Nové pravidlo firmy. Projděte si ho a odsouhlaste ho.",
         unreadable_value: "Nepodařilo se zkontrolovat",
@@ -1159,6 +1194,18 @@ const LIBRARY: &[(&str, &str)] = &[
         "Automatické kontroly jsou zapnuté, ale pravidla firmy neurčují, kdy je spouštět.",
     ),
     (
+        "Automatic sending is off, but the signed manifest has a schedule.",
+        "Automatické kontroly jsou vypnuté, ale pravidla firmy pro ně určují plán.",
+    ),
+    (
+        "Turn automatic sending on.",
+        "Zapněte automatické kontroly.",
+    ),
+    (
+        "No automatic claim runs until sending is on.",
+        "Dokud automatické kontroly nezapnete, žádná neběží.",
+    ),
+    (
         "The OS job could not be inspected.",
         "Aplikace nemohla zkontrolovat úlohu na pozadí.",
     ),
@@ -1328,6 +1375,10 @@ const LIBRARY: &[(&str, &str)] = &[
     (
         "Fix the reported item. Tell IT if the cause is unclear.",
         "Opravte tuto položku. Pokud nevíte jak, informujte IT.",
+    ),
+    (
+        "Update open-pact-client to the required version or newer.",
+        "Aktualizujte open-pact na nejnovější verzi.",
     ),
     // Their deadlines.
     ("Review now.", "Udělejte to hned."),

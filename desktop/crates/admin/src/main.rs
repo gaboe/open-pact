@@ -1356,12 +1356,14 @@ impl Render for AppView {
             }))
             .flex()
             .flex_col()
-            .bg(rgb(pal().page))
+            .pt(px(runner::desktop::TOP_INSET))
+            .bg(rgb(pal().side))
             .text_color(rgb(pal().ink))
             .text_size(px(15.))
             .children(update_banner(
                 &words::ADMIN,
                 &self.update,
+                self.busy,
                 cx.listener(|this, _, _, cx| {
                     // The update does not start beside a step that loads or saves (verify10 A-P3-1).
                     if this.busy {
@@ -1372,6 +1374,7 @@ impl Render for AppView {
                         &mut view.update
                     });
                 }),
+                None,
             ))
             .child(
                 div().flex().flex_1().min_h_0().child(
@@ -1415,6 +1418,8 @@ impl Render for AppView {
                 div()
                     .absolute()
                     .inset_0()
+                    // The overlay starts below the top strip, so the strip keeps its colour and its drag.
+                    .top(px(runner::desktop::TOP_INSET))
                     // Nothing under the overlay may get a mouse event while a dialog is open.
                     .occlude()
                     .bg(rgba(pal().scrim))

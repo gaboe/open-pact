@@ -25,9 +25,8 @@ pub fn fixed_count(w: &Words, status: &Report, now: Option<&str>, device: &Devic
         .last_claim
         .as_ref()
         .and_then(|claim| claim.sent_at.as_deref());
-    status
-        .issues
-        .iter()
+    listed_issues(status)
+        .into_iter()
         .filter(|issue| {
             issue_view_local(w, issue, sent_at, now, device)
                 .rows
@@ -49,11 +48,33 @@ pub fn headline_fixed(status: &Report, w: &Words, fixed: usize) -> Headline {
         }
     });
     // The heading counts every row the screen lists under it. A failed VPN probe alone gets its own heading.
-    let off_vpn = status.issues.iter().any(is_vpn_probe);
-    let count = status.issues.len().saturating_sub(fixed);
+    let listed = listed_issues(status);
+    let off_vpn = listed.iter().copied().any(is_vpn_probe);
+    // New company rules wait for the owner. They are no item to fix: they have a consent of their own.
+    let pending = status.issues.iter().any(is_waiting_manifest);
+    let count = item_count(status, fixed);
     let waiting = fixed > 0 && count == 0;
-    let fixes = status
-        .issues
+    if consent_alone(status, fixed) {
+        // A denial means access already ended: the consent is the way back, not a calm notice.
+        let denied = status
+            .last_claim
+            .as_ref()
+            .is_some_and(|claim| claim.response == "denied");
+        return if denied {
+            Headline {
+                tone: Tone::Warn,
+                heading: words.pending_title.into(),
+                detail: last.unwrap_or_else(|| words.pending_body.into()),
+            }
+        } else {
+            Headline {
+                tone: Tone::Info,
+                heading: words.pending_title.into(),
+                detail: words.pending_body.into(),
+            }
+        };
+    }
+    let fixes = listed
         .iter()
         .filter(|issue| !is_vpn_probe(issue))
         .count()
@@ -67,6 +88,7 @@ pub fn headline_fixed(status: &Report, w: &Words, fixed: usize) -> Headline {
         Verdict::ActionNeeded => Headline {
             tone: Tone::Warn,
             heading: match (count, off_vpn) {
+                (n, _) if pending => (words.resolve_many)(i64::try_from(n).unwrap_or(i64::MAX)),
                 (0, _) if waiting => words.fixes_wait.into(),
                 (0, _) => words.action_needed.into(),
                 (1, true) => words.not_on_vpn.into(),
@@ -165,6 +187,77 @@ pub fn is_local_manifest_unavailable(issue: &Issue) -> bool {
     issue
         .message
         .starts_with("The signed local manifest is unavailable")
+}
+
+/// The status names a manifest the gateway enforces and this device has not signed. An unreadable
+/// local manifest has the same fix command but says nothing about a new version.
+pub fn is_waiting_manifest(issue: &Issue) -> bool {
+    issue_action(issue) == Some(IssueAction::Review) && !is_local_manifest_unavailable(issue)
+}
+
+/// The start of the item that the saved note of the automatic check makes, with the fingerprint of
+/// the manifest it found after it.
+pub const JOB_CHANGED_PREFIX: &str = "The job last reported a changed manifest: ";
+
+/// The fingerprint that the automatic check found in a changed manifest, when the item is that one.
+pub fn job_changed_hash(issue: &Issue) -> Option<&str> {
+    issue.message.strip_prefix(JOB_CHANGED_PREFIX)
+}
+
+/// The rest of a gateway answer that refuses or warns because a new manifest waits for the owner.
+const NEW_RULES_WAIT: &str = " is required by a new manifest that waits for your acceptance";
+
+/// The gateway answer "<id> is required by a new manifest that waits for your acceptance ...".
+pub fn is_new_rules_answer(issue: &Issue) -> bool {
+    split_answer(&issue.message).is_some_and(|answer| answer.body.contains(NEW_RULES_WAIT))
+}
+
+/// The number the heading names: the listed items that are not fixed, and one more for the waiting
+/// rules.
+pub fn item_count(status: &Report, fixed: usize) -> usize {
+    let others = listed_issues(status).len().saturating_sub(fixed);
+    others + usize::from(status.issues.iter().any(is_waiting_manifest))
+}
+
+/// The waiting rules are the only open thing: no item to fix is left beside them.
+pub fn consent_alone(status: &Report, fixed: usize) -> bool {
+    status.issues.iter().any(is_waiting_manifest)
+        && listed_issues(status).len().saturating_sub(fixed) == 0
+        && status.verdict == Verdict::ActionNeeded
+}
+
+/// The items the screen lists as something to fix. New rules that wait for the owner are not one:
+/// the screen asks for the consent apart, so neither the not-signed item nor the gateway answers
+/// about it are listed. The item of the automatic check that names the manifest which waits says the
+/// same, so it is left out too; a check that saw another manifest keeps its own item. The heading
+/// counts these items, and so do the cards.
+pub fn listed_issues(status: &Report) -> Vec<&Issue> {
+    let pending = status.issues.iter().any(is_waiting_manifest);
+    let waiting = pending
+        .then(|| status.manifest.as_ref().and_then(|m| m.enforced.as_ref()))
+        .flatten();
+    status
+        .issues
+        .iter()
+        .filter(|issue| {
+            !is_waiting_manifest(issue)
+                && !(pending && is_new_rules_answer(issue))
+                && !job_changed_hash(issue)
+                    .zip(waiting)
+                    .is_some_and(|(found, waiting)| found == waiting.as_str())
+        })
+        .collect()
+}
+
+/// The first 12 hex characters of a manifest fingerprint after its `sha256:` mark.
+pub fn short_hash(hash: &str) -> String {
+    let (mark, hex) = hash.split_once(':').unwrap_or(("", hash));
+    let short: String = hex.chars().take(12).collect();
+    if mark.is_empty() {
+        short
+    } else {
+        format!("{mark}:{short}")
+    }
 }
 
 pub fn issue_action(issue: &Issue) -> Option<IssueAction> {
@@ -809,6 +902,11 @@ fn finding_name(w: &Words, id: &str) -> String {
 
 fn finding_title(w: &Words, finding: &Finding) -> String {
     let words = &w.issue;
+    if finding.id == "client_version"
+        && let Some(minimum) = finding.required.strip_suffix(" or newer")
+    {
+        return (w.check.version_too_old)(finding.value, minimum);
+    }
     let name = finding_name(w, finding.id);
     if finding.value == "unknown" {
         return (words.could_not_be_read)(&name);
@@ -1252,16 +1350,18 @@ fn output_item(w: &Words, id: &str, item: &str) -> String {
 
 /// The notes under a list of changed rules. A wider schedule changes when the app checks or sends.
 /// A changed schedule takes effect when the owner agrees: automatic checks that are on follow the new
-/// manifest, and an owner who turned them off keeps that. Agreeing turns them on when the new manifest
-/// has a schedule, they are off, and the owner did not choose off: the client library decides that
-/// (`sending_turns_on`).
-pub fn widened_notes(w: &Words, widened: bool, turns_on: bool) -> Vec<&'static str> {
+/// manifest. Agreeing turns them on when the new manifest has a schedule and they are off, also after
+/// a `schedule off`: the client library decides that (`signing_turns_sending_on`).
+/// `turns_on` is the schedule in words when agreeing turns automatic checks on, none otherwise: the
+/// screen shows that schedule whether or not it changed, because the consent is to it.
+pub fn widened_notes(w: &Words, widened: bool, turns_on: Option<&str>) -> Vec<String> {
     let mut notes = Vec::new();
     if widened {
-        notes.push(w.status.widened_note);
+        notes.push(w.status.widened_note.to_owned());
     }
-    if turns_on {
-        notes.push(w.status.widened_on_note);
+    if let Some(policy) = turns_on {
+        notes.push(w.status.widened_on_note.to_owned());
+        notes.push(crate::words::policy_text(w, policy));
     }
     notes
 }
@@ -1503,7 +1603,8 @@ pub fn user_task_switch(schedule: &ScheduleEvidence, machine: Machine) -> bool {
 /// the SYSTEM route too: its button replaces the task.
 pub fn job_install_with(schedule: &ScheduleEvidence, machine: Machine) -> JobInstall {
     let pending = schedule.system_job_pending;
-    if !schedule.system_job && !pending {
+    // Sending that is off with a saved SYSTEM choice turns on through the SYSTEM step as well.
+    if !schedule.system_job && !pending && !schedule.system_job_off {
         return if user_task_switch(schedule, machine) {
             JobInstall::System
         } else {
@@ -1856,6 +1957,19 @@ mod tests {
         assert_eq!(job_install(&schedule), Blocked);
         assert!(!install_button_shown(&schedule, ""));
         assert!(enable_blocked(&schedule));
+    }
+
+    #[test]
+    fn sending_that_is_off_with_a_saved_system_choice_turns_on_through_the_system_step() {
+        use JobInstall::*;
+        use MachineState::*;
+        let mut schedule = system_schedule(false, Some(Current), None);
+        schedule.system_job = false;
+        schedule.system_job_off = true;
+        assert_eq!(job_install(&schedule), System);
+        // Without the saved choice the same device would turn on a plain user job.
+        schedule.system_job_off = false;
+        assert_eq!(job_install(&schedule), User);
     }
 
     #[test]
@@ -4593,20 +4707,22 @@ mod tests {
         .expect("a fictional schedule");
         assert!(open_pact_core::schedule_widened(Some(&flat), Some(&places)));
         for words in [&EN, &CS] {
-            let on = widened_notes(words, true, true);
-            let kept = widened_notes(words, true, false);
+            let policy = "every 55 minutes";
+            let shown = crate::words::policy_text(words, policy);
+            let on = widened_notes(words, true, Some(policy));
+            let kept = widened_notes(words, true, None);
             // The first note holds for any reason: it names no place and no rate.
             assert_eq!(on[0], words.status.widened_note);
             assert!(!on[0].contains("VPN"));
-            assert_eq!(on.len(), 2);
+            assert_eq!(on.len(), 3);
             assert_eq!(kept, [words.status.widened_note]);
             // The note of the turn-on does not need a wider schedule: a manifest that keeps its
-            // schedule still turns sending on when it is off and the owner did not choose off.
+            // schedule still turns sending on when it is off, and the screen shows the schedule.
             assert_eq!(
-                widened_notes(words, false, true),
-                [words.status.widened_on_note]
+                widened_notes(words, false, Some(policy)),
+                [words.status.widened_on_note.to_owned(), shown]
             );
-            assert!(widened_notes(words, false, false).is_empty());
+            assert!(widened_notes(words, false, None).is_empty());
         }
         assert_eq!(
             EN.status.widened_note,
@@ -4614,7 +4730,7 @@ mod tests {
         );
         assert_eq!(
             EN.status.widened_on_note,
-            "Agreeing turns automatic checks on with the schedule shown. The switch on the main screen turns them off again."
+            "Agreeing turns automatic checks on with the schedule shown."
         );
         assert!(CS.status.widened_on_note.contains("zapnou"));
         assert!(CS.status.widened_note.contains("po vašem souhlasu"));

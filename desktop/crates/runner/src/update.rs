@@ -426,19 +426,44 @@ pub fn scoop_global_here() -> bool {
 /// and the folder of the exe on Windows.
 fn install_folder(platform: Platform, exe: &str) -> Option<&str> {
     match platform {
-        Platform::Mac => {
-            let mut path = exe;
-            loop {
-                let folder = parent(path)?;
-                if last_segment(folder).ends_with(".app") {
-                    return parent(folder);
-                }
-                path = folder;
-            }
-        }
+        Platform::Mac => parent(app_bundle(exe)?),
         Platform::Windows => parent(exe),
         Platform::Other => None,
     }
+}
+
+/// The `.app` bundle that holds the macOS executable `exe`.
+fn app_bundle(exe: &str) -> Option<&str> {
+    let mut path = exe;
+    loop {
+        let folder = parent(path)?;
+        if last_segment(folder).ends_with(".app") {
+            return Some(folder);
+        }
+        path = folder;
+    }
+}
+
+/// The script of the macOS relaunch. `$1` is the process id of the app that quits, `$2` the bundle.
+const MAC_RELAUNCH: &str =
+    r#"while kill -0 "$1" 2>/dev/null; do sleep 0.2; done; /usr/bin/open -n "$2""#;
+
+/// The detached command that starts the same install again once the app with process id `pid` has
+/// ended. macOS opens the bundle after the process is gone. Windows starts the exe with
+/// `--after-pid`, which waits for that process before it claims the window. `None` when the exe is
+/// in no bundle (macOS), or the system has no desktop app (Linux).
+pub fn relaunch_invocation(platform: Platform, exe: &str, pid: u32) -> Option<Invocation> {
+    let pid = pid.to_string();
+    let mut call = match platform {
+        Platform::Mac => Invocation::new(
+            "/bin/sh",
+            &["-c", MAC_RELAUNCH, "open-pact", &pid, app_bundle(exe)?],
+        ),
+        Platform::Windows => Invocation::new(exe, &[crate::single_window::AFTER_PID, &pid]),
+        Platform::Other => return None,
+    };
+    call.detached = true;
+    Some(call)
 }
 
 fn parent(path: &str) -> Option<&str> {
@@ -847,8 +872,15 @@ impl UpdateState {
         match self {
             Self::Available(_) => Some(w.update.update_button),
             Self::Failed(version, _) if newer(version, CURRENT) => Some(w.update.retry_button),
+            Self::Done(_) => Some(w.update.restart_button),
             _ => None,
         }
+    }
+
+    /// The button of the banner restarts the app into the installed version. Only `Done` offers it:
+    /// a restart of Windows needs no restart of the app, and a failure has none to offer.
+    pub fn restartable(&self) -> bool {
+        matches!(self, Self::Done(_))
     }
 
     /// An update runs, or its script still runs after the app stopped waiting for it.
@@ -2445,6 +2477,74 @@ mod tests {
         assert_eq!(manifest_version(r#"{"version":"nightly"}"#), None);
         assert_eq!(manifest_version(r#"{"url":"x"}"#), None);
         assert_eq!(manifest_version("not json"), None);
+    }
+
+    /// Only an installed update that waits for a reopen offers the restart of the app.
+    #[test]
+    fn only_the_installed_state_offers_the_restart_of_the_app() {
+        for words in [&EN, &CS] {
+            let done = UpdateState::Done("0.10.3".into());
+            assert!(done.restartable());
+            assert_eq!(done.button(words), Some(words.update.restart_button));
+            assert!(!(words.update.done)("0.10.3").contains("Quit"));
+            for other in [
+                UpdateState::None,
+                UpdateState::Available("0.10.3".into()),
+                UpdateState::Running("0.10.3".into()),
+                UpdateState::StillRunning("0.10.3".into(), Attempt::NONE),
+                UpdateState::Failed("0.10.3".into(), "No".into()),
+                UpdateState::RestartWindows("0.10.3".into()),
+                UpdateState::Elevated("0.10.3".into()),
+                UpdateState::ScoopGlobal("0.10.3".into()),
+            ] {
+                assert!(!other.restartable(), "{other:?}");
+                assert_ne!(
+                    other.button(words),
+                    Some(words.update.restart_button),
+                    "{other:?}"
+                );
+            }
+        }
+        assert_eq!(EN.update.restart_button, "Restart open-pact");
+        assert_eq!(CS.update.restart_button, "Restartovat open-pact");
+    }
+
+    /// The relaunch waits for the process to end, then opens the bundle: no command runs here.
+    #[test]
+    fn the_relaunch_command_waits_for_the_app_and_opens_the_same_install() {
+        let mac = relaunch_invocation(
+            Platform::Mac,
+            "/Applications/Fictional Pact.app/Contents/MacOS/open-pact-desktop",
+            4242,
+        )
+        .expect("a bundle");
+        assert_eq!(mac.program, "/bin/sh");
+        assert_eq!(
+            mac.args,
+            [
+                "-c",
+                r#"while kill -0 "$1" 2>/dev/null; do sleep 0.2; done; /usr/bin/open -n "$2""#,
+                "open-pact",
+                "4242",
+                "/Applications/Fictional Pact.app",
+            ]
+        );
+        assert!(mac.detached);
+        assert_eq!(
+            relaunch_invocation(Platform::Mac, "/fictional/bin/open-pact", 1),
+            None
+        );
+
+        let windows =
+            relaunch_invocation(Platform::Windows, r"C:\Fictional\open-pact-desktop.exe", 77)
+                .expect("an exe");
+        assert_eq!(windows.program, r"C:\Fictional\open-pact-desktop.exe");
+        assert_eq!(windows.args, ["--after-pid", "77"]);
+        assert!(windows.detached);
+        assert_eq!(
+            relaunch_invocation(Platform::Other, "/fictional/open-pact", 1),
+            None
+        );
     }
 
     #[test]

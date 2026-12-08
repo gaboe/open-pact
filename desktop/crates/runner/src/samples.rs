@@ -93,6 +93,7 @@ fn base() -> Report {
             job_status: None,
             system_job: false,
             system_job_pending: false,
+            system_job_off: false,
             system_job_last_check: None,
             system_job_results: Default::default(),
             pending_job_status: None,
@@ -548,9 +549,19 @@ pub fn manifest_card() -> open_pact_core::Manifest {
         .expect("a fictional manifest")
 }
 
+/// The device holds and signed the manifest of the card pictures, so the rules card shows the badge.
+fn sign_card_manifest(report: &mut Report) {
+    let card = manifest_card().hash().clone();
+    if let Some(evidence) = report.manifest.as_mut() {
+        evidence.signed = card.clone();
+        evidence.enforced = Some(card);
+    }
+}
+
 /// Two items to fix of six rules, the company agrees with the manifest, access ends in 14 hours.
 pub fn report_card_fix() -> Report {
     let mut report = online();
+    sign_card_manifest(&mut report);
     report.limitations = Vec::new();
     report.last_claim = Some(ClaimEvidence {
         sent_at: Some("2026-11-16T10:53:00Z".into()),
@@ -608,6 +619,74 @@ pub fn report_card_waiting() -> Report {
     report
 }
 
+/// New rules wait for the owner and the last answer of the gateway refused them nothing yet: the
+/// only open item. The answer names a time, but the client shows no date from it.
+pub fn report_pending_rules() -> Report {
+    let mut report = report_card_waiting();
+    report.issues.push(issue(
+        Urgency::Warning,
+        "Gateway at 2026-11-16T10:53:00Z: password_min_length is required by a new manifest that waits for your acceptance; run `open-pact-client accept`, access ends in 7d",
+        "Review the changes and sign if you agree.",
+        None,
+        "about 2026-11-23T10:53:00Z (gateway said 'access ends in 7d' at 2026-11-16T10:53:00Z)",
+    ));
+    report
+}
+
+/// The waiting rules after a denial: access already ended, and the consent is the way back.
+pub fn report_pending_denied() -> Report {
+    let mut report = report_pending_rules();
+    if let Some(claim) = report.last_claim.as_mut() {
+        claim.response = "denied".into();
+        claim.reasons = vec![
+            "Gateway at 2026-11-16T10:53:00Z: password_min_length is required by a new manifest that waits for your acceptance".into(),
+        ];
+    }
+    report.issues[1].message = "Gateway at 2026-11-16T10:53:00Z: password_min_length is required by a new manifest that waits for your acceptance; run `open-pact-client accept`".into();
+    report
+}
+
+/// The same waiting rules beside the two items to fix of `report_card_fix`.
+pub fn report_pending_and_fix() -> Report {
+    let mut report = report_card_fix();
+    report.issues.extend(report_pending_rules().issues);
+    if let Some(manifest) = report.manifest.as_mut() {
+        manifest.enforced = Some(hash("b2"));
+    }
+    report
+}
+
+/// A manifest waits for the owner, and the last automatic check named the same manifest in a card
+/// of its own. The status screen shows one card for it.
+pub fn report_card_waiting_job() -> Report {
+    let mut report = report_card_waiting();
+    let waiting = hash("b2f4c9e07a31");
+    let note = format!(
+        "The job last reported a changed manifest: {}",
+        waiting.as_str()
+    );
+    report.issues.push(issue(
+        Urgency::Action,
+        &note,
+        "Refresh status online, then review the manifest if it still differs.",
+        Some("open-pact-client status --online"),
+        "Unknown; the saved job note has no grace deadline.",
+    ));
+    if let Some(manifest) = report.manifest.as_mut() {
+        manifest.enforced = Some(waiting);
+    }
+    report
+}
+
+/// The same, but the automatic check saw an older manifest than the one that waits now: two cards.
+pub fn report_card_waiting_job_older() -> Report {
+    let mut report = report_card_waiting_job();
+    if let Some(manifest) = report.manifest.as_mut() {
+        manifest.enforced = Some(hash("c7d1e5a98b02"));
+    }
+    report
+}
+
 /// Everything passes, but the gateway could not be asked which manifest it enforces: the status
 /// failed to confirm the agreement.
 pub fn report_gateway_unknown() -> Report {
@@ -631,6 +710,7 @@ pub fn report_gateway_unknown() -> Report {
 /// Everything in order, the company agrees with the manifest.
 pub fn report_card_good() -> Report {
     let mut report = online();
+    sign_card_manifest(&mut report);
     report.limitations = Vec::new();
     report.verdict = Verdict::NoKnownProblem;
     report.exit_code = 0;
@@ -875,7 +955,9 @@ pub fn changes() -> AcceptPreview {
         ],
         // No schedule line changed here, so the core counts no widening.
         schedule_widened: false,
-        schedule_defined: true,
+        schedule: Some(
+            "only while vpn.example.org answers at 10.0.0.1:443, every 55 minutes, and at once when a result gets worse or a failing control passes again".into(),
+        ),
     }
 }
 
@@ -1138,7 +1220,7 @@ pub fn changes_vpn_schedule() -> (AcceptPreview, bool) {
             Some(words(&new)),
         )],
         schedule_widened: widened,
-        schedule_defined: true,
+        schedule: Some(words(&new)),
     };
     assert!(widened);
     (preview, false)
@@ -1316,6 +1398,8 @@ mod tests {
         report_card_fix();
         report_card_good();
         report_card_waiting();
+        report_pending_rules();
+        report_pending_and_fix();
         manifest_card();
         report_vpn_only();
         report_with_update(None);
