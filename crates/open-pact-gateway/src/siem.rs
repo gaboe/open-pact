@@ -80,12 +80,14 @@ pub fn event(
         body[format!("deadline_{}", control.id)] =
             json!(deadline.map(open_pact_core::timestamp::rfc3339_secs));
     }
-    // The minimum client version is not a control, but IT filters it like one.
-    if manifest.body().min_client.is_some() {
-        let (status, deadline) = match standings.get(RESERVED_CONTROL_ID) {
-            Some(ControlStanding::Warn { deadline }) => ("warn", *deadline),
-            Some(ControlStanding::Fail) => ("fail", None),
-            _ => ("pass", None),
+    // The minimum client version is not a control, but IT filters it like one. Its standing comes
+    // from the evaluation, which runs under the enforced manifest, so it is absent when that
+    // evaluation made none (no minimum, or a client version it could not read).
+    if let Some(standing) = standings.get(RESERVED_CONTROL_ID) {
+        let (status, deadline) = match standing {
+            ControlStanding::Warn { deadline } => ("warn", *deadline),
+            ControlStanding::Fail => ("fail", None),
+            ControlStanding::Pass => ("pass", None),
         };
         body[format!("status_{RESERVED_CONTROL_ID}")] = json!(status);
         body[format!("deadline_{RESERVED_CONTROL_ID}")] =
@@ -790,7 +792,7 @@ mod tests {
     }
 
     #[test]
-    fn event_reports_the_minimum_client_version_only_when_the_manifest_sets_it() {
+    fn event_reports_the_minimum_client_version_from_the_evaluation_result() {
         let text = include_str!("../../../examples/manifest.toml").replacen(
             r#"min_trust_level = "L0""#,
             "min_trust_level = \"L0\"\nmin_client = { version = \"0.11.0\", by = \"2026-10-21\" }",
@@ -811,9 +813,14 @@ mod tests {
         let body = event(&manifest, &claim, "", &[], &[], None, &fail)["open_pact"].clone();
         assert_eq!(body["status_client_version"], "fail");
         assert!(body["deadline_client_version"].is_null());
-        let plain = Manifest::parse(include_bytes!("../../../examples/manifest.toml")).unwrap();
-        let body = event(&plain, &claim, "", &[], &[], None, &BTreeMap::new())["open_pact"].clone();
+        let pass = BTreeMap::from([("client_version".to_owned(), ControlStanding::Pass)]);
+        let body = event(&manifest, &claim, "", &[], &[], None, &pass)["open_pact"].clone();
+        assert_eq!(body["status_client_version"], "pass");
+        // No result, whatever the signed manifest holds: nothing is reported, never "pass".
+        let body =
+            event(&manifest, &claim, "", &[], &[], None, &BTreeMap::new())["open_pact"].clone();
         assert!(body.get("status_client_version").is_none());
+        assert!(body.get("deadline_client_version").is_none());
     }
 
     #[test]

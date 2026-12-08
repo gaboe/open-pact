@@ -7492,6 +7492,55 @@ grace = "1d"
         );
     }
 
+    /// The SIEM event reports the client version result of the enforced manifest, also for a device
+    /// whose signed manifest is older and has no `min_client`: warn with the deadline before `by`,
+    /// fail after it. A claim with an unreadable client version breaks the disclosure contract and is
+    /// not exported at all, so `siem::event` never meets it.
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL"]
+    async fn the_siem_event_carries_the_client_version_result_for_a_device_on_an_older_manifest() {
+        for (case, by, status, verdict) in [
+            (
+                "before by",
+                OffsetDateTime::now_utc() + time::Duration::hours(2),
+                "warn",
+                StatusCode::OK,
+            ),
+            (
+                "after by",
+                OffsetDateTime::now_utc() - time::Duration::minutes(1),
+                "fail",
+                StatusCode::FORBIDDEN,
+            ),
+        ] {
+            let enforced = demo_with_minimum(by);
+            let sink = temporary_sink("siem-client-version");
+            let exporter = siem::Exporter::file_for_test(sink.clone());
+            let (app, db) =
+                test_app_configured(&enforced, 10, 100, 10, false, Some(exporter)).await;
+            // The device holds the manifest without the key and the gateway sends it along.
+            let owned = device_on(&db, DEMO).await;
+            let claim = claim_under(&app, &owned.device, DEMO).await;
+            let (code, body) = send_claim(&app, &owned.device, &claim, Some(DEMO)).await;
+            assert_eq!(code, verdict, "{case}: {body}");
+            let sent = settled_events(&sink, 1).await;
+            let event = &sent[0]["open_pact"];
+            assert_eq!(event["status_client_version"], status, "{case}: {event}");
+            if status == "warn" {
+                assert_eq!(
+                    event["deadline_client_version"],
+                    open_pact_core::timestamp::rfc3339_secs(by),
+                    "{case}"
+                );
+            } else {
+                assert!(
+                    event["deadline_client_version"].is_null(),
+                    "{case}: {event}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn the_minimum_client_deadline_bounds_the_certificate() {
         let now = at("2026-11-17T09:00:00Z");

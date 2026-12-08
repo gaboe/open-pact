@@ -149,7 +149,17 @@ impl std::str::FromStr for Deadline {
             )
         };
         let at = if text.len() == 10 {
-            timestamp::parse_date(text)
+            // The shared parser reads a padded field such as `2026- 1-01`; here only `YYYY-MM-DD`.
+            let shaped = text.bytes().enumerate().all(|(i, b)| {
+                if i == 4 || i == 7 {
+                    b == b'-'
+                } else {
+                    b.is_ascii_digit()
+                }
+            });
+            shaped
+                .then(|| timestamp::parse_date(text))
+                .flatten()
                 .and_then(|day| day.next_day())
                 .map(|day| day.midnight().assume_utc())
         } else {
@@ -304,6 +314,9 @@ mod tests {
             "2026-13-01",
             "2026-12-15T10:30",
             "15.12.2026",
+            "2026- 1-01",
+            "2026-1-1 ",
+            "+026-12-15",
         ] {
             assert!(bad.parse::<Deadline>().is_err(), "{bad:?}");
         }
