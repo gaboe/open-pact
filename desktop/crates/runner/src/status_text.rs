@@ -50,8 +50,19 @@ pub fn headline_fixed(status: &Report, w: &Words, fixed: usize) -> Headline {
     // The heading counts every row the screen lists under it. A failed VPN probe alone gets its own heading.
     let listed = listed_issues(status);
     let off_vpn = listed.iter().copied().any(is_vpn_probe);
-    let count = listed.len().saturating_sub(fixed);
+    let others = listed.len().saturating_sub(fixed);
+    // New company rules wait for the owner. They are no item to fix: they have a consent of their own.
+    let pending = status.issues.iter().any(is_waiting_manifest);
+    let count = others + usize::from(pending);
     let waiting = fixed > 0 && count == 0;
+    if pending && others == 0 && status.verdict == Verdict::ActionNeeded {
+        let date = pending_deadline(status).and_then(|end| (w.time.date)(zone::to_local(end)));
+        return Headline {
+            tone: Tone::Info,
+            heading: words.pending_title.into(),
+            detail: (words.pending_body)(date.as_deref()),
+        };
+    }
     let fixes = listed
         .iter()
         .filter(|issue| !is_vpn_probe(issue))
@@ -66,6 +77,7 @@ pub fn headline_fixed(status: &Report, w: &Words, fixed: usize) -> Headline {
         Verdict::ActionNeeded => Headline {
             tone: Tone::Warn,
             heading: match (count, off_vpn) {
+                (n, _) if pending => (words.resolve_many)(i64::try_from(n).unwrap_or(i64::MAX)),
                 (0, _) if waiting => words.fixes_wait.into(),
                 (0, _) => words.action_needed.into(),
                 (1, true) => words.not_on_vpn.into(),
@@ -181,23 +193,54 @@ pub fn job_changed_hash(issue: &Issue) -> Option<&str> {
     issue.message.strip_prefix(JOB_CHANGED_PREFIX)
 }
 
-/// The items the screen lists. The item of the automatic check that names the manifest which waits
-/// for this owner says the same as the not-signed item, so it is left out; a check that saw another
-/// manifest keeps its own item. The heading counts these items, and so do the cards.
-pub fn listed_issues(status: &Report) -> Vec<&Issue> {
-    let waiting = status
+/// The rest of a gateway answer that refuses or warns because a new manifest waits for the owner.
+const NEW_RULES_WAIT: &str = " is required by a new manifest that waits for your acceptance";
+
+/// The gateway answer "<id> is required by a new manifest that waits for your acceptance ...".
+pub fn is_new_rules_answer(issue: &Issue) -> bool {
+    split_answer(&issue.message).is_some_and(|answer| answer.body.contains(NEW_RULES_WAIT))
+}
+
+/// When access ends if the owner does not agree to the waiting rules: the earliest end of the
+/// gateway answers that name them. `None` when no answer gives a time.
+pub fn pending_deadline(status: &Report) -> Option<OffsetDateTime> {
+    let sent_at = status
+        .last_claim
+        .as_ref()
+        .and_then(|claim| claim.sent_at.as_deref())
+        .and_then(parse_rfc3339);
+    status
         .issues
         .iter()
-        .any(is_waiting_manifest)
+        .filter_map(|issue| {
+            let answer = split_answer(&issue.message)?;
+            if !answer.body.contains(NEW_RULES_WAIT) {
+                return None;
+            }
+            access_deadline(sent_at.or_else(|| parse_rfc3339(answer.at))?, answer.span?)
+        })
+        .min()
+}
+
+/// The items the screen lists as something to fix. New rules that wait for the owner are not one:
+/// the screen asks for the consent apart, so neither the not-signed item nor the gateway answers
+/// about it are listed. The item of the automatic check that names the manifest which waits says the
+/// same, so it is left out too; a check that saw another manifest keeps its own item. The heading
+/// counts these items, and so do the cards.
+pub fn listed_issues(status: &Report) -> Vec<&Issue> {
+    let pending = status.issues.iter().any(is_waiting_manifest);
+    let waiting = pending
         .then(|| status.manifest.as_ref().and_then(|m| m.enforced.as_ref()))
         .flatten();
     status
         .issues
         .iter()
         .filter(|issue| {
-            !job_changed_hash(issue)
-                .zip(waiting)
-                .is_some_and(|(found, waiting)| found == waiting.as_str())
+            !is_waiting_manifest(issue)
+                && !(pending && is_new_rules_answer(issue))
+                && !job_changed_hash(issue)
+                    .zip(waiting)
+                    .is_some_and(|(found, waiting)| found == waiting.as_str())
         })
         .collect()
 }

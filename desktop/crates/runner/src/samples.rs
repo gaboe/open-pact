@@ -608,6 +608,30 @@ pub fn report_card_waiting() -> Report {
     report
 }
 
+/// New rules wait for the owner and the last answer of the gateway named the end of access: the
+/// only open item, with a date for the hero.
+pub fn report_pending_rules() -> Report {
+    let mut report = report_card_waiting();
+    report.issues.push(issue(
+        Urgency::Warning,
+        "Gateway at 2026-11-16T10:53:00Z: password_min_length is required by a new manifest that waits for your acceptance; run `open-pact-client accept`, access ends in 7d",
+        "Review the changes and sign if you agree.",
+        None,
+        "about 2026-11-23T10:53:00Z (gateway said 'access ends in 7d' at 2026-11-16T10:53:00Z)",
+    ));
+    report
+}
+
+/// The same waiting rules beside the two items to fix of `report_card_fix`.
+pub fn report_pending_and_fix() -> Report {
+    let mut report = report_card_fix();
+    report.issues.extend(report_pending_rules().issues);
+    if let Some(manifest) = report.manifest.as_mut() {
+        manifest.enforced = Some(hash("b2"));
+    }
+    report
+}
+
 /// A manifest waits for the owner, and the last automatic check named the same manifest in a card
 /// of its own. The status screen shows one card for it.
 pub fn report_card_waiting_job() -> Report {
@@ -1347,6 +1371,8 @@ mod tests {
         report_card_fix();
         report_card_good();
         report_card_waiting();
+        report_pending_rules();
+        report_pending_and_fix();
         manifest_card();
         report_vpn_only();
         report_with_update(None);

@@ -250,9 +250,16 @@ impl AppView {
         };
     }
 
-    /// The strip that says a new version waits, with the button that opens the changes. It shows on
-    /// the status screen and on this one.
-    pub(super) fn waiting_banner(&self, w: &Words, cx: &Context<Self>) -> Div {
+    /// The strip that says a new version waits, with the button that opens the changes. The status
+    /// screen shows it beside other fixes with its own words, and this screen with the rules words.
+    pub(super) fn waiting_banner(
+        &self,
+        w: &Words,
+        cx: &Context<Self>,
+        title: impl Into<SharedString>,
+        body: impl Into<SharedString>,
+    ) -> Div {
+        let (title, body): (SharedString, SharedString) = (title.into(), body.into());
         div()
             .flex()
             .flex_wrap()
@@ -280,13 +287,13 @@ impl AppView {
                         div()
                             .text_size(px(15.))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child(w.status.rules_waiting_title),
+                            .child(title),
                     )
                     .child(
                         div()
                             .text_size(px(14.))
                             .text_color(rgb(pal().ink_2))
-                            .child(w.status.rules_waiting_body),
+                            .child(body),
                     ),
             )
             .child(
@@ -326,7 +333,12 @@ impl AppView {
             )
             .child(title(w.status.rules_title));
         if waiting_for_acceptance(&self.agreement, rules) {
-            page = page.child(self.waiting_banner(w, cx));
+            page = page.child(self.waiting_banner(
+                w,
+                cx,
+                w.status.rules_waiting_title,
+                w.status.rules_waiting_body,
+            ));
         }
         page.child(self.rules_header(w, rules))
             .child(self.rules_checks(w, rules, cx))

@@ -376,6 +376,18 @@ pub const WORDS: Words = Words {
             ))
             .ok()
         },
+        date: |time| {
+            time.format(format_description!(
+                "[day padding:none]. [month padding:none]. [year]"
+            ))
+            .ok()
+        },
+        short_date: |time| {
+            time.format(format_description!(
+                "[day padding:none]. [month padding:none]."
+            ))
+            .ok()
+        },
     },
     status: StatusWords {
         check_now: "Zkontrolovat teď",
@@ -503,6 +515,21 @@ pub const WORDS: Words = Words {
         rules_agreed_unknown: "Odsouhlasená verze není známa",
         rules_verified: "Ověřeno",
         rules_card_version: |number: i64| format!("verze {number}"),
+        rules_valid_from: |date: &str| format!("platí verze z {date}"),
+        rules_new_version: "Nová verze",
+        rules_waiting_pill: |date: Option<&str>| match date {
+            Some(date) => format!("Čeká na souhlas · do {date}"),
+            None => "Čeká na souhlas".to_owned(),
+        },
+        pending_notice_title: |date: Option<&str>| match date {
+            // A short Czech date ends in a dot already.
+            Some(date) => format!(
+                "Odsouhlaste nová pravidla do {date}{}",
+                if date.ends_with('.') { "" } else { "." }
+            ),
+            None => "Odsouhlaste nová pravidla firmy.".to_owned(),
+        },
+        pending_notice_body: "Přečtěte si, co se mění.",
         rules_checks_heading: "Co firma kontroluje",
         rules_col_rule: "Pravidlo",
         rules_col_requires: "Firma vyžaduje",
@@ -637,6 +664,17 @@ pub const WORDS: Words = Words {
         checked_at: |when: &str| format!("zkontrolováno {when}"),
         read_now_note: "přečteno teď",
         fixes_wait: "Opravy čekají na kontrolu firmy",
+        pending_title: "Odsouhlaste nová pravidla firmy",
+        pending_body: |date: Option<&str>| match date {
+            Some(date) => {
+                format!("Firma je vyžaduje do {date}. Potom skončí přístup k firemní síti.")
+            }
+            None => "Firma je vyžaduje. Potom skončí přístup k firemní síti.".to_owned(),
+        },
+        resolve_many: |count: i64| {
+            format!("Vyřešte {count} {}", plural(count, "věc", "věci", "věcí"))
+        },
+        nearest_deadline: |date: &str| format!("Nejbližší termín {date}."),
         could_not_be_read: |name: &str| format!("Aplikace nemohla zkontrolovat: {name}"),
         finding: |name: &str, value: &str, required: &str| {
             format!("{name}: {value}, musí být {required}")

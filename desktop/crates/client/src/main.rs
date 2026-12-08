@@ -3440,6 +3440,7 @@ fn rejection_panel(w: &Words, check: &ClaimReport) -> Div {
             })
     });
     div()
+        .debug_selector(|| "rejection-panel".to_owned())
         .flex()
         .flex_col()
         .rounded(px(10.))
@@ -4589,6 +4590,22 @@ fn snapshots(output: PathBuf) {
             Screen::Status(Arc::new(samples::report_card_waiting())),
         ),
         (
+            "client-b-pending",
+            Screen::Status(Arc::new(samples::report_pending_rules())),
+        ),
+        (
+            "client-b-pending-cs",
+            Screen::Status(Arc::new(samples::report_pending_rules())),
+        ),
+        (
+            "client-b-pending-fix",
+            Screen::Status(Arc::new(samples::report_pending_and_fix())),
+        ),
+        (
+            "client-b-pending-fix-cs",
+            Screen::Status(Arc::new(samples::report_pending_and_fix())),
+        ),
+        (
             "client-b-waiting-job",
             Screen::Status(Arc::new(samples::report_card_waiting_job())),
         ),
@@ -4784,6 +4801,7 @@ fn snapshots(output: PathBuf) {
             _ if name.starts_with("client-r-rules") => (520., 2500.),
             _ if name.starts_with("client-s-") => (520., 560.),
             _ if name.starts_with("client-b-waiting-job") => (520., 1500.),
+            _ if name.starts_with("client-b-pending") => (520., 1500.),
             _ if name.contains("-420") => (420., 1500.),
             _ if name.contains("-460") => (460., 1100.),
             _ if name.starts_with("client-t-sent-expanded") || name == "client-t-sent-raw" => {
@@ -4880,7 +4898,10 @@ fn snapshots(output: PathBuf) {
                     if name.starts_with("client-b-update") || name.starts_with("client-c") {
                         app.update = UpdateState::Available("0.1.1".into());
                     }
-                    if name.starts_with("client-b-fix") || name.starts_with("client-b-good") {
+                    if name.starts_with("client-b-fix")
+                        || name.starts_with("client-b-good")
+                        || name.starts_with("client-b-pending")
+                    {
                         app.manifest = Some(samples::manifest_card());
                     }
                     if name.starts_with("client-b-dashboard") {
@@ -5920,52 +5941,113 @@ mod tests {
         }
     }
 
-    /// The status lists what is to fix first, each card with its own button, then the company
-    /// rules, then the automatic checks. A manifest that waits and that the last automatic check
-    /// names too is one card; another manifest from the check is a second card.
+    /// The status lists the hero, the consent notice, the update of the CLI, what is to fix, the
+    /// rejection, the company rules and then the automatic checks, in this order. The waiting rules
+    /// are no card to fix; the automatic check that names the same manifest is no card either.
     #[cfg(feature = "snapshot")]
     #[gpui::test]
-    fn the_fixes_come_first_and_then_the_company_rules(cx: &mut gpui::TestAppContext) {
+    fn the_cards_come_in_order_and_the_waiting_rules_are_no_fix(cx: &mut gpui::TestAppContext) {
         cx.update(runner::desktop::init);
-        let (_view, cx) = check_window(cx, samples::report_card_waiting_job());
+        let mut report = samples::report_pending_and_fix();
+        report.update = samples::report_with_update(Some("brew upgrade open-pact")).update;
+        let (view, cx) = check_window(cx, report);
+        view.update_in(cx, |view, _, _| {
+            view.last_check = Some(samples::denied_check())
+        });
+        draw(cx);
+        let bounds = |cx: &mut gpui::VisualTestContext, name: &'static str| {
+            cx.debug_bounds(name)
+                .unwrap_or_else(|| panic!("{name} is drawn"))
+        };
+        let hero = bounds(cx, "check");
+        let notice = bounds(cx, "pending-notice");
+        let update = bounds(cx, "cli-update");
+        let first = bounds(cx, "item-card-0");
+        let second = bounds(cx, "item-card-1");
+        let rejection = bounds(cx, "rejection-panel");
+        let rules = bounds(cx, "rules");
+        let pending = bounds(cx, "rules-pending");
+        let auto = bounds(cx, "auto-checks");
+        let refresh = bounds(cx, "refresh");
+        assert!(
+            cx.debug_bounds("item-card-2").is_none(),
+            "the waiting rules and their answer are no cards"
+        );
+        assert!(
+            hero.bottom() <= notice.top(),
+            "the notice is under the hero"
+        );
+        assert!(
+            notice.bottom() <= update.top(),
+            "the update comes after the notice"
+        );
+        assert!(update.bottom() <= first.top());
+        assert!(first.bottom() <= second.top());
+        assert!(second.bottom() <= rejection.top());
+        assert!(rejection.bottom() <= rules.top());
+        assert!(
+            rules.bottom() <= pending.bottom(),
+            "the line is in the rules card"
+        );
+        assert!(rules.bottom() <= auto.top());
+        assert!(auto.bottom() <= refresh.top());
+    }
+
+    /// Waiting rules alone: the review button is in the hero, Check now is the secondary button,
+    /// there is no notice and no card to fix, and the rules card holds the blue line.
+    #[cfg(feature = "snapshot")]
+    #[gpui::test]
+    fn waiting_rules_alone_put_the_review_button_in_the_hero(cx: &mut gpui::TestAppContext) {
+        cx.update(runner::desktop::init);
+        let (view, cx) = check_window(cx, samples::report_card_waiting_job());
         draw(cx);
         let review = cx
-            .debug_bounds("issue-action-0")
-            .expect("the not-signed card has its review button");
-        assert!(
-            cx.debug_bounds("issue-action-1").is_none(),
-            "one card for one manifest"
-        );
-        let hero = cx.debug_bounds("checks").expect("the hero is drawn");
+            .debug_bounds("changes")
+            .expect("the hero has the review button");
         let rules = cx.debug_bounds("rules").expect("the rules card is drawn");
-        let auto = cx
-            .debug_bounds("auto-checks")
-            .expect("the automatic checks card is drawn");
-        let refresh = cx
-            .debug_bounds("refresh")
-            .expect("the refresh button is drawn");
-        assert!(hero.bottom() <= review.top(), "the hero comes first");
+        let pending = cx
+            .debug_bounds("rules-pending")
+            .expect("the blue line is drawn");
+        let check = cx.debug_bounds("check").expect("Check now is drawn");
+        assert!(cx.debug_bounds("pending-notice").is_none());
+        assert!(cx.debug_bounds("item-card-0").is_none(), "no card to fix");
         assert!(
-            review.bottom() <= rules.top(),
-            "the card to fix is above the rules"
+            review.bottom() <= check.top(),
+            "the review button is above Check now"
         );
-        assert!(
-            rules.bottom() <= auto.top(),
-            "the rules are above the automatic checks"
-        );
-        assert!(auto.bottom() <= refresh.top());
+        assert!(check.bottom() <= rules.top());
+        assert!(rules.top() <= pending.top());
+        // The click starts the review of the changes.
+        cx.simulate_click(review.center(), gpui::Modifiers::none());
+        view.read_with(cx, |view, _| {
+            assert_eq!(
+                view.last_started,
+                Some(std::mem::discriminant(&crate::Operation::Changes))
+            );
+        });
+    }
 
-        let (_view, cx) = check_window(cx, samples::report_card_waiting_job_older());
+    /// Beside other fixes the notice has the button, and the click starts the same review.
+    #[cfg(feature = "snapshot")]
+    #[gpui::test]
+    fn the_notice_beside_other_fixes_starts_the_review(cx: &mut gpui::TestAppContext) {
+        cx.update(runner::desktop::init);
+        let (view, cx) = check_window(cx, samples::report_pending_and_fix());
         draw(cx);
-        let second = cx
-            .debug_bounds("issue-action-1")
-            .expect("the check's own card");
-        assert!(
-            cx.debug_bounds("issue-changes-1").is_some(),
-            "it can show the changes"
-        );
-        let rules = cx.debug_bounds("rules").expect("the rules card is drawn");
-        assert!(second.bottom() <= rules.top());
+        let notice = cx
+            .debug_bounds("pending-notice")
+            .expect("the notice is drawn");
+        let review = cx
+            .debug_bounds("changes")
+            .expect("the notice has the review button");
+        assert!(notice.contains(&review.center()));
+        cx.simulate_click(review.center(), gpui::Modifiers::none());
+        view.read_with(cx, |view, _| {
+            assert_eq!(
+                view.last_started,
+                Some(std::mem::discriminant(&crate::Operation::Changes))
+            );
+        });
     }
 
     /// A read of the company history that a test controls: it ends when the test says.

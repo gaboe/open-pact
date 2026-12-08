@@ -343,6 +343,10 @@ pub struct TimeWords {
     pub offset: fn(UtcOffset) -> String,
     /// The date and time without the year, such as `19 Nov, 13:00`, for the status and the check rows.
     pub short_date_time: fn(OffsetDateTime) -> Option<String>,
+    /// The date with the year, such as `15 Dec 2026`, for a deadline in a heading.
+    pub date: fn(OffsetDateTime) -> Option<String>,
+    /// The date without the year, such as `15 Dec`, for a deadline in a pill or a notice.
+    pub short_date: fn(OffsetDateTime) -> Option<String>,
 }
 
 /// The offset of a zone from UTC: `UTC` for zero, `UTC+1` for one hour east, `UTC-3:30` for three
@@ -531,6 +535,15 @@ pub struct StatusWords {
     pub rules_verified: &'static str,
     /// The version of the company rules on the company rules card, as in "verze 4".
     pub rules_card_version: fn(i64) -> String,
+    /// The line under the company rules card title while a new version waits: the version in force.
+    pub rules_valid_from: fn(&str) -> String,
+    /// The blue line of the company rules card that names the version that waits.
+    pub rules_new_version: &'static str,
+    /// The blue pill beside it, with the date the company requires the consent by, when known.
+    pub rules_waiting_pill: fn(Option<&str>) -> String,
+    /// The blue notice under the hero when other fixes exist too: its title and its line.
+    pub pending_notice_title: fn(Option<&str>) -> String,
+    pub pending_notice_body: &'static str,
     pub rules_checks_heading: &'static str,
     pub rules_col_rule: &'static str,
     pub rules_col_requires: &'static str,
@@ -629,6 +642,13 @@ pub struct IssueWords {
     pub read_now_note: &'static str,
     /// The heading when every item waits only for the company check.
     pub fixes_wait: &'static str,
+    /// The hero when the new company rules are the only open item, and its line with the date.
+    pub pending_title: &'static str,
+    pub pending_body: fn(Option<&str>) -> String,
+    /// The hero when the new rules wait beside other fixes: the count of every open item.
+    pub resolve_many: fn(i64) -> String,
+    /// The line under that hero: the nearest of all deadlines.
+    pub nearest_deadline: fn(&str) -> String,
     pub could_not_be_read: fn(&str) -> String,
     pub finding: fn(&str, &str, &str) -> String,
     pub at_least: fn(&str, &str) -> String,
@@ -1163,6 +1183,8 @@ pub(crate) mod wording_checks {
             EN.status.rules_state_in_force,
             EN.status.rules_state_waiting,
             EN.status.rules_verified,
+            EN.status.rules_new_version,
+            EN.status.pending_notice_body,
             EN.status.rules_waiting_title,
             EN.status.rules_waiting_body,
             EN.status.rules_checks_heading,
@@ -1200,6 +1222,7 @@ pub(crate) mod wording_checks {
             EN.issue.press_check_now,
             EN.issue.fixed_waiting,
             EN.issue.fixes_wait,
+            EN.issue.pending_title,
             EN.issue.five_minutes_or_less,
             EN.issue.install_job,
             EN.issue.turn_off_job,
@@ -1401,6 +1424,8 @@ pub(crate) mod wording_checks {
             ),
             (EN.status.rules_state_waiting, CS.status.rules_state_waiting),
             (EN.status.rules_verified, CS.status.rules_verified),
+            (EN.status.rules_new_version, CS.status.rules_new_version),
+            (EN.status.pending_notice_body, CS.status.pending_notice_body),
             (EN.status.rules_waiting_title, CS.status.rules_waiting_title),
             (EN.status.rules_waiting_body, CS.status.rules_waiting_body),
             (
@@ -1459,6 +1484,7 @@ pub(crate) mod wording_checks {
             (EN.issue.now_label, CS.issue.now_label),
             (EN.issue.required_label, CS.issue.required_label),
             (EN.issue.fixes_wait, CS.issue.fixes_wait),
+            (EN.issue.pending_title, CS.issue.pending_title),
             (EN.issue.five_minutes_or_less, CS.issue.five_minutes_or_less),
             (EN.issue.install_job, CS.issue.install_job),
             (EN.issue.turn_off_job, CS.issue.turn_off_job),
@@ -1722,6 +1748,55 @@ pub(crate) mod wording_checks {
             (cs.issue.last_other)("x", "y"),
             "IssueWords::last_other"
         );
+        for (name, en_text, cs_text) in [
+            (
+                "IssueWords::pending_body",
+                (en.issue.pending_body)(Some("x")),
+                (cs.issue.pending_body)(Some("x")),
+            ),
+            (
+                "IssueWords::pending_body none",
+                (en.issue.pending_body)(None),
+                (cs.issue.pending_body)(None),
+            ),
+            (
+                "IssueWords::resolve_many",
+                (en.issue.resolve_many)(3),
+                (cs.issue.resolve_many)(3),
+            ),
+            (
+                "IssueWords::nearest_deadline",
+                (en.issue.nearest_deadline)("x"),
+                (cs.issue.nearest_deadline)("x"),
+            ),
+            (
+                "StatusWords::rules_valid_from",
+                (en.status.rules_valid_from)("x"),
+                (cs.status.rules_valid_from)("x"),
+            ),
+            (
+                "StatusWords::rules_waiting_pill",
+                (en.status.rules_waiting_pill)(Some("x")),
+                (cs.status.rules_waiting_pill)(Some("x")),
+            ),
+            (
+                "StatusWords::rules_waiting_pill none",
+                (en.status.rules_waiting_pill)(None),
+                (cs.status.rules_waiting_pill)(None),
+            ),
+            (
+                "StatusWords::pending_notice_title",
+                (en.status.pending_notice_title)(Some("x")),
+                (cs.status.pending_notice_title)(Some("x")),
+            ),
+            (
+                "StatusWords::pending_notice_title none",
+                (en.status.pending_notice_title)(None),
+                (cs.status.pending_notice_title)(None),
+            ),
+        ] {
+            assert_ne!(en_text, cs_text, "{name}");
+        }
         assert_ne!(
             (en.issue.fix_many)(3),
             (cs.issue.fix_many)(3),
