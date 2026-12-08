@@ -5710,7 +5710,7 @@ async fn accept_expecting(
             // The schedule is shown whether or not it changed: the signature turns it on.
             println!("{schedule}");
             println!(
-                "Signing turns automatic sending on with this schedule. `{command} schedule off` turns it off until you sign the next manifest."
+                "Signing turns automatic sending on with this schedule. `{command} schedule off` turns it off. The next `accept` of a manifest with a schedule turns it on again."
             );
         } else if let Some(text) =
             finish_join_first(&config_now, new.body().schedule.is_some(), &command)

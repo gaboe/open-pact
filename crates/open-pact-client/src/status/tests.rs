@@ -1244,6 +1244,17 @@ async fn sending_that_is_off_with_a_saved_system_choice_is_told_apart_from_a_use
     let report = fixture.report(false).await;
     assert!(report.schedule.system_job_off);
     assert!(!report.schedule.system_job, "no SYSTEM job is on");
+    // The item about the off sending has no plain `schedule on` for the app to run as the user.
+    let item = report
+        .issues
+        .iter()
+        .find(|issue| issue.message == "Automatic sending is off, but the signed manifest has a schedule.")
+        .expect("the signed schedule is listed as off");
+    assert!(
+        item.command.as_deref().is_some_and(|command| command.ends_with("schedule on --system")),
+        "{:?}",
+        item.command
+    );
 }
 
 #[tokio::test]
