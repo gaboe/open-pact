@@ -4161,6 +4161,8 @@ impl Render for AppView {
         let banner = update_banner(
             w,
             &self.update,
+            self.busy,
+            None,
             cx.listener(|this, _, _, cx| this.start_app_update(cx)),
             cx.listener(|this, _, _, cx| {
                 if !this.busy {

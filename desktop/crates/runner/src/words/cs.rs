@@ -195,6 +195,7 @@ pub const WORDS: Words = Words {
         update_button: "Aktualizovat",
         retry_button: "Zkusit znovu",
         restart_button: "Restartovat open-pact",
+        restart_draft_hint: "Nejdřív odešlete nebo zahoďte koncept manifestu.",
         check_newer: |version: &str| format!("open-pact {version} je k dispozici."),
         check_newer_detail: |current: &str| format!("Máte verzi {current}."),
         check_later_button: "Později",

@@ -1362,6 +1362,9 @@ impl Render for AppView {
             .children(update_banner(
                 &words::ADMIN,
                 &self.update,
+                self.busy,
+                self.has_unsent_draft()
+                    .then_some(words::ADMIN.update.restart_draft_hint),
                 cx.listener(|this, _, _, cx| {
                     // The update does not start beside a step that loads or saves (verify10 A-P3-1).
                     if this.busy {
@@ -1373,7 +1376,7 @@ impl Render for AppView {
                     });
                 }),
                 cx.listener(|this, _, _, cx| {
-                    if !this.busy {
+                    if !this.busy && !this.has_unsent_draft() {
                         runner::desktop::restart_app(&this.update, cx, &this.admin.runner);
                     }
                 }),

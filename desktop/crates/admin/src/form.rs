@@ -1503,6 +1503,12 @@ impl AppView {
         Some(self.fv.pending.first_unread()?.label(&form))
     }
 
+    /// The editor holds changes that no step has sent: a draft that differs from the loaded
+    /// manifest, or text of an input that the form could not read.
+    pub fn has_unsent_draft(&self) -> bool {
+        self.draft != self.active || self.unread_field().is_some()
+    }
+
     fn panel_blocked(&mut self) -> bool {
         let Some(note) = self.panel_note() else {
             return false;

@@ -445,7 +445,8 @@ fn app_bundle(exe: &str) -> Option<&str> {
 }
 
 /// The script of the macOS relaunch. `$1` is the process id of the app that quits, `$2` the bundle.
-const MAC_RELAUNCH: &str = r#"while kill -0 "$1" 2>/dev/null; do sleep 0.2; done; open -n "$2""#;
+const MAC_RELAUNCH: &str =
+    r#"while kill -0 "$1" 2>/dev/null; do sleep 0.2; done; /usr/bin/open -n "$2""#;
 
 /// The detached command that starts the same install again once the app with process id `pid` has
 /// ended. macOS opens the bundle after the process is gone. Windows starts the exe with
@@ -2490,6 +2491,7 @@ mod tests {
                 UpdateState::None,
                 UpdateState::Available("0.10.3".into()),
                 UpdateState::Running("0.10.3".into()),
+                UpdateState::StillRunning("0.10.3".into(), Attempt::NONE),
                 UpdateState::Failed("0.10.3".into(), "No".into()),
                 UpdateState::RestartWindows("0.10.3".into()),
                 UpdateState::Elevated("0.10.3".into()),
@@ -2521,7 +2523,7 @@ mod tests {
             mac.args,
             [
                 "-c",
-                r#"while kill -0 "$1" 2>/dev/null; do sleep 0.2; done; open -n "$2""#,
+                r#"while kill -0 "$1" 2>/dev/null; do sleep 0.2; done; /usr/bin/open -n "$2""#,
                 "open-pact",
                 "4242",
                 "/Applications/Fictional Pact.app",

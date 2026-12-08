@@ -161,6 +161,7 @@ pub const WORDS: Words = Words {
         update_button: "Update",
         retry_button: "Try again",
         restart_button: "Restart open-pact",
+        restart_draft_hint: "Send or discard the manifest draft first.",
         check_newer: |version: &str| format!("open-pact {version} is available."),
         check_newer_detail: |current: &str| format!("You have {current}."),
         check_later_button: "Later",
