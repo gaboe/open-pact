@@ -45,7 +45,7 @@ fn gui_check() {
             let view = cx.new(|cx| {
                 // The tool is a path in the temp directory, so a press never starts a real command.
                 let mut app = AppView::new(
-                    Screen::Status(Arc::new(runner::samples::report_dashboard())),
+                    Screen::Status(Arc::new(runner::samples::report_pending_rules())),
                     Engine::start(&runner::words::EN).expect("the background runtime"),
                     Runner::default(),
                     crate::test_tool(),
@@ -54,7 +54,7 @@ fn gui_check() {
                     cx,
                 );
                 app.clock = Some("2026-11-16T15:00:00Z".into());
-                app.lang = Lang::En;
+                app.lang = Lang::Cs;
                 app
             });
             cx.new(|cx| Root::new(view, window, cx))

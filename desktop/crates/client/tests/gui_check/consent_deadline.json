@@ -1,0 +1,27 @@
+{
+  "size": [
+    520,
+    680
+  ],
+  "steps": [
+    {
+      "wait_for": "text:do 23. 11. 2026"
+    },
+    {
+      "scroll": [
+        "id:client-page",
+        0,
+        200
+      ]
+    },
+    {
+      "wait_for": "text:Čeká na souhlas · do 23. 11."
+    },
+    {
+      "tree": "consent-deadline"
+    },
+    {
+      "png": "consent-deadline"
+    }
+  ]
+}
