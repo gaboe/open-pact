@@ -197,6 +197,10 @@ struct State {
     /// The client version that last ran this job, so the job log names each version once.
     #[serde(default)]
     client_version: Option<String>,
+    /// When the job last told the user that the company requires a newer client, so it tells once
+    /// in 24 hours. Cleared by a claim that the gateway answers without the client-version reason.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    version_notice: Option<crate::notify::Told>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -2606,6 +2610,9 @@ pub(crate) async fn tick(
             );
         }
         note_outcome(home, &mut state, trigger, &outcome);
+        if matches!(outcome, Outcome::Accepted { .. } | Outcome::Denied { .. }) {
+            notify_outdated_client(home, &mut state);
+        }
         state.record(
             &outcome,
             time::OffsetDateTime::now_utc().unix_timestamp(),
@@ -2617,6 +2624,35 @@ pub(crate) async fn tick(
     }
     save(state_home, STATE, &state)?;
     Ok(())
+}
+
+/// Tells the user that the company requires a newer client, when the answer to the claim that was
+/// just saved says so (see `notify`). The answer is the newest record of `claims.jsonl`; a record
+/// that does not read counts as no news.
+fn notify_outdated_client(home: &Home, state: &mut State) {
+    let Ok((records, _)) = crate::locallog::read_newest(&home.file("claims.jsonl"), Some(1)) else {
+        return;
+    };
+    let Some(record) = records.last() else {
+        return;
+    };
+    let Ok((_, warnings, reasons)) = crate::status::outcome_of(record) else {
+        return;
+    };
+    let sent_at = open_pact_core::timestamp::parse_rfc3339(&record.time)
+        .unwrap_or_else(time::OffsetDateTime::now_utc);
+    let finding = crate::notify::find(&warnings, &reasons, sent_at);
+    let now = time::OffsetDateTime::now_utc().unix_timestamp();
+    let shown = crate::notify::after_claim(
+        &mut state.version_notice,
+        finding.as_ref(),
+        now,
+        crate::notify::language(),
+        crate::notify::deliver,
+    );
+    if let Some(text) = shown {
+        job_log(home, &format!("Told the user: {text}"));
+    }
 }
 
 /// The controls that fail now and whose grace has ended on this device, so the gateway would deny

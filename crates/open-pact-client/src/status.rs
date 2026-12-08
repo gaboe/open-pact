@@ -890,7 +890,7 @@ pub(crate) fn outcome_of(record: &locallog::Record) -> Result<Outcome> {
 }
 
 /// The gateway prints the time left as "23h", "30m", "3d" or "2d 5h" and rounds it down.
-fn access_span(message: &str) -> Option<(&str, time::Duration)> {
+pub(crate) fn access_span(message: &str) -> Option<(&str, time::Duration)> {
     const MARK: &str = "access ends in ";
     let span = &message[message.rfind(MARK)? + MARK.len()..];
     let mut total = time::Duration::ZERO;

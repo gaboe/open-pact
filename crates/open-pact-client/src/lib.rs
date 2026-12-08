@@ -61,6 +61,7 @@ mod json_out;
 mod locallog;
 pub mod machine;
 mod manifest_check;
+mod notify;
 pub mod release_verify;
 mod rules;
 mod schedule;

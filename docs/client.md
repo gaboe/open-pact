@@ -862,6 +862,17 @@ The exit code tells a script what to do:
 
 `status --online` also asks GitHub for the latest release of the client. The request is one GET to `api.github.com` with the User-Agent `open-pact-client/<version>`, with a 3 second limit. When a newer release exists, the report ends with a line that names it, and it gives the update command for a Homebrew or Scoop install. Set `OPEN_PACT_NO_UPDATE_CHECK=1` to send no request. A failed check adds nothing to the report and does not change the exit code.
 
+### The job tells you when the company requires a newer client
+
+When the gateway answers a claim of the job with the reason `client_version = <yours>, <minimum> or newer required`, the job tells you, even when the app window is closed. The text says "the company requires version X or newer by <date>. Open open-pact to update." While access lasts. After the deadline it says that access to the company network has ended. The text is in Czech when your language is Czech.
+
+The job tells you once in 24 hours, and at once when the warning becomes a denial. A claim without that reason clears the memory. The job keeps the time of the last notice in its state file, and writes one line "Told the user: ..." to the job log.
+
+- macOS: a notification through `/usr/bin/osascript`, from the LaunchAgent in your session.
+- Windows, per-user task: a toast through `powershell.exe`, which uses the PowerShell app identity. Every Windows has it, so an MSI install and a Scoop install show the same toast.
+- Windows, SYSTEM task: a message box in the session of the signed-in console user. With nobody signed in, nothing is shown and the next claim tries again.
+- Linux: the job shows nothing. `status` shows the reason.
+
 ## Understand what leaves the device
 
 `join` sends the invitation, signed manifest, owner and device public keys, and signatures that bind the owner, device, invitation, and manifest. It sends no private keys.
