@@ -1309,9 +1309,11 @@ async fn accept_manifest(
         .await
         .map_err(internal)?;
     if !repeat {
+        // The pair of the manifest left goes with it, in the same transaction.
         sqlx::query(
             "UPDATE devices SET manifest_hash = $1, owner_signature = $2, \
-             accept_owner_signature = $3, accept_device_signature = $4 \
+             accept_owner_signature = $3, accept_device_signature = $4, \
+             consent_manifest = NULL, consent_until = NULL \
              WHERE pseudonym = $5 AND manifest_hash = $6",
         )
         .bind(current.as_str())
@@ -1823,18 +1825,18 @@ async fn claim(
             grace::save_omissions(&mut tx, &claim.device, manifest_hash, omitted, now)
                 .await
                 .map_err(internal)?;
-            // The consent deadline of the device status replays this evaluation. A claim that ends
-            // denied, here or later, leaves no grace to count.
-            let consent = consent_replay(&decision, now).map(|until| {
-                (
-                    app.manifest.hash().as_str(),
-                    until.filter(|_| !claim_denied),
-                )
-            });
-            devices::record_consent(&mut tx, &claim.device, manifest_hash, consent)
-                .await
-                .map_err(internal)?;
         }
+        // The consent deadline of the device status replays this evaluation, also when the gateway
+        // refused the envelope before it. A denied claim stores no deadline, under the manifest
+        // enforced now.
+        let consent = if claim_denied {
+            Some((app.manifest.hash().as_str(), None))
+        } else {
+            consent_replay(&decision, now).map(|until| (app.manifest.hash().as_str(), until))
+        };
+        devices::record_consent(&mut tx, &claim.device, manifest_hash, consent)
+            .await
+            .map_err(internal)?;
         devices::record_claim(
             &mut tx,
             &claim.device,
@@ -7863,6 +7865,68 @@ grace = "1d"
             );
             assert_eq!(stored.as_deref(), Some("value"), "{cause:?}");
         }
+    }
+
+    /// A claim the gateway refuses in its envelope ends denied, and its consent pair holds no date.
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL"]
+    async fn a_claim_refused_in_its_envelope_clears_the_stored_consent_deadline() {
+        let a = manifest_a();
+        let (app, db) = test_app_with(DEMO, 10, 100).await;
+        store_version(&db, &a).await;
+        let older = device_on(&db, &a).await;
+        let claim = claim_under(&app, &older.device, &a).await;
+        let (status, body) = send_claim(&app, &older.device, &claim, Some(&a)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let (_, until): (Option<String>, Option<OffsetDateTime>) = sqlx::query_as(
+            "SELECT consent_manifest, consent_until FROM devices WHERE pseudonym = $1",
+        )
+        .bind(older.pseudonym.as_str())
+        .fetch_one(&db)
+        .await
+        .unwrap();
+        assert!(until.is_some(), "the first claim stores a deadline");
+
+        // The claim is two days old: the gateway refuses its envelope before the controls.
+        let mut claim = claim_under(&app, &older.device, &a).await;
+        claim.time -= time::Duration::days(2);
+        let (status, body) = send_claim(&app, &older.device, &claim, Some(&a)).await;
+        assert_ne!(status, StatusCode::OK, "{body}");
+        let stored: (Option<String>, Option<OffsetDateTime>) = sqlx::query_as(
+            "SELECT consent_manifest, consent_until FROM devices WHERE pseudonym = $1",
+        )
+        .bind(older.pseudonym.as_str())
+        .fetch_one(&db)
+        .await
+        .unwrap();
+        assert_eq!(stored, (Some(hash_of(DEMO)), None));
+    }
+
+    /// Accepting a manifest clears the consent pair, in the same transaction that moves the device.
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL"]
+    async fn accepting_a_manifest_clears_the_consent_pair() {
+        let a = manifest_a();
+        let (app, db) = test_app_with(DEMO, 10, 100).await;
+        store_version(&db, &a).await;
+        let owned = device_on(&db, &a).await;
+        let claim = claim_under(&app, &owned.device, &a).await;
+        let (status, body) = send_claim(&app, &owned.device, &claim, Some(&a)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let pair = || async {
+            sqlx::query_as::<_, (Option<String>, Option<OffsetDateTime>)>(
+                "SELECT consent_manifest, consent_until FROM devices WHERE pseudonym = $1",
+            )
+            .bind(owned.pseudonym.as_str())
+            .fetch_one(&db)
+            .await
+            .unwrap()
+        };
+        assert!(pair().await.1.is_some(), "the claim stores a deadline");
+        let req = accept_request(&app, &owned, &a).await;
+        let (status, body) = post_accept(&app, &req).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(pair().await, (None, None));
     }
 
     /// The consent deadline of the device status replays what the last claim evaluation said, and

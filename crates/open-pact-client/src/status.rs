@@ -563,6 +563,12 @@ async fn collect_with_pending(
                             .and_then(open_pact_core::timestamp::parse_rfc3339)
                             .map(timestamp);
                     }
+                    // The known date of the consent is the one the gateway named for this manifest.
+                    let deadline = report
+                        .manifest
+                        .as_ref()
+                        .and_then(|manifest| manifest.consent_deadline.clone())
+                        .unwrap_or_else(|| "Unknown; new controls can already be in grace.".into());
                     if live
                         .enforced
                         .as_ref()
@@ -574,7 +580,7 @@ async fn collect_with_pending(
                             "Review the changes and sign if you agree.",
                             &command,
                             "accept",
-                            "Unknown; new controls can already be in grace.",
+                            &deadline,
                         );
                     }
                     match live.log {

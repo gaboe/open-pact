@@ -441,6 +441,15 @@ async fn the_consent_deadline_comes_from_the_gateway_answer_for_the_enforced_man
         let report = fixture.report(true).await;
         let evidence = report.manifest.as_ref().unwrap();
         assert_eq!(evidence.consent_deadline.as_deref(), expected, "{state}");
+        if let Some(date) = expected {
+            // The issue line names the same date as the consent of the gateway answer.
+            let text = report.render();
+            assert!(
+                text.contains(&format!("Deadline: {date}")),
+                "{state}: {text}"
+            );
+            assert!(!text.contains("Deadline: Unknown"), "{state}: {text}");
+        }
         assert_eq!(
             report.render().contains("Consent deadline: "),
             expected.is_some(),

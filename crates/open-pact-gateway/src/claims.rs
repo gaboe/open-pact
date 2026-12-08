@@ -303,7 +303,7 @@ pub struct Purged {
 /// current retention is shorter. Then deletes the key of every month that has ended and no
 /// remaining claim uses. Store never creates the key of an ended month, so a claim in flight keeps
 /// its key. One transaction with a `retention_purge` log entry that holds only the counts; appends
-/// nothing when nothing was deleted.
+/// nothing when nothing was deleted. A device whose newest claim is past the cutoff loses its consent pair.
 pub async fn purge(db: &PgPool, retention: &Span, now: OffsetDateTime) -> anyhow::Result<Purged> {
     let cutoff = retention
         .before(now)
@@ -316,6 +316,14 @@ pub async fn purge(db: &PgPool, retention: &Span, now: OffsetDateTime) -> anyhow
         .execute(&mut *tx)
         .await?
         .rows_affected();
+    // A device whose newest claim is past retention keeps no consent pair: the claim that set it is gone.
+    sqlx::query(
+        "UPDATE devices SET consent_manifest = NULL, consent_until = NULL \
+         WHERE consent_manifest IS NOT NULL AND last_claim_at < $1",
+    )
+    .bind(cutoff)
+    .execute(&mut *tx)
+    .await?;
     let period_keys = sqlx::query(
         "DELETE FROM claim_keys k WHERE period < $1 \
          AND NOT EXISTS (SELECT 1 FROM claims c WHERE c.period = k.period)",
@@ -380,6 +388,45 @@ mod tests {
             period_of(at("2026-11-01T00:00:00Z")).to_string(),
             "2026-11-01"
         );
+    }
+
+    #[tokio::test]
+    #[ignore = "needs TEST_DATABASE_URL"]
+    async fn a_device_past_retention_loses_its_consent_pair() {
+        let db = testdb::fresh().await;
+        let short: Span = "1h".to_string().try_into().unwrap();
+        let old = Pseudonym::of(&PublicKey::from(&dev_key::generate()));
+        let recent = Pseudonym::of(&PublicKey::from(&dev_key::generate()));
+        for (device, seen) in [
+            (&old, "2026-10-15T08:00:00Z"),
+            (&recent, "2026-10-15T09:30:00Z"),
+        ] {
+            sqlx::query(
+                "INSERT INTO devices (pseudonym, manifest_hash, owner_key, owner_signature, salt, state, \
+                 last_claim_at, consent_manifest, consent_until) \
+                 VALUES ($1, 'sha256:a', '{}'::jsonb, 'sig', '00', 'approved', $2, 'sha256:b', $3)",
+            )
+            .bind(device.as_str())
+            .bind(at(seen))
+            .bind(at("2026-10-16T00:00:00Z"))
+            .execute(&db)
+            .await
+            .unwrap();
+        }
+        purge(&db, &short, at("2026-10-15T10:00:00Z"))
+            .await
+            .unwrap();
+        let rows: Vec<(String, Option<String>, Option<OffsetDateTime>)> =
+            sqlx::query_as("SELECT pseudonym, consent_manifest, consent_until FROM devices")
+                .fetch_all(&db)
+                .await
+                .unwrap();
+        let pair_of = |device: &Pseudonym| {
+            let row = rows.iter().find(|row| row.0 == device.as_str()).unwrap();
+            (row.1.clone(), row.2)
+        };
+        assert_eq!(pair_of(&old), (None, None));
+        assert_eq!(pair_of(&recent).0.as_deref(), Some("sha256:b"));
     }
 
     #[tokio::test]
