@@ -144,9 +144,7 @@ pub const WORDS: Words = Words {
         failed: |version: &str, error: &str| {
             format!("The update to {version} did not work: {error}")
         },
-        done: |version: &str| {
-            format!("open-pact {version} is installed. Quit the app and open it again to use it.")
-        },
+        done: |version: &str| format!("open-pact {version} is installed."),
         restart_windows: |version: &str| {
             format!("open-pact {version} is installed. Restart Windows to finish the update.")
         },
@@ -162,6 +160,7 @@ pub const WORDS: Words = Words {
         },
         update_button: "Update",
         retry_button: "Try again",
+        restart_button: "Restart open-pact",
         check_newer: |version: &str| format!("open-pact {version} is available."),
         check_newer_detail: |current: &str| format!("You have {current}."),
         check_later_button: "Later",

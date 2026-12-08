@@ -184,6 +184,7 @@ pub fn update_banner(
     w: &Words,
     state: &UpdateState,
     update: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    restart: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Option<Div> {
     let text = state.text(w)?;
     let (ink, _, wash) = tone_colors(if matches!(state, UpdateState::Failed(..)) {
@@ -206,14 +207,16 @@ pub fn update_banner(
             .font_weight(FontWeight::SEMIBOLD)
             .child(div().flex_1().min_w_0().child(text))
             .when_some(state.button(w), |strip, label| {
-                strip.child(
-                    Button::new("update")
-                        .label(label)
-                        .small()
-                        .primary()
-                        .disabled(state.running())
-                        .on_click(update),
-                )
+                let button = Button::new("update")
+                    .label(label)
+                    .small()
+                    .primary()
+                    .disabled(state.running());
+                strip.child(if state.restartable() {
+                    button.on_click(restart)
+                } else {
+                    button.on_click(update)
+                })
             }),
     )
 }
@@ -535,6 +538,27 @@ pub fn watch_outcome<V: 'static>(
         }
     })
     .detach();
+}
+
+/// The click on the restart button: starts the same install again after this process has ended,
+/// then quits. Nothing happens unless an update is installed and waits for a reopen. A launch that
+/// fails stays in the log and leaves the app open.
+pub fn restart_app<V: 'static>(current: &UpdateState, cx: &mut Context<V>, runner: &crate::Runner) {
+    if !current.restartable() {
+        return;
+    }
+    let exe = std::env::current_exe().unwrap_or_default();
+    let Some(call) = update::relaunch_invocation(
+        Platform::current(),
+        &exe.display().to_string(),
+        std::process::id(),
+    ) else {
+        return;
+    };
+    match runner.start_detached(std::path::Path::new(&call.program), &call.args) {
+        Ok(()) => cx.quit(),
+        Err(error) => runner.note("Restart open-pact", &error),
+    }
 }
 
 /// Starts the update command when the banner offers one, and shows its progress in the banner.

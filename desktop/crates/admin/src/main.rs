@@ -1372,6 +1372,11 @@ impl Render for AppView {
                         &mut view.update
                     });
                 }),
+                cx.listener(|this, _, _, cx| {
+                    if !this.busy {
+                        runner::desktop::restart_app(&this.update, cx, &this.admin.runner);
+                    }
+                }),
             ))
             .child(
                 div().flex().flex_1().min_h_0().child(

@@ -210,6 +210,8 @@ pub struct UpdateWords {
     pub scoop_global: fn(&str) -> String,
     pub update_button: &'static str,
     pub retry_button: &'static str,
+    /// The button of the banner that restarts the app into the version that is installed.
+    pub restart_button: &'static str,
     /// The dialog of "Check for Updates…": a newer release exists. The argument is the version.
     pub check_newer: fn(&str) -> String,
     /// The detail of that dialog. The argument is the running version.
@@ -2124,6 +2126,7 @@ mod tests {
             (EN.chrome.settings_damaged, CS.chrome.settings_damaged),
             (EN.update.update_button, CS.update.update_button),
             (EN.update.retry_button, CS.update.retry_button),
+            (EN.update.restart_button, CS.update.restart_button),
             (
                 EN.update.app_update_brings_cli,
                 CS.update.app_update_brings_cli,

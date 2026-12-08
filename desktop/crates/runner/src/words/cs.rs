@@ -176,9 +176,7 @@ pub const WORDS: Words = Words {
         failed: |version: &str, error: &str| {
             format!("Aktualizace na verzi {version} se nezdařila: {error}")
         },
-        done: |version: &str| {
-            format!("open-pact {version} je nainstalován. Ukončete aplikaci a znovu ji otevřete.")
-        },
+        done: |version: &str| format!("open-pact {version} je nainstalován."),
         restart_windows: |version: &str| {
             format!(
                 "open-pact {version} je nainstalován. Restartujte Windows, aby se aktualizace dokončila."
@@ -196,6 +194,7 @@ pub const WORDS: Words = Words {
         },
         update_button: "Aktualizovat",
         retry_button: "Zkusit znovu",
+        restart_button: "Restartovat open-pact",
         check_newer: |version: &str| format!("open-pact {version} je k dispozici."),
         check_newer_detail: |current: &str| format!("Máte verzi {current}."),
         check_later_button: "Později",

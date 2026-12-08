@@ -40,9 +40,7 @@ pub static ADMIN: Words = Words {
         available: |version: &str| format!("open-pact desktop {version} is available"),
         running: |version: &str| format!("Updating open-pact desktop to {version}"),
         failed: |version: &str, error: &str| format!("Update to {version} failed: {error}"),
-        done: |version: &str| {
-            format!("open-pact desktop {version} is installed. Reopen the app to use it.")
-        },
+        done: |version: &str| format!("open-pact desktop {version} is installed."),
         update_button: "Update",
         retry_button: "Try again",
         cli_available: |latest: &str| format!("Command line tool {latest} is available"),
@@ -123,7 +121,7 @@ mod tests {
         );
         assert_eq!(
             UpdateState::Done("0.1.1".into()).text(w).as_deref(),
-            Some("open-pact desktop 0.1.1 is installed. Reopen the app to use it.")
+            Some("open-pact desktop 0.1.1 is installed.")
         );
         assert_eq!(
             w.update.no_usable_version,
