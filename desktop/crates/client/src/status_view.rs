@@ -264,6 +264,12 @@ fn centre_of(tone: Tone, to_fix: usize) -> Centre {
     }
 }
 
+/// Whether every item the ring counts is a failed rule: no VPN probe, job, gateway answer or
+/// unmapped rejection.
+fn only_rules_counted(shown: &[IssueView], unmapped: usize) -> bool {
+    unmapped == 0 && shown.iter().all(|item| item.control.is_some())
+}
+
 /// The segments of the ring and how many of them are to fix. A segment is the result of a rule: an
 /// item that names a control. A stale background job, an unreachable gateway, a failed VPN probe, an
 /// update notice and the approval state are the state of the app or the network, so the ring does
@@ -418,14 +424,14 @@ impl AppView {
             total += 1;
             to_fix += 1;
         }
-        // The number in the ring is the number of the heading, which counts the consent as a thing.
-        let (centre_count, centre_word) = if pending {
-            (
-                runner::status_text::item_count(status, fixed),
-                w.issue.ring_things,
-            )
+        // The ring shows the number of the heading. Its word is the rules' word only when every
+        // counted item is a failed rule. A refusal can add a failing segment with no item, so the
+        // count is never below the segments.
+        let centre_count = runner::status_text::item_count(status, fixed).max(to_fix);
+        let centre_word = if !pending && only_rules_counted(&shown, unmapped) {
+            w.issue.ring_rules
         } else {
-            (to_fix, w.issue.ring_rules)
+            w.issue.ring_things
         };
         let bad = refused || head.tone == Tone::Bad;
         let fix_color = if bad { pal().bad } else { pal().warn };
@@ -758,8 +764,8 @@ impl AppView {
                                             id: ElementId::from("check"),
                                             button: Button::new("check")
                                                 .label(check_now.label)
-                                                // With waiting rules alone the consent is the main button.
-                                                .when(!pending_alone, |button| button.primary())
+                                                // The consent is the main button while it shows, also after a denial.
+                                                .when(!consent_alone, |button| button.primary())
                                                 .debug_selector(|| "check".to_owned())
                                                 .loading(check_now.loading)
                                                 // Without an icon the button shows no spinner, only a dimmed label.
@@ -1761,6 +1767,21 @@ mod tests {
         assert_eq!(centre_of(Tone::Idle, 0), Centre::Empty);
         // No rule fails, so the ring is not red or amber by count, and still no check mark.
         assert_eq!(ring_colors(false, 0, 0, false, false), vec![pal().warn]);
+    }
+
+    #[test]
+    fn the_ring_says_rules_only_when_every_counted_item_is_a_rule() {
+        let rules = [rule("firewall"), rule("disk_encryption")];
+        assert!(super::only_rules_counted(&rules, 0));
+        let mixed = [rule("firewall"), view("The signed VPN probe failed.")];
+        assert!(!super::only_rules_counted(&mixed, 0));
+        assert!(!super::only_rules_counted(&rules, 1));
+    }
+
+    #[test]
+    fn a_denied_consent_alone_keeps_the_consent_as_the_main_button() {
+        let report = runner::samples::report_pending_denied();
+        assert!(runner::status_text::consent_alone(&report, 0));
     }
 
     #[test]
