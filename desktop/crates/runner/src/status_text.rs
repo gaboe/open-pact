@@ -50,17 +50,28 @@ pub fn headline_fixed(status: &Report, w: &Words, fixed: usize) -> Headline {
     // The heading counts every row the screen lists under it. A failed VPN probe alone gets its own heading.
     let listed = listed_issues(status);
     let off_vpn = listed.iter().copied().any(is_vpn_probe);
-    let others = listed.len().saturating_sub(fixed);
     // New company rules wait for the owner. They are no item to fix: they have a consent of their own.
     let pending = status.issues.iter().any(is_waiting_manifest);
-    let count = others + usize::from(pending);
+    let count = item_count(status, fixed);
     let waiting = fixed > 0 && count == 0;
-    if pending && others == 0 && status.verdict == Verdict::ActionNeeded {
-        let date = pending_deadline(status).and_then(|end| (w.time.date)(zone::to_local(end)));
-        return Headline {
-            tone: Tone::Info,
-            heading: words.pending_title.into(),
-            detail: (words.pending_body)(date.as_deref()),
+    if consent_alone(status, fixed) {
+        // A denial means access already ended: the consent is the way back, not a calm notice.
+        let denied = status
+            .last_claim
+            .as_ref()
+            .is_some_and(|claim| claim.response == "denied");
+        return if denied {
+            Headline {
+                tone: Tone::Warn,
+                heading: words.pending_title.into(),
+                detail: last.unwrap_or_else(|| words.pending_body.into()),
+            }
+        } else {
+            Headline {
+                tone: Tone::Info,
+                heading: words.pending_title.into(),
+                detail: words.pending_body.into(),
+            }
         };
     }
     let fixes = listed
@@ -201,25 +212,18 @@ pub fn is_new_rules_answer(issue: &Issue) -> bool {
     split_answer(&issue.message).is_some_and(|answer| answer.body.contains(NEW_RULES_WAIT))
 }
 
-/// When access ends if the owner does not agree to the waiting rules: the earliest end of the
-/// gateway answers that name them. `None` when no answer gives a time.
-pub fn pending_deadline(status: &Report) -> Option<OffsetDateTime> {
-    let sent_at = status
-        .last_claim
-        .as_ref()
-        .and_then(|claim| claim.sent_at.as_deref())
-        .and_then(parse_rfc3339);
-    status
-        .issues
-        .iter()
-        .filter_map(|issue| {
-            let answer = split_answer(&issue.message)?;
-            if !answer.body.contains(NEW_RULES_WAIT) {
-                return None;
-            }
-            access_deadline(sent_at.or_else(|| parse_rfc3339(answer.at))?, answer.span?)
-        })
-        .min()
+/// The number the heading names: the listed items that are not fixed, and one more for the waiting
+/// rules.
+pub fn item_count(status: &Report, fixed: usize) -> usize {
+    let others = listed_issues(status).len().saturating_sub(fixed);
+    others + usize::from(status.issues.iter().any(is_waiting_manifest))
+}
+
+/// The waiting rules are the only open thing: no item to fix is left beside them.
+pub fn consent_alone(status: &Report, fixed: usize) -> bool {
+    status.issues.iter().any(is_waiting_manifest)
+        && listed_issues(status).len().saturating_sub(fixed) == 0
+        && status.verdict == Verdict::ActionNeeded
 }
 
 /// The items the screen lists as something to fix. New rules that wait for the owner are not one:

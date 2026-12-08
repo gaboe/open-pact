@@ -130,6 +130,13 @@ pub(super) fn review_pending(status: &Report) -> bool {
         .any(runner::status_text::is_waiting_manifest)
 }
 
+/// The device holds the manifest it signed: the badge of the rules card. A waiting new version
+/// changes nothing here, because the badge speaks of the signed one.
+pub(super) fn manifest_verified(held: Option<&open_pact_core::Manifest>, status: &Report) -> bool {
+    held.zip(status.manifest.as_ref())
+        .is_some_and(|(held, evidence)| held.hash() == &evidence.signed)
+}
+
 /// What reviewing a waiting manifest runs: the strip of the rules card and the card of the item
 /// both start it, so they cannot drift apart.
 pub(super) fn review_operation() -> Operation {
@@ -348,20 +355,14 @@ impl AppView {
             .held
             .or(device.manifest)
             .map(|manifest| manifest.body().issuer.clone());
-        let verified = device
-            .held
-            .zip(status.manifest.as_ref())
-            .is_some_and(|(held, evidence)| held.hash() == &evidence.signed);
+        let verified = manifest_verified(device.held, status);
         let version = self.card_version(status);
         let fixed = self.fixed_items(status);
         let mut head = headline_fixed(status, w, fixed);
         // New company rules wait for the consent: they are no item to fix, so the hero or a notice
         // asks for the consent. Alone they turn the hero blue.
         let pending = review_pending(status);
-        let pending_alone = pending && head.tone == Tone::Info;
-        let pending_end = runner::status_text::pending_deadline(status);
-        let pending_date =
-            pending_end.and_then(|end| (w.time.short_date)(runner::zone::to_local(end)));
+        let consent_alone = runner::status_text::consent_alone(status, fixed);
         let sent_at = status
             .last_claim
             .as_ref()
@@ -389,6 +390,12 @@ impl AppView {
                 .as_ref()
                 .is_some_and(|claim| claim.response == "denied");
 
+        // Access already ended: the hero is not the calm blue consent, but the consent stays its button.
+        if consent_alone && refused && head.tone == Tone::Info {
+            head.tone = Tone::Warn;
+        }
+        let pending_alone = consent_alone && !refused;
+
         // The hero: one segment per judged rule, the items to fix last.
         let rules = device.manifest.map_or(0, |manifest| {
             manifest
@@ -406,19 +413,20 @@ impl AppView {
             .count();
         let (mut total, mut to_fix) = ring_shape(rules, &shown, fixed, unmapped, refused);
         // Beside other fixes the waiting rules are one more thing to resolve, as the heading counts.
-        if pending && head.tone == Tone::Warn {
+        // The one deadline line is the note of the item that ends first, under the hero.
+        if pending && !consent_alone && head.tone == Tone::Warn {
             total += 1;
             to_fix += 1;
-            let nearest = shown
-                .iter()
-                .filter_map(|item| item.deadline)
-                .chain(pending_end)
-                .min()
-                .and_then(|at| (w.time.date)(runner::zone::to_local(at)));
-            if let Some(date) = nearest {
-                head.detail = (w.issue.nearest_deadline)(&date);
-            }
         }
+        // The number in the ring is the number of the heading, which counts the consent as a thing.
+        let (centre_count, centre_word) = if pending {
+            (
+                runner::status_text::item_count(status, fixed),
+                w.issue.ring_things,
+            )
+        } else {
+            (to_fix, w.issue.ring_rules)
+        };
         let bad = refused || head.tone == Tone::Bad;
         let fix_color = if bad { pal().bad } else { pal().warn };
         let centre_kind = if pending_alone {
@@ -437,52 +445,54 @@ impl AppView {
                 head.tone == Tone::Good,
             )
         };
-        let centre =
-            if centre_kind == Centre::Empty {
-                div().into_any_element()
-            } else if centre_kind == Centre::Check {
-                Icon::new(IconName::Check)
-                    .w(px(28.))
-                    .h(px(28.))
-                    .text_color(rgb(pal().good))
-                    .into_any_element()
-            } else if centre_kind == Centre::Notice && pending_alone {
-                Icon::new(IconName::Info)
-                    .w(px(28.))
-                    .h(px(28.))
-                    .text_color(rgb(pal().blue))
-                    .into_any_element()
-            } else if centre_kind == Centre::Notice {
-                Icon::new(IconName::TriangleAlert)
-                    .w(px(28.))
-                    .h(px(28.))
-                    .text_color(rgb(if bad { pal().bad } else { pal().warn_text }))
-                    .into_any_element()
+        let centre = if centre_kind == Centre::Empty {
+            div().into_any_element()
+        } else if centre_kind == Centre::Check {
+            Icon::new(IconName::Check)
+                .w(px(28.))
+                .h(px(28.))
+                .text_color(rgb(pal().good))
+                .into_any_element()
+        } else if centre_kind == Centre::Notice && pending_alone {
+            Icon::new(IconName::Info)
+                .w(px(28.))
+                .h(px(28.))
+                .text_color(rgb(pal().blue))
+                .into_any_element()
+        } else if centre_kind == Centre::Notice {
+            Icon::new(IconName::TriangleAlert)
+                .w(px(28.))
+                .h(px(28.))
+                .text_color(rgb(if bad { pal().bad } else { pal().warn_text }))
+                .into_any_element()
+        } else {
+            let ink = rgb(if fix_color == pal().bad {
+                pal().bad_ink
             } else {
-                let ink = rgb(if fix_color == pal().bad {
-                    pal().bad_ink
-                } else {
-                    pal().warn_ink
-                });
-                div()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .text_color(ink)
-                    .child(
-                        div()
-                            .text_size(px(22.))
-                            .line_height(px(22.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(to_fix.to_string()),
-                    )
-                    .child(div().text_size(px(10.)).line_height(px(10.)).child(
-                        (w.issue.ring_rules)(i64::try_from(to_fix).unwrap_or(i64::MAX)),
-                    ))
-                    .into_any_element()
-            };
+                pal().warn_ink
+            });
+            div()
+                .flex()
+                .flex_col()
+                .items_center()
+                .text_color(ink)
+                .child(
+                    div()
+                        .text_size(px(22.))
+                        .line_height(px(22.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(centre_count.to_string()),
+                )
+                .child(
+                    div()
+                        .text_size(px(10.))
+                        .line_height(px(10.))
+                        .child(centre_word(i64::try_from(centre_count).unwrap_or(i64::MAX))),
+                )
+                .into_any_element()
+        };
         // Alone, the waiting rules put their button in the hero.
-        let review_button = pending_alone.then(|| {
+        let review_button = consent_alone.then(|| {
             self.in_view(
                 "changes",
                 self.button(
@@ -783,12 +793,12 @@ impl AppView {
         );
         let mut view = column().gap(px(10.)).child(result);
         // Beside other fixes the consent is a blue notice right under the hero.
-        if pending && !pending_alone {
+        if pending && !consent_alone {
             view = view.child(
                 self.waiting_banner(
                     w,
                     cx,
-                    (w.status.pending_notice_title)(pending_date.as_deref()),
+                    w.status.pending_notice_title,
                     w.status.pending_notice_body,
                 )
                 .debug_selector(|| "pending-notice".to_owned()),
@@ -858,7 +868,7 @@ impl AppView {
             .chain(valid_from)
             .collect::<Vec<_>>()
             .join(" · ");
-        view = view.child(self.rules_card(w, cx, meta, verified, pending, pending_date));
+        view = view.child(self.rules_card(w, cx, meta, verified, pending));
         view = view.child(
             card()
                 .debug_selector(|| "auto-checks".to_owned())
@@ -1128,7 +1138,7 @@ impl AppView {
     }
 
     /// The company rules card: the company and its version, the badge when this computer holds the
-    /// version it signed, and, while a new version waits, a blue line with its deadline under a
+    /// version it signed, and, while a new version waits, a blue line under a
     /// divider. The consent itself is asked in the hero or the notice, not here. A click on the top
     /// row opens the Company rules.
     fn rules_card(
@@ -1138,7 +1148,6 @@ impl AppView {
         meta: String,
         verified: bool,
         waiting: bool,
-        deadline: Option<String>,
     ) -> Div {
         let top = self.rules_row(w, cx, meta, verified);
         card()
@@ -1163,13 +1172,7 @@ impl AppView {
                                 .text_color(rgb(pal().blue_ink))
                                 .child(w.status.rules_new_version),
                         )
-                        .child(
-                            pill(
-                                (w.status.rules_waiting_pill)(deadline.as_deref()),
-                                Tone::Info,
-                            )
-                            .flex_none(),
-                        ),
+                        .child(pill(w.status.rules_waiting_pill, Tone::Info).flex_none()),
                 )
             })
     }
@@ -1494,27 +1497,100 @@ mod tests {
     }
 
     #[test]
-    fn waiting_rules_alone_give_the_blue_hero_with_the_date_and_no_fix_count() {
+    fn waiting_rules_alone_give_the_blue_hero_with_no_date_and_no_fix_count() {
         let w = Lang::En.words();
-        let report = runner::samples::report_pending_rules();
-        let head = headline_fixed(&report, w, 0);
-        assert_eq!(head.tone, Tone::Info);
-        assert_eq!(head.heading, w.issue.pending_title);
-        // The answer of 16 Nov 10:53 gives 7 days.
-        assert!(head.detail.contains("23 Nov 2026"), "{}", head.detail);
-        assert!(head.detail.starts_with("The company requires them by"));
-        assert!(!head.heading.contains("Fix"));
-        // No date is known: the sentence drops it.
-        let undated = headline_fixed(&runner::samples::report_card_waiting(), w, 0);
-        assert_eq!(undated.tone, Tone::Info);
-        assert_eq!(undated.detail, (w.issue.pending_body)(None));
-        assert!(!undated.detail.contains("by"));
+        // The gateway answer of the sample names "access ends in 7d" for an unknown manifest: the
+        // client takes no date from the text of an answer, so no date is shown.
+        for report in [
+            runner::samples::report_pending_rules(),
+            runner::samples::report_card_waiting(),
+        ] {
+            let head = headline_fixed(&report, w, 0);
+            assert_eq!(head.tone, Tone::Info);
+            assert_eq!(head.heading, w.issue.pending_title);
+            assert_eq!(head.detail, w.issue.pending_body);
+            assert!(!head.heading.contains("Fix"));
+            assert!(!head.detail.chars().any(|c| c.is_ascii_digit()));
+            assert!(!head.detail.contains("ends"), "{}", head.detail);
+        }
         // No ring segment is to fix, and Czech has its own words.
         let (_, to_fix) = ring_shape(0, &[], 0, 0, false);
         assert_eq!(to_fix, 0);
-        let cs = headline_fixed(&report, Lang::Cs.words(), 0);
+        let cs = headline_fixed(
+            &runner::samples::report_pending_rules(),
+            Lang::Cs.words(),
+            0,
+        );
         assert_eq!(cs.heading, "Odsouhlaste nová pravidla firmy");
-        assert!(cs.detail.contains("23. 11. 2026"), "{}", cs.detail);
+        assert!(!cs.detail.contains("skončí"), "{}", cs.detail);
+        assert!(
+            !cs.detail.chars().any(|c| c.is_ascii_digit()),
+            "{}",
+            cs.detail
+        );
+    }
+
+    #[test]
+    fn waiting_rules_after_a_denial_are_no_calm_blue_consent() {
+        let report = runner::samples::report_pending_denied();
+        assert!(runner::status_text::consent_alone(&report, 0));
+        for lang in [Lang::En, Lang::Cs] {
+            let w = lang.words();
+            let head = headline_fixed(&report, w, 0);
+            assert_eq!(head.tone, Tone::Warn, "denied keeps the warning tone");
+            assert_eq!(head.heading, w.issue.pending_title);
+            // The line is the denial; no sentence says that access will end later.
+            assert!(
+                head.detail.contains("10:53") || head.detail.contains("16"),
+                "{}",
+                head.detail
+            );
+            assert_ne!(head.detail, w.issue.pending_body);
+        }
+        let cs = headline_fixed(&report, Lang::Cs.words(), 0);
+        assert!(!cs.detail.contains("Potom skončí"), "{}", cs.detail);
+        // The consent stays the one thing the heading counts, so the ring shows one segment and
+        // reads "1 thing", the number of the heading.
+        assert_eq!(runner::status_text::item_count(&report, 0), 1);
+        let (total, to_fix) = ring_shape(0, &[], 0, 0, true);
+        assert_eq!((total, to_fix), (1, 1));
+    }
+
+    #[test]
+    fn the_ring_number_is_the_number_of_the_heading() {
+        let w = Lang::En.words();
+        let report = runner::samples::report_pending_and_fix();
+        let count = runner::status_text::item_count(&report, 0);
+        assert_eq!(count, 3);
+        assert_eq!(
+            headline_fixed(&report, w, 0).heading,
+            (w.issue.resolve_many)(3)
+        );
+        assert_eq!((w.issue.ring_things)(3), "things");
+        assert_eq!((Lang::Cs.words().issue.ring_things)(3), "věci");
+        // Without waiting rules the count and the word stay those of the rules.
+        let fix = runner::samples::report_card_fix();
+        assert_eq!(runner::status_text::item_count(&fix, 0), 2);
+    }
+
+    #[test]
+    fn the_signed_version_is_verified_while_the_consent_is_pending() {
+        let card = runner::samples::manifest_card();
+        for report in [
+            runner::samples::report_card_waiting(),
+            runner::samples::report_pending_rules(),
+            runner::samples::report_pending_and_fix(),
+        ] {
+            assert!(review_pending(&report));
+            assert!(super::manifest_verified(Some(&card), &report));
+            assert!(!super::manifest_verified(None, &report));
+        }
+        // Another held manifest is not the signed one.
+        let other = runner::samples::manifest();
+        assert!(!super::manifest_verified(
+            Some(&other),
+            &runner::samples::report_card_waiting()
+        ));
     }
 
     #[test]

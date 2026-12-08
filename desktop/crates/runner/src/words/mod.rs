@@ -539,10 +539,10 @@ pub struct StatusWords {
     pub rules_valid_from: fn(&str) -> String,
     /// The blue line of the company rules card that names the version that waits.
     pub rules_new_version: &'static str,
-    /// The blue pill beside it, with the date the company requires the consent by, when known.
-    pub rules_waiting_pill: fn(Option<&str>) -> String,
+    /// The blue pill beside it.
+    pub rules_waiting_pill: &'static str,
     /// The blue notice under the hero when other fixes exist too: its title and its line.
-    pub pending_notice_title: fn(Option<&str>) -> String,
+    pub pending_notice_title: &'static str,
     pub pending_notice_body: &'static str,
     pub rules_checks_heading: &'static str,
     pub rules_col_rule: &'static str,
@@ -590,6 +590,8 @@ pub struct IssueWords {
     pub fix_many: fn(i64) -> String,
     /// The caption under the number of the ring: what the number counts.
     pub ring_rules: fn(i64) -> &'static str,
+    /// The caption of the ring when the count is that of the heading, which counts the consent too.
+    pub ring_things: fn(i64) -> &'static str,
     pub fix_below: &'static str,
     pub fix_below_one: &'static str,
     pub fix_below_unfixed: &'static str,
@@ -642,13 +644,11 @@ pub struct IssueWords {
     pub read_now_note: &'static str,
     /// The heading when every item waits only for the company check.
     pub fixes_wait: &'static str,
-    /// The hero when the new company rules are the only open item, and its line with the date.
+    /// The hero when the new company rules are the only open item, and its line.
     pub pending_title: &'static str,
-    pub pending_body: fn(Option<&str>) -> String,
+    pub pending_body: &'static str,
     /// The hero when the new rules wait beside other fixes: the count of every open item.
     pub resolve_many: fn(i64) -> String,
-    /// The line under that hero: the nearest of all deadlines.
-    pub nearest_deadline: fn(&str) -> String,
     pub could_not_be_read: fn(&str) -> String,
     pub finding: fn(&str, &str, &str) -> String,
     pub at_least: fn(&str, &str) -> String,
@@ -1223,6 +1223,9 @@ pub(crate) mod wording_checks {
             EN.issue.fixed_waiting,
             EN.issue.fixes_wait,
             EN.issue.pending_title,
+            EN.issue.pending_body,
+            EN.status.rules_waiting_pill,
+            EN.status.pending_notice_title,
             EN.issue.five_minutes_or_less,
             EN.issue.install_job,
             EN.issue.turn_off_job,
@@ -1485,6 +1488,12 @@ pub(crate) mod wording_checks {
             (EN.issue.required_label, CS.issue.required_label),
             (EN.issue.fixes_wait, CS.issue.fixes_wait),
             (EN.issue.pending_title, CS.issue.pending_title),
+            (EN.issue.pending_body, CS.issue.pending_body),
+            (EN.status.rules_waiting_pill, CS.status.rules_waiting_pill),
+            (
+                EN.status.pending_notice_title,
+                CS.status.pending_notice_title,
+            ),
             (EN.issue.five_minutes_or_less, CS.issue.five_minutes_or_less),
             (EN.issue.install_job, CS.issue.install_job),
             (EN.issue.turn_off_job, CS.issue.turn_off_job),
@@ -1750,49 +1759,14 @@ pub(crate) mod wording_checks {
         );
         for (name, en_text, cs_text) in [
             (
-                "IssueWords::pending_body",
-                (en.issue.pending_body)(Some("x")),
-                (cs.issue.pending_body)(Some("x")),
-            ),
-            (
-                "IssueWords::pending_body none",
-                (en.issue.pending_body)(None),
-                (cs.issue.pending_body)(None),
-            ),
-            (
                 "IssueWords::resolve_many",
                 (en.issue.resolve_many)(3),
                 (cs.issue.resolve_many)(3),
             ),
             (
-                "IssueWords::nearest_deadline",
-                (en.issue.nearest_deadline)("x"),
-                (cs.issue.nearest_deadline)("x"),
-            ),
-            (
                 "StatusWords::rules_valid_from",
                 (en.status.rules_valid_from)("x"),
                 (cs.status.rules_valid_from)("x"),
-            ),
-            (
-                "StatusWords::rules_waiting_pill",
-                (en.status.rules_waiting_pill)(Some("x")),
-                (cs.status.rules_waiting_pill)(Some("x")),
-            ),
-            (
-                "StatusWords::rules_waiting_pill none",
-                (en.status.rules_waiting_pill)(None),
-                (cs.status.rules_waiting_pill)(None),
-            ),
-            (
-                "StatusWords::pending_notice_title",
-                (en.status.pending_notice_title)(Some("x")),
-                (cs.status.pending_notice_title)(Some("x")),
-            ),
-            (
-                "StatusWords::pending_notice_title none",
-                (en.status.pending_notice_title)(None),
-                (cs.status.pending_notice_title)(None),
             ),
         ] {
             assert_ne!(en_text, cs_text, "{name}");

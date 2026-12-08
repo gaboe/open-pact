@@ -4606,6 +4606,14 @@ fn snapshots(output: PathBuf) {
             Screen::Status(Arc::new(samples::report_pending_and_fix())),
         ),
         (
+            "client-b-pending-denied",
+            Screen::Status(Arc::new(samples::report_pending_denied())),
+        ),
+        (
+            "client-b-pending-denied-cs",
+            Screen::Status(Arc::new(samples::report_pending_denied())),
+        ),
+        (
             "client-b-waiting-job",
             Screen::Status(Arc::new(samples::report_card_waiting_job())),
         ),

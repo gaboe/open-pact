@@ -548,9 +548,19 @@ pub fn manifest_card() -> open_pact_core::Manifest {
         .expect("a fictional manifest")
 }
 
+/// The device holds and signed the manifest of the card pictures, so the rules card shows the badge.
+fn sign_card_manifest(report: &mut Report) {
+    let card = manifest_card().hash().clone();
+    if let Some(evidence) = report.manifest.as_mut() {
+        evidence.signed = card.clone();
+        evidence.enforced = Some(card);
+    }
+}
+
 /// Two items to fix of six rules, the company agrees with the manifest, access ends in 14 hours.
 pub fn report_card_fix() -> Report {
     let mut report = online();
+    sign_card_manifest(&mut report);
     report.limitations = Vec::new();
     report.last_claim = Some(ClaimEvidence {
         sent_at: Some("2026-11-16T10:53:00Z".into()),
@@ -608,8 +618,8 @@ pub fn report_card_waiting() -> Report {
     report
 }
 
-/// New rules wait for the owner and the last answer of the gateway named the end of access: the
-/// only open item, with a date for the hero.
+/// New rules wait for the owner and the last answer of the gateway refused them nothing yet: the
+/// only open item. The answer names a time, but the client shows no date from it.
 pub fn report_pending_rules() -> Report {
     let mut report = report_card_waiting();
     report.issues.push(issue(
@@ -619,6 +629,19 @@ pub fn report_pending_rules() -> Report {
         None,
         "about 2026-11-23T10:53:00Z (gateway said 'access ends in 7d' at 2026-11-16T10:53:00Z)",
     ));
+    report
+}
+
+/// The waiting rules after a denial: access already ended, and the consent is the way back.
+pub fn report_pending_denied() -> Report {
+    let mut report = report_pending_rules();
+    if let Some(claim) = report.last_claim.as_mut() {
+        claim.response = "denied".into();
+        claim.reasons = vec![
+            "Gateway at 2026-11-16T10:53:00Z: password_min_length is required by a new manifest that waits for your acceptance".into(),
+        ];
+    }
+    report.issues[1].message = "Gateway at 2026-11-16T10:53:00Z: password_min_length is required by a new manifest that waits for your acceptance; run `open-pact-client accept`".into();
     report
 }
 
@@ -686,6 +709,7 @@ pub fn report_gateway_unknown() -> Report {
 /// Everything in order, the company agrees with the manifest.
 pub fn report_card_good() -> Report {
     let mut report = online();
+    sign_card_manifest(&mut report);
     report.limitations = Vec::new();
     report.verdict = Verdict::NoKnownProblem;
     report.exit_code = 0;

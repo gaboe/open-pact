@@ -472,14 +472,8 @@ pub const WORDS: Words = Words {
         rules_card_version: |number: i64| format!("version {number}"),
         rules_valid_from: |date: &str| format!("version from {date} applies"),
         rules_new_version: "New version",
-        rules_waiting_pill: |date: Option<&str>| match date {
-            Some(date) => format!("Waiting for your consent · by {date}"),
-            None => "Waiting for your consent".to_owned(),
-        },
-        pending_notice_title: |date: Option<&str>| match date {
-            Some(date) => format!("Accept the new rules by {date}."),
-            None => "Accept the company's new rules.".to_owned(),
-        },
+        rules_waiting_pill: "Waiting for your consent",
+        pending_notice_title: "Accept the company's new rules.",
         pending_notice_body: "Read what changes.",
         rules_checks_heading: "What the company checks",
         rules_col_rule: "Rule",
@@ -523,6 +517,7 @@ pub const WORDS: Words = Words {
         fix_one: "Fix 1 thing",
         fix_many: |count: i64| format!("Fix {count} things"),
         ring_rules: |count: i64| if count == 1 { "rule" } else { "rules" },
+        ring_things: |count: i64| if count == 1 { "thing" } else { "things" },
         fix_below: "Fix the items below, then press Check now.",
         fix_below_one: "Fix the item below, then press Check now.",
         fix_below_unfixed: "Fix the items not marked Fixed, then press Check now.",
@@ -611,15 +606,8 @@ pub const WORDS: Words = Words {
         read_now_note: "read now",
         fixes_wait: "Fixes wait for the company check",
         pending_title: "Accept the company's new rules",
-        pending_body: |date: Option<&str>| match date {
-            Some(date) => format!(
-                "The company requires them by {date}. After that, access to the company network ends."
-            ),
-            None => "The company requires them. After that, access to the company network ends."
-                .to_owned(),
-        },
+        pending_body: "The company requires them.",
         resolve_many: |count: i64| format!("Resolve {count} things"),
-        nearest_deadline: |date: &str| format!("Nearest deadline {date}."),
         could_not_be_read: |name: &str| format!("The app could not check {name}"),
         finding: |name: &str, value: &str, required: &str| {
             format!("{name} is {value}, it must be {required}")
