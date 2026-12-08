@@ -6,7 +6,6 @@ use gpui_component::{
     button::{Button, ButtonVariants},
     checkbox::Checkbox,
     input::{Input, InputState},
-    switch::Switch,
 };
 use gpui_kit_assets::IconName;
 use open_pact_client::{
@@ -4216,7 +4215,10 @@ impl Render for AppView {
             .child(terminal_drawer_with(
                 w,
                 self.terminal,
-                || Details::operations(w, &self.engine.log, &self.runner),
+                || {
+                    Details::operations(w, &self.engine.log, &self.runner)
+                        .with_schedule(w, self.schedule_line())
+                },
                 StripCopy {
                     note: self.copy_note.outcome(),
                     on_copy: Box::new({
@@ -5957,7 +5959,7 @@ mod tests {
     }
 
     /// The status lists the hero, the consent notice, the update of the CLI, what is to fix, the
-    /// rejection, the company rules and then the automatic checks, in this order. The waiting rules
+    /// rejection, and the company rules, in this order. There is no card or switch for the automatic checks: the schedule is the company's. The waiting rules
     /// are no card to fix; the automatic check that names the same manifest is no card either.
     #[cfg(feature = "snapshot")]
     #[gpui::test]
@@ -5982,7 +5984,6 @@ mod tests {
         let rejection = bounds(cx, "rejection-panel");
         let rules = bounds(cx, "rules");
         let pending = bounds(cx, "rules-pending");
-        let auto = bounds(cx, "auto-checks");
         let refresh = bounds(cx, "refresh");
         assert!(
             cx.debug_bounds("item-card-2").is_none(),
@@ -6004,8 +6005,11 @@ mod tests {
             rules.bottom() <= pending.bottom(),
             "the line is in the rules card"
         );
-        assert!(rules.bottom() <= auto.top());
-        assert!(auto.bottom() <= refresh.top());
+        assert!(
+            cx.debug_bounds("auto-checks").is_none() && cx.debug_bounds("schedule").is_none(),
+            "no card and no switch for the automatic checks"
+        );
+        assert!(rules.bottom() <= refresh.top());
     }
 
     /// Waiting rules alone: the review button is in the hero, Check now is the secondary button,

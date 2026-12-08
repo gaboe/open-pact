@@ -301,7 +301,7 @@ pub const WORDS: Words = Words {
     setup: SetupWords {
         plan_heading: "When you press Agree and join, the app will:",
         schedule_note: |policy: &str| {
-            format!("{policy} You can turn automatic checks off later on the main screen.")
+            format!("{policy} Your agreement includes these automatic checks.")
         },
         no_schedule: "Your company did not turn on automatic checks. Press Check now to send a result.",
         approve_title: "Finish setting up this computer",
@@ -368,7 +368,13 @@ pub const WORDS: Words = Words {
             )
         },
         hide_other_systems: "Hide rules for other systems",
-        send_results_automatically: "Automatic checks",
+        schedule_details: |policy: &str, on: bool| {
+            format!(
+                "Automatic checks: {}. Schedule of the company rules: {}.",
+                if on { "on" } else { "off" },
+                policy.trim_end_matches('.')
+            )
+        },
         last_result: "Last result",
         last_scheduled_result: "Last automatic result",
         none_saved_yet: "None yet",
@@ -433,7 +439,7 @@ pub const WORDS: Words = Words {
         removed_item: "removed",
         widened_note: "The new rules change when the app checks or sends results. When automatic checks are on, they follow the new rules once you agree.",
         sending_not_on: "The manifest is signed, but automatic checks did not turn on.",
-        widened_on_note: "Agreeing turns automatic checks on with the schedule shown. The switch on the main screen turns them off again.",
+        widened_on_note: "Agreeing turns automatic checks on with the schedule shown.",
         later: "Later",
         review_and_sign: "Review and agree",
         company_rules: "Company rules",
@@ -489,7 +495,7 @@ pub const WORDS: Words = Words {
         rules_sent_keep: "How long",
         rules_kept_for: |time: &str| format!("the company keeps results for {time}"),
         rules_schedule: |policy: &str| {
-            format!("{policy} The switch on the main screen turns automatic checks on or off.")
+            format!("{policy} Your agreement to the rules includes these automatic checks.")
         },
         rules_history_heading: "Version history",
         rules_version_name: |number: i64| format!("Version {number}"),
@@ -1059,6 +1065,15 @@ const LIBRARY: &[(&str, &str)] = &[
     (
         "Automatic sending is on, but the signed manifest has no schedule.",
         "Automatic checks are on, but your company's rules do not say when to run them.",
+    ),
+    (
+        "Automatic sending is off, but the signed manifest has a schedule.",
+        "Automatic checks are off, but your company's rules set a schedule for them.",
+    ),
+    ("Turn automatic sending on.", "Turn automatic checks on."),
+    (
+        "No automatic claim runs until sending is on.",
+        "No automatic check runs until you turn them on.",
     ),
     (
         "The OS job could not be inspected.",

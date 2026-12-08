@@ -434,7 +434,9 @@ pub struct StatusWords {
     pub other_systems_rules: fn(i64) -> String,
     /// The row that folds those rules again, while they are open.
     pub hide_other_systems: &'static str,
-    pub send_results_automatically: &'static str,
+    /// The line of the Details for IT about automatic checks: the schedule of the company rules in
+    /// words, and whether the checks are on.
+    pub schedule_details: fn(&str, bool) -> String,
     pub last_result: &'static str,
     pub last_scheduled_result: &'static str,
     pub none_saved_yet: &'static str,
@@ -480,7 +482,7 @@ pub struct StatusWords {
     pub removed_item: &'static str,
     pub widened_note: &'static str,
     /// Added to `widened_note` when the manifest adds a schedule to a device that had none:
-    /// agreeing turns automatic checks on, and the switch turns them off again.
+    /// agreeing turns automatic checks on.
     pub widened_on_note: &'static str,
     /// Starts the warning that the status screen shows when the accept signed but automatic checks
     /// did not turn on. The library's note follows it.
@@ -1137,7 +1139,6 @@ pub(crate) mod wording_checks {
             EN.status.show_every_check,
             EN.status.hide_every_check,
             EN.status.hide_other_systems,
-            EN.status.send_results_automatically,
             EN.status.last_result,
             EN.status.last_scheduled_result,
             EN.status.none_saved_yet,
@@ -1344,6 +1345,27 @@ pub(crate) mod wording_checks {
     }
 
     #[test]
+    fn the_details_line_says_the_schedule_of_the_rules_and_whether_the_checks_are_on() {
+        let policy = "every 55 min.";
+        assert_eq!(
+            (EN.status.schedule_details)(policy, true),
+            "Automatic checks: on. Schedule of the company rules: every 55 min."
+        );
+        assert_eq!(
+            (EN.status.schedule_details)(policy, false),
+            "Automatic checks: off. Schedule of the company rules: every 55 min."
+        );
+        assert_eq!(
+            (CS.status.schedule_details)(policy, true),
+            "Automatické kontroly: zapnuté. Plán podle pravidel firmy: every 55 min."
+        );
+        assert_eq!(
+            (CS.status.schedule_details)(policy, false),
+            "Automatické kontroly: vypnuté. Plán podle pravidel firmy: every 55 min."
+        );
+    }
+
+    #[test]
     fn every_czech_static_text_differs_from_its_english_text() {
         // A const table: its pairs are read at compile time, so no pair takes stack in the test
         // thread, whatever the number of texts.
@@ -1354,10 +1376,6 @@ pub(crate) mod wording_checks {
             (EN.status.show_every_check, CS.status.show_every_check),
             (EN.status.hide_every_check, CS.status.hide_every_check),
             (EN.status.hide_other_systems, CS.status.hide_other_systems),
-            (
-                EN.status.send_results_automatically,
-                CS.status.send_results_automatically,
-            ),
             (EN.status.last_result, CS.status.last_result),
             (
                 EN.status.last_scheduled_result,

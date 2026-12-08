@@ -841,6 +841,9 @@ enum Block {
         outcome: String,
         failed: bool,
     },
+    /// The automatic checks of the company rules: the schedule in words, and whether it is on.
+    #[cfg(feature = "client")]
+    Schedule(String),
     /// A blank line between the operations and the commands.
     #[cfg(feature = "client")]
     Gap,
@@ -859,6 +862,8 @@ impl Block {
             | Block::Stdout(text)
             | Block::Stderr(text)
             | Block::Exit(text) => text.clone(),
+            #[cfg(feature = "client")]
+            Block::Schedule(text) => text.clone(),
             #[cfg(feature = "client")]
             Block::Operation {
                 at, name, outcome, ..
@@ -908,6 +913,8 @@ impl Block {
                         }))
                         .child(outcome.clone()),
                 ),
+            #[cfg(feature = "client")]
+            Block::Schedule(text) => div().text_color(rgb(pal().term_ink)).child(text.clone()),
             #[cfg(feature = "client")]
             Block::Gap => div().h(px(8.)),
             Block::Stdin(text) | Block::Stdout(text) | Block::Exit(text) => {
@@ -981,6 +988,24 @@ impl Details {
         }
         command_blocks(w, &logs, &mut blocks);
         Self(blocks)
+    }
+
+    /// Puts the line about the automatic checks of the company rules first, above the operations.
+    /// `schedule` is the policy in words and whether the checks are on; none when the signed
+    /// rules set no schedule.
+    #[cfg(feature = "client")]
+    pub fn with_schedule(mut self, w: &Words, schedule: Option<(&str, bool)>) -> Self {
+        if let Some((policy, on)) = schedule {
+            self.0.insert(
+                0,
+                Block::Schedule((w.status.schedule_details)(
+                    &crate::words::policy_text(w, policy),
+                    on,
+                )),
+            );
+            self.0.insert(1, Block::Gap);
+        }
+        self
     }
 
     /// The text of every drawn block, one block after the other. Copy copies this.
@@ -2888,6 +2913,31 @@ mod copy_text_tests {
             "{}",
             czech.text()
         );
+    }
+
+    #[cfg(feature = "client")]
+    #[test]
+    fn the_details_start_with_the_schedule_of_the_rules_and_whether_it_is_on() {
+        let log = crate::engine::OperationLog::default();
+        let runner = runner_with(vec![]);
+        let policy = "every 55 min while you are on the company VPN";
+        let on = Details::operations(&EN, &log, &runner).with_schedule(&EN, Some((policy, true)));
+        assert!(on.has_content(), "the schedule line is content, not a note");
+        assert_eq!(
+            on.text(),
+            format!(
+                "Automatic checks: on. Schedule of the company rules: {policy}.\n\n{}",
+                EN.chrome.no_operations
+            )
+        );
+        let off = Details::operations(&CS, &log, &runner).with_schedule(&CS, Some((policy, false)));
+        assert!(
+            off.text().starts_with("Automatické kontroly: vypnuté."),
+            "{}",
+            off.text()
+        );
+        let none = Details::operations(&EN, &log, &runner).with_schedule(&EN, None);
+        assert_eq!(none.text(), EN.chrome.no_operations);
     }
 
     #[cfg(feature = "client")]

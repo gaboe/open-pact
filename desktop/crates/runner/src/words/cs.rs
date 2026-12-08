@@ -342,7 +342,7 @@ pub const WORDS: Words = Words {
     setup: SetupWords {
         plan_heading: "Po stisknutí Souhlasit a zaregistrovat aplikace provede tyto kroky:",
         schedule_note: |policy: &str| {
-            format!("{policy} Automatické kontroly můžete později vypnout na hlavní obrazovce.")
+            format!("{policy} Váš souhlas zahrnuje tyto automatické kontroly.")
         },
         no_schedule: "Firma nezapnula automatické kontroly. Výsledek odešlete tlačítkem Zkontrolovat teď.",
         approve_title: "Dokončete nastavení tohoto počítače",
@@ -413,7 +413,13 @@ pub const WORDS: Words = Words {
             )
         },
         hide_other_systems: "Skrýt pravidla pro jiné systémy",
-        send_results_automatically: "Automatické kontroly",
+        schedule_details: |policy: &str, on: bool| {
+            format!(
+                "Automatické kontroly: {}. Plán podle pravidel firmy: {}.",
+                if on { "zapnuté" } else { "vypnuté" },
+                policy.trim_end_matches('.')
+            )
+        },
         last_result: "Poslední výsledek",
         last_scheduled_result: "Poslední automatický výsledek",
         none_saved_yet: "Zatím žádný",
@@ -478,7 +484,7 @@ pub const WORDS: Words = Words {
         removed_item: "odebráno",
         widened_note: "Nová pravidla mění, kdy aplikace kontroluje nebo odesílá výsledky. Když jsou automatické kontroly zapnuté, po vašem souhlasu se řídí novými pravidly.",
         sending_not_on: "Manifest je podepsaný, ale automatické kontroly se nezapnuly.",
-        widened_on_note: "Souhlasem se automatické kontroly zapnou s ukázaným plánem. Přepínač na hlavní obrazovce je znovu vypne.",
+        widened_on_note: "Souhlasem se automatické kontroly zapnou s ukázaným plánem.",
         later: "Později",
         review_and_sign: "Zkontrolovat a souhlasit",
         company_rules: "Pravidla firmy",
@@ -541,7 +547,7 @@ pub const WORDS: Words = Words {
         rules_sent_keep: "Jak dlouho",
         rules_kept_for: |time: &str| format!("firma výsledky uchovává {time}"),
         rules_schedule: |policy: &str| {
-            format!("{policy} Přepínač na hlavní obrazovce automatické kontroly zapíná a vypíná.")
+            format!("{policy} Souhlas s pravidly zahrnuje tyto automatické kontroly.")
         },
         rules_history_heading: "Historie verzí",
         rules_version_name: |number: i64| format!("Verze {number}"),
@@ -1182,6 +1188,18 @@ const LIBRARY: &[(&str, &str)] = &[
     (
         "Automatic sending is on, but the signed manifest has no schedule.",
         "Automatické kontroly jsou zapnuté, ale pravidla firmy neurčují, kdy je spouštět.",
+    ),
+    (
+        "Automatic sending is off, but the signed manifest has a schedule.",
+        "Automatické kontroly jsou vypnuté, ale pravidla firmy pro ně určují plán.",
+    ),
+    (
+        "Turn automatic sending on.",
+        "Zapněte automatické kontroly.",
+    ),
+    (
+        "No automatic claim runs until sending is on.",
+        "Dokud automatické kontroly nezapnete, žádná neběží.",
     ),
     (
         "The OS job could not be inspected.",

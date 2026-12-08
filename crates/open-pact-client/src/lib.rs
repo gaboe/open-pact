@@ -5567,6 +5567,20 @@ fn accept_turns_sending_on(config: &device_config::DeviceConfig, schedule_define
         && !config.join_is_unfinished()
 }
 
+/// Whether signing a new manifest turns sending on. The company sets the schedule and signing is
+/// the owner's agreement to it, so an earlier `schedule off` does not hold: only an unfinished
+/// join or a pending SYSTEM job does. The retry of an accept that already signed keeps
+/// `accept_turns_sending_on`, which respects the owner's off.
+fn signing_turns_sending_on(config: &device_config::DeviceConfig, schedule_defined: bool) -> bool {
+    accept_turns_sending_on(
+        &device_config::DeviceConfig {
+            owner_chose_off: false,
+            ..config.clone()
+        },
+        schedule_defined,
+    )
+}
+
 /// What `accept` says when only an unfinished join stops it from turning sending on: the owner
 /// finishes the join first.
 fn finish_join_first(
@@ -5685,12 +5699,12 @@ async fn accept_expecting(
         return Ok(ExitCode::from(2));
     }
     let widened = schedule_widened(old.body().schedule.as_ref(), new.body().schedule.as_ref());
-    // Agreeing to a manifest with a schedule turns sending on unless the owner chose off, as a
-    // join does. Sending that is on stays on and follows the new manifest.
-    let turn_on_sending = sending_turns_on(home, &new);
+    // Agreeing to a manifest with a schedule turns sending on, also after a `schedule off`: the
+    // company sets the schedule and the signature agrees to it. Sending that is on stays on and
+    // follows the new manifest.
     let config_now = device_config::DeviceConfig::load(home).unwrap_or_default();
+    let turn_on_sending = signing_turns_sending_on(&config_now, new.body().schedule.is_some());
     let sending_was_on = config_now.auto_send;
-    let owner_chose_off = config_now.owner_chose_off;
     let _reading;
     if !resumed {
         let os = current_os()?;
@@ -5713,7 +5727,7 @@ async fn accept_expecting(
         );
         if turn_on_sending {
             println!(
-                "Signing turns automatic sending on with the schedule above. You can turn it off later with `{command} schedule off`."
+                "Signing turns automatic sending on with the schedule above. `{command} schedule off` turns it off until you sign the next manifest."
             );
         } else if let Some(text) =
             finish_join_first(&config_now, new.body().schedule.is_some(), &command)
@@ -5721,10 +5735,6 @@ async fn accept_expecting(
             println!("{text}");
         } else if widened && sending_was_on {
             println!("The new schedule takes effect when you sign. Automatic sending stays on.");
-        } else if widened && owner_chose_off {
-            println!(
-                "The new schedule takes effect when you sign. Automatic sending is off, as you chose, and stays off until you run `{command} schedule on`."
-            );
         } else if widened {
             println!(
                 "The new schedule takes effect when you sign. Automatic sending is off. Run `{command} schedule on` to turn it on."
@@ -5772,6 +5782,15 @@ async fn accept_expecting(
     if let Some(state) = body["state"].as_str() {
         println!("  Device       {state}");
     }
+    // The signature agrees to the schedule: an earlier `schedule off` no longer holds, so the
+    // job install below and a retry after a failed install both turn sending on.
+    if turn_on_sending
+        && let Ok(mut config) = device_config::DeviceConfig::load(home)
+        && config.owner_chose_off
+    {
+        config.owner_chose_off = false;
+        config.save(home)?;
+    }
     // The job install takes the claim lock itself.
     drop(claim_lock);
     let schedule_printed = turn_sending_on_after_accept(home, &new, &command, executable).await;
@@ -5803,10 +5822,10 @@ pub struct AcceptPreview {
 }
 
 /// Whether agreeing to this change turns automatic sending on, by the rule of `accept`: the new
-/// manifest has a schedule, sending is off, and the owner did not choose off.
+/// manifest has a schedule and sending is off, whatever the owner chose before.
 pub(crate) fn agreeing_turns_sending_on(home: &Home, preview: &AcceptPreview) -> bool {
     let config = device_config::DeviceConfig::load(home).unwrap_or_default();
-    accept_turns_sending_on(&config, preview.schedule_defined)
+    signing_turns_sending_on(&config, preview.schedule_defined)
 }
 
 /// `accept --preview`: the changes of the manifest the gateway enforces against the one this
@@ -10444,11 +10463,22 @@ grace = "1d"
     }
 
     #[tokio::test]
-    async fn accept_keeps_the_owners_off_when_the_schedule_widens() {
+    async fn accept_turns_sending_back_on_after_the_owners_off_when_the_schedule_widens() {
         let (dir, result) = accept_schedule_change(false, "30m", 200).await;
         assert_eq!(result.unwrap(), ExitCode::SUCCESS);
         let home = Home(dir.path().to_path_buf());
-        assert!(!device_config::DeviceConfig::load(&home).unwrap().auto_send);
+        assert_eq!(sending_saved(&home), (true, false));
+    }
+
+    #[tokio::test]
+    async fn accept_of_a_manifest_without_a_schedule_turns_nothing_on() {
+        // `schedule off` was run, and the company now publishes no schedule.
+        let (dir, result) =
+            accept_owned(false, Some(true), 200, |old| old.to_owned(), cut_schedule).await;
+        assert_eq!(result.unwrap(), ExitCode::SUCCESS);
+        let home = Home(dir.path().to_path_buf());
+        assert_eq!(sending_saved(&home), (false, true));
+        assert!(home.signed_manifest().unwrap().body().schedule.is_none());
     }
 
     #[tokio::test]
@@ -10658,7 +10688,8 @@ grace = "1d"
     }
 
     #[tokio::test]
-    async fn a_join_off_to_a_manifest_without_a_schedule_stays_off_when_a_schedule_comes() {
+    async fn a_join_off_is_stored_whatever_the_manifest_defines_and_signing_a_schedule_overrides_it()
+     {
         // The flag is stored whatever the manifest defines.
         let company = Company::new();
         let dir = tempfile::tempdir().unwrap();
@@ -10684,9 +10715,10 @@ grace = "1d"
         )
         .await;
         assert_eq!(result.unwrap(), ExitCode::SUCCESS);
+        // A later signature of a manifest with a schedule is the agreement to it.
         assert_eq!(
             sending_saved(&Home(dir.path().to_path_buf())),
-            (false, true)
+            (true, false)
         );
     }
 
@@ -10714,13 +10746,13 @@ grace = "1d"
     }
 
     #[tokio::test]
-    async fn the_owners_off_survives_a_schedule_that_goes_and_comes_back() {
+    async fn a_schedule_that_goes_and_comes_back_turns_sending_on_after_the_owners_off() {
         // Sending was on, `schedule off` was run, the company removed the schedule, and now adds it.
         let (dir, result) =
             accept_owned(false, Some(true), 200, cut_schedule, |old| old.to_owned()).await;
         assert_eq!(result.unwrap(), ExitCode::SUCCESS);
         let home = Home(dir.path().to_path_buf());
-        assert_eq!(sending_saved(&home), (false, true));
+        assert_eq!(sending_saved(&home), (true, false));
         assert!(home.signed_manifest().unwrap().body().schedule.is_some());
     }
 
@@ -11036,7 +11068,11 @@ grace = "1d"
         let mut config = device_config::DeviceConfig::load(&home).unwrap();
         config.owner_chose_off = true;
         config.save(&home).unwrap();
-        assert!(!agreeing_turns_sending_on(&home, &preview(true)));
+        assert!(
+            agreeing_turns_sending_on(&home, &preview(true)),
+            "agreeing is the consent, also after `schedule off`"
+        );
+        assert!(!agreeing_turns_sending_on(&home, &preview(false)));
         config.owner_chose_off = false;
         config.auto_send = true;
         config.save(&home).unwrap();
@@ -11063,14 +11099,6 @@ grace = "1d"
     async fn accept_keeps_automatic_sending_off_when_the_gateway_refuses() {
         let (dir, result) = accept_schedule_change(false, "30m", 409).await;
         assert_eq!(result.unwrap(), ExitCode::FAILURE);
-        let home = Home(dir.path().to_path_buf());
-        assert!(!device_config::DeviceConfig::load(&home).unwrap().auto_send);
-    }
-
-    #[tokio::test]
-    async fn accept_keeps_automatic_sending_off_when_it_was_already_off() {
-        let (dir, result) = accept_schedule_change(false, "30m", 200).await;
-        assert_eq!(result.unwrap(), ExitCode::SUCCESS);
         let home = Home(dir.path().to_path_buf());
         assert!(!device_config::DeviceConfig::load(&home).unwrap().auto_send);
     }

@@ -1,7 +1,10 @@
-No known problem. The last claim was accepted.
+Action needed. See the items below.
 Observed: 2026-11-16T10:00:00Z (online).
 
-No recorded item needs a fix. Current checks have not run.
+1. Automatic sending is off, but the signed manifest has a schedule.
+   Fix: Turn automatic sending on.
+   Run: open-pact-client --home '/home/example/pact' schedule on
+   Deadline: No automatic claim runs until sending is on.
 
 Device: approved (gateway refreshed now).
 Automatic sending: off. Job: not installed; OS checked now.
@@ -16,4 +19,4 @@ Enforced: sha256:<signed>
 Log: checkpoint verified now; own-entry proofs not requested.
 Current checks: unknown; status does not run checks or send a claim.
 Note: An accepted saved response does not prove a verified certificate install.
-Exit: 0
+Exit: 1

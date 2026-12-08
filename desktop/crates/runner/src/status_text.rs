@@ -1350,9 +1350,8 @@ fn output_item(w: &Words, id: &str, item: &str) -> String {
 
 /// The notes under a list of changed rules. A wider schedule changes when the app checks or sends.
 /// A changed schedule takes effect when the owner agrees: automatic checks that are on follow the new
-/// manifest, and an owner who turned them off keeps that. Agreeing turns them on when the new manifest
-/// has a schedule, they are off, and the owner did not choose off: the client library decides that
-/// (`sending_turns_on`).
+/// manifest. Agreeing turns them on when the new manifest has a schedule and they are off, also after
+/// a `schedule off`: the client library decides that (`signing_turns_sending_on`).
 pub fn widened_notes(w: &Words, widened: bool, turns_on: bool) -> Vec<&'static str> {
     let mut notes = Vec::new();
     if widened {
@@ -4699,7 +4698,7 @@ mod tests {
             assert_eq!(on.len(), 2);
             assert_eq!(kept, [words.status.widened_note]);
             // The note of the turn-on does not need a wider schedule: a manifest that keeps its
-            // schedule still turns sending on when it is off and the owner did not choose off.
+            // schedule still turns sending on when it is off.
             assert_eq!(
                 widened_notes(words, false, true),
                 [words.status.widened_on_note]
@@ -4712,7 +4711,7 @@ mod tests {
         );
         assert_eq!(
             EN.status.widened_on_note,
-            "Agreeing turns automatic checks on with the schedule shown. The switch on the main screen turns them off again."
+            "Agreeing turns automatic checks on with the schedule shown."
         );
         assert!(CS.status.widened_on_note.contains("zapnou"));
         assert!(CS.status.widened_note.contains("po vašem souhlasu"));

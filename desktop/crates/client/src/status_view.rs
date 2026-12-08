@@ -309,6 +309,18 @@ impl AppView {
 
     /// The content of the status screen of a device that has not been revoked, or the revoked
     /// notice with the removal button.
+    /// The schedule of the signed company rules in words, and whether automatic checks are on,
+    /// for the Details for IT. None when there is no status or the rules set no schedule.
+    pub(super) fn schedule_line(&self) -> Option<(&str, bool)> {
+        let Screen::Status(status) = &self.screen else {
+            return None;
+        };
+        status.schedule.policy_defined.then_some((
+            status.schedule.policy.as_str(),
+            status.schedule.owner_consented == Some(true),
+        ))
+    }
+
     pub(super) fn status_content(&mut self, status: &Arc<Report>, cx: &mut Context<Self>) -> Div {
         // A check just ended: the focus comes back to the Check now button, once.
         let refocus_check = std::mem::take(&mut self.refocus_check);
@@ -576,7 +588,6 @@ impl AppView {
         }
 
         // The settings.
-        let consented = status.schedule.owner_consented == Some(true);
         let last_result = status
             .last_claim
             .as_ref()
@@ -862,7 +873,8 @@ impl AppView {
             view = view.child(rejection_panel(w, check));
         }
 
-        // The company rules come right after what is to fix, then the automatic checks.
+        // The company rules come right after what is to fix. They set the automatic checks: the
+        // schedule is in the rules, and the Details for IT say whether it is on.
         let valid_from = pending
             .then(|| device.held.map(|held| held.body().valid_from))
             .flatten()
@@ -875,42 +887,6 @@ impl AppView {
             .collect::<Vec<_>>()
             .join(" · ");
         view = view.child(self.rules_card(w, cx, meta, verified, pending));
-        view = view.child(
-            card()
-                .debug_selector(|| "auto-checks".to_owned())
-                .gap(px(6.))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            Icon::new(IconName::Timer)
-                                .flex_none()
-                                .size_4()
-                                .text_color(rgb(pal().ink_2)),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child(w.status.send_results_automatically),
-                        )
-                        .child(
-                            self.in_view(
-                                "schedule",
-                                Switch::new("schedule")
-                                    .checked(consented)
-                                    .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                                        this.run(Operation::Schedule(*checked), cx)
-                                    })),
-                                cx,
-                            ),
-                        ),
-                )
-                .child(note(policy_text(w, &status.schedule.policy))),
-        );
         if self.all_controls {
             let mut every_rows: Vec<(String, (AnyElement, AnyElement))> = Vec::new();
             if let Some(check) = last_check {

@@ -472,6 +472,24 @@ async fn collect_with_pending(
                 "schedule off",
                 "No automatic claim can run under this manifest.",
             );
+        } else if !config.auto_send
+            && !config_damaged
+            && manifest.body().schedule.is_some()
+            && !config.system_job_pending
+            && !config.join_is_unfinished()
+            // A recorded job with sending off is a leftover: its own issue says how to remove it.
+            && !home.file(crate::schedule::APPLIED).exists()
+        {
+            // The company's rules set the schedule and signing them agrees to it, so a schedule that
+            // is off is a state to fix; the next accept turns it on as well.
+            report.issue(
+                Urgency::Action,
+                "Automatic sending is off, but the signed manifest has a schedule.",
+                "Turn automatic sending on.",
+                &command,
+                "schedule on",
+                "No automatic claim runs until sending is on.",
+            );
         }
     }
     if !online && manifest.is_some() {
