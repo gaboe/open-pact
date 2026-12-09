@@ -136,13 +136,55 @@ fn test_forwards_every_other_request() {
     );
 }
 
+#[cfg(unix)]
 #[test]
-fn test_refuses_an_https_gateway() {
+fn test_forwards_to_an_https_gateway_through_curl() {
+    let dir = TempDir::new().unwrap();
+    let note = dir.path().join("note");
+    std::fs::write(&note, "note").unwrap();
+    let stubs = common::StubBin::new();
+    stubs.add(
+        "curl",
+        "cat > /dev/null; printf 'HTTP/2 418 \\r\\ncontent-type: text/x-test\\r\\n\\r\\nvia curl'",
+    );
+    let port_file = dir.path().join("port");
+    let child = Command::new(env!("CARGO_BIN_EXE_xtask"))
+        .args(["checkpoint-proxy"])
+        .arg(&port_file)
+        .arg("https://pact.example.com")
+        .arg(&note)
+        .env("PATH", stubs.path_env())
+        .spawn()
+        .unwrap();
+    let mut proxy = Proxy { child, port: 0 };
+    let until = Instant::now() + Duration::from_secs(20);
+    while proxy.port == 0 {
+        if let Ok(port) = std::fs::read_to_string(&port_file)
+            .unwrap_or_default()
+            .parse()
+        {
+            proxy.port = port;
+        }
+        assert!(Instant::now() < until, "the proxy wrote no port");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let got = send(&proxy, "GET /healthz HTTP/1.1\r\nhost: x\r\n\r\n");
+    assert!(got.starts_with("HTTP/1.0 418"), "{got}");
+    assert!(got.ends_with("via curl"), "{got}");
+    let call = &stubs.calls("curl")[0];
+    assert!(
+        call.contains(&"https://pact.example.com/healthz".to_string()),
+        "{call:?}"
+    );
+}
+
+#[test]
+fn test_refuses_a_gateway_that_is_neither_http_nor_https() {
     let dir = TempDir::new().unwrap();
     let out = Command::new(env!("CARGO_BIN_EXE_xtask"))
         .args(["checkpoint-proxy"])
         .arg(dir.path().join("port"))
-        .args(["https://pact.example.com"])
+        .args(["ftp://pact.example.com"])
         .arg(dir.path().join("note"))
         .output()
         .unwrap();

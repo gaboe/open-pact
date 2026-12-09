@@ -4,7 +4,7 @@
 //! tests/linux/expected.txt lists for that distro and variant.
 
 use crate::repo;
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -169,7 +169,7 @@ pub fn check_all(
     docker: &dyn Docker,
     table: &str,
     platform: &str,
-    limit_ms: u64,
+    limit_ms: i64,
     lists_date: &str,
     out: &mut dyn Write,
     err: &mut dyn Write,
@@ -204,7 +204,7 @@ pub fn check_all(
             } else {
                 ms
             };
-            if !ms.parse::<u64>().is_ok_and(|ms| ms <= limit_ms) {
+            if !ms.parse::<i64>().is_ok_and(|ms| ms <= limit_ms) {
                 problems.push_str(" slow");
             }
             if !value_of(&run.text, "panic").is_empty() {
@@ -224,6 +224,17 @@ pub fn check_all(
     Ok(!failed)
 }
 
+/// LIMIT_MS like ${LIMIT_MS:-3000}: unset or empty means 3000, a negative value fails every run.
+pub fn limit_ms() -> Result<i64> {
+    match std::env::var("LIMIT_MS") {
+        Ok(v) if !v.is_empty() => v
+            .trim()
+            .parse()
+            .with_context(|| format!("LIMIT_MS is not an integer: {v}")),
+        _ => Ok(3000),
+    }
+}
+
 pub fn run(_args: Args) -> Result<()> {
     let root = repo::root()?;
     std::env::set_current_dir(&root)?;
@@ -232,10 +243,7 @@ pub fn run(_args: Args) -> Result<()> {
         _ if matches!(std::env::consts::ARCH, "aarch64" | "arm64") => "linux/arm64".to_string(),
         _ => "linux/amd64".to_string(),
     };
-    let limit_ms = std::env::var("LIMIT_MS")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(3000);
+    let limit_ms = limit_ms()?;
     let date = crate::proc::output("date", &["+%F"])?;
     let passed = check_all(
         &RealDocker,

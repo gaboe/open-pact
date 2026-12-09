@@ -199,6 +199,11 @@ pub fn check(args: &Args) -> Result<Outcome> {
 }
 
 pub fn run(args: Args) -> Result<()> {
+    // The script took only the two-word form: --subsystem gui.
+    if std::env::args().any(|a| a.starts_with("--subsystem=")) {
+        eprintln!("usage: xtask windows-imports <image.exe> [--subsystem gui|console]");
+        std::process::exit(2);
+    }
     let outcome = check(&args)?;
     print!("{}", outcome.stdout);
     eprint!("{}", outcome.stderr);

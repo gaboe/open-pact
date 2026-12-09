@@ -422,10 +422,9 @@ fn systemd(image: &str, platform: &str) -> Result<String> {
         let digits = out
             .split("linux_detection_marker = Read(Some(")
             .nth(1)
-            .map(|r| {
-                r.chars()
-                    .take_while(char::is_ascii_digit)
-                    .collect::<String>()
+            .and_then(|r| {
+                let digits: String = r.chars().take_while(char::is_ascii_digit).collect();
+                r[digits.len()..].starts_with("))").then_some(digits)
             });
         match digits.and_then(|d| d.parse().ok()) {
             Some(value) => Ok(value),
@@ -524,7 +523,10 @@ pub fn run(_args: Args) -> Result<()> {
         .ok()
         .filter(|d| !d.is_empty())
         .unwrap_or_else(|| "ubuntu fedora".into());
-    let with_systemd = std::env::var("SYSTEMD").map_or(true, |v| v == "1");
+    let with_systemd = std::env::var("SYSTEMD")
+        .ok()
+        .filter(|v| !v.is_empty())
+        .is_none_or(|v| v == "1");
     for distro in distros.split_whitespace() {
         let image = format!("open-pact-linux-v31-{distro}");
         proc::run(

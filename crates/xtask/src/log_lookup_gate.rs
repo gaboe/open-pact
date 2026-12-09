@@ -282,14 +282,35 @@ fn appender(
         .env_clear()
         .envs(base_env())
         .args([
-            "exec", "-i", &container, "psql", "-q", "-X", "-At", "-U", "postgres", "-d", "gate",
+            "exec",
+            "-i",
+            &container,
+            "psql",
+            "-q",
+            "-X",
+            "-At",
+            "-v",
+            "ON_ERROR_STOP=1",
+            "-U",
+            "postgres",
+            "-d",
+            "gate",
         ])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()?;
     let mut stdin = child.stdin.take().unwrap();
-    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let stdout = BufReader::new(child.stdout.take().unwrap());
+    // A reader thread lets a silent psql hit a timeout instead of blocking the writer for good.
+    let (lines, answers) = std::sync::mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        for line in stdout.lines().map_while(|l| l.ok()) {
+            if lines.send(line).is_err() {
+                break;
+            }
+        }
+    });
     let mut i = 0usize;
     while running.load(Ordering::SeqCst) {
         let kind = WRITER_KINDS[i % WRITER_KINDS.len()];
@@ -306,10 +327,10 @@ fn appender(
             stdin,
             "BEGIN;\nSELECT 'S ' || {CLOCK_MS};\nSELECT pg_advisory_xact_lock(hashtext('open-pact log_entries')) AS locked \\gset\nINSERT INTO log_entries (idx, kind, data) SELECT count(*), '{kind}', '{data}'::jsonb FROM log_entries;\nSELECT 'E ' || {CLOCK_MS};\nCOMMIT;\nSELECT 'DONE';\n"
         )?;
-        let (mut start, mut end) = (None, None);
-        loop {
-            let mut line = String::new();
-            if stdout.read_line(&mut line)? == 0 || line.trim() == "DONE" {
+        let (mut start, mut end, mut done) = (None, None, false);
+        while let Ok(line) = answers.recv_timeout(Duration::from_secs(30)) {
+            if line.trim() == "DONE" {
+                done = true;
                 break;
             }
             if let Some(ms) = line.trim().strip_prefix("S ") {
@@ -317,6 +338,15 @@ fn appender(
             } else if let Some(ms) = line.trim().strip_prefix("E ") {
                 end = ms.parse::<f64>().ok();
             }
+        }
+        if !done {
+            // psql exited (a failed statement stops it), closed its output or went silent: the
+            // append is not confirmed.
+            shared.lock().unwrap().errors += 1;
+            drop(stdin);
+            let _ = child.kill();
+            let _ = child.wait();
+            bail!("psql ended an append before DONE");
         }
         let mut shared = shared.lock().unwrap();
         match (start, end) {

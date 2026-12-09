@@ -206,9 +206,10 @@ fn publish(args: &Args) -> Result<()> {
         .map(|m| fs::read_to_string(m).with_context(|| format!("read {}", m.display())))
         .collect::<Result<_>>()?;
     // One manifest of each type: version, installer, defaultLocale.
+    // split('\n'), not lines(): a CR stays in the value, as sed leaves it, so a CRLF manifest is refused.
     let mut types: Vec<&str> = texts
         .iter()
-        .flat_map(|t| t.lines())
+        .flat_map(|t| t.split('\n'))
         .filter_map(|l| l.strip_prefix("ManifestType:"))
         .map(|v| v.trim_start_matches(' '))
         .collect();

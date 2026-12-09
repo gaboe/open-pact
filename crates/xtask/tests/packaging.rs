@@ -760,6 +760,8 @@ struct Node {
     attrs: Vec<(String, String)>,
     children: Vec<Node>,
     text: String,
+    /// The default namespace in force at this element.
+    ns: String,
 }
 
 impl Node {
@@ -804,10 +806,12 @@ fn parse_xml(text: &str) -> Node {
         attrs: vec![],
         children: vec![],
         text: String::new(),
+        ns: String::new(),
     }];
-    let open = |e: &quick_xml::events::BytesStart| Node {
-        tag: String::from_utf8_lossy(e.local_name().as_ref().as_bytes()).into_owned(),
-        attrs: e
+    // An unprefixed element outside the WiX namespace gets its namespace in its tag, so a lookup
+    // by a WiX name does not find it, as ElementTree does not.
+    let open = |e: &quick_xml::events::BytesStart, parent_ns: &str| {
+        let attrs: Vec<(String, String)> = e
             .attributes()
             .map(|a| {
                 let a = a.unwrap();
@@ -818,15 +822,35 @@ fn parse_xml(text: &str) -> Node {
                         .into_owned(),
                 )
             })
-            .collect(),
-        children: vec![],
-        text: String::new(),
+            .collect();
+        let ns = attrs
+            .iter()
+            .find(|(k, _)| k == "xmlns")
+            .map_or(parent_ns, |(_, v)| v.as_str())
+            .to_string();
+        let local = String::from_utf8_lossy(e.local_name().as_ref().as_bytes()).into_owned();
+        let prefixed = e.name().as_ref().as_bytes().contains(&b':');
+        let tag = if prefixed || ns == WIX_NAMESPACE {
+            local
+        } else {
+            format!("{{{ns}}}{local}")
+        };
+        Node {
+            tag,
+            attrs,
+            children: vec![],
+            text: String::new(),
+            ns,
+        }
     };
     loop {
         match reader.read_event().unwrap() {
-            Event::Start(e) => stack.push(open(&e)),
+            Event::Start(e) => {
+                let node = open(&e, &stack.last().unwrap().ns);
+                stack.push(node);
+            }
             Event::Empty(e) => {
-                let node = open(&e);
+                let node = open(&e, &stack.last().unwrap().ns);
                 stack.last_mut().unwrap().children.push(node);
             }
             Event::End(_) => {
@@ -838,7 +862,9 @@ fn parse_xml(text: &str) -> Node {
             _ => {}
         }
     }
-    stack.pop().unwrap().children.pop().unwrap()
+    let mut roots = stack.pop().unwrap().children;
+    assert_eq!(roots.len(), 1, "an XML document has one root element");
+    roots.pop().unwrap()
 }
 
 const WIX_NAMESPACE: &str = "http://wixtoolset.org/schemas/v4/wxs";

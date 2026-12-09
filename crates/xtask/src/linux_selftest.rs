@@ -3,7 +3,7 @@
 //! Modes: ok (the expected values, exit 0), corrupt (one wrong cell, exit 0), unknowns (every
 //! check "unknown", exit 0), exit77 (the expected values, exit 77).
 
-use crate::linux_checks::{Docker, Output, check_all, expected, expected_table, matches};
+use crate::linux_checks::{Docker, Output, check_all, expected, expected_table, limit_ms, matches};
 use crate::repo;
 use anyhow::{Result, bail};
 
@@ -73,13 +73,13 @@ impl Docker for Fake<'_> {
 }
 
 /// The exit code that linux-checks would give for a mode: 0 when every check passed.
-fn exit_of(table: &str, mode: Mode) -> i32 {
+fn exit_of(table: &str, mode: Mode, limit_ms: i64) -> i32 {
     let fake = Fake { table, mode };
     match check_all(
         &fake,
         table,
         "linux/amd64",
-        3000,
+        limit_ms,
         "2026-01-01",
         &mut std::io::sink(),
         &mut std::io::sink(),
@@ -90,6 +90,7 @@ fn exit_of(table: &str, mode: Mode) -> i32 {
 }
 
 pub fn run(_args: Args) -> Result<()> {
+    let limit = limit_ms()?;
     let table = expected_table(&repo::root()?)?;
     let mut status = 0;
     for value in ["0", "14", "3650"] {
@@ -116,7 +117,7 @@ pub fn run(_args: Args) -> Result<()> {
         ("unknowns", Mode::Unknowns, false),
         ("exit77", Mode::Exit77, false),
     ] {
-        let rc = exit_of(&table, mode);
+        let rc = exit_of(&table, mode, limit);
         if (pass && rc == 0) || (!pass && rc != 0) {
             println!("ok   {name} -> exit {rc}");
         } else {
@@ -143,21 +144,21 @@ mod tests {
 
     #[test]
     fn the_expected_values_pass() {
-        assert_eq!(exit_of(&table(), Mode::Ok), 0);
+        assert_eq!(exit_of(&table(), Mode::Ok, 3000), 0);
     }
 
     #[test]
     fn one_wrong_cell_fails() {
-        assert_ne!(exit_of(&table(), Mode::Corrupt), 0);
+        assert_ne!(exit_of(&table(), Mode::Corrupt, 3000), 0);
     }
 
     #[test]
     fn all_unknown_results_fail() {
-        assert_ne!(exit_of(&table(), Mode::Unknowns), 0);
+        assert_ne!(exit_of(&table(), Mode::Unknowns, 3000), 0);
     }
 
     #[test]
     fn a_failed_process_fails() {
-        assert_ne!(exit_of(&table(), Mode::Exit77), 0);
+        assert_ne!(exit_of(&table(), Mode::Exit77, 3000), 0);
     }
 }

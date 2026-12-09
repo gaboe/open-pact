@@ -329,7 +329,7 @@ mod unix {
             metadata["keyslots"]
                 .as_object()
                 .is_some_and(|k| !k.is_empty())
-                && metadata["tokens"].as_object().is_none_or(|t| t.is_empty()),
+                && metadata["tokens"].as_object().is_some_and(|t| t.is_empty()),
             "{metadata}"
         );
         let mut root = json!({"blockdevices": [{"name": "/dev/mapper/fictional-root", "type": "crypt", "fstype": "ext4", "mountpoints": ["/"], "children": [{"name": volume, "type": "loop", "fstype": "crypto_LUKS", "mountpoints": [null]}]}]});
@@ -634,7 +634,14 @@ mod unix {
     pub fn main() {
         let args: Vec<String> = std::env::args().skip(1).collect();
         let result = match args.as_slice() {
-            [] => scenarios(),
+            [] => {
+                // The scenarios overwrite /etc/crypttab and fake system tools: only in a container.
+                if !Path::new("/.dockerenv").exists() && !Path::new("/run/.containerenv").exists() {
+                    eprintln!("error: linux-scenarios runs only inside the Linux test containers");
+                    std::process::exit(2);
+                }
+                scenarios()
+            }
             [verb, message] if verb == "journal-fixture" => journal_fixture(message),
             _ => Err(anyhow::anyhow!(
                 "usage: linux-scenarios [journal-fixture <message>]"

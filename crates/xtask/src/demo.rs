@@ -22,14 +22,19 @@ struct Steps {
 }
 
 impl Steps {
-    fn step(&mut self, title: &str) {
+    fn step(&mut self, title: &str) -> Result<()> {
         self.n += 1;
         if self.pause && self.n > 1 {
             eprint!("\n(press Enter)");
             let _ = std::io::stderr().flush();
-            let _ = std::io::stdin().lock().read_line(&mut String::new());
+            // read -r fails at end of input, and the script stops there.
+            ensure!(
+                std::io::stdin().lock().read_line(&mut String::new())? > 0,
+                "end of input while waiting for Enter"
+            );
         }
         print!("\n\x1b[1;36m== {}. {title}\x1b[0m\n\n", self.n);
+        Ok(())
     }
 }
 
@@ -84,7 +89,7 @@ pub fn run(args: Args) -> Result<()> {
     let (url, home, client) = (&s.url, &s.home, &s.client);
     let tmp = |name: &str| s.tmp.path(name);
 
-    steps.step(&format!("The company gateway at {url}"));
+    steps.step(&format!("The company gateway at {url}"))?;
     for _ in 0..60 {
         if curl_ok(&format!("{url}/healthz")) {
             break;
@@ -110,7 +115,7 @@ pub fn run(args: Args) -> Result<()> {
             .trim_end_matches('\n')
     );
 
-    steps.step("IT creates a one-time invitation: gateway, company key and log key fingerprints, a 256-bit code");
+    steps.step("IT creates a one-time invitation: gateway, company key and log key fingerprints, a 256-bit code")?;
     let invitation = s.admin.capture(&[
         "invite",
         "--url",
@@ -122,7 +127,7 @@ pub fn run(args: Args) -> Result<()> {
     ])?;
     println!("{invitation}");
 
-    steps.step("The owner joins: the client checks the gateway's keys against the invitation, then shows the manifest");
+    steps.step("The owner joins: the client checks the gateway's keys against the invitation, then shows the manifest")?;
     let joined = client.capture(&["join", &invitation, "--yes", "--no-wait"])?;
     println!("{joined}");
     ensure!(
@@ -144,10 +149,10 @@ pub fn run(args: Args) -> Result<()> {
         );
     }
 
-    steps.step("Until IT approves, the gateway refuses the device");
+    steps.step("Until IT approves, the gateway refuses the device")?;
     check_or_note(client)?;
 
-    steps.step("IT approves the device by the code the owner reads out");
+    steps.step("IT approves the device by the code the owner reads out")?;
     let code = device_code(&joined).unwrap_or_default();
     s.admin
         .inherit(&["devices", "approve", &code])
@@ -156,14 +161,14 @@ pub fn run(args: Args) -> Result<()> {
             Ok(())
         })?;
 
-    steps.step("The device runs the checks and sends one signed claim");
+    steps.step("The device runs the checks and sends one signed claim")?;
     ensure!(client.inherit(&["check"])? == 0, "check was denied");
     let sent = client.capture(&["log", "show"])?;
     if let Some(line) = sent.lines().find(|l| l.contains("\"trust_level\"")) {
         println!("{}", trust_line(line));
     }
 
-    steps.step("Any VPN that trusts the gateway CA accepts this short-lived certificate");
+    steps.step("Any VPN that trusts the gateway CA accepts this short-lived certificate")?;
     let cert = home.join("vpn-cert.pem").to_string_lossy().into_owned();
     proc::run(
         "openssl",
@@ -191,7 +196,7 @@ pub fn run(args: Args) -> Result<()> {
         ],
     )?;
 
-    steps.step("A captured claim cannot be replayed");
+    steps.step("A captured claim cannot be replayed")?;
     let claims = fs::read_to_string(home.join("claims.jsonl"))?;
     let replayed = tmp("replayed");
     fs::write(
@@ -218,7 +223,7 @@ pub fn run(args: Args) -> Result<()> {
         .context("curl failed")?;
     println!();
 
-    steps.step("A device that never enrolled is refused, even with perfect results");
+    steps.step("A device that never enrolled is refused, even with perfect results")?;
     let manifest = home.join("manifest.toml").to_string_lossy().into_owned();
     let jws = s.claim(&tmp("stranger.pem"), &manifest, &s.nonce()?, PASSING)?;
     Command::new("curl")
@@ -238,7 +243,7 @@ pub fn run(args: Args) -> Result<()> {
         .context("curl failed")?;
     println!();
 
-    steps.step("Everything that left the device, kept locally byte for byte");
+    steps.step("Everything that left the device, kept locally byte for byte")?;
     let shown = client.capture(&["log", "show"])?;
     for line in shown.lines() {
         println!("{line}");
@@ -247,12 +252,12 @@ pub fn run(args: Args) -> Result<()> {
         }
     }
 
-    steps.step("The transparency log checkpoint (Merkle tree size and root), signed by the gateway and cosigned by the witness");
+    steps.step("The transparency log checkpoint (Merkle tree size and root), signed by the gateway and cosigned by the witness")?;
     ensure!(client.inherit(&["log", "head"])? == 0, "log head failed");
     let cosigned = curl_text(&format!("{url}/v1/log/checkpoint"))?;
     fs::write(tmp("cosigned"), &cosigned)?;
 
-    steps.step("A log signs a fork (another root for a size the witness already cosigned): the witness refuses it");
+    steps.step("A log signs a fork (another root for a size the witness already cosigned): the witness refuses it")?;
     println!("(a test log whose key this script holds plays the gateway)");
     let first = s.add_checkpoint(&["add", "0", "1"])?;
     if first == "404" {
@@ -276,7 +281,7 @@ pub fn run(args: Args) -> Result<()> {
         print!("{}", fs::read_to_string(tmp("witnessed"))?);
     }
 
-    steps.step("So a forking gateway can show its victims only checkpoints without the cosignature: the client raises the alarm");
+    steps.step("So a forking gateway can show its victims only checkpoints without the cosignature: the client raises the alarm")?;
     let (proxy, port, served) = s.start_proxy()?;
     let real = proxy_home(&s, port)?;
     let log_sig = format!("— {} ", cosigned.lines().next().unwrap_or(""));
@@ -289,7 +294,7 @@ pub fn run(args: Args) -> Result<()> {
 
     steps.step(
         "A frozen checkpoint, replayed with a cosignature from two hours ago, raises the alarm too",
-    );
+    )?;
     let stale_at = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() - 7200;
     let stale = Command::new(&s.attacks)
         .args(["stale", &stale_at.to_string()])
@@ -302,12 +307,12 @@ pub fn run(args: Args) -> Result<()> {
     fs::copy(real, home.join("enrolment.json"))?;
     drop(proxy);
 
-    steps.step("The record of my enrolment is provably in the log");
+    steps.step("The record of my enrolment is provably in the log")?;
     ensure!(client.inherit(&["log", "prove"])? == 0, "log prove failed");
 
     steps.step(
         "Simulated split view: this device holds a different root than the gateway now proves",
-    );
+    )?;
     replace_line(
         &home.join("log-checkpoint.txt"),
         3,
@@ -315,7 +320,7 @@ pub fn run(args: Args) -> Result<()> {
     )?;
     quiet_check_or_note(client)?;
 
-    steps.step("Stopping");
+    steps.step("Stopping")?;
     ensure!(client.inherit(&["stop"])? == 0, "client stop failed");
     Ok(())
 }

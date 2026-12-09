@@ -22,16 +22,79 @@ pub struct Response {
     pub body: Vec<u8>,
 }
 
-/// Sends one request over plain HTTP/1.1 and reads the whole answer.
+/// Sends one HTTPS request through curl, which the scripts that use the proxy already need.
+fn request_https(
+    method: &str,
+    url: &str,
+    content_type: Option<&str>,
+    body: Option<&[u8]>,
+) -> Result<Response> {
+    let mut command = std::process::Command::new("curl");
+    command.args(["-sS", "-i", "-X", method]);
+    if let Some(content_type) = content_type {
+        command.args(["-H", &format!("content-type: {content_type}")]);
+    }
+    command.args(["--data-binary", "@-", url]);
+    let mut child = command
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .context("run curl")?;
+    let mut stdin = child.stdin.take().context("curl stdin")?;
+    let body = body.unwrap_or_default().to_vec();
+    let sender = thread::spawn(move || stdin.write_all(&body));
+    let out = child.wait_with_output()?;
+    let _ = sender.join();
+    if !out.status.success() {
+        bail!(
+            "curl {url}: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    let mut rest = out.stdout.as_slice();
+    loop {
+        let end = rest
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .context("bad curl answer")?;
+        let head = String::from_utf8_lossy(&rest[..end]).into_owned();
+        rest = &rest[end + 4..];
+        let status: u16 = head
+            .split_whitespace()
+            .nth(1)
+            .and_then(|code| code.parse().ok())
+            .with_context(|| format!("bad status line {head:?}"))?;
+        if (100..200).contains(&status) {
+            continue;
+        }
+        let headers: Vec<(String, String)> = head
+            .lines()
+            .skip(1)
+            .filter_map(|l| l.split_once(':'))
+            .map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_string()))
+            .collect();
+        return Ok(Response {
+            status,
+            content_type: header(&headers, "content-type").unwrap_or_default(),
+            body: rest.to_vec(),
+        });
+    }
+}
+
+/// Sends one request over HTTP/1.1 (HTTPS through curl) and reads the whole answer.
 pub fn request(
     method: &str,
     url: &str,
     content_type: Option<&str>,
     body: Option<&[u8]>,
 ) -> Result<Response> {
+    if url.starts_with("https://") {
+        return request_https(method, url, content_type, body);
+    }
     let rest = match url.strip_prefix("http://") {
         Some(rest) => rest,
-        None => bail!("only http:// gateways are supported here, not {url}"),
+        None => bail!("only http:// and https:// gateways are supported here, not {url}"),
     };
     let (host, path) = match rest.find('/') {
         Some(at) => (&rest[..at], &rest[at..]),
@@ -164,8 +227,8 @@ fn serve(mut stream: TcpStream, upstream: &str, checkpoint_file: &Path) -> Resul
 
 pub fn run(args: Args) -> Result<()> {
     let upstream = args.gateway_url.trim_end_matches('/').to_string();
-    if !upstream.starts_with("http://") {
-        bail!("checkpoint-proxy supports only an http:// gateway, not {upstream}");
+    if !upstream.starts_with("http://") && !upstream.starts_with("https://") {
+        bail!("checkpoint-proxy supports only an http:// or https:// gateway, not {upstream}");
     }
     let listener = TcpListener::bind("127.0.0.1:0")?;
     std::fs::write(&args.port_file, listener.local_addr()?.port().to_string())?;
