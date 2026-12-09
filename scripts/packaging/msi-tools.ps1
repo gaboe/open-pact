@@ -68,14 +68,14 @@ function Get-UpgradeCode {
 }
 
 function Get-MsiVersionCodes {
-    # The ProductVersion, ProductCode and ReleaseOrder that check-release-version.py derives for a release version.
+    # The ProductVersion, ProductCode and ReleaseOrder that `cargo xtask release-version --msi` derives for a release version.
     param(
         [Parameter(Mandatory)][string]$Version,
         [Parameter(Mandatory)][string]$UpgradeCode,
-        [Parameter(Mandatory)][string]$Script
+        [Parameter(Mandatory)][string]$Manifest
     )
-    $output = & python $Script --msi $Version $UpgradeCode
-    if ($LASTEXITCODE -ne 0) { throw "check-release-version.py --msi $Version exits with $LASTEXITCODE." }
+    $output = & cargo run --locked --quiet --manifest-path $Manifest --package xtask -- release-version --msi $Version $UpgradeCode
+    if ($LASTEXITCODE -ne 0) { throw "xtask release-version --msi $Version exits with $LASTEXITCODE." }
     $parts = ([string]$output).Trim() -split '\s+'
     return [pscustomobject]@{ ProductVersion = $parts[0]; ProductCode = $parts[1]; ReleaseOrder = $parts[2] }
 }

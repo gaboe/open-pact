@@ -21,7 +21,7 @@ $App = (Resolve-Path -LiteralPath $App).Path
 $Out = [IO.Path]::GetFullPath($Out)
 $wxs = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..' '..' 'packaging' 'windows' 'open-pact-client.wxs')).Path
 $icon = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..' '..' 'desktop' 'assets' 'open-pact.ico')).Path
-$versionScript = Join-Path $PSScriptRoot 'check-release-version.py'
+$xtaskManifest = Join-Path $PSScriptRoot '..' '..' 'Cargo.toml'
 $msiexec = Join-Path ([Environment]::SystemDirectory) 'msiexec.exe'
 
 $printed = (& $Exe --version) -join ' '
@@ -29,7 +29,7 @@ if ($LASTEXITCODE -ne 0) { throw "$Exe --version exits with $LASTEXITCODE." }
 if ((($printed -split '\s+')[-1]) -ne $Version) { throw "$Exe prints '$printed', expected $Version." }
 
 $upgradeCode = Get-UpgradeCode -Wxs $wxs
-$codes = Get-MsiVersionCodes -Version $Version -UpgradeCode $upgradeCode -Script $versionScript
+$codes = Get-MsiVersionCodes -Version $Version -UpgradeCode $upgradeCode -Manifest $xtaskManifest
 
 & wix build -arch x64 -ext WixToolset.Util.wixext/5.0.2 -d "Exe=$Exe" -d "Job=$Job" -d "App=$App" -d "Icon=$icon" -d "ProductVersion=$($codes.ProductVersion)" -d "ProductCode=$($codes.ProductCode)" -d "ReleaseOrder=$($codes.ReleaseOrder)" -o $Out $wxs
 if ($LASTEXITCODE -ne 0) { throw "wix build exits with $LASTEXITCODE." }
