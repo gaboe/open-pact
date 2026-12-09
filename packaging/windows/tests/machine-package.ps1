@@ -22,7 +22,7 @@ $buildMsi = Join-Path $root 'scripts' 'packaging' 'build-msi.ps1'
 # client copy (see Build-Client): the package and the SHA-256 checks of a version use only that copy.
 $clientOnlyWxs = Join-Path $PSScriptRoot 'client-only.wxs'
 $buildFailLate = Join-Path $PSScriptRoot 'build-fail-late.ps1'
-$versionScript = Join-Path $root 'scripts' 'packaging' 'check-release-version.py'
+$xtaskManifest = Join-Path $root 'Cargo.toml'
 $cargoToml = Join-Path $root 'Cargo.toml'
 $wxs = Join-Path $root 'packaging' 'windows' 'open-pact-client.wxs'
 $msiexec = Join-Path ([Environment]::SystemDirectory) 'msiexec.exe'
@@ -450,7 +450,7 @@ function Build-MainClientMsi {
     # The client-only package of main (tests/client-only.wxs): the upgrade from it must add the app, the shortcut and the link.
     param([Parameter(Mandatory)][string]$Exe, [Parameter(Mandatory)][string]$Version, [Parameter(Mandatory)][string]$Out)
     $source = $clientOnlyWxs
-    $codes = Get-MsiVersionCodes -Version $Version -UpgradeCode $upgradeCode -Script $versionScript
+    $codes = Get-MsiVersionCodes -Version $Version -UpgradeCode $upgradeCode -Manifest $xtaskManifest
     & wix build -arch x64 -d "Exe=$Exe" -d "ProductVersion=$($codes.ProductVersion)" -d "ProductCode=$($codes.ProductCode)" -o $Out $source
     if ($LASTEXITCODE -ne 0) { throw "wix build of the main client package exits with $LASTEXITCODE." }
 }
