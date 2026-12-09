@@ -341,8 +341,7 @@ fn appender(
         }
         if !done {
             // psql exited (a failed statement stops it), closed its output or went silent: the
-            // append is not confirmed.
-            shared.lock().unwrap().errors += 1;
+            // append is not confirmed. The caller counts the failure once, from the join.
             drop(stdin);
             let _ = child.kill();
             let _ = child.wait();
@@ -892,6 +891,22 @@ mod tests {
         let sql = mine_sql(&repo::root().unwrap()).unwrap();
         assert!(sql.to_lowercase().contains("select"), "{sql}");
         assert!(!sql.contains("\\\n"), "{sql}");
+    }
+
+    #[test]
+    fn a_failed_append_is_counted_by_its_caller_only() {
+        // No such container: docker exec fails, so the appender returns an error at once.
+        let shared = Arc::new(Mutex::new(Appends::default()));
+        let running = Arc::new(AtomicBool::new(true));
+        assert!(
+            appender(
+                "open-pact-no-such-container".into(),
+                running,
+                shared.clone()
+            )
+            .is_err()
+        );
+        assert_eq!(shared.lock().unwrap().errors, 0);
     }
 
     #[test]

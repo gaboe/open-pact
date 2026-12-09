@@ -30,11 +30,7 @@ fn request_https(
     body: Option<&[u8]>,
 ) -> Result<Response> {
     let mut command = std::process::Command::new("curl");
-    command.args(["-sS", "-i", "-X", method]);
-    if let Some(content_type) = content_type {
-        command.args(["-H", &format!("content-type: {content_type}")]);
-    }
-    command.args(["--data-binary", "@-", url]);
+    command.args(curl_args(method, url, content_type, body.is_some()));
     let mut child = command
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
@@ -52,7 +48,29 @@ fn request_https(
             String::from_utf8_lossy(&out.stderr).trim()
         );
     }
-    let mut rest = out.stdout.as_slice();
+    parse_curl_answer(&out.stdout)
+}
+
+/// The curl arguments for one request. The body goes to curl only when the request has one: curl
+/// otherwise adds an empty body and a Content-Type to a GET. The CONNECT answer of an HTTPS proxy
+/// is suppressed, so it never reads as the answer.
+fn curl_args(method: &str, url: &str, content_type: Option<&str>, has_body: bool) -> Vec<String> {
+    let mut args: Vec<String> = ["-sS", "-i", "--suppress-connect-headers", "-X", method]
+        .map(String::from)
+        .to_vec();
+    if let Some(content_type) = content_type {
+        args.extend(["-H".to_string(), format!("content-type: {content_type}")]);
+    }
+    if has_body {
+        args.extend(["--data-binary".to_string(), "@-".to_string()]);
+    }
+    args.push(url.to_string());
+    args
+}
+
+/// Reads the answer that curl printed. Skips 1xx answers and any "Connection established" block.
+fn parse_curl_answer(stdout: &[u8]) -> Result<Response> {
+    let mut rest = stdout;
     loop {
         let end = rest
             .windows(4)
@@ -65,7 +83,11 @@ fn request_https(
             .nth(1)
             .and_then(|code| code.parse().ok())
             .with_context(|| format!("bad status line {head:?}"))?;
-        if (100..200).contains(&status) {
+        let connect = head
+            .lines()
+            .next()
+            .is_some_and(|line| line.trim_end().ends_with("Connection established"));
+        if (100..200).contains(&status) || connect {
             continue;
         }
         let headers: Vec<(String, String)> = head
@@ -241,4 +263,46 @@ pub fn run(args: Args) -> Result<()> {
         });
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_https_answer_skips_the_proxy_connect_block() {
+        let out = b"HTTP/1.1 200 Connection established\r\n\r\nHTTP/1.1 418 I'm a teapot\r\ncontent-type: text/x-fixture\r\n\r\nfictional upstream 418\n";
+        let answer = parse_curl_answer(out).unwrap();
+        assert_eq!(answer.status, 418);
+        assert_eq!(answer.content_type, "text/x-fixture");
+        assert_eq!(answer.body, b"fictional upstream 418\n");
+    }
+
+    #[test]
+    fn an_empty_get_sends_no_body_and_no_content_type() {
+        let args = curl_args("GET", "https://gateway.example/healthz", None, false);
+        assert!(
+            !args.iter().any(|a| a == "--data-binary" || a == "-H"),
+            "{args:?}"
+        );
+        assert!(
+            args.iter().any(|a| a == "--suppress-connect-headers"),
+            "{args:?}"
+        );
+    }
+
+    #[test]
+    fn a_post_sends_its_body_on_stdin() {
+        let args = curl_args(
+            "POST",
+            "https://gateway.example/v1/claim",
+            Some("application/json"),
+            true,
+        );
+        assert!(
+            args.windows(2)
+                .any(|w| w[0] == "--data-binary" && w[1] == "@-"),
+            "{args:?}"
+        );
+    }
 }

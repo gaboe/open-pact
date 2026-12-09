@@ -27,15 +27,19 @@ impl Steps {
         if self.pause && self.n > 1 {
             eprint!("\n(press Enter)");
             let _ = std::io::stderr().flush();
-            // read -r fails at end of input, and the script stops there.
-            ensure!(
-                std::io::stdin().lock().read_line(&mut String::new())? > 0,
-                "end of input while waiting for Enter"
-            );
+            wait_for_enter(&mut std::io::stdin().lock())?;
         }
         print!("\n\x1b[1;36m== {}. {title}\x1b[0m\n\n", self.n);
         Ok(())
     }
+}
+
+/// Waits for a whole line. As with the shell's read, a last line without its newline is no Enter.
+fn wait_for_enter(input: &mut impl BufRead) -> Result<()> {
+    let mut line = String::new();
+    input.read_line(&mut line)?;
+    ensure!(line.ends_with('\n'), "end of input while waiting for Enter");
+    Ok(())
 }
 
 /// The lines of the summary page that sed turns into "label: value".
@@ -333,6 +337,13 @@ mod tests {
     fn summary_prints_label_and_value_of_each_row() {
         let page = "<h1>x</h1>\n<dt>Company key</dt><dd><code>sha256:ab</code></dd>\n<p>no</p>";
         assert_eq!(summary(page), vec!["Company key: sha256:ab"]);
+    }
+
+    #[test]
+    fn enter_needs_a_newline() {
+        assert!(wait_for_enter(&mut &b"\n"[..]).is_ok());
+        assert!(wait_for_enter(&mut &b"x"[..]).is_err());
+        assert!(wait_for_enter(&mut &b""[..]).is_err());
     }
 
     #[test]
