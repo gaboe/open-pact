@@ -12,6 +12,8 @@ COPY desktop/Cargo.toml desktop/Cargo.toml
 COPY desktop/scripts/install-desktop.ps1 desktop/scripts/install-desktop.ps1
 COPY desktop/scripts/sign-macos.sh desktop/scripts/build-macos-pkg.sh desktop/scripts/macos-pkg-postinstall desktop/scripts/
 COPY scripts/verify-client-release.sh scripts/verify-client-release.sh
+COPY scripts/packaging/install-wix.ps1 scripts/packaging/install-wix.ps1
+COPY .github/workflows .github/workflows
 COPY desktop/crates/runner/src/update.rs desktop/crates/runner/src/client.rs desktop/crates/runner/src/
 COPY packaging/windows/open-pact-client.wxs packaging/windows/open-pact-client.wxs
 COPY packaging/windows/tests/fail-late.wxs packaging/windows/tests/fail-late.wxs

@@ -38,6 +38,10 @@ $exes = Join-Path $Work 'exes'
 foreach ($dir in $fixtures, $logs, $exes) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }
 $upgradeCode = Get-UpgradeCode -Wxs $wxs
 $manifest = Get-Content -Raw -LiteralPath $cargoToml
+# The fixture builds move the workspace version, so cargo rewrites the lock file too. The next `cargo xtask`
+# (it runs with --locked) needs the lock file that belongs to the restored Cargo.toml.
+$cargoLock = Join-Path $root 'Cargo.lock'
+$lockText = Get-Content -Raw -LiteralPath $cargoLock
 $homes = Join-Path $env:PUBLIC ('open-pact-fictional-' + [guid]::NewGuid().ToString('N'))
 # Helper tasks are named for this run, so a second run on the same machine never touches them.
 $runId = [guid]::NewGuid().ToString('N').Substring(0, 12)
@@ -776,6 +780,7 @@ try {
 }
 finally {
     Set-Content -LiteralPath $cargoToml -Value $manifest -NoNewline
+    Set-Content -LiteralPath $cargoLock -Value $lockText -NoNewline
     Stop-StandIn
     # Stop each helper task and confirm that it ended before it is removed: removing a task does not
     # stop the process of a run. A run that is still there blocks the cleanup uninstall below.
