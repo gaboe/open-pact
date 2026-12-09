@@ -22,7 +22,7 @@ use std::io::Write;
 #[derive(clap::Args)]
 pub struct Args {}
 
-pub const MAX_ATTEMPT: i64 = 3;
+const MAX_ATTEMPT: i64 = 3;
 pub const PAGE_SIZE: usize = 100;
 const MAX_PAGES: u32 = 3;
 const NO_RUNNER: &str = "not acquired by Runner";
@@ -31,7 +31,7 @@ fn text<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
     value.get(key).and_then(Value::as_str)
 }
 
-pub fn failed_jobs(jobs: &[Value]) -> Vec<&Value> {
+fn failed_jobs(jobs: &[Value]) -> Vec<&Value> {
     jobs.iter()
         .filter(|job| matches!(text(job, "conclusion"), Some("failure" | "cancelled")))
         .collect()
@@ -229,10 +229,10 @@ pub fn run(_args: Args) -> Result<()> {
             quote(text(&run, "head_branch").unwrap_or("")),
             quote(text(&run, "event").context("the run has no event")?),
         );
-        Ok(json(&path)?["workflow_runs"]
+        json(&path)?["workflow_runs"]
             .as_array()
             .cloned()
-            .unwrap_or_default())
+            .context("the workflow run list has no workflow_runs")
     })?;
     if !newest(&run, &recent, &mut std::io::stdout()) {
         return Ok(());

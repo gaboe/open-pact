@@ -165,7 +165,10 @@ fn publish(args: &Args) -> Result<()> {
             .duration_since(std::time::UNIX_EPOCH)?
             .as_nanos()
     ));
-    fs::create_dir_all(&work)?;
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(&work)?;
     let _cleanup = Cleanup(vec![work.clone(), verified.clone()]);
 
     let manifest_dir = work.join("manifests");
@@ -360,10 +363,10 @@ fn publish(args: &Args) -> Result<()> {
     run_in(&clone, "git", &["checkout", "--quiet", "-b", &branch], &[])?;
     fs::create_dir_all(clone.join(&dir))?;
     for manifest in &manifests {
-        fs::copy(
-            manifest,
-            clone.join(&dir).join(manifest.file_name().unwrap()),
-        )?;
+        let name = manifest
+            .file_name()
+            .context("a manifest has no file name")?;
+        fs::copy(manifest, clone.join(&dir).join(name))?;
     }
     run_in(&clone, "git", &["add", &dir], &[])?;
     let user = format!("user.name={login}");

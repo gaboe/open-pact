@@ -2,10 +2,9 @@
 //! of the old tests/verify-client-release.sh mock test.
 #![cfg(unix)]
 
-#[path = "common/argv_stub.rs"]
-mod argv_stub;
+mod common;
 
-use argv_stub::Stubs;
+use common::StubBin;
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -181,13 +180,10 @@ fn script() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/verify-client-release.sh")
 }
 
-fn path_with(stubs: &Stubs) -> std::ffi::OsString {
-    stubs.path_env()
-}
-
 // The fixture stubs: gh serves files from MOCK_FIXTURES, cosign logs what it is asked to verify.
 const FIXTURE_GH: &str = r#"
 if [ "$1 $2" = "release view" ]; then
+  case " $* " in *" --jq "*) ;; *) exit 99 ;; esac
   printf '%s\n' "$MOCK_RELEASE_ASSETS"
 elif [ "$1 $2" = "release download" ]; then
   target=
@@ -232,7 +228,7 @@ fn run_verify(shipped: &[&str], listed: &[&str]) -> (Output, Vec<String>) {
     for name in shipped.iter().chain(&["SHA256SUMS"]) {
         fs::write(fixtures.join(format!("{name}.sigstore.json")), "{}").unwrap();
     }
-    let stubs = Stubs::new();
+    let stubs = StubBin::new();
     stubs.put("gh", &format!("#!/bin/sh\n{FIXTURE_GH}"));
     stubs.put("cosign", &format!("#!/bin/sh\n{FIXTURE_COSIGN}"));
     let log = tmp.path().join("cosign.log");
@@ -241,7 +237,7 @@ fn run_verify(shipped: &[&str], listed: &[&str]) -> (Output, Vec<String>) {
         .arg(script())
         .arg("v0.9.0")
         .env_clear()
-        .env("PATH", path_with(&stubs))
+        .env("PATH", stubs.path_env())
         .env("TMPDIR", tmp.path())
         .env("MOCK_RELEASE_ASSETS", assets.join("\n"))
         .env("MOCK_FIXTURES", &fixtures)
@@ -346,13 +342,13 @@ fn test_a_listed_macos_package_that_was_not_downloaded_fails() {
 // release themselves.
 
 struct Mock {
-    stubs: Stubs,
+    stubs: StubBin,
     tmp: TempDir,
 }
 
 impl Mock {
     fn new() -> Self {
-        let stubs = Stubs::new();
+        let stubs = StubBin::new();
         stubs.put("mktemp", MOCK_MKTEMP);
         stubs.put("gh", MOCK_GH);
         stubs.put("cosign", MOCK_COSIGN);
@@ -384,6 +380,7 @@ impl Mock {
         command
             .arg(tag)
             .env("LC_ALL", "C")
+            .env("TMPDIR", self.tmp.path())
             .env("PATH", self.stubs.path_env())
             .env("REAL_MKTEMP", real_mktemp())
             .env("CHECKSUM_COMMAND", checksum)
@@ -626,6 +623,10 @@ fn test_a_mocked_missing_asset_gets_its_diagnostic_and_leaves_no_working_directo
             stderr(&result),
             format!("missing release asset: {file}\n"),
             "missing-{file} returned the wrong diagnostic"
+        );
+        assert!(
+            !work.as_os_str().is_empty(),
+            "missing-{file} did not create a working directory"
         );
         assert!(gone(&work), "missing-{file} left its working directory");
     }
