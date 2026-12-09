@@ -1,7 +1,7 @@
 name: rerun-no-runner
 
 # Reruns the failed jobs of a run when a macOS job was never acquired by a hosted runner.
-# The rule is in scripts/packaging/rerun_no_runner.py.
+# The rule is in crates/xtask/src/rerun_no_runner.rs.
 on:
   workflow_run:
     workflows: ["desktop", "control-contracts", "client-release"]
@@ -23,9 +23,12 @@ jobs:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
+      # rust-toolchain.toml names the toolchain. The runner has rustup but not that toolchain.
+      - name: Install the Rust toolchain
+        run: rustup toolchain install --no-self-update
       - name: Rerun jobs that no runner acquired
         env:
           GH_TOKEN: ${{ github.token }}
           RUN_ID: ${{ github.event.workflow_run.id }}
           RUN_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
-        run: python3 scripts/packaging/rerun_no_runner.py
+        run: cargo xtask rerun-no-runner

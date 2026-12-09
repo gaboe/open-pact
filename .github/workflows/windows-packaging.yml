@@ -3,7 +3,7 @@ name: windows-packaging
 on:
   push:
     branches: [main]
-    # Runs unless the change touches only the desktop, the gateway, the witness, deploy/ or docs that no client code reads. scripts/packaging/check_path_filters.py checks the list.
+    # Runs unless the change touches only the desktop, the gateway, the witness, deploy/ or docs that no client code reads. crates/xtask/tests/path_filters.rs checks the list.
     # The last six lines re-include the docs that client code reads.
     paths:
       - '**'
@@ -21,7 +21,7 @@ on:
       - 'README.md'
       - 'PAPER.md'
   pull_request:
-    # Runs unless the change touches only the desktop, the gateway, the witness, deploy/ or docs that no client code reads. scripts/packaging/check_path_filters.py checks the list.
+    # Runs unless the change touches only the desktop, the gateway, the witness, deploy/ or docs that no client code reads. crates/xtask/tests/path_filters.rs checks the list.
     # The last six lines re-include the docs that client code reads.
     paths:
       - '**'
@@ -63,8 +63,9 @@ jobs:
         run: cargo build --locked --release --package open-pact-client --target x86_64-pc-windows-msvc
       - name: Check the Windows client imports no Visual C++ runtime
         run: |
-          python scripts/packaging/check-windows-imports.py target/x86_64-pc-windows-msvc/release/open-pact-client.exe --subsystem console
-          python scripts/packaging/check-windows-imports.py target/x86_64-pc-windows-msvc/release/open-pact-client-job.exe --subsystem gui
+          cargo xtask windows-imports target/x86_64-pc-windows-msvc/release/open-pact-client.exe --subsystem console
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo xtask windows-imports target/x86_64-pc-windows-msvc/release/open-pact-client-job.exe --subsystem gui
       - name: Install Scoop from a local manifest
         shell: pwsh
         run: |
@@ -85,11 +86,31 @@ jobs:
           $jobHash = (Get-FileHash $jobPath -Algorithm SHA256).Hash.ToLowerInvariant()
           @("$binaryHash  $binaryName", "$jobHash  $jobName") | Set-Content -Encoding ascii $checksumPath
           $manifestDir = Join-Path $env:RUNNER_TEMP 'manifest'
-          python scripts/packaging/generate-release-metadata.py 0.0.0-ci $checksumPath `
+          cargo xtask release-metadata 0.0.0-ci $checksumPath `
             --scoop-only --scoop-dir $manifestDir --scoop-url "http://127.0.0.1:8765/$binaryName"
+          if ($LASTEXITCODE -ne 0) { throw "release-metadata exits with $LASTEXITCODE." }
           $manifestPath = Join-Path $manifestDir 'open-pact.json'
 
-          $server = Start-Process -FilePath python -ArgumentList @('-m', 'http.server', '8765', '--bind', '127.0.0.1', '--directory', $binaryDir) -PassThru -WindowStyle Hidden
+          # A background job serves the binary folder on the loopback address: GET and HEAD of a file, 404 for the rest.
+          $server = Start-Job -ArgumentList $binaryDir -ScriptBlock {
+            param($folder)
+            $listener = [System.Net.HttpListener]::new()
+            $listener.Prefixes.Add('http://127.0.0.1:8765/')
+            $listener.Start()
+            while ($true) {
+              $context = $listener.GetContext()
+              $name = [System.IO.Path]::GetFileName($context.Request.Url.AbsolutePath)
+              $file = Join-Path $folder $name
+              if ($name -and (Test-Path -LiteralPath $file -PathType Leaf)) {
+                $bytes = [System.IO.File]::ReadAllBytes($file)
+                $context.Response.ContentLength64 = $bytes.Length
+                if ($context.Request.HttpMethod -ne 'HEAD') { $context.Response.OutputStream.Write($bytes, 0, $bytes.Length) }
+              } else {
+                $context.Response.StatusCode = 404
+              }
+              $context.Response.Close()
+            }
+          }
           try {
             $ready = $false
             for ($attempt = 0; $attempt -lt 20; $attempt++) {
@@ -114,7 +135,8 @@ jobs:
             if ($started.ExitCode -ne 0) { throw "The job program exited with code $($started.ExitCode)." }
             if ((Get-Content -Raw -LiteralPath $versionFile) -notmatch '^open-pact-client-job ') { throw 'The job program does not print its version.' }
           } finally {
-            Stop-Process -Id $server.Id -Force -ErrorAction SilentlyContinue
+            Stop-Job -Job $server -ErrorAction SilentlyContinue
+            Remove-Job -Job $server -Force -ErrorAction SilentlyContinue
           }
 
   machine-package:
@@ -152,8 +174,8 @@ jobs:
           $sums = Join-Path $work 'SHA256SUMS'
           "$hash  $msiName" | Set-Content -Encoding ascii $sums
           $winget = Join-Path $work 'winget'
-          python scripts/packaging/generate-release-metadata.py 0.0.2 $sums --winget-only --winget-test --winget-dir $winget
-          if ($LASTEXITCODE -ne 0) { throw "generate-release-metadata exits with $LASTEXITCODE." }
+          cargo xtask release-metadata 0.0.2 $sums --winget-only --winget-test --winget-dir $winget
+          if ($LASTEXITCODE -ne 0) { throw "release-metadata exits with $LASTEXITCODE." }
           $installer = Get-Content -Raw -LiteralPath (Join-Path $winget 'gaboe.open-pact.test.installer.yaml')
           $expected = @{
               ProductCode = Get-MsiProperty -Path $msi -Name 'ProductCode'

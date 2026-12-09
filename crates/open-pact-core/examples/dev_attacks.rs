@@ -1,4 +1,4 @@
-//! Test fixtures that play a dishonest log for smoke.sh and demo.sh. Never use them elsewhere:
+//! Test fixtures that play a dishonest log for `cargo xtask smoke` and `cargo xtask demo`. Never use them elsewhere:
 //! both keys come from public seeds.
 //!
 //! Usage: dev_attacks test-log-key        verifier key of the test log (WITNESS_LOG_KEYS in compose)

@@ -1,6 +1,6 @@
 # Linux check containers
 
-`scripts/linux-checks.sh` builds the client test binary once per distro
+`cargo xtask linux-checks` builds the client test binary once per distro
 (`Dockerfile.ubuntu`, `Dockerfile.fedora`), then starts one container per state
 variant. `entrypoint.sh` prepares the variant and runs
 `checks::run_all(Os::Linux)` through the ignored `print_run_all_on_this_machine`
@@ -25,14 +25,14 @@ fictional local security archive and refresh it:
 | `patch-apt-no-packages` | Fresh `Release`, Packages index deleted | `unknown` |
 | `patch-apt-orphan-release` | Configured `Release` moved to an unconfigured name | `unknown` |
 | `patch-apt-uncached-source` | Second security source configured, never refreshed | `unknown` |
- `linux-checks.sh` passes the date as a build argument, so the Ubuntu image fetches its lists again each day and `patch-real` sees security lists less than a week old.
+ `linux-checks` passes the date as a build argument, so the Ubuntu image fetches its lists again each day and `patch-real` sees security lists less than a week old.
 
 ## Expected values
 
 `expected.txt` lists the value each check must report per distro and variant.
-`scripts/linux-checks.sh` fails on any difference, on a nonzero container exit
+`cargo xtask linux-checks` fails on any difference, on a nonzero container exit
 (the entrypoint exits with the test status), on a panic, and on a slow run.
-`selftest.sh` runs the script against a fake `docker` and proves it rejects a
+`cargo xtask linux-selftest` runs the command against a fake `docker` and proves it rejects a
 corrupted cell, an all-`unknown` run, and a failed process.
 
 Two cells depend on the clock and accept several values. `os_patch_age_days` in the

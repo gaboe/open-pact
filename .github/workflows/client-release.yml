@@ -13,15 +13,13 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
-      - name: Test the packaging scripts
-        run: python3 -m unittest discover -s scripts/packaging -p 'test_*.py'
-      - name: Check who may request an identity token
-        run: |
-          python3 -m venv "$RUNNER_TEMP/policy-venv"
-          "$RUNNER_TEMP/policy-venv/bin/pip" install --quiet pyyaml
-          "$RUNNER_TEMP/policy-venv/bin/python" -m unittest scripts/packaging/check_workflow_permissions.py
+      # rust-toolchain.toml names the toolchain. The runner has rustup but not that toolchain.
+      - name: Install the Rust toolchain
+        run: rustup toolchain install --no-self-update
+      - name: Test the packaging commands and the workflow policy
+        run: cargo test -p xtask --locked
       - name: Check that the tag names both workspace versions
-        run: python3 scripts/packaging/check-release-version.py "$GITHUB_REF_NAME"
+        run: cargo xtask release-version "$GITHUB_REF_NAME"
 
   build:
     name: Build ${{ matrix.target }}
@@ -62,10 +60,10 @@ jobs:
         run: cargo build --locked --release --package open-pact-client --target ${{ matrix.target }}
       - name: Check the Windows client imports no Visual C++ runtime
         if: matrix.target == 'x86_64-pc-windows-msvc'
-        run: python scripts/packaging/check-windows-imports.py "target/${{ matrix.target }}/release/open-pact-client.exe" --subsystem console
+        run: cargo xtask windows-imports "target/${{ matrix.target }}/release/open-pact-client.exe" --subsystem console
       - name: Check the Windows job program has no console and imports no Visual C++ runtime
         if: matrix.target == 'x86_64-pc-windows-msvc'
-        run: python scripts/packaging/check-windows-imports.py "target/${{ matrix.target }}/release/open-pact-client-job.exe" --subsystem gui
+        run: cargo xtask windows-imports "target/${{ matrix.target }}/release/open-pact-client-job.exe" --subsystem gui
       - name: Name release binary
         shell: bash
         run: cp "target/${{ matrix.target }}/release/open-pact-client${{ matrix.target == 'x86_64-pc-windows-msvc' && '.exe' || '' }}" "${{ matrix.binary }}"
@@ -240,6 +238,9 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v6
+      # xtask checks the imports and derives the MSI version. rust-toolchain.toml names the toolchain.
+      - name: Install the Rust toolchain
+        run: rustup toolchain install --no-self-update
       - uses: actions/setup-dotnet@2016bd2012dba4e32de620c46fe006a3ac9f0602 # v5.0.1
         with:
           dotnet-version: 8.0.x
@@ -269,9 +270,9 @@ jobs:
           $wanted = ($env:TAG).Substring(1)
           $found = (Get-Item -LiteralPath $app).VersionInfo.ProductVersion
           if ($found -ne $wanted) { throw "open-pact.exe has ProductVersion '$found', expected $wanted." }
-          python scripts/packaging/check-windows-imports.py $app
+          cargo xtask windows-imports $app
           if ($LASTEXITCODE -ne 0) { throw 'open-pact.exe imports the Visual C++ runtime.' }
-          python scripts/packaging/check-windows-imports.py $job --subsystem gui
+          cargo xtask windows-imports $job --subsystem gui
           if ($LASTEXITCODE -ne 0) { throw 'open-pact-client-job.exe is not a GUI program, or it imports the Visual C++ runtime.' }
           ./scripts/packaging/build-msi.ps1 -Exe $exe -Job $job -App $app -Version $wanted -Out $out
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -455,7 +456,7 @@ jobs:
       - name: Generate package manager metadata
         if: ${{ !contains(github.ref_name, '-') }}
         run: |
-          python3 scripts/packaging/generate-release-metadata.py "${GITHUB_REF_NAME#v}" dist/SHA256SUMS \
+          cargo xtask release-metadata "${GITHUB_REF_NAME#v}" dist/SHA256SUMS \
             --homebrew-dir dist/Formula --scoop-dir dist/bucket --desktop --winget-dir dist/winget
       - name: Check the machine package, the job program and the macOS packages are in the release set
         run: |
@@ -478,7 +479,7 @@ jobs:
           flag=
           if [[ "$TAG" =~ - ]]; then flag=--prerelease; fi
           notes=$(mktemp)
-          python3 scripts/packaging/release-notes.py "$TAG" "$GH_REPO" --dist dist > "$notes"
+          cargo xtask release-notes "$TAG" "$GH_REPO" --dist dist > "$notes"
           if ! gh release view "$TAG" >/dev/null 2>&1; then
             gh release create "$TAG" --verify-tag --draft --title "$TAG" --notes-file "$notes" $flag || gh release view "$TAG" >/dev/null
           else

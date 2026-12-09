@@ -19,8 +19,8 @@ See the [deployment and client guides](docs/README.md).
 
 ```sh
 docker compose up -d --build
-scripts/smoke.sh http://localhost:8080
-scripts/demo.sh http://localhost:8080      # PAUSE=1 waits for Enter between steps
+cargo xtask smoke http://localhost:8080
+cargo xtask demo http://localhost:8080      # PAUSE=1 waits for Enter between steps
 open http://localhost:8080
 docker compose down -v
 ```
@@ -385,9 +385,9 @@ A claim never shrinks. `helm template` and GitOps renderers (Argo CD, Flux) run 
 
 ## Tests
 
-`scripts/smoke.sh` runs the full flow against a running gateway: an invitation with a wrong company key fingerprint (refused, nothing pinned), a remote `http://` gateway (refused), `join --yes --software-key` with the right invitation (it signs crafted claims with `device-dev.pem`), `check` denied while pending, a repeated `join`, reuse of the invitation by another device, three devices racing for one invitation, `devices approve` and `devices list`, `check`, `openssl verify` of the certificate, a replay of the client's own claim, a claim from an unenrolled device, chosen-result claims (failed check, a grace period that starts, ends after a day with the stored start moved back, and clears on a pass, undisclosed result, wrong manifest, tampered signature), `log show`, `log prove`, a claim with a foreign log checkpoint, the witness cosignature, a fork the witness refuses, the log alarm for a checkpoint without a cosignature and for one cosigned two hours ago, and the log alarm for a different root (split view), for a rollback, and the upgrade message for a v0.1.0 log head, a changed company key, and `devices revoke`. On a device that fails a 0-day-grace check, such as disk encryption off, `check` is denied and the smoke script stops there.
+`cargo xtask smoke` runs the full flow against a running gateway: an invitation with a wrong company key fingerprint (refused, nothing pinned), a remote `http://` gateway (refused), `join --yes --software-key` with the right invitation (it signs crafted claims with `device-dev.pem`), `check` denied while pending, a repeated `join`, reuse of the invitation by another device, three devices racing for one invitation, `devices approve` and `devices list`, `check`, `openssl verify` of the certificate, a replay of the client's own claim, a claim from an unenrolled device, chosen-result claims (failed check, a grace period that starts, ends after a day with the stored start moved back, and clears on a pass, undisclosed result, wrong manifest, tampered signature), `log show`, `log prove`, a claim with a foreign log checkpoint, the witness cosignature, a fork the witness refuses, the log alarm for a checkpoint without a cosignature and for one cosigned two hours ago, and the log alarm for a different root (split view), for a rollback, and the upgrade message for a v0.1.0 log head, a changed company key, and `devices revoke`. On a device that fails a 0-day-grace check, such as disk encryption off, `check` is denied and the smoke script stops there.
 
-`scripts/check-helm.sh` checks that the chart refuses to render without `gateway.kekSecret.name` and without a database password or secret, that `manifest` renders its ConfigMap, mount and checksum, and that a database password with `@:/?#%` reaches the gateway raw as `PGPASSWORD`, never inside `DATABASE_URL`. `scripts/check-helm-upgrade.sh` needs Docker, helm and kind: it installs the chart from `origin/main` in a throwaway kind cluster, upgrades to this chart and checks that the Postgres volume keeps its size and rows. The gateway tests that need PostgreSQL are `#[ignore]`d in a plain `cargo test`. Run them against a throwaway database:
+`cargo xtask check-helm` checks that the chart refuses to render without `gateway.kekSecret.name` and without a database password or secret, that `manifest` renders its ConfigMap, mount and checksum, and that a database password with `@:/?#%` reaches the gateway raw as `PGPASSWORD`, never inside `DATABASE_URL`. `cargo xtask check-helm-upgrade` needs Docker, helm and kind: it installs the chart from `origin/main` in a throwaway kind cluster, upgrades to this chart and checks that the Postgres volume keeps its size and rows. The gateway tests that need PostgreSQL are `#[ignore]`d in a plain `cargo test`. Run them against a throwaway database:
 
 ```sh
 docker run -d --rm --name pact-testdb -e POSTGRES_PASSWORD=test -p 55432:5432 postgres:17

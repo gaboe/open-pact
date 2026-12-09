@@ -226,7 +226,7 @@ mod tests {
     /// before its commit record exists, so a flush at or past it covers the delete record. Another
     /// write can advance the flush position too, so a pass does not show that the commit record
     /// was flushed. The settings test above pins the override; the crash check in
-    /// `scripts/check-nonce-durability.sh` is the other evidence.
+    /// `cargo xtask check-nonce-durability` is the other evidence.
     #[tokio::test]
     #[ignore = "needs TEST_DATABASE_URL"]
     async fn a_consume_flushes_through_its_delete_record_under_an_async_session_default() {
@@ -292,11 +292,11 @@ mod tests {
         assert_eq!(count(&db).await, 15);
     }
 
-    /// Driven by `scripts/check-nonce-durability.sh` against its own PostgreSQL instance; it does
+    /// Driven by `cargo xtask check-nonce-durability` against its own PostgreSQL instance; it does
     /// nothing without `NONCE_PROBE`. The WAL sync counter is cluster wide, so it cannot be
     /// asserted next to other tests.
     #[tokio::test]
-    #[ignore = "run by scripts/check-nonce-durability.sh"]
+    #[ignore = "run by cargo xtask check-nonce-durability"]
     async fn durability_probe() {
         let Ok(phase) = std::env::var("NONCE_PROBE") else {
             return;

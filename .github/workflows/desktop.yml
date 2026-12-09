@@ -11,7 +11,7 @@ on:
       - 'rust-toolchain.toml'
       - '.github/workflows/desktop.yml'
       # The core and the client compile these files in with include_str! and include_bytes!.
-      # scripts/packaging/check_path_filters.py checks the list.
+      # crates/xtask/tests/path_filters.rs checks the list.
       - 'examples/**'
       - 'PAPER.md'
       - 'README.md'
@@ -28,7 +28,7 @@ on:
       - 'rust-toolchain.toml'
       - '.github/workflows/desktop.yml'
       # The core and the client compile these files in with include_str! and include_bytes!.
-      # scripts/packaging/check_path_filters.py checks the list.
+      # crates/xtask/tests/path_filters.rs checks the list.
       - 'examples/**'
       - 'PAPER.md'
       - 'README.md'

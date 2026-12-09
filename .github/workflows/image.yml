@@ -25,9 +25,13 @@ jobs:
     steps:
       - uses: actions/checkout@v6
 
+      - name: Install the Rust toolchain
+        if: github.ref_type == 'tag'
+        run: rustup toolchain install --no-self-update
+
       - name: Check that the tag names both workspace versions
         if: github.ref_type == 'tag'
-        run: python3 scripts/packaging/check-release-version.py "$GITHUB_REF_NAME"
+        run: cargo xtask release-version "$GITHUB_REF_NAME"
 
       - id: epoch
         run: echo "value=$(git log -1 --format=%ct)" >> "$GITHUB_OUTPUT"
@@ -67,9 +71,13 @@ jobs:
     steps:
       - uses: actions/checkout@v6
 
+      - name: Install the Rust toolchain
+        if: github.ref_type == 'tag'
+        run: rustup toolchain install --no-self-update
+
       - name: Check that the tag names both workspace versions
         if: github.ref_type == 'tag'
-        run: python3 scripts/packaging/check-release-version.py "$GITHUB_REF_NAME"
+        run: cargo xtask release-version "$GITHUB_REF_NAME"
 
       - id: epoch
         run: echo "value=$(git log -1 --format=%ct)" >> "$GITHUB_OUTPUT"
@@ -161,5 +169,8 @@ jobs:
 
       # client-release.yml alone creates, checks and publishes the release. This job
       # waits for that release and adds the digests to its notes.
+      - name: Install the Rust toolchain
+        run: rustup toolchain install --no-self-update
+
       - name: Add digests to the release note
-        run: bash scripts/packaging/add-image-notes.sh
+        run: cargo xtask image-notes

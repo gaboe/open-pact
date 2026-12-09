@@ -40,7 +40,7 @@ services:
       WITNESS_NAME: witness.example.org/demo
       WITNESS_KEY_FILE: /run/secrets/demo_witness_key
       WITNESS_LOG_KEY_URL: http://gateway:8080/v1/log/key
-      # The test log smoke.sh and demo.sh try to fork: `cargo run -p open-pact-core --example dev_attacks -- test-log-key`.
+      # The test log `cargo xtask smoke` and `cargo xtask demo` try to fork: `cargo run -p open-pact-core --example dev_attacks -- test-log-key`.
       WITNESS_LOG_KEYS: log.example.org/witness-test+7e6c623a+AjBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABDv2YtBxbEJe1L73o+h+UYoRuUHXrLAj2lInGJ2abeQ+7p6VZlu57wOlw5PEswDLqKs2NpO1jQUPKcWSu1xTtl0=
     secrets:
       - demo_witness_key
