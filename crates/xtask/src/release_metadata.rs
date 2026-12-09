@@ -527,7 +527,7 @@ pub fn generate(args: &Args, repository: &str, root: &Path) -> Result<Vec<PathBu
             placeholder(WINDOWS_X86_64),
             placeholder(WINDOWS_JOB_X86_64),
             args.placeholder_hashes,
-            args.scoop_url.as_deref(),
+            args.scoop_url.as_deref().filter(|u| !u.is_empty()),
             &repo_url,
         ),
     )?;

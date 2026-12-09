@@ -7,6 +7,11 @@ COPY Cargo.toml Cargo.lock PAPER.md README.md ./
 COPY crates crates
 COPY docs docs
 COPY examples examples
+COPY desktop/Cargo.toml desktop/Cargo.toml
+COPY desktop/scripts/install-desktop.ps1 desktop/scripts/install-desktop.ps1
+COPY desktop/crates/runner/src/update.rs desktop/crates/runner/src/client.rs desktop/crates/runner/src/
+COPY packaging/windows/open-pact-client.wxs packaging/windows/open-pact-client.wxs
+COPY packaging/windows/tests/fail-late.wxs packaging/windows/tests/fail-late.wxs
 COPY deploy/compose/demo-witness.key deploy/compose/demo-witness.key
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && \

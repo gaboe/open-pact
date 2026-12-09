@@ -330,11 +330,23 @@ fn test_extra_checksum_lines_do_not_break_the_cli_files() {
 fn generate_for(repository: &str, dir: &Path) -> String {
     let checksums = write_sums(dir, &sums());
     let out = dir.join("out");
-    let mut args = base_args(VERSION, &checksums);
-    args.homebrew_dir = Some(out.join("Formula"));
-    args.scoop_dir = Some(out.join("bucket"));
-    args.desktop = true;
-    generate(&args, repository, &root()).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_xtask"))
+        .args(["release-metadata", VERSION])
+        .arg(&checksums)
+        .arg("--homebrew-dir")
+        .arg(out.join("Formula"))
+        .arg("--scoop-dir")
+        .arg(out.join("bucket"))
+        .arg("--desktop")
+        .env("GITHUB_REPOSITORY", repository)
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
     all_text(&out)
 }
 
