@@ -96,16 +96,7 @@ impl Gate {
     }
 
     fn env_for(&self, env: &[(String, String)]) -> Vec<(String, String)> {
-        let mut all = vec![
-            (
-                "PATH".to_string(),
-                std::env::var("PATH").unwrap_or_default(),
-            ),
-            (
-                "HOME".to_string(),
-                std::env::var("HOME").unwrap_or_default(),
-            ),
-        ];
+        let mut all = base_env();
         all.extend(env.iter().cloned());
         all
     }
@@ -220,6 +211,13 @@ impl Gate {
     }
 }
 
+/// The environment every child gets: the TypeScript gate runs docker with no `DOCKER_HOST` too.
+fn base_env() -> Vec<(String, String)> {
+    ["PATH", "HOME"]
+        .map(|k| (k.to_string(), std::env::var(k).unwrap_or_default()))
+        .to_vec()
+}
+
 impl Drop for Gate {
     fn drop(&mut self) {
         for child in &mut self.children {
@@ -228,6 +226,8 @@ impl Drop for Gate {
         }
         let _ = Command::new("docker")
             .args(["rm", "-f", &self.container])
+            .env_clear()
+            .envs(base_env())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status();
@@ -279,6 +279,8 @@ fn appender(
     shared: Arc<Mutex<Appends>>,
 ) -> Result<()> {
     let mut child = Command::new("docker")
+        .env_clear()
+        .envs(base_env())
         .args([
             "exec", "-i", &container, "psql", "-q", "-X", "-At", "-U", "postgres", "-d", "gate",
         ])
@@ -503,7 +505,9 @@ fn steps(gate: &mut Gate, previous: &Path, new: &Path) -> Result<()> {
     )?;
     let started = gate.wait_http(&healthz, t, 60_000);
     running.store(false, Ordering::SeqCst);
-    let _ = writer.join();
+    if !matches!(writer.join(), Ok(Ok(()))) {
+        appends.lock().unwrap().errors += 1;
+    }
     let startup_ms = started?;
     let a = appends.lock().unwrap();
     gate.report
