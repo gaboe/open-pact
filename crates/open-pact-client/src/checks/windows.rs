@@ -124,8 +124,15 @@ fn parse_log_cleared(text: &str) -> ControlValue {
 }
 
 pub fn disk_encryption() -> ControlValue {
+    #[cfg(windows)]
+    if std::env::var_os("OPEN_PACT_NATIVE_BITLOCKER").is_some() {
+        return parse_bitlocker(&native_bitlocker::disk_encryption_native()).into();
+    }
     value("bitlocker").map_or("unknown", parse_bitlocker).into()
 }
+
+#[cfg(windows)]
+mod native_bitlocker;
 
 pub fn firewall() -> ControlValue {
     value("firewall").map_or("unknown", parse_firewall).into()
@@ -1806,5 +1813,74 @@ mod timestamp_pins {
             Some("2026-10-01".into())
         );
         assert_eq!(parse_last_update("2026-010-13"), None);
+    }
+}
+
+/// Prototype comparison on a Windows machine:
+/// `cargo test -p open-pact-client --release bitlocker_bench -- --ignored --nocapture`.
+#[cfg(all(windows, test))]
+mod bitlocker_bench {
+    use super::*;
+    use std::time::Instant;
+
+    fn powershell(script: &str) -> (Duration, String) {
+        let start = Instant::now();
+        let out = capture_with_stdin(
+            &crate::machine::system_powershell().to_string_lossy(),
+            &batch_args(),
+            script.as_bytes(),
+            BATCH_TIMEOUT,
+        )
+        .expect("powershell");
+        (start.elapsed(), out.stdout)
+    }
+
+    fn report(name: &str, mut ms: Vec<f64>) {
+        let cold = ms[0];
+        let mut warm = ms.split_off(1);
+        warm.sort_by(f64::total_cmp);
+        let p90 = warm[(warm.len() * 9).div_ceil(10) - 1];
+        println!(
+            "{name}: cold {cold:.1} ms, median {:.1} ms, p90 {p90:.1} ms, n={}",
+            warm[warm.len() / 2],
+            warm.len() + 1
+        );
+    }
+
+    #[test]
+    #[ignore = "bench on a Windows machine"]
+    fn bitlocker_bench() {
+        let lines: Vec<&str> = POWERSHELL.lines().collect();
+        let end = lines
+            .iter()
+            .position(|l| l.contains("Emit 'bitlocker'"))
+            .unwrap()
+            + 2;
+        let section = [&lines[..4], &lines[56..end]].concat().join("\n");
+        let (mut full, mut only, mut native) = (vec![], vec![], vec![]);
+        for _ in 0..12 {
+            let (time, out) = powershell(POWERSHELL);
+            full.push(time.as_secs_f64() * 1e3);
+            let ps_full = parse_values(&out)
+                .get("bitlocker")
+                .cloned()
+                .unwrap_or_default();
+            let (time, out) = powershell(&section);
+            only.push(time.as_secs_f64() * 1e3);
+            let ps_only = parse_values(&out)
+                .get("bitlocker")
+                .cloned()
+                .unwrap_or_default();
+            let start = Instant::now();
+            let code = native_bitlocker::disk_encryption_native();
+            native.push(start.elapsed().as_secs_f64() * 1e3);
+            println!(
+                "values: full={ps_full:?} only={ps_only:?} native={code:?} -> {}",
+                parse_bitlocker(&code)
+            );
+        }
+        report("powershell full", full);
+        report("powershell bitlocker only", only);
+        report("native", native);
     }
 }
