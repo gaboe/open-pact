@@ -4,8 +4,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use tempfile::TempDir;
 
-/// Executable stubs in a temporary folder that goes first on PATH. Each stub appends its argv as
-/// one JSON line to a log, then runs the shell script the test gave it.
+/// Executable stubs in a temporary folder that goes first on PATH. Each stub appends its argv to a
+/// log as one line per call, each argument hex-encoded, then runs the shell script the test gave it.
 pub struct StubBin {
     dir: TempDir,
 }
@@ -21,7 +21,7 @@ impl StubBin {
     pub fn add(&self, name: &str, script: &str) -> &Self {
         let log = self.log(name);
         let body = format!(
-            "#!/bin/sh\nline='['; sep=''\nfor a in \"$@\"; do\n  e=$(printf '%s' \"$a\" | sed -e 's/\\\\/\\\\\\\\/g' -e 's/\"/\\\\\"/g')\n  line=\"$line$sep\\\"$e\\\"\"; sep=,\ndone\nprintf '%s]\\n' \"$line\" >> '{}'\n{script}\n",
+            "#!/bin/sh\nline=''\nfor a in \"$@\"; do\n  h=$(printf '%s' \"$a\" | od -An -v -tx1 | tr -d ' \\n')\n  line=\"$line x$h\"\ndone\nprintf '%s\\n' \"$line\" >> '{}'\n{script}\n",
             log.display()
         );
         let path = self.dir.path().join(name);
@@ -52,11 +52,24 @@ impl StubBin {
         match fs::read_to_string(self.log(name)) {
             Ok(text) => text
                 .lines()
-                .map(|l| serde_json::from_str(l).unwrap())
+                .map(|line| {
+                    line.split_whitespace()
+                        .map(|token| decode_hex(&token[1..]))
+                        .collect()
+                })
                 .collect(),
             Err(_) => Vec::new(),
         }
     }
+}
+
+/// Reads one hex-encoded argument that a stub wrote back into the text it encodes.
+fn decode_hex(hex: &str) -> String {
+    let bytes: Vec<u8> = (0..hex.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+        .collect();
+    String::from_utf8(bytes).unwrap()
 }
 
 /// A temporary folder shaped like the repository root: a workspace manifest and `crates/xtask`.
