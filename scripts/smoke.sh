@@ -154,7 +154,8 @@ echo "the witness refuses a log-signed fork at size $next: $got $(cat "$tmp/witn
 [ "$(cat "$tmp/witnessed")" = "$next" ]
 echo "the witness answers a stale old size with 409 and the size it holds"
 
-python3 "$root/scripts/checkpoint-proxy.py" "$tmp/proxy-port" "$url" "$tmp/served" &
+cargo build -q --manifest-path "$root/Cargo.toml" -p xtask
+"$root/target/debug/xtask" checkpoint-proxy "$tmp/proxy-port" "$url" "$tmp/served" &
 proxy_pid=$!
 for _ in $(seq 50); do [ -s "$tmp/proxy-port" ] && break; sleep 0.1; done
 cp "$home/enrolment.json" "$tmp/real-enrolment"

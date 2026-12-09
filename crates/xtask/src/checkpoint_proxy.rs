@@ -1,4 +1,12 @@
-use std::path::PathBuf;
+//! Plays a dishonest gateway for smoke and demo: serves the note in the checkpoint file at
+//! GET /v1/log/checkpoint, read on every request, and forwards every other request to the real
+//! gateway over plain HTTP. Writes its port to the port file.
+
+use anyhow::{Context, Result, bail};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::thread;
 
 #[derive(clap::Args)]
 pub struct Args {
@@ -7,6 +15,167 @@ pub struct Args {
     pub checkpoint_file: PathBuf,
 }
 
-pub fn run(_args: Args) -> anyhow::Result<()> {
-    crate::not_implemented("checkpoint-proxy")
+/// One HTTP answer.
+pub struct Response {
+    pub status: u16,
+    pub content_type: String,
+    pub body: Vec<u8>,
+}
+
+/// Sends one request over plain HTTP/1.1 and reads the whole answer.
+pub fn request(
+    method: &str,
+    url: &str,
+    content_type: Option<&str>,
+    body: Option<&[u8]>,
+) -> Result<Response> {
+    let rest = match url.strip_prefix("http://") {
+        Some(rest) => rest,
+        None => bail!("only http:// gateways are supported here, not {url}"),
+    };
+    let (host, path) = match rest.find('/') {
+        Some(at) => (&rest[..at], &rest[at..]),
+        None => (rest, "/"),
+    };
+    let address = if host.contains(':') {
+        host.to_string()
+    } else {
+        format!("{host}:80")
+    };
+    let mut stream = TcpStream::connect(&address).with_context(|| format!("connect {address}"))?;
+    let mut head = format!("{method} {path} HTTP/1.1\r\nhost: {host}\r\nconnection: close\r\n");
+    if let Some(content_type) = content_type {
+        head.push_str(&format!("content-type: {content_type}\r\n"));
+    }
+    if let Some(body) = body {
+        head.push_str(&format!("content-length: {}\r\n", body.len()));
+    }
+    head.push_str("\r\n");
+    stream.write_all(head.as_bytes())?;
+    if let Some(body) = body {
+        stream.write_all(body)?;
+    }
+    let mut reader = BufReader::new(stream);
+    let mut status_line = String::new();
+    reader.read_line(&mut status_line)?;
+    let status = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|code| code.parse().ok())
+        .with_context(|| format!("bad status line {status_line:?}"))?;
+    let headers = read_head(&mut reader)?;
+    let mut body = Vec::new();
+    if header(&headers, "transfer-encoding").is_some_and(|v| v.eq_ignore_ascii_case("chunked")) {
+        loop {
+            let mut size = String::new();
+            reader.read_line(&mut size)?;
+            let size = usize::from_str_radix(size.trim().split(';').next().unwrap_or(""), 16)
+                .context("bad chunk size")?;
+            if size == 0 {
+                break;
+            }
+            let mut chunk = vec![0; size];
+            reader.read_exact(&mut chunk)?;
+            body.extend(chunk);
+            let mut crlf = String::new();
+            reader.read_line(&mut crlf)?;
+        }
+    } else if let Some(length) = header(&headers, "content-length") {
+        let length: usize = length.trim().parse().context("bad content-length")?;
+        body = vec![0; length];
+        reader.read_exact(&mut body)?;
+    } else {
+        reader.read_to_end(&mut body)?;
+    }
+    Ok(Response {
+        status,
+        content_type: header(&headers, "content-type").unwrap_or_default(),
+        body,
+    })
+}
+
+/// Reads header lines up to the empty line.
+fn read_head(reader: &mut impl BufRead) -> Result<Vec<(String, String)>> {
+    let mut headers = Vec::new();
+    loop {
+        let mut line = String::new();
+        if reader.read_line(&mut line)? == 0 || line.trim_end().is_empty() {
+            break;
+        }
+        if let Some((name, value)) = line.split_once(':') {
+            headers.push((name.trim().to_ascii_lowercase(), value.trim().to_string()));
+        }
+    }
+    Ok(headers)
+}
+
+fn header(headers: &[(String, String)], name: &str) -> Option<String> {
+    headers
+        .iter()
+        .find(|(key, _)| key == name)
+        .map(|(_, value)| value.clone())
+}
+
+fn reply(stream: &mut TcpStream, status: u16, content_type: &str, body: &[u8]) -> Result<()> {
+    let head = format!(
+        "HTTP/1.0 {status} \r\ncontent-type: {content_type}\r\ncontent-length: {}\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(head.as_bytes())?;
+    stream.write_all(body)?;
+    Ok(())
+}
+
+fn serve(mut stream: TcpStream, upstream: &str, checkpoint_file: &Path) -> Result<()> {
+    let mut reader = BufReader::new(stream.try_clone()?);
+    let mut request_line = String::new();
+    reader.read_line(&mut request_line)?;
+    let mut parts = request_line.split_whitespace();
+    let (Some(method), Some(path)) = (parts.next(), parts.next()) else {
+        return Ok(());
+    };
+    let headers = read_head(&mut reader)?;
+    if method != "GET" && method != "POST" {
+        return reply(&mut stream, 501, "text/plain", b"unsupported method");
+    }
+    if method == "GET" && path.split('?').next() == Some("/v1/log/checkpoint") {
+        let note = std::fs::read(checkpoint_file)?;
+        return reply(&mut stream, 200, "text/plain; charset=utf-8", &note);
+    }
+    let length: usize = header(&headers, "content-length")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    let mut body = vec![0; length];
+    reader.read_exact(&mut body)?;
+    let content_type = header(&headers, "content-type");
+    let answer = request(
+        method,
+        &format!("{upstream}{path}"),
+        content_type.as_deref(),
+        (length > 0).then_some(body.as_slice()),
+    )?;
+    reply(
+        &mut stream,
+        answer.status,
+        &answer.content_type,
+        &answer.body,
+    )
+}
+
+pub fn run(args: Args) -> Result<()> {
+    let upstream = args.gateway_url.trim_end_matches('/').to_string();
+    if !upstream.starts_with("http://") {
+        bail!("checkpoint-proxy supports only an http:// gateway, not {upstream}");
+    }
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    std::fs::write(&args.port_file, listener.local_addr()?.port().to_string())?;
+    for stream in listener.incoming() {
+        let stream = stream?;
+        let upstream = upstream.clone();
+        let checkpoint_file = args.checkpoint_file.clone();
+        thread::spawn(move || {
+            let _ = serve(stream, &upstream, &checkpoint_file);
+        });
+    }
+    Ok(())
 }

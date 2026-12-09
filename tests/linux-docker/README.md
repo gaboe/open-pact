@@ -1,6 +1,6 @@
 # Linux v3.1 container checks
 
-Run `tests/linux-docker/run.sh` from the repository checkout. Docker builds and tests the workspace on Linux. It then runs Ubuntu and Fedora scenarios. `DISTROS=ubuntu` selects Ubuntu only. `PLATFORM=linux/amd64` or `PLATFORM=linux/arm64` selects the container architecture. Cross-architecture execution needs Docker emulation.
+Run `cargo xtask linux-docker` from the repository checkout. Docker builds and tests the workspace on Linux. It then runs Ubuntu and Fedora scenarios. `DISTROS=ubuntu` selects Ubuntu only. `PLATFORM=linux/amd64` or `PLATFORM=linux/arm64` selects the container architecture. Cross-architecture execution needs Docker emulation.
 
 The build runs `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, and `cargo test --workspace`. It also builds `open-pact-client` and copies the client's ignored check printer into the runtime images. The printer calls the same registry as `check` without a manifest, join, gateway, or VPN.
 

@@ -45,17 +45,9 @@ fn test_help_lists_every_command_from_a_subfolder() {
 
 #[test]
 fn test_a_declared_command_says_it_is_not_implemented_and_exits_2() {
-    for args in [
-        vec!["rerun-no-runner"],
-        vec!["smoke", "http://localhost:8080"],
-    ] {
-        let out = xtask().args(&args).output().unwrap();
-        assert_eq!(out.status.code(), Some(2), "{args:?}");
-        assert!(
-            String::from_utf8_lossy(&out.stderr).contains("not implemented yet"),
-            "{args:?}"
-        );
-    }
+    let out = xtask().arg("rerun-no-runner").output().unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("not implemented yet"));
 }
 
 #[test]
