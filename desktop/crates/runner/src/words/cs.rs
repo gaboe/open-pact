@@ -683,15 +683,20 @@ pub const WORDS: Words = Words {
         lock_read_password: |value: &str| format!("Prodleva před požadováním hesla: {value}"),
         lock_read_immediate: "Okamžitě",
         lock_read_never: "nikdy",
-        lock_fix: |steps| {
+        lock_fix: |w, steps| {
+            use crate::status_text::lock_span;
             use crate::words::{LockFix, LockSource};
             let mut sentences: Vec<String> = steps
                 .iter()
                 .map(|step| match step {
-                    LockFix::Saver(span) => format!(
+                    LockFix::Saver(secs) => {
+                        let span = lock_span(w, *secs);
+                        format!(
                         "V Nastavení systému > Tapeta > Spořič obrazovky… > Prodleva před spuštěním nastavte {span} nebo méně (na macOS 15 a starších: Nastavení systému > Zamknutá obrazovka > Spustit spořič obrazovky, je-li počítač nečinný)."
-                    ),
-                    LockFix::Display(source, span) => {
+                        )
+                    }
+                    LockFix::Display(source, secs) => {
+                        let span = lock_span(w, *secs);
                         let row = match source {
                             Some(LockSource::Battery) => {
                                 "Při napájení z baterie vypnout monitor, je-li počítač nečinný"

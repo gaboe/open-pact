@@ -405,6 +405,7 @@ pub fn report_screen_lock_default_saver() -> Report {
 /// The parts of the screen lock time on the Mac of a tester: no screen saver time set (the macOS
 /// default of 20 minutes), the display off after 30 minutes on the power adapter and 5 on the
 /// battery, and the password at once. Fictional.
+#[cfg(target_os = "macos")]
 pub fn lock_parts_default_saver() -> open_pact_client::ScreenLockParts {
     use open_pact_client::{DisplaySources, IdleTrigger, Lock};
     open_pact_client::ScreenLockParts {

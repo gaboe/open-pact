@@ -425,18 +425,22 @@ impl LockOutcome {
 }
 
 /// How the time to a locked screen adds up on a Mac, per power source. The entries run with the
-/// sources that never lock first, then the longest way. When every source does the same, there is
-/// one entry without a source. The longest way is the claim value.
+/// sources that never lock first, then the longest way. Every power source keeps its entry, so the
+/// fix can name each row; the text says one line when they all do the same. A Mac that reports no
+/// sources has one entry without a source. The longest way is the claim value.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LockBreakdown {
     entries: Vec<(Option<LockSource>, LockOutcome)>,
     /// What the measurement read on the Mac, before it was added up. `None` for a breakdown made
     /// from a way alone.
+    #[cfg(target_os = "macos")]
     reads: Option<LockReads>,
 }
 
 /// What the measurement read on a Mac: the screen saver time and whether no setting made it (the
-/// macOS default), the display sleep time of each power source, and the password delay.
+/// macOS default), the display sleep time of each power source, and the password delay. It exists
+/// only on macOS, like the measurement.
+#[cfg(target_os = "macos")]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LockReads {
     saver: open_pact_client::Lock,
@@ -445,20 +449,23 @@ pub struct LockReads {
     password: open_pact_client::Lock,
 }
 
-/// A setting that the fix of a screen lock may change, before its time is written.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum FixRow {
-    Saver,
-    Display(Option<LockSource>),
-    Password,
-}
-
 /// Keeps the shortest target of each setting: one instruction per row of System Settings.
-fn add_fix(want: &mut Vec<(FixRow, u64)>, row: FixRow, secs: u64) {
-    match want.iter_mut().find(|(known, _)| *known == row) {
-        Some(entry) => entry.1 = entry.1.min(secs),
-        None => want.push((row, secs)),
+fn add_fix(want: &mut Vec<LockFix>, fix: LockFix) {
+    for known in want.iter_mut() {
+        match (known, &fix) {
+            (LockFix::Saver(have), LockFix::Saver(new)) => {
+                *have = (*have).min(*new);
+                return;
+            }
+            (LockFix::Display(row, have), LockFix::Display(other, new)) if row == other => {
+                *have = (*have).min(*new);
+                return;
+            }
+            (LockFix::Password, LockFix::Password) => return,
+            _ => {}
+        }
     }
+    want.push(fix);
 }
 
 impl LockBreakdown {
@@ -470,10 +477,12 @@ impl LockBreakdown {
     fn one(outcome: LockOutcome) -> Self {
         Self {
             entries: vec![(None, outcome)],
+            #[cfg(target_os = "macos")]
             reads: None,
         }
     }
 
+    #[cfg(target_os = "macos")]
     fn with_reads(mut self, reads: LockReads) -> Self {
         self.reads = Some(reads);
         self
@@ -487,17 +496,15 @@ impl LockBreakdown {
         ])
     }
 
-    /// What each power source does. Equal outcomes make one line. Otherwise a source that never
-    /// locks comes first, then the longer way, and the battery, the adapter and the UPS decide a tie.
+    /// What each power source does, one entry each. A source that never locks comes first, then the
+    /// longer way, and the battery, the adapter and the UPS decide a tie.
     pub fn from_outcomes(sources: &[(LockSource, LockOutcome)]) -> Self {
-        let Some((_, first)) = sources.first() else {
+        if sources.is_empty() {
             return Self {
                 entries: Vec::new(),
+                #[cfg(target_os = "macos")]
                 reads: None,
             };
-        };
-        if sources.iter().all(|(_, outcome)| outcome == first) {
-            return Self::one(*first);
         }
         let mut entries: Vec<_> = sources
             .iter()
@@ -516,6 +523,7 @@ impl LockBreakdown {
         });
         Self {
             entries,
+            #[cfg(target_os = "macos")]
             reads: None,
         }
     }
@@ -616,6 +624,7 @@ impl LockBreakdown {
 
     /// The lines of what the measurement read, one per setting: the screen saver, each display
     /// sleep time, and the password delay. `None` when the breakdown has no reads.
+    #[cfg(target_os = "macos")]
     pub fn reads_text(&self, w: &Words) -> Option<String> {
         use open_pact_client::Lock;
         let reads = self.reads.as_ref()?;
@@ -652,44 +661,44 @@ impl LockBreakdown {
 
     /// The settings to change so that no power source locks later than `limit_secs`, one per
     /// row of System Settings, each at its shortest target. Empty when every source is within it.
-    pub fn fix_steps(&self, w: &Words, limit_secs: u64) -> Vec<LockFix> {
-        let mut want: Vec<(FixRow, u64)> = Vec::new();
+    pub fn fix_steps(&self, limit_secs: u64) -> Vec<LockFix> {
+        let mut want: Vec<LockFix> = Vec::new();
         for (source, outcome) in &self.entries {
             match outcome {
                 LockOutcome::Locks(way) if way.total_secs() > limit_secs => {
-                    let trigger = match way.first {
-                        LockFirst::ScreenSaver => FixRow::Saver,
-                        LockFirst::Display => FixRow::Display(*source),
+                    let trigger = |secs| match way.first {
+                        LockFirst::ScreenSaver => LockFix::Saver(secs),
+                        LockFirst::Display => LockFix::Display(*source, secs),
                     };
                     match limit_secs.checked_sub(way.password_secs) {
-                        Some(target) if target > 0 => add_fix(&mut want, trigger, target),
+                        Some(target) if target > 0 => add_fix(&mut want, trigger(target)),
                         _ => {
-                            add_fix(&mut want, trigger, limit_secs);
+                            add_fix(&mut want, trigger(limit_secs));
                             if way.password_secs > 0 {
-                                add_fix(&mut want, FixRow::Password, 0);
+                                add_fix(&mut want, LockFix::Password);
                             }
                         }
                     }
                 }
                 LockOutcome::Locks(_) => {}
                 LockOutcome::Never => {
-                    add_fix(&mut want, FixRow::Saver, limit_secs);
-                    add_fix(&mut want, FixRow::Display(*source), limit_secs);
-                    add_fix(&mut want, FixRow::Password, 0);
+                    add_fix(&mut want, LockFix::Saver(limit_secs));
+                    add_fix(&mut want, LockFix::Display(*source, limit_secs));
+                    add_fix(&mut want, LockFix::Password);
                 }
             }
         }
-        want.into_iter()
-            .map(|(row, secs)| match row {
-                FixRow::Saver => LockFix::Saver(lock_span(w, secs)),
-                FixRow::Display(source) => LockFix::Display(source, lock_span(w, secs)),
-                FixRow::Password => LockFix::Password,
-            })
-            .collect()
+        want
     }
 
-    /// The sentences of the breakdown, one line per entry.
+    /// The sentences of the breakdown, one line per entry. When every entry does the same, there
+    /// is one line without a source.
     pub fn text(&self, w: &Words) -> String {
+        if let [(_, first), rest @ ..] = self.entries.as_slice()
+            && rest.iter().all(|(_, outcome)| outcome == first)
+        {
+            return first.sentence(w, None);
+        }
         self.entries
             .iter()
             .map(|(source, outcome)| outcome.sentence(w, *source))
@@ -751,7 +760,7 @@ pub fn measures_lock(operation_succeeded: bool, screen_shows_lock: bool) -> bool
 }
 
 /// A time of the lock in the words of the label, exact: "5 min", "30 s", "5 min 5 s".
-fn lock_span(w: &Words, secs: u64) -> String {
+pub(crate) fn lock_span(w: &Words, secs: u64) -> String {
     let (minutes, rest) = (secs / 60, secs % 60);
     [(minutes, "m"), (rest, "s")]
         .into_iter()
@@ -806,10 +815,13 @@ impl<'a> Device<'a> {
             return None;
         }
         let sums = lock.text(w);
+        #[cfg(target_os = "macos")]
         let text = match lock.reads_text(w) {
             Some(reads) => format!("{reads}\n{sums}"),
             None => sums,
         };
+        #[cfg(not(target_os = "macos"))]
+        let text = sums;
         Some(match value {
             _ if lock.never_locks() => (w.issue.lock_never_now)(&text),
             Some(shown) if lock.matches(shown) => match lock.total_secs() {
@@ -871,11 +883,11 @@ impl<'a> Device<'a> {
         let (Accepted::Max(limit), _) = self.judged(id, &value.value)? else {
             return None;
         };
-        let steps = lock.fix_steps(w, u64::try_from(limit.max).ok()?.saturating_mul(60));
+        let steps = lock.fix_steps(u64::try_from(limit.max).ok()?.saturating_mul(60));
         if steps.is_empty() {
             return None;
         }
-        Some((w.issue.lock_fix)(&steps))
+        Some((w.issue.lock_fix)(w, &steps))
     }
 
     /// The fix text for an item, worded with the button of the screen. The text of a personal Mac
@@ -3359,7 +3371,8 @@ mod tests {
         );
         // Equal sources make one line without a source.
         let equal = LockBreakdown::from_sources(adapter, adapter);
-        assert_eq!(equal, LockBreakdown::single(adapter));
+        assert_eq!(equal.text(&EN), LockBreakdown::single(adapter).text(&EN));
+        assert_eq!(equal.total_secs(), Some(600));
         assert_eq!(
             equal.text(&EN),
             "The display turns off first, 5 min + password 5 min = 10 min."
@@ -3543,6 +3556,7 @@ mod tests {
     }
 
     /// What the measurement read, as the card lists it, with the default screen saver time.
+    #[cfg(target_os = "macos")]
     fn reads_of(saver: open_pact_client::Lock, saver_default: bool) -> LockReads {
         use open_pact_client::Lock::Seconds;
         LockReads {
@@ -3556,6 +3570,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn the_reads_list_the_saver_default_and_each_display_time() {
         use LockFirst::{Display, ScreenSaver};
@@ -3576,6 +3591,7 @@ mod tests {
         assert!(en.contains("Password delay: Immediately"), "{en}");
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn a_saver_that_is_off_is_listed_as_off() {
         use LockFirst::Display;
@@ -3597,11 +3613,8 @@ mod tests {
         use LockFirst::ScreenSaver;
         let breakdown =
             LockBreakdown::from_sources(way(ScreenSaver, 1200, 0), way(ScreenSaver, 900, 0));
-        assert_eq!(
-            breakdown.fix_steps(&EN, 300),
-            vec![LockFix::Saver("5 min".into())]
-        );
-        let text = (EN.issue.lock_fix)(&breakdown.fix_steps(&EN, 300));
+        assert_eq!(breakdown.fix_steps(300), vec![LockFix::Saver(300)]);
+        let text = (EN.issue.lock_fix)(&EN, &breakdown.fix_steps(300));
         assert!(
             text.starts_with("Set System Settings > Wallpaper > Screen Saver"),
             "{text}"
@@ -3614,8 +3627,8 @@ mod tests {
         use LockFirst::Display;
         let breakdown = LockBreakdown::single(way(Display, 300, 300));
         assert_eq!(
-            breakdown.fix_steps(&EN, 300),
-            vec![LockFix::Display(None, "5 min".into()), LockFix::Password]
+            breakdown.fix_steps(300),
+            vec![LockFix::Display(None, 300), LockFix::Password]
         );
     }
 
@@ -3623,7 +3636,46 @@ mod tests {
     fn nothing_is_fixed_within_the_limit() {
         use LockFirst::Display;
         let breakdown = LockBreakdown::single(way(Display, 300, 0));
-        assert!(breakdown.fix_steps(&EN, 300).is_empty());
+        assert!(breakdown.fix_steps(300).is_empty());
+    }
+
+    #[test]
+    fn a_mac_with_two_equal_sources_still_fixes_one_row_per_source() {
+        use LockFirst::Display;
+        let breakdown = LockBreakdown::from_sources(way(Display, 600, 0), way(Display, 600, 0));
+        assert_eq!(
+            breakdown.text(&EN),
+            "The display turns off first, 10 min + password 0 = 10 min."
+        );
+        let steps = breakdown.fix_steps(300);
+        assert_eq!(
+            steps,
+            vec![
+                LockFix::Display(Some(LockSource::Battery), 300),
+                LockFix::Display(Some(LockSource::Adapter), 300),
+            ]
+        );
+        let en = (EN.issue.lock_fix)(&EN, &steps);
+        assert!(
+            en.contains("Turn display off on power adapter when inactive to 5 min or less."),
+            "{en}"
+        );
+        assert!(
+            en.contains("Turn display off on battery when inactive to 5 min or less."),
+            "{en}"
+        );
+        assert!(!en.contains("Turn display off when inactive"), "{en}");
+        let cs = (CS.issue.lock_fix)(&CS, &steps);
+        assert!(
+            cs.contains("Při napájení z adaptéru vypnout monitor"),
+            "{cs}"
+        );
+        assert!(
+            cs.contains("Při napájení z baterie vypnout monitor"),
+            "{cs}"
+        );
+        assert!(cs.contains("na 5 min nebo méně"), "{cs}");
+        assert!(!cs.contains("„Vypnout monitor, je-li"), "{cs}");
     }
 
     #[cfg(target_os = "macos")]
@@ -3685,8 +3737,8 @@ mod tests {
         let parts = ScreenLockParts::new(Seconds(600), Seconds(1200), Seconds(300))
             .with_sources(Some(equal));
         assert_eq!(
-            LockBreakdown::of(&parts).map(|b| LockBreakdown { reads: None, ..b }),
-            Some(LockBreakdown::single(way(LockFirst::ScreenSaver, 600, 300)))
+            LockBreakdown::of(&parts).map(|b| b.text(&EN)),
+            Some(LockBreakdown::single(way(LockFirst::ScreenSaver, 600, 300)).text(&EN))
         );
     }
 
@@ -3770,8 +3822,8 @@ mod tests {
         let parts =
             ScreenLockParts::new(Lock::None, Seconds(300), Seconds(300)).with_sources(Some(same));
         assert_eq!(
-            LockBreakdown::of(&parts).map(|b| LockBreakdown { reads: None, ..b }),
-            Some(LockBreakdown::single(way(LockFirst::Display, 300, 300)))
+            LockBreakdown::of(&parts).map(|b| b.text(&EN)),
+            Some(LockBreakdown::single(way(LockFirst::Display, 300, 300)).text(&EN))
         );
     }
 

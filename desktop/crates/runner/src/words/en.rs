@@ -621,15 +621,20 @@ pub const WORDS: Words = Words {
         lock_read_password: |value: &str| format!("Password delay: {value}"),
         lock_read_immediate: "Immediately",
         lock_read_never: "never",
-        lock_fix: |steps| {
+        lock_fix: |w, steps| {
+            use crate::status_text::lock_span;
             use crate::words::{LockFix, LockSource};
             let mut sentences: Vec<String> = steps
                 .iter()
                 .map(|step| match step {
-                    LockFix::Saver(span) => format!(
+                    LockFix::Saver(secs) => {
+                        let span = lock_span(w, *secs);
+                        format!(
                         "Set System Settings > Wallpaper > Screen Saver… > Start Screen Saver (on macOS 15 and older: System Settings > Lock Screen > Start Screen Saver when inactive) to {span} or less."
-                    ),
-                    LockFix::Display(source, span) => {
+                        )
+                    }
+                    LockFix::Display(source, secs) => {
+                        let span = lock_span(w, *secs);
                         let row = match source {
                             Some(LockSource::Battery) => "Turn display off on battery when inactive",
                             Some(LockSource::Adapter) => {
