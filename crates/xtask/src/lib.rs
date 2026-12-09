@@ -21,14 +21,6 @@ pub mod smoke;
 pub mod windows_imports;
 
 // Every dependency of every slice is declared in Cargo.toml up front, so no slice edits it.
-// Each line keeps the `unused_dependencies` lint quiet until a slice uses its crate.
-use libc as _;
-use quick_xml as _;
-use serde as _;
-use serde_json as _;
-use sha1 as _;
-use sha2 as _;
-use toml as _;
 
 /// What a declared command returns until its slice ports it.
 #[derive(Debug)]

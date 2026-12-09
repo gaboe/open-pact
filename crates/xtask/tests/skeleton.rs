@@ -1,6 +1,8 @@
 mod common;
 
-use common::{StubBin, temp_repo};
+#[cfg(unix)]
+use common::StubBin;
+use common::temp_repo;
 use std::process::Command;
 
 const COMMANDS: &[&str] = &[
@@ -72,6 +74,7 @@ fn test_repo_root_is_found_from_a_subfolder() {
     assert_eq!(xtask::repo::root().unwrap().canonicalize().unwrap(), root);
 }
 
+#[cfg(unix)]
 #[test]
 fn test_proc_error_names_the_command_line_and_stderr() {
     let error = xtask::proc::output("sh", &["-c", "echo broken >&2; exit 3"])
@@ -79,6 +82,21 @@ fn test_proc_error_names_the_command_line_and_stderr() {
         .to_string();
     assert!(error.contains("sh -c echo broken >&2; exit 3"), "{error}");
     assert!(error.contains("broken"), "{error}");
+}
+
+#[cfg(unix)]
+#[test]
+fn test_stub_bin_round_trips_arguments_with_control_characters() {
+    let stubs = StubBin::new();
+    stubs.add("gh", ":");
+    let args = ["one\ntwo", "a\tb", "q\"uote", "back\\slash", "bell\u{7}"];
+    let status = Command::new("gh")
+        .args(args)
+        .env("PATH", stubs.path_env())
+        .status()
+        .unwrap();
+    assert!(status.success());
+    assert_eq!(stubs.calls("gh"), vec![args.map(String::from).to_vec()]);
 }
 
 #[cfg(unix)]
