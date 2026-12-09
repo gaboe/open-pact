@@ -163,12 +163,16 @@ pub fn run(_args: Args) -> Result<()> {
     probe.run("wal-sync")?;
 
     // A long WAL writer delay keeps an unflushed commit unflushed until the kill.
-    psql(&name, "ALTER SYSTEM SET wal_writer_delay = '10s'");
-    psql(&name, "select pg_reload_conf()");
+    if !psql(&name, "ALTER SYSTEM SET wal_writer_delay = '10s'")
+        || !psql(&name, "select pg_reload_conf()")
+    {
+        return fail("set wal_writer_delay");
+    }
     println!("== 2. crash check");
     probe.run("before-crash")?;
-    quiet(&["kill", "-s", "KILL", &name]);
-    quiet(&["start", &name]);
+    if !quiet(&["kill", "-s", "KILL", &name]) || !quiet(&["start", &name]) {
+        return fail("restart the database container");
+    }
     ready(&name)?;
     probe.run("after-restart")?;
     println!("ok");

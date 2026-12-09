@@ -212,7 +212,10 @@ pub fn run(args: Args) -> Result<()> {
         ])
         .arg(format!("@{}", replayed.display()))
         .arg(format!("{url}/v1/claim"))
-        .status()?;
+        .status()?
+        .success()
+        .then_some(())
+        .context("curl failed")?;
     println!();
 
     steps.step("A device that never enrolled is refused, even with perfect results");
@@ -229,7 +232,10 @@ pub fn run(args: Args) -> Result<()> {
         ])
         .arg(format!("{{\"jws\":\"{jws}\"}}"))
         .arg(format!("{url}/v1/claim"))
-        .status()?;
+        .status()?
+        .success()
+        .then_some(())
+        .context("curl failed")?;
     println!();
 
     steps.step("Everything that left the device, kept locally byte for byte");
@@ -310,7 +316,7 @@ pub fn run(args: Args) -> Result<()> {
     quiet_check_or_note(client)?;
 
     steps.step("Stopping");
-    client.inherit(&["stop"])?;
+    ensure!(client.inherit(&["stop"])? == 0, "client stop failed");
     Ok(())
 }
 
