@@ -84,6 +84,9 @@ pub struct ScreenLockParts {
     /// The display sleep time of each power source, when `pmset` lists both and the longer one is
     /// `display`. `None` otherwise.
     pub sources: Option<DisplaySources>,
+    /// Whether `saver` is the default of the installed macOS: the user and the profiles set no
+    /// screen saver time.
+    pub saver_default: bool,
 }
 
 /// The display sleep time on the power adapter and on the battery, and on a UPS when `pmset`
@@ -122,6 +125,7 @@ impl ScreenLockParts {
             password,
             total: total_lock(password, first_idle_trigger(saver, display)),
             sources: None,
+            saver_default: false,
         }
     }
 
@@ -139,6 +143,7 @@ pub fn screen_lock_parts() -> ScreenLockParts {
         "defaults",
         &["-currentHost", "read", "com.apple.screensaver", "idleTime"],
     ));
+    let saver_default = saver_is_default(configured);
     let saver = saver_idle(configured, || {
         run_status(
             "plutil",
@@ -157,7 +162,10 @@ pub fn screen_lock_parts() -> ScreenLockParts {
     let pmset = run("pmset", &["-g", "custom"]);
     let display = pmset.as_deref().map_or(Lock::Unknown, parse_display_sleep);
     let sources = pmset.as_deref().and_then(parse_display_sources);
-    ScreenLockParts::new(saver, display, password_delay()).with_sources(sources)
+    ScreenLockParts {
+        saver_default,
+        ..ScreenLockParts::new(saver, display, password_delay()).with_sources(sources)
+    }
 }
 
 fn password_delay() -> Lock {
@@ -310,6 +318,12 @@ pub fn saver_setting(ran: Option<Ran>) -> Option<Lock> {
 /// pair when the domain was never written.
 fn is_unset_message(text: &str) -> bool {
     text.contains("does not exist") || (text.contains("Domain") && text.contains("not found"))
+}
+
+/// Whether the screen saver time is the installed default: no key is set. `setting` is what
+/// `saver_setting` read.
+pub fn saver_is_default(setting: Option<Lock>) -> bool {
+    setting.is_none()
 }
 
 /// The screen saver idle time that applies: the one the user or a profile set, else the default of
@@ -545,6 +559,20 @@ mod tests {
             parse_gatekeeper("spctl: unable to determine whether assessments enabled\n"),
             "unknown"
         );
+    }
+
+    #[test]
+    fn saver_is_default_only_when_no_key_is_set() {
+        let unset = Ran {
+            success: false,
+            text: "The domain com.apple.screensaver does not exist".into(),
+        };
+        assert!(saver_is_default(saver_setting(Some(unset))));
+        let set = Ran {
+            success: true,
+            text: "300\n".into(),
+        };
+        assert!(!saver_is_default(saver_setting(Some(set))));
     }
 
     #[test]

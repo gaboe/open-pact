@@ -615,29 +615,29 @@ pub const WORDS: Words = Words {
         lock_sum: |source, first, after: &str, password: Option<&str>, total: &str| {
             use crate::words::{LockFirst, LockSource};
             let start = match (source, first) {
-                (Some(LockSource::Battery), LockFirst::Display) => "Na baterii: displej zhasne",
-                (Some(LockSource::Adapter), LockFirst::Display) => {
-                    "Na napájecím adaptéru: displej zhasne"
+                (Some(LockSource::Battery), LockFirst::Display) => {
+                    "Na baterii: dřív nastane monitor"
                 }
-                (None, LockFirst::Display) => "Displej zhasne",
+                (Some(LockSource::Adapter), LockFirst::Display) => {
+                    "Na adaptéru: dřív nastane monitor"
+                }
+                (None, LockFirst::Display) => "Dřív nastane monitor",
                 (Some(LockSource::Battery), LockFirst::ScreenSaver) => {
-                    "Na baterii: spořič obrazovky se spustí"
+                    "Na baterii: dřív nastane spořič"
                 }
                 (Some(LockSource::Adapter), LockFirst::ScreenSaver) => {
-                    "Na napájecím adaptéru: spořič obrazovky se spustí"
+                    "Na adaptéru: dřív nastane spořič"
                 }
-                (None, LockFirst::ScreenSaver) => "Spořič obrazovky se spustí",
-                (Some(LockSource::Ups), LockFirst::Display) => "Na záložním zdroji: displej zhasne",
+                (None, LockFirst::ScreenSaver) => "Dřív nastane spořič",
+                (Some(LockSource::Ups), LockFirst::Display) => {
+                    "Na záložním zdroji: dřív nastane monitor"
+                }
                 (Some(LockSource::Ups), LockFirst::ScreenSaver) => {
-                    "Na záložním zdroji: spořič obrazovky se spustí"
+                    "Na záložním zdroji: dřív nastane spořič"
                 }
             };
-            match password {
-                Some(more) => {
-                    format!("{start} po {after}, pak se heslo vyžádá po {more} = {total}.")
-                }
-                None => format!("{start} po {after}, pak se heslo vyžádá hned = {total}."),
-            }
+            let more = password.unwrap_or("0");
+            format!("{start} {after} + heslo {more} = {total}.")
         },
         lock_now: |text: &str| {
             format!("Vaše nastavení teď: {text} Odešlete je tlačítkem Zkontrolovat teď.")
@@ -663,6 +663,55 @@ pub const WORDS: Words = Words {
             }
         },
         lock_counted: |minutes: &str| format!("(počítá se jako {minutes})"),
+        lock_read_saver: |value: &str, is_default: bool| {
+            if is_default {
+                format!("Spořič obrazovky: {value} (výchozí hodnota macOS, nenastaveno)")
+            } else {
+                format!("Spořič obrazovky: {value}")
+            }
+        },
+        lock_read_saver_off: "Spořič obrazovky: vypnutý",
+        lock_read_display: |source, value: &str| {
+            use crate::words::LockSource;
+            match source {
+                Some(LockSource::Battery) => format!("Vypnout monitor na baterii: {value}"),
+                Some(LockSource::Adapter) => format!("Vypnout monitor na adaptéru: {value}"),
+                Some(LockSource::Ups) => format!("Vypnout monitor na záložním zdroji: {value}"),
+                None => format!("Vypnout monitor: {value}"),
+            }
+        },
+        lock_read_password: |value: &str| format!("Prodleva před požadováním hesla: {value}"),
+        lock_read_immediate: "Okamžitě",
+        lock_read_never: "nikdy",
+        lock_fix: |steps| {
+            use crate::words::{LockFix, LockSource};
+            let mut sentences: Vec<String> = steps
+                .iter()
+                .map(|step| match step {
+                    LockFix::Saver(span) => format!(
+                        "V Nastavení systému > Tapeta > Spořič obrazovky… > Prodleva před spuštěním nastavte {span} nebo méně (na macOS 15 a starších: Nastavení systému > Zamknutá obrazovka > Spustit spořič obrazovky, je-li počítač nečinný)."
+                    ),
+                    LockFix::Display(source, span) => {
+                        let row = match source {
+                            Some(LockSource::Battery) => {
+                                "Při napájení z baterie vypnout monitor, je-li počítač nečinný"
+                            }
+                            Some(LockSource::Adapter) => {
+                                "Při napájení z adaptéru vypnout monitor, je-li počítač nečinný"
+                            }
+                            Some(LockSource::Ups) => {
+                                "Při napájení z UPS vypnout monitor, je-li počítač nečinný"
+                            }
+                            None => "Vypnout monitor, je-li počítač nečinný",
+                        };
+                        format!("V Nastavení systému > Zamknutá obrazovka nastavte „{row}“ na {span} nebo méně.")
+                    }
+                    LockFix::Password => "V Nastavení systému > Zamknutá obrazovka nastavte prodlevu před požadováním hesla po spuštění spořiče obrazovky nebo vypnutí monitoru na Okamžitě.".into(),
+                })
+                .collect();
+            sentences.push("Zeptejte se IT, jakou nejdelší dobu povoluje.".into());
+            sentences.join(" ")
+        },
         company_rejected: |when: &str| format!("Kontrola firmy: odmítnuto {when}"),
         company_answered: |when: &str| format!("Kontrola firmy: odpověď {when}"),
         fixed_waiting: "Opraveno, čeká na kontrolu firmy",
@@ -1541,11 +1590,11 @@ const LIBRARY: &[(&str, &str)] = &[
     ),
     (
         "Shorten the time before the screen locks: in System Settings > Lock Screen, set 'Require password after screen saver begins or display is turned off' to a shorter time. Immediately is the usual fix. Ask IT for the longest time it allows.",
-        "Zkraťte dobu do zamknutí obrazovky: v Nastavení systému > Zamknutá obrazovka nastavte 'Po spuštění spořiče obrazovky nebo vypnutí monitoru požadovat heslo' na kratší dobu. Obvyklá oprava je Ihned. Zeptejte se IT, jakou nejdelší dobu povoluje.",
+        "Zkraťte dobu do zamknutí obrazovky: v Nastavení systému > Zamknutá obrazovka nastavte 'Prodleva před požadováním hesla po spuštění spořiče obrazovky nebo vypnutí monitoru' na kratší dobu. Obvyklá oprava je Ihned. Zeptejte se IT, jakou nejdelší dobu povoluje.",
     ),
     (
-        "The two times add up: the screen locks after the display turns off (or the screen saver starts, whichever is first) plus the delay before a password is needed. Change both in System Settings > Lock Screen: 'Turn display off … when inactive' and 'Require password after screen saver begins or display is turned off'. Setting the password to Immediately is the usual fix. Ask IT for the longest time it allows.",
-        "Obě doby se sčítají: obrazovka se zamkne po vypnutí displeje (nebo po spuštění spořiče, podle toho, co nastane dřív) plus po prodlevě, než Mac chce heslo. Změňte obě v Nastavení systému > Zamknutá obrazovka: 'Při napájení z baterie vypnout monitor, je-li počítač nečinný' a 'Při napájení z adaptéru vypnout monitor, je-li počítač nečinný' a 'Po spuštění spořiče obrazovky nebo vypnutí monitoru požadovat heslo'. Obvyklá oprava je nastavit heslo na Ihned. Zeptejte se IT, jakou nejdelší dobu povoluje.",
+        "The two times add up: the screen locks after the screen saver starts or the display turns off (whichever is first) plus the delay before a password is needed. Set the screen saver in System Settings > Wallpaper > Screen Saver… > Start Screen Saver (on macOS 15 and older: System Settings > Lock Screen > Start Screen Saver when inactive). Set the display in System Settings > Lock Screen: 'Turn display off on power adapter when inactive' and 'Turn display off on battery when inactive'. Set the password delay there: 'Require password after screen saver begins or display is turned off'. Setting the password to Immediately is the usual fix. Ask IT for the longest time it allows.",
+        "Obě doby se sčítají: obrazovka se zamkne po spuštění spořiče obrazovky nebo vypnutí monitoru (podle toho, co nastane dřív) plus prodleva, než Mac chce heslo. Spořič nastavte v Nastavení systému > Tapeta > Spořič obrazovky… > Prodleva před spuštěním (na macOS 15 a starších: Nastavení systému > Zamknutá obrazovka > Spustit spořič obrazovky, je-li počítač nečinný). Monitor nastavte v Nastavení systému > Zamknutá obrazovka: 'Při napájení z adaptéru vypnout monitor, je-li počítač nečinný' a 'Při napájení z baterie vypnout monitor, je-li počítač nečinný'. Prodlevu hesla nastavte tam: 'Prodleva před požadováním hesla po spuštění spořiče obrazovky nebo vypnutí monitoru'. Obvyklá oprava je nastavit heslo na Okamžitě. Zeptejte se IT, jakou nejdelší dobu povoluje.",
     ),
     (
         "Set a lock timeout: Settings > Accounts > Sign-in options > If you've been away, when should Windows require you to sign in again, and a screen saver that asks for a password on resume. Ask IT for the longest time it allows.",

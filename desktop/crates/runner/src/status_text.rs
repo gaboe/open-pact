@@ -379,7 +379,7 @@ pub struct Device<'a> {
     pub held: Option<&'a Manifest>,
 }
 
-pub use crate::words::{LockFirst, LockSource};
+pub use crate::words::{LockFirst, LockFix, LockSource};
 
 /// One way to a locked screen on a Mac, in seconds: the setting that starts first, its time, and
 /// the password delay (zero when the password is required at once).
@@ -430,6 +430,35 @@ impl LockOutcome {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LockBreakdown {
     entries: Vec<(Option<LockSource>, LockOutcome)>,
+    /// What the measurement read on the Mac, before it was added up. `None` for a breakdown made
+    /// from a way alone.
+    reads: Option<LockReads>,
+}
+
+/// What the measurement read on a Mac: the screen saver time and whether no setting made it (the
+/// macOS default), the display sleep time of each power source, and the password delay.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LockReads {
+    saver: open_pact_client::Lock,
+    saver_default: bool,
+    displays: Vec<(Option<LockSource>, open_pact_client::Lock)>,
+    password: open_pact_client::Lock,
+}
+
+/// A setting that the fix of a screen lock may change, before its time is written.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FixRow {
+    Saver,
+    Display(Option<LockSource>),
+    Password,
+}
+
+/// Keeps the shortest target of each setting: one instruction per row of System Settings.
+fn add_fix(want: &mut Vec<(FixRow, u64)>, row: FixRow, secs: u64) {
+    match want.iter_mut().find(|(known, _)| *known == row) {
+        Some(entry) => entry.1 = entry.1.min(secs),
+        None => want.push((row, secs)),
+    }
 }
 
 impl LockBreakdown {
@@ -441,7 +470,13 @@ impl LockBreakdown {
     fn one(outcome: LockOutcome) -> Self {
         Self {
             entries: vec![(None, outcome)],
+            reads: None,
         }
+    }
+
+    fn with_reads(mut self, reads: LockReads) -> Self {
+        self.reads = Some(reads);
+        self
     }
 
     /// The two ways of the two power sources.
@@ -458,6 +493,7 @@ impl LockBreakdown {
         let Some((_, first)) = sources.first() else {
             return Self {
                 entries: Vec::new(),
+                reads: None,
             };
         };
         if sources.iter().all(|(_, outcome)| outcome == first) {
@@ -478,7 +514,10 @@ impl LockBreakdown {
                 LockOutcome::Locks(way) => (1, u64::MAX - way.total_secs(), rank),
             }
         });
-        Self { entries }
+        Self {
+            entries,
+            reads: None,
+        }
     }
 
     /// Whether a power source never locks the screen.
@@ -533,6 +572,25 @@ impl LockBreakdown {
                 password_secs,
             }))
         };
+        let displays = match parts.sources {
+            None => vec![(None, parts.display)],
+            Some(sources) => {
+                let mut displays = vec![
+                    (Some(LockSource::Adapter), sources.adapter),
+                    (Some(LockSource::Battery), sources.battery),
+                ];
+                if let Some(ups) = sources.ups {
+                    displays.push((Some(LockSource::Ups), ups));
+                }
+                displays
+            }
+        };
+        let reads = LockReads {
+            saver: parts.saver,
+            saver_default: parts.saver_default,
+            displays,
+            password: parts.password,
+        };
         let breakdown = match parts.sources {
             None => Self::one(way(parts.display)?),
             Some(sources) => {
@@ -548,10 +606,86 @@ impl LockBreakdown {
         };
         // The line explains the claim value, so it must say the same: no lock, or the same total.
         match (breakdown.total_secs(), parts.total) {
-            (None, Lock::None) => Some(breakdown),
-            (Some(secs), Lock::Seconds(total)) if secs == total => Some(breakdown),
+            (None, Lock::None) => Some(breakdown.with_reads(reads)),
+            (Some(secs), Lock::Seconds(total)) if secs == total => {
+                Some(breakdown.with_reads(reads))
+            }
             _ => None,
         }
+    }
+
+    /// The lines of what the measurement read, one per setting: the screen saver, each display
+    /// sleep time, and the password delay. `None` when the breakdown has no reads.
+    pub fn reads_text(&self, w: &Words) -> Option<String> {
+        use open_pact_client::Lock;
+        let reads = self.reads.as_ref()?;
+        let mut lines = Vec::new();
+        match reads.saver {
+            Lock::Seconds(secs) => {
+                lines.push((w.issue.lock_read_saver)(
+                    &lock_span(w, secs),
+                    reads.saver_default,
+                ));
+            }
+            Lock::None => lines.push(w.issue.lock_read_saver_off.to_owned()),
+            Lock::Unknown => {}
+        }
+        for (source, display) in &reads.displays {
+            let value = match display {
+                Lock::Seconds(secs) => lock_span(w, *secs),
+                Lock::None => w.issue.lock_read_never.to_owned(),
+                Lock::Unknown => continue,
+            };
+            lines.push((w.issue.lock_read_display)(*source, &value));
+        }
+        let password = match reads.password {
+            Lock::Seconds(0) => w.issue.lock_read_immediate.to_owned(),
+            Lock::Seconds(secs) => lock_span(w, secs),
+            Lock::None => w.issue.lock_read_never.to_owned(),
+            Lock::Unknown => String::new(),
+        };
+        if !password.is_empty() {
+            lines.push((w.issue.lock_read_password)(&password));
+        }
+        Some(lines.join("\n"))
+    }
+
+    /// The settings to change so that no power source locks later than `limit_secs`, one per
+    /// row of System Settings, each at its shortest target. Empty when every source is within it.
+    pub fn fix_steps(&self, w: &Words, limit_secs: u64) -> Vec<LockFix> {
+        let mut want: Vec<(FixRow, u64)> = Vec::new();
+        for (source, outcome) in &self.entries {
+            match outcome {
+                LockOutcome::Locks(way) if way.total_secs() > limit_secs => {
+                    let trigger = match way.first {
+                        LockFirst::ScreenSaver => FixRow::Saver,
+                        LockFirst::Display => FixRow::Display(*source),
+                    };
+                    match limit_secs.checked_sub(way.password_secs) {
+                        Some(target) if target > 0 => add_fix(&mut want, trigger, target),
+                        _ => {
+                            add_fix(&mut want, trigger, limit_secs);
+                            if way.password_secs > 0 {
+                                add_fix(&mut want, FixRow::Password, 0);
+                            }
+                        }
+                    }
+                }
+                LockOutcome::Locks(_) => {}
+                LockOutcome::Never => {
+                    add_fix(&mut want, FixRow::Saver, limit_secs);
+                    add_fix(&mut want, FixRow::Display(*source), limit_secs);
+                    add_fix(&mut want, FixRow::Password, 0);
+                }
+            }
+        }
+        want.into_iter()
+            .map(|(row, secs)| match row {
+                FixRow::Saver => LockFix::Saver(lock_span(w, secs)),
+                FixRow::Display(source) => LockFix::Display(source, lock_span(w, secs)),
+                FixRow::Password => LockFix::Password,
+            })
+            .collect()
     }
 
     /// The sentences of the breakdown, one per entry.
@@ -671,7 +805,11 @@ impl<'a> Device<'a> {
         if !rule_is_v2 {
             return None;
         }
-        let text = lock.text(w);
+        let sums = lock.text(w);
+        let text = match lock.reads_text(w) {
+            Some(reads) => format!("{reads}\n{sums}"),
+            None => sums,
+        };
         Some(match value {
             _ if lock.never_locks() => (w.issue.lock_never_now)(&text),
             Some(shown) if lock.matches(shown) => match lock.total_secs() {
@@ -722,14 +860,35 @@ impl<'a> Device<'a> {
         (1..=1000).contains(&limit.min).then_some(limit.min)
     }
 
+    /// The fix of a screen lock on a Mac, from the measured parts and the limit of the held
+    /// manifest. `None` when the parts or the limit are unknown, or nothing is over the limit.
+    fn lock_fix_text(&self, w: &Words, id: &str) -> Option<String> {
+        if id != "screen_lock" {
+            return None;
+        }
+        let lock = self.lock?;
+        let value = self.value(id)?;
+        let (Accepted::Max(limit), _) = self.judged(id, &value.value)? else {
+            return None;
+        };
+        let steps = lock.fix_steps(w, u64::try_from(limit.max).ok()?.saturating_mul(60));
+        if steps.is_empty() {
+            return None;
+        }
+        Some((w.issue.lock_fix)(&steps))
+    }
+
     /// The fix text for an item, worded with the button of the screen. The text of a personal Mac
     /// that names a button is shown only with the button.
-    fn fix_text(&self, w: &Words, issue: &Issue, button: bool) -> Option<String> {
+    fn fix_text(&self, w: &Words, id: &str, issue: &Issue, button: bool) -> Option<String> {
         // The button is only ever offered for the password length of a Mac, so the text that
         // names it goes with it whatever text the status carries: a result that is missing has the
         // generic text.
         if button {
             return Some(library_text(w, MAC_PASSWORD_HINT));
+        }
+        if let Some(text) = self.lock_fix_text(w, id) {
+            return Some(text);
         }
         let fix = issue.fix.as_deref()?;
         // A missing result of the password length on a Mac, with no button: the generic text of the
@@ -991,7 +1150,7 @@ pub fn issue_view_on_device(
     // from the span in a stored claim answer: rules of a later manifest can change it. So the item
     // names no date here.
     let new_rules = is_new_rules_answer(issue);
-    let fix = |button: bool| device.fix_text(w, issue, button);
+    let fix = |button: bool, id: &str| device.fix_text(w, id, issue, button);
     let when = |time: OffsetDateTime| (w.time.short_date_time)(zone(time)).unwrap_or_default();
     let raw = || {
         let message = issue.message.as_str();
@@ -1005,7 +1164,7 @@ pub fn issue_view_on_device(
             .map_or(title, |answer| answer.body);
         IssueView {
             title: library_text(w, title),
-            fix: fix(false),
+            fix: fix(false, ""),
             note: deadline_text(issue)
                 .filter(|_| !new_rules)
                 .map(|note| library_text(w, &note))
@@ -1089,7 +1248,7 @@ pub fn issue_view_on_device(
             .and_then(|subject| device.length_to_raise(subject.id));
         return IssueView {
             title,
-            fix: fix(raise.is_some()),
+            fix: fix(raise.is_some(), subject.map_or("", |s| s.id)),
             note,
             action: raise.map(IssueAction::SetMinLength).or(action),
             rows: None,
@@ -1125,7 +1284,11 @@ pub fn issue_view_on_device(
     };
     IssueView {
         title: finding_name(w, subject.id),
-        fix: if fixed { None } else { fix(raise.is_some()) },
+        fix: if fixed {
+            None
+        } else {
+            fix(raise.is_some(), subject.id)
+        },
         // The access deadline of a warning stays under the rows. A fixed item no longer ends access
         // "unless fixed".
         note: deadline.filter(|_| !fixed).and(note),
@@ -3132,23 +3295,23 @@ mod tests {
         use LockFirst::{Display, ScreenSaver};
         assert_eq!(
             line(&EN, way(Display, 300, 300)),
-            "The display turns off after 5 min, then the password is asked after 5 min = 10 min."
+            "The display turns off first, 5 min + password 5 min = 10 min."
         );
         assert_eq!(
             line(&CS, way(Display, 300, 300)),
-            "Displej zhasne po 5 min, pak se heslo vyžádá po 5 min = 10 min."
+            "Dřív nastane monitor 5 min + heslo 5 min = 10 min."
         );
         assert_eq!(
             line(&EN, way(ScreenSaver, 120, 60)),
-            "The screen saver starts after 2 min, then the password is asked after 1 min = 3 min."
+            "The screen saver comes first, 2 min + password 1 min = 3 min."
         );
         assert_eq!(
             line(&CS, way(ScreenSaver, 300, 0)),
-            "Spořič obrazovky se spustí po 5 min, pak se heslo vyžádá hned = 5 min."
+            "Dřív nastane spořič 5 min + heslo 0 = 5 min."
         );
         assert_eq!(
             line(&EN, way(Display, 300, 0)),
-            "The display turns off after 5 min, then the password is asked at once = 5 min."
+            "The display turns off first, 5 min + password 0 = 5 min."
         );
     }
 
@@ -3157,11 +3320,11 @@ mod tests {
         let seconds = way(LockFirst::Display, 300, 5);
         assert_eq!(
             line(&EN, seconds),
-            "The display turns off after 5 min, then the password is asked after 5 s = 5 min 5 s."
+            "The display turns off first, 5 min + password 5 s = 5 min 5 s."
         );
         assert_eq!(
             line(&CS, seconds),
-            "Displej zhasne po 5 min, pak se heslo vyžádá po 5 s = 5 min 5 s."
+            "Dřív nastane monitor 5 min + heslo 5 s = 5 min 5 s."
         );
         // The claim value still rounds up to whole minutes.
         let breakdown = LockBreakdown::single(seconds);
@@ -3179,18 +3342,18 @@ mod tests {
         assert_eq!(breakdown.total_secs(), Some(1200));
         assert_eq!(
             breakdown.text(&EN),
-            "On battery: the display turns off after 15 min, then the password is asked after 5 min = 20 min. On power adapter: the display turns off after 5 min, then the password is asked after 5 min = 10 min."
+            "On battery: the display turns off first, 15 min + password 5 min = 20 min. On power adapter: the display turns off first, 5 min + password 5 min = 10 min."
         );
         assert_eq!(
             breakdown.text(&CS),
-            "Na baterii: displej zhasne po 15 min, pak se heslo vyžádá po 5 min = 20 min. Na napájecím adaptéru: displej zhasne po 5 min, pak se heslo vyžádá po 5 min = 10 min."
+            "Na baterii: dřív nastane monitor 15 min + heslo 5 min = 20 min. Na adaptéru: dřív nastane monitor 5 min + heslo 5 min = 10 min."
         );
         // The adapter is the worst case when its time is longer.
         let flipped = LockBreakdown::from_sources(battery, adapter);
         assert!(
             flipped
                 .text(&EN)
-                .starts_with("On power adapter: the display turns off after 15 min"),
+                .starts_with("On power adapter: the display turns off first, 15 min"),
             "{}",
             flipped.text(&EN)
         );
@@ -3199,7 +3362,7 @@ mod tests {
         assert_eq!(equal, LockBreakdown::single(adapter));
         assert_eq!(
             equal.text(&EN),
-            "The display turns off after 5 min, then the password is asked after 5 min = 10 min."
+            "The display turns off first, 5 min + password 5 min = 10 min."
         );
     }
 
@@ -3254,9 +3417,7 @@ mod tests {
             .expect("rows");
         assert_eq!(
             rows.lock_sum.as_deref(),
-            Some(
-                "The display turns off after 5 min, then the password is asked after 5 min = 10 min."
-            )
+            Some("The display turns off first, 5 min + password 5 min = 10 min.")
         );
         // The settings changed since the last check: the line says it is not the value above.
         let changed = LockBreakdown::single(way(LockFirst::Display, 300, 0));
@@ -3266,7 +3427,7 @@ mod tests {
         assert_eq!(
             rows.lock_sum.as_deref(),
             Some(
-                "Your settings now: The display turns off after 5 min, then the password is asked at once = 5 min. Press Check now to send it."
+                "Your settings now: The display turns off first, 5 min + password 0 = 5 min. Press Check now to send it."
             )
         );
         let rows = lock_rows(&CS, &status, Some(&manifest), Some(&changed))
@@ -3275,7 +3436,7 @@ mod tests {
         assert!(
             rows.lock_sum
                 .as_deref()
-                .is_some_and(|text| text.starts_with("Vaše nastavení teď: Displej zhasne po 5 min")),
+                .is_some_and(|text| text.starts_with("Vaše nastavení teď: ")),
             "{:?}",
             rows.lock_sum
         );
@@ -3339,7 +3500,7 @@ mod tests {
         assert_eq!(
             view.lock_now.as_deref(),
             Some(
-                "Your settings now: The display turns off after 5 min, then the password is asked after 5 min = 10 min. Press Check now to send it."
+                "Your settings now: The display turns off first, 5 min + password 5 min = 10 min. Press Check now to send it."
             )
         );
         let view = lock_rows(&EN, &status, Some(&manifest), None);
@@ -3381,13 +3542,101 @@ mod tests {
         assert!(!measures_lock(true, false));
     }
 
+    /// What the measurement read, as the card lists it, with the default screen saver time.
+    fn reads_of(saver: open_pact_client::Lock, saver_default: bool) -> LockReads {
+        use open_pact_client::Lock::Seconds;
+        LockReads {
+            saver,
+            saver_default,
+            displays: vec![
+                (Some(LockSource::Adapter), Seconds(1800)),
+                (Some(LockSource::Battery), Seconds(300)),
+            ],
+            password: Seconds(0),
+        }
+    }
+
+    #[test]
+    fn the_reads_list_the_saver_default_and_each_display_time() {
+        use LockFirst::{Display, ScreenSaver};
+        let breakdown = LockBreakdown {
+            reads: Some(reads_of(open_pact_client::Lock::Seconds(1200), true)),
+            ..LockBreakdown::from_sources(way(ScreenSaver, 1200, 0), way(Display, 300, 0))
+        };
+        let cs = breakdown.reads_text(&CS).expect("reads");
+        assert_eq!(
+            cs,
+            "Spořič obrazovky: 20 min (výchozí hodnota macOS, nenastaveno)\nVypnout monitor na adaptéru: 30 min\nVypnout monitor na baterii: 5 min\nProdleva před požadováním hesla: Okamžitě"
+        );
+        let en = breakdown.reads_text(&EN).expect("reads");
+        assert!(
+            en.starts_with("Screen saver: 20 min (macOS default, not set)\n"),
+            "{en}"
+        );
+        assert!(en.contains("Password delay: Immediately"), "{en}");
+    }
+
+    #[test]
+    fn a_saver_that_is_off_is_listed_as_off() {
+        use LockFirst::Display;
+        let breakdown = LockBreakdown {
+            reads: Some(LockReads {
+                saver: open_pact_client::Lock::None,
+                saver_default: false,
+                displays: vec![(None, open_pact_client::Lock::Seconds(300))],
+                password: open_pact_client::Lock::Seconds(0),
+            }),
+            ..LockBreakdown::single(way(Display, 300, 0))
+        };
+        let cs = breakdown.reads_text(&CS).expect("reads");
+        assert!(cs.starts_with("Spořič obrazovky: vypnutý\n"), "{cs}");
+    }
+
+    #[test]
+    fn the_fix_names_the_saver_once_at_its_shortest_target() {
+        use LockFirst::ScreenSaver;
+        let breakdown =
+            LockBreakdown::from_sources(way(ScreenSaver, 1200, 0), way(ScreenSaver, 900, 0));
+        assert_eq!(
+            breakdown.fix_steps(&EN, 300),
+            vec![LockFix::Saver("5 min".into())]
+        );
+        let text = (EN.issue.lock_fix)(&breakdown.fix_steps(&EN, 300));
+        assert!(
+            text.starts_with("Set System Settings > Wallpaper > Screen Saver"),
+            "{text}"
+        );
+        assert!(text.contains("to 5 min or less."), "{text}");
+    }
+
+    #[test]
+    fn a_password_delay_that_uses_the_whole_limit_fixes_the_password_row() {
+        use LockFirst::Display;
+        let breakdown = LockBreakdown::single(way(Display, 300, 300));
+        assert_eq!(
+            breakdown.fix_steps(&EN, 300),
+            vec![LockFix::Display(None, "5 min".into()), LockFix::Password]
+        );
+    }
+
+    #[test]
+    fn nothing_is_fixed_within_the_limit() {
+        use LockFirst::Display;
+        let breakdown = LockBreakdown::single(way(Display, 300, 0));
+        assert!(breakdown.fix_steps(&EN, 300).is_empty());
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn the_parts_of_a_measurement_make_the_line_or_leave_it_out() {
         use Lock::{None as Off, Seconds, Unknown};
         use open_pact_client::{DisplaySources, Lock, ScreenLockParts};
+        // The reads are checked by their own tests; these compare the sums only.
         let of = |saver, display, password| {
-            LockBreakdown::of(&ScreenLockParts::new(saver, display, password))
+            LockBreakdown::of(&ScreenLockParts::new(saver, display, password)).map(|mut b| {
+                b.reads = None;
+                b
+            })
         };
         assert_eq!(
             of(Off, Seconds(300), Seconds(300)),
@@ -3410,7 +3659,9 @@ mod tests {
         };
         let parts = ScreenLockParts::new(Seconds(600), Seconds(900), Seconds(300))
             .with_sources(Some(sources));
-        let breakdown = LockBreakdown::of(&parts).expect("breakdown");
+        let breakdown = LockBreakdown::of(&parts)
+            .map(|b| LockBreakdown { reads: None, ..b })
+            .expect("breakdown");
         assert_eq!(
             breakdown,
             LockBreakdown::from_sources(
@@ -3421,7 +3672,7 @@ mod tests {
         assert!(
             breakdown
                 .text(&EN)
-                .starts_with("On power adapter: the screen saver starts after 10 min"),
+                .starts_with("On power adapter: the screen saver comes first, 10 min"),
             "{}",
             breakdown.text(&EN)
         );
@@ -3434,7 +3685,7 @@ mod tests {
         let parts = ScreenLockParts::new(Seconds(600), Seconds(1200), Seconds(300))
             .with_sources(Some(equal));
         assert_eq!(
-            LockBreakdown::of(&parts),
+            LockBreakdown::of(&parts).map(|b| LockBreakdown { reads: None, ..b }),
             Some(LockBreakdown::single(way(LockFirst::ScreenSaver, 600, 300)))
         );
     }
@@ -3468,14 +3719,16 @@ mod tests {
             ups: None,
         };
         let parts = ScreenLockParts::new(Off, Off, Seconds(0)).with_sources(Some(never));
-        let breakdown = LockBreakdown::of(&parts).expect("a result");
+        let breakdown = LockBreakdown::of(&parts)
+            .map(|b| LockBreakdown { reads: None, ..b })
+            .expect("a result");
         assert_eq!(
             breakdown.text(&EN),
-            "On battery: this Mac does not lock automatically. On power adapter: the display turns off after 5 min, then the password is asked at once = 5 min."
+            "On battery: this Mac does not lock automatically. On power adapter: the display turns off first, 5 min + password 0 = 5 min."
         );
         assert_eq!(
             breakdown.text(&CS),
-            "Na baterii: tento Mac se automaticky nezamyká. Na napájecím adaptéru: displej zhasne po 5 min, pak se heslo vyžádá hned = 5 min."
+            "Na baterii: tento Mac se automaticky nezamyká. Na adaptéru: dřív nastane monitor 5 min + heslo 0 = 5 min."
         );
         // An unreadable part is still no result.
         assert_eq!(
@@ -3496,16 +3749,18 @@ mod tests {
         };
         let parts = ScreenLockParts::new(Lock::None, Seconds(900), Seconds(300))
             .with_sources(Some(sources));
-        let breakdown = LockBreakdown::of(&parts).expect("a result");
+        let breakdown = LockBreakdown::of(&parts)
+            .map(|b| LockBreakdown { reads: None, ..b })
+            .expect("a result");
         assert_eq!(breakdown.total_secs(), Some(1200));
         assert_eq!(
             breakdown.text(&EN),
-            "On UPS: the display turns off after 15 min, then the password is asked after 5 min = 20 min. On battery: the display turns off after 5 min, then the password is asked after 5 min = 10 min. On power adapter: the display turns off after 5 min, then the password is asked after 5 min = 10 min."
+            "On UPS: the display turns off first, 15 min + password 5 min = 20 min. On battery: the display turns off first, 5 min + password 5 min = 10 min. On power adapter: the display turns off first, 5 min + password 5 min = 10 min."
         );
         assert!(
             breakdown
                 .text(&CS)
-                .starts_with("Na záložním zdroji: displej zhasne po 15 min")
+                .starts_with("Na záložním zdroji: dřív nastane monitor 15 min")
         );
         // The same display time on the adapter and the UPS makes no difference to the one lines.
         let same = DisplaySources {
@@ -3515,7 +3770,7 @@ mod tests {
         let parts =
             ScreenLockParts::new(Lock::None, Seconds(300), Seconds(300)).with_sources(Some(same));
         assert_eq!(
-            LockBreakdown::of(&parts),
+            LockBreakdown::of(&parts).map(|b| LockBreakdown { reads: None, ..b }),
             Some(LockBreakdown::single(way(LockFirst::Display, 300, 300)))
         );
     }
@@ -3537,7 +3792,7 @@ mod tests {
         assert_eq!(
             rows.lock_sum.as_deref(),
             Some(
-                "Your settings now: On battery: this Mac does not lock automatically. On power adapter: the display turns off after 5 min, then the password is asked at once = 5 min. Turn on the password after the screen saver or display turns off."
+                "Your settings now: On battery: this Mac does not lock automatically. On power adapter: the display turns off first, 5 min + password 0 = 5 min. Turn on the password after the screen saver or display turns off."
             )
         );
         let all = LockBreakdown::from_outcomes(&[
@@ -3578,7 +3833,7 @@ mod tests {
         assert_eq!(
             rows.lock_sum.as_deref(),
             Some(
-                "The display turns off after 5 min, then the password is asked after 5 s = 5 min 5 s. (counted as 6 min)"
+                "The display turns off first, 5 min + password 5 s = 5 min 5 s. (counted as 6 min)"
             )
         );
         let rows = lock_rows(&CS, &status, Some(&manifest), Some(&lock))

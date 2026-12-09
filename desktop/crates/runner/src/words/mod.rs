@@ -33,6 +33,17 @@ pub enum LockSource {
     Ups,
 }
 
+/// One setting to change so that the screen lock on a Mac comes within its limit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LockFix {
+    /// The screen saver time, now at this span.
+    Saver(String),
+    /// The display sleep time of one power source (`None` for every source), now at this span.
+    Display(Option<LockSource>, String),
+    /// The password delay, set to Immediately.
+    Password,
+}
+
 pub struct Words {
     /// The language that these words speak.
     pub lang: Lang,
@@ -638,6 +649,21 @@ pub struct IssueWords {
     pub lock_never: fn(Option<LockSource>) -> String,
     /// "(counted as 6 min)": the whole minutes the claim value rounds up to.
     pub lock_counted: fn(&str) -> String,
+    /// The line of the screen saver time that was read: its value, and whether it is the macOS
+    /// default because no setting was made.
+    pub lock_read_saver: fn(&str, bool) -> String,
+    /// The line of a screen saver that is off.
+    pub lock_read_saver_off: &'static str,
+    /// The line of the display sleep time of one power source (`None` for every source).
+    pub lock_read_display: fn(Option<LockSource>, &str) -> String,
+    /// The line of the password delay that was read.
+    pub lock_read_password: fn(&str) -> String,
+    /// The value of a password delay of zero, and of a display or screen saver that never runs.
+    pub lock_read_immediate: &'static str,
+    pub lock_read_never: &'static str,
+    /// The instructions that bring the screen lock within the limit, one per setting, and the
+    /// sentence that asks IT for the longest time.
+    pub lock_fix: fn(&[LockFix]) -> String,
     pub company_rejected: fn(&str) -> String,
     /// The company row of an answer that lets access run on for a while.
     pub company_answered: fn(&str) -> String,

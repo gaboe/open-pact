@@ -558,34 +558,28 @@ pub const WORDS: Words = Words {
             use crate::words::{LockFirst, LockSource};
             let start = match (source, first) {
                 (Some(LockSource::Battery), LockFirst::Display) => {
-                    "On battery: the display turns off"
+                    "On battery: the display turns off first"
                 }
                 (Some(LockSource::Adapter), LockFirst::Display) => {
-                    "On power adapter: the display turns off"
+                    "On power adapter: the display turns off first"
                 }
-                (None, LockFirst::Display) => "The display turns off",
+                (None, LockFirst::Display) => "The display turns off first",
                 (Some(LockSource::Battery), LockFirst::ScreenSaver) => {
-                    "On battery: the screen saver starts"
+                    "On battery: the screen saver comes first"
                 }
                 (Some(LockSource::Adapter), LockFirst::ScreenSaver) => {
-                    "On power adapter: the screen saver starts"
+                    "On power adapter: the screen saver comes first"
                 }
-                (None, LockFirst::ScreenSaver) => "The screen saver starts",
-                (Some(LockSource::Ups), LockFirst::Display) => "On UPS: the display turns off",
+                (None, LockFirst::ScreenSaver) => "The screen saver comes first",
+                (Some(LockSource::Ups), LockFirst::Display) => {
+                    "On UPS: the display turns off first"
+                }
                 (Some(LockSource::Ups), LockFirst::ScreenSaver) => {
-                    "On UPS: the screen saver starts"
+                    "On UPS: the screen saver comes first"
                 }
             };
-            match password {
-                Some(more) => {
-                    format!(
-                        "{start} after {after}, then the password is asked after {more} = {total}."
-                    )
-                }
-                None => {
-                    format!("{start} after {after}, then the password is asked at once = {total}.")
-                }
-            }
+            let more = password.unwrap_or("0");
+            format!("{start}, {after} + password {more} = {total}.")
         },
         lock_now: |text: &str| format!("Your settings now: {text} Press Check now to send it."),
         lock_never_now: |text: &str| {
@@ -607,6 +601,51 @@ pub const WORDS: Words = Words {
             }
         },
         lock_counted: |minutes: &str| format!("(counted as {minutes})"),
+        lock_read_saver: |value: &str, is_default: bool| {
+            if is_default {
+                format!("Screen saver: {value} (macOS default, not set)")
+            } else {
+                format!("Screen saver: {value}")
+            }
+        },
+        lock_read_saver_off: "Screen saver: off",
+        lock_read_display: |source, value: &str| {
+            use crate::words::LockSource;
+            match source {
+                Some(LockSource::Battery) => format!("Turn display off on battery: {value}"),
+                Some(LockSource::Adapter) => format!("Turn display off on power adapter: {value}"),
+                Some(LockSource::Ups) => format!("Turn display off on UPS: {value}"),
+                None => format!("Turn display off: {value}"),
+            }
+        },
+        lock_read_password: |value: &str| format!("Password delay: {value}"),
+        lock_read_immediate: "Immediately",
+        lock_read_never: "never",
+        lock_fix: |steps| {
+            use crate::words::{LockFix, LockSource};
+            let mut sentences: Vec<String> = steps
+                .iter()
+                .map(|step| match step {
+                    LockFix::Saver(span) => format!(
+                        "Set System Settings > Wallpaper > Screen Saver… > Start Screen Saver (on macOS 15 and older: System Settings > Lock Screen > Start Screen Saver when inactive) to {span} or less."
+                    ),
+                    LockFix::Display(source, span) => {
+                        let row = match source {
+                            Some(LockSource::Battery) => "Turn display off on battery when inactive",
+                            Some(LockSource::Adapter) => {
+                                "Turn display off on power adapter when inactive"
+                            }
+                            Some(LockSource::Ups) => "Turn display off on UPS when inactive",
+                            None => "Turn display off when inactive",
+                        };
+                        format!("Set System Settings > Lock Screen > {row} to {span} or less.")
+                    }
+                    LockFix::Password => "Set System Settings > Lock Screen > Require password after screen saver begins or display is turned off to Immediately.".into(),
+                })
+                .collect();
+            sentences.push("Ask IT for the longest time it allows.".into());
+            sentences.join(" ")
+        },
         company_rejected: |when: &str| format!("Company check: rejected {when}"),
         company_answered: |when: &str| format!("Company check: answered {when}"),
         fixed_waiting: "Fixed, waiting for the company check",

@@ -364,7 +364,7 @@ pub fn report_screen_lock() -> Report {
     report.issues = vec![issue(
         Urgency::Action,
         "Gateway at 2026-11-16T10:00:00Z: screen_lock = 10, max 5 required",
-        "The two times add up: the screen locks after the display turns off (or the screen saver starts, whichever is first) plus the delay before a password is needed. Change both in System Settings > Lock Screen: 'Turn display off … when inactive' and 'Require password after screen saver begins or display is turned off'. Setting the password to Immediately is the usual fix. Ask IT for the longest time it allows.",
+        "The two times add up: the screen locks after the screen saver starts or the display turns off (whichever is first) plus the delay before a password is needed. Set the screen saver in System Settings > Wallpaper > Screen Saver… > Start Screen Saver (on macOS 15 and older: System Settings > Lock Screen > Start Screen Saver when inactive). Set the display in System Settings > Lock Screen: 'Turn display off on power adapter when inactive' and 'Turn display off on battery when inactive'. Set the password delay there: 'Require password after screen saver begins or display is turned off'. Setting the password to Immediately is the usual fix. Ask IT for the longest time it allows.",
         Some("open-pact-client check"),
         "The gateway denied that claim at the recorded time.",
     )];
