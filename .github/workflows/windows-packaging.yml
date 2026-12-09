@@ -101,7 +101,9 @@ jobs:
               $context = $listener.GetContext()
               $name = [System.IO.Path]::GetFileName($context.Request.Url.AbsolutePath)
               $file = Join-Path $folder $name
-              if ($name -and (Test-Path -LiteralPath $file -PathType Leaf)) {
+              $method = $context.Request.HttpMethod
+              $allowed = $method -eq 'GET' -or $method -eq 'HEAD'
+              if ($allowed -and $name -and (Test-Path -LiteralPath $file -PathType Leaf)) {
                 $bytes = [System.IO.File]::ReadAllBytes($file)
                 $context.Response.ContentLength64 = $bytes.Length
                 if ($context.Request.HttpMethod -ne 'HEAD') { $context.Response.OutputStream.Write($bytes, 0, $bytes.Length) }

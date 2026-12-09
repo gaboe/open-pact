@@ -21,8 +21,11 @@ fn workflows() -> PathBuf {
 }
 
 fn load(name: &str) -> Yaml {
-    let text = fs::read_to_string(workflows().join(name)).unwrap();
-    YamlLoader::load_from_str(&text)
+    parse(&fs::read_to_string(workflows().join(name)).unwrap())
+}
+
+fn parse(text: &str) -> Yaml {
+    YamlLoader::load_from_str(text)
         .unwrap()
         .into_iter()
         .next()
@@ -307,36 +310,131 @@ fn test_a_job_after_an_authenticode_job_runs_when_that_job_is_skipped() {
 // The slice 4 addition: the jobs that hold an identity token run no cargo, so a build tool
 // that a pull request changed cannot mint a signature.
 
+/// Whether a job holds an identity token: its own permissions, or the workflow's when the job
+/// sets none. GitHub reads "write-all" as a grant of every permission, id-token included.
+fn holds_identity_token(workflow: &Yaml, job: &Yaml) -> bool {
+    let grant = if job["permissions"].is_badvalue() {
+        &workflow["permissions"]
+    } else {
+        &job["permissions"]
+    };
+    match grant {
+        Yaml::Hash(map) => {
+            map.get(&Yaml::String("id-token".into()))
+                .and_then(Yaml::as_str)
+                == Some("write")
+        }
+        Yaml::String(text) => text.as_str() == "write-all",
+        _ => false,
+    }
+}
+
+/// The first build tool that a run or uses step of the job names.
+fn names_build_tool(job: &Yaml) -> Option<&'static str> {
+    const TOOLS: [&str; 3] = ["cargo", "rust-toolchain", "rustup"];
+    for step in steps(job) {
+        for key in ["run", "uses"] {
+            let text = step[key].as_str().unwrap_or_default();
+            if let Some(tool) = TOOLS.into_iter().find(|tool| text.contains(*tool)) {
+                return Some(tool);
+            }
+        }
+    }
+    None
+}
+
+/// Each job that holds an identity token and names a build tool, as "job: tool".
+fn token_jobs_naming_a_build_tool(workflow: &Yaml) -> Vec<String> {
+    jobs_of(workflow)
+        .into_iter()
+        .filter(|(_, job)| holds_identity_token(workflow, job))
+        .filter_map(|(name, job)| names_build_tool(job).map(|tool| format!("{name}: {tool}")))
+        .collect()
+}
+
+/// The .yml and .yaml files of the workflow folder, sorted. GitHub reads both extensions.
+fn workflow_files() -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(workflows())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .filter(|name| is_workflow_file(name))
+        .collect();
+    names.sort();
+    names
+}
+
+fn is_workflow_file(name: &str) -> bool {
+    Path::new(name)
+        .extension()
+        .is_some_and(|extension| extension == "yml" || extension == "yaml")
+}
+
 #[test]
 fn test_no_job_that_holds_an_identity_token_runs_cargo() {
     let mut checked = 0;
-    for entry in fs::read_dir(workflows()).unwrap() {
-        let path = entry.unwrap().path();
-        if path.extension().is_none_or(|extension| extension != "yml") {
-            continue;
-        }
-        let workflow = load(path.file_name().unwrap().to_str().unwrap());
-        for (name, job) in jobs_of(&workflow) {
-            if !token(job) {
-                continue;
-            }
-            checked += 1;
-            for step in steps(job) {
-                for key in ["run", "uses"] {
-                    let text = step[key].as_str().unwrap_or_default();
-                    for forbidden in ["cargo", "rust-toolchain", "rustup"] {
-                        assert!(
-                            !text.contains(forbidden),
-                            "{} job {name} holds an identity token and names {forbidden}",
-                            path.display()
-                        );
-                    }
-                }
-            }
-        }
+    for name in workflow_files() {
+        let workflow = load(&name);
+        checked += jobs_of(&workflow)
+            .iter()
+            .filter(|(_, job)| holds_identity_token(&workflow, job))
+            .count();
+        let offending = token_jobs_naming_a_build_tool(&workflow);
+        assert!(
+            offending.is_empty(),
+            "{name} has a job that holds an identity token and names a build tool: {offending:?}"
+        );
     }
     assert!(
         checked >= 3,
         "the check saw only {checked} jobs with a token"
     );
+}
+
+/// A one-job workflow whose only step runs cargo. The permissions go where the arguments say.
+fn probe(workflow_permissions: &str, job_permissions: &str) -> String {
+    format!(
+        "name: probe\non: workflow_dispatch\n{workflow_permissions}jobs:\n  probe:\n    runs-on: ubuntu-latest\n{job_permissions}    steps:\n      - run: cargo --version\n"
+    )
+}
+
+fn offending(text: &str) -> Vec<String> {
+    token_jobs_naming_a_build_tool(&parse(text))
+}
+
+#[test]
+fn test_the_check_refuses_each_identity_token_variant() {
+    // The variants of the review of PR 206, each in memory: the job's own permissions, the
+    // workflow's permissions when the job sets none, and write-all.
+    assert_eq!(
+        offending(&probe("", "    permissions:\n      id-token: write\n")),
+        ["probe: cargo"]
+    );
+    assert_eq!(
+        offending(&probe("permissions:\n  id-token: write\n", "")),
+        ["probe: cargo"]
+    );
+    assert_eq!(
+        offending(&probe("", "    permissions: write-all\n")),
+        ["probe: cargo"]
+    );
+    // A .yaml file is read like a .yml file.
+    assert!(is_workflow_file("probe.yaml"));
+    assert_eq!(
+        offending(&probe("", "    permissions:\n      id-token: write\n")),
+        ["probe: cargo"]
+    );
+}
+
+#[test]
+fn test_the_check_accepts_what_grants_no_identity_token() {
+    // The job's own permissions replace the workflow's, so id-token there does not reach it.
+    assert!(
+        offending(&probe(
+            "permissions:\n  id-token: write\n",
+            "    permissions:\n      contents: read\n"
+        ))
+        .is_empty()
+    );
+    assert!(offending(&probe("", "    permissions:\n      id-token: read\n")).is_empty());
+    assert!(offending(&probe("", "    permissions: read-all\n")).is_empty());
 }

@@ -33,8 +33,8 @@ jobs:
       # The workspace tests include the workflow path filters, the permissions policy and the rerun rule.
       - run: cargo test --workspace
 
-  # The scenarios build the client inside Docker and need no host toolchain, so they run beside
-  # the cargo job instead of after it.
+  # The scenarios build the client inside Docker. The job installs Rust on the host only to run
+  # cargo xtask linux-docker, and it runs beside the cargo job instead of after it.
   containers:
     name: Ubuntu container scenarios
     runs-on: ubuntu-latest
