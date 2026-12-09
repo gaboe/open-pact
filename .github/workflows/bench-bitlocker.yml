@@ -1,0 +1,22 @@
+name: bench-bitlocker
+# Temporary: measures the Rust BitLocker prototype against windows.ps1. Not for main.
+on:
+  push:
+    branches: [win-rust-proto]
+permissions:
+  contents: read
+jobs:
+  bench:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@1.100.0
+      - name: Bench (12 samples per path)
+        run: cargo test -p open-pact-client --release bitlocker_bench -- --ignored --nocapture
+      - name: Clippy for Windows
+        run: cargo clippy -p open-pact-client --all-targets -- -D warnings
+      - name: Release binary size
+        shell: pwsh
+        run: |
+          cargo build --release -p open-pact-client
+          Get-ChildItem target/release/*.exe | Select-Object Name, Length
