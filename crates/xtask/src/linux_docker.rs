@@ -75,6 +75,18 @@ fn cache_regression(dockerfile: &Path, platform: &str) -> Result<()> {
         write("deploy/compose/demo-witness.key", "fictional\n")?;
         write("README.md", "")?;
         write("tests/linux/expected.txt", "# fictional\n")?;
+        for name in [
+            "desktop/Cargo.toml",
+            "desktop/scripts/install-desktop.ps1",
+            "desktop/scripts/sign-macos.sh",
+            "desktop/crates/runner/src/update.rs",
+            "desktop/crates/runner/src/client.rs",
+            "packaging/windows/open-pact-client.wxs",
+            "packaging/windows/tests/fail-late.wxs",
+            "scripts/verify-client-release.sh",
+        ] {
+            write(name, "fictional\n")?;
+        }
         write(
             "Cargo.toml",
             "[workspace]\nmembers = [\"crates/open-pact-client\", \"crates/xtask\"]\nresolver = \"2\"\n",
