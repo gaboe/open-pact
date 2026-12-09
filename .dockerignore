@@ -8,5 +8,15 @@ deploy
 !deploy/compose/demo-witness.key
 scripts
 !scripts/verify-client-release.sh
-!.github/workflows/*.yml
+# The workflow tests of crates/xtask read these files. List a new workflow here too.
+!.github/workflows/authenticode.yml
+!.github/workflows/client-release.yml
+!.github/workflows/contracts.yml
+!.github/workflows/dependency-check.yml
+!.github/workflows/desktop.yml
+!.github/workflows/image.yml
+!.github/workflows/linux-checks.yml
+!.github/workflows/rerun-no-runner.yml
+!.github/workflows/windows-checks.yml
+!.github/workflows/windows-packaging.yml
 !scripts/packaging/install-wix.ps1
