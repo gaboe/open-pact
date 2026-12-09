@@ -3581,7 +3581,7 @@ mod tests {
         let cs = breakdown.reads_text(&CS).expect("reads");
         assert_eq!(
             cs,
-            "Spořič obrazovky: 20 min (výchozí hodnota macOS, nenastaveno)\nVypnout monitor na adaptéru: 30 min\nVypnout monitor na baterii: 5 min\nProdleva před požadováním hesla: Okamžitě"
+            "Spořič obrazovky: 20 min (výchozí hodnota macOS, nenastaveno)\nVypnout monitor na adaptéru: 30 min\nVypnout monitor na baterii: 5 min\nProdleva před požadováním hesla: Požadovat hned"
         );
         let en = breakdown.reads_text(&EN).expect("reads");
         assert!(

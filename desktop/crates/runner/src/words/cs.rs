@@ -681,7 +681,7 @@ pub const WORDS: Words = Words {
             }
         },
         lock_read_password: |value: &str| format!("Prodleva před požadováním hesla: {value}"),
-        lock_read_immediate: "Okamžitě",
+        lock_read_immediate: "Požadovat hned",
         lock_read_never: "nikdy",
         lock_fix: |w, steps| {
             use crate::status_text::lock_span;
@@ -711,7 +711,7 @@ pub const WORDS: Words = Words {
                         };
                         format!("V Nastavení systému > Zamknutá obrazovka nastavte „{row}“ na {span} nebo méně.")
                     }
-                    LockFix::Password => "V Nastavení systému > Zamknutá obrazovka nastavte prodlevu před požadováním hesla po spuštění spořiče obrazovky nebo vypnutí monitoru na Okamžitě.".into(),
+                    LockFix::Password => "V Nastavení systému > Zamknutá obrazovka nastavte prodlevu před požadováním hesla po spuštění spořiče obrazovky nebo vypnutí monitoru na „Požadovat hned“.".into(),
                 })
                 .collect();
             sentences.push("Zeptejte se IT, jakou nejdelší dobu povoluje.".into());
@@ -1598,8 +1598,8 @@ const LIBRARY: &[(&str, &str)] = &[
         "Zkraťte dobu do zamknutí obrazovky: v Nastavení systému > Zamknutá obrazovka nastavte 'Prodleva před požadováním hesla po spuštění spořiče obrazovky nebo vypnutí monitoru' na kratší dobu. Obvyklá oprava je Ihned. Zeptejte se IT, jakou nejdelší dobu povoluje.",
     ),
     (
-        "The two times add up: the screen locks after the screen saver starts or the display turns off (whichever is first) plus the delay before a password is needed. Set the screen saver in System Settings > Wallpaper > Screen Saver… > Start Screen Saver (on macOS 15 and older: System Settings > Lock Screen > Start Screen Saver when inactive). Set the display in System Settings > Lock Screen: 'Turn display off on power adapter when inactive' and 'Turn display off on battery when inactive'. Set the password delay there: 'Require password after screen saver begins or display is turned off'. Setting the password to Immediately is the usual fix. Ask IT for the longest time it allows.",
-        "Obě doby se sčítají: obrazovka se zamkne po spuštění spořiče obrazovky nebo vypnutí monitoru (podle toho, co nastane dřív) plus prodleva, než Mac chce heslo. Spořič nastavte v Nastavení systému > Tapeta > Spořič obrazovky… > Prodleva před spuštěním (na macOS 15 a starších: Nastavení systému > Zamknutá obrazovka > Spustit spořič obrazovky, je-li počítač nečinný). Monitor nastavte v Nastavení systému > Zamknutá obrazovka: 'Při napájení z adaptéru vypnout monitor, je-li počítač nečinný' a 'Při napájení z baterie vypnout monitor, je-li počítač nečinný'. Prodlevu hesla nastavte tam: 'Prodleva před požadováním hesla po spuštění spořiče obrazovky nebo vypnutí monitoru'. Obvyklá oprava je nastavit heslo na Okamžitě. Zeptejte se IT, jakou nejdelší dobu povoluje.",
+        "The two times add up: the screen locks after the screen saver starts or the display turns off (whichever is first) plus the delay before a password is needed. Set the screen saver in System Settings > Wallpaper > Screen Saver… > Start Screen Saver (on macOS 15 and older: System Settings > Lock Screen > Start Screen Saver when inactive). Set the display in System Settings > Lock Screen: 'Turn display off when inactive' (on a MacBook: 'Turn display off on power adapter when inactive' and 'Turn display off on battery when inactive'). Set the password delay there: 'Require password after screen saver begins or display is turned off'. Setting the password to Immediately is the usual fix. Ask IT for the longest time it allows.",
+        "Obě doby se sčítají: obrazovka se zamkne po spuštění spořiče obrazovky nebo vypnutí monitoru (podle toho, co nastane dřív) plus prodleva, než Mac chce heslo. Spořič nastavte v Nastavení systému > Tapeta > Spořič obrazovky… > Prodleva před spuštěním (na macOS 15 a starších: Nastavení systému > Zamknutá obrazovka > Spustit spořič obrazovky, je-li počítač nečinný). Monitor nastavte v Nastavení systému > Zamknutá obrazovka: 'Vypnout monitor, je-li počítač nečinný' (na MacBooku: 'Při napájení z adaptéru vypnout monitor, je-li počítač nečinný' a 'Při napájení z baterie vypnout monitor, je-li počítač nečinný'). Prodlevu hesla nastavte tam: 'Prodleva před požadováním hesla po spuštění spořiče obrazovky nebo vypnutí monitoru'. Obvyklá oprava je nastavit heslo na „Požadovat hned“. Zeptejte se IT, jakou nejdelší dobu povoluje.",
     ),
     (
         "Set a lock timeout: Settings > Accounts > Sign-in options > If you've been away, when should Windows require you to sign in again, and a screen saver that asks for a password on resume. Ask IT for the longest time it allows.",
