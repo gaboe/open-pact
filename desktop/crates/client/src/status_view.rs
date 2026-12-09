@@ -667,7 +667,6 @@ impl AppView {
                                     } else {
                                         w.issue.install_job
                                     })
-                                    .small()
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.run(install_job_operation(this.machine_msi), cx)
                                     }))
@@ -1232,15 +1231,17 @@ impl AppView {
                 };
                 view.update(cx, |this, cx| this.start(operation, cx))
             };
+            let label = if is_check {
+                check_now.label.to_string()
+            } else if machine_msi && matches!(action, IssueAction::InstallJob) {
+                w.status.install_for_computer_administrator.to_string()
+            } else {
+                action.label(w)
+            };
             let button = Button::new(("issue-action", index))
-                .label(if is_check {
-                    check_now.label.to_string()
-                } else if machine_msi && matches!(action, IssueAction::InstallJob) {
-                    w.status.install_for_computer_administrator.to_string()
-                } else {
-                    action.label(w)
-                })
-                .small()
+                .label(label.clone())
+                // The main action of the card: the same filled button as "Check now".
+                .primary()
                 .debug_selector(move || format!("issue-action-{index}"))
                 .loading(is_check && check_now.loading)
                 .when(is_check && check_now.loading, |button| {
@@ -1254,7 +1255,10 @@ impl AppView {
                     focus_now: false,
                     focus_on_click: is_check,
                     on_click: Box::new(on_click),
-                },
+                }
+                .probe(format!("issue-action-{index}"))
+                .role("button")
+                .text(label),
                 cx,
             )
         });
@@ -1263,7 +1267,6 @@ impl AppView {
                 format!("issue-changes-{index}"),
                 Button::new(("issue-changes", index))
                     .label(w.issue.review_changes)
-                    .small()
                     .debug_selector(move || format!("issue-changes-{index}"))
                     .on_click(cx.listener(|this, _, _, cx| this.run(review_operation(), cx))),
                 cx,
@@ -1340,10 +1343,7 @@ impl AppView {
                             rows.required_value.clone(),
                             pal().ink,
                             None,
-                        ))
-                        .when_some(button, |columns, button| {
-                            columns.child(div().flex_none().ml_auto().child(button))
-                        }),
+                        )),
                 )
                 .when_some(rows.lock_sum.clone(), |card, text| {
                     card.child(
@@ -1367,39 +1367,44 @@ impl AppView {
                             .child(text),
                     )
                 }),
-            None => card
-                .when_some(item.lock_now.clone(), |card, text| {
-                    card.child(
-                        div()
-                            .debug_selector(move || format!("lock-now-{index}"))
-                            .text_size(px(12.))
-                            .text_color(rgb(pal().muted))
-                            .child(text),
-                    )
-                })
-                .when(button.is_some() || changes_button.is_some(), |card| {
-                    card.child(
-                        actions()
-                            .when_some(button, |row, button| row.child(button))
-                            .when_some(changes_button, |row, button| row.child(button)),
-                    )
-                }),
+            None => card.when_some(item.lock_now.clone(), |card, text| {
+                card.child(
+                    div()
+                        .debug_selector(move || format!("lock-now-{index}"))
+                        .text_size(px(12.))
+                        .text_color(rgb(pal().muted))
+                        .child(text),
+                )
+            }),
         };
-        card.when_some(item.fix.clone(), |card, fix| {
+        card = card
+            .when_some(item.fix.clone(), |card, fix| {
+                card.child(
+                    div()
+                        .pt(px(10.))
+                        .border_t_1()
+                        .border_color(rgb(pal().rule_2))
+                        .text_size(px(13.))
+                        .text_color(rgb(pal().ink_2))
+                        .child(fix.clone())
+                        .probe(format!("item-fix-{index}"))
+                        .text(fix),
+                )
+            })
+            .when_some(item.note.clone().filter(|_| !hide_note), |card, text| {
+                card.child(note(text))
+            });
+        // The last row of the card, under the hint: the main action first, then the second one.
+        card.when(button.is_some() || changes_button.is_some(), |card| {
             card.child(
                 div()
-                    .pt(px(10.))
-                    .border_t_1()
-                    .border_color(rgb(pal().rule_2))
-                    .text_size(px(13.))
-                    .text_color(rgb(pal().ink_2))
-                    .child(fix.clone())
-                    .probe(format!("item-fix-{index}"))
-                    .text(fix),
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .when_some(button, |row, button| row.child(button))
+                    .when_some(changes_button, |row, button| row.child(button)),
             )
-        })
-        .when_some(item.note.clone().filter(|_| !hide_note), |card, text| {
-            card.child(note(text))
         })
     }
 }

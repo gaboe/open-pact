@@ -680,7 +680,7 @@ pub const WORDS: Words = Words {
         turn_off_job: "Remove task",
         retry: "Retry",
         review_changes: "Review new rules",
-        set_min_length: |length: &str| format!("Set minimum length to {length}"),
+        set_min_length: |length: &str| format!("Set minimum length to {length}…"),
         not_changed: "Not changed.",
         policy_changed: "The password rule changed while you confirmed. Nothing was changed. Try again.",
         unconfirmed: "Changed, but the app could not confirm it. Press Check now to confirm.",

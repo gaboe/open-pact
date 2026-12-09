@@ -3,7 +3,8 @@
 //! nothing unless OPEN_PACT_GUI_CHECK_SCRIPT and OPEN_PACT_GUI_CHECK_OUT are both set.
 //!
 //! OPEN_PACT_GUI_CHECK_SAMPLE=lock (optional) shows the screen lock card of a Mac whose screen saver
-//! time is the macOS default, instead of the pending rules.
+//! time is the macOS default, instead of the pending rules. OPEN_PACT_GUI_CHECK_SAMPLE=fix shows
+//! the cards to fix with their fix buttons, in English.
 //!
 //! OPEN_PACT_GUI_CHECK_SCRIPT=<file.json> OPEN_PACT_GUI_CHECK_OUT=<dir> \
 //!     cargo test -p open-pact-app gui_check -- --nocapture
@@ -37,8 +38,11 @@ fn gui_check() {
     let script = Script::parse(&text).expect("the script parses");
     let (width, height) = script.size.unwrap_or((520, 680));
     let lock_sample = std::env::var("OPEN_PACT_GUI_CHECK_SAMPLE").as_deref() == Ok("lock");
+    let fix_sample = std::env::var("OPEN_PACT_GUI_CHECK_SAMPLE").as_deref() == Ok("fix");
     let report = if lock_sample {
         runner::samples::report_screen_lock_default_saver()
+    } else if fix_sample {
+        runner::samples::report_needs_action()
     } else {
         runner::samples::report_pending_rules()
     };
@@ -63,7 +67,11 @@ fn gui_check() {
                     cx,
                 );
                 app.clock = Some("2026-11-16T15:00:00Z".into());
-                app.lang = Lang::Cs;
+                app.lang = if fix_sample { Lang::En } else { Lang::Cs };
+                if fix_sample {
+                    app.manifest = Some(runner::samples::manifest());
+                    app.policy_length = Some(4);
+                }
                 if lock_sample {
                     app.manifest = Some(runner::samples::manifest_lock());
                     app.lock.value = runner::status_text::LockBreakdown::of(

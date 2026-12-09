@@ -746,7 +746,7 @@ pub const WORDS: Words = Words {
         turn_off_job: "Odebrat úlohu",
         retry: "Zkusit znovu",
         review_changes: "Zobrazit změny",
-        set_min_length: |length: &str| format!("Nastavit minimální délku na {length}"),
+        set_min_length: |length: &str| format!("Nastavit minimální délku na {length}…"),
         not_changed: "Nezměněno.",
         policy_changed: "Pravidlo hesla se změnilo, než jste potvrdili. Nic se nezměnilo. Zkuste to znovu.",
         unconfirmed: "Změněno, ale aplikace to nemohla potvrdit. Potvrďte stiskem Zkontrolovat teď.",

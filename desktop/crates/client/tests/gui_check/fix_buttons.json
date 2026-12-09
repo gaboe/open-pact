@@ -1,0 +1,17 @@
+{
+  "size": [
+    520,
+    1500
+  ],
+  "steps": [
+    {
+      "wait_for": "text:Set minimum length to 10…"
+    },
+    {
+      "tree": "fix-buttons"
+    },
+    {
+      "png": "fix-buttons"
+    }
+  ]
+}

@@ -5293,7 +5293,7 @@ mod tests {
     #[test]
     fn the_button_names_the_length_in_both_languages() {
         let action = IssueAction::SetMinLength(12);
-        assert_eq!(action.label(&EN), "Set minimum length to 12");
-        assert_eq!(action.label(&CS), "Nastavit minimální délku na 12");
+        assert_eq!(action.label(&EN), "Set minimum length to 12…");
+        assert_eq!(action.label(&CS), "Nastavit minimální délku na 12…");
     }
 }
