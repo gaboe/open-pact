@@ -86,6 +86,8 @@ fn cache_regression(dockerfile: &Path, platform: &str) -> Result<()> {
             "packaging/windows/open-pact-client.wxs",
             "packaging/windows/tests/fail-late.wxs",
             "scripts/verify-client-release.sh",
+            "scripts/packaging/install-wix.ps1",
+            ".github/workflows/fixture.yml",
         ] {
             write(name, "fictional\n")?;
         }
