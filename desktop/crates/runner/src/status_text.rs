@@ -688,13 +688,13 @@ impl LockBreakdown {
             .collect()
     }
 
-    /// The sentences of the breakdown, one per entry.
+    /// The sentences of the breakdown, one line per entry.
     pub fn text(&self, w: &Words) -> String {
         self.entries
             .iter()
             .map(|(source, outcome)| outcome.sentence(w, *source))
             .collect::<Vec<_>>()
-            .join(" ")
+            .join("\n")
     }
 
     /// Whether the claim value is the total of this breakdown, in the whole minutes the claim
@@ -3342,11 +3342,11 @@ mod tests {
         assert_eq!(breakdown.total_secs(), Some(1200));
         assert_eq!(
             breakdown.text(&EN),
-            "On battery: the display turns off first, 15 min + password 5 min = 20 min. On power adapter: the display turns off first, 5 min + password 5 min = 10 min."
+            "On battery: the display turns off first, 15 min + password 5 min = 20 min.\nOn power adapter: the display turns off first, 5 min + password 5 min = 10 min."
         );
         assert_eq!(
             breakdown.text(&CS),
-            "Na baterii: dřív nastane monitor 15 min + heslo 5 min = 20 min. Na adaptéru: dřív nastane monitor 5 min + heslo 5 min = 10 min."
+            "Na baterii: dřív nastane monitor 15 min + heslo 5 min = 20 min.\nNa adaptéru: dřív nastane monitor 5 min + heslo 5 min = 10 min."
         );
         // The adapter is the worst case when its time is longer.
         let flipped = LockBreakdown::from_sources(battery, adapter);
@@ -3724,11 +3724,11 @@ mod tests {
             .expect("a result");
         assert_eq!(
             breakdown.text(&EN),
-            "On battery: this Mac does not lock automatically. On power adapter: the display turns off first, 5 min + password 0 = 5 min."
+            "On battery: this Mac does not lock automatically.\nOn power adapter: the display turns off first, 5 min + password 0 = 5 min."
         );
         assert_eq!(
             breakdown.text(&CS),
-            "Na baterii: tento Mac se automaticky nezamyká. Na adaptéru: dřív nastane monitor 5 min + heslo 0 = 5 min."
+            "Na baterii: tento Mac se automaticky nezamyká.\nNa adaptéru: dřív nastane monitor 5 min + heslo 0 = 5 min."
         );
         // An unreadable part is still no result.
         assert_eq!(
@@ -3755,7 +3755,7 @@ mod tests {
         assert_eq!(breakdown.total_secs(), Some(1200));
         assert_eq!(
             breakdown.text(&EN),
-            "On UPS: the display turns off first, 15 min + password 5 min = 20 min. On battery: the display turns off first, 5 min + password 5 min = 10 min. On power adapter: the display turns off first, 5 min + password 5 min = 10 min."
+            "On UPS: the display turns off first, 15 min + password 5 min = 20 min.\nOn battery: the display turns off first, 5 min + password 5 min = 10 min.\nOn power adapter: the display turns off first, 5 min + password 5 min = 10 min."
         );
         assert!(
             breakdown
@@ -3792,7 +3792,7 @@ mod tests {
         assert_eq!(
             rows.lock_sum.as_deref(),
             Some(
-                "Your settings now: On battery: this Mac does not lock automatically. On power adapter: the display turns off first, 5 min + password 0 = 5 min. Turn on the password after the screen saver or display turns off."
+                "Your settings now: On battery: this Mac does not lock automatically.\nOn power adapter: the display turns off first, 5 min + password 0 = 5 min. Turn on the password after the screen saver or display turns off."
             )
         );
         let all = LockBreakdown::from_outcomes(&[

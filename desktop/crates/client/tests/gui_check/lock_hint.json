@@ -1,0 +1,23 @@
+{
+  "size": [
+    520,
+    1100
+  ],
+  "steps": [
+    {
+      "wait_for": "text:Spořič obrazovky: 20 min (výchozí hodnota macOS, nenastaveno)"
+    },
+    {
+      "wait_for": "text:Na adaptéru: dřív nastane spořič 20 min + heslo 0 = 20 min."
+    },
+    {
+      "wait_for": "text:V Nastavení systému > Tapeta > Spořič obrazovky… > Prodleva před spuštěním nastavte 5 min nebo méně (na macOS 15 a starších: Nastavení systému > Zamknutá obrazovka > Spustit spořič obrazovky, je-li počítač nečinný). Zeptejte se IT, jakou nejdelší dobu povoluje."
+    },
+    {
+      "tree": "lock-hint"
+    },
+    {
+      "png": "lock-hint"
+    }
+  ]
+}

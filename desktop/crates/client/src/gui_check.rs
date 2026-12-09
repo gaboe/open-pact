@@ -2,6 +2,9 @@
 //! the element tree and the PNG for each `tree` and `png` step, and fails when a step fails. It does
 //! nothing unless OPEN_PACT_GUI_CHECK_SCRIPT and OPEN_PACT_GUI_CHECK_OUT are both set.
 //!
+//! OPEN_PACT_GUI_CHECK_SAMPLE=lock (optional) shows the screen lock card of a Mac whose screen saver
+//! time is the macOS default, instead of the pending rules.
+//!
 //! OPEN_PACT_GUI_CHECK_SCRIPT=<file.json> OPEN_PACT_GUI_CHECK_OUT=<dir> \
 //!     cargo test -p open-pact-app gui_check -- --nocapture
 
@@ -33,6 +36,12 @@ fn gui_check() {
         std::fs::read_to_string(&script_path).expect("OPEN_PACT_GUI_CHECK_SCRIPT is readable");
     let script = Script::parse(&text).expect("the script parses");
     let (width, height) = script.size.unwrap_or((520, 680));
+    let lock_sample = std::env::var("OPEN_PACT_GUI_CHECK_SAMPLE").as_deref() == Ok("lock");
+    let report = if lock_sample {
+        runner::samples::report_screen_lock_default_saver()
+    } else {
+        runner::samples::report_pending_rules()
+    };
 
     let mut cx = HeadlessAppContext::with_platform(
         Arc::new(gpui_apple::AppleTextSystem::new()),
@@ -45,7 +54,7 @@ fn gui_check() {
             let view = cx.new(|cx| {
                 // The tool is a path in the temp directory, so a press never starts a real command.
                 let mut app = AppView::new(
-                    Screen::Status(Arc::new(runner::samples::report_pending_rules())),
+                    Screen::Status(Arc::new(report)),
                     Engine::start(&runner::words::EN).expect("the background runtime"),
                     Runner::default(),
                     crate::test_tool(),
@@ -55,6 +64,12 @@ fn gui_check() {
                 );
                 app.clock = Some("2026-11-16T15:00:00Z".into());
                 app.lang = Lang::Cs;
+                if lock_sample {
+                    app.manifest = Some(runner::samples::manifest_lock());
+                    app.lock.value = runner::status_text::LockBreakdown::of(
+                        &runner::samples::lock_parts_default_saver(),
+                    );
+                }
                 app
             });
             cx.new(|cx| Root::new(view, window, cx))

@@ -371,6 +371,57 @@ pub fn report_screen_lock() -> Report {
     report
 }
 
+/// The manifest of the screen lock card pictures: `screen_lock@2`, at most 5 minutes.
+pub fn manifest_lock() -> open_pact_core::Manifest {
+    let control = manifest_control(
+        "screen_lock",
+        "{ integer = { min = 0, max = 1440 } }",
+        "{ max = 5 }",
+    )
+    .replace("screen_lock@1", "screen_lock@2");
+    open_pact_core::Manifest::parse(manifest_text(&control).as_bytes())
+        .expect("a fictional manifest")
+}
+
+/// `report_screen_lock` with the value of the tester Mac (20 minutes), under the signed and
+/// enforced manifest of `manifest_lock`, so the app judges the item and words its fix.
+pub fn report_screen_lock_default_saver() -> Report {
+    let mut report = report_screen_lock();
+    let hash = manifest_lock().hash().clone();
+    report.manifest = Some(ManifestEvidence {
+        signed: hash.clone(),
+        enforced: Some(hash),
+        agreement: "yes; gateway checked now".into(),
+        consent_deadline: None,
+    });
+    if let Some(claim) = report.last_claim.as_mut() {
+        claim
+            .results
+            .insert("screen_lock".into(), ControlValue::Integer(20));
+    }
+    report
+}
+
+/// The parts of the screen lock time on the Mac of a tester: no screen saver time set (the macOS
+/// default of 20 minutes), the display off after 30 minutes on the power adapter and 5 on the
+/// battery, and the password at once. Fictional.
+pub fn lock_parts_default_saver() -> open_pact_client::ScreenLockParts {
+    use open_pact_client::{DisplaySources, IdleTrigger, Lock};
+    open_pact_client::ScreenLockParts {
+        saver: Lock::Seconds(1200),
+        display: Lock::Seconds(1800),
+        first: Some(IdleTrigger::ScreenSaver),
+        password: Lock::Seconds(0),
+        total: Lock::Seconds(1200),
+        sources: Some(DisplaySources {
+            adapter: Lock::Seconds(1800),
+            battery: Lock::Seconds(300),
+            ups: None,
+        }),
+        saver_default: true,
+    }
+}
+
 /// The status of a lost response: the one item says the last result is unconfirmed, and no rule
 /// is counted as failing.
 pub fn report_lost_response() -> Report {

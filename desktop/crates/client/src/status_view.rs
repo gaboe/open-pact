@@ -1351,7 +1351,12 @@ impl AppView {
                             .debug_selector(move || format!("lock-sum-{index}"))
                             .text_size(px(12.))
                             .text_color(rgb(pal().muted))
-                            .child(text),
+                            .children(text.lines().enumerate().map(|(line, text)| {
+                                div()
+                                    .child(text.to_owned())
+                                    .probe(format!("lock-sum-{index}-{line}"))
+                                    .text(text.to_owned())
+                            })),
                     )
                 })
                 .when_some(rows.company.clone(), |card, text| {
@@ -1388,7 +1393,9 @@ impl AppView {
                     .border_color(rgb(pal().rule_2))
                     .text_size(px(13.))
                     .text_color(rgb(pal().ink_2))
-                    .child(fix),
+                    .child(fix.clone())
+                    .probe(format!("item-fix-{index}"))
+                    .text(fix),
             )
         })
         .when_some(item.note.clone().filter(|_| !hide_note), |card, text| {
