@@ -24,8 +24,13 @@ impl StubBin {
             "#!/bin/sh\nline=''\nfor a in \"$@\"; do\n  h=$(printf '%s' \"$a\" | od -An -v -tx1 | tr -d ' \\n')\n  line=\"$line x$h\"\ndone\nprintf '%s\\n' \"$line\" >> '{}'\n{script}\n",
             log.display()
         );
+        self.put(name, &body)
+    }
+
+    /// Adds an executable with exactly this text, shebang included, and no argv log.
+    pub fn put(&self, name: &str, text: &str) -> &Self {
         let path = self.dir.path().join(name);
-        fs::write(&path, body).unwrap();
+        fs::write(&path, text).unwrap();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;

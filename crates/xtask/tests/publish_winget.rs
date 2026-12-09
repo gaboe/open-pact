@@ -1,11 +1,8 @@
 #![cfg(unix)]
 
-#[path = "common/argv_stub.rs"]
-mod argv_stub;
 mod common;
 
-use argv_stub::Stubs;
-use common::{temp_repo, write};
+use common::{StubBin, temp_repo, write};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::process::{Command, Output};
@@ -88,7 +85,7 @@ fn run(args: &[&str], manifests: &Manifests, sums: &str, env: &[(&str, &str)]) -
         "#!/bin/sh\necho 'a line of progress'\necho \"verified files: $VERIFIED\"\n",
     );
     fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
-    let stubs = Stubs::new();
+    let stubs = StubBin::new();
     stubs.add("gh", MOCK_GH);
     let mut command = Command::new(env!("CARGO_BIN_EXE_xtask"));
     command

@@ -1,9 +1,8 @@
 #![cfg(unix)]
 
-#[path = "common/argv_stub.rs"]
-mod argv_stub;
+mod common;
 
-use argv_stub::Stubs;
+use common::StubBin;
 use std::fs;
 use std::process::{Command, Output};
 use tempfile::TempDir;
@@ -21,8 +20,8 @@ if [ "$1" = release ] && [ "$2" = view ]; then
   pa=$(get publish_after)
   if [ -n "$pa" ] && [ "$v" -gt "$pa" ]; then set_ draft false; set_ tag_name "$TAG"; fi
   [ "$(get exists)" = true ] || exit 1
-  if [ -n "$(flag --json "$@")" ] && [ "$(get draft)" = false ] && [ "$(get tag_name)" = "$TAG" ]; then
-    printf '{"isDraft":false,"tagName":"%s"}\n' "$TAG"
+  if [ -n "$(flag --json "$@")" ]; then
+    printf '{"isDraft":%s,"tagName":"%s"}' "$(get draft)" "$(get tag_name)" | jq -r "$(flag --jq "$@")"
   fi
   exit 0
 fi
@@ -35,7 +34,7 @@ if [ "$1" = api ]; then
   case "$path" in
     repos/*/*/releases/tags/*)
       [ "$(get exists)" = true ] && [ "$(get draft)" = false ] || exit 1
-      get id; echo; exit 0 ;;
+      printf '{"id":%s}' "$(get id)" | jq -r "$(flag --jq "$@")"; exit 0 ;;
     repos/*/*/releases/*)
       [ "$(get exists)" = true ] && [ "${path##*/}" = "$(get id)" ] || exit 1
       if [ "$(flag -X "$@")" = PATCH ]; then
@@ -50,10 +49,8 @@ if [ "$1" = api ]; then
         exit 0
       fi
       if [ -n "$(get tag_on_read)" ]; then set_ tag_name "$(get tag_on_read)"; fi
-      case "$(flag --jq "$@")" in
-        *.body*) printf '%s %s\n%s\n' "$(get tag_name)" "$(get draft)" "$(get body)" ;;
-        *) printf '%s %s\n' "$(get tag_name)" "$(get draft)" ;;
-      esac
+      jq -n --arg t "$(get tag_name)" --argjson d "$(get draft)" --arg b "$(get body)" --argjson id "$(get id)" \
+        '{id: $id, tag_name: $t, draft: $d, body: $b}' | jq -r "$(flag --jq "$@")"
       exit 0 ;;
   esac
 fi
@@ -90,7 +87,7 @@ struct State {
 }
 
 fn run_script(release: Release, attempts: &str) -> (Output, Vec<Vec<String>>, State) {
-    let stubs = Stubs::new();
+    let stubs = StubBin::new();
     stubs.add("gh", MOCK_GH);
     let mock = TempDir::new().unwrap();
     let put = |name: &str, text: &str| fs::write(mock.path().join(name), text).unwrap();
