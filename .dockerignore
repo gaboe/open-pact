@@ -7,3 +7,4 @@ internal
 deploy
 !deploy/compose/demo-witness.key
 scripts
+!scripts/verify-client-release.sh

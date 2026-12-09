@@ -79,6 +79,8 @@ fn cache_regression(dockerfile: &Path, platform: &str) -> Result<()> {
             "desktop/Cargo.toml",
             "desktop/scripts/install-desktop.ps1",
             "desktop/scripts/sign-macos.sh",
+            "desktop/scripts/build-macos-pkg.sh",
+            "desktop/scripts/macos-pkg-postinstall",
             "desktop/crates/runner/src/update.rs",
             "desktop/crates/runner/src/client.rs",
             "packaging/windows/open-pact-client.wxs",
