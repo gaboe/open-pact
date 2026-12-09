@@ -1,9 +1,11 @@
 //! Tests for the release notes command (port of ReleaseNotesTest of test_release_workflows.py).
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, Output};
 use tempfile::TempDir;
+
+mod common;
 
 fn installers(tag: &str) -> Vec<String> {
     // Sample release file names. The test picks them freely: the command must link whatever dist holds.
@@ -37,11 +39,9 @@ struct Result {
     stderr: String,
 }
 
-fn release_notes(tag: &str, dist: Option<&Path>, repo: &str) -> Result {
+fn release_notes_in(cwd: &Path, tag: &str, dist: Option<&Path>, repo: &str) -> Result {
     let mut command = Command::new(env!("CARGO_BIN_EXE_xtask"));
-    command
-        .args(["release-notes", tag, repo])
-        .current_dir(env!("CARGO_MANIFEST_DIR"));
+    command.args(["release-notes", tag, repo]).current_dir(cwd);
     if let Some(dist) = dist {
         command.arg("--dist").arg(dist);
     }
@@ -57,6 +57,10 @@ fn release_notes(tag: &str, dist: Option<&Path>, repo: &str) -> Result {
     }
 }
 
+fn release_notes(tag: &str, dist: Option<&Path>, repo: &str) -> Result {
+    release_notes_in(Path::new(env!("CARGO_MANIFEST_DIR")), tag, dist, repo)
+}
+
 fn notes(tag: &str, dist: &Path) -> Result {
     release_notes(tag, Some(dist), "owner/repo")
 }
@@ -69,27 +73,18 @@ fn dist<S: AsRef<str>>(names: &[S]) -> TempDir {
     tmp
 }
 
-/// Deletes the notes file of a test tag, also when the test fails.
-struct Remove(PathBuf);
-
-impl Drop for Remove {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
-    }
-}
-
 #[test]
 fn test_the_notes_file_of_the_tag_follows_the_table_when_it_exists() {
-    let repo_notes = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/release-notes");
+    let repo = common::temp_repo();
     let tag = "v9.9.9";
-    let path = repo_notes.join(format!("{tag}.md"));
-    assert!(!path.exists());
+    let path = repo.path().join(format!("docs/release-notes/{tag}.md"));
     let dist = dist(&installers(tag));
-    let without = notes(tag, dist.path());
+    let run = |cwd: &Path| release_notes_in(cwd, tag, Some(dist.path()), "owner/repo");
+    let without = run(repo.path());
     assert_eq!(without.code, 0, "{}", without.stderr);
-    let _remove = Remove(path.clone());
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
     fs::write(&path, "# open-pact 9.9.9\n\nUpgrade first.\n").unwrap();
-    let with_notes = notes(tag, dist.path());
+    let with_notes = run(repo.path());
     assert_eq!(with_notes.code, 0, "{}", with_notes.stderr);
     assert!(with_notes.stdout.starts_with(&without.stdout));
     assert!(

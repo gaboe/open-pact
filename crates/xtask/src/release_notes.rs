@@ -53,16 +53,16 @@ fn is_tag(tag: &str) -> bool {
         })
 }
 
-fn is_name(text: &str, slash: bool) -> bool {
+fn is_name(text: &str) -> bool {
     !text.is_empty()
-        && text.bytes().all(|b| {
-            b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-') || (slash && b == b'/')
-        })
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
 /// owner/repo, each part of letters, digits, dots, underscores and hyphens.
 fn is_repo(repo: &str) -> bool {
-    matches!(repo.split_once('/'), Some((owner, name)) if is_name(owner, false) && is_name(name, false))
+    matches!(repo.split_once('/'), Some((owner, name)) if is_name(owner) && is_name(name))
 }
 
 /// fnmatch with "*" only, case sensitive.
@@ -97,7 +97,7 @@ pub fn pick_installers(dist: &Path) -> Result<Vec<(&'static str, String)>, Strin
         let dist = dist.display();
         match found.as_slice() {
             [] => problems.push(format!("missing: no file matches {pattern} in {dist}")),
-            [one] if is_name(one, false) => picked.push((key, (*one).clone())),
+            [one] if is_name(one) => picked.push((key, (*one).clone())),
             [one] => problems.push(format!(
                 "bad name: '{one}' has characters GitHub rewrites in an asset name"
             )),
