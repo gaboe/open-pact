@@ -8,5 +8,5 @@ deploy
 !deploy/compose/demo-witness.key
 scripts
 !scripts/verify-client-release.sh
-!.github/workflows
+!.github/workflows/*.yml
 !scripts/packaging/install-wix.ps1
