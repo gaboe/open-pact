@@ -581,6 +581,11 @@ pub struct StatusWords {
     pub rules_this_computer: &'static str,
     /// "5 rules", the count of a collapsed system.
     pub rules_count: fn(usize) -> String,
+    /// In front of the reference of an open rule, such as a contract clause, that the manifest
+    /// gives.
+    pub rules_reference: &'static str,
+    /// The line of an open rule that has no description in the manifest and none built in.
+    pub rules_no_description: &'static str,
     pub rules_sent_heading: &'static str,
     pub rules_sent_what: &'static str,
     pub rules_sent_to: &'static str,
@@ -1242,6 +1247,8 @@ pub(crate) mod wording_checks {
             EN.status.rules_col_requires,
             EN.status.rules_col_fix,
             EN.status.rules_this_computer,
+            EN.status.rules_reference,
+            EN.status.rules_no_description,
             EN.status.rules_sent_heading,
             EN.status.rules_sent_what,
             EN.status.rules_sent_to,
@@ -1514,6 +1521,11 @@ pub(crate) mod wording_checks {
             (EN.status.rules_col_requires, CS.status.rules_col_requires),
             (EN.status.rules_col_fix, CS.status.rules_col_fix),
             (EN.status.rules_this_computer, CS.status.rules_this_computer),
+            (EN.status.rules_reference, CS.status.rules_reference),
+            (
+                EN.status.rules_no_description,
+                CS.status.rules_no_description,
+            ),
             (EN.status.rules_sent_heading, CS.status.rules_sent_heading),
             (EN.status.rules_sent_what, CS.status.rules_sent_what),
             (EN.status.rules_sent_to, CS.status.rules_sent_to),

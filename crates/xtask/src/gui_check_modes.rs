@@ -69,6 +69,21 @@ const CASES: &[Case] = &[
         langs: &["en", "cs"],
     },
     Case {
+        script: "rules_explain",
+        sample: None,
+        langs: &["cs", "en"],
+    },
+    Case {
+        script: "rules_builtin",
+        sample: None,
+        langs: &["cs", "en"],
+    },
+    Case {
+        script: "rules_other_system",
+        sample: None,
+        langs: &["cs", "en"],
+    },
+    Case {
         script: "update_available",
         sample: None,
         langs: &["cs"],
@@ -260,13 +275,13 @@ mod tests {
     }
 
     #[test]
-    fn test_full_matrix_has_60_distinct_runs() {
+    fn test_full_matrix_has_84_distinct_runs() {
         let runs = matrix(Path::new("/d"), Path::new("/o"), None);
-        assert_eq!(runs.len(), 60);
+        assert_eq!(runs.len(), 84);
         let mut unique = names(&runs);
         unique.sort_unstable();
         unique.dedup();
-        assert_eq!(unique.len(), 60);
+        assert_eq!(unique.len(), 84);
     }
 
     #[test]

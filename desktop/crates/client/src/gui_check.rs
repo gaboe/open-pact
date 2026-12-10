@@ -21,10 +21,18 @@
 //! just_updated_slow_save does the same while the settings file is locked, and asserts that the
 //! save counts as pending, which is what the wait of a quit looks at.
 //!
+//! A script whose name starts with rules_ opens the Company rules screen of the sample rules, in
+//! place of the status screen, with this Mac's section and the signed version open. Each writes a
+//! tree named "listed" after it opened a row, and the check then asserts which rows the page
+//! lists: the one control that does not apply to this Mac is never among them, and
+//! rules_other_system shows that another system still lists its own. rules_explain also writes
+//! "closed", after the second press, and the explanation must be gone from it.
+//!
 //! OPEN_PACT_GUI_CHECK_SCRIPT=<file.json> OPEN_PACT_GUI_CHECK_OUT=<dir> \
 //!     cargo test -p open-pact-app gui_check -- --nocapture
 
 // Named imports: a glob would bring in the `#[gpui::test]` macro in place of `#[test]`.
+use super::status_view::Agreement;
 use super::{AppView, Screen};
 use gpui::{AppContext as _, HeadlessAppContext, px, size};
 use gpui_component::Root;
@@ -93,6 +101,8 @@ fn gui_check() {
     let sample = std::env::var("OPEN_PACT_GUI_CHECK_SAMPLE").unwrap_or_else(|_| {
         if stem.starts_with("update_") || stem.starts_with("just_updated") {
             stem.clone()
+        } else if stem.starts_with("rules_") {
+            "rules".to_owned()
         } else {
             String::new()
         }
@@ -110,6 +120,7 @@ fn gui_check() {
     let _ = std::fs::remove_file(&saved);
     let lock_sample = sample == "lock";
     let fix_sample = sample == "fix";
+    let rules_sample = sample == "rules";
     let theme = match choice("OPEN_PACT_GUI_CHECK_THEME", &["light", "dark"]).as_deref() {
         Some("dark") => ThemeChoice::Dark,
         _ => ThemeChoice::Light,
@@ -146,8 +157,14 @@ fn gui_check() {
         .open_window(size(px(width as f32), px(height as f32)), |window, cx| {
             let view = cx.new(|cx| {
                 // The tool is a path in the temp directory, so a press never starts a real command.
+                let rules = Arc::new(runner::samples::rules_checked());
+                let screen = if rules_sample {
+                    Screen::Rules(rules.clone())
+                } else {
+                    Screen::Status(Arc::new(report))
+                };
                 let mut app = AppView::new(
-                    Screen::Status(Arc::new(report)),
+                    screen,
                     Engine::start(&runner::words::EN).expect("the background runtime"),
                     Runner::default(),
                     crate::test_tool(),
@@ -158,6 +175,10 @@ fn gui_check() {
                 app.clock = Some("2026-11-16T15:00:00Z".into());
                 app.lang = lang;
                 app.theme = theme;
+                if rules_sample {
+                    app.agreement = Agreement::Confirmed(rules.signed_hash.clone());
+                    app.reset_rules_view(&rules);
+                }
                 if fix_sample {
                     app.manifest = Some(runner::samples::manifest());
                     app.policy_length = Some(4);
@@ -291,6 +312,36 @@ fn gui_check() {
         }
     } else {
         remove_saved(&saved);
+    }
+    if rules_sample {
+        let listed = tree_named(&out, "listed");
+        // The sample's one control that does not apply to this Mac is not listed, and the rules
+        // that do apply are.
+        assert!(
+            !listed.contains("rules-rule-0-antimalware_active_threats"),
+            "a control that does not apply to this computer is listed"
+        );
+        assert!(
+            listed.contains("rules-rule-0-firewall"),
+            "the rules of this computer are not listed"
+        );
+        assert!(
+            listed.contains("\"rule-description\""),
+            "the open rule shows no explanation"
+        );
+        if stem == "rules_other_system" {
+            assert!(
+                listed.contains("rules-rule-1-antimalware_active_threats"),
+                "another system lost a rule of its own"
+            );
+        }
+        if stem == "rules_explain" {
+            let closed = tree_named(&out, "closed");
+            assert!(
+                !closed.contains("\"rule-description\""),
+                "the second press did not close the rule"
+            );
+        }
     }
     // A build without the notes file opens the release page: no dialog opens, and the notice stays.
     if sample == "just_updated_nonotes" {

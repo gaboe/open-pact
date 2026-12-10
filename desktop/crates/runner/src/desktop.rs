@@ -1300,7 +1300,27 @@ gpui_kit_assets::icon_assets!(
         X,
         Send,
         Clock,
-        Trash
+        Trash,
+        // The icons of the built-in checks on the Company rules screen, and the one of a check that
+        // the client does not know.
+        Activity,
+        Archive,
+        BadgeCheck,
+        Bug,
+        CalendarCheck,
+        ClipboardList,
+        Download,
+        Eraser,
+        FingerprintPattern,
+        Hourglass,
+        LockKeyhole,
+        LogIn,
+        Power,
+        Radar,
+        ScanSearch,
+        ScrollText,
+        Shield,
+        UserCog
     ]
 );
 
@@ -1609,17 +1629,42 @@ pub fn card_row(key: impl IntoElement, value: impl IntoElement, last: bool, narr
         .child(div().min_w_0().text_color(rgb(pal().ink_2)).child(value))
 }
 
-/// The icon of the control an item is about, when it has one.
+/// The icon of a control that has none of its own: a rule written by the company for a check that
+/// this client does not know. A plain list mark, so it does not look like a button.
+pub const GENERIC_CONTROL_ICON: gpui_kit_assets::IconName =
+    gpui_kit_assets::IconName::ClipboardList;
+
+/// The icon of the control an item is about: one for each built-in check, and none for a control
+/// that the client does not know (the caller picks `GENERIC_CONTROL_ICON` or another mark).
 pub fn control_icon(control: &str) -> Option<gpui_kit_assets::IconName> {
     use gpui_kit_assets::IconName;
     match control {
-        "password_min_length" => Some(IconName::KeyRound),
-        "screen_lock" => Some(IconName::Lock),
+        "os_auto_updates" => Some(IconName::Download),
+        "antimalware_realtime" => Some(IconName::Radar),
+        "antimalware_active_threats" => Some(IconName::Bug),
+        "work_account" => Some(IconName::UserCog),
+        "uptime_days" => Some(IconName::Hourglass),
         "disk_encryption" => Some(IconName::HardDrive),
         "firewall" => Some(IconName::ShieldCheck),
-        "antimalware_signature_age_days" => Some(IconName::ShieldAlert),
+        "sip_enabled" => Some(IconName::Shield),
+        "gatekeeper" => Some(IconName::BadgeCheck),
+        "screen_lock" => Some(IconName::Lock),
+        "os_supported" => Some(IconName::CalendarCheck),
         "os_patch_age_days" => Some(IconName::RefreshCw),
+        "password_set" => Some(IconName::LockKeyhole),
+        "auto_login" => Some(IconName::LogIn),
+        "secure_boot" => Some(IconName::Power),
+        "antimalware_active" => Some(IconName::Activity),
+        "preboot_auth" => Some(IconName::FingerprintPattern),
+        "antimalware_signature_age_days" => Some(IconName::ShieldAlert),
+        "antimalware_full_scan_age_days" => Some(IconName::ScanSearch),
+        "web_protection" => Some(IconName::Globe),
+        "log_oldest_record_days" => Some(IconName::Archive),
+        "process_audit" => Some(IconName::ScrollText),
+        "remote_wipe" => Some(IconName::Eraser),
+        "powershell_logging" => Some(IconName::SquareTerminal),
         "log_cleared" => Some(IconName::FileText),
+        "password_min_length" => Some(IconName::KeyRound),
         _ => None,
     }
 }
@@ -3072,5 +3117,39 @@ mod banner_tests {
         assert_eq!(click(cx, done(), false, false), None);
         assert_eq!(click(cx, offer(), false, true), Some((1, 0)));
         assert_eq!(click(cx, offer(), true, true), Some((0, 0)));
+    }
+}
+
+#[cfg(test)]
+mod control_icon_tests {
+    use super::{AppAssets, GENERIC_CONTROL_ICON, control_icon};
+    use gpui::AssetSource as _;
+
+    /// Every built-in check has an icon of its own, and each icon loads from the assets that the
+    /// apps ship, so no row of the Company rules screen draws an empty square.
+    #[test]
+    fn every_builtin_has_its_own_icon_that_the_apps_ship() {
+        let mut seen = std::collections::BTreeSet::new();
+        for (id, _) in open_pact_core::BUILTINS {
+            let icon = control_icon(id).unwrap_or_else(|| panic!("{id} has no icon"));
+            assert_ne!(icon.path(), GENERIC_CONTROL_ICON.path(), "{id}");
+            assert!(seen.insert(icon.path()), "{id} shares its icon");
+            assert!(
+                AppAssets.load(&icon.path()).unwrap().is_some(),
+                "{id}: {} is not in the assets",
+                icon.path()
+            );
+        }
+        assert!(
+            AppAssets
+                .load(&GENERIC_CONTROL_ICON.path())
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn a_control_the_client_does_not_know_has_no_icon_of_its_own() {
+        assert_eq!(control_icon("installed_apps"), None);
     }
 }

@@ -1027,7 +1027,9 @@ pub fn changes() -> AcceptPreview {
     }
 }
 
-/// The terms of the sample manifest: this Mac has five controls, Windows five, Linux two.
+/// The terms of the sample manifest: this Mac has six controls and one of them does not apply to
+/// it, Windows has six, Linux two. The password length carries the text and the reference that its
+/// manifest gives; every other control has the default text of its built-in check.
 pub fn rules_terms() -> RulesTerms {
     let schedule = serde_json::from_value::<Schedule>(serde_json::json!({
         "mode": "vpn",
@@ -1040,6 +1042,17 @@ pub fn rules_terms() -> RulesTerms {
         title: title.into(),
         requirement: requirement.into(),
         grace: grace.into(),
+        description: open_pact_core::builtin_about(&format!("builtin:{id}@1")).map(Into::into),
+        reference: None,
+        not_applicable: requirement == "n/a",
+    };
+    // What a manifest writes for a control: it wins over the default text.
+    let written = |control: SystemControl| SystemControl {
+        description: Some(
+            "Krátké heslo útočník prolomí za pár minut, proto firma žádá aspoň deset znaků.".into(),
+        ),
+        reference: Some("Příloha 2 smlouvy s Example Corp, čl. 4.2".into()),
+        ..control
     };
     let system =
         |os: Os, here: bool, controls: Vec<SystemControl>| SystemRules { os, here, controls };
@@ -1065,13 +1078,20 @@ pub fn rules_terms() -> RulesTerms {
                     control("disk_encryption", "Disk encryption", "one of full", "3d"),
                     control("firewall", "Firewall", "on", "3d"),
                     control("screen_lock", "Screen locks after", "one of le_5min", "1d"),
-                    control("password_min_length", "Password length", ">= 10", "7d"),
+                    written(control(
+                        "password_min_length",
+                        "Password length",
+                        ">= 10",
+                        "7d",
+                    )),
                     control(
                         "antimalware_signature_age_days",
                         "Antimalware signatures",
                         "<= 3",
                         "2d",
                     ),
+                    // The check reports n/a on macOS, so this computer does not list it.
+                    control("antimalware_active_threats", "Active threats", "n/a", "90d"),
                 ],
             ),
             system(
@@ -1081,13 +1101,19 @@ pub fn rules_terms() -> RulesTerms {
                     control("disk_encryption", "Disk encryption", "one of full", "3d"),
                     control("firewall", "Firewall", "on", "3d"),
                     control("screen_lock", "Screen locks after", "one of le_15min", "1d"),
-                    control("password_min_length", "Password length", ">= 12", "7d"),
+                    written(control(
+                        "password_min_length",
+                        "Password length",
+                        ">= 12",
+                        "7d",
+                    )),
                     control(
                         "antimalware_signature_age_days",
                         "Antimalware signatures",
                         "<= 3",
                         "2d",
                     ),
+                    control("antimalware_active_threats", "Active threats", "<= 0", "2d"),
                 ],
             ),
             system(

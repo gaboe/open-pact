@@ -1190,6 +1190,9 @@ struct AppView {
     /// the list.
     open_systems: std::collections::BTreeSet<usize>,
     open_versions: std::collections::BTreeSet<usize>,
+    /// The rule that explains itself, as (its system, its place in that system's controls). One
+    /// rule is open at a time.
+    open_rule: Option<(usize, usize)>,
     /// The drop-downs of the language and of the appearance, at the top right of every screen.
     language_choice: Entity<runner::choice::Choice<Lang>>,
     theme_choice: Entity<runner::choice::Choice<ThemeChoice>>,
@@ -1304,6 +1307,7 @@ impl AppView {
             version_load: 0,
             sent: sent_view::SentView::new(),
             open_systems: Default::default(),
+            open_rule: None,
             open_versions: Default::default(),
             language_choice: {
                 let entity = cx.entity().downgrade();
@@ -6059,8 +6063,9 @@ mod tests {
                     .map(|(name, handle)| (name.to_string(), handle.clone()))
                     .collect()
             });
-        // Three systems and the seven rows of the sample history.
-        assert_eq!(headers.len(), 10, "{:?}", headers.keys());
+        // Three systems, the seven rows of the sample history, and the five rules of this computer
+        // that its open section lists (the sixth does not apply to this Mac).
+        assert_eq!(headers.len(), 15, "{:?}", headers.keys());
         let stops = tab_stops(cx);
         for (name, handle) in &headers {
             assert!(stops.contains(handle), "{name} is in the Tab order");
@@ -6098,6 +6103,61 @@ mod tests {
             };
             assert_eq!(open, opens, "{key} on {name}");
         }
+    }
+
+    /// A rule of this computer opens in place by Enter and by Space and closes the same way; one
+    /// rule is open at a time. A rule that does not apply to this computer has no row.
+    #[cfg(feature = "snapshot")]
+    #[gpui::test]
+    fn a_rule_explains_itself_in_place_and_only_one_is_open_at_a_time(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::{KeyUpEvent, Keystroke, PlatformInput};
+        let (view, cx) = rules_window(
+            cx,
+            samples::rules_checked(),
+            status_view::Agreement::Confirmed(samples::rules_checked().signed_hash),
+        );
+        let handle = |cx: &mut gpui::VisualTestContext, name: &str| {
+            view.read_with(cx, |view, _| view.rules_handles.borrow().get(name).cloned())
+        };
+        assert!(
+            handle(cx, "rules-rule-0-antimalware_active_threats").is_none(),
+            "a rule that does not apply to this computer has no row"
+        );
+        let open = |cx: &mut gpui::VisualTestContext| view.read_with(cx, |view, _| view.open_rule);
+        assert_eq!(open(cx), None, "every rule starts closed");
+        let press = |cx: &mut gpui::VisualTestContext, key: &'static str| {
+            cx.update(|window, cx| {
+                window.dispatch_keystroke(Keystroke::parse(key).unwrap(), cx);
+                window.dispatch_event(
+                    PlatformInput::KeyUp(KeyUpEvent {
+                        keystroke: Keystroke::parse(key).unwrap(),
+                    }),
+                    cx,
+                );
+            });
+            draw(cx);
+        };
+        // (row, key, the rule that is open afterwards)
+        for (name, key, now) in [
+            ("rules-rule-0-firewall", "enter", Some((0, 1))),
+            ("rules-rule-0-firewall", "space", None),
+            ("rules-rule-0-firewall", "enter", Some((0, 1))),
+            ("rules-rule-0-password_min_length", "space", Some((0, 3))),
+            ("rules-rule-0-password_min_length", "enter", None),
+        ] {
+            let header = handle(cx, name).unwrap_or_else(|| panic!("{name} has a header"));
+            cx.update(|window, cx| window.focus(&header, cx));
+            draw(cx);
+            press(cx, key);
+            assert_eq!(open(cx), now, "{key} on {name}");
+        }
+        // A new screen of the rules starts with every rule closed.
+        view.update(cx, |view, _| view.open_rule = Some((0, 1)));
+        let rules = samples::rules_checked();
+        view.update(cx, |view, _| view.reset_rules_view(&rules));
+        assert_eq!(open(cx), None);
     }
 
     /// A header of the page is a button for a screen reader, and it says whether its section is

@@ -7,7 +7,7 @@ use super::*;
 use gpui_component::Icon;
 use gpui_kit_assets::IconName;
 use open_pact_client::{
-    CheckedVersion, CompanyRules, Comparison, FailReason, History, VersionCheck,
+    CheckedVersion, CompanyRules, Comparison, FailReason, History, SystemControl, VersionCheck,
 };
 use open_pact_core::Os;
 use runner::text::Tone;
@@ -239,6 +239,7 @@ impl AppView {
             .position(|system| system.here)
             .into_iter()
             .collect();
+        self.open_rule = None;
         self.open_versions = match &rules.history {
             History::Checked { versions, .. } => versions
                 .iter()
@@ -461,7 +462,7 @@ impl AppView {
                         .child(if system.here {
                             format!("· {}", w.status.rules_this_computer)
                         } else {
-                            format!("· {}", (w.status.rules_count)(system.controls.len()))
+                            format!("· {}", (w.status.rules_count)(system.listed().count()))
                         }),
                 );
             let mut body = column().gap_0().w_full().child(
@@ -469,6 +470,9 @@ impl AppView {
                     .flex()
                     .gap_3()
                     .pb(px(4.))
+                    // The columns start where the rows' columns do: after the chevron of a row.
+                    .pl(px(26.))
+                    .pr(px(4.))
                     .border_b_1()
                     .border_color(rgb(pal().rule))
                     .text_size(px(12.))
@@ -497,7 +501,13 @@ impl AppView {
                     })
                     .when(self.narrow, |head| head.hidden()),
             );
-            for control in &system.controls {
+            // A folded system builds no rows: a row would make a focus handle that nothing draws.
+            let rows: Vec<_> = if self.open_systems.contains(&index) {
+                system.listed().collect()
+            } else {
+                Vec::new()
+            };
+            for (place, control) in rows {
                 let (name, requirement) = if w.check.translated {
                     (
                         control_label(w, &control.id, Some(system.os)),
@@ -506,7 +516,7 @@ impl AppView {
                 } else {
                     (control.title.clone(), control.requirement.clone())
                 };
-                let icon = Icon::new(control_icon(&control.id).unwrap_or(IconName::Info))
+                let icon = Icon::new(control_icon(&control.id).unwrap_or(GENERIC_CONTROL_ICON))
                     .size(px(16.))
                     .flex_none()
                     .text_color(rgb(pal().ink_2));
@@ -520,14 +530,11 @@ impl AppView {
                     .text_color(rgb(pal().muted))
                     .child(duration_text(w, &control.grace));
                 // A narrow window puts the requirement and the time under the name.
-                body = body.child(if self.narrow {
+                let title = if self.narrow {
                     div()
                         .flex()
                         .flex_col()
                         .gap(px(2.))
-                        .py(px(9.))
-                        .border_b_1()
-                        .border_color(rgb(pal().rule_2))
                         .child(
                             div()
                                 .flex()
@@ -550,14 +557,28 @@ impl AppView {
                         .flex()
                         .items_center()
                         .gap_3()
-                        .py(px(9.))
-                        .border_b_1()
-                        .border_color(rgb(pal().rule_2))
                         .child(icon)
                         .child(div().flex_1().min_w(px(110.)).child(name))
                         .child(requirement.w(px(150.)).flex_none())
                         .child(fix.w(px(92.)).text_right())
-                });
+                };
+                let open = self.open_rule == Some((index, place));
+                let details = if open {
+                    self.rule_details(w, control)
+                } else {
+                    column()
+                };
+                body = body.child(self.disclosure(
+                    format!("rules-rule-{index}-{}", control.id),
+                    open,
+                    title,
+                    details,
+                    move |view| {
+                        view.open_rule =
+                            (view.open_rule != Some((index, place))).then_some((index, place));
+                    },
+                    cx,
+                ));
             }
             list = list.child(self.disclosure(
                 format!("rules-system-{index}"),
@@ -574,6 +595,47 @@ impl AppView {
                 w.status.rules_checks_heading,
             ))
             .child(list)
+    }
+
+    /// What an open rule says: why the company asks for it, and the reference when the manifest
+    /// names one. The text is the manifest's own, else the built-in text of the check.
+    fn rule_details(&self, w: &Words, control: &SystemControl) -> Div {
+        let (said, tone) = match control.description.as_deref() {
+            Some(text) => (text, pal().ink_2),
+            None => (w.status.rules_no_description, pal().muted),
+        };
+        let description = div()
+            .text_size(px(13.))
+            .text_color(rgb(tone))
+            .child(said.to_owned())
+            .probe("rule-description")
+            .text(|| said.to_owned());
+        // The disclosure sets the side padding of what it opens, so the indent that puts the text
+        // under the name of the rule, past its icon, sits on the column inside.
+        column().child(
+            column()
+                .gap(px(6.))
+                .pl(px(50.))
+                .child(description)
+                .when_some(control.reference.as_deref(), |details, reference| {
+                    details.child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap_x_1()
+                            .text_size(px(13.))
+                            .text_color(rgb(pal().muted))
+                            .child(w.status.rules_reference)
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .child(reference.to_owned())
+                                    .probe("rule-reference")
+                                    .text(|| reference.to_owned()),
+                            ),
+                    )
+                }),
+        )
     }
 
     /// What every claim carries, who gets it, how long it is kept, and the automatic checks.
@@ -719,7 +781,11 @@ impl AppView {
             .gap_0()
             .border_b_1()
             .border_color(rgb(pal().rule_2))
-            .child(self.in_view(key.to_string(), header, cx))
+            .child(self.in_view(
+                key.to_string(),
+                header.probe(key.clone()).role("button"),
+                cx,
+            ))
             .when(open, |item| item.child(body.px(px(4.)).pb(px(8.))))
     }
 

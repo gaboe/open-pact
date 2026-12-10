@@ -1,0 +1,23 @@
+{
+  "size": [
+    520,
+    2400
+  ],
+  "steps": [
+    {
+      "wait_for": "id:rules-rule-0-firewall"
+    },
+    {
+      "press": "id:rules-rule-0-firewall"
+    },
+    {
+      "wait_for": "text:A device without a firewall accepts network connections that it should refuse. On macOS the client runs socketfilterfw --getglobalstate. On Windows it reads the Domain, Private and Public profiles with Get-NetFirewallProfile (all three must be on), and on Linux it asks firewalld (firewall-cmd --state) and reads the UFW configuration."
+    },
+    {
+      "tree": "listed"
+    },
+    {
+      "png": "explained"
+    }
+  ]
+}

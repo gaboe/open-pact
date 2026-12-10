@@ -1,0 +1,35 @@
+{
+  "size": [
+    520,
+    2400
+  ],
+  "steps": [
+    {
+      "wait_for": "id:rules-rule-0-password_min_length"
+    },
+    {
+      "press": "id:rules-rule-0-password_min_length"
+    },
+    {
+      "wait_for": "text:Krátké heslo útočník prolomí za pár minut, proto firma žádá aspoň deset znaků."
+    },
+    {
+      "wait_for": "text:Příloha 2 smlouvy s Example Corp, čl. 4.2"
+    },
+    {
+      "tree": "listed"
+    },
+    {
+      "png": "explained"
+    },
+    {
+      "press": "id:rules-rule-0-password_min_length"
+    },
+    {
+      "wait_for": "id:rules-rule-0-firewall"
+    },
+    {
+      "tree": "closed"
+    }
+  ]
+}

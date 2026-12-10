@@ -560,6 +560,8 @@ pub const WORDS: Words = Words {
                 )
             )
         },
+        rules_reference: "Zdroj:",
+        rules_no_description: "Firma k tomuto pravidlu nenapsala žádné vysvětlení.",
         rules_sent_heading: "Co se odesílá a komu",
         rules_sent_what: "Co se odesílá",
         rules_sent_to: "Komu",

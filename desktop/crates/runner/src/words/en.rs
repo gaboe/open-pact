@@ -505,6 +505,8 @@ pub const WORDS: Words = Words {
             1 => "1 rule".to_owned(),
             count => format!("{count} rules"),
         },
+        rules_reference: "Source:",
+        rules_no_description: "The company gave no explanation for this rule.",
         rules_sent_heading: "What is sent and to whom",
         rules_sent_what: "What is sent",
         rules_sent_to: "Sent to",

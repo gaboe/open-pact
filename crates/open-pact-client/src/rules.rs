@@ -62,6 +62,33 @@ pub struct SystemControl {
     pub requirement: String,
     /// The time to fix, as the manifest writes it (`3d`).
     pub grace: String,
+    /// What the control protects: the text the manifest gives it, else the default text of its
+    /// built-in check. None when neither exists.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// Where the rule comes from, such as a contract clause, when the manifest names it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reference: Option<String>,
+    /// The manifest says `n/a` for this system: the check does not apply to it.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub not_applicable: bool,
+}
+
+impl SystemRules {
+    /// The controls that the Company rules screen lists, each with its place in `controls`. This
+    /// computer leaves out the checks that do not apply to it; every other system lists all of its
+    /// controls.
+    pub fn listed(&self) -> impl Iterator<Item = (usize, &SystemControl)> {
+        self.controls
+            .iter()
+            .enumerate()
+            .filter(|(_, control)| !(self.here && control.not_applicable))
+    }
+}
+
+/// The text of an optional manifest field, or None when it is missing or only blanks.
+fn non_blank(text: Option<&str>) -> Option<&str> {
+    text.map(str::trim).filter(|text| !text.is_empty())
 }
 
 /// The terms of `body` for the computer that runs `here`. The systems come in the order of
@@ -97,6 +124,15 @@ pub(crate) fn terms_of(
                         title: crate::control_title(&control.id),
                         requirement: requirement_text(control, os),
                         grace: control.grace.to_string(),
+                        description: non_blank(control.description.as_deref())
+                            .or_else(|| open_pact_core::builtin_about(&control.check))
+                            .map(str::to_owned),
+                        reference: non_blank(control.reference.as_deref()).map(str::to_owned),
+                        not_applicable: matches!(
+                            control.required.get(&os),
+                            Some(open_pact_core::Accepted::Values(values))
+                                if values.0.len() == 1 && values.0.contains("n/a")
+                        ),
                     })
                     .collect(),
             })
@@ -1063,5 +1099,94 @@ mod tests {
         let first = &manifest.body().controls[0];
         assert_eq!(terms.systems[0].controls[0].id, first.id);
         assert_eq!(terms.systems[0].controls[0].grace, first.grace.to_string());
+    }
+
+    #[test]
+    fn a_control_explains_itself_and_this_computer_lists_only_what_applies_to_it() {
+        let manifest = parse(&base_text());
+        let terms = terms_of(
+            manifest.body(),
+            "https://pact.example.com",
+            open_pact_core::Os::Macos,
+        );
+        let control = |id: &str| {
+            terms.systems[0]
+                .controls
+                .iter()
+                .find(|control| control.id == id)
+                .unwrap()
+        };
+        // The manifest's own text and reference win over the default text of the check.
+        assert_eq!(
+            control("disk_encryption").description.as_deref(),
+            Some("A lost laptop must not expose client data.")
+        );
+        assert_eq!(
+            control("disk_encryption").reference.as_deref(),
+            Some("Client contract, security annex, 4.2")
+        );
+        // Without a text of its own, a built-in check gives its default text and no reference.
+        assert_eq!(
+            control("firewall").description.as_deref(),
+            open_pact_core::builtin_about("builtin:firewall@1")
+        );
+        assert!(control("firewall").description.is_some());
+        assert_eq!(control("firewall").reference, None);
+        // The example manifest says n/a on macOS for some controls, and the flag follows it.
+        let not_applicable: Vec<&str> = terms.systems[0]
+            .controls
+            .iter()
+            .filter(|control| control.not_applicable)
+            .map(|control| control.id.as_str())
+            .collect();
+        assert!(!not_applicable.is_empty());
+        for (index, control) in terms.systems[0].controls.iter().enumerate() {
+            assert_eq!(
+                control.not_applicable,
+                manifest.body().controls[index]
+                    .required
+                    .get(&open_pact_core::Os::Macos)
+                    .is_some_and(|accepted| accepted.to_string() == "n/a"),
+                "{}",
+                control.id
+            );
+        }
+        // This computer drops them from its list, with their places kept; another system lists all.
+        let here: Vec<&str> = terms.systems[0]
+            .listed()
+            .map(|(_, control)| control.id.as_str())
+            .collect();
+        assert_eq!(
+            here.len(),
+            terms.systems[0].controls.len() - not_applicable.len()
+        );
+        assert!(not_applicable.iter().all(|id| !here.contains(id)));
+        for (index, control) in terms.systems[0].listed() {
+            assert_eq!(terms.systems[0].controls[index].id, control.id);
+        }
+        assert_eq!(
+            terms.systems[1].listed().count(),
+            terms.systems[1].controls.len()
+        );
+    }
+
+    #[test]
+    fn a_blank_description_counts_as_none() {
+        let text = base_text().replace(
+            "rationale = \"A lost laptop must not expose client data.\"",
+            "rationale = \"   \"",
+        );
+        let manifest = parse(&text);
+        let terms = terms_of(
+            manifest.body(),
+            "https://pact.example.com",
+            open_pact_core::Os::Linux,
+        );
+        let disk = &terms.systems[0].controls[0];
+        assert_eq!(disk.id, "disk_encryption");
+        assert_eq!(
+            disk.description.as_deref(),
+            open_pact_core::builtin_about("builtin:disk_encryption@1")
+        );
     }
 }

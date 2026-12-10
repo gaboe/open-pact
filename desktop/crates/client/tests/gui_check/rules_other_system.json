@@ -1,0 +1,26 @@
+{
+  "size": [
+    520,
+    2400
+  ],
+  "steps": [
+    {
+      "press": "id:rules-system-1"
+    },
+    {
+      "wait_for": "id:rules-rule-1-antimalware_active_threats"
+    },
+    {
+      "press": "id:rules-rule-1-antimalware_active_threats"
+    },
+    {
+      "wait_for": "text:A threat that the antimalware program found and did not remove is still a risk. On Windows the client counts the Microsoft Defender threats marked active (Get-MpThreat). On macOS it reports n/a and on Linux it reports unknown, because the client has no threat list to read there."
+    },
+    {
+      "tree": "listed"
+    },
+    {
+      "png": "explained"
+    }
+  ]
+}
