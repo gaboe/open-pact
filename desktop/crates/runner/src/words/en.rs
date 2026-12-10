@@ -507,6 +507,7 @@ pub const WORDS: Words = Words {
         },
         rules_reference: "Source:",
         rules_no_description: "The company gave no explanation for this rule.",
+        rules_none_here: "The company requires nothing for this system.",
         rule_about: &[
             (
                 "os_auto_updates",
@@ -598,7 +599,7 @@ pub const WORDS: Words = Words {
             ),
             (
                 "remote_wipe",
-                "A lost computer can be erased from a distance only when this is set up beforehand. This is why the company asks that remote wipe is on. On a Mac this is Activation Lock.",
+                "A lost computer can be erased from a distance only when this is set up beforehand. This is why the company asks that remote wipe is on. On a Mac it is done through Find My or the company's device management.",
             ),
             (
                 "powershell_logging",

@@ -326,6 +326,8 @@ Run `open-pact-client manifest show` to review the signed manifest stored on thi
 
 ### See the company rules and their history
 
+In the app, a rule opens on a click, or with Enter or Space, and shows the company's explanation and its source. A rule that does not apply to this computer's system (n/a) is not listed.
+
 The Company rules screen of the app, and `open-pact-client manifest history`, show the manifest this device signed and each earlier version that the company's gateway stored. The client checks each version itself. It reads the text, compares its hash with the hash the gateway names, and looks for the hash in the transparency log. Each version gets one label:
 
 | Label | Meaning |
@@ -769,7 +771,7 @@ On a failure the last line is `{"error": "..."}`. A failure that an app can act 
         "here": true,
         "controls": [
           {"id": "password_min_length", "title": "…", "requirement": "…", "grace": "7d", "description": "…", "reference": "…"},
-          {"id": "gatekeeper", "title": "…", "requirement": "n/a", "grace": "7d", "description": "…", "not_applicable": true}
+          {"id": "antimalware_active_threats", "title": "…", "requirement": "n/a", "grace": "7d", "description": "…", "not_applicable": true}
         ]
       }
     ]

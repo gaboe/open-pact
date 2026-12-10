@@ -209,7 +209,7 @@ fn item_icon(control: Option<&str>, action: Option<IssueAction>) -> IconName {
         (Some(icon), _) => icon,
         (None, Some(IssueAction::InstallJob | IssueAction::TurnOffJob)) => IconName::Timer,
         (None, Some(IssueAction::Retry)) => IconName::Wifi,
-        _ => IconName::Info,
+        _ => GENERIC_CONTROL_ICON,
     }
 }
 

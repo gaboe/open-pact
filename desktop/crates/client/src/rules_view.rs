@@ -462,50 +462,61 @@ impl AppView {
                         .child(if system.here {
                             format!("· {}", w.status.rules_this_computer)
                         } else {
-                            format!("· {}", (w.status.rules_count)(system.listed().count()))
+                            format!("· {}", (w.status.rules_count)(system.controls.len()))
                         }),
                 );
-            let mut body = column().gap_0().w_full().child(
-                div()
-                    .flex()
-                    .gap_3()
-                    .pb(px(4.))
-                    // The columns start where the rows' columns do: after the chevron of a row.
-                    .pl(px(26.))
-                    .pr(px(4.))
-                    .border_b_1()
-                    .border_color(rgb(pal().rule))
-                    .text_size(px(12.))
-                    .text_color(rgb(pal().muted))
-                    .when(!self.narrow, |head| {
-                        head.child(div().w(px(16.)).flex_none())
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w(px(110.))
-                                    .child(w.status.rules_col_rule),
-                            )
-                            .child(
-                                div()
-                                    .w(px(150.))
-                                    .flex_none()
-                                    .child(w.status.rules_col_requires),
-                            )
-                            .child(
-                                div()
-                                    .w(px(92.))
-                                    .flex_none()
-                                    .text_right()
-                                    .child(w.status.rules_col_fix),
-                            )
-                    })
-                    .when(self.narrow, |head| head.hidden()),
-            );
+            let head = div()
+                .flex()
+                .gap_3()
+                .pb(px(4.))
+                // The columns start where the rows' columns do: after the chevron of a row.
+                .pl(px(27.))
+                .pr(px(5.))
+                .border_b_1()
+                .border_color(rgb(pal().rule))
+                .text_size(px(12.))
+                .text_color(rgb(pal().muted))
+                .when(!self.narrow, |head| {
+                    head.child(div().w(px(16.)).flex_none())
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(110.))
+                                .child(w.status.rules_col_rule),
+                        )
+                        .child(
+                            div()
+                                .w(px(150.))
+                                .flex_none()
+                                .child(w.status.rules_col_requires),
+                        )
+                        .child(
+                            div()
+                                .w(px(92.))
+                                .flex_none()
+                                .text_right()
+                                .child(w.status.rules_col_fix),
+                        )
+                })
+                .when(self.narrow, |head| head.hidden());
+            let open_system = self.open_systems.contains(&index);
             // A folded system builds no rows: a row would make a focus handle that nothing draws.
-            let rows: Vec<_> = if self.open_systems.contains(&index) {
+            let rows: Vec<_> = if open_system {
                 system.listed().collect()
             } else {
                 Vec::new()
+            };
+            // Open, but every control is n/a for this computer: one quiet line instead of an empty table.
+            let mut body = if open_system && rows.is_empty() {
+                column().gap_0().w_full().child(
+                    div()
+                        .py(px(6.))
+                        .text_size(px(13.))
+                        .text_color(rgb(pal().muted))
+                        .child(w.status.rules_none_here),
+                )
+            } else {
+                column().gap_0().w_full().child(head)
             };
             for (place, control) in rows {
                 let (name, requirement) = if w.check.translated {

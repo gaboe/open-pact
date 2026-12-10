@@ -188,10 +188,12 @@ impl AppView {
                             .items_center()
                             .gap_2()
                             .child(
-                                Icon::new(control_icon(&control.control).unwrap_or(IconName::Info))
-                                    .flex_none()
-                                    .size_4()
-                                    .text_color(rgb(pal().ink_2)),
+                                Icon::new(
+                                    control_icon(&control.control).unwrap_or(GENERIC_CONTROL_ICON),
+                                )
+                                .flex_none()
+                                .size_4()
+                                .text_color(rgb(pal().ink_2)),
                             )
                             .child(
                                 div()

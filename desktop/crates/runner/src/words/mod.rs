@@ -586,6 +586,8 @@ pub struct StatusWords {
     pub rules_reference: &'static str,
     /// The line of an open rule that has no description in the manifest and none built in.
     pub rules_no_description: &'static str,
+    /// The one line of an open system whose every control is n/a for this computer.
+    pub rules_none_here: &'static str,
     /// What a built-in check protects, for each control id, as an open rule says it when the
     /// manifest gives no description. A manifest description is shown as written, never from here.
     pub rule_about: &'static [(&'static str, &'static str)],
@@ -1262,6 +1264,7 @@ pub(crate) mod wording_checks {
             EN.status.rules_this_computer,
             EN.status.rules_reference,
             EN.status.rules_no_description,
+            EN.status.rules_none_here,
             EN.status.rules_sent_heading,
             EN.status.rules_sent_what,
             EN.status.rules_sent_to,
@@ -1540,6 +1543,7 @@ pub(crate) mod wording_checks {
                 EN.status.rules_no_description,
                 CS.status.rules_no_description,
             ),
+            (EN.status.rules_none_here, CS.status.rules_none_here),
             (EN.status.rules_sent_heading, CS.status.rules_sent_heading),
             (EN.status.rules_sent_what, CS.status.rules_sent_what),
             (EN.status.rules_sent_to, CS.status.rules_sent_to),
@@ -1728,6 +1732,18 @@ pub(crate) mod wording_checks {
                 "the Czech text equals the English one: {english}"
             );
         }
+    }
+
+    #[test]
+    fn the_line_for_a_system_with_nothing_to_require_says_so_in_both_languages() {
+        assert_eq!(
+            EN.status.rules_none_here,
+            "The company requires nothing for this system."
+        );
+        assert_eq!(
+            CS.status.rules_none_here,
+            "Pro tento systém firma nic nevyžaduje."
+        );
     }
 
     /// Every built-in check says what it protects in both languages, and no text is listed for a

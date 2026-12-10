@@ -562,6 +562,7 @@ pub const WORDS: Words = Words {
         },
         rules_reference: "Zdroj:",
         rules_no_description: "Firma k tomuto pravidlu nenapsala žádné vysvětlení.",
+        rules_none_here: "Pro tento systém firma nic nevyžaduje.",
         rule_about: &[
             (
                 "os_auto_updates",
@@ -653,7 +654,7 @@ pub const WORDS: Words = Words {
             ),
             (
                 "remote_wipe",
-                "Ztracený počítač jde vymazat na dálku jen tehdy, když je to předem nastavené. Proto firma žádá, aby byla zapnutá funkce vzdáleného vymazání. Na Macu je to Zámek aktivace.",
+                "Ztracený počítač jde vymazat na dálku jen tehdy, když je to předem nastavené. Proto firma žádá, aby byla zapnutá funkce vzdáleného vymazání. Na Macu se to dělá přes Najít nebo přes správu zařízení, kterou používá firma.",
             ),
             (
                 "powershell_logging",
