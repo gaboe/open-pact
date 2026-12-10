@@ -78,6 +78,57 @@ const CASES: &[Case] = &[
         sample: None,
         langs: &["cs"],
     },
+    Case {
+        script: "just_updated_close",
+        sample: None,
+        langs: &["cs"],
+    },
+    Case {
+        script: "just_updated_esc",
+        sample: None,
+        langs: &["cs"],
+    },
+    Case {
+        script: "just_updated_nonotes",
+        sample: None,
+        langs: &["cs"],
+    },
+    Case {
+        script: "just_updated_slow_save",
+        sample: None,
+        langs: &["cs"],
+    },
+    Case {
+        script: "update_available_narrow",
+        sample: None,
+        langs: &["cs"],
+    },
+    Case {
+        script: "update_elevated",
+        sample: None,
+        langs: &["cs"],
+    },
+    Case {
+        script: "update_loading",
+        sample: None,
+        langs: &["cs"],
+    },
+    Case {
+        script: "update_unavailable",
+        sample: None,
+        langs: &["cs"],
+    },
+];
+
+/// The variables that select the mode of a run. They leave the inherited environment first, so a
+/// variable that the shell exports never changes a run that does not set it.
+const RUN_VARIABLES: [&str; 6] = [
+    "OPEN_PACT_GUI_CHECK_SCRIPT",
+    "OPEN_PACT_GUI_CHECK_OUT",
+    "OPEN_PACT_GUI_CHECK_LANG",
+    "OPEN_PACT_GUI_CHECK_THEME",
+    "OPEN_PACT_GUI_CHECK_WIDTH",
+    "OPEN_PACT_GUI_CHECK_SAMPLE",
 ];
 
 /// One gui_check run: its name (script/mode) and the environment that selects its mode.
@@ -143,7 +194,8 @@ pub fn run(args: Args) -> Result<()> {
 
     let mut failed = Vec::new();
     for run in &runs {
-        let result = Command::new("cargo")
+        let mut command = Command::new("cargo");
+        command
             .args([
                 "test",
                 "-p",
@@ -152,16 +204,19 @@ pub fn run(args: Args) -> Result<()> {
                 "--",
                 "--nocapture",
             ])
-            .current_dir(&desktop)
+            .current_dir(&desktop);
+        for key in RUN_VARIABLES {
+            command.env_remove(key);
+        }
+        // The output of the run goes straight to the terminal, so a slow build shows its progress.
+        let status = command
             .envs(run.env.iter().map(|(key, value)| (*key, value.as_str())))
-            .output()
+            .status()
             .with_context(|| format!("start cargo test for {}", run.name))?;
-        if result.status.success() {
+        if status.success() {
             println!("ok   {}", run.name);
         } else {
             println!("FAIL {}", run.name);
-            print!("{}", String::from_utf8_lossy(&result.stdout));
-            print!("{}", String::from_utf8_lossy(&result.stderr));
             failed.push(run.name.clone());
         }
     }
@@ -205,13 +260,43 @@ mod tests {
     }
 
     #[test]
-    fn test_full_matrix_has_28_distinct_runs() {
+    fn test_full_matrix_has_60_distinct_runs() {
         let runs = matrix(Path::new("/d"), Path::new("/o"), None);
-        assert_eq!(runs.len(), 28);
+        assert_eq!(runs.len(), 60);
         let mut unique = names(&runs);
         unique.sort_unstable();
         unique.dedup();
-        assert_eq!(unique.len(), 28);
+        assert_eq!(unique.len(), 60);
+    }
+
+    #[test]
+    fn test_every_gui_check_script_has_a_case_and_every_case_a_script() {
+        let scripts = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../desktop/crates/client/tests/gui_check");
+        let mut files = Vec::new();
+        for entry in std::fs::read_dir(&scripts).expect("the gui_check scripts are readable") {
+            let path = entry.expect("a readable directory entry").path();
+            if path.extension().is_some_and(|ext| ext == "json") {
+                files.push(
+                    path.file_stem()
+                        .expect("a script has a name")
+                        .to_string_lossy()
+                        .into_owned(),
+                );
+            }
+        }
+        let skipped: Vec<&str> = files
+            .iter()
+            .map(String::as_str)
+            .filter(|file| !CASES.iter().any(|case| case.script == *file))
+            .collect();
+        assert!(skipped.is_empty(), "scripts without a case: {skipped:?}");
+        let missing: Vec<&str> = CASES
+            .iter()
+            .map(|case| case.script)
+            .filter(|script| !files.iter().any(|file| file.as_str() == *script))
+            .collect();
+        assert!(missing.is_empty(), "cases without a script: {missing:?}");
     }
 
     #[test]

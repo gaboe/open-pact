@@ -86,6 +86,8 @@ pub struct Palette {
     pub blue_ink: u32,
     /// The accent background of a selected row.
     pub blue_wash: u32,
+    /// The fill of the button on an accent wash, such as the update banner's button.
+    pub banner_fill: u32,
     /// The text on an accent or a green fill.
     pub on_fill: u32,
     /// The fill of a selected segment.
@@ -175,6 +177,7 @@ pub const LIGHT: Palette = Palette {
     blue_hover: 0x1f4fa8,
     blue_ink: 0x1f4fa8,
     blue_wash: 0xe9eef8,
+    banner_fill: 0x2f64c8,
     on_fill: 0xffffff,
     selected_bg: 0x16202b,
     selected_text: 0xffffff,
@@ -233,7 +236,8 @@ pub const DARK: Palette = Palette {
     blue: 0x3868d2,
     blue_hover: 0x2f5bbf,
     blue_ink: 0x8fb4f0,
-    blue_wash: 0x182138,
+    blue_wash: 0x1d2a45,
+    banner_fill: 0x3c6fd4,
     on_fill: 0xffffff,
     selected_bg: 0x39414f,
     selected_text: 0xffffff,
@@ -407,6 +411,7 @@ mod tests {
             ("pass wash", p.good_ink, p.good_wash),
             ("attention wash", p.warn_ink, p.warn_wash),
             ("accent wash", p.blue_ink, p.blue_wash),
+            ("banner button", p.on_fill, p.banner_fill),
             ("idle wash", p.ink_2, p.idle_wash),
             ("failure row", p.ink, p.bad_row),
             ("pass row", p.ink, p.good_row),
@@ -452,9 +457,18 @@ mod tests {
                 assert!(ratio >= 3., "{name} on {ground_name}: {ratio:.2}");
             }
         }
-        // A button of the accent fill on the accent wash of a banner.
-        let banner = contrast(p.blue, p.blue_wash);
-        assert!(banner >= 3., "accent fill on accent wash: {banner:.2}");
+        // The update button of a banner: its fill on the accent wash of the banner.
+        let banner = contrast(p.banner_fill, p.blue_wash);
+        assert!(
+            banner >= 3.,
+            "banner button fill on accent wash: {banner:.2}"
+        );
+        // A selected row takes the accent wash as its background, against the card.
+        let selection = contrast(p.blue_wash, p.surface);
+        assert!(
+            selection >= 1.1,
+            "selection background on the card: {selection:.2}"
+        );
         let thumb = contrast(p.on_fill, p.field_border_strong);
         assert!(thumb >= 3., "switch thumb on its off track: {thumb:.2}");
     }

@@ -224,6 +224,7 @@ pub fn update_banner(
                         .label(label)
                         .small()
                         .primary()
+                        .bg(rgb(pal().banner_fill))
                         .disabled(state.running() || busy);
                     strip.child(match restart {
                         Some(restart) if state.restartable() => button.on_click(restart),
@@ -2971,6 +2972,30 @@ mod copy_text_tests {
         let czech = Details::operations(&CS, &log, &runner).text();
         assert!(czech.contains("\nprobíhá…"), "{czech}");
         assert!(czech.contains("selhalo:"), "{czech}");
+    }
+}
+
+#[cfg(test)]
+mod outline_tests {
+    use crate::theme::{DARK, contrast};
+    use gpui::{Hsla, rgb, transparent_white};
+    use gpui_component::Colorize as _;
+
+    /// The library paints a danger button of the outline style with its danger colour at 10 % on
+    /// the card, and draws the border as the danger colour mixed 40 % with transparent white over
+    /// that fill (gpui-component button.rs: outline background and Danger outline border). The
+    /// border reads against the card, so it must reach 3:1 there in the dark theme.
+    #[test]
+    fn the_dark_danger_outline_reaches_three_to_one_on_the_card() {
+        let card = Hsla::from(rgb(DARK.surface));
+        let danger = Hsla::from(rgb(DARK.bad_ink));
+        let fill = card.blend(danger.opacity(0.1));
+        let border = danger.mix_oklab(transparent_white(), 0.4);
+        let shown = fill.blend(border).to_rgb();
+        let channel = |part: f32| (part * 255. + 0.5) as u32;
+        let value = (channel(shown.r) << 16) | (channel(shown.g) << 8) | channel(shown.b);
+        let ratio = contrast(value, DARK.surface);
+        assert!(ratio >= 3., "dark danger outline on the card: {ratio:.2}");
     }
 }
 
