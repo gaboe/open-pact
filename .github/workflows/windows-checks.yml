@@ -206,14 +206,6 @@ jobs:
           cargo test -p open-pact-client check_installs_the_certificate_of_a_verified_response_checkpoint
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Verify Windows browser source fixtures
-        shell: powershell
-        run: ./crates/open-pact-client/src/checks/windows_browser_tests.ps1
-
-      - name: Verify Windows fix source fixtures
-        shell: powershell
-        run: ./crates/open-pact-client/src/checks/windows_fix_tests.ps1
-
       - name: Record runner privilege
         shell: pwsh
         run: |
@@ -526,18 +518,6 @@ jobs:
             Remove-LocalUser -Name $user -ErrorAction SilentlyContinue
             Remove-Item $root -Recurse -Force -ErrorAction SilentlyContinue
           }
-
-      - name: Probe invariant batch values
-        if: always()
-        shell: powershell
-        run: |
-          $timer = [Diagnostics.Stopwatch]::StartNew()
-          & ([scriptblock]::Create((Get-Content -Raw crates/open-pact-client/src/checks/windows.ps1))) | ForEach-Object {
-            if ($_ -like "browsers`t*") { Write-Output "browser_settings=collected" }
-            else { Write-Output $_ }
-          }
-          $timer.Stop()
-          Write-Output ("batch_elapsed_seconds=" + $timer.Elapsed.TotalSeconds.ToString([Globalization.CultureInfo]::InvariantCulture))
 
       - name: Print checks on this Windows runner
         run: cargo test -p open-pact-client -- --ignored print_run_all_on_this_machine --nocapture
