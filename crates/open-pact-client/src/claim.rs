@@ -532,14 +532,23 @@ impl Prepared {
         // The log keeps where this send went: the gateway of this enrolment, as an origin, with no
         // path and no credentials. It also keeps the pseudonym that signed the claim, so a re-join
         // later does not make this send look foreign.
-        crate::locallog::append_to(
-            &home.file("claims.jsonl"),
+        let record = crate::locallog::make_record(
             &sent,
             &received,
             Some(status.as_u16()),
             crate::sent_data::origin_of(&enrolment.gateway),
             Some(claim.device.to_string()),
-        )?;
+        );
+        let response = serde_json::from_slice::<Response>(&received);
+        // An acceptance is kept once the log in its answer is checked, marked unverified when that
+        // check fails or is cut off, so that it never counts as a successful send. Every other
+        // answer is kept at once.
+        let mut accepted = None;
+        if status.is_success() && matches!(response, Ok(Response::Accepted { .. })) {
+            accepted = Some(AcceptedRecord::new(home.file("claims.jsonl"), record));
+        } else {
+            crate::locallog::append_record(&home.file("claims.jsonl"), &record)?;
+        }
 
         println!(
             "Sent {} results for {}:",
@@ -550,7 +559,7 @@ impl Prepared {
             println!("  {id} = {value}");
         }
         let sent_at = open_pact_core::timestamp::rfc3339_secs(claim.time);
-        let (result, reasons, warnings) = match serde_json::from_slice::<Response>(&received)
+        let (result, reasons, warnings) = match response
             .with_context(|| String::from_utf8_lossy(&received).into_owned())?
         {
             Response::Accepted {
@@ -566,21 +575,26 @@ impl Prepared {
                     None => Ok(Err(CheckpointVerifyError::Alarm(
                         "the accepted claim response has no log checkpoint".into(),
                     ))),
-                    Some(text) => {
-                        let key = Pins::load(home)?.log;
-                        let policy = manifest.body().log.as_ref();
-                        crate::verify_checkpoint(
-                            &http,
-                            home,
-                            gateway,
-                            &key,
-                            policy,
-                            Some(&verified),
-                            &text,
-                        )
-                        .await
-                    }
+                    Some(text) => match Pins::load(home) {
+                        Ok(pins) => {
+                            let policy = manifest.body().log.as_ref();
+                            crate::verify_checkpoint(
+                                &http,
+                                home,
+                                gateway,
+                                &pins.log,
+                                policy,
+                                Some(&verified),
+                                &text,
+                            )
+                            .await
+                        }
+                        Err(error) => Err(error),
+                    },
                 };
+                if let Some(accepted) = accepted {
+                    accepted.keep(matches!(checked, Ok(Ok(_))))?;
+                }
                 match checked? {
                     Ok(cp) => verified = cp,
                     Err(e) => {
@@ -672,6 +686,44 @@ impl Prepared {
         } else {
             Outcome::Denied { reasons, changed }
         })
+    }
+}
+
+/// The record of an accepted send, until the log in the answer is checked: `keep` appends it with
+/// the result of that check. Dropped before that, because the check was cut off or stopped by an
+/// error, it is appended as unverified: the send happened, and the answer is not proven.
+struct AcceptedRecord {
+    path: std::path::PathBuf,
+    record: Option<crate::locallog::Record>,
+}
+
+impl AcceptedRecord {
+    fn new(path: std::path::PathBuf, record: crate::locallog::Record) -> Self {
+        Self {
+            path,
+            record: Some(record),
+        }
+    }
+
+    fn keep(mut self, verified: bool) -> std::io::Result<()> {
+        match self.record.take() {
+            Some(mut record) => {
+                record.unverified = !verified;
+                crate::locallog::append_record(&self.path, &record)
+            }
+            None => Ok(()),
+        }
+    }
+}
+
+impl Drop for AcceptedRecord {
+    fn drop(&mut self) {
+        if let Some(mut record) = self.record.take() {
+            record.unverified = true;
+            if let Err(error) = crate::locallog::append_record(&self.path, &record) {
+                eprintln!("warning: could not keep the record of the send: {error}");
+            }
+        }
     }
 }
 

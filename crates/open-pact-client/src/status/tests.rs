@@ -244,6 +244,8 @@ impl Fixture {
             } else {
                 "on"
             };
+            let origin = crate::sent_data::origin_of(&enrolment.gateway);
+            let pseudonym = enrolment.device.to_string();
             let claim = Claim {
                 manifest: signed.clone(),
                 device: enrolment.device,
@@ -278,6 +280,8 @@ impl Fixture {
             .unwrap();
             let mut records = locallog::read(&home.file("claims.jsonl")).unwrap();
             records[0].time = timestamp(time);
+            records[0].destination = origin;
+            records[0].device = Some(pseudonym);
             records[0].response_incomplete = state == "lost_response";
             let mut line = serde_json::to_string(&records[0]).unwrap() + "\n";
             if state == "damaged_log" {

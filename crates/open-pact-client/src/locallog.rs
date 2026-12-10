@@ -25,6 +25,10 @@ pub struct Record {
     /// this field have none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device: Option<String>,
+    /// The gateway accepted the claim, but the transparency log in its answer did not verify. Such
+    /// a send is kept as evidence and never counts as a successful one.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unverified: bool,
 }
 
 impl Record {
@@ -68,6 +72,7 @@ pub fn append_with_status(
 
 /// Appends one record. `destination` is the origin of the gateway the bytes went to, and `device`
 /// the pseudonym of the key that signed the claim in the bytes.
+#[cfg(test)]
 pub fn append_to(
     path: &Path,
     sent_bytes: &[u8],
@@ -76,11 +81,18 @@ pub fn append_to(
     destination: Option<String>,
     device: Option<String>,
 ) -> io::Result<()> {
+    append_record(
+        path,
+        &make_record(sent_bytes, response_bytes, status, destination, device),
+    )
+}
+
+/// Appends `record` as one line of the log at `path`.
+pub fn append_record(path: &Path, record: &Record) -> io::Result<()> {
     if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
         crate::home_fs::create_dir_all(dir)?;
     }
-    let record = make_record(sent_bytes, response_bytes, status, destination, device);
-    let mut line = serde_json::to_vec(&record).map_err(io::Error::other)?;
+    let mut line = serde_json::to_vec(record).map_err(io::Error::other)?;
     line.push(b'\n');
     let mut file = crate::home_fs::open(path, crate::home_fs::Open::Append)?;
     if file.metadata()?.len() > 0 {
@@ -112,6 +124,7 @@ pub(crate) fn make_record(
         response_incomplete: false,
         destination,
         device,
+        unverified: false,
     }
 }
 
@@ -153,32 +166,77 @@ pub fn read_tail(path: &Path, limit: usize) -> io::Result<Vec<Record>> {
         Err(error) => return Err(error),
     };
     let length = file.metadata()?.len();
-    let mut window: u64 = 64 * 1024;
+    let mut window = FIRST_WINDOW;
     loop {
-        let start = length.saturating_sub(window);
-        file.seek(SeekFrom::Start(start))?;
-        let mut bytes = Vec::new();
-        (&mut file).take(length - start).read_to_end(&mut bytes)?;
-        // A window that starts inside a line drops that line: it is cut.
-        let whole = if start == 0 {
-            &bytes[..]
-        } else {
-            bytes
-                .iter()
-                .position(|byte| *byte == b'\n')
-                .map_or(&[][..], |newline| &bytes[newline + 1..])
-        };
-        let mut records: Vec<Record> = whole
+        let (lines, whole_file) = end_lines(&mut file, length, window)?;
+        let mut records: Vec<Record> = lines
             .split(|byte| *byte == b'\n')
-            .filter_map(|line| serde_json::from_slice::<Record>(line).ok())
-            .filter(|record| record.sent().is_ok() && record.response().is_ok())
+            .filter_map(readable)
             .collect();
-        if records.len() >= limit || start == 0 {
+        if records.len() >= limit || whole_file {
             records.drain(..records.len().saturating_sub(limit));
             return Ok(records);
         }
         window = window.saturating_mul(4);
     }
+}
+
+/// The newest readable record of the log that `wanted` accepts, looked for in the last `max_bytes`
+/// bytes of the file and no further: the search is bounded by bytes, not by a count of records, and
+/// its cost does not grow with the log. A damaged line is skipped.
+pub fn newest_where(
+    path: &Path,
+    max_bytes: u64,
+    mut wanted: impl FnMut(&Record) -> bool,
+) -> io::Result<Option<Record>> {
+    let mut file = match crate::home_fs::open_read(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let length = file.metadata()?.len();
+    let mut window = FIRST_WINDOW.min(max_bytes);
+    loop {
+        let (lines, whole_file) = end_lines(&mut file, length, window)?;
+        let found = lines
+            .rsplit(|byte| *byte == b'\n')
+            .filter_map(readable)
+            .find(|record| wanted(record));
+        if found.is_some() || whole_file || window >= max_bytes {
+            return Ok(found);
+        }
+        window = window.saturating_mul(4).min(max_bytes);
+    }
+}
+
+/// The size of the first window that a tail reader reads at the end of the log.
+const FIRST_WINDOW: u64 = 64 * 1024;
+
+/// The whole lines in the last `window` bytes of a file of `length` bytes, and whether they reach
+/// the start of the file. A window that starts inside a line drops that line: it is cut.
+fn end_lines(
+    file: &mut (impl Read + Seek),
+    length: u64,
+    window: u64,
+) -> io::Result<(Vec<u8>, bool)> {
+    let start = length.saturating_sub(window);
+    file.seek(SeekFrom::Start(start))?;
+    let mut bytes = Vec::new();
+    file.take(length - start).read_to_end(&mut bytes)?;
+    if start > 0 {
+        bytes = bytes
+            .iter()
+            .position(|byte| *byte == b'\n')
+            .map_or_else(Vec::new, |newline| bytes[newline + 1..].to_vec());
+    }
+    Ok((bytes, start == 0))
+}
+
+/// The record on `line`, when it reads and its bytes match their hashes.
+fn readable(line: &[u8]) -> Option<Record> {
+    serde_json::from_slice::<Record>(line)
+        .ok()
+        .filter(|record| record.sent().is_ok() && record.response().is_ok())
 }
 
 /// `read_newest`, with the line number of each record: its 0-based index among all the lines of
@@ -348,6 +406,31 @@ mod tests {
         let tail = read_tail(&path, 1).unwrap();
         assert_eq!(tail[0].sent().unwrap(), b"claim 299");
         assert!(read_tail(&path, 0).unwrap().is_empty());
+    }
+
+    #[test]
+    fn the_newest_wanted_record_is_found_behind_many_others_within_the_byte_bound() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("claims.jsonl");
+        assert!(newest_where(&path, 1 << 20, |_| true).unwrap().is_none());
+        // One wanted record, then 300 others of about 1 KB: 300 KB, past the first window.
+        let padding = vec![b'x'; 700];
+        append(&path, b"wanted", b"{}").unwrap();
+        for number in 0..300 {
+            append(&path, format!("other {number}").as_bytes(), &padding).unwrap();
+        }
+        let wanted = |record: &Record| record.sent().is_ok_and(|sent| sent == b"wanted");
+        let found = newest_where(&path, 1 << 20, wanted).unwrap();
+        assert_eq!(found.unwrap().sent().unwrap(), b"wanted");
+        // Bounded by bytes: a bound that does not reach it finds nothing.
+        assert!(newest_where(&path, 64 * 1024, wanted).unwrap().is_none());
+        // The newest of several wanted records wins, and a damaged line is skipped.
+        append(&path, b"wanted", b"newer").unwrap();
+        let mut text = fs::read(&path).unwrap();
+        text.extend_from_slice(b"{\"time\":\n");
+        fs::write(&path, &text).unwrap();
+        let found = newest_where(&path, 1 << 20, wanted).unwrap().unwrap();
+        assert_eq!(found.response().unwrap(), b"newer");
     }
 
     #[test]

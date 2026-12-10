@@ -2770,6 +2770,20 @@ fn last_claim_denied(home: &Home) -> bool {
         .is_ok_and(|records| records.last().is_some_and(is_denial))
 }
 
+/// The gateway accepted this send and the log in its answer verified: a successful send.
+pub(crate) fn is_acceptance(record: &locallog::Record) -> bool {
+    !record.unverified
+        && record
+            .status
+            .is_some_and(|status| (200..300).contains(&status))
+        && record.response().is_ok_and(|response| {
+            matches!(
+                serde_json::from_slice::<Response>(&response),
+                Ok(Response::Accepted { .. })
+            )
+        })
+}
+
 /// The gateway answered this send with its signed denial (see `last_claim_denied`).
 pub(crate) fn is_denial(record: &locallog::Record) -> bool {
     record.status == Some(403)
@@ -15128,6 +15142,19 @@ grace = "1d"
             ),
             "the accepted response is recorded"
         );
+        assert!(
+            records[0].unverified && !is_acceptance(&records[0]),
+            "a send whose log was not verified is no successful send"
+        );
+        assert_eq!(
+            background::background(
+                &fixture.home.0,
+                time::OffsetDateTime::now_utc().unix_timestamp()
+            )
+            .last_check,
+            None,
+            "and the background state does not show it as the last check"
+        );
         assert!(!DeviceConfig::load(&fixture.home).unwrap().verified_send);
         // The owner signs the manifest that the gateway enforces. The next join asks under that
         // manifest, with the line that says a send happened.
@@ -15208,6 +15235,19 @@ grace = "1d"
                 Ok(Response::Accepted { .. })
             ),
             "the accepted response is recorded"
+        );
+        assert!(
+            records[0].unverified && !is_acceptance(&records[0]),
+            "a send whose log was not verified is no successful send"
+        );
+        assert_eq!(
+            background::background(
+                &fixture.home.0,
+                time::OffsetDateTime::now_utc().unix_timestamp()
+            )
+            .last_check,
+            None,
+            "and the background state does not show it as the last check"
         );
         assert!(!DeviceConfig::load(&fixture.home).unwrap().verified_send);
         // The next join asks, and its line says that a send happened.

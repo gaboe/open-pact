@@ -5128,9 +5128,13 @@ pub(crate) fn touch_wake(home: &Home, state_home: &Home) {
 
 /// Makes the empty `job-wake` of a job that runs as the user before the OS starts the job, so the
 /// first start (macOS runs the job at load, before the installation record is saved) leaves its
-/// mark too.
+/// mark too. A file that is already there is left as it is, its time too: an install or an update
+/// is no wake, and a job the OS never started must not look woken.
 fn prepare_wake(home: &Home) {
-    mark_wake(&home.file(JOB_WAKE), true);
+    let path = home.file(JOB_WAKE);
+    if std::fs::symlink_metadata(&path).is_err() {
+        mark_wake(&path, true);
+    }
 }
 
 fn mark_wake(path: &Path, may_create: bool) {
@@ -12512,6 +12516,22 @@ Write-Output 'refused'
         std::fs::write(home.file(JOB_WAKE), b"my notes\n").unwrap();
         prepare_wake(&home);
         assert_eq!(std::fs::read(home.file(JOB_WAKE)).unwrap(), b"my notes\n");
+    }
+
+    #[test]
+    fn preparing_the_wake_again_keeps_the_time_of_the_last_real_wake() {
+        // A reinstall or an update runs `prepare_wake` on a file that is there: it is no wake.
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home(dir.path().to_path_buf());
+        prepare_wake(&home);
+        set_mtime(&home.file(JOB_WAKE), 1_000);
+        prepare_wake(&home);
+        assert_eq!(mtime_secs(&home.file(JOB_WAKE)), 1_000);
+        assert_eq!(read_wake(&home, RunAs::User), Some(1_000));
+        // Missing, it is made: the first start finds its file.
+        std::fs::remove_file(home.file(JOB_WAKE)).unwrap();
+        prepare_wake(&home);
+        assert!((mtime_secs(&home.file(JOB_WAKE)) - now_secs()).abs() <= 2);
     }
 
     #[test]

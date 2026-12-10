@@ -37,17 +37,24 @@ pub const CLOCK_SKEW_SECS: i64 = 60;
 /// show amber for a job that is fine.
 pub const WAKE_GRACE: Duration = Duration::from_secs(2 * 60);
 
-/// How many of the newest records of `claims.jsonl` are read to find the last successful send.
-const ANSWERS_READ: usize = 8;
+/// How far back from the end of `claims.jsonl` the reader looks for the last successful send and the
+/// last verdict: a limit in bytes, not in records, so a run of answers that are none of them (a
+/// gateway that is down) does not hide the last one. A record is a few kilobytes.
+const ANSWERS_BYTES: u64 = 4 * 1024 * 1024;
+
+/// How often the job wakes: the OS runs it every minute (the next wake of a VPN-only schedule).
+const WAKE_EVERY_SECS: i64 = 60;
 
 /// What the background job is doing. The icon colour follows it: green `Ok`, grey `TurnedOff` and
 /// `NotSetUp`, amber `NotResponding`, red `Blocked`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum State {
-    /// The job is wanted and set up, it woke less than `WAKE_STALE_SECS` ago, and it sent
-    /// successfully within `CHECK_PERIODS` signed claim periods. A job that never sent counts
-    /// from its install, for one period.
+    /// The job is wanted and set up, and it woke less than `WAKE_STALE_SECS` ago. When the signed
+    /// schedule has a part that sends on any network, it also sent successfully within
+    /// `CHECK_PERIODS` claim periods of that part (a job that never sent counts from its install,
+    /// for one period). A schedule for the VPN only asks for the wake alone: off the VPN the job
+    /// sends nothing, and that is normal.
     Ok,
     /// The job is wanted and set up, and it does not do its work: no wake shows, or no send
     /// followed.
@@ -71,24 +78,27 @@ pub struct Background {
     /// The last successful send to the gateway, from this device's own log: the job's or a manual
     /// check's.
     pub last_check: Option<i64>,
-    /// When the next send falls due at the latest: a period after the last send (after the install,
-    /// for a job that never sent). A result that changes brings it sooner. None where the job is
-    /// off or not set up.
+    /// When the next check falls due at the latest. With a part that sends on any network: a period
+    /// after the last send (after the install, for a job that never sent). For the VPN only: the
+    /// next wake, never a time in the past. A result that changes brings it sooner. None where the
+    /// job is off or not set up, or has not woken.
     pub next_check: Option<i64>,
 }
 
 /// What the client stores about the setup.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Setup {
-    /// No join, an unfinished or failed install, or a manifest that is missing, is not the one the
-    /// owner signed, or has no schedule. A damaged `device.json` reads as this too.
+    /// No join, an unfinished or failed install, a manifest that is missing or is not the one the
+    /// owner signed, or automatic checks wanted under a manifest with no schedule. A damaged
+    /// `device.json` reads as this too.
     #[default]
     NotSetUp,
     /// The owner chose no automatic checks, and setup is finished.
     TurnedOff,
-    /// Automatic checks are on and the job is registered. `period` is the longest gap in seconds
-    /// that the signed schedule allows between two claims.
-    On { period: i64 },
+    /// Automatic checks are on and the job is registered. `any_network` is the claim interval in
+    /// seconds of the signed part that sends on any network, or `None` when the schedule sends on
+    /// the VPN only.
+    On { any_network: Option<i64> },
 }
 
 /// What `decide` needs, read from the client home.
@@ -97,11 +107,11 @@ pub struct Facts {
     pub setup: Setup,
     /// Modification time of the job's `job-wake` file, when it is the client's.
     pub wake: Option<i64>,
-    /// When the gateway last answered a claim of this device with success.
+    /// When the gateway last accepted a claim of this enrolment and its log verified.
     pub last_send: Option<i64>,
     /// When the job was installed or last changed. A job that never sent counts from then.
     pub installed_at: Option<i64>,
-    /// The gateway's last answer denied the claim, or IT revoked the device.
+    /// The gateway's last verdict on this enrolment denied the claim, or IT revoked the device.
     pub blocked: bool,
 }
 
@@ -119,16 +129,24 @@ pub fn decide(facts: &Facts, now: i64) -> Background {
     let (state, next_check) = match facts.setup {
         Setup::NotSetUp => (State::NotSetUp, None),
         Setup::TurnedOff => (State::TurnedOff, None),
-        Setup::On { period } => {
+        Setup::On { any_network } => {
             let state = if facts.blocked {
                 State::Blocked
-            } else if works(facts, period, now) {
+            } else if works(facts, any_network, now) {
                 State::Ok
             } else {
                 State::NotResponding
             };
-            let since = facts.last_send.or(facts.installed_at);
-            (state, since.map(|since| since.saturating_add(period)))
+            let next_check = match any_network {
+                Some(period) => facts
+                    .last_send
+                    .or(facts.installed_at)
+                    .map(|since| since.saturating_add(period)),
+                None => facts
+                    .wake
+                    .map(|wake| wake.saturating_add(WAKE_EVERY_SECS).max(now)),
+            };
+            (state, next_check)
         }
     };
     Background {
@@ -139,16 +157,20 @@ pub fn decide(facts: &Facts, now: i64) -> Background {
     }
 }
 
-/// The job woke less than `WAKE_STALE_SECS` ago and sent within `CHECK_PERIODS` periods; a job that
-/// never sent is given one period from its install.
-fn works(facts: &Facts, period: i64, now: i64) -> bool {
+/// The job woke less than `WAKE_STALE_SECS` ago and, when the schedule sends on any network every
+/// `any_network` seconds, sent within `CHECK_PERIODS` of those periods; a job that never sent is
+/// given one period from its install. A schedule for the VPN only sets no send window.
+fn works(facts: &Facts, any_network: Option<i64>, now: i64) -> bool {
     let woke = facts
         .wake
         .and_then(|wake| age(now, wake))
         .is_some_and(|age| age < WAKE_STALE_SECS);
-    let sent = match facts.last_send {
-        Some(sent) => age(now, sent).is_some_and(|age| age <= CHECK_PERIODS.saturating_mul(period)),
-        None => facts
+    let sent = match (any_network, facts.last_send) {
+        (None, _) => true,
+        (Some(period), Some(sent)) => {
+            age(now, sent).is_some_and(|age| age <= CHECK_PERIODS.saturating_mul(period))
+        }
+        (Some(period), None) => facts
             .installed_at
             .and_then(|installed| age(now, installed))
             .is_some_and(|age| age <= period),
@@ -177,14 +199,12 @@ pub fn with_wake_grace(current: State, previous: State, woke_at: Option<i64>, no
     }
 }
 
-/// The longest gap between two claims that the signed schedule allows, in seconds: the longest
-/// interval of its parts, because the reader does not probe where the device is.
-fn period_secs(schedule: &open_pact_core::Schedule) -> i64 {
-    [schedule.vpn_interval(), schedule.always_interval()]
-        .into_iter()
-        .flatten()
-        .max()
-        .map_or(0, |interval| interval.as_secs())
+/// The claim interval in seconds of the part of the signed schedule that sends on any network, or
+/// `None` for a schedule that sends on the VPN only.
+fn any_network_secs(schedule: &open_pact_core::Schedule) -> Option<i64> {
+    schedule
+        .always_interval()
+        .map(|interval| interval.as_secs())
 }
 
 /// What the stored answers of the gateway say.
@@ -194,23 +214,31 @@ struct Answers {
     denied: bool,
 }
 
-/// The last successful send and whether the last answer denied the claim, from the end of the log
-/// that the job and a manual `check` both append to. Only its end is read, so the cost does not grow
-/// with the log. A log that does not read says nothing.
-fn read_answers(home: &Home) -> Answers {
-    let records = locallog::read_tail(&home.file("claims.jsonl"), ANSWERS_READ).unwrap_or_default();
+/// The last successful send and whether the gateway's last verdict denied the claim, from the end of
+/// the log that the job and a manual `check` both append to. Only records of the current enrolment
+/// (its pseudonym and its gateway) count. A verdict is an acceptance that verified or a signed
+/// denial: an answer that is none (a refused nonce, a 5xx, an acceptance whose log did not verify)
+/// neither blocks nor clears. Only the end of the log is read, as far back as `ANSWERS_BYTES`, so
+/// the cost does not grow with the log. A log that does not read says nothing.
+fn read_answers(home: &Home, enrolment: &crate::Enrolment) -> Answers {
+    let path = home.file("claims.jsonl");
+    let origin = crate::sent_data::origin_of(&enrolment.gateway);
+    let own = |record: &locallog::Record| {
+        origin.is_some()
+            && record.destination == origin
+            && record.device.as_deref() == Some(enrolment.device.as_str())
+    };
+    let newest = |wanted: fn(&locallog::Record) -> bool| {
+        locallog::newest_where(&path, ANSWERS_BYTES, |record| own(record) && wanted(record))
+            .ok()
+            .flatten()
+    };
     Answers {
-        last_send: records
-            .iter()
-            .rev()
-            .find(|record| {
-                record
-                    .status
-                    .is_some_and(|status| (200..300).contains(&status))
-            })
+        last_send: newest(crate::is_acceptance)
             .and_then(|record| open_pact_core::timestamp::parse_rfc3339(&record.time))
             .map(|time| time.unix_timestamp()),
-        denied: records.last().is_some_and(crate::is_denial),
+        denied: newest(|record| crate::is_acceptance(record) || crate::is_denial(record))
+            .is_some_and(|record| crate::is_denial(&record)),
     }
 }
 
@@ -219,31 +247,27 @@ fn read_answers(home: &Home) -> Answers {
 fn read_facts(home: &Home) -> Facts {
     let config = DeviceConfig::load(home);
     let enrolment = home.enrolment().ok();
-    let schedule = enrolment
+    let manifest = enrolment
         .as_ref()
-        .and_then(|enrolment| home.manifest_signed_in(enrolment).ok())
-        .and_then(|manifest| manifest.body().schedule.clone());
-    let setup = match (&config, &schedule) {
-        (Ok(config), Some(schedule))
+        .and_then(|enrolment| home.manifest_signed_in(enrolment).ok());
+    let setup = match (&config, &manifest) {
+        (Ok(config), Some(manifest))
             if !config.join_is_unfinished() && !config.system_job_pending =>
         {
-            if config.auto_send {
-                if home.file(schedule::APPLIED).exists() {
-                    Setup::On {
-                        period: period_secs(schedule),
-                    }
-                } else {
-                    Setup::NotSetUp
-                }
-            } else if config.owner_chose_off {
-                Setup::TurnedOff
-            } else {
-                Setup::NotSetUp
+            match (config.auto_send, &manifest.body().schedule) {
+                (true, Some(schedule)) if home.file(schedule::APPLIED).exists() => Setup::On {
+                    any_network: any_network_secs(schedule),
+                },
+                (false, _) if config.owner_chose_off => Setup::TurnedOff,
+                _ => Setup::NotSetUp,
             }
         }
         _ => Setup::NotSetUp,
     };
-    let answers = read_answers(home);
+    let answers = enrolment
+        .as_ref()
+        .map(|enrolment| read_answers(home, enrolment))
+        .unwrap_or_default();
     let revoked = enrolment.as_ref().is_some_and(|enrolment| {
         enrolment.last_status == Some(open_pact_core::DeviceStatus::Revoked)
     });
@@ -272,7 +296,9 @@ mod tests {
 
     fn running() -> Facts {
         Facts {
-            setup: Setup::On { period: PERIOD },
+            setup: Setup::On {
+                any_network: Some(PERIOD),
+            },
             wake: Some(NOW - 60),
             last_send: Some(NOW - 600),
             installed_at: Some(NOW - 86_400),
@@ -392,7 +418,9 @@ mod tests {
         );
         // The period is the signed one.
         let short = |age: i64| Facts {
-            setup: Setup::On { period: 300 },
+            setup: Setup::On {
+                any_network: Some(300),
+            },
             last_send: Some(NOW - age),
             ..running()
         };
@@ -442,17 +470,95 @@ mod tests {
         assert_eq!(decide(&new(60), NOW).next_check, Some(NOW - 60 + PERIOD));
     }
 
+    /// A schedule for the VPN only: the job sends nothing elsewhere, so no send window applies.
+    fn vpn_only() -> Facts {
+        Facts {
+            setup: Setup::On { any_network: None },
+            last_send: None,
+            ..running()
+        }
+    }
+
+    #[test]
+    fn a_schedule_for_the_vpn_only_asks_for_the_wake_alone() {
+        // Off the VPN for days, nothing sent, the job wakes: that is normal, and it is green.
+        for installed in [60, 86_400, 30 * 86_400] {
+            let facts = Facts {
+                installed_at: Some(NOW - installed),
+                ..vpn_only()
+            };
+            assert_eq!(state_of(&facts), State::Ok, "installed {installed} s ago");
+        }
+        let old_send = Facts {
+            last_send: Some(NOW - 30 * 86_400),
+            ..vpn_only()
+        };
+        assert_eq!(state_of(&old_send), State::Ok);
+        // The wake still decides.
+        let wake = |age: i64| Facts {
+            wake: Some(NOW - age),
+            ..vpn_only()
+        };
+        assert_eq!(state_of(&wake(WAKE_STALE_SECS - 1)), State::Ok);
+        assert_eq!(state_of(&wake(WAKE_STALE_SECS)), State::NotResponding);
+        let silent = Facts {
+            wake: None,
+            ..vpn_only()
+        };
+        assert_eq!(state_of(&silent), State::NotResponding);
+        // A block outranks a good wake, as for any schedule.
+        let blocked = Facts {
+            blocked: true,
+            ..vpn_only()
+        };
+        assert_eq!(state_of(&blocked), State::Blocked);
+    }
+
+    #[test]
+    fn the_next_check_of_a_schedule_for_the_vpn_only_is_the_next_wake_and_never_in_the_past() {
+        let next = |facts: &Facts| decide(facts, NOW).next_check;
+        // The job woke a few seconds ago: the next wake is a minute after it.
+        let fresh = Facts {
+            wake: Some(NOW - 10),
+            ..vpn_only()
+        };
+        assert_eq!(next(&fresh), Some(NOW - 10 + WAKE_EVERY_SECS));
+        // A wake that is overdue gives now, not a time in the past.
+        let overdue = Facts {
+            wake: Some(NOW - 3600),
+            ..vpn_only()
+        };
+        assert_eq!(next(&overdue), Some(NOW));
+        // No wake seen: nothing to base a time on.
+        let none = Facts {
+            wake: None,
+            ..vpn_only()
+        };
+        assert_eq!(next(&none), None);
+        // The last send does not move it, and the part that sends on any network still follows it.
+        assert_eq!(
+            next(&Facts {
+                last_send: Some(NOW - 600),
+                ..fresh
+            }),
+            Some(NOW - 10 + WAKE_EVERY_SECS)
+        );
+        assert_eq!(next(&running()), Some(NOW - 600 + PERIOD));
+    }
+
     #[test]
     fn the_extremes_do_not_overflow() {
         for (time, now) in [(i64::MIN, i64::MAX), (i64::MAX, i64::MIN), (0, i64::MAX)] {
-            let facts = Facts {
-                setup: Setup::On { period: i64::MAX },
-                wake: Some(time),
-                last_send: Some(time),
-                installed_at: Some(time),
-                blocked: false,
-            };
-            decide(&facts, now);
+            for any_network in [Some(i64::MAX), None] {
+                let facts = Facts {
+                    setup: Setup::On { any_network },
+                    wake: Some(time),
+                    last_send: Some(time),
+                    installed_at: Some(time),
+                    blocked: false,
+                };
+                decide(&facts, now);
+            }
         }
     }
 
@@ -503,8 +609,12 @@ mod tests {
         );
     }
 
+    /// A schedule that sends on the VPN only, a claim every 55 minutes.
+    const VPN_ONLY: &str =
+        "[schedule]\nmode = \"vpn\"\nvpn_probe = \"127.0.0.1:9\"\ninterval = \"55m\"";
+
     /// A home that joined and agreed to automatic checks, with the job registered. Its schedule
-    /// asks for a claim every 55 minutes unless `schedule` says otherwise.
+    /// sends on any network, a claim every 55 minutes, unless `schedule` says otherwise.
     fn working_home(dir: &Path, schedule: Option<&str>) -> Home {
         let home = Home(dir.to_path_buf());
         let key = crate::DeviceKey::load_or_create(dir, true).unwrap();
@@ -512,9 +622,7 @@ mod tests {
         let manifest = format!(
             "{}\n{}\n",
             &demo[..demo.find("\n[schedule]").unwrap()],
-            schedule.unwrap_or(
-                "[schedule]\nmode = \"vpn\"\nvpn_probe = \"127.0.0.1:9\"\ninterval = \"55m\""
-            )
+            schedule.unwrap_or("[schedule]\nmode = \"always\"\ninterval = \"55m\"")
         )
         .lines()
         .map(|line| {
@@ -575,10 +683,35 @@ mod tests {
         set_time(&home.file(schedule::JOB_WAKE), secs);
     }
 
-    /// The gateway answered a claim with `status` and `response` at `secs`.
+    /// The gateway answered a claim of this enrolment with `status` and `response` at `secs`.
     fn answer(home: &Home, secs: i64, status: u16, response: &str) {
-        let mut record =
-            locallog::make_record(b"{}", response.as_bytes(), Some(status), None, None);
+        let enrolment = home.enrolment().unwrap();
+        answer_of(
+            home,
+            secs,
+            status,
+            response,
+            crate::sent_data::origin_of(&enrolment.gateway),
+            Some(enrolment.device.to_string()),
+        );
+    }
+
+    /// The same for the record of `device` and `destination`, which may be another enrolment's.
+    fn answer_of(
+        home: &Home,
+        secs: i64,
+        status: u16,
+        response: &str,
+        destination: Option<String>,
+        device: Option<String>,
+    ) {
+        let mut record = locallog::make_record(
+            b"{}",
+            response.as_bytes(),
+            Some(status),
+            destination,
+            device,
+        );
         record.time = open_pact_core::timestamp::rfc3339_secs(
             time::OffsetDateTime::from_unix_timestamp(secs).unwrap(),
         );
@@ -593,6 +726,7 @@ mod tests {
             .unwrap();
     }
 
+    const ACCEPTED: &str = r#"{"status":"accepted","warnings":[],"ca_pem":"fictional"}"#;
     const DENIED: &str = r#"{"status":"denied","reasons":["firewall must be on"]}"#;
     const REFUSED: &str = r#"{"status":"denied","reasons":["expired nonce"]}"#;
 
@@ -631,7 +765,7 @@ mod tests {
         set_time(&home.file(schedule::APPLIED), NOW - 55 * 60 - 1);
         assert_eq!(state_in(dir.path()), State::NotResponding);
         // A send in time.
-        answer(&home, NOW - 600, 200, "{}");
+        answer(&home, NOW - 600, 200, ACCEPTED);
         let sent = read(dir.path());
         assert_eq!(sent.state, State::Ok);
         assert_eq!(sent.last_check, Some(NOW - 600));
@@ -645,8 +779,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let home = working_home(dir.path(), None);
         wake_at(&home, NOW - 30);
-        answer(&home, NOW - 7200, 200, "{}");
-        answer(&home, NOW - 600, 200, "{}");
+        answer(&home, NOW - 7200, 200, ACCEPTED);
+        answer(&home, NOW - 600, 200, ACCEPTED);
         answer(&home, NOW - 300, 502, "upstream unavailable");
         let seen = read(dir.path());
         assert_eq!(seen.last_check, Some(NOW - 600));
@@ -654,21 +788,128 @@ mod tests {
     }
 
     #[test]
+    fn the_last_successful_send_is_found_behind_more_than_eight_failures() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = working_home(dir.path(), None);
+        wake_at(&home, NOW - 30);
+        answer(&home, NOW - 3000, 200, ACCEPTED);
+        for minute in 0..40 {
+            answer(&home, NOW - 2400 + minute * 30, 502, "upstream unavailable");
+            answer(&home, NOW - 2395 + minute * 30, 403, REFUSED);
+        }
+        let seen = read(dir.path());
+        assert_eq!(seen.last_check, Some(NOW - 3000));
+        assert_eq!(seen.state, State::Ok);
+        // The search is bounded by bytes: a success further back than that is not found.
+        let padding = "x".repeat(8192);
+        for number in 0..=ANSWERS_BYTES / 8192 {
+            answer(&home, NOW - 2000 + number as i64 % 1000, 502, &padding);
+        }
+        assert_eq!(read(dir.path()).last_check, None);
+    }
+
+    #[test]
+    fn only_the_records_of_the_current_enrolment_count() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = working_home(dir.path(), None);
+        wake_at(&home, NOW - 30);
+        let enrolment = home.enrolment().unwrap();
+        let gateway = crate::sent_data::origin_of(&enrolment.gateway);
+        let device = Some(enrolment.device.to_string());
+        let other_gateway = Some("https://other-gateway.example.org".to_owned());
+        let other_device = Some("fictional-earlier-pseudonym".to_owned());
+        let old_log = |secs: i64, status: u16, response: &str| {
+            for (destination, device) in [
+                (other_gateway.clone(), device.clone()),
+                (gateway.clone(), other_device.clone()),
+                (None, None),
+            ] {
+                answer_of(&home, secs, status, response, destination, device);
+            }
+        };
+        // Records of an earlier join do not block this one.
+        old_log(NOW - 900, 403, DENIED);
+        assert_eq!(state_in(dir.path()), State::Ok);
+        assert_eq!(read(dir.path()).last_check, None, "no send of its own yet");
+        // They do not count as its sends either: its first period ran out.
+        set_time(&home.file(schedule::APPLIED), NOW - 55 * 60 - 1);
+        old_log(NOW - 600, 200, ACCEPTED);
+        let seen = read(dir.path());
+        assert_eq!(seen.last_check, None);
+        assert_eq!(seen.state, State::NotResponding);
+        // Its own records do.
+        answer(&home, NOW - 300, 200, ACCEPTED);
+        let seen = read(dir.path());
+        assert_eq!(seen.last_check, Some(NOW - 300));
+        assert_eq!(seen.state, State::Ok);
+        answer(&home, NOW - 200, 403, DENIED);
+        assert_eq!(state_in(dir.path()), State::Blocked);
+    }
+
+    #[test]
+    fn an_acceptance_whose_log_did_not_verify_is_no_send_and_clears_no_denial() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = working_home(dir.path(), None);
+        wake_at(&home, NOW - 30);
+        set_time(&home.file(schedule::APPLIED), NOW - 55 * 60 - 1);
+        let enrolment = home.enrolment().unwrap();
+        let unverified = |secs: i64| {
+            let mut record = locallog::make_record(
+                b"{}",
+                ACCEPTED.as_bytes(),
+                Some(200),
+                crate::sent_data::origin_of(&enrolment.gateway),
+                Some(enrolment.device.to_string()),
+            );
+            record.unverified = true;
+            record.time = open_pact_core::timestamp::rfc3339_secs(
+                time::OffsetDateTime::from_unix_timestamp(secs).unwrap(),
+            );
+            locallog::append_record(&home.file("claims.jsonl"), &record).unwrap();
+        };
+        unverified(NOW - 300);
+        let seen = read(dir.path());
+        assert_eq!(seen.last_check, None);
+        assert_eq!(seen.state, State::NotResponding);
+        answer(&home, NOW - 200, 403, DENIED);
+        unverified(NOW - 100);
+        assert_eq!(state_in(dir.path()), State::Blocked);
+    }
+
+    #[test]
+    fn a_schedule_for_the_vpn_only_is_green_off_the_vpn_without_any_send() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = working_home(dir.path(), Some(VPN_ONLY));
+        // Installed three days ago, never sent: the device was never on the VPN.
+        set_time(&home.file(schedule::APPLIED), NOW - 3 * 86_400);
+        wake_at(&home, NOW - 30);
+        let seen = read(dir.path());
+        assert_eq!(seen.state, State::Ok);
+        assert_eq!(seen.last_check, None);
+        assert_eq!(seen.next_check, Some(NOW - 30 + WAKE_EVERY_SECS));
+        wake_at(&home, NOW - 20 * 60);
+        assert_eq!(state_in(dir.path()), State::NotResponding);
+    }
+
+    #[test]
     fn a_denial_that_the_gateway_answered_blocks_and_the_next_acceptance_clears_it() {
         let dir = tempfile::tempdir().unwrap();
         let home = working_home(dir.path(), None);
         wake_at(&home, NOW - 30);
-        answer(&home, NOW - 900, 200, "{}");
+        answer(&home, NOW - 900, 200, ACCEPTED);
         assert_eq!(state_in(dir.path()), State::Ok);
         // The last answer, the job's or a manual check's, denied the claim.
         answer(&home, NOW - 600, 403, DENIED);
         assert_eq!(state_in(dir.path()), State::Blocked);
-        // An answer that is no verdict (a refused nonce, a lost answer) is no denial.
+        // An answer that is no verdict (a refused nonce, a 5xx) does not clear it.
         answer(&home, NOW - 300, 403, REFUSED);
-        assert_ne!(state_in(dir.path()), State::Blocked);
-        answer(&home, NOW - 200, 403, DENIED);
         assert_eq!(state_in(dir.path()), State::Blocked);
-        answer(&home, NOW - 100, 200, "{}");
+        answer(&home, NOW - 200, 502, "upstream unavailable");
+        assert_eq!(state_in(dir.path()), State::Blocked);
+        answer(&home, NOW - 100, 200, ACCEPTED);
+        assert_eq!(state_in(dir.path()), State::Ok);
+        // Without a verdict before them, they block nothing.
+        answer(&home, NOW - 50, 403, REFUSED);
         assert_eq!(state_in(dir.path()), State::Ok);
     }
 
@@ -679,7 +920,7 @@ mod tests {
         let key = crate::DeviceKey::load_or_create(dir.path(), true).unwrap();
         let hash = home.signed_manifest().unwrap().hash().clone();
         wake_at(&home, NOW - 30);
-        answer(&home, NOW - 600, 200, "{}");
+        answer(&home, NOW - 600, 200, ACCEPTED);
         let revoked = Some(open_pact_core::DeviceStatus::Revoked);
         write_enrolment(&home, &key, hash.clone(), revoked);
         assert_eq!(state_in(dir.path()), State::Blocked);
@@ -757,6 +998,16 @@ mod tests {
         let home = working_home(dir.path(), Some(""));
         wake_at(&home, NOW - 30);
         assert_eq!(state_in(dir.path()), State::NotSetUp);
+        // The owner turned the checks off under rules with no schedule: that is their choice.
+        std::fs::write(
+            home.file("device.json"),
+            br#"{"auto_send":false,"owner_chose_off":true,"setup_answered":true}"#,
+        )
+        .unwrap();
+        assert_eq!(state_in(dir.path()), State::TurnedOff);
+        // A manifest that does not read is no ground for that.
+        std::fs::remove_file(home.file("manifest.toml")).unwrap();
+        assert_eq!(state_in(dir.path()), State::NotSetUp);
     }
 
     #[test]
@@ -784,7 +1035,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let home = working_home(dir.path(), None);
         wake_at(&home, NOW - 30);
-        answer(&home, NOW - 600, 200, "{}");
+        answer(&home, NOW - 600, 200, ACCEPTED);
         let snapshot = || {
             let mut files: Vec<_> = std::fs::read_dir(dir.path())
                 .unwrap()
