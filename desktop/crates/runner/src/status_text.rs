@@ -2470,7 +2470,7 @@ mod tests {
         // The line that replaces a script reads as the button in both languages.
         assert_eq!(
             library_text(&EN, PRESS_SET_UP),
-            "Press Set up (needs administrator)."
+            "Press Install (needs administrator)."
         );
         assert_eq!(
             library_text(&CS, PRESS_SET_UP),
@@ -2812,7 +2812,7 @@ mod tests {
         );
         assert_eq!(
             english.title,
-            "Automatic checks are on, but they are not set up on this computer."
+            "Automatic checks are on, but the background task is not installed on this computer."
         );
         assert_eq!(
             english.fix.as_deref(),
@@ -2820,7 +2820,7 @@ mod tests {
         );
         assert_eq!(
             english.note.as_deref(),
-            Some("Before the next automatic check.")
+            Some("Do this before the next automatic check.")
         );
     }
 
@@ -3199,7 +3199,7 @@ mod tests {
         let view = issue_view_en(&job, None, now, prague());
         assert_eq!(
             view.title,
-            "Automatic checks are on, but they are not set up on this computer."
+            "Automatic checks are on, but the background task is not installed on this computer."
         );
         assert_eq!(view.action, Some(IssueAction::InstallJob));
         assert_eq!(

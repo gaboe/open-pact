@@ -391,7 +391,7 @@ pub const WORDS: Words = Words {
         none_saved_yet: "None yet",
         approval: "IT approval",
         scheduled_job: "Background task",
-        install_job_administrator: "Set up (needs administrator)",
+        install_job_administrator: "Install (needs administrator)",
         what_is_checked: "Company rules",
         signed_by_you: "You agreed to version",
         every_check: "All results",
@@ -668,10 +668,10 @@ pub const WORDS: Words = Words {
         read_now_note: "read now",
         fixes_wait: "Fixes wait for the company check",
         pending_title: "Accept the company's new rules",
-        pending_body: "The company requires them.",
+        pending_body: "The company requires you to accept them.",
         pending_body_dated: |date: &str| {
             format!(
-                "The company requires them by {date}. After that, access to the company network ends."
+                "The company requires you to accept them by {date}. After that, access to the company network ends."
             )
         },
         nearest_deadline: |date: &str| format!("Nearest deadline {date}."),
@@ -683,7 +683,7 @@ pub const WORDS: Words = Words {
         at_least: |sentence: &str, limit: &str| format!("{sentence}, at least {limit} needed"),
         at_most: |sentence: &str, limit: &str| format!("{sentence}, at most {limit} allowed"),
         five_minutes_or_less: "5 minutes or less",
-        install_job: "Set up",
+        install_job: "Install",
         turn_off_job: "Remove task",
         retry: "Retry",
         review_changes: "Review new rules",
@@ -743,11 +743,11 @@ pub const WORDS: Words = Words {
         waiting_for_it: "Waiting for IT",
         removed_by_it: "Removed by IT",
         not_enrolled: "Not registered",
-        job_not_installed: "Not set up",
-        job_installed_not_checked: "Set up (not checked yet)",
+        job_not_installed: "Not installed",
+        job_installed_not_checked: "Installed (not checked yet)",
         job_unknown: "Unknown",
-        job_needs_update: "Needs repair",
-        job_needs_installation: "Not set up",
+        job_needs_update: "To fix",
+        job_needs_installation: "Not installed",
         job_installed: "Working",
         job_leftover: "Left over (remove it)",
         same_list: "Same as your company's current rules",
@@ -875,7 +875,7 @@ pub const WORDS: Words = Words {
         joining_title: "Joining your company",
         closing_safe: "You can close this window. Open the app again later to see if IT approved this computer.",
         device_code: |code: &str| format!("Computer code {code}. Send it to IT."),
-        system_wait: "Automatic checks wait for IT. IT must install the computer-wide copy or remove the old task. Then press Set up.",
+        system_wait: "Automatic checks wait for IT. IT must install the computer-wide copy or remove the old task. Then press Install.",
         loading_title: "Opening open-pact",
         open_step: |step: OpenStep| match step {
             OpenStep::Tool => "Checking the helper program",
@@ -1220,7 +1220,7 @@ const LIBRARY: &[(&str, &str)] = &[
     ),
     (
         "Automatic sending is on, but its job needs installation or update.",
-        "Automatic checks are on, but they are not set up on this computer.",
+        "Automatic checks are on, but the background task is not installed on this computer.",
     ),
     (
         "A job or saved state remains while automatic sending is off.",
@@ -1291,7 +1291,7 @@ const LIBRARY: &[(&str, &str)] = &[
     ),
     (
         "From an elevated prompt, install the job for the signed schedule.",
-        "Press Set up (needs administrator).",
+        "Press Install (needs administrator).",
     ),
     (
         "Install the job for the signed schedule.",
@@ -1372,7 +1372,7 @@ const LIBRARY: &[(&str, &str)] = &[
     ),
     (
         "Before the next automatic claim can run.",
-        "Before the next automatic check.",
+        "Do this before the next automatic check.",
     ),
     (
         "Exact deadline unknown; the gateway warning gives no time.",
@@ -1453,7 +1453,7 @@ const LIBRARY: &[(&str, &str)] = &[
     ),
     (
         "The scheduled job is out of date. Run `{} schedule on`.",
-        "The background task is out of date. Press Set up.",
+        "The background task is out of date. Press Install.",
     ),
     (
         "Turn off automatic sending: remove the {}.",
@@ -1565,7 +1565,7 @@ const LIBRARY: &[(&str, &str)] = &[
     ),
     (
         "Run the client as a SYSTEM scheduled task or an administrator. Check that the Windows security provider and event logs are available.",
-        "This check needs the computer-wide task. Press Set up (needs administrator) in the Background task row: Windows asks for an administrator once. If there is no such button, ask IT.",
+        "This check needs the computer-wide task. Press Install (needs administrator) in the Background task row: Windows asks for an administrator once. If there is no such button, ask IT.",
     ),
     (
         "Run the client as a SYSTEM scheduled task or an administrator, by installing it for the whole computer. Check that the Windows security provider and event logs are available.",

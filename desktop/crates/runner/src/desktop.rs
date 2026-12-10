@@ -1762,6 +1762,10 @@ fn style_components(theme: &mut Theme, p: &Palette) {
     theme.primary_active = color(p.blue_hover);
     theme.button_primary = color(p.blue);
     theme.primary_foreground = color(p.on_fill);
+    // A link is the accent ink, which reads at AA on the page in both themes.
+    theme.link = color(p.blue_ink);
+    theme.link_hover = color(p.blue_ink);
+    theme.link_active = color(p.blue_ink);
     theme.radius = px(8.);
     theme.border = color(p.field_border);
     // The text and the outline of a danger button: the failure text, which reads at AA on its wash.

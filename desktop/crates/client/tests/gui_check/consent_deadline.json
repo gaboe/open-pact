@@ -8,7 +8,7 @@
       "wait_for": "id:hero-detail"
     },
     {
-      "wait_for": "text:Firma je vyžaduje do 23. 11. 2026. Potom skončí přístup k firemní síti."
+      "wait_for": "text:Firma vyžaduje souhlas do 23. 11. 2026. Potom skončí přístup k firemní síti."
     },
     {
       "wait_for": "id:consent-review"

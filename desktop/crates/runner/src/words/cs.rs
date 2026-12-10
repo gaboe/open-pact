@@ -734,9 +734,9 @@ pub const WORDS: Words = Words {
         read_now_note: "přečteno teď",
         fixes_wait: "Opravy čekají na kontrolu firmy",
         pending_title: "Odsouhlaste nová pravidla firmy",
-        pending_body: "Firma je vyžaduje.",
+        pending_body: "Firma vyžaduje souhlas.",
         pending_body_dated: |date: &str| {
-            format!("Firma je vyžaduje do {date}. Potom skončí přístup k firemní síti.")
+            format!("Firma vyžaduje souhlas do {date}. Potom skončí přístup k firemní síti.")
         },
         nearest_deadline: |date: &str| format!("Nejbližší termín {date}."),
         resolve_many: |count: i64| {

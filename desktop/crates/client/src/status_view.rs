@@ -264,12 +264,6 @@ fn centre_of(tone: Tone, to_fix: usize) -> Centre {
     }
 }
 
-/// Whether every item the ring counts is a failed rule: no VPN probe, job, gateway answer or
-/// unmapped rejection.
-fn only_rules_counted(shown: &[IssueView], unmapped: usize) -> bool {
-    unmapped == 0 && shown.iter().all(|item| item.control.is_some())
-}
-
 /// The segments of the ring and how many of them are to fix. A segment is the result of a rule: an
 /// item that names a control. A stale background job, an unreachable gateway, a failed VPN probe, an
 /// update notice and the approval state are the state of the app or the network, so the ring does
@@ -446,15 +440,10 @@ impl AppView {
                 nearest_shown = true;
             }
         }
-        // The ring shows the number of the heading. Its word is the rules' word only when every
-        // counted item is a failed rule. A refusal can add a failing segment with no item, so the
-        // count is never below the segments.
+        // The ring shows the number of the heading, with the heading's noun. A refusal can add a
+        // failing segment with no item, so the count is never below the segments.
         let centre_count = runner::status_text::item_count(status, fixed).max(to_fix);
-        let centre_word = if !pending && only_rules_counted(&shown, unmapped) {
-            w.issue.ring_rules
-        } else {
-            w.issue.ring_things
-        };
+        let centre_word = w.issue.ring_things;
         let bad = refused || head.tone == Tone::Bad;
         let fix_color = if bad { pal().bad } else { pal().warn };
         let centre_kind = if pending_alone {
@@ -752,8 +741,9 @@ impl AppView {
                                     false,
                                     cx,
                                 )
-                                .ghost()
+                                .link()
                                 .small()
+                                .px_0()
                                 .probe("sent-data")
                                 .role("button")
                                 .text(w.sent.link),
@@ -1617,7 +1607,7 @@ mod tests {
         }
         let cs = headline_fixed(&report, Lang::Cs.words(), 0);
         assert!(
-            cs.detail.starts_with("Firma je vyžaduje do "),
+            cs.detail.starts_with("Firma vyžaduje souhlas do "),
             "{}",
             cs.detail
         );
@@ -1923,15 +1913,6 @@ mod tests {
     }
 
     #[test]
-    fn the_ring_says_rules_only_when_every_counted_item_is_a_rule() {
-        let rules = [rule("firewall"), rule("disk_encryption")];
-        assert!(super::only_rules_counted(&rules, 0));
-        let mixed = [rule("firewall"), view("The signed VPN probe failed.")];
-        assert!(!super::only_rules_counted(&mixed, 0));
-        assert!(!super::only_rules_counted(&rules, 1));
-    }
-
-    #[test]
     fn a_denied_consent_alone_keeps_the_consent_as_the_main_button() {
         let report = runner::samples::report_pending_denied();
         assert!(runner::status_text::consent_alone(&report, 0));
@@ -1939,14 +1920,12 @@ mod tests {
 
     #[test]
     fn the_ring_caption_follows_the_count() {
-        let en = Lang::En.words().issue.ring_rules;
-        let cs = Lang::Cs.words().issue.ring_rules;
-        assert_eq!((en(1), en(2)), ("rule", "rules"));
+        let en = Lang::En.words().issue.ring_things;
+        let cs = Lang::Cs.words().issue.ring_things;
+        assert_eq!((en(1), en(2)), ("thing", "things"));
         assert_eq!(
             [1, 2, 4, 5, 12, 22].map(cs),
-            [
-                "pravidlo", "pravidla", "pravidla", "pravidel", "pravidel", "pravidla"
-            ]
+            ["věc", "věci", "věci", "věcí", "věcí", "věci"]
         );
     }
 

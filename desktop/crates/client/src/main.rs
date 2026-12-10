@@ -4343,6 +4343,8 @@ impl Render for AppView {
             .justify_center()
             .px_7()
             .pt_4()
+            .pb_2()
+            .bg(rgb(page_color))
             .child(
                 div()
                     .w_full()

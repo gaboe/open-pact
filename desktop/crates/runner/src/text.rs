@@ -503,7 +503,7 @@ mod tests {
         assert_eq!(job_text(&EN, "OS job not checked"), "Not checked yet");
         assert_eq!(
             job_text(&EN, "installation recorded; OS job not checked"),
-            "Set up (not checked yet)"
+            "Installed (not checked yet)"
         );
         assert_eq!(agreement_text(&EN, "unknown; gateway not checked"), None);
         assert_eq!(
@@ -522,8 +522,8 @@ mod tests {
 
     #[test]
     fn job_states_read_as_needs_update_or_installation() {
-        assert_eq!(job_text(&EN, "out of date; OS checked now"), "Needs repair");
-        assert_eq!(job_text(&EN, "missing; OS checked now"), "Not set up");
+        assert_eq!(job_text(&EN, "out of date; OS checked now"), "To fix");
+        assert_eq!(job_text(&EN, "missing; OS checked now"), "Not installed");
         assert_eq!(
             job_text(&EN, "installed and current; OS checked now"),
             "Working"
