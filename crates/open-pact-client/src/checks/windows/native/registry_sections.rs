@@ -1,12 +1,10 @@
 //! The sections that read the registry: secure boot, the screen lock, auto logon, the Windows
 //! version and PowerShell logging.
 
-use std::path::Path;
-
 use super::super::logic::screensaver::{self, Probe};
 use super::error::ReadError;
 use super::registry::{self, Read, Root};
-use super::{Ctx, Output, user_hives};
+use super::{Ctx, Output, user_file, user_hives};
 
 pub(super) const CURRENT_VERSION: &str = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion";
 const DESKTOP: &str = r"Control Panel\Desktop";
@@ -54,13 +52,13 @@ pub(super) fn desktop(ctx: &Ctx) -> Output {
 fn screen_savers(ctx: &Ctx) -> Result<String, ReadError> {
     let mut records = Vec::new();
     for root in user_hives::roots(ctx.system)? {
-        records.push(screen_saver(&root, &ctx.windir)?);
+        records.push(screen_saver(&root, &ctx.windir, ctx.system)?);
     }
     Ok(records.join(";"))
 }
 
 /// `UserScreenSaver` of windows.ps1 for the user of `root`.
-fn screen_saver(root: &Root, windir: &str) -> Result<String, ReadError> {
+fn screen_saver(root: &Root, windir: &str, system: bool) -> Result<String, ReadError> {
     let setting = |name: &str| {
         screensaver::effective(registry::policy_value(root, DESKTOP_POLICY, name), || {
             registry::reg_value(root, DESKTOP, name)
@@ -72,18 +70,19 @@ fn screen_saver(root: &Root, windir: &str) -> Result<String, ReadError> {
         &setting("ScreenSaveTimeOut"),
         &setting("SCRNSAVE.EXE"),
         windir,
-        probe_file,
+        |path| probe_file(path, system),
     )
     .map_err(ReadError::Invalid)
 }
 
-/// `Test-Path -PathType Leaf`.
-fn probe_file(path: &str) -> Probe {
-    match std::fs::metadata(Path::new(path)) {
-        Ok(meta) if meta.is_file() => Probe::File,
-        Ok(_) => Probe::NotFile,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Probe::NotFile,
-        Err(_) => Probe::Unreadable,
+/// `Test-Path -PathType Leaf`. The user chooses the path, so the probe goes through
+/// `user_file::probe`. Like `Test-Path`, it answers "not a file" for a path that it cannot reach
+/// (not found, access denied, an offline share) and for one that a SYSTEM run refuses to touch (a
+/// share, a pipe or a device), and never fails.
+fn probe_file(path: &str, system: bool) -> Probe {
+    match user_file::probe(path, system) {
+        Ok(info) if !info.directory => Probe::File,
+        Ok(_) | Err(_) => Probe::NotFile,
     }
 }
 
@@ -135,4 +134,42 @@ pub(super) fn powershell_logging(ctx: &Ctx) -> Output {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_path_that_cannot_be_reached_is_not_a_file_as_test_path_answers() {
+        let dir = tempfile::tempdir().expect("temporary folder");
+        let file = dir.path().join("fictional.scr");
+        std::fs::write(&file, b"MZ").expect("file");
+        let file = file.to_str().expect("text");
+        assert!(matches!(probe_file(file, true), Probe::File));
+        assert!(matches!(probe_file(file, false), Probe::File));
+        // A folder, a missing name, and a drive that does not exist.
+        let folder = dir.path().to_str().expect("text");
+        assert!(matches!(probe_file(folder, true), Probe::NotFile));
+        let missing = format!("{folder}\\missing.scr");
+        assert!(matches!(probe_file(&missing, true), Probe::NotFile));
+        assert!(matches!(
+            probe_file(r"Q:\fictional\missing.scr", true),
+            Probe::NotFile
+        ));
+        // A SYSTEM run refuses a share, a device and a pipe, and the answer is the one for a
+        // path that cannot be reached, not an unknown value.
+        for refused in [
+            r"\\fictional-host\share\a.scr",
+            r"\\.\pipe\fictional.scr",
+            r"\\?\C:\Windows\System32\scrnsave.scr",
+            r"//./pipe/fictional.scr",
+            r"\??\C:\Windows\System32\scrnsave.scr",
+        ] {
+            assert!(
+                matches!(probe_file(refused, true), Probe::NotFile),
+                "{refused}"
+            );
+        }
+    }
 }

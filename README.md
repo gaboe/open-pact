@@ -407,7 +407,7 @@ TEST_DATABASE_URL=postgres://postgres:test@localhost:55432/postgres cargo test -
 
 ## Bounded integer controls
 
-`os_patch_age_days` replaces the bucket-based patch-age control. This is a breaking manifest and claim change. Owners sign the new manifest again. Clients report whole days as a JSON integer, or `"unknown"` when they cannot establish an age within 0 to 3650 days. Windows reads the latest successfully installed OS `Package_for_RollupFix` servicing package with `Get-WindowsPackage -Online`. This requires administrator or SYSTEM access. Unrelated updates and pending packages do not count. Missing evidence and future timestamps return `"unknown"`.
+`os_patch_age_days` replaces the bucket-based patch-age control. This is a breaking manifest and claim change. Owners sign the new manifest again. Clients report whole days as a JSON integer, or `"unknown"` when they cannot establish an age within 0 to 3650 days. Windows reads the latest successfully installed OS `Package_for_RollupFix` servicing package through the DISM API (`DismGetPackages`, online image). This requires administrator or SYSTEM access. Unrelated updates and pending packages do not count. Missing evidence and future timestamps return `"unknown"`.
 
 ```toml
 [[control]]
@@ -426,7 +426,7 @@ The screen-lock output `"none"` means no screen lock. It replaces `"off"` in thi
 
 ## Additional security checks
 
-All checks are read-only. macOS and Linux checks run as the device owner. Windows checks support a SYSTEM scheduled task or an elevated administrator. Each external command has a three-second timeout, except the Windows batch of native reads, which has a 60-second timeout. Command output uses the C locale. Unsupported sources return `unknown`.
+All checks are read-only. macOS and Linux checks run as the device owner. Windows checks support a SYSTEM scheduled task or an elevated administrator. Each external command has a three-second timeout. The Windows checks start no command: they run as one batch of native reads, which has a 60-second timeout. Command output uses the C locale. Unsupported sources return `unknown`.
 
 | Control | macOS | Linux |
 | --- | --- | --- |
@@ -452,7 +452,7 @@ Windows collects the controls in one cached batch of native reads. A missing sou
 | --- | --- | --- |
 | `os_auto_updates` | Windows Update automatic updates enabled and no unexpired pause | Update settings and registry read access |
 | `antimalware_realtime` | Defender `RealTimeProtectionEnabled` in Normal mode | Defender status read access |
-| `antimalware_active_threats` | Count of `Get-MpThreat` results with `IsActive` | Defender threat read access |
+| `antimalware_active_threats` | Count of Defender threats (WMI class `MSFT_MpThreat`) with `IsActive` | Defender threat read access |
 | `work_account` | Administrators SID in token groups, including UAC deny-only groups. SYSTEM uses the active console user token | Own token, or SYSTEM for the console token |
 | `uptime_days` | Whole days since `Win32_OperatingSystem.LastBootUpTime` | CIM read access |
 | `password_min_length` | Minimum password length of the local account policy (`NetUserModalsGet`); 0 means `none` | Device user |

@@ -1,7 +1,7 @@
 //! The Windows Update reads of windows.ps1: `os_auto_updates`, which weighs the update policy, and
 //! `patch_date`, which picks the newest cumulative update that the running build has.
 
-use super::cim::days_from_civil;
+use super::cim::unix_seconds;
 
 const AU_POLICY: &str = r"SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU";
 const UX_SETTINGS: &str = r"SOFTWARE\Microsoft\WindowsUpdate\UX\Settings";
@@ -132,27 +132,6 @@ fn digits(text: &str, length: usize) -> Option<(i64, &str)> {
     Some((head.parse().ok()?, &text[length..]))
 }
 
-fn civil(year: i64, month: i64, day: i64, hour: i64, minute: i64, second: i64) -> Option<i64> {
-    let valid = (1..=12).contains(&month)
-        && (1..=31).contains(&day)
-        && hour < 24
-        && minute < 60
-        && second < 60;
-    if !valid || !(1..=9999).contains(&year) {
-        return None;
-    }
-    let last_day = match month {
-        2 if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) => 29,
-        2 => 28,
-        4 | 6 | 9 | 11 => 30,
-        _ => 31,
-    };
-    if day > last_day {
-        return None;
-    }
-    Some(days_from_civil(year, month, day) * 86_400 + hour * 3_600 + minute * 60 + second)
-}
-
 fn parse_iso(text: &str) -> Option<(i64, Zone)> {
     let (year, rest) = digits(text, 4)?;
     let rest = rest.strip_prefix('-')?;
@@ -160,7 +139,7 @@ fn parse_iso(text: &str) -> Option<(i64, Zone)> {
     let rest = rest.strip_prefix('-')?;
     let (day, rest) = digits(rest, 2)?;
     if rest.is_empty() {
-        return Some((civil(year, month, day, 0, 0, 0)?, Zone::Local));
+        return Some((unix_seconds(year, month, day, 0, 0, 0)?, Zone::Local));
     }
     let rest = rest.strip_prefix(['T', ' '])?;
     let (hour, rest) = digits(rest, 2)?;
@@ -202,7 +181,7 @@ fn parse_iso(text: &str) -> Option<(i64, Zone)> {
             Zone::Offset(sign * (hours * 60 + minutes))
         }
     };
-    Some((civil(year, month, day, hour, minute, second)?, zone))
+    Some((unix_seconds(year, month, day, hour, minute, second)?, zone))
 }
 
 fn parse_us(text: &str) -> Option<(i64, Zone)> {
@@ -243,7 +222,10 @@ fn parse_us(text: &str) -> Option<(i64, Zone)> {
             Some(_) => return None,
         }
     }
-    Some((civil(year, month, day, hour, minute, second)?, Zone::Local))
+    Some((
+        unix_seconds(year, month, day, hour, minute, second)?,
+        Zone::Local,
+    ))
 }
 
 /// `DismPackageFeatureState`.

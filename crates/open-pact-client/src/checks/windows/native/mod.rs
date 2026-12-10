@@ -73,6 +73,11 @@ impl Output {
     }
 }
 
+/// UTF-16 text with the terminating NUL that a Win32 function reads.
+fn wide(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
 type Section = (&'static str, fn(&Ctx) -> Output);
 
 /// The sections in run order.

@@ -1,6 +1,8 @@
 //! CIM date and time text, such as `20261210063022.123456+060`, and what windows.ps1 made of it:
 //! `Age` and `EventEpoch`.
 
+use time::{Date, Month, PrimitiveDateTime, Time};
+
 /// A CIM date and time.
 #[derive(Debug, PartialEq)]
 pub(crate) struct CimTime {
@@ -27,13 +29,7 @@ pub(crate) fn parse(text: &str) -> Option<CimTime> {
     let (year, month, day) = (number(0, 4)?, number(4, 6)?, number(6, 8)?);
     let (hour, minute, second) = (number(8, 10)?, number(10, 12)?, number(12, 14)?);
     let offset = number(22, 25)?;
-    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
-        return None;
-    }
-    if hour > 23 || minute > 59 || second > 59 {
-        return None;
-    }
-    let local = days_from_civil(year, month, day) * 86_400 + hour * 3_600 + minute * 60 + second;
+    let local = unix_seconds(year, month, day, hour, minute, second)?;
     let offset = if bytes[21] == b'-' { -offset } else { offset };
     Some(CimTime {
         year: i32::try_from(year).ok()?,
@@ -41,15 +37,36 @@ pub(crate) fn parse(text: &str) -> Option<CimTime> {
     })
 }
 
-/// Days from 1970-01-01 to a date of the proleptic Gregorian calendar.
-pub(crate) fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
-    let year = if month <= 2 { year - 1 } else { year };
-    let era = year.div_euclid(400);
-    let year_of_era = year - era * 400;
-    let month_index = (month + 9) % 12;
-    let day_of_year = (153 * month_index + 2) / 5 + day - 1;
-    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
-    era * 146_097 + day_of_era - 719_468
+/// The Unix seconds of a date and a time of day read as UTC, or `None` for one that does not exist,
+/// such as 2026-02-30, a minute 60 or a year outside 1 to 9999.
+pub(crate) fn unix_seconds(
+    year: i64,
+    month: i64,
+    day: i64,
+    hour: i64,
+    minute: i64,
+    second: i64,
+) -> Option<i64> {
+    if !(1..=9999).contains(&year) {
+        return None;
+    }
+    let date = Date::from_calendar_date(
+        i32::try_from(year).ok()?,
+        Month::try_from(u8::try_from(month).ok()?).ok()?,
+        u8::try_from(day).ok()?,
+    )
+    .ok()?;
+    let time = Time::from_hms(
+        u8::try_from(hour).ok()?,
+        u8::try_from(minute).ok()?,
+        u8::try_from(second).ok()?,
+    )
+    .ok()?;
+    Some(
+        PrimitiveDateTime::new(date, time)
+            .assume_utc()
+            .unix_timestamp(),
+    )
 }
 
 /// `Age $date 'days'`: the whole days from the date to `now` (Unix seconds), or `unknown` when

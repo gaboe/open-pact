@@ -12,6 +12,7 @@ use windows_sys::Win32::System::Registry::{
 };
 
 use super::super::logic::regtext::{self, RegData};
+use super::wide;
 
 /// The registry tree that a path starts in.
 #[derive(Clone)]
@@ -47,10 +48,6 @@ impl Drop for Key {
         // SAFETY: the handle came from a successful RegOpenKeyExW and is closed once, here.
         unsafe { RegCloseKey(self.0) };
     }
-}
-
-fn wide(text: &str) -> Vec<u16> {
-    text.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
 /// Opens `sub` below `root` for reading. The error is the Win32 code.

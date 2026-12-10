@@ -1,12 +1,11 @@
 //! The screen saver record of one user: `ScreenSaveActive|ScreenSaverIsSecure|ScreenSaveTimeOut|valid`,
 //! as `UserScreenSaver` of windows.ps1 built it.
 
-/// What `Test-Path -PathType Leaf` found at a path.
+/// What `Test-Path -PathType Leaf` found at a path. It answers `false` for a path that it cannot
+/// reach, so a path that cannot be read is `NotFile` too.
 pub(crate) enum Probe {
     File,
     NotFile,
-    /// The test itself failed: the script's `catch` left the answer at `unknown`.
-    Unreadable,
 }
 
 /// The value of a screen saver setting: the policy key wins over the user's own key.
@@ -40,7 +39,6 @@ pub(crate) fn record(
             valid = match probe(&path) {
                 Probe::File => "valid",
                 Probe::NotFile => "missing",
-                Probe::Unreadable => "unknown",
             };
         }
     }
@@ -147,11 +145,6 @@ mod tests {
         assert_eq!(run("!", never).as_deref(), Ok("1|1|300|unknown"));
         assert_eq!(run("C:\\x\\a.exe", never).as_deref(), Ok("1|1|300|unknown"));
         assert_eq!(run("%x%\\a.scr", never).as_deref(), Ok("1|1|300|unknown"));
-        let broken = |_: &str| Probe::Unreadable;
-        assert_eq!(
-            run("C:\\x\\a.scr", broken).as_deref(),
-            Ok("1|1|300|unknown")
-        );
     }
 
     #[test]

@@ -12,6 +12,7 @@ use windows_sys::Win32::System::LibraryLoader::{
 use super::super::logic::updates::{Package, Stamp};
 use super::error::ReadError;
 use super::localtime;
+use super::wide;
 
 /// `DISM_ONLINE_IMAGE`.
 const ONLINE_IMAGE: &str = "DISM_{53BFAE52-B167-4E2F-A258-0A37B57FF845}";
@@ -46,10 +47,7 @@ impl Drop for Library {
 
 impl Library {
     fn open() -> Result<Self, ReadError> {
-        let name: Vec<u16> = "dismapi.dll"
-            .encode_utf16()
-            .chain(std::iter::once(0))
-            .collect();
+        let name = wide("dismapi.dll");
         // SAFETY: the name is NUL-terminated and lives through the call; the flag limits the search
         // to System32.
         let module =
@@ -140,10 +138,7 @@ pub(super) fn packages() -> Result<Vec<Package>, ReadError> {
         id: None,
         _library: &library,
     };
-    let image: Vec<u16> = ONLINE_IMAGE
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
+    let image = wide(ONLINE_IMAGE);
     let mut id = 0u32;
     // SAFETY: the image name is NUL-terminated; the other paths are null, and `id` is a valid output.
     check("DismOpenSession", unsafe {

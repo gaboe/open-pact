@@ -463,7 +463,10 @@ fn firefox_entries(
     if probe.exists(&ini) {
         for line in lines(&probe.read_text(&ini)?) {
             let line = line.trim();
-            if line.len() >= 5 && line[..5].eq_ignore_ascii_case("Path=") {
+            if line
+                .get(..5)
+                .is_some_and(|head| head.eq_ignore_ascii_case("Path="))
+            {
                 let relative = line[5..].replace('\\', "/");
                 if !relative.starts_with("Profiles/")
                     || relative.split('/').any(|part| part == "..")
@@ -1077,6 +1080,23 @@ mod tests {
         let found = browsers(&fine, &user()).expect("read");
         assert_eq!(found[0]["prefs"], json!(""));
         assert!(found[0].get("unreadable").is_none());
+    }
+
+    #[test]
+    fn a_multibyte_character_in_the_profile_list_does_not_panic() {
+        // Byte 5 of each line is inside a multibyte character, as in `Pathé` and `Namé`.
+        for ini in [
+            "Pathé=x",
+            "Namé=x\nPath=Profiles/fictional.default",
+            "ééé",
+            "Path",
+            "Péth=é",
+        ] {
+            let mut fake = firefox_machine();
+            fake.file(&format!(r"{}\profiles.ini", firefox_root()), ini);
+            let found = browsers(&fake, &user()).expect("read");
+            assert!(found[0].get("unreadable").is_none(), "{ini}");
+        }
     }
 
     #[test]

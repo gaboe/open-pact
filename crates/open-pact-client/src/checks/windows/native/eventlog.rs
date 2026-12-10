@@ -19,7 +19,7 @@ use super::super::logic::{cim, eventlog};
 use super::error::ReadError;
 use super::registry::{self, Root};
 use super::registry_sections::CURRENT_VERSION;
-use super::{Ctx, Output};
+use super::{Ctx, Output, wide};
 
 const SECURITY_CLEARED: &str = "*[System[EventID=1102]]";
 const SYSTEM_CLEARED: &str = "*[System[EventID=104]]";
@@ -39,10 +39,6 @@ impl Drop for Handle {
         // SAFETY: the handle is open and closed once, here.
         unsafe { EvtClose(self.0) };
     }
-}
-
-fn wide(text: &str) -> Vec<u16> {
-    text.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
 /// A query on `log` for the events that `xpath` selects.

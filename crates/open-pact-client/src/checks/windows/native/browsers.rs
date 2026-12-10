@@ -83,16 +83,16 @@ impl Probe for Machine {
     }
 
     fn exists(&self, path: &str) -> bool {
-        std::fs::metadata(path).is_ok()
+        user_file::probe(path, self.system).is_ok()
     }
 
     fn is_directory(&self, path: &str) -> bool {
-        std::fs::metadata(path).is_ok_and(|meta| meta.is_dir())
+        user_file::probe(path, self.system).is_ok_and(|info| info.directory)
     }
 
     fn is_reparse_point(&self, path: &str) -> Result<bool, Failure> {
-        std::fs::symlink_metadata(path)
-            .map(|meta| meta.file_attributes() & ATTRIBUTE_REPARSE_POINT != 0)
+        user_file::probe(path, self.system)
+            .map(|info| info.reparse_point)
             .map_err(|_| Failure("Unreadable folder"))
     }
 
