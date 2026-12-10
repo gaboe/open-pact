@@ -2,6 +2,12 @@
 //! the element tree and the PNG for each `tree` and `png` step, and fails when a step fails. It does
 //! nothing unless OPEN_PACT_GUI_CHECK_SCRIPT and OPEN_PACT_GUI_CHECK_OUT are both set.
 //!
+//! OPEN_PACT_GUI_CHECK_THEME=light|dark and OPEN_PACT_GUI_CHECK_LANG=cs|en (both optional) set the
+//! theme and the language of the window. The default is light, and Czech, except that the fix
+//! sample is English unless the variable says otherwise.
+//!
+//! OPEN_PACT_GUI_CHECK_WIDTH=<px> (optional) replaces the width of the window that the script sets.
+//!
 //! OPEN_PACT_GUI_CHECK_SAMPLE=lock (optional) shows the screen lock card of a Mac whose screen saver
 //! time is the macOS default, instead of the pending rules. OPEN_PACT_GUI_CHECK_SAMPLE=fix shows
 //! the cards to fix with their fix buttons, in English. update_available shows an offered update
@@ -35,6 +41,17 @@ use rust_gui_testing_core::Script;
 use rust_gui_testing_core::run::Pictures;
 use rust_gui_testing_gpui::GpuiDriver;
 
+/// The value of an optional variable that has to be one of `allowed`. Any other value stops the
+/// check, so a typo never runs a picture in the wrong mode.
+fn choice(name: &str, allowed: &[&str]) -> Option<String> {
+    let value = std::env::var(name).ok()?;
+    assert!(
+        allowed.contains(&value.as_str()),
+        "{name} is {value:?}; it must be one of {allowed:?}"
+    );
+    Some(value)
+}
+
 /// The notes of the update sample: fictional text, so the check never reads the network.
 fn fictional_notes(_: &str) -> Result<String, String> {
     // Long enough that the dialog has to scroll them.
@@ -63,7 +80,11 @@ fn gui_check() {
     let text =
         std::fs::read_to_string(&script_path).expect("OPEN_PACT_GUI_CHECK_SCRIPT is readable");
     let script = Script::parse(&text).expect("the script parses");
-    let (width, height) = script.size.unwrap_or((520, 680));
+    let (script_width, height) = script.size.unwrap_or((520, 680));
+    let width = std::env::var("OPEN_PACT_GUI_CHECK_WIDTH").map_or(script_width, |text| {
+        text.parse()
+            .unwrap_or_else(|_| panic!("OPEN_PACT_GUI_CHECK_WIDTH is {text:?}; it must be pixels"))
+    });
     // Without OPEN_PACT_GUI_CHECK_SAMPLE the script name picks the sample of the update scripts.
     let stem = Path::new(&script_path)
         .file_stem()
@@ -89,6 +110,16 @@ fn gui_check() {
     let _ = std::fs::remove_file(&saved);
     let lock_sample = sample == "lock";
     let fix_sample = sample == "fix";
+    let theme = match choice("OPEN_PACT_GUI_CHECK_THEME", &["light", "dark"]).as_deref() {
+        Some("dark") => ThemeChoice::Dark,
+        _ => ThemeChoice::Light,
+    };
+    let lang = match choice("OPEN_PACT_GUI_CHECK_LANG", &["cs", "en"]).as_deref() {
+        Some("cs") => Lang::Cs,
+        Some(_) => Lang::En,
+        None if fix_sample => Lang::En,
+        None => Lang::Cs,
+    };
     let report = if lock_sample {
         runner::samples::report_screen_lock_default_saver()
     } else if fix_sample {
@@ -102,7 +133,7 @@ fn gui_check() {
         Arc::new(runner::desktop::AppAssets),
         gpui_platform::current_headless_renderer,
     );
-    cx.update(|cx| runner::desktop::init_with(cx, ThemeChoice::Light));
+    cx.update(|cx| runner::desktop::init_with(cx, theme));
     // The driver does not advance time, so a dialog would still be at the start of its fade-in in
     // the PNG. No motion keeps each picture at its end state.
     cx.update(|cx| {
@@ -125,7 +156,8 @@ fn gui_check() {
                     cx,
                 );
                 app.clock = Some("2026-11-16T15:00:00Z".into());
-                app.lang = if fix_sample { Lang::En } else { Lang::Cs };
+                app.lang = lang;
+                app.theme = theme;
                 if fix_sample {
                     app.manifest = Some(runner::samples::manifest());
                     app.policy_length = Some(4);

@@ -233,7 +233,7 @@ pub const DARK: Palette = Palette {
     blue: 0x3868d2,
     blue_hover: 0x2f5bbf,
     blue_ink: 0x8fb4f0,
-    blue_wash: 0x1d2a45,
+    blue_wash: 0x182138,
     on_fill: 0xffffff,
     selected_bg: 0x39414f,
     selected_text: 0xffffff,
@@ -255,7 +255,7 @@ pub const DARK: Palette = Palette {
     ring_track: 0x363c47,
     term: 0x0e1115,
     term_ink: 0xd8dee6,
-    term_dim: 0x8a96a6,
+    term_dim: 0x939eae,
     term_border: 0x2f343d,
     term_prompt: 0x8fb4f0,
     term_amber: 0xe3b776,
@@ -416,6 +416,8 @@ mod tests {
             ("selected side", p.ink, p.side_on),
             ("log", p.term_ink, p.term),
             ("log quiet", p.term_dim, p.term),
+            // The strip header takes `term_border` as its background under the pointer.
+            ("log quiet under the pointer", p.term_dim, p.term_border),
             ("log prompt", p.term_prompt, p.term),
             ("log notice", p.term_amber, p.term),
             ("editor key", p.syn_key, p.panel),
@@ -450,6 +452,9 @@ mod tests {
                 assert!(ratio >= 3., "{name} on {ground_name}: {ratio:.2}");
             }
         }
+        // A button of the accent fill on the accent wash of a banner.
+        let banner = contrast(p.blue, p.blue_wash);
+        assert!(banner >= 3., "accent fill on accent wash: {banner:.2}");
         let thumb = contrast(p.on_fill, p.field_border_strong);
         assert!(thumb >= 3., "switch thumb on its off track: {thumb:.2}");
     }

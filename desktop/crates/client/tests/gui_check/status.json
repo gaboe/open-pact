@@ -1,23 +1,26 @@
 {
   "size": [
     520,
-    460
+    680
   ],
   "steps": [
     {
       "tree": "start"
     },
     {
+      "png": "start"
+    },
+    {
       "press": "id:checks"
     },
     {
-      "wait_for": "text:Hide all results"
+      "wait_for": "text:Skrýt všechny výsledky"
     },
     {
       "press": "id:check"
     },
     {
-      "wait_for": "text:Checking…"
+      "wait_for": "text:Kontroluji…"
     },
     {
       "scroll": [

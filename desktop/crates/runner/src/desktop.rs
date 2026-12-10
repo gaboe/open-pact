@@ -1767,6 +1767,9 @@ fn style_components(theme: &mut Theme, p: &Palette) {
     // The text and the outline of a danger button: the failure text, which reads at AA on its wash.
     theme.danger = color(p.bad);
     if p.is_dark() {
+        // The library draws the outline of a danger button at about half of this colour over the
+        // card, so the paler failure ink is what lifts that outline to 3:1.
+        theme.danger = color(p.bad_ink);
         theme.background = color(p.surface);
         theme.foreground = color(p.ink);
         theme.muted = color(p.chip);

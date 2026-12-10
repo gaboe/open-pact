@@ -33,4 +33,4 @@ Do not add a `cargo deny` ignore for a yanked crate instead.
 
 ## Prove a UI change
 
-UI changes are proven with the rust-gui-testing skill: in desktop/, run OPEN_PACT_GUI_CHECK_SCRIPT=<script.json> OPEN_PACT_GUI_CHECK_OUT=<dir> cargo test -p open-pact-app gui_check -- --nocapture (macOS, client app only); the scripts live in desktop/crates/client/tests/gui_check/.
+UI changes are proven with the rust-gui-testing skill: in desktop/, run OPEN_PACT_GUI_CHECK_SCRIPT=<script.json> OPEN_PACT_GUI_CHECK_OUT=<dir> cargo test -p open-pact-app gui_check -- --nocapture (macOS, client app only); the scripts live in desktop/crates/client/tests/gui_check/. OPEN_PACT_GUI_CHECK_THEME=light|dark, OPEN_PACT_GUI_CHECK_LANG=cs|en and OPEN_PACT_GUI_CHECK_WIDTH=<px> pick the mode, and `bun desktop/scripts/gui-check-modes.ts <out-dir>` runs every screen in every mode (light and dark, 520 and 420 px, both languages where a script allows). A colour change needs the dark pictures looked at, and the contrast tests of `runner/src/theme.rs` to pass.
