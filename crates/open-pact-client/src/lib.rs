@@ -1111,6 +1111,12 @@ impl Home {
         Ok(())
     }
 
+    /// A file that must be there: a missing one names its path in the error.
+    fn read_file(&self, name: &str) -> Result<Vec<u8>> {
+        let path = self.file(name);
+        home_fs::read(&path).with_context(|| format!("{}", path.display()))
+    }
+
     fn read_text(&self, name: &str) -> Result<Option<String>> {
         let path = self.file(name);
         let text = home_fs::read(&path).and_then(|bytes| {
@@ -1143,7 +1149,7 @@ impl Home {
     /// The manifest this owner signed: the stored text, checked against the signed hash.
     fn signed_manifest(&self) -> Result<Manifest> {
         let enrolment = self.enrolment()?;
-        let manifest = Manifest::parse(&home_fs::read(&self.file("manifest.toml"))?)?;
+        let manifest = Manifest::parse(&self.read_file("manifest.toml")?)?;
         if manifest.hash() != &enrolment.manifest {
             return Err(stored_manifest_mismatch(
                 self,
@@ -3413,7 +3419,7 @@ async fn check_own_entries_with(
     cp: &mut Checkpoint,
     store: bool,
 ) -> Result<Result<OwnEntries, OwnEntriesError>> {
-    let manifest = Manifest::parse(&home_fs::read(&home.file("manifest.toml"))?)?;
+    let manifest = Manifest::parse(&home.read_file("manifest.toml")?)?;
     let response = fetch_my_entries(http, home, enrolment, manifest.body().log.as_ref()).await?;
     let pins = Pins::load(home)?;
     let checked = if store {
@@ -4226,7 +4232,7 @@ async fn resume_join(
     if manifest.hash() != &enrolment.manifest {
         bail!("the gateway manifest no longer matches this device's enrolment");
     }
-    let stored_manifest = Manifest::parse(&home_fs::read(&home.file("manifest.toml"))?)?;
+    let stored_manifest = Manifest::parse(&home.read_file("manifest.toml")?)?;
     if stored_manifest.hash() != &enrolment.manifest {
         bail!("manifest.toml no longer matches the hash you signed");
     }
@@ -5687,7 +5693,7 @@ async fn accept_expecting(
         turn_sending_on_after_accept(home, &new, &command, executable).await;
         return Ok(ExitCode::SUCCESS);
     }
-    let old = Manifest::parse(&home_fs::read(&home.file("manifest.toml"))?)?;
+    let old = Manifest::parse(&home.read_file("manifest.toml")?)?;
     // A stored new manifest means an earlier accept stopped after the gateway confirmed it.
     let resumed = old.hash() == new.hash();
     if old.hash() != &enrolment.manifest && !resumed {
@@ -5862,7 +5868,7 @@ async fn accept_preview(home: &Home, insecure_dev: bool) -> Result<AcceptPreview
     if new.hash() == &enrolment.manifest {
         return Ok(unchanged(Vec::new()));
     }
-    let old = Manifest::parse(&home_fs::read(&home.file("manifest.toml"))?)?;
+    let old = Manifest::parse(&home.read_file("manifest.toml")?)?;
     if old.hash() == new.hash() {
         // An earlier accept stopped after the gateway confirmed it. Nothing is left to compare.
         return Ok(unchanged(Vec::new()));
@@ -5917,7 +5923,7 @@ async fn accept_preview_json(
 async fn company_rules(home: &Home, insecure_dev: bool) -> Result<CompanyRules> {
     let enrolment = home.enrolment()?;
     check_scheme(&enrolment.gateway, insecure_dev)?;
-    let local = Manifest::parse(&home_fs::read(&home.file("manifest.toml"))?)?;
+    let local = Manifest::parse(&home.read_file("manifest.toml")?)?;
     if local.hash() != &enrolment.manifest {
         bail!("manifest.toml no longer matches the hash you signed");
     }
@@ -7831,6 +7837,18 @@ mod tests {
         enrolment.gateway = url.to_string();
         home.write("enrolment.json", &serde_json::to_vec(enrolment).unwrap())
             .unwrap();
+    }
+
+    #[test]
+    fn a_missing_home_file_names_its_path_in_the_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home(dir.path().to_path_buf());
+        let error = home.read_file("manifest.toml").unwrap_err();
+        let shown = format!("{error:#}");
+        assert!(
+            shown.contains(&home.file("manifest.toml").display().to_string()),
+            "{shown}"
+        );
     }
 
     #[test]

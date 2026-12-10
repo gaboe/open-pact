@@ -156,7 +156,7 @@ pub(crate) async fn prepare(
     if home.has_legacy_log_head() {
         return Err(LegacyLogHead.into());
     }
-    let manifest_toml = String::from_utf8(crate::home_fs::read(&home.file("manifest.toml"))?)
+    let manifest_toml = String::from_utf8(home.read_file("manifest.toml")?)
         .context("manifest.toml is not UTF-8")?;
     let manifest = Manifest::parse(manifest_toml.as_bytes())?;
     if manifest.hash() != &enrolment.manifest {
