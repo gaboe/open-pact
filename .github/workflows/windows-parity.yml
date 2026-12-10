@@ -41,8 +41,10 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $build = cargo test -p open-pact-client --no-run --message-format=json | ForEach-Object { $_ | ConvertFrom-Json }
           if ($LASTEXITCODE -ne 0) { throw 'test build failed' }
-          $test = ($build | Where-Object { $_.reason -eq 'compiler-artifact' -and $_.profile.test -and $_.target.name -eq 'open-pact-client' -and $_.executable } | Select-Object -First 1).executable
-          if (-not $test) { throw 'test executable missing' }
+          # The test lives in the library, so pick the test executable that lists it.
+          $candidates = @($build | Where-Object { $_.reason -eq 'compiler-artifact' -and $_.profile.test -and $_.executable -and $_.target.name -like 'open*pact*client' } | ForEach-Object { $_.executable })
+          $test = $candidates | Where-Object { (& $_ --list --ignored 2>$null) -match 'windows_parity' } | Select-Object -First 1
+          if (-not $test) { throw "no test executable lists windows_parity among: $($candidates -join ', ')" }
           $root = Join-Path $env:PUBLIC ('open-pact-parity-' + [Guid]::NewGuid().ToString('N'))
           New-Item -ItemType Directory $root | Out-Null
           Copy-Item $test (Join-Path $root 'tests.exe')
