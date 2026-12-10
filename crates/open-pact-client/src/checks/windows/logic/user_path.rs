@@ -109,11 +109,25 @@ mod by_name_rule {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("src/checks/windows/native")
     }
 
-    /// The source of a native file without its test module.
+    /// The source of a native file without its test module. Windows checkouts may hold CRLF line
+    /// ends, so the text is read as LF before any cut or search.
     fn production(path: &Path) -> String {
         let text = std::fs::read_to_string(path).expect("a native source file");
+        production_text(&text)
+    }
+
+    fn production_text(raw: &str) -> String {
+        let text = raw.replace("\r\n", "\n");
         let end = text.find("#[cfg(test)]\nmod tests {").unwrap_or(text.len());
         text[..end].to_owned()
+    }
+
+    #[test]
+    fn crlf_source_is_cut_and_scanned_the_same_as_lf() {
+        let lf = "fn a() {\n    x();\n}\n\n#[cfg(test)]\nmod tests {\n    fn t() { std::fs::read(\"p\"); }\n}\n";
+        let crlf = lf.replace('\n', "\r\n");
+        assert_eq!(production_text(&crlf), production_text(lf));
+        assert_eq!(production_text(lf), "fn a() {\n    x();\n}\n\n");
     }
 
     fn production_sources() -> Vec<(String, String)> {
