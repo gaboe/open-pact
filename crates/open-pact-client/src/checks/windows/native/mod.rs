@@ -7,19 +7,24 @@
 
 mod bitlocker;
 mod com;
+mod defender;
 mod error;
+mod firewall;
 mod registry;
 mod registry_sections;
+mod security_sections;
 mod token;
 mod user_hives;
 mod win32_sections;
 mod wmi;
 
+use std::cell::OnceCell;
 use std::collections::BTreeMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
+use super::logic::defender::Status;
 use error::ReadError;
 
 /// What a section may need to know about the machine and the caller.
@@ -32,6 +37,16 @@ struct Ctx {
     system_drive: String,
     /// `%windir%`, such as `C:\Windows`.
     windir: String,
+    /// The time of the batch, in Unix seconds.
+    now: i64,
+    /// `Get-MpComputerStatus`, read once for every section that needs it.
+    defender: OnceCell<Result<Status, ReadError>>,
+}
+
+impl Ctx {
+    fn defender(&self) -> &Result<Status, ReadError> {
+        self.defender.get_or_init(defender::status)
+    }
 }
 
 /// What one section produced: its `key`/value pairs, and the errors that made it fall back.
@@ -57,6 +72,12 @@ type Section = (&'static str, fn(&Ctx) -> Output);
 /// The sections in run order.
 const SECTIONS: &[Section] = &[
     ("bitlocker", bitlocker::read),
+    ("firewall", firewall::read),
+    ("antimalware", security_sections::antimalware),
+    ("preboot", security_sections::preboot),
+    ("defender_ages", security_sections::defender_ages),
+    ("defender_state", security_sections::defender_state),
+    ("uptime", security_sections::uptime),
     ("desktop", registry_sections::desktop),
     ("os", registry_sections::os),
     ("process_audit", win32_sections::process_audit),
@@ -149,6 +170,12 @@ fn context() -> (Ctx, Vec<String>) {
         system,
         system_drive: std::env::var("SystemDrive").unwrap_or_default(),
         windir: std::env::var("windir").unwrap_or_default(),
+        now: std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()
+            .and_then(|elapsed| i64::try_from(elapsed.as_secs()).ok())
+            .unwrap_or_default(),
+        defender: OnceCell::new(),
     };
     (ctx, errors)
 }

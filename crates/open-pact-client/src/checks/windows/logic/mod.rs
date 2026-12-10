@@ -3,8 +3,11 @@
 //! them on any machine.
 
 pub(crate) mod bitlocker;
+pub(crate) mod cim;
+pub(crate) mod defender;
 pub(crate) mod os;
 pub(crate) mod policy;
 pub(crate) mod regtext;
 pub(crate) mod screensaver;
+pub(crate) mod security;
 pub(crate) mod user;

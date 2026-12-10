@@ -1,0 +1,149 @@
+//! CIM date and time text, such as `20261210063022.123456+060`, and what windows.ps1 made of it:
+//! `Age` and `EventEpoch`.
+
+/// A CIM date and time.
+#[derive(Debug, PartialEq)]
+pub(crate) struct CimTime {
+    /// The year as the text names it, in its own time zone: a time before 2000 is no real date.
+    pub(crate) year: i32,
+    /// Unix seconds, the fraction cut off.
+    pub(crate) unix: i64,
+}
+
+/// Parses `yyyymmddHHMMSS.ffffff+UUU`, where `UUU` is the offset from UTC in minutes. A text that
+/// does not have this form, such as an interval or one with `*` for an unknown part, gives `None`.
+pub(crate) fn parse(text: &str) -> Option<CimTime> {
+    let bytes = text.as_bytes();
+    if bytes.len() != 25 || bytes[14] != b'.' || !matches!(bytes[21], b'+' | b'-') {
+        return None;
+    }
+    let number = |from: usize, to: usize| -> Option<i64> {
+        let digits = bytes.get(from..to)?;
+        if !digits.iter().all(u8::is_ascii_digit) {
+            return None;
+        }
+        text.get(from..to)?.parse().ok()
+    };
+    let (year, month, day) = (number(0, 4)?, number(4, 6)?, number(6, 8)?);
+    let (hour, minute, second) = (number(8, 10)?, number(10, 12)?, number(12, 14)?);
+    let offset = number(22, 25)?;
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    if hour > 23 || minute > 59 || second > 59 {
+        return None;
+    }
+    let local = days_from_civil(year, month, day) * 86_400 + hour * 3_600 + minute * 60 + second;
+    let offset = if bytes[21] == b'-' { -offset } else { offset };
+    Some(CimTime {
+        year: i32::try_from(year).ok()?,
+        unix: local - offset * 60,
+    })
+}
+
+/// Days from 1970-01-01 to a date of the proleptic Gregorian calendar.
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = year.div_euclid(400);
+    let year_of_era = year - era * 400;
+    let month_index = (month + 9) % 12;
+    let day_of_year = (153 * month_index + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    era * 146_097 + day_of_era - 719_468
+}
+
+/// `Age $date 'days'`: the whole days from the date to `now` (Unix seconds), or `unknown` when
+/// there is no date, it lies before 2000, or it lies in the future.
+pub(crate) fn age_days(text: Option<&str>, now: i64) -> String {
+    let Some(time) = text.and_then(parse) else {
+        return "unknown".to_owned();
+    };
+    if time.year < 2000 || time.unix > now {
+        return "unknown".to_owned();
+    }
+    ((now - time.unix) / 86_400).to_string()
+}
+
+/// `EventEpoch`: the Unix seconds of a date, or `none` for no date.
+pub(crate) fn epoch_text(unix: Option<i64>) -> String {
+    unix.map_or_else(|| "none".to_owned(), |unix| unix.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_time_with_an_offset_becomes_unix_seconds() {
+        // 2026-12-10 07:30:22 at +01:00 is 06:30:22 UTC.
+        let time = parse("20261210073022.123456+060").expect("valid");
+        assert_eq!(time.year, 2026);
+        assert_eq!(time.unix, 1_796_884_222);
+        assert_eq!(
+            parse("20261210063022.000000+000").map(|t| t.unix),
+            Some(1_796_884_222)
+        );
+        assert_eq!(
+            parse("20261209233022.000000-420").map(|t| t.unix),
+            Some(1_796_884_222)
+        );
+        assert_eq!(parse("19700101000000.000000+000").map(|t| t.unix), Some(0));
+    }
+
+    #[test]
+    fn leap_days_count() {
+        assert_eq!(
+            parse("20240229000000.000000+000").map(|t| t.unix),
+            Some(1_709_164_800)
+        );
+        assert_eq!(
+            parse("20000301000000.000000+000").map(|t| t.unix),
+            Some(951_868_800)
+        );
+    }
+
+    #[test]
+    fn text_that_is_no_time_gives_none() {
+        for text in [
+            "",
+            "20261210063022",
+            "2026121006302.0.123456+060",
+            "20261310063022.123456+060",
+            "20261210253022.123456+060",
+            "2026121006****.123456+060",
+            "00000000000000.000000:000",
+            "20261210063022.123456*060",
+        ] {
+            assert_eq!(parse(text), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn age_counts_whole_days() {
+        let now = 1_796_884_222 + 3 * 86_400 + 5;
+        assert_eq!(age_days(Some("20261210063022.000000+000"), now), "3");
+        assert_eq!(
+            age_days(Some("20261210063022.000000+000"), 1_796_884_222),
+            "0"
+        );
+    }
+
+    #[test]
+    fn age_is_unknown_without_a_real_date() {
+        let now = 1_796_884_222;
+        assert_eq!(age_days(None, now), "unknown");
+        assert_eq!(age_days(Some("garbage"), now), "unknown");
+        // 1601: the date that Windows gives for "never".
+        assert_eq!(age_days(Some("16010101000000.000000+000"), now), "unknown");
+        // 1999-12-31 is before 2000.
+        assert_eq!(age_days(Some("19991231000000.000000+000"), now), "unknown");
+        // A date in the future.
+        assert_eq!(age_days(Some("20261210063023.000000+000"), now), "unknown");
+    }
+
+    #[test]
+    fn epoch_text_names_no_date() {
+        assert_eq!(epoch_text(None), "none");
+        assert_eq!(epoch_text(Some(1_792_500_000)), "1792500000");
+    }
+}

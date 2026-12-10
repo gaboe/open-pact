@@ -19,27 +19,6 @@ function PolicyValue($path, $name) {
 $admin = ([Security.Principal.WindowsPrincipal]::new($identity)).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 RunSection {
     try {
-        $profiles = @(Get-NetFirewallProfile -PolicyStore ActiveStore | Sort-Object Name)
-        if ($profiles.Count -eq 3) { Emit 'firewall' (($profiles | ForEach-Object { $_.Enabled.ToString() }) -join ' ') } else { Emit 'firewall' '' }
-    } catch { Emit 'firewall' '' }
-}
-RunSection {
-    try {
-        $products = @(Get-CimInstance -Namespace root/SecurityCenter2 -ClassName AntivirusProduct -ErrorAction Stop)
-        if ($products.Count -gt 0) { Emit 'antimalware' (($products | ForEach-Object { $_.productState }) -join ' ') }
-        else { throw 'No Security Center products' }
-    } catch {
-        try {
-            $status = Get-MpComputerStatus -ErrorAction Stop
-            if ($null -ne $status.AntivirusEnabled -and $null -ne $status.RealTimeProtectionEnabled) {
-                if ($status.AMRunningMode -eq 'Normal' -and $status.AntivirusEnabled -and $status.RealTimeProtectionEnabled) { Emit 'antimalware' 'defender=yes' }
-                else { Emit 'antimalware' '' }
-            } else { Emit 'antimalware' '' }
-        } catch { Emit 'antimalware' '' }
-    }
-}
-RunSection {
-    try {
         $rollups = @(Get-WindowsPackage -Online -ErrorAction Stop | Where-Object {
             $_.PackageName -match '^Package_for_RollupFix~31bf3856ad364e35~(amd64|arm64|x86)~~[0-9.]+$'
         })
@@ -77,45 +56,6 @@ function Age($date, $unit) {
 function EventEpoch($date) {
     if ($null -eq $date) { return 'none' }
     return [DateTimeOffset]::new($date.ToUniversalTime()).ToUnixTimeSeconds().ToString([Globalization.CultureInfo]::InvariantCulture)
-}
-RunSection {
-    try {
-        if (-not $admin) { throw 'Privilege required' }
-        $volume = Get-CimInstance -Namespace root/CIMV2/Security/MicrosoftVolumeEncryption -ClassName Win32_EncryptableVolume -Filter "DriveLetter='$env:SystemDrive'" -ErrorAction Stop
-        if ($null -eq $volume) { throw 'No volume result' }
-        $protection = Invoke-CimMethod -InputObject $volume -MethodName GetProtectionStatus -ErrorAction Stop
-        if ($protection.ReturnValue -ne 0) { throw 'Protection query failed' }
-        if ($protection.ProtectionStatus -eq 0) { Emit 'preboot' '0|'; return }
-        if ($protection.ProtectionStatus -ne 1) { throw 'Unknown protection' }
-        $ids = Invoke-CimMethod -InputObject $volume -MethodName GetKeyProtectors -Arguments @{KeyProtectorType=[uint32]0} -ErrorAction Stop
-        if ($ids.ReturnValue -ne 0) { throw 'Protector query failed' }
-        $types = @(foreach ($id in $ids.VolumeKeyProtectorID) {
-            $type = Invoke-CimMethod -InputObject $volume -MethodName GetKeyProtectorType -Arguments @{VolumeKeyProtectorID=$id} -ErrorAction Stop
-            if ($type.ReturnValue -ne 0) { throw 'Protector type query failed' }
-            [string]$type.KeyProtectorType
-        })
-        Emit 'preboot' ('1|' + ($types -join ','))
-    } catch { Emit 'preboot' 'unknown' }
-}
-RunSection {
-    try {
-        $defender = Get-MpComputerStatus -ErrorAction Stop
-        if ($defender.AMRunningMode -ne 'Normal' -or -not $defender.AntivirusEnabled -or -not $defender.AMServiceEnabled) { throw 'Defender not primary' }
-        Emit 'signature_days' (Age $defender.AntivirusSignatureLastUpdated 'days')
-        Emit 'full_scan_days' (Age $defender.FullScanEndTime 'days')
-        try {
-            $detections = @(Get-MpThreatDetection -ErrorAction Stop)
-            $dates = @(foreach ($detection in $detections) {
-                $date = $detection.InitialDetectionTime
-                if ($null -eq $date -or $date -isnot [DateTime] -or $date.Year -lt 2000 -or $date.ToUniversalTime() -gt $now) { throw 'Invalid detection date' }
-                $date.ToUniversalTime()
-            })
-            Emit 'antimalware_detection_epoch' (EventEpoch ($dates | Sort-Object -Descending | Select-Object -First 1))
-        } catch { Emit 'antimalware_detection_epoch' 'unknown' }
-    } catch {
-        Emit 'signature_days' 'unknown'; Emit 'full_scan_days' 'unknown'
-        Emit 'antimalware_detection_epoch' 'unknown'
-    }
 }
 # Event 104 of the System log is also written when another log is cleared. The name of the cleared
 # log is in the event data (UserData/LogFileCleared/Channel), not in the System header, whose
@@ -263,27 +203,6 @@ RunSection {
         elseif ($settings.NotificationLevel -in @(2,3,4)) { Emit 'os_auto_updates' 'on' }
         else { Emit 'os_auto_updates' 'unknown' }
     } catch { Emit 'os_auto_updates' 'unknown' }
-}
-RunSection {
-    try {
-        $status = Get-MpComputerStatus -ErrorAction Stop
-        if ($status.AMRunningMode -ne 'Normal' -or $null -eq $status.RealTimeProtectionEnabled) { throw 'Defender unavailable' }
-        if ($status.RealTimeProtectionEnabled) { Emit 'antimalware_realtime' 'on' }
-        else { Emit 'antimalware_realtime' 'off' }
-    } catch { Emit 'antimalware_realtime' 'unknown' }
-    try {
-        $status = Get-MpComputerStatus -ErrorAction Stop
-        if ($status.AMRunningMode -ne 'Normal' -or -not $status.AMServiceEnabled) { throw 'Defender unavailable' }
-        $threats = @(Get-MpThreat -ErrorAction Stop)
-        foreach ($threat in $threats) { if ($null -eq $threat.IsActive) { throw 'Missing threat state' } }
-        Emit 'antimalware_active_threats' ([string]@($threats | Where-Object { $_.IsActive }).Count)
-    } catch { Emit 'antimalware_active_threats' 'unknown' }
-}
-RunSection {
-    try {
-        $boot = (Get-CimInstance Win32_OperatingSystem -ErrorAction Stop).LastBootUpTime
-        Emit 'uptime_days' (Age $boot 'days')
-    } catch { Emit 'uptime_days' 'unknown' }
 }
 # Reads a user file. A SYSTEM run reads it only when the open handle names the path it was given and the file has one link.
 function ReadUserText($path) {

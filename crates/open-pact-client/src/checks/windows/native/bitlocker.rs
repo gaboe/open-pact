@@ -35,7 +35,8 @@ pub(super) fn read(ctx: &Ctx) -> Output {
     out
 }
 
-fn wmi_code(drive: &str) -> Result<&'static str, ReadError> {
+/// The connection to the BitLocker namespace and the WMI path of the volume of `drive`.
+pub(super) fn volume(drive: &str) -> Result<(Wmi, String), ReadError> {
     if drive.contains(['\'', '\\']) {
         return Err(ReadError::Invalid("system drive"));
     }
@@ -43,10 +44,16 @@ fn wmi_code(drive: &str) -> Result<&'static str, ReadError> {
     let volumes = wmi.query(&format!(
         "SELECT __PATH FROM Win32_EncryptableVolume WHERE DriveLetter='{drive}'"
     ))?;
-    let volume = volumes.first().ok_or(ReadError::Missing("volume result"))?;
-    let path = volume
+    let path = volumes
+        .first()
+        .ok_or(ReadError::Missing("volume result"))?
         .get_string("__PATH")?
         .ok_or(ReadError::Missing("volume path"))?;
+    Ok((wmi, path))
+}
+
+fn wmi_code(drive: &str) -> Result<&'static str, ReadError> {
+    let (wmi, path) = volume(drive)?;
     let conversion = wmi
         .method(&path, "GetConversionStatus")?
         .get_u32("ConversionStatus")?

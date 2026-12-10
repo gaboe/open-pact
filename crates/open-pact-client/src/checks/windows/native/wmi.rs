@@ -1,12 +1,17 @@
 //! WMI through its COM interface: one connection to a namespace, WQL queries, and methods without
 //! input parameters. Every read checks the type of the VARIANT it gets.
 
+use std::ptr;
+
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, CoCreateInstance, CoSetProxyBlanket, EOAC_NONE, RPC_C_AUTHN_LEVEL_CALL,
     RPC_C_IMP_LEVEL_IMPERSONATE,
 };
+use windows::Win32::System::Ole::{SafeArrayGetElement, SafeArrayGetLBound, SafeArrayGetUBound};
 use windows::Win32::System::Rpc::{RPC_C_AUTHN_WINNT, RPC_C_AUTHZ_NONE};
-use windows::Win32::System::Variant::{VARIANT, VT_BSTR, VT_EMPTY, VT_I4, VT_NULL, VT_UI4};
+use windows::Win32::System::Variant::{
+    VARENUM, VARIANT, VT_ARRAY, VT_BOOL, VT_BSTR, VT_EMPTY, VT_I4, VT_NULL, VT_UI4,
+};
 use windows::Win32::System::Wmi::{
     IWbemClassObject, IWbemLocator, IWbemServices, WBEM_FLAG_FORWARD_ONLY,
     WBEM_FLAG_RETURN_IMMEDIATELY, WBEM_S_TIMEDOUT, WbemLocator,
@@ -14,6 +19,13 @@ use windows::Win32::System::Wmi::{
 use windows::core::{BSTR, HSTRING, PCWSTR};
 
 use super::error::ReadError;
+
+/// An input parameter of a WMI method.
+pub(super) enum Input<'a> {
+    /// A `uint32`.
+    U32(u32),
+    Text(&'a str),
+}
 
 /// How long one `Next` call of a result set waits, in milliseconds. A WMI provider that hangs
 /// must not hold the collector for the whole batch budget.
@@ -90,6 +102,60 @@ impl Wmi {
     /// Calls the method `name` of the object at `path`, which has no input parameters. The call
     /// must also report `ReturnValue` 0.
     pub(super) fn method(&self, path: &str, name: &str) -> Result<Row, ReadError> {
+        self.call(path, name, None)
+    }
+
+    /// Like `method`, with input parameters.
+    pub(super) fn method_with(
+        &self,
+        path: &str,
+        name: &str,
+        inputs: &[(&str, Input)],
+    ) -> Result<Row, ReadError> {
+        // The class of the object has the signature of the method. The path is
+        // `\\host\namespace:Class.Key="value"`, and the connection is in that namespace already.
+        let class = path.split_once(':').map_or(path, |(_, rest)| rest);
+        let class = class.split('.').next().unwrap_or(class);
+        let mut signature: Option<IWbemClassObject> = None;
+        // SAFETY: the `GetObject` and `GetMethod` outputs outlive the calls, and the property
+        // names and values are references that live through them.
+        let parameters = unsafe {
+            let mut definition: Option<IWbemClassObject> = None;
+            self.services.GetObject(
+                &BSTR::from(class),
+                Default::default(),
+                None,
+                Some(&mut definition),
+                None,
+            )?;
+            let definition = definition.ok_or(ReadError::Missing("WMI class"))?;
+            definition.GetMethod(
+                PCWSTR(HSTRING::from(name).as_ptr()),
+                0,
+                &mut signature,
+                ptr::null_mut(),
+            )?;
+            let parameters = signature
+                .ok_or(ReadError::Missing("WMI method signature"))?
+                .SpawnInstance(0)?;
+            for (property, input) in inputs {
+                let value = match input {
+                    Input::U32(number) => VARIANT::from(i32::from_ne_bytes(number.to_ne_bytes())),
+                    Input::Text(text) => VARIANT::from(*text),
+                };
+                parameters.Put(PCWSTR(HSTRING::from(*property).as_ptr()), 0, &value, 0)?;
+            }
+            parameters
+        };
+        self.call(path, name, Some(&parameters))
+    }
+
+    fn call(
+        &self,
+        path: &str,
+        name: &str,
+        parameters: Option<&IWbemClassObject>,
+    ) -> Result<Row, ReadError> {
         let mut output: Option<IWbemClassObject> = None;
         // SAFETY: `output` outlives the call, which writes an interface pointer or leaves it empty.
         unsafe {
@@ -98,7 +164,7 @@ impl Wmi {
                 &BSTR::from(name),
                 Default::default(),
                 None,
-                None,
+                parameters,
                 Some(&mut output),
                 None,
             )?;
@@ -142,6 +208,47 @@ impl Row {
             } else {
                 Err(ReadError::Invalid("WMI value: not a 32-bit number"))
             }
+        }
+    }
+
+    /// A Boolean value.
+    pub(super) fn get_bool(&self, name: &str) -> Result<Option<bool>, ReadError> {
+        let value = self.variant(name)?;
+        let kind = value.vt();
+        if kind == VT_NULL || kind == VT_EMPTY {
+            return Ok(None);
+        }
+        if kind != VT_BOOL {
+            return Err(ReadError::Invalid("WMI value: not a Boolean"));
+        }
+        // SAFETY: `vt` says that the Boolean field is the live one.
+        let flag = unsafe { value.Anonymous.Anonymous.Anonymous.boolVal };
+        Ok(Some(flag.as_bool()))
+    }
+
+    /// An array of strings. A property without a value is an empty array.
+    pub(super) fn get_strings(&self, name: &str) -> Result<Vec<String>, ReadError> {
+        let value = self.variant(name)?;
+        let kind = value.vt();
+        if kind == VT_NULL || kind == VT_EMPTY {
+            return Ok(Vec::new());
+        }
+        if kind != VARENUM(VT_ARRAY.0 | VT_BSTR.0) {
+            return Err(ReadError::Invalid("WMI value: not an array of strings"));
+        }
+        // SAFETY: `vt` says that the array field is the live one. Each element is copied into a
+        // BSTR that this function owns, and the indexes stay between the bounds of the array.
+        unsafe {
+            let array = value.Anonymous.Anonymous.Anonymous.parray;
+            let first = SafeArrayGetLBound(array, 1)?;
+            let last = SafeArrayGetUBound(array, 1)?;
+            let mut found = Vec::new();
+            for index in first..=last {
+                let mut item = BSTR::new();
+                SafeArrayGetElement(array, &index, ptr::from_mut(&mut item).cast())?;
+                found.push(item.to_string());
+            }
+            Ok(found)
         }
     }
 
