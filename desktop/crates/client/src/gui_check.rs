@@ -31,6 +31,11 @@
 //! OPEN_PACT_GUI_CHECK_SCRIPT=<file.json> OPEN_PACT_GUI_CHECK_OUT=<dir> \
 //!     cargo test -p open-pact-app gui_check -- --nocapture
 
+#![allow(
+    clippy::panic,
+    reason = "test harness behind cfg(all(test, macos)): Clippy only treats a plain cfg(test) as test code, and a failed step panics with its message"
+)]
+
 // Named imports: a glob would bring in the `#[gpui::test]` macro in place of `#[test]`.
 use super::status_view::Agreement;
 use super::{AppView, Screen};
