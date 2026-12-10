@@ -566,7 +566,7 @@ pub const WORDS: Words = Words {
         rule_about: &[
             (
                 "os_auto_updates",
-                "Aktualizace, které se musí spouštět ručně, na počítači často čekají celé týdny. Automatické aktualizace opraví chyby zabezpečení dřív, než je někdo zneužije. Proto firma žádá, aby se instalovaly samy.",
+                "Aktualizace, které se musí spouštět ručně, na počítači často čekají celé týdny. Automatické aktualizace rychle doplní opravy chyb zabezpečení. Proto firma žádá, aby se instalovaly samy.",
             ),
             (
                 "antimalware_realtime",
@@ -582,11 +582,11 @@ pub const WORDS: Words = Words {
             ),
             (
                 "uptime_days",
-                "Některé aktualizace se dokončí až po restartu. Počítač, který se nikdy nerestartuje, je proto bez nich. Firma proto žádá, abyste počítač restartovali pravidelně.",
+                "Některé aktualizace se dokončí až po restartu. Počítač, který se nikdy nerestartuje, zůstane bez nich. Firma proto žádá, abyste počítač restartovali pravidelně.",
             ),
             (
                 "disk_encryption",
-                "Kdo najde nebo ukradne ztracený počítač, získá všechny jeho soubory, když disk není zašifrovaný. Proto firma žádá, aby byl disk zašifrovaný. Slouží k tomu FileVault na Macu a BitLocker ve Windows.",
+                "Kdo najde ztracený nebo ukradený počítač, získá všechny jeho soubory, když disk není zašifrovaný. Proto firma žádá, aby byl disk zašifrovaný. Slouží k tomu FileVault na Macu, BitLocker ve Windows a LUKS v Linuxu.",
             ),
             (
                 "firewall",
@@ -598,7 +598,7 @@ pub const WORDS: Words = Words {
             ),
             (
                 "gatekeeper",
-                "Gatekeeper před prvním spuštěním ověří, že aplikace z internetu pochází od známého vývojáře a že ji zkontroloval Apple. Jednotlivou aplikaci můžete povolit ručně. Proto firma žádá, aby Gatekeeper zůstal zapnutý.",
+                "Gatekeeper před prvním spuštěním ověří, že aplikace z internetu pochází od známého vývojáře a že ji zkontroloval Apple. Proto firma žádá, aby Gatekeeper zůstal zapnutý. Jednotlivou aplikaci můžete i tak povolit ručně.",
             ),
             (
                 "screen_lock",
@@ -606,7 +606,7 @@ pub const WORDS: Words = Words {
             ),
             (
                 "os_supported",
-                "Pro starý systém už výrobce nevydává aktualizace, a jeho chyby zabezpečení tak nikdo neopraví. Proto firma žádá, abyste používali verzi systému, která je ještě podporovaná.",
+                "Pro starý systém už výrobce nevydává aktualizace a jeho chyby zabezpečení tak nikdo neopraví. Proto firma žádá, abyste používali verzi systému, která je ještě podporovaná.",
             ),
             (
                 "os_patch_age_days",
@@ -654,7 +654,7 @@ pub const WORDS: Words = Words {
             ),
             (
                 "remote_wipe",
-                "Ztracený počítač jde vymazat na dálku jen tehdy, když je to předem nastavené. Proto firma žádá, aby byla zapnutá funkce vzdáleného vymazání. Na Macu se to dělá přes Najít nebo přes správu zařízení, kterou používá firma.",
+                "Ztracený počítač jde vymazat na dálku jen tehdy, když je to předem nastavené. Proto firma žádá, aby byla zapnutá funkce vzdáleného vymazání. Na Macu se to dělá přes Najít.",
             ),
             (
                 "powershell_logging",

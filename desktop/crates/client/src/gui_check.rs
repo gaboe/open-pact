@@ -329,7 +329,7 @@ fn gui_check() {
             listed.contains("\"rule-description\""),
             "the open rule shows no explanation"
         );
-        if stem == "rules_other_system" {
+        if stem.starts_with("rules_other_system") {
             assert!(
                 listed.contains("rules-rule-1-antimalware_active_threats"),
                 "another system lost a rule of its own"

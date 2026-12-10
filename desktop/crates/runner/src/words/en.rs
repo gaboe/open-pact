@@ -511,7 +511,7 @@ pub const WORDS: Words = Words {
         rule_about: &[
             (
                 "os_auto_updates",
-                "Updates that need a manual start often wait for weeks. Automatic updates fix security holes before anyone can use them. This is why the company asks that updates install on their own.",
+                "Updates that need a manual start often wait for weeks. Automatic updates add security fixes quickly. This is why the company asks that updates install on their own.",
             ),
             (
                 "antimalware_realtime",
@@ -531,7 +531,7 @@ pub const WORDS: Words = Words {
             ),
             (
                 "disk_encryption",
-                "If a lost or stolen computer has an unencrypted disk, whoever finds it can read all its files. This is why the company asks that the disk is encrypted. FileVault on a Mac and BitLocker on Windows do this.",
+                "If a lost or stolen computer has an unencrypted disk, whoever finds it can read all its files. This is why the company asks that the disk is encrypted. FileVault on a Mac, BitLocker on Windows and LUKS on Linux do this.",
             ),
             (
                 "firewall",
@@ -543,7 +543,7 @@ pub const WORDS: Words = Words {
             ),
             (
                 "gatekeeper",
-                "Before an app from the internet starts for the first time, Gatekeeper checks that it comes from a known developer and that Apple has checked it. You can still allow a single app by hand. This is why the company asks that Gatekeeper stays on.",
+                "Before an app from the internet starts for the first time, Gatekeeper checks that it comes from a known developer and that Apple has checked it. This is why the company asks that Gatekeeper stays on. You can still allow a single app by hand.",
             ),
             (
                 "screen_lock",
@@ -599,7 +599,7 @@ pub const WORDS: Words = Words {
             ),
             (
                 "remote_wipe",
-                "A lost computer can be erased from a distance only when this is set up beforehand. This is why the company asks that remote wipe is on. On a Mac it is done through Find My or the company's device management.",
+                "A lost computer can be erased from a distance only when this is set up beforehand. This is why the company asks that remote wipe is on. On a Mac it is done through Find My.",
             ),
             (
                 "powershell_logging",

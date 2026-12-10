@@ -205,11 +205,11 @@ pub(super) fn agreement_of(status: &Report) -> Agreement {
 }
 
 fn item_icon(control: Option<&str>, action: Option<IssueAction>) -> IconName {
-    match (control.and_then(control_icon), action) {
-        (Some(icon), _) => icon,
+    match (control, action) {
+        (Some(id), _) => control_icon(id).unwrap_or(GENERIC_CONTROL_ICON),
         (None, Some(IssueAction::InstallJob | IssueAction::TurnOffJob)) => IconName::Timer,
         (None, Some(IssueAction::Retry)) => IconName::Wifi,
-        _ => GENERIC_CONTROL_ICON,
+        (None, _) => IconName::Info,
     }
 }
 

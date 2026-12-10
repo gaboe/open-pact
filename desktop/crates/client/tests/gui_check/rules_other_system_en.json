@@ -1,0 +1,26 @@
+{
+  "size": [
+    520,
+    2400
+  ],
+  "steps": [
+    {
+      "press": "id:rules-system-1"
+    },
+    {
+      "wait_for": "id:rules-rule-1-antimalware_active_threats"
+    },
+    {
+      "press": "id:rules-rule-1-antimalware_active_threats"
+    },
+    {
+      "wait_for": "text:A threat that your antivirus found and did not remove is still dangerous. This is why the company asks that no such threat stays on the computer."
+    },
+    {
+      "tree": "listed"
+    },
+    {
+      "png": "explained"
+    }
+  ]
+}

@@ -507,7 +507,7 @@ impl AppView {
                 Vec::new()
             };
             // Open, but every control is n/a for this computer: one quiet line instead of an empty table.
-            let mut body = if open_system && rows.is_empty() {
+            let mut body = if none_here_line(open_system, rows.len()) {
                 column().gap_0().w_full().child(
                     div()
                         .py(px(6.))
@@ -1024,5 +1024,27 @@ impl AppView {
 pub(super) fn toggle(set: &mut std::collections::BTreeSet<usize>, index: usize) {
     if !set.remove(&index) {
         set.insert(index);
+    }
+}
+
+/// Whether an open system with no row for this computer shows the one quiet line instead of an
+/// empty table. A folded system builds no rows and shows no line.
+fn none_here_line(open_system: bool, rows: usize) -> bool {
+    open_system && rows == 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::none_here_line;
+
+    #[test]
+    fn an_open_system_with_no_row_for_this_computer_shows_the_quiet_line() {
+        assert!(none_here_line(true, 0));
+        assert!(!none_here_line(true, 2));
+    }
+
+    #[test]
+    fn a_folded_system_shows_no_line() {
+        assert!(!none_here_line(false, 0));
     }
 }

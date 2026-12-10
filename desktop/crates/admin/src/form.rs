@@ -1085,11 +1085,12 @@ impl AppView {
         self.start_description_edit(window, cx);
     }
 
-    /// Opens the Description editor with the text the reader sees now.
+    /// Opens the Description editor with the text the manifest stores. An empty field keeps the
+    /// default text, which the field shows as its placeholder.
     fn start_description_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let text = self
             .selected_control()
-            .map(|control| description_or_default(&control))
+            .map(|control| control.description.clone())
             .unwrap_or_default();
         let Some(panel) = self.fv.panel.as_mut() else {
             return;
@@ -1128,20 +1129,20 @@ impl AppView {
         cx.notify();
     }
 
-    /// Puts the default text in the editor. Save writes it.
+    /// Empties the editor, so the default text shows as its placeholder. Save then stores no text.
     fn reset_description(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(text) = self
+        let has_default = self
             .selected_control()
-            .and_then(|control| open_pact_core::builtin_about(&control.check))
-        else {
+            .is_some_and(|control| open_pact_core::builtin_about(&control.check).is_some());
+        if !has_default {
             return;
-        };
+        }
         if let Some(panel) = self.fv.panel.as_ref() {
             panel
                 .description
-                .update(cx, |state, cx| state.set_value(text, window, cx));
+                .update(cx, |state, cx| state.set_value(String::new(), window, cx));
         }
-        self.fv.description_edit = self.fv.selected.clone().map(|id| (id, text.to_owned()));
+        self.fv.description_edit = self.fv.selected.clone().map(|id| (id, String::new()));
         cx.notify();
     }
 
@@ -1179,8 +1180,7 @@ impl AppView {
             );
         }
         let default = open_pact_core::builtin_about(&control.check);
-        let holds_default =
-            default.is_some_and(|text| panel.description.read(cx).value().trim() == text);
+        let field_empty = panel.description.read(cx).value().trim().is_empty();
         column()
             .gap(px(8.))
             .child(Textarea::new(&panel.description).disabled(self.busy))
@@ -1214,7 +1214,7 @@ impl AppView {
                             .label("Reset text")
                             .ghost()
                             .small()
-                            .disabled(self.busy || holds_default)
+                            .disabled(self.busy || field_empty)
                             .on_click(
                                 cx.listener(|this, _, window, cx| {
                                     this.reset_description(window, cx)
@@ -1304,8 +1304,14 @@ impl AppView {
         )
         .map(str::to_owned);
         let editing = held.is_some();
-        let text = held.unwrap_or_else(|| description_or_default(&control));
-        let description = cx.new(|cx| TextareaState::new(window, cx).rows(6).default_value(text));
+        let text = held.unwrap_or_else(|| control.description.clone());
+        let placeholder = open_pact_core::builtin_about(&control.check).unwrap_or_default();
+        let description = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .rows(6)
+                .placeholder(placeholder)
+                .default_value(text)
+        });
         let description_subscription = cx.subscribe_in(
             &description,
             window,
@@ -2917,8 +2923,9 @@ fn panel_switch(selected: Option<&str>, requested: Option<&str>, blocked: bool) 
     }
 }
 
-/// The check's description, or the open-pact text for a built-in check that has none, so the
-/// admin edits one text that the device user also reads.
+/// The check's description as the read view shows it, or the open-pact text for a built-in check
+/// that has none. The editor takes only the stored description: the default text is its
+/// placeholder, so saving an untouched field stores nothing.
 fn description_or_default(control: &manifest::Control) -> String {
     match open_pact_core::builtin_about(&control.check) {
         Some(default) if control.description.is_empty() => default.to_owned(),
