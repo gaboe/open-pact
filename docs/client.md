@@ -363,7 +363,7 @@ Add `--timings` to measure what one run costs:
 open-pact-client check --dry-run --timings
 ```
 
-It prints, on the error stream and after the claim, the wall time of the whole run and the CPU time (user and system) of the client process and of its child processes: `Timings: wall time of the whole run 0.62 s`, then one line for each. Unix reads both from `getrusage`. On Windows it reads the client process, and for the child processes it adds the CPU time of each command that a check ran. Run it about twenty times on each kind of device and read the median before you set a short `check` period. `--timings` works only with `--dry-run`, and it writes and sends nothing more than the dry run does.
+It prints, on the error stream and after the claim, the wall time of the whole run and the CPU time (user and system) of the client process and of its child processes: `Timings: wall time of the whole run 0.62 s`, then one line for each. Unix reads both from `getrusage`. On Windows it reads the client process; the checks start no command, so the child time is 0. Run it about twenty times on each kind of device and read the median before you set a short `check` period. `--timings` works only with `--dry-run`, and it writes and sends nothing more than the dry run does.
 
 ## Send claims automatically
 

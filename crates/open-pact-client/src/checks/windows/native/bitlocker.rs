@@ -3,11 +3,10 @@
 //! Shell property needs an interactive session. When WMI gives no code, or the caller is a standard
 //! user, the Shell property answers.
 
-use windows::Win32::Foundation::PROPERTYKEY;
-use windows::Win32::System::Variant::{VT_EMPTY, VT_I4, VT_NULL, VT_UI4};
-use windows::Win32::UI::Shell::PropertiesSystem::PSGetPropertyKeyFromName;
-use windows::Win32::UI::Shell::{IShellItem2, SHCreateItemFromParsingName};
-use windows::core::{HSTRING, w};
+use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
+use windows::Win32::System::Variant::{VARIANT, VT_EMPTY, VT_I4, VT_NULL, VT_UI4};
+use windows::Win32::UI::Shell::{Folder2, FolderItem2, IShellDispatch, Shell};
+use windows::core::{BSTR, Interface};
 
 use super::super::logic::bitlocker;
 use super::error::ReadError;
@@ -66,19 +65,22 @@ fn wmi_code(drive: &str) -> Result<&'static str, ReadError> {
 }
 
 fn shell_code(drive: &str) -> Result<String, ReadError> {
-    let root = format!("{drive}\\");
-    com::run_sta(move || shell_property(&root))?
+    let drive = drive.to_owned();
+    com::run_sta(move || shell_property(&drive))?
 }
 
-/// The value of the Shell property of the drive root, in decimal; `""` for an empty value.
-fn shell_property(root: &str) -> Result<String, ReadError> {
-    let mut key = PROPERTYKEY::default();
-    // SAFETY: the name is a NUL-terminated wide string, and `key` outlives the call.
-    unsafe { PSGetPropertyKeyFromName(w!("System.Volume.BitLockerProtection"), &mut key)? };
-    // SAFETY: the path is a NUL-terminated wide string that lives through the call.
-    let item: IShellItem2 = unsafe { SHCreateItemFromParsingName(&HSTRING::from(root), None)? };
-    // SAFETY: `key` is the initialized property key of the call above.
-    let value = unsafe { item.GetProperty(&key)? };
+/// `Shell.Application`, `NameSpace(drive).Self.ExtendedProperty(...)`, the way the script asked
+/// the drive item of the Computer folder. The value is written in decimal; `""` for an empty one.
+fn shell_property(drive: &str) -> Result<String, ReadError> {
+    // SAFETY: plain COM calls on this thread, which is in a single-threaded apartment. Each
+    // argument is a reference to a value that lives through its call.
+    let value = unsafe {
+        let shell: IShellDispatch = CoCreateInstance(&Shell, None, CLSCTX_INPROC_SERVER)?;
+        let folder = shell.NameSpace(&VARIANT::from(drive))?;
+        let item = folder.cast::<Folder2>()?.Self_()?;
+        item.cast::<FolderItem2>()?
+            .ExtendedProperty(&BSTR::from("System.Volume.BitLockerProtection"))?
+    };
     let kind = value.vt();
     if kind == VT_EMPTY || kind == VT_NULL {
         Ok(String::new())
@@ -87,6 +89,6 @@ fn shell_property(root: &str) -> Result<String, ReadError> {
     } else if kind == VT_UI4 {
         Ok(u32::try_from(&value)?.to_string())
     } else {
-        Err(ReadError::Invalid("Shell property type"))
+        Ok(BSTR::try_from(&value)?.to_string())
     }
 }

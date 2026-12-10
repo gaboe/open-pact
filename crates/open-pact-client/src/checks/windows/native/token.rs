@@ -1,7 +1,10 @@
 use std::ptr;
 
-use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, LocalFree};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, ERROR_INSUFFICIENT_BUFFER, GetLastError, HANDLE, LocalFree,
+};
 use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
+use windows_sys::Win32::Security::LookupAccountSidW;
 use windows_sys::Win32::Security::{
     CheckTokenMembership, CreateWellKnownSid, GetTokenInformation, IsWellKnownSid, PSID,
     SECURITY_MAX_SID_SIZE, SID_AND_ATTRIBUTES, TOKEN_GROUPS, TOKEN_QUERY, TOKEN_USER, TokenGroups,
@@ -130,6 +133,27 @@ fn groups(token: &Token) -> Result<Vec<Group>, ReadError> {
             })
         })
         .collect()
+}
+
+/// Whether a SID names an account that exists on this computer or its domain.
+pub(super) fn account_exists(sid: PSID) -> bool {
+    let (mut name_length, mut domain_length, mut kind) = (0u32, 0u32, 0i32);
+    // SAFETY: null buffers of length 0 ask only for the lengths; the SID is valid.
+    let found = unsafe {
+        LookupAccountSidW(
+            ptr::null(),
+            sid,
+            ptr::null_mut(),
+            &mut name_length,
+            ptr::null_mut(),
+            &mut domain_length,
+            &mut kind,
+        )
+    };
+    // The call fails with ERROR_INSUFFICIENT_BUFFER for a SID that it knows, and with
+    // ERROR_NONE_MAPPED for one that it does not.
+    // SAFETY: GetLastError only reads the error code of this thread.
+    found != 0 || unsafe { GetLastError() } == ERROR_INSUFFICIENT_BUFFER
 }
 
 /// The text of a SID, such as `S-1-5-32-544`.

@@ -466,7 +466,7 @@ fn readable(output: CapturedOutput) -> std::io::Result<CapturedOutput> {
     Ok(output)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn capture_limited(
     program: &str,
     args: &[&str],
@@ -582,8 +582,6 @@ fn capture_with(
             }
         }
     };
-    #[cfg(windows)]
-    crate::timings::note_child(&child);
     let grace = Instant::now() + Duration::from_millis(250);
     let mut streams = [String::new(), String::new()];
     let mut stdout_invalid_utf8 = false;
@@ -792,6 +790,7 @@ mod tests {
         assert!(ran.cut && !ran.success);
     }
 
+    #[cfg(unix)]
     fn limited(script: &str, max: usize, may_cut: bool) -> Option<Limited> {
         run_limited(
             "sh",

@@ -106,17 +106,12 @@ fn children_cpu() -> Option<Cpu> {
 
 #[cfg(windows)]
 mod windows {
-    use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::Duration;
 
     use windows_sys::Win32::Foundation::FILETIME;
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
 
     use super::Cpu;
-
-    /// CPU time of the children that the checks started, in units of 100 ns.
-    static CHILD_USER: AtomicU64 = AtomicU64::new(0);
-    static CHILD_KERNEL: AtomicU64 = AtomicU64::new(0);
 
     fn ticks(time: FILETIME) -> u64 {
         (u64::from(time.dwHighDateTime) << 32) | u64::from(time.dwLowDateTime)
@@ -126,56 +121,42 @@ mod windows {
         Duration::from_nanos(ticks.saturating_mul(100))
     }
 
-    fn times(process: windows_sys::Win32::Foundation::HANDLE) -> Option<(u64, u64)> {
+    pub(super) fn own() -> Option<Cpu> {
         let zero = FILETIME {
             dwLowDateTime: 0,
             dwHighDateTime: 0,
         };
         let (mut created, mut exited, mut kernel, mut user) = (zero, zero, zero, zero);
-        // SAFETY: the handle is a live process handle and every pointer is to a local FILETIME.
-        let ok =
-            unsafe { GetProcessTimes(process, &mut created, &mut exited, &mut kernel, &mut user) };
-        (ok != 0).then(|| (ticks(user), ticks(kernel)))
-    }
-
-    pub(super) fn own() -> Option<Cpu> {
-        // SAFETY: GetCurrentProcess returns a pseudo handle that needs no closing.
-        let (user, kernel) = times(unsafe { GetCurrentProcess() })?;
-        Some(Cpu {
-            user: duration(user),
-            system: duration(kernel),
+        // SAFETY: GetCurrentProcess returns a pseudo handle that needs no closing, and every
+        // pointer is to a local FILETIME.
+        let ok = unsafe {
+            GetProcessTimes(
+                GetCurrentProcess(),
+                &mut created,
+                &mut exited,
+                &mut kernel,
+                &mut user,
+            )
+        };
+        (ok != 0).then(|| Cpu {
+            user: duration(ticks(user)),
+            system: duration(ticks(kernel)),
         })
-    }
-
-    pub(super) fn children() -> Option<Cpu> {
-        Some(Cpu {
-            user: duration(CHILD_USER.load(Ordering::Relaxed)),
-            system: duration(CHILD_KERNEL.load(Ordering::Relaxed)),
-        })
-    }
-
-    /// Adds the CPU time of a child that has exited. Windows keeps no running total of children.
-    pub(crate) fn note_child(child: &std::process::Child) {
-        use std::os::windows::io::AsRawHandle;
-        if let Some((user, kernel)) = times(child.as_raw_handle()) {
-            CHILD_USER.fetch_add(user, Ordering::Relaxed);
-            CHILD_KERNEL.fetch_add(kernel, Ordering::Relaxed);
-        }
     }
 }
-
-#[cfg(windows)]
-pub(crate) use windows::note_child;
 
 #[cfg(windows)]
 fn own_cpu() -> Option<Cpu> {
     windows::own()
 }
 
-/// On Windows only the commands that the checks start are counted.
+/// The checks of Windows read the machine natively and start no command, so no child counts.
 #[cfg(windows)]
 fn children_cpu() -> Option<Cpu> {
-    windows::children()
+    Some(Cpu {
+        user: Duration::ZERO,
+        system: Duration::ZERO,
+    })
 }
 
 #[cfg(not(any(unix, windows)))]

@@ -64,7 +64,9 @@ fn windows_parity() {
         println!("reference|{line}");
     }
     let native = batch();
-    println!("native|{}", native.diagnostics);
+    for part in native.diagnostics.split("; ") {
+        println!("native|{part}");
+    }
     let keys: BTreeSet<&String> = reference.keys().chain(native.values.keys()).collect();
     let mut different = Vec::new();
     for key in keys {

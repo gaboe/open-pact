@@ -2143,6 +2143,7 @@ mod tests {
 
     /// Runs an uninstall of a home whose TPM marker names `name_of(home)`. This computer is no
     /// Windows, so the key step fails. Gives the failure, and checks that the files still went.
+    #[cfg(unix)]
     async fn failed_key_step(name_of: impl FnOnce(&Home) -> String) -> (Failure, String) {
         let (_dir, home) = joined_home(false);
         let name = name_of(&home);

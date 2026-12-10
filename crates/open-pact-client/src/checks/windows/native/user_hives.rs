@@ -62,6 +62,11 @@ fn logon_sessions() -> Result<Vec<(u32, String)>, ReadError> {
         if sid.is_null() {
             continue;
         }
+        // Win32_LoggedOnUser, which the script used, names only an account that still exists: the
+        // session of a deleted user lingers, and its hive is gone.
+        if user::is_user_session(kind) && !token::account_exists(sid) {
+            continue;
+        }
         found.push((kind, token::sid_to_string(sid)?));
     }
     Ok(found)

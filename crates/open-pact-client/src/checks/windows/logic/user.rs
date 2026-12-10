@@ -23,7 +23,7 @@ pub(crate) fn user_hives(
     }
     let mut sids: Vec<String> = sessions
         .into_iter()
-        .filter(|(kind, sid)| matches!(kind, 2 | 10 | 11) && is_user_sid(sid))
+        .filter(|(kind, sid)| is_user_session(*kind) && is_user_sid(sid))
         .map(|(_, sid)| sid)
         .collect();
     sids.sort_unstable();
@@ -32,6 +32,12 @@ pub(crate) fn user_hives(
         return Err("no interactive user");
     }
     Ok(sids.into_iter().map(UserHive::Sid).collect())
+}
+
+/// Whether a logon session of this type belongs to an interactive user: 2 (interactive), 10 (remote
+/// interactive) or 11 (cached interactive).
+pub(crate) fn is_user_session(kind: u32) -> bool {
+    matches!(kind, 2 | 10 | 11)
 }
 
 /// `^S-1-(5-21|12-1)-`: the SID of a local, domain or Microsoft account.
