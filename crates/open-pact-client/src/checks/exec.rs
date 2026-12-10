@@ -1,4 +1,4 @@
-use std::io::{Read, Write};
+use std::io::Read;
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -68,7 +68,7 @@ pub(super) fn run_status_strict(program: &str, args: &[&str], timeout: Duration)
         late_exit_is_timeout: true,
         ..Limits::default()
     };
-    let output = capture_with(program, args, None, timeout, limits, POLL, &[]).ok()?;
+    let output = capture_with(program, args, timeout, limits, POLL, &[]).ok()?;
     if output.timed_out
         || output.read_failed
         || output.stdout_invalid_utf8
@@ -122,7 +122,7 @@ pub(super) fn run_limited(
         stderr: Some(STDERR_LIMIT),
         late_exit_is_timeout: false,
     };
-    let output = capture_with(program, args, None, timeout, limits, POLL, env).ok()?;
+    let output = capture_with(program, args, timeout, limits, POLL, env).ok()?;
     limited_from(output, max_stdout, may_cut)
 }
 
@@ -252,7 +252,6 @@ fn spawn(
     program: impl AsRef<std::ffi::OsStr>,
     args: &[&str],
     env: &[(&str, &str)],
-    piped_stdin: bool,
 ) -> std::io::Result<std::process::Child> {
     let mut command = Command::new(program);
     // The job program has no console: a console child gets a window of its own without this.
@@ -261,11 +260,7 @@ fn spawn(
         .args(args)
         .env("LC_ALL", "C")
         .envs(env.iter().copied())
-        .stdin(if piped_stdin {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        })
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -426,7 +421,6 @@ pub fn capture(program: &str, args: &[&str], timeout: Duration) -> std::io::Resu
     readable(capture_with(
         program,
         args,
-        None,
         timeout,
         Limits::default(),
         POLL,
@@ -458,7 +452,7 @@ fn capture_limited(
         stderr: None,
         late_exit_is_timeout: false,
     };
-    capture_with(program, args, None, timeout, limits, poll, &[])
+    capture_with(program, args, timeout, limits, poll, &[])
 }
 
 /// The most bytes that `capture_with` keeps from each stream. None is no limit.
@@ -488,7 +482,6 @@ fn killed(status: &ExitStatus) -> bool {
 fn capture_with(
     program: &str,
     args: &[&str],
-    input: Option<&[u8]>,
     timeout: Duration,
     limits: Limits,
     poll: Duration,
@@ -498,15 +491,7 @@ fn capture_with(
     if !program_exists(program, std::env::var_os("PATH").as_deref()) {
         return Err(std::io::ErrorKind::NotFound.into());
     }
-    let mut child = spawn(program, args, env, input.is_some())?;
-    // A thread writes, so that a child that does not read cannot block the timeout below. The
-    // write fails once the child exits or is killed, and the thread ends with it.
-    if let (Some(input), Some(mut stdin)) = (input, child.stdin.take()) {
-        let input = input.to_vec();
-        thread::spawn(move || {
-            let _ = stdin.write_all(&input);
-        });
-    }
+    let mut child = spawn(program, args, env)?;
     let overflow = Arc::new(AtomicBool::new(false));
     let stderr_overflow = Arc::new(AtomicBool::new(false));
     let readers = [
@@ -1002,7 +987,7 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn a_check_command_stays_in_the_process_group_of_this_process() {
-        let mut child = spawn("sleep", &["5"], &[], false).unwrap();
+        let mut child = spawn("sleep", &["5"], &[]).unwrap();
         let pid = libc::pid_t::try_from(child.id()).unwrap();
         // SAFETY: getpgid only reads the group of a process that this test started.
         let (group_of_child, own_group) = unsafe { (libc::getpgid(pid), libc::getpgid(0)) };
@@ -1032,7 +1017,7 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn a_pid_that_another_process_holds_now_is_not_killed() {
-        let mut child = spawn("sleep", &["30"], &[], false).unwrap();
+        let mut child = spawn("sleep", &["30"], &[]).unwrap();
         let started = start_time(child.id()).expect("a running process has a start time");
         let pid = child.id();
         // The pid is the same and the start time is not: the process of the record is gone.
@@ -1157,7 +1142,6 @@ mod tests {
                 "-c",
                 "/bin/sleep 0.03; printf 'No new software available.\\n'",
             ],
-            None,
             Duration::from_millis(10),
             limits,
             Duration::from_millis(100),
@@ -1293,7 +1277,7 @@ mod unix_resolution_tests {
         let Ok(program) = std::env::var("FICTIONAL_LOOKUP_PROGRAM") else {
             return;
         };
-        let expected = spawn(&program, &["-c", "printf default-path"], &[], false)
+        let expected = spawn(&program, &["-c", "printf default-path"], &[])
             .and_then(|child| child.wait_with_output());
         let actual = capture(&program, &["-c", "printf default-path"], TIMEOUT);
         match (expected, actual) {

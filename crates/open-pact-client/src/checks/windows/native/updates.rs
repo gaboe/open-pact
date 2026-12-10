@@ -9,8 +9,10 @@ use super::registry::{self, Root};
 use super::registry_sections::CURRENT_VERSION;
 use super::{Ctx, Output, dism, localtime};
 
-/// `os_auto_updates`: `on`, `off` or `unknown`. As in windows.ps1, the pause keys are read
-/// before the agent's level is asked, and an agent that cannot be created does not stop them.
+/// `os_auto_updates`: `on`, `off` or `unknown`. The pause keys are read first, so an active pause
+/// decides before the agent's level is asked. When the Windows Update agent cannot be created or
+/// read, the result is `off` if a pause is active and `unknown` otherwise; windows.ps1 returns
+/// `unknown` in that case.
 pub(super) fn auto_updates(ctx: &Ctx) -> Output {
     let mut out = Output::default();
     let agent = settings();
