@@ -4,6 +4,11 @@
 //! the order and the arguments of the signing flow and that it stops at the first failure. They
 //! cannot check that Apple accepts the files: only a release tag in a repository with the Apple
 //! values does.
+
+#![allow(
+    clippy::panic,
+    reason = "integration test: a failed check panics with its message"
+)]
 #![cfg(unix)]
 
 use std::fs;

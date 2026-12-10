@@ -1,6 +1,11 @@
 //! Tests for the release packaging commands (port of scripts/packaging/test_packaging.py).
 //! Each test keeps the name of its Python test method.
 
+#![allow(
+    clippy::panic,
+    reason = "integration test: a failed check panics with its message"
+)]
+
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::fs;

@@ -75,3 +75,8 @@ cast_lossless = "allow"
 print_stdout = "allow"
 # 57 hits (root 53, desktop 4). Owners: S1, S2, S4 (bin waivers); S5 (desktop runner); S7 (desktop client main.rs:4285). Final level: deny (S7).
 print_stderr = "allow"
+
+[workspace.lints.cargo]
+# xtask declares its dependencies before each port uses them, so some are unused until then. The
+# lint is a cargo warning that `-D warnings` does not promote; the other crates have no unused dependency.
+unused_dependencies = "allow"

@@ -6,6 +6,11 @@
 //! the verify script and the release notes live in image_notes.rs, verify_client_release.rs and
 //! release_notes.rs.
 
+#![allow(
+    clippy::panic,
+    reason = "integration test: a failed check panics with its message"
+)]
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
