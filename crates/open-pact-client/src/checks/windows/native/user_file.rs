@@ -11,6 +11,15 @@
 //!
 //! A SYSTEM run then reads a file only when the open handle names the path that it was given, and
 //! the file has one link. A user run reads what the user can read.
+//!
+//! The rule of this module: once `open` has returned a handle, no code touches that path by name
+//! again. Every later check reads the handle (`GetFileInformationByHandle(Ex)`,
+//! `FSCTL_GET_REPARSE_POINT`, `GetFinalPathNameByHandleW`), because a by-name call can follow a link
+//! that the user swapped after the open, to a pipe that the user serves. The one by-name call of
+//! this file is the call of `OpenOptions::open` in `open`. `GetFullPathNameW` runs after it and takes
+//! text only: it reads no file system object. An 8.3 short name in a path cannot be compared with the handle's
+//! final path without a lookup of names, so a SYSTEM run refuses a path with one when the final
+//! path differs from it. The test `by_name_rule` in `logic/user_path.rs` scans the sources for it.
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read};
@@ -25,7 +34,7 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ,
     FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_TYPE_DISK, FileIdBothDirectoryInfo,
     FileIdBothDirectoryRestartInfo, GetFileInformationByHandle, GetFileInformationByHandleEx,
-    GetFileType, GetFinalPathNameByHandleW, GetFullPathNameW, GetLongPathNameW, SECURITY_ANONYMOUS,
+    GetFileType, GetFinalPathNameByHandleW, GetFullPathNameW, SECURITY_ANONYMOUS,
     SECURITY_SQOS_PRESENT,
 };
 use windows_sys::Win32::System::IO::DeviceIoControl;
@@ -33,6 +42,7 @@ use windows_sys::Win32::System::Ioctl::FSCTL_GET_REPARSE_POINT;
 
 use super::super::logic::browsers::{Directory, Failure};
 use super::super::logic::nt_buffers::{self, Link};
+use super::super::logic::user_path;
 use super::error::ReadError;
 use super::wide;
 use crate::home_fs::{self, Kind, Opened};
@@ -177,32 +187,49 @@ pub(super) fn directories(path: &str, system: bool) -> Result<Vec<Directory>, Fa
     }
 }
 
-/// `Test-Path -PathType Leaf` for a path of a user: a file, not a folder. A symbolic link is
-/// followed one level, and only through the opener: its target is read from the link, refused when
-/// it names a share or a device, and must itself be a file. A link to a missing target is not a
-/// file. A file with another kind of reparse point (a cloud placeholder) is a file.
-pub(super) fn is_file(path: &str, system: bool) -> bool {
+/// What the name at a path is, for `Test-Path -PathType Leaf`.
+enum Leaf {
+    File,
+    NotFile,
+    /// A symbolic link, with its target.
+    Link(String),
+}
+
+/// What the name at `path` is. It opens the name once, with the opener and without following a
+/// link, and reads the handle: a folder is not a file, a symbolic link gives its target, and any
+/// other reparse point (a cloud placeholder, a compressed file) is a file.
+fn leaf(path: &str, system: bool) -> Leaf {
     let Ok(file) = open(path, system, FILE_READ_ATTRIBUTES, false) else {
-        return false;
+        return Leaf::NotFile;
     };
     let Ok(info) = file_information(&file) else {
-        return false;
+        return Leaf::NotFile;
     };
     if info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0 {
-        return false;
+        return Leaf::NotFile;
     }
     if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT == 0 {
-        return true;
+        return Leaf::File;
     }
     let Some(data) = reparse_data(&file) else {
-        return false;
+        return Leaf::NotFile;
     };
     match nt_buffers::symlink_target(&data, path) {
-        Link::NotASymlink => true,
-        Link::Unreadable => false,
-        Link::Target(target) => {
-            probe(&target, system).is_ok_and(|target| !target.directory && !target.reparse_point)
-        }
+        Link::NotASymlink => Leaf::File,
+        Link::Unreadable => Leaf::NotFile,
+        Link::Target(target) => Leaf::Link(target),
+    }
+}
+
+/// `Test-Path -PathType Leaf` for a path of a user: a file, not a folder. A symbolic link is
+/// followed one level, and only through the opener: its target is read from the link, refused when
+/// it names a share or a device, and must itself be a file (a link to a link is not). A link to a
+/// missing target is not a file.
+pub(super) fn is_file(path: &str, system: bool) -> bool {
+    match leaf(path, system) {
+        Leaf::File => true,
+        Leaf::NotFile => false,
+        Leaf::Link(target) => matches!(leaf(&target, system), Leaf::File),
     }
 }
 
@@ -240,7 +267,7 @@ fn read_text_limited(path: &str, system: bool, limit: u64) -> Result<String, Fai
     let unreadable = || Failure("Unreadable user file");
     let mut file = open(path, system, FILE_GENERIC_READ, !system).map_err(|_| unreadable())?;
     if system {
-        check_plain(&file, path).map_err(|_| Failure("Linked user file"))?;
+        check_plain(&file, path)?;
     }
     let mut bytes = Vec::new();
     // One byte more than the limit tells a file that is too big from one that fits.
@@ -274,18 +301,24 @@ fn decode(bytes: &[u8]) -> String {
     }
 }
 
-/// Fails unless the open file is the file at `path`, with no other hard link.
-fn check_plain(file: &File, path: &str) -> Result<(), ReadError> {
-    let handle: HANDLE = file.as_raw_handle();
-    let opened = final_path(handle)?;
-    let expected = long_path(&full_path(&path.replace('/', "\\"))?)?;
+/// Fails unless the open file is the file at `path`, with no other hard link. It reads the handle
+/// and the text of `path`, and touches no name: the final path of the handle is compared with the
+/// text, so a path that has an 8.3 short name never equals it, and is refused as unreadable.
+fn check_plain(file: &File, path: &str) -> Result<(), Failure> {
+    let linked = || Failure("Linked user file");
+    let opened = final_path(file.as_raw_handle()).map_err(|_| linked())?;
+    let expected = full_path(&path.replace('/', "\\")).map_err(|_| linked())?;
     if !home_fs::same_path(&opened, &expected) {
-        return Err(ReadError::Invalid("file path: a link leads elsewhere"));
+        return Err(if user_path::has_short_name(&expected) {
+            Failure("Unreadable user file")
+        } else {
+            linked()
+        });
     }
-    let info = file_information(file)?;
+    let info = file_information(file).map_err(|_| linked())?;
     // The file was opened without following a link at the last name, so a link is the handle.
     if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-        return Err(ReadError::Invalid("file: a link"));
+        return Err(linked());
     }
     home_fs::check(
         Opened {
@@ -295,7 +328,7 @@ fn check_plain(file: &File, path: &str) -> Result<(), ReadError> {
         },
         Kind::File,
     )
-    .map_err(|_| ReadError::Invalid("file: another hard link"))
+    .map_err(|_| linked())
 }
 
 /// Calls a Win32 function that fills a buffer and returns its length: a length above the buffer
@@ -329,7 +362,8 @@ fn final_path(handle: HANDLE) -> Result<String, ReadError> {
     })
 }
 
-/// `GetFullPathName`, without a final separator.
+/// `GetFullPathName`, without a final separator. It works on the text and reads no file system
+/// object.
 fn full_path(path: &str) -> Result<String, ReadError> {
     let path = wide(path);
     let full = into_text("GetFullPathNameW", |buffer, size| {
@@ -337,15 +371,6 @@ fn full_path(path: &str) -> Result<String, ReadError> {
         unsafe { GetFullPathNameW(path.as_ptr(), size, buffer, ptr::null_mut()) }
     })?;
     Ok(full.trim_end_matches('\\').to_owned())
-}
-
-/// `GetLongPathName`: the path with every short 8.3 name written in full.
-fn long_path(path: &str) -> Result<String, ReadError> {
-    let path = wide(path);
-    into_text("GetLongPathNameW", |buffer, size| {
-        // SAFETY: `path` is NUL-terminated, and `buffer` holds `size` UTF-16 units.
-        unsafe { GetLongPathNameW(path.as_ptr(), buffer, size) }
-    })
 }
 
 #[cfg(test)]
@@ -397,7 +422,7 @@ mod tests {
     }
 
     #[test]
-    fn a_short_8_3_name_names_the_same_file() {
+    fn a_short_8_3_name_is_read_by_a_user_run_and_refused_by_a_system_run() {
         let (_dir, root) = tree();
         let path = write_file(
             &root.join("a-long-folder-name-for-the-case\\Preferences"),
@@ -409,10 +434,17 @@ mod tests {
             return;
         };
         let through_short = short.join("Preferences");
+        let through_short = through_short.to_str().expect("text");
+        // A user run opens the name and reads what the user can read. A SYSTEM run cannot compare a
+        // short name with the final path of the handle without a lookup of names, so it refuses it
+        // with the value of a file that cannot be read.
+        assert_eq!(read_text(through_short, false).as_deref(), Ok(PREFERENCES));
         assert_eq!(
-            read_text(through_short.to_str().expect("text"), true).as_deref(),
-            Ok(PREFERENCES)
+            read_text(through_short, true),
+            Err(Failure("Unreadable user file"))
         );
+        // The long spelling of the same file is read.
+        assert_eq!(read_text(&path, true).as_deref(), Ok(PREFERENCES));
     }
 
     #[test]

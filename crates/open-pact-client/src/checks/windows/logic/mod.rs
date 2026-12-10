@@ -15,3 +15,4 @@ pub(crate) mod screensaver;
 pub(crate) mod security;
 pub(crate) mod updates;
 pub(crate) mod user;
+pub(crate) mod user_path;
