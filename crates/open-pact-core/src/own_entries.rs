@@ -19,11 +19,10 @@ pub fn device_auth_statement(
         DeviceAuthPurpose::DeviceStatus => "device-status",
         DeviceAuthPurpose::ManifestHistory => "manifest-history",
     };
-    serde_jcs::to_vec(&serde_json::json!({
+    crate::crypto::canonical_bytes(&serde_json::json!({
         "type": "open-pact-device-auth/v1", "purpose": purpose,
         "pseudonym": pseudonym, "nonce": nonce,
     }))
-    .expect("device authentication fields serialize")
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

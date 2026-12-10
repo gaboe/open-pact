@@ -8,6 +8,29 @@ use std::fmt;
 
 use time::{Date, Duration, Month, OffsetDateTime, PrimitiveDateTime, Time, UtcOffset};
 
+/// The fixed layout, or the looser form that chrono's `NaiveDate` `FromStr` and serde read. The
+/// looser form takes white space around the separators, and in a zone offset a colon that may be
+/// white space, more colons or missing.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Strictness {
+    Strict,
+    Relaxed,
+}
+
+/// Whether a zone offset may be written as `Z`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ZuluSuffix {
+    Accepted,
+    Refused,
+}
+
+/// Whether a leap second `:60` is read as chrono read it, or refused.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LeapSecond {
+    Accepted,
+    Refused,
+}
+
 /// Whole seconds that chrono's `TimeDelta` holds at most: `i64::MAX` milliseconds.
 const MAX_SECS: i64 = i64::MAX / 1000;
 
@@ -35,16 +58,17 @@ pub fn ymd(year: i32, month: u32, day: u32) -> Option<Date> {
 /// Reads `%Y-%m-%d` as chrono's `NaiveDate::parse_from_str` did: up to four year digits after an
 /// optional sign, one or two digits for the month and the day, and white space before each number.
 pub fn parse_date(text: &str) -> Option<Date> {
-    date(text, false)
+    date(text, Strictness::Strict)
 }
 
 /// Reads a date as chrono's `NaiveDate` `FromStr` and serde did: `parse_date`, and white space
 /// also before each `-` and after the day.
 pub fn parse_date_relaxed(text: &str) -> Option<Date> {
-    date(text, true)
+    date(text, Strictness::Relaxed)
 }
 
-fn date(text: &str, relaxed: bool) -> Option<Date> {
+fn date(text: &str, strictness: Strictness) -> Option<Date> {
+    let relaxed = strictness == Strictness::Relaxed;
     let mut text = Cursor(text);
     let year = text.year()?;
     if relaxed {
@@ -138,10 +162,13 @@ impl Cursor<'_> {
     }
 
     /// A zone offset in seconds: `+hh:mm`, with a plain or a Unicode minus sign, and `Z` when
-    /// `zulu` is set. Without `colon_only` the colon may be white space, more colons or missing.
+    /// `zulu` is accepted. The strict form requires the colon. The relaxed form lets the colon be
+    /// white space, more colons or missing.
     /// Hours up to 23 and minutes up to 59.
-    fn offset(&mut self, zulu: bool, colon_only: bool) -> Option<i32> {
-        if zulu && let Some(rest) = self.0.strip_prefix(['Z', 'z']) {
+    fn offset(&mut self, zulu: ZuluSuffix, colon: Strictness) -> Option<i32> {
+        if zulu == ZuluSuffix::Accepted
+            && let Some(rest) = self.0.strip_prefix(['Z', 'z'])
+        {
             self.0 = rest;
             return Some(0);
         }
@@ -151,7 +178,7 @@ impl Cursor<'_> {
         };
         let hours = two_digits(rest.as_bytes(), b'9')?;
         let rest = &rest[2..];
-        let rest = if colon_only {
+        let rest = if colon == Strictness::Strict {
             rest.strip_prefix(':')?
         } else {
             rest.trim_start_matches(|c: char| c == ':' || c.is_whitespace())
@@ -200,7 +227,7 @@ impl Fields {
     /// The instant in UTC. Second 60 is a leap second, which chrono held: it counts as the first
     /// second of the next minute, as chrono's arithmetic did, when `leap` is set and is refused
     /// otherwise. `None` when the fields name no moment or the instant is past the range of `time`.
-    fn instant(&self, leap: bool) -> Option<OffsetDateTime> {
+    fn instant(&self, leap: LeapSecond) -> Option<OffsetDateTime> {
         let (local, is_leap) = self.civil(leap)?;
         let offset = UtcOffset::from_whole_seconds(self.offset).ok()?;
         let at = to_utc(local.assume_offset(offset))?;
@@ -212,14 +239,14 @@ impl Fields {
     }
 
     /// The local date and time, and whether the second was a leap second, which reads as :59.
-    fn civil(&self, leap: bool) -> Option<(PrimitiveDateTime, bool)> {
+    fn civil(&self, leap: LeapSecond) -> Option<(PrimitiveDateTime, bool)> {
         let day = ymd(
             self.year,
             u32::try_from(self.month).ok()?,
             u32::try_from(self.day).ok()?,
         )?;
         let is_leap = self.second == 60;
-        if is_leap && !leap {
+        if is_leap && leap == LeapSecond::Refused {
             return None;
         }
         let second = if is_leap { 59 } else { self.second };
@@ -310,7 +337,7 @@ pub fn rfc3339_auto(t: OffsetDateTime) -> String {
 /// space, the zone `z` or `Z`, the offset sign a Unicode minus, and a leap second `:60` counts as
 /// the first second of the next minute. `None` also when the instant is past the range of `time`.
 pub fn parse_rfc3339(text: &str) -> Option<OffsetDateTime> {
-    strict(text)?.instant(true)
+    strict(text)?.instant(LeapSecond::Accepted)
 }
 
 /// The fields of `text` when it is RFC 3339: the fixed layout `YYYY-MM-DDThh:mm:ss`, a fraction
@@ -336,7 +363,7 @@ fn strict(text: &str) -> Option<Fields> {
     }
     let mut rest = Cursor(text.get(19..)?);
     let nanos = rest.fraction()?;
-    let offset = rest.offset(true, true)?;
+    let offset = rest.offset(ZuluSuffix::Accepted, Strictness::Strict)?;
     if !rest.0.is_empty() {
         return None;
     }
@@ -358,10 +385,10 @@ fn strict(text: &str) -> Option<Fields> {
 /// parts, and the year may carry a sign. A leap second `:60` counts as the first second of the
 /// next minute.
 pub fn parse_relaxed(text: &str) -> Option<OffsetDateTime> {
-    relaxed(text, true)
+    relaxed(text, LeapSecond::Accepted)
 }
 
-fn relaxed(text: &str, leap: bool) -> Option<OffsetDateTime> {
+fn relaxed(text: &str, leap: LeapSecond) -> Option<OffsetDateTime> {
     let mut text = Cursor(text);
     let year = text.year()?;
     text.space();
@@ -385,7 +412,7 @@ fn relaxed(text: &str, leap: bool) -> Option<OffsetDateTime> {
             text.0 = &text.0[3..];
             0
         }
-        _ => text.offset(true, false)?,
+        _ => text.offset(ZuluSuffix::Accepted, Strictness::Relaxed)?,
     };
     text.space();
     if !text.0.is_empty() {
@@ -420,7 +447,7 @@ pub fn parse_iso_with_offset(text: &str) -> Option<OffsetDateTime> {
     text.literal(':')?;
     let second = text.numeric(2)?;
     text.space();
-    let offset = text.offset(false, false)?;
+    let offset = text.offset(ZuluSuffix::Refused, Strictness::Relaxed)?;
     if !text.0.is_empty() {
         return None;
     }
@@ -434,7 +461,7 @@ pub fn parse_iso_with_offset(text: &str) -> Option<OffsetDateTime> {
         nanos: 0,
         offset,
     }
-    .instant(true)
+    .instant(LeapSecond::Accepted)
 }
 
 /// Reads `%d %b %Y %H:%M:%S %z` as chrono's `DateTime::parse_from_str` did, as APT writes release
@@ -453,7 +480,7 @@ pub fn parse_day_month_year_with_offset(text: &str) -> Option<OffsetDateTime> {
     text.literal(':')?;
     let second = text.numeric(2)?;
     text.space();
-    let offset = text.offset(false, false)?;
+    let offset = text.offset(ZuluSuffix::Refused, Strictness::Relaxed)?;
     if !text.0.is_empty() {
         return None;
     }
@@ -467,7 +494,7 @@ pub fn parse_day_month_year_with_offset(text: &str) -> Option<OffsetDateTime> {
         nanos: 0,
         offset,
     }
-    .instant(true)
+    .instant(LeapSecond::Accepted)
 }
 
 /// `checked_add_months` as chrono had it: the same time `months` calendar months later, with the
@@ -508,7 +535,7 @@ impl fmt::Display for Shown {
 /// included. This is only a validity check: the caller keeps the text as written, and the year of
 /// its UTC instant may be past the range of `time`.
 pub fn is_rfc3339(text: &str) -> bool {
-    strict(text).is_some_and(|fields| fields.civil(true).is_some())
+    strict(text).is_some_and(|fields| fields.civil(LeapSecond::Accepted).is_some())
 }
 
 /// Serde for a UTC instant: RFC 3339 with the fraction `SecondsFormat::AutoSi` gives.
@@ -522,7 +549,7 @@ pub mod serde_rfc3339 {
 
     pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<OffsetDateTime, D::Error> {
         let text = String::deserialize(d)?;
-        super::relaxed(&text, false).ok_or_else(|| {
+        super::relaxed(&text, super::LeapSecond::Refused).ok_or_else(|| {
             serde::de::Error::custom(format!("input is not an RFC 3339 time: {text:?}"))
         })
     }
@@ -628,8 +655,8 @@ mod tests {
             ],
         );
         // Claim.time refuses a leap second: the time crate holds none, and no client writes one.
-        assert_eq!(relaxed("2016-12-31T23:59:60Z", false), None);
-        assert!(relaxed("2016-12-31T23:59:59Z", false).is_some());
+        assert_eq!(relaxed("2016-12-31T23:59:60Z", LeapSecond::Refused), None);
+        assert!(relaxed("2016-12-31T23:59:59Z", LeapSecond::Refused).is_some());
     }
 
     #[test]

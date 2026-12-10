@@ -10,6 +10,14 @@ use sha2::{Digest, Sha256};
 
 use crate::Error;
 
+/// Whether a subtree is complete, the flag `b` of RFC 9162 SUBPROOF. A complete subtree is a
+/// prefix of the old tree, so the proof leaves its root out.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Completeness {
+    Complete,
+    Incomplete,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
 pub struct LogHash(pub [u8; 32]);
@@ -72,8 +80,7 @@ pub struct Entry {
 
 impl Entry {
     pub fn leaf_bytes(&self) -> Vec<u8> {
-        serde_jcs::to_vec(&json!({"kind": self.kind, "data": self.data}))
-            .expect("entry body always serializes")
+        crate::crypto::canonical_bytes(&json!({"kind": self.kind, "data": self.data}))
     }
 
     pub fn leaf_hash(&self) -> LogHash {
@@ -264,13 +271,20 @@ impl MerkleCache {
             }
         };
         let mut proof = vec![];
-        self.subproof(m, 0, n, true, &mut proof);
+        self.subproof(m, 0, n, Completeness::Complete, &mut proof);
         Ok(proof)
     }
 
-    fn subproof(&self, m: usize, lo: usize, len: usize, complete: bool, proof: &mut Vec<LogHash>) {
+    fn subproof(
+        &self,
+        m: usize,
+        lo: usize,
+        len: usize,
+        complete: Completeness,
+        proof: &mut Vec<LogHash>,
+    ) {
         if m == len {
-            if !complete {
+            if complete == Completeness::Incomplete {
                 proof.push(self.range_root(lo, len));
             }
             return;
@@ -280,7 +294,7 @@ impl MerkleCache {
             self.subproof(m, lo, k, complete, proof);
             proof.push(self.range_root(lo + k, len - k));
         } else {
-            self.subproof(m - k, lo + k, len - k, false, proof);
+            self.subproof(m - k, lo + k, len - k, Completeness::Incomplete, proof);
             proof.push(self.range_root(lo, k));
         }
     }
@@ -336,21 +350,28 @@ pub fn inclusion_proof(leaves: &[LogHash], m: u64) -> Result<Vec<LogHash>, Error
 
 /// PROOF(m, D[n]) with n = `leaves.len()`, RFC 9162 section 2.1.4.1. Empty when m = n.
 pub fn consistency_proof(leaves: &[LogHash], m: u64) -> Result<Vec<LogHash>, Error> {
-    fn subproof(m: usize, d: &[LogHash], complete: bool) -> Vec<LogHash> {
+    fn subproof(m: usize, d: &[LogHash], complete: Completeness) -> Vec<LogHash> {
         if m == d.len() {
-            return if complete { vec![] } else { vec![root(d)] };
+            return if complete == Completeness::Complete {
+                vec![]
+            } else {
+                vec![root(d)]
+            };
         }
         let k = split(d.len());
         let (mut p, sibling) = if m <= k {
             (subproof(m, &d[..k], complete), root(&d[k..]))
         } else {
-            (subproof(m - k, &d[k..], false), root(&d[..k]))
+            (
+                subproof(m - k, &d[k..], Completeness::Incomplete),
+                root(&d[..k]),
+            )
         };
         p.push(sibling);
         p
     }
     match usize::try_from(m) {
-        Ok(m) if 0 < m && m <= leaves.len() => Ok(subproof(m, leaves, true)),
+        Ok(m) if 0 < m && m <= leaves.len() => Ok(subproof(m, leaves, Completeness::Complete)),
         _ => Err(broken(format!(
             "no consistency proof from size {m} to size {}",
             leaves.len()

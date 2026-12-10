@@ -18,6 +18,10 @@ pub fn generate() -> SigningKey {
     SigningKey::generate()
 }
 
+#[allow(
+    clippy::expect_used,
+    reason = "a P-256 key always encodes as PKCS#8 PEM"
+)]
 pub fn to_pem(key: &SigningKey) -> String {
     key.to_pkcs8_pem(LineEnding::LF)
         .expect("P-256 keys always encode")

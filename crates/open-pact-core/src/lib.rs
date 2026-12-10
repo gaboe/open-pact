@@ -1,3 +1,22 @@
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::fn_params_excessive_bools,
+        clippy::undocumented_unsafe_blocks,
+        clippy::allow_attributes_without_reason,
+        clippy::let_underscore_must_use,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_lossless,
+        clippy::print_stdout,
+        clippy::print_stderr,
+        unsafe_code,
+        missing_debug_implementations
+    )
+)]
+
 mod accept;
 mod builtins;
 mod claim;

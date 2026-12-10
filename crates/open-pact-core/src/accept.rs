@@ -17,7 +17,7 @@ pub fn accept_statement(
     owner: &PublicKey,
     device_key: &PublicKey,
 ) -> Vec<u8> {
-    serde_jcs::to_vec(&json!({
+    crate::crypto::canonical_bytes(&json!({
         "type": "open-pact-accept/v1",
         "pseudonym": device,
         "nonce": nonce,
@@ -26,7 +26,6 @@ pub fn accept_statement(
         "owner_key": owner,
         "device_key": device_key,
     }))
-    .expect("statement fields always serialize")
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -152,7 +152,8 @@ impl Note {
 fn key_id(bytes: &[&[u8]]) -> [u8; 4] {
     let mut h = Sha256::new();
     bytes.iter().for_each(|b| h.update(b));
-    h.finalize()[..4].try_into().expect("4 bytes")
+    let digest = h.finalize();
+    [digest[0], digest[1], digest[2], digest[3]]
 }
 
 fn parse_vkey(vkey: &str, alg: u8) -> Result<(String, [u8; 4], Vec<u8>), Error> {
@@ -377,8 +378,9 @@ impl WitnessKey {
         }
         let body = sig.signature();
         let valid = <[u8; 72]>::try_from(body).ok().and_then(|b| {
-            let timestamp = u64::from_be_bytes(b[..8].try_into().expect("8 bytes"));
-            let signature = ed25519_dalek::Signature::from_bytes(&b[8..].try_into().expect("64"));
+            let [t0, t1, t2, t3, t4, t5, t6, t7, rest @ ..] = b;
+            let timestamp = u64::from_be_bytes([t0, t1, t2, t3, t4, t5, t6, t7]);
+            let signature = ed25519_dalek::Signature::from_bytes(&rest);
             self.key
                 .verify_strict(
                     cosigned_message(checkpoint, timestamp).as_bytes(),

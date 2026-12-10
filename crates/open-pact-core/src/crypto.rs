@@ -15,6 +15,16 @@ fn sha256_hex(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
 }
 
+/// The RFC 8785 canonical JSON bytes of a value this crate builds. serde_jcs fails only on a
+/// non-finite float or on a map key that is not a string, and no such value is built here.
+#[allow(
+    clippy::expect_used,
+    reason = "no value this crate canonicalizes holds a non-finite float or a non-string key"
+)]
+pub(crate) fn canonical_bytes<T: Serialize + ?Sized>(value: &T) -> Vec<u8> {
+    serde_jcs::to_vec(value).expect("canonical JSON of a crate value")
+}
+
 fn is_prefixed_sha256(s: &str, prefix: &str) -> bool {
     s.strip_prefix(prefix)
         .is_some_and(|h| h.len() == 64 && h.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
@@ -116,6 +126,10 @@ impl PublicKey {
         self.0.verify(message, &sig.0).is_ok()
     }
 
+    #[allow(
+        clippy::expect_used,
+        reason = "a P-256 public key always encodes as SPKI DER"
+    )]
     pub(crate) fn spki_der(&self) -> Vec<u8> {
         self.0
             .to_public_key_der()

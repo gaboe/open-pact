@@ -303,7 +303,10 @@ pub fn evaluate(
 /// of such a control runs on the control's own grace from the stored start. `value_starts` holds, per
 /// control, the earliest start of a failing value the device holds under any registration: a
 /// control that waits for acceptance and is collected again starts there, never at its wait.
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "an evaluation takes each of its eight inputs; a struct would only move them"
+)]
 pub fn evaluate_under(
     consented: &Manifest,
     enforced: &Manifest,

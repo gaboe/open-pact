@@ -18,14 +18,13 @@ pub fn enrol_statement(
     owner: &PublicKey,
     device: &PublicKey,
 ) -> Vec<u8> {
-    serde_jcs::to_vec(&json!({
+    crate::crypto::canonical_bytes(&json!({
         "type": "open-pact-enrol/v1",
         "manifest": manifest,
         "invitation": invitation,
         "owner_key": owner,
         "device_key": device,
     }))
-    .expect("statement fields always serialize")
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

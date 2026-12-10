@@ -110,7 +110,7 @@ impl Invitation {
     }
 
     pub fn encode(&self) -> String {
-        let json = serde_jcs::to_vec(self).expect("invitation fields always serialize");
+        let json = crate::crypto::canonical_bytes(self);
         format!("{PREFIX}{}", B64.encode(json))
     }
 
@@ -134,6 +134,10 @@ impl Invitation {
         Ok(invitation)
     }
 
+    #[allow(
+        clippy::expect_used,
+        reason = "decode and Invitation::new both take a parsed log key"
+    )]
     pub fn log_key(&self) -> LogKey {
         LogKey::parse(&self.log).expect("decode checked the log key")
     }

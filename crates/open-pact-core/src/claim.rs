@@ -87,7 +87,7 @@ mod base64_root {
 
 impl Claim {
     pub fn canonical_json(&self) -> Vec<u8> {
-        serde_jcs::to_vec(self).expect("claim fields always serialize")
+        crate::crypto::canonical_bytes(self)
     }
 }
 
