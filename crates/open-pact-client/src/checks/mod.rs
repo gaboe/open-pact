@@ -1,6 +1,7 @@
 mod browsers;
 mod buckets;
 mod common;
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
 mod exec;
 mod hints;
 #[cfg(any(target_os = "linux", test))]

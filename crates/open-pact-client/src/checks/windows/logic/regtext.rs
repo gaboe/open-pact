@@ -30,6 +30,20 @@ pub(crate) fn text(data: &RegData) -> String {
     }
 }
 
+/// `$raw -join "`n"`: the value as the text that PowerShell makes when it joins the lines of an array;
+/// a text and a number stay as they are.
+pub(crate) fn joined_lines(data: &RegData) -> String {
+    match data {
+        RegData::TextList(values) => values.join("\n"),
+        RegData::Bytes(bytes) => bytes
+            .iter()
+            .map(u8::to_string)
+            .collect::<Vec<_>>()
+            .join("\n"),
+        other => text(other),
+    }
+}
+
 /// The string in UTF-16 code units, up to the first NUL.
 pub(crate) fn text_from_utf16(units: &[u16]) -> String {
     let end = units
@@ -76,6 +90,17 @@ mod tests {
         assert_eq!(text(&RegData::Bytes(vec![1, 2, 255])), "1 2 255");
         assert_eq!(text(&RegData::Bytes(Vec::new())), "");
         assert_eq!(text(&RegData::Text("C:\\Windows".into())), "C:\\Windows");
+    }
+
+    #[test]
+    fn lines_are_joined_by_a_line_feed() {
+        assert_eq!(
+            joined_lines(&RegData::TextList(vec!["a".into(), "b".into()])),
+            "a\nb"
+        );
+        assert_eq!(joined_lines(&RegData::Bytes(vec![1, 2])), "1\n2");
+        assert_eq!(joined_lines(&RegData::Text("x y".into())), "x y");
+        assert_eq!(joined_lines(&RegData::Dword(7)), "7");
     }
 
     #[test]

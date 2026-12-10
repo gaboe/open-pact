@@ -1,11 +1,9 @@
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
-use std::time::Duration;
 
 #[cfg(test)]
 use super::buckets;
 use super::buckets::Lock;
-use super::exec::capture_with_stdin;
 use open_pact_core::ControlValue;
 use time::Date;
 #[cfg(any(windows, test))]
@@ -15,22 +13,8 @@ mod native;
 #[cfg(all(windows, test))]
 mod parity;
 
-const POWERSHELL: &str = include_str!("windows.ps1");
-const BATCH_TIMEOUT: Duration = Duration::from_secs(60);
-/// The script goes to stdin, because Windows limits a command line to 32767 characters and the
-/// script is longer. Dot-sourcing keeps its script-level variables, as -Command did.
-const BATCH_BOOTSTRAP: &str = "$r = New-Object IO.StreamReader([Console]::OpenStandardInput(), (New-Object Text.UTF8Encoding $false)); . ([scriptblock]::Create($r.ReadToEnd()))";
-
-fn batch_args() -> [&'static str; 5] {
-    [
-        "-NoLogo",
-        "-NoProfile",
-        "-NonInteractive",
-        "-Command",
-        BATCH_BOOTSTRAP,
-    ]
-}
-
+/// The values of the checks of this machine: one string per key. `native` reads them; the
+/// parsers below turn each string into a control value.
 struct Batch {
     values: BTreeMap<String, String>,
     diagnostics: String,
@@ -469,37 +453,7 @@ fn batch() -> &'static Batch {
         return batch;
     }
     VALUES.get_or_init(|| {
-        let start = std::time::Instant::now();
-        #[cfg(windows)]
-        let native = native::start();
-        let output = capture_with_stdin(
-            &crate::machine::system_powershell().to_string_lossy(),
-            &batch_args(),
-            POWERSHELL.as_bytes(),
-            BATCH_TIMEOUT,
-        );
-        let (values, diagnostics, completed) = match output {
-            Ok(output) => {
-                let diagnostics = format!(
-                    "Windows batch: status={:?}, elapsed={:?}, timeout={}, timeout_limit={BATCH_TIMEOUT:?}, stderr_head={:?}, stdout_bytes={}",
-                    output.status, output.elapsed, output.timed_out,
-                    output.stderr.chars().take(1024).collect::<String>(), output.stdout.len(),
-                );
-                let values = parse_values(&output.stdout);
-                let completed = !output.timed_out
-                    && output.status.is_some_and(|status| status.success());
-                (values, diagnostics, completed)
-            }
-            Err(error) => {
-                let diagnostics = format!(
-                    "Windows batch: elapsed={:?}, process error={error}", start.elapsed()
-                );
-                (BTreeMap::new(), diagnostics, false)
-            }
-        };
-        let batch = Batch { values, diagnostics, completed };
-        #[cfg(windows)]
-        let batch = with_native(batch, native);
+        let batch = collect();
         if !batch.completed {
             eprintln!("warning: {}", batch.diagnostics);
         }
@@ -507,17 +461,29 @@ fn batch() -> &'static Batch {
     })
 }
 
-/// Adds what the native reads gave to what the script gave. A key has one producer, so the two
-/// sets of keys do not meet.
+/// Reads every value, and gives up on a section that is still running after a minute.
 #[cfg(windows)]
-fn with_native(mut batch: Batch, native: native::Running) -> Batch {
-    let collected = native.finish(BATCH_TIMEOUT);
-    batch.values.extend(collected.values);
-    batch.diagnostics = format!("{}; {}", batch.diagnostics, collected.diagnostics);
-    batch.completed &= collected.completed;
-    batch
+fn collect() -> Batch {
+    const BATCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+    let collected = native::start().finish(BATCH_TIMEOUT);
+    Batch {
+        values: collected.values,
+        diagnostics: collected.diagnostics,
+        completed: collected.completed,
+    }
 }
 
+/// There are no native reads off Windows. The contract tests of this module feed their own values.
+#[cfg(not(windows))]
+fn collect() -> Batch {
+    Batch {
+        values: BTreeMap::new(),
+        diagnostics: "no native Windows reads on this platform".to_owned(),
+        completed: false,
+    }
+}
+
+#[cfg(test)]
 fn parse_values(out: &str) -> BTreeMap<String, String> {
     out.split_inclusive('\n')
         .filter_map(|line| {
@@ -950,12 +916,6 @@ mod tests {
         let now = time::OffsetDateTime::now_utc().unix_timestamp();
         // 2000-01-01T00:00:00Z.
         assert!(epoch > 946_684_800 && epoch <= now, "{epoch}");
-    }
-
-    #[test]
-    fn batch_command_line_stays_far_below_the_windows_limit() {
-        let line = format!("powershell.exe {}", batch_args().join(" "));
-        assert!(line.len() < 8000, "{} characters", line.len());
     }
 
     #[test]

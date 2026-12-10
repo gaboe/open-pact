@@ -172,7 +172,7 @@ fn own_cpu() -> Option<Cpu> {
     windows::own()
 }
 
-/// On Windows only the commands that the checks start are counted (the PowerShell batch).
+/// On Windows only the commands that the checks start are counted.
 #[cfg(windows)]
 fn children_cpu() -> Option<Cpu> {
     windows::children()

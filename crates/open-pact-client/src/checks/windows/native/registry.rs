@@ -24,6 +24,14 @@ pub(super) enum Root {
     User(String),
 }
 
+/// A value as the registry holds it, or why there is none.
+pub(super) enum Raw {
+    MissingKey,
+    MissingValue,
+    Value(RegData),
+    Denied,
+}
+
 /// What reading one value gave.
 pub(super) enum Read {
     MissingKey,
@@ -75,10 +83,28 @@ pub(super) fn exists(root: &Root, sub: &str) -> Option<bool> {
 
 /// Reads value `name` of key `sub` as PowerShell would show it.
 pub(super) fn read(root: &Root, sub: &str, name: &str) -> Read {
+    match read_raw(root, sub, name) {
+        Raw::Value(data) => Read::Value(regtext::text(&data)),
+        Raw::MissingValue => Read::MissingValue,
+        Raw::MissingKey => Read::MissingKey,
+        Raw::Denied => Read::Denied,
+    }
+}
+
+/// A value as the text that `-join "`n"` makes of it. `None` for a missing value or key.
+pub(super) fn joined_value(root: &Root, sub: &str, name: &str) -> Option<Option<String>> {
+    match read_raw(root, sub, name) {
+        Raw::Value(data) => Some(Some(regtext::joined_lines(&data))),
+        Raw::MissingValue => Some(None),
+        Raw::MissingKey | Raw::Denied => None,
+    }
+}
+
+fn read_raw(root: &Root, sub: &str, name: &str) -> Raw {
     let key = match open(root, sub) {
         Ok(key) => key,
-        Err(ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND) => return Read::MissingKey,
-        Err(_) => return Read::Denied,
+        Err(ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND) => return Raw::MissingKey,
+        Err(_) => return Raw::Denied,
     };
     let name = wide(name);
     // The value can grow between the size query and the read: ask again a few times.
@@ -97,13 +123,13 @@ pub(super) fn read(root: &Root, sub: &str, name: &str) -> Read {
             )
         };
         if status == ERROR_FILE_NOT_FOUND {
-            return Read::MissingValue;
+            return Raw::MissingValue;
         }
         if status != ERROR_SUCCESS {
-            return Read::Denied;
+            return Raw::Denied;
         }
         let Ok(capacity) = usize::try_from(size) else {
-            return Read::Denied;
+            return Raw::Denied;
         };
         let mut buffer = vec![0u8; capacity];
         // SAFETY: `buffer` has `size` bytes, which is the length that the call gets.
@@ -121,12 +147,12 @@ pub(super) fn read(root: &Root, sub: &str, name: &str) -> Read {
             continue;
         }
         if status != ERROR_SUCCESS {
-            return Read::Denied;
+            return Raw::Denied;
         }
         buffer.truncate(usize::try_from(size).unwrap_or(0));
-        return Read::Value(regtext::text(&data(kind, buffer)));
+        return Raw::Value(data(kind, buffer));
     }
-    Read::Denied
+    Raw::Denied
 }
 
 /// The value that `bytes` hold for the registry type `kind`. A number of the wrong size is bytes.

@@ -457,8 +457,9 @@ pub const CONNECT_REUSE_SECS: i64 = 5 * 60;
 const CHECK_MARGIN_SECS: i64 = 30;
 /// How often a device that sends on any network, off the VPN, runs its checks.
 const ELSEWHERE_CHECK_SECS: i64 = 5 * 60;
-/// The shortest check period on Windows, where one check starts PowerShell. Lower it only after
-/// `check --dry-run --timings` shows a median cost the fleet accepts.
+/// The shortest check period on Windows. It was set when one check started PowerShell. Lower it
+/// only after `check --dry-run --timings` shows a median cost of the native reads that the fleet
+/// accepts.
 const WINDOWS_CHECK_FLOOR_SECS: i64 = 5 * 60;
 
 fn check_floor_secs() -> i64 {

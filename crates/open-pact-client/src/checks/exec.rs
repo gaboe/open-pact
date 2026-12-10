@@ -215,8 +215,6 @@ pub struct CapturedOutput {
         allow(dead_code)
     )]
     pub read_failed: bool,
-    #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
-    pub elapsed: Duration,
     pub stdout: String,
     pub stderr: String,
 }
@@ -430,7 +428,7 @@ pub fn capture(program: &str, args: &[&str], timeout: Duration) -> std::io::Resu
 
 /// Like [`capture`], and writes `input` to the child's stdin, then closes it. A script sent this
 /// way does not count against the command line limit of the platform.
-#[cfg(any(windows, test))]
+#[cfg(test)]
 pub fn capture_with_stdin(
     program: &str,
     args: &[&str],
@@ -517,7 +515,6 @@ fn capture_with(
     poll: Duration,
     env: &[(&str, &str)],
 ) -> std::io::Result<CapturedOutput> {
-    let start = Instant::now();
     #[cfg(unix)]
     if !program_exists(program, std::env::var_os("PATH").as_deref()) {
         return Err(std::io::ErrorKind::NotFound.into());
@@ -658,7 +655,6 @@ fn capture_with(
         stderr_complete,
         stopped_on_limit,
         read_failed,
-        elapsed: start.elapsed(),
         stdout,
         stderr,
     })
@@ -743,7 +739,6 @@ mod tests {
             stderr_complete: true,
             stopped_on_limit: false,
             read_failed: false,
-            elapsed: Duration::ZERO,
             stdout: stdout.to_owned(),
             stderr: String::new(),
         }

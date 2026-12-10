@@ -6,6 +6,7 @@
 //! fallback value that the PowerShell `catch` gave. The parsers in windows.rs stay as they are.
 
 mod bitlocker;
+mod browsers;
 mod com;
 mod defender;
 mod dism;
@@ -18,6 +19,7 @@ mod registry_sections;
 mod security_sections;
 mod token;
 mod updates;
+mod user_file;
 mod user_hives;
 mod win32_sections;
 mod wmi;
@@ -92,6 +94,7 @@ const SECTIONS: &[Section] = &[
     ("work_account", win32_sections::work_account),
     ("os_auto_updates", updates::auto_updates),
     ("patch_date", updates::patch_date),
+    ("browsers", browsers::read),
 ];
 
 enum Message {

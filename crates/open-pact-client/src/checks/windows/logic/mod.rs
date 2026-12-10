@@ -3,6 +3,7 @@
 //! them on any machine.
 
 pub(crate) mod bitlocker;
+pub(crate) mod browsers;
 pub(crate) mod cim;
 pub(crate) mod defender;
 pub(crate) mod eventlog;

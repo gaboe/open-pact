@@ -106,7 +106,7 @@ fn extension(path: &str) -> Result<&str, &'static str> {
 }
 
 /// `[IO.Path]::IsPathRooted` of .NET Framework.
-fn is_rooted(path: &str) -> Result<bool, &'static str> {
+pub(crate) fn is_rooted(path: &str) -> Result<bool, &'static str> {
     check_path_chars(path)?;
     let mut chars = path.chars();
     Ok(matches!(
