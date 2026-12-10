@@ -335,12 +335,6 @@ async fn add(State(w): State<Arc<Witness>>, body: String) -> Response {
     let logs: Vec<LogKey> = w.logs.iter().chain(&memory.pinned).cloned().collect();
     match add_checkpoint(&logs, &memory.latest, &req) {
         Ok(cp) => {
-            let Ok(at) = now() else {
-                return text(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "the clock reads before 1970\n".into(),
-                );
-            };
             let previous = memory.latest.insert(cp.origin.clone(), cp.clone());
             if let Err(e) = memory.save(&w.state) {
                 match previous {
@@ -353,6 +347,13 @@ async fn add(State(w): State<Arc<Witness>>, body: String) -> Response {
                     "state not stored\n".into(),
                 );
             }
+            // Read after the save: a save slower than a second must not sign an earlier time.
+            let Ok(at) = now() else {
+                return text(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "the clock reads before 1970\n".into(),
+                );
+            };
             text(StatusCode::OK, w.key.cosign(&w.signer, &cp, at).to_string())
         }
         Err(Refusal::Conflict(size)) => (
@@ -425,7 +426,14 @@ fn http_client() -> anyhow::Result<reqwest::Client> {
 }
 
 /// Demo only: trusts whatever key the URL serves first, then keeps it.
-async fn pin_log_key(w: Arc<Witness>, url: String, http: reqwest::Client) {
+async fn pin_log_key(w: Arc<Witness>, url: String) {
+    let http = match http_client() {
+        Ok(http) => http,
+        Err(e) => {
+            eprintln!("cannot build the HTTPS client for the log key from {url}: {e:#}");
+            return;
+        }
+    };
     loop {
         let fetched = async {
             let vkey = http
@@ -526,13 +534,14 @@ async fn serve() -> anyhow::Result<()> {
         }
         if let Some(url) = pin_url {
             eprintln!("WITNESS_LOG_KEY_URL is for demos: the first key {url} serves is trusted");
-            tokio::spawn(pin_log_key(witness.clone(), url, http_client()?));
+            tokio::spawn(pin_log_key(witness.clone(), url));
         }
     }
     let addr = env("LISTEN_ADDR").unwrap_or_else(|| "0.0.0.0:8080".into());
     let listener = tokio::net::TcpListener::bind(&addr).await?;
     eprintln!("listening on {}", listener.local_addr()?);
-    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        .context("install SIGTERM handler")?;
     axum::serve(listener, router(witness))
         .with_graceful_shutdown(async move {
             tokio::select! {

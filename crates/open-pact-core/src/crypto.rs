@@ -19,7 +19,7 @@ fn sha256_hex(bytes: &[u8]) -> String {
 /// non-finite float or on a map key that is not a string, and no such value is built here.
 #[allow(
     clippy::expect_used,
-    reason = "no value this crate canonicalizes holds a non-finite float or a non-string key"
+    reason = "the six callers serialize a json! value or the Claim or Invitation struct, whose serializers cannot fail: their fields are strings, integers, enums, RFC 3339 times and string-keyed maps. A new caller with another type must check this again"
 )]
 pub(crate) fn canonical_bytes<T: Serialize + ?Sized>(value: &T) -> Vec<u8> {
     serde_jcs::to_vec(value).expect("canonical JSON of a crate value")

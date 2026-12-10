@@ -136,7 +136,7 @@ impl Invitation {
 
     #[allow(
         clippy::expect_used,
-        reason = "decode and Invitation::new both take a parsed log key"
+        reason = "log holds a verifier key that LogKey::parse accepts: decode checks it, and both client callers take their invitation from decode. The public log field, Deserialize, and Invitation::new (which does not check the name of its LogKey) can build another value, so this relies on the callers"
     )]
     pub fn log_key(&self) -> LogKey {
         LogKey::parse(&self.log).expect("decode checked the log key")
