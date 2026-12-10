@@ -23,6 +23,5 @@ toml = "1.1.8"
 tempfile = "3"
 yaml-rust2 = { version = "0.13", default-features = false }
 
-[lints.cargo]
-# Each slice declares its crate here before it is ported, so the crate is unused until then.
-unused_dependencies = "allow"
+[lints]
+workspace = true
