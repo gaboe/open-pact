@@ -722,7 +722,8 @@ mod sys {
     /// does too and the two numbers match.
     #[allow(
         clippy::cast_sign_loss,
-        reason = "std sign-extends st_dev too, so the home's device number must match it"
+        clippy::unnecessary_cast,
+        reason = "dev_t is i32 on macOS and u64 on Linux; sign-extend like std MetadataExt::dev()"
     )]
     pub(super) fn device_number(dev: libc::dev_t) -> u64 {
         dev as u64

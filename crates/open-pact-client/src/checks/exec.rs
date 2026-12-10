@@ -237,6 +237,9 @@ fn program_exists(program: &str, path: Option<&std::ffi::OsStr>) -> bool {
 fn default_search_path() -> std::ffi::OsString {
     use std::os::unix::ffi::OsStringExt;
     // confstr supplies the platform's exec search path without consulting PATH.
+    // SAFETY: the buffer pointer and its length, `size`, passed to confstr match the
+    // `size`-byte allocation of `bytes`; confstr writes at most that many bytes. A zero
+    // length with a null pointer only reports the size needed.
     unsafe {
         let size = libc::confstr(libc::_CS_PATH, std::ptr::null_mut(), 0);
         let mut bytes = vec![0; size];
