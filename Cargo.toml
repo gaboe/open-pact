@@ -16,6 +16,11 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "time", "signal"] }
 
+# Release builds ship to testers: strip the symbol table and link with thin LTO.
+[profile.release]
+strip = "symbols"
+lto = "thin"
+
 # The patch-age check hashes every cached APT index within the 3 s check budget, also in
 # the debug build the Linux container tests run.
 [profile.dev.package.sha2]

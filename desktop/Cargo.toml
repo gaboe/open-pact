@@ -26,3 +26,8 @@ gpui-kit-assets = "=0.13.0"
 # The selectable text of the Sent data page (SelectableText); the version that gpui-component uses.
 gpui-base = "=0.13.0"
 gpui-apple = { package = "gpui-pre-apple", version = "=0.3.16", features = ["font-kit"] }
+
+# Release builds ship to testers: strip the symbol table and link with thin LTO.
+[profile.release]
+strip = "symbols"
+lto = "thin"
