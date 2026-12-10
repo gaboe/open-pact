@@ -438,6 +438,16 @@ async fn collect_with_pending(
             None
         }
     };
+    if manifest.is_some()
+        && !config_damaged
+        && !config.auto_send
+        && !config.system_job_pending
+        && !config.join_is_unfinished()
+        && !home.file(crate::schedule::APPLIED).exists()
+    {
+        // The owner's choice, not a setup to finish: the apps word the two differently.
+        report.schedule.job = "no installation record; sending is off; OS job not checked".into();
+    }
     report.manifest = Some(ManifestEvidence {
         signed: enrolment.manifest.clone(),
         enforced: None,

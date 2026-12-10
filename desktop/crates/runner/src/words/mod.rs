@@ -740,7 +740,10 @@ pub struct IssueWords {
     pub waiting_for_it: &'static str,
     pub removed_by_it: &'static str,
     pub not_enrolled: &'static str,
-    pub job_not_installed: &'static str,
+    /// The owner chose no automatic checks.
+    pub job_turned_off: &'static str,
+    /// Automatic checks are wanted or due, and the job is not set up yet.
+    pub job_not_set_up: &'static str,
     pub job_installed_not_checked: &'static str,
     pub job_unknown: &'static str,
     pub job_needs_update: &'static str,
@@ -1317,7 +1320,8 @@ pub(crate) mod wording_checks {
             EN.issue.waiting_for_it,
             EN.issue.removed_by_it,
             EN.issue.not_enrolled,
-            EN.issue.job_not_installed,
+            EN.issue.job_turned_off,
+            EN.issue.job_not_set_up,
             EN.issue.job_installed_not_checked,
             EN.issue.job_unknown,
             EN.issue.job_needs_update,
@@ -1619,7 +1623,8 @@ pub(crate) mod wording_checks {
             (EN.issue.waiting_for_it, CS.issue.waiting_for_it),
             (EN.issue.removed_by_it, CS.issue.removed_by_it),
             (EN.issue.not_enrolled, CS.issue.not_enrolled),
-            (EN.issue.job_not_installed, CS.issue.job_not_installed),
+            (EN.issue.job_turned_off, CS.issue.job_turned_off),
+            (EN.issue.job_not_set_up, CS.issue.job_not_set_up),
             (
                 EN.issue.job_installed_not_checked,
                 CS.issue.job_installed_not_checked,

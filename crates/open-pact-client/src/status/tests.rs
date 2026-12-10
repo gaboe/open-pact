@@ -407,6 +407,51 @@ async fn local_snapshot_points_to_the_online_command() {
 }
 
 #[tokio::test]
+async fn a_local_report_words_a_job_that_the_owner_turned_off_apart_from_one_never_set_up() {
+    let fixture = Fixture::new("approved_ok").await;
+    let _ = std::fs::remove_file(fixture.home.file(crate::schedule::APPLIED));
+    let fixture = &fixture;
+    let job = |config: crate::device_config::DeviceConfig| async move {
+        config.save(&fixture.home).unwrap();
+        fixture.report(false).await.schedule.job
+    };
+    let on = crate::device_config::DeviceConfig {
+        auto_send: true,
+        ..Default::default()
+    };
+    assert_eq!(
+        job(on.clone()).await,
+        "no installation record; OS job not checked"
+    );
+    assert_eq!(
+        job(crate::device_config::DeviceConfig::default()).await,
+        "no installation record; sending is off; OS job not checked"
+    );
+    // A SYSTEM install that waits, or a join that did not finish step 5, is a setup to finish.
+    let pending = crate::device_config::DeviceConfig {
+        system_job_pending: true,
+        ..Default::default()
+    };
+    assert_eq!(
+        job(pending).await,
+        "no installation record; OS job not checked"
+    );
+    let unfinished = crate::device_config::DeviceConfig {
+        join_unfinished: true,
+        ..Default::default()
+    };
+    assert_eq!(
+        job(unfinished).await,
+        "no installation record; OS job not checked"
+    );
+    std::fs::write(fixture.home.file(crate::schedule::APPLIED), b"{}").unwrap();
+    assert_eq!(
+        job(crate::device_config::DeviceConfig::default()).await,
+        "installation recorded; OS job not checked"
+    );
+}
+
+#[tokio::test]
 async fn local_mode_makes_no_requests_and_leaves_live_answers_unknown() {
     for state in STATES {
         let fixture = Fixture::new(state).await;

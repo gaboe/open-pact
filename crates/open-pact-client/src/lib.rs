@@ -45,6 +45,7 @@ macro_rules! print {
     };
 }
 
+pub mod background;
 mod checks;
 mod child_window;
 mod claim;

@@ -29,6 +29,7 @@ pub(crate) const HOME_LEFTOVER_FILES: &[&str] = &[
 pub(crate) const HOME_REMOVE_FILES: &[&str] = &[
     "report-schedule.json",
     STATE,
+    JOB_WAKE,
     "report-state.json.tmp",
     "report-schedule.json.tmp",
     "reports.jsonl",
@@ -48,6 +49,9 @@ const LOCK: &str = "report-schedule.lock";
 const STATE_FORMAT: u32 = 1;
 /// The client version and path that last compared the job with its own definition.
 const JOB_REFRESH: &str = "job-refresh.json";
+/// The empty file whose modification time is the last wake of the job (see `touch_wake`). It holds
+/// no data, so the background indicator reads the time of a wake without a write of the state.
+pub(crate) const JOB_WAKE: &str = "job-wake";
 
 /// The `schedule` commands of the CLI, without the parser.
 #[derive(Clone, Debug)]
@@ -201,6 +205,11 @@ struct State {
     /// in 24 hours. Cleared by a claim that the gateway answers without the client-version reason.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     version_notice: Option<crate::notify::Told>,
+    /// The gateway refused this device at the last answer that carried a verdict: it denied the
+    /// claim, or IT revoked the device. A claim that the gateway accepts clears it. An answer
+    /// without a verdict (waiting for approval, a manifest to sign, off the VPN) changes nothing.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    blocked: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -369,6 +378,11 @@ impl State {
         events: checks::EventMarkerReads,
         compliance: BTreeMap<String, bool>,
     ) {
+        match outcome {
+            Outcome::Denied { .. } | Outcome::NotSent(NotSent::Revoked) => self.blocked = true,
+            Outcome::Accepted { .. } => self.blocked = false,
+            _ => {}
+        }
         match outcome {
             Outcome::NotSent(NotSent::OffVpn) => self.sent(false, now, events, compliance),
             outcome if outcome.delivered() => self.sent(true, now, events, compliance),
@@ -5028,18 +5042,85 @@ pub(crate) fn read_system_job_results(
         .unwrap_or_default()
 }
 
-/// The two facts of the job state that the account of the job may read.
+/// The facts of the job state that the account of the job may read.
 #[derive(Deserialize)]
 struct SystemJobSeen {
     last_check: Option<i64>,
+    /// The gateway refused the device at the last verdict (`State::blocked`).
+    #[serde(default)]
+    blocked: bool,
     #[serde(default)]
     last_results: Option<BTreeMap<String, open_pact_core::ControlValue>>,
 }
 
 fn read_system_job_state(home: &Home) -> Option<SystemJobSeen> {
+    system_job_state_folder(home)?
+        .read_json::<SystemJobSeen>(STATE)
+        .ok()
+        .flatten()
+}
+
+/// The protected state folder of the SYSTEM job of `home`.
+fn system_job_state_folder(home: &Home) -> Option<Home> {
     let folder = system_job_log_path(home).ok()?;
-    let folder = Home(folder.parent()?.to_path_buf());
-    folder.read_json::<SystemJobSeen>(STATE).ok().flatten()
+    Some(Home(folder.parent()?.to_path_buf()))
+}
+
+/// What the state folder of the job says for the background indicator: when the job last woke,
+/// when it last checked, and whether the gateway refused the device at its last verdict. A reader
+/// that cannot read the folder (a SYSTEM job seen by another account) sees nothing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct JobSeen {
+    pub(crate) wake: Option<i64>,
+    pub(crate) last_check: Option<i64>,
+    pub(crate) blocked: bool,
+}
+
+/// Reads `JobSeen` from the state folder of the job that `home` has: the home itself for a user
+/// job, the protected folder for a SYSTEM job. It starts no process and changes no file.
+pub(crate) fn read_job_seen(home: &Home, run_as: RunAs) -> JobSeen {
+    let folder = match run_as {
+        RunAs::User => Some(home.clone()),
+        RunAs::System => system_job_state_folder(home),
+    };
+    let Some(folder) = folder else {
+        return JobSeen::default();
+    };
+    let seen = folder
+        .read_json::<SystemJobSeen>(STATE)
+        .ok()
+        .flatten()
+        .unwrap_or(SystemJobSeen {
+            last_check: None,
+            blocked: false,
+            last_results: None,
+        });
+    JobSeen {
+        wake: std::fs::metadata(folder.file(JOB_WAKE))
+            .and_then(|metadata| metadata.modified())
+            .ok()
+            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+            .and_then(|since| i64::try_from(since.as_secs()).ok()),
+        last_check: seen.last_check,
+        blocked: seen.blocked,
+    }
+}
+
+/// Marks a wake of the job: sets the modification time of the empty `job-wake` file to now. It is
+/// the cheapest write the OS has (no data block, no `fsync`, no rename), and it never touches the
+/// state file that the claim logic owns. A failure is ignored: a heartbeat must never stop a claim,
+/// and a job that cannot write it shows as not responding, which is what the owner should see.
+fn touch_wake(state_home: &Home) {
+    let mut options = OpenOptions::new();
+    options.write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let _ = options
+        .open(state_home.file(JOB_WAKE))
+        .and_then(|file| file.set_modified(std::time::SystemTime::now()));
 }
 
 /// The text that tells the owner how to stop a SYSTEM job: the removal block when the task is not
@@ -5874,6 +5955,9 @@ async fn operate(
                     log.file(JOB_LOG).display()
                 );
             }
+            // A wake is a wake even when the run ends at once: no check due, a claim in progress,
+            // sending off. The indicator reads this time.
+            touch_wake(&state_home);
             let result = run_tick(&home, &state_home, executable).await;
             if let Err(error) = &result {
                 job_log(&home, &format!("error: {error:#}"));
@@ -12293,6 +12377,210 @@ Write-Output 'refused'
             .unwrap();
         assert!(!home.file(STATE).exists(), "no probe, no claim");
         assert!(!home.file(JOB_LOG).exists());
+    }
+
+    /// Sets the modification time of `path` to `secs` Unix seconds, as an old wake would have.
+    fn set_mtime(path: &Path, secs: i64) {
+        let time = std::time::UNIX_EPOCH + Duration::from_secs(secs.unsigned_abs());
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(time)
+            .unwrap();
+    }
+
+    fn mtime_secs(path: &Path) -> i64 {
+        let since = std::fs::metadata(path)
+            .unwrap()
+            .modified()
+            .unwrap()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap();
+        i64::try_from(since.as_secs()).unwrap()
+    }
+
+    #[test]
+    fn a_wake_creates_the_empty_wake_file_and_the_next_wake_moves_its_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home(dir.path().to_path_buf());
+        let now = || time::OffsetDateTime::now_utc().unix_timestamp();
+        touch_wake(&home);
+        let path = home.file(JOB_WAKE);
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), 0, "no data");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        assert!((mtime_secs(&path) - now()).abs() <= 2);
+        set_mtime(&path, now() - 3600);
+        touch_wake(&home);
+        assert!((mtime_secs(&path) - now()).abs() <= 2, "the new wake time");
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), 0);
+        assert_eq!(
+            read_job_seen(&home, RunAs::User).wake,
+            Some(mtime_secs(&path))
+        );
+    }
+
+    #[test]
+    fn a_wake_that_cannot_write_the_file_changes_nothing_and_does_not_panic() {
+        let dir = tempfile::tempdir().unwrap();
+        touch_wake(&Home(dir.path().join("missing folder")));
+        assert!(!dir.path().join("missing folder").exists());
+    }
+
+    #[test]
+    fn a_missing_or_unreadable_state_reads_as_nothing_seen() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home(dir.path().to_path_buf());
+        assert_eq!(read_job_seen(&home, RunAs::User), JobSeen::default());
+        std::fs::write(home.file(STATE), b"not json").unwrap();
+        assert_eq!(read_job_seen(&home, RunAs::User), JobSeen::default());
+        std::fs::write(
+            home.file(STATE),
+            br#"{"vpn_up":true,"last_check":42,"blocked":true}"#,
+        )
+        .unwrap();
+        let seen = read_job_seen(&home, RunAs::User);
+        assert_eq!(
+            (seen.last_check, seen.blocked, seen.wake),
+            (Some(42), true, None)
+        );
+        // A state of an older client has no flag.
+        std::fs::write(home.file(STATE), br#"{"last_check":7}"#).unwrap();
+        assert!(!read_job_seen(&home, RunAs::User).blocked);
+    }
+
+    #[test]
+    fn the_gateway_verdict_sets_and_clears_the_blocked_mark() {
+        let record = |state: &mut State, outcome: Outcome| {
+            state.record(
+                &outcome,
+                10_000,
+                checks::EventMarkerReads::default(),
+                BTreeMap::new(),
+            );
+        };
+        let mut state = State::default();
+        let denied = || Outcome::Denied {
+            reasons: vec!["firewall = off, on required".into()],
+            changed: None,
+        };
+        record(&mut state, denied());
+        assert!(state.blocked);
+        // An answer without a verdict says nothing new.
+        for outcome in [
+            Outcome::NotSent(NotSent::Pending),
+            Outcome::NotSent(NotSent::OffVpn),
+            Outcome::NotSent(NotSent::AcceptPending(open_pact_core::ManifestHash::of(
+                b"x",
+            ))),
+            Outcome::Alarm("fictional".into()),
+        ] {
+            record(&mut state, outcome);
+            assert!(state.blocked);
+        }
+        record(&mut state, Outcome::Accepted { changed: None });
+        assert!(!state.blocked);
+        for outcome in [
+            Outcome::NotSent(NotSent::Pending),
+            Outcome::NotSent(NotSent::OffVpn),
+        ] {
+            record(&mut state, outcome);
+            assert!(!state.blocked);
+        }
+        record(&mut state, Outcome::NotSent(NotSent::Revoked));
+        assert!(state.blocked);
+        // The mark is saved only when set: a state without it keeps its old bytes.
+        assert!(
+            !serde_json::to_string(&State::default())
+                .unwrap()
+                .contains("blocked")
+        );
+        assert!(
+            serde_json::to_string(&state)
+                .unwrap()
+                .contains("\"blocked\":true")
+        );
+    }
+
+    #[tokio::test]
+    async fn every_wake_marks_the_wake_file_even_when_the_job_ends_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = enrolled_home(dir.path());
+        let _gateway = unreachable_gateway(&home);
+        // Sending is off: the run ends before any check, and still it was a wake.
+        run(&home, run_job(), &std::env::current_exe().unwrap())
+            .await
+            .unwrap();
+        let wake = home.file(JOB_WAKE);
+        assert_eq!(std::fs::metadata(&wake).unwrap().len(), 0);
+        assert!(!home.file(STATE).exists(), "the wake file is no state");
+        set_mtime(&wake, 1_000);
+        run(&home, run_job(), &std::env::current_exe().unwrap())
+            .await
+            .unwrap();
+        assert!(mtime_secs(&wake) > 1_000_000);
+    }
+
+    #[tokio::test]
+    async fn an_idle_wake_writes_the_wake_file_and_leaves_the_saved_state_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let probe = listener.local_addr().unwrap().to_string();
+        let home = enrolled_home_with_schedule(dir.path(), Some(&vpn_table(&probe)));
+        let _gateway = unreachable_gateway(&home);
+        agree(&home);
+        let now = time::OffsetDateTime::now_utc().unix_timestamp();
+        save(
+            &home,
+            STATE,
+            &State {
+                vpn_up: true,
+                last_success: Some(now - 60),
+                last_attempt: Some(now - 60),
+                last_check: Some(now - 30),
+                client_version: Some(env!("CARGO_PKG_VERSION").to_owned()),
+                format: STATE_FORMAT,
+                ..State::default()
+            },
+        )
+        .unwrap();
+        let before = std::fs::read(home.file(STATE)).unwrap();
+        let before_time = std::fs::metadata(home.file(STATE))
+            .unwrap()
+            .modified()
+            .unwrap();
+        run(&home, run_job(), &std::env::current_exe().unwrap())
+            .await
+            .unwrap();
+        assert!(
+            (mtime_secs(&home.file(JOB_WAKE)) - now).abs() <= 5,
+            "the wake time is now"
+        );
+        assert_eq!(std::fs::read(home.file(STATE)).unwrap(), before);
+        assert_eq!(
+            std::fs::metadata(home.file(STATE))
+                .unwrap()
+                .modified()
+                .unwrap(),
+            before_time,
+            "an idle wake does not write the state"
+        );
+        drop(listener);
+    }
+
+    #[test]
+    fn the_wake_file_goes_with_the_job_files() {
+        let (_dir, home) = home_with_removable_files();
+        assert!(home.file(JOB_WAKE).exists());
+        remove_home_schedule_files(&home).unwrap();
+        assert!(!home.file(JOB_WAKE).exists());
     }
 
     #[tokio::test]
