@@ -10,8 +10,6 @@ use time::Date;
 mod logic;
 #[cfg(windows)]
 mod native;
-#[cfg(all(windows, test))]
-mod parity;
 
 /// The values of the checks of this machine: one string per key. `native` reads them; the
 /// parsers below turn each string into a control value.

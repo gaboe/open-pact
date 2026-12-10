@@ -9,26 +9,26 @@ use super::registry::{self, Root};
 use super::registry_sections::CURRENT_VERSION;
 use super::{Ctx, Output, dism, localtime};
 
-/// `os_auto_updates`: `on`, `off` or `unknown`.
+/// `os_auto_updates`: `on`, `off` or `unknown`. As in windows.ps1, the pause keys are read
+/// before the agent's level is asked, and an agent that cannot be created does not stop them.
 pub(super) fn auto_updates(ctx: &Ctx) -> Output {
     let mut out = Output::default();
-    let value = match settings() {
-        Ok(settings) => updates::auto_updates(&Sources {
-            policy: &|key, name| registry::policy_value(&Root::Machine, key, name),
-            notification_level: &|| {
-                // SAFETY: a plain COM call on an interface that is alive.
-                unsafe { settings.NotificationLevel() }
-                    .ok()
-                    .map(|level| level.0)
-            },
-            now: ctx.now,
-            local_to_utc: &localtime::local_to_utc,
-        }),
-        Err(error) => {
-            out.note("Windows Update agent", &error);
-            "unknown"
-        }
-    };
+    let agent = settings();
+    if let Err(error) = &agent {
+        out.note("Windows Update agent", error);
+    }
+    let value = updates::auto_updates(&Sources {
+        policy: &|key, name| registry::policy_value(&Root::Machine, key, name),
+        notification_level: &|| {
+            let settings = agent.as_ref().ok()?;
+            // SAFETY: a plain COM call on an interface that is alive.
+            unsafe { settings.NotificationLevel() }
+                .ok()
+                .map(|level| level.0)
+        },
+        now: ctx.now,
+        local_to_utc: &localtime::local_to_utc,
+    });
     out.emit("os_auto_updates", value);
     out
 }

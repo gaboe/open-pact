@@ -459,6 +459,30 @@ mod tests {
         assert_eq!(check(&[], 3), "on");
     }
 
+    fn check_with_refused_agent(policy: &dyn Fn(&str, &str) -> String) -> &'static str {
+        auto_updates(&Sources {
+            policy,
+            notification_level: &|| None,
+            now: NOW,
+            local_to_utc: &|naive| Some(naive),
+        })
+    }
+
+    #[test]
+    fn a_pause_reads_off_when_the_agent_is_refused() {
+        let ux = r"SOFTWARE\Microsoft\WindowsUpdate\UX\Settings";
+        let future = iso(NOW + 5 * 86_400);
+        let paused = |key: &str, name: &str| {
+            if key == ux && name == "PauseUpdatesExpiryTime" {
+                future.clone()
+            } else {
+                String::new()
+            }
+        };
+        assert_eq!(check_with_refused_agent(&paused), "off");
+        assert_eq!(check_with_refused_agent(&|_, _| String::new()), "unknown");
+    }
+
     #[test]
     fn the_agent_level_is_read_last() {
         // A disabled policy decides before the agent is asked.

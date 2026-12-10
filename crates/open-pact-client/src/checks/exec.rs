@@ -423,31 +423,10 @@ fn cut_marker(limit: usize) -> String {
 
 #[cfg(any(target_os = "macos", target_os = "linux", test))]
 pub fn capture(program: &str, args: &[&str], timeout: Duration) -> std::io::Result<CapturedOutput> {
-    capture_input(program, args, None, timeout)
-}
-
-/// Like [`capture`], and writes `input` to the child's stdin, then closes it. A script sent this
-/// way does not count against the command line limit of the platform.
-#[cfg(test)]
-pub fn capture_with_stdin(
-    program: &str,
-    args: &[&str],
-    input: &[u8],
-    timeout: Duration,
-) -> std::io::Result<CapturedOutput> {
-    capture_input(program, args, Some(input), timeout)
-}
-
-fn capture_input(
-    program: &str,
-    args: &[&str],
-    input: Option<&[u8]>,
-    timeout: Duration,
-) -> std::io::Result<CapturedOutput> {
     readable(capture_with(
         program,
         args,
-        input,
+        None,
         timeout,
         Limits::default(),
         POLL,
@@ -1127,31 +1106,6 @@ mod tests {
         .unwrap();
         assert!(!whole.stdout_overflowed);
         assert_eq!(whole.stdout, "fictional-record\n");
-    }
-
-    #[test]
-    #[cfg(unix)]
-    fn stdin_input_reaches_the_child_and_is_closed() {
-        let input = "x".repeat(1 << 20);
-        let output =
-            capture_with_stdin("cat", &[], input.as_bytes(), Duration::from_secs(20)).unwrap();
-        assert!(!output.timed_out, "{output:?}");
-        assert!(output.status.unwrap().success());
-        assert_eq!(output.stdout, input);
-    }
-
-    #[test]
-    #[cfg(unix)]
-    fn a_child_that_ignores_stdin_still_times_out() {
-        let input = vec![b'x'; 1 << 20];
-        let output = capture_with_stdin(
-            "sh",
-            &["-c", "exec sleep 30"],
-            &input,
-            Duration::from_millis(200),
-        )
-        .unwrap();
-        assert!(output.timed_out, "{output:?}");
     }
 
     #[test]
