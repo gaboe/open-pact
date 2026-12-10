@@ -1328,9 +1328,10 @@ fn a_downloaded_file_that_is_no_plain_file_is_not_copied() {
     }
 }
 
-/// Runs install-desktop.sh on a Mac of the machine type `machine` (what uname -m prints). The stub
-/// curl records a call; the guard must stop the script before its first download.
-fn run_installer_on(machine: &str) -> (std::process::Output, bool) {
+/// Runs install-desktop.sh on a Mac of the machine type `machine` (what uname -m prints) whose
+/// hardware reports `hw_arm64` for sysctl hw.optional.arm64 (1 on Apple Silicon, empty on Intel). The
+/// stub curl records a call; the guard must stop the script before its first download.
+fn run_installer_on(machine: &str, hw_arm64: &str) -> (std::process::Output, bool) {
     let work = tempfile::tempdir().unwrap();
     let bin = work.path().join("bin");
     fs::create_dir(&bin).unwrap();
@@ -1340,6 +1341,10 @@ fn run_installer_on(machine: &str) -> (std::process::Output, bool) {
             "uname",
             format!("case \"$1\" in -s) echo Darwin ;; -m) echo {machine} ;; esac\n"),
         ),
+        (
+            "sysctl",
+            format!("case \"$*\" in \"-n hw.optional.arm64\") echo '{hw_arm64}' ;; *) exit 1 ;; esac\n"),
+        ),
         ("curl", format!("touch {}\nexit 99\n", called.display())),
     ];
     for (name, body) in stubs {
@@ -1347,8 +1352,23 @@ fn run_installer_on(machine: &str) -> (std::process::Output, bool) {
         fs::write(&path, format!("#!/bin/sh\n{body}")).unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
     }
+    // The script names sysctl by its full path in a variable. The test runs a copy that points it at the stub.
+    let original = fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/install-desktop.sh"),
+    )
+    .unwrap();
+    assert!(original.contains("sysctl=/usr/sbin/sysctl\n"));
+    let script = work.path().join("install-desktop.sh");
+    fs::write(
+        &script,
+        original.replace(
+            "sysctl=/usr/sbin/sysctl\n",
+            &format!("sysctl={}\n", bin.join("sysctl").display()),
+        ),
+    )
+    .unwrap();
     let output = Command::new("/bin/sh")
-        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/install-desktop.sh"))
+        .arg(&script)
         .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
         .output()
         .unwrap();
@@ -1357,7 +1377,7 @@ fn run_installer_on(machine: &str) -> (std::process::Output, bool) {
 
 #[test]
 fn an_intel_mac_is_refused_before_anything_is_downloaded() {
-    let (output, called) = run_installer_on("x86_64");
+    let (output, called) = run_installer_on("x86_64", "");
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(!output.status.success());
     assert!(
@@ -1369,7 +1389,15 @@ fn an_intel_mac_is_refused_before_anything_is_downloaded() {
 
 #[test]
 fn an_apple_silicon_mac_passes_the_machine_check() {
-    let (output, called) = run_installer_on("arm64");
+    let (output, called) = run_installer_on("arm64", "1");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(called, "{stderr}");
+    assert!(!stderr.contains("Apple Silicon Macs"), "{stderr}");
+}
+
+#[test]
+fn an_apple_silicon_mac_under_rosetta_passes_the_machine_check() {
+    let (output, called) = run_installer_on("x86_64", "1");
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(called, "{stderr}");
     assert!(!stderr.contains("Apple Silicon Macs"), "{stderr}");

@@ -45,12 +45,14 @@ applications=/Applications
 # PATH from deciding.
 pkgutil=/usr/sbin/pkgutil
 stat=/usr/bin/stat
+sysctl=/usr/sbin/sysctl
 
 say() { printf '%s\n' "$*" || true; }
 fail() { printf 'open-pact: %s\n' "$*" >&2 || true; exit 1; }
 
 [ "$(uname -s)" = Darwin ] || fail "this installer is for macOS. On Windows use scoop or install-desktop.ps1."
-[ "$(uname -m)" = arm64 ] || fail "open-pact supports only Apple Silicon Macs (arm64). This Mac is $(uname -m)."
+# The hardware decides, not the shell: a shell under Rosetta reports x86_64 for an Apple Silicon Mac.
+[ "$($sysctl -n hw.optional.arm64 2> /dev/null)" = 1 ] || fail "open-pact supports only Apple Silicon Macs (arm64). This Mac is $(uname -m)."
 
 if [ -n "${OPEN_PACT_DESKTOP_VERSION:-}" ]; then
   api="https://api.github.com/repos/$repo/releases/tags/v$OPEN_PACT_DESKTOP_VERSION"
