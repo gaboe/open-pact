@@ -16,41 +16,6 @@ function PolicyValue($path, $name) {
         return RegValue $path $name
     } catch { return '!' }
 }
-function ScreenUserRoots($isSystem) {
-    if (-not $isSystem) { return 'HKCU:' }
-    $sessions = @(Get-CimInstance Win32_LogonSession -Filter 'LogonType=2 OR LogonType=10 OR LogonType=11' -ErrorAction Stop)
-    $sids = @(foreach ($session in $sessions) {
-        Get-CimAssociatedInstance -InputObject $session -Association Win32_LoggedOnUser -ResultClassName Win32_Account -ErrorAction Stop | ForEach-Object {
-            if ($_.SID -match '^S-1-(5-21|12-1)-') { $_.SID }
-        }
-    }) | Sort-Object -Unique
-    if (@($sids).Count -eq 0) { throw 'No interactive user' }
-    foreach ($sid in $sids) { 'Registry::HKEY_USERS\' + $sid }
-}
-function UserScreenSaver($userRoot) {
-    $local = $userRoot + '\Control Panel\Desktop'
-    $policy = $userRoot + '\Software\Policies\Microsoft\Windows\Control Panel\Desktop'
-    $values = @{}
-    foreach ($name in @('ScreenSaveActive','ScreenSaverIsSecure','ScreenSaveTimeOut','SCRNSAVE.EXE')) {
-        $value = PolicyValue $policy $name
-        if ($value -eq '') { $value = RegValue $local $name }
-        $values[$name] = $value
-    }
-    $exe = $values['SCRNSAVE.EXE']
-    $valid = 'unknown'
-    if ($exe -eq '') { $valid = 'none' }
-    if ($exe -ne '' -and $exe -ne '!') {
-        $exe = $exe.Trim('"')
-        $exe = $exe -replace '(?i)%windir%|%systemroot%', $env:windir
-        if ($exe -notmatch '%' -and [IO.Path]::GetExtension($exe) -eq '.scr') {
-            if (-not [IO.Path]::IsPathRooted($exe)) { $exe = Join-Path $env:windir ('System32\' + $exe) }
-            try {
-                if (Test-Path -LiteralPath $exe -PathType Leaf -ErrorAction Stop) { $valid = 'valid' } else { $valid = 'missing' }
-            } catch {}
-        }
-    }
-    return (@($values['ScreenSaveActive'], $values['ScreenSaverIsSecure'], $values['ScreenSaveTimeOut'], $valid) -join '|')
-}
 $admin = ([Security.Principal.WindowsPrincipal]::new($identity)).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 RunSection {
     try {
@@ -72,22 +37,6 @@ RunSection {
             } else { Emit 'antimalware' '' }
         } catch { Emit 'antimalware' '' }
     }
-}
-RunSection {
-    Emit 'secure_boot' (RegValue 'HKLM:\SYSTEM\CurrentControlSet\Control\SecureBoot\State' 'UEFISecureBootEnabled')
-    Emit 'lock_policy' (RegValue 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System' 'InactivityTimeoutSecs')
-    try {
-        $isSystem = $identity.IsSystem
-        $savers = @(foreach ($userRoot in ScreenUserRoots $isSystem) { UserScreenSaver $userRoot })
-        Emit 'screen_savers' ($savers -join ';')
-    } catch { Emit 'screen_savers' 'unknown' }
-    Emit 'autologin' (RegValue 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon' 'AutoAdminLogon')
-}
-RunSection {
-    $current = Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion'
-    $version = $current.DisplayVersion
-    if (-not $version) { $version = $current.ReleaseId }
-    Emit 'os' (@($current.CurrentBuild, $version, $current.EditionID, $current.InstallationType) -join '|')
 }
 RunSection {
     try {
@@ -269,42 +218,6 @@ RunSection {
 }
 RunSection {
     try {
-        if (-not $admin) { throw 'Privilege required' }
-        Add-Type -TypeDefinition @'
-using System;
-using System.Runtime.InteropServices;
-public static class PactAudit {
-    [StructLayout(LayoutKind.Sequential)]
-    public struct Policy { public Guid Subcategory; public uint Flags; public Guid Category; }
-    [DllImport("advapi32.dll", SetLastError=true)]
-    [return: MarshalAs(UnmanagedType.U1)]
-    public static extern bool AuditQuerySystemPolicy(ref Guid guid, uint count, out IntPtr policy);
-    [DllImport("advapi32.dll")] public static extern void AuditFree(IntPtr buffer);
-    public static uint ProcessCreation() {
-        Guid guid = new Guid("0cce922b-69ae-11d9-bed3-505054503030");
-        IntPtr buffer;
-        if (!AuditQuerySystemPolicy(ref guid, 1, out buffer)) { throw new System.ComponentModel.Win32Exception(); }
-        try { return ((Policy)Marshal.PtrToStructure(buffer, typeof(Policy))).Flags; }
-        finally { AuditFree(buffer); }
-    }
-}
-'@ -ErrorAction Stop
-        $flags = [PactAudit]::ProcessCreation()
-        $commandLine = PolicyValue 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System\Audit' 'ProcessCreationIncludeCmdLine_Enabled'
-        Emit 'process_audit' ([string]$flags + '|' + $commandLine)
-    } catch { Emit 'process_audit' 'unknown' }
-}
-RunSection {
-    $machine = PolicyValue 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\PowerShell\ScriptBlockLogging' 'EnableScriptBlockLogging'
-    try {
-        $users = @(foreach ($userRoot in ScreenUserRoots $identity.IsSystem) {
-            PolicyValue ($userRoot + '\SOFTWARE\Policies\Microsoft\Windows\PowerShell\ScriptBlockLogging') 'EnableScriptBlockLogging'
-        })
-        Emit 'powershell_logging' ($machine + '|' + ($users -join ';'))
-    } catch { Emit 'powershell_logging' ($machine + '|!') }
-}
-RunSection {
-    try {
         $au = New-Object -ComObject Microsoft.Update.AutoUpdate
         $settings = $au.Settings
         $disabled = PolicyValue 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU' 'NoAutoUpdate'
@@ -372,54 +285,6 @@ RunSection {
         Emit 'uptime_days' (Age $boot 'days')
     } catch { Emit 'uptime_days' 'unknown' }
 }
-RunSection {
-    try {
-        Add-Type -TypeDefinition @'
-using System;
-using System.Runtime.InteropServices;
-public static class PactModals {
-    [DllImport("netapi32.dll")] static extern int NetUserModalsGet(string server, int level, out IntPtr buffer);
-    [DllImport("netapi32.dll")] static extern int NetApiBufferFree(IntPtr buffer);
-    public static int MinPasswordLength() {
-        IntPtr buffer;
-        int status = NetUserModalsGet(null, 0, out buffer);
-        if (status != 0) { throw new System.ComponentModel.Win32Exception(status); }
-        try { return Marshal.ReadInt32(buffer, 0); }
-        finally { NetApiBufferFree(buffer); }
-    }
-}
-'@ -ErrorAction Stop
-        $raw = [PactModals]::MinPasswordLength()
-        if ($raw -lt 0) { throw 'Unreadable minimum length' }
-        Emit 'password_min_length' ($raw.ToString([Globalization.CultureInfo]::InvariantCulture))
-    } catch { [Console]::Error.WriteLine('password_min_length: ' + $_.Exception.Message); Emit 'password_min_length' 'unknown' }
-}
-RunSection {
-    try {
-        $account = $identity
-        if ($identity.IsSystem) {
-            Add-Type -TypeDefinition @'
-using System;
-using System.Runtime.InteropServices;
-public static class PactConsoleToken {
-    [DllImport("kernel32.dll")] public static extern uint WTSGetActiveConsoleSessionId();
-    [DllImport("wtsapi32.dll", SetLastError=true)] public static extern bool WTSQueryUserToken(uint session, out IntPtr token);
-    [DllImport("kernel32.dll")] public static extern bool CloseHandle(IntPtr token);
-}
-'@ -ErrorAction Stop
-            $token = [IntPtr]::Zero
-            if (-not [PactConsoleToken]::WTSQueryUserToken([PactConsoleToken]::WTSGetActiveConsoleSessionId(), [ref]$token)) { throw 'No console user token' }
-            try { $account = [Security.Principal.WindowsIdentity]::new($token) }
-            finally { [PactConsoleToken]::CloseHandle($token) | Out-Null }
-        }
-        try {
-            if ($null -eq $account.Groups) { throw 'No token groups' }
-            if (@($account.Groups | Where-Object { $_.Value -eq 'S-1-5-32-544' }).Count -gt 0) { Emit 'work_account' 'admin' }
-            else { Emit 'work_account' 'standard' }
-        } finally { if ($identity.IsSystem) { $account.Dispose() } }
-    } catch { Emit 'work_account' 'unknown' }
-}
-
 # Reads a user file. A SYSTEM run reads it only when the open handle names the path it was given and the file has one link.
 function ReadUserText($path) {
     if ($identity.IsSystem -and -not ('PactUserFile' -as [type])) {

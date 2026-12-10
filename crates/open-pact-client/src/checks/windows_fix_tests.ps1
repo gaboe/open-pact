@@ -70,11 +70,6 @@ try {
         $actual = (Tokens @(Section 'patch_date')).patch_date
         Assert ($actual -eq '') "Expected unknown future date, got $actual"
     }
-    Case '8 ReleaseId reaches the legacy lifecycle row' {
-        function Get-ItemProperty { return [pscustomobject]@{CurrentBuild='17763';ReleaseId='1809';EditionID='EnterpriseS';InstallationType='Client'} }
-        $actual = (Tokens @(Section 'os')).os
-        Assert ($actual -eq '17763|1809|EnterpriseS|Client') "Expected legacy release, got $actual"
-    }
     Case '4 hidden Chromium and Firefox profiles are discovered' {
         foreach ($firefox in @($false,$true)) {
             $data = Join-Path $root ([Guid]::NewGuid().ToString())
@@ -156,33 +151,6 @@ try {
         $actual = @(FirefoxBrowser $root (Join-Path $root 'firefox.exe') 'user')
         Assert ($actual[0].policy.policies.Preferences['browser.safebrowsing.malware.enabled'] -eq 0) 'Known Firefox mandatory off policy was lost'
     }
-    Case '2 screen-saver executable must exist' {
-        $exe = Join-Path $root 'fictional.scr'
-        function RegValue($path,$name) {
-            switch ($name) {
-                'ScreenSaveActive' { return '1' }
-                'ScreenSaverIsSecure' { return '1' }
-                'ScreenSaveTimeOut' { return '300' }
-                'SCRNSAVE.EXE' { return $exe }
-            }
-            return ''
-        }
-        function PolicyValue($path,$name) { return '' }
-        Assert ((UserScreenSaver 'user') -eq '1|1|300|missing') 'Missing executable was accepted'
-        New-Item -ItemType Directory -Path $root -Force | Out-Null
-        Set-Content -LiteralPath $exe -Value 'fictional source fixture'
-        Assert ((UserScreenSaver 'user') -eq '1|1|300|valid') 'Existing executable was not established'
-    }
-    Case '11 SYSTEM resolves all interactive users and no SYSTEM hive' {
-        function Get-CimInstance { return @([pscustomobject]@{LogonType=2}, [pscustomobject]@{LogonType=10}) }
-        function Get-CimAssociatedInstance {
-            param($InputObject)
-            return [pscustomobject]@{SID=('S-1-5-21-111-222-333-' + $InputObject.LogonType)}
-        }
-        $actual = @(ScreenUserRoots $true)
-        Assert ($actual.Count -eq 2) 'Interactive users were dropped'
-        Assert (@($actual | Where-Object { $_ -notlike 'Registry::HKEY_USERS\S-1-5-21-*' }).Count -eq 0) 'SYSTEM HKCU was used'
-    }
     Case '1 only installed OS rollups count and partial timestamps stay unknown' {
         $date = [DateTime]::UtcNow.AddDays(-7)
         foreach ($unrelated in @('Package_for_DotNetRollup~31bf3856ad364e35~amd64~~1.0','Package_for_KB890830','Package_for_Defender','Package_for_Office','Package_for_Driver')) {
@@ -217,36 +185,6 @@ try {
         Assert (((Tokens @(Section 'patch_date')).patch_date) -eq '') 'Pending newer build was accepted'
         function Get-WindowsPackage { return [pscustomobject]@{PackageName='Package_for_RollupFix~31bf3856ad364e35~amd64~~26100.9711.1.0';PackageState='NotPresent';InstallTime=$date} }
         Assert (((Tokens @(Section 'patch_date')).patch_date) -eq '') 'NotPresent running build was accepted'
-    }
-    Case '3 screen-saver GPO overrides local enabled values' {
-        $identity = [pscustomobject]@{IsSystem=$false}
-        function RegValue($path,$name) {
-            if ($name -eq 'ScreenSaveActive' -or $name -eq 'ScreenSaverIsSecure') { return '1' }
-            if ($name -eq 'ScreenSaveTimeOut') { return '300' }
-            return ''
-        }
-        function PolicyValue($path,$name) {
-            if ($path -like '*Policies*Desktop' -and $name -eq 'ScreenSaveActive') { return '0' }
-            return ''
-        }
-        $actual = Tokens @(Section 'secure_boot')
-        if ($actual.ContainsKey('screen_savers')) { Assert ($actual.screen_savers -like '0|*') "Expected disabled effective policy, got $($actual.screen_savers)" }
-        else { Assert ($actual.screen_active -eq '0') "Expected disabled effective policy, got $($actual.screen_active)" }
-    }
-    Case '11 SYSTEM reads interactive HKU settings rather than its own desktop' {
-        $identity = [pscustomobject]@{IsSystem=$true}
-        function Get-CimInstance { return [pscustomobject]@{LogonType=2} }
-        function Get-CimAssociatedInstance { return [pscustomobject]@{SID='S-1-5-21-111-222-333-1001'} }
-        function RegValue($path,$name) {
-            if ($path -like 'Registry::HKEY_USERS*') { if ($name -eq 'ScreenSaveActive') { return '0' }; return '' }
-            if ($name -eq 'ScreenSaveActive' -or $name -eq 'ScreenSaverIsSecure') { return '1' }
-            if ($name -eq 'ScreenSaveTimeOut') { return '300' }
-            return ''
-        }
-        function PolicyValue($path,$name) { return '' }
-        $actual = Tokens @(Section 'secure_boot')
-        if ($actual.ContainsKey('screen_savers')) { Assert ($actual.screen_savers -like '0|*') "Expected interactive user's disabled timer, got $($actual.screen_savers)" }
-        else { Assert ($actual.screen_active -eq '0') "Expected interactive user's disabled timer, got SYSTEM $($actual.screen_active)" }
     }
 } finally { Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue }
 if ($failures.Count -gt 0) { throw "$($failures.Count) Windows fix regressions failed: $($failures -join ', ')" }

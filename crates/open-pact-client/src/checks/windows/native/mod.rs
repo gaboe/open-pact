@@ -8,7 +8,11 @@
 mod bitlocker;
 mod com;
 mod error;
+mod registry;
+mod registry_sections;
 mod token;
+mod user_hives;
+mod win32_sections;
 mod wmi;
 
 use std::collections::BTreeMap;
@@ -22,8 +26,12 @@ use error::ReadError;
 struct Ctx {
     /// The token has BUILTIN\Administrators enabled: an elevated token or SYSTEM.
     admin: bool,
+    /// The token user is SYSTEM.
+    system: bool,
     /// `%SystemDrive%`, such as `C:`.
     system_drive: String,
+    /// `%windir%`, such as `C:\Windows`.
+    windir: String,
 }
 
 /// What one section produced: its `key`/value pairs, and the errors that made it fall back.
@@ -47,7 +55,15 @@ impl Output {
 type Section = (&'static str, fn(&Ctx) -> Output);
 
 /// The sections in run order.
-const SECTIONS: &[Section] = &[("bitlocker", bitlocker::read)];
+const SECTIONS: &[Section] = &[
+    ("bitlocker", bitlocker::read),
+    ("desktop", registry_sections::desktop),
+    ("os", registry_sections::os),
+    ("process_audit", win32_sections::process_audit),
+    ("powershell_logging", registry_sections::powershell_logging),
+    ("password_min_length", win32_sections::password_min_length),
+    ("work_account", win32_sections::work_account),
+];
 
 enum Message {
     Section {
@@ -87,10 +103,18 @@ pub(super) fn start() -> Running {
 
 fn worker(sender: &mpsc::Sender<Message>) {
     let _apartment = com::Apartment::enter(com::Kind::Multi);
-    let ctx = Ctx {
-        admin: token::is_administrator().unwrap_or(false),
-        system_drive: std::env::var("SystemDrive").unwrap_or_default(),
+    let (ctx, context_errors) = context();
+    let context_sent = Message::Section {
+        name: "context",
+        output: Output {
+            pairs: Vec::new(),
+            errors: context_errors,
+        },
+        elapsed: Duration::ZERO,
     };
+    if sender.send(context_sent).is_err() {
+        return;
+    }
     for (name, section) in SECTIONS {
         let begin = Instant::now();
         let output = catch_unwind(AssertUnwindSafe(|| section(&ctx))).unwrap_or_else(|_| Output {
@@ -107,6 +131,26 @@ fn worker(sender: &mpsc::Sender<Message>) {
         }
     }
     sender.send(Message::Done).ok();
+}
+
+/// Who runs the check and where. A token that cannot be read counts as a standard user.
+fn context() -> (Ctx, Vec<String>) {
+    let mut errors = Vec::new();
+    let mut flag = |what: &str, answer: Result<bool, ReadError>| {
+        answer.unwrap_or_else(|error| {
+            errors.push(format!("{what}: {error}"));
+            false
+        })
+    };
+    let admin = flag("administrator", token::is_administrator());
+    let system = flag("SYSTEM", token::is_system());
+    let ctx = Ctx {
+        admin,
+        system,
+        system_drive: std::env::var("SystemDrive").unwrap_or_default(),
+        windir: std::env::var("windir").unwrap_or_default(),
+    };
+    (ctx, errors)
 }
 
 impl Running {

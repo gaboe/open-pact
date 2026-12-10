@@ -55,6 +55,7 @@ jobs:
           $admin = ([Security.Principal.WindowsPrincipal]::new($identity)).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
           $log = Join-Path $root "$label.log"
           "identity=$($identity.Name) administrator=$admin system=$($identity.IsSystem)" | Set-Content $log
+          whoami.exe /groups | Add-Content $log
           $env:OPEN_PACT_PARITY_REFERENCE = Join-Path $root 'reference.ps1'
           $process = Start-Process (Join-Path $root 'tests.exe') -ArgumentList @('windows_parity', '--ignored', '--nocapture', '--test-threads=1') -RedirectStandardOutput "$log.out" -RedirectStandardError "$log.err" -Wait -PassThru -NoNewWindow
           Set-Content (Join-Path $root "$label.exit") $process.ExitCode
@@ -109,6 +110,37 @@ jobs:
             if ((Get-Content (Join-Path $root 'system.exit') -ErrorAction SilentlyContinue) -ne '0') { throw 'parity differs or the run failed for SYSTEM' }
           } finally {
             Unregister-ScheduledTask -TaskName $task -Confirm:$false -ErrorAction SilentlyContinue
+          }
+
+      # work_account: an administrator whose token is filtered has Administrators as deny-only. The log
+      # shows `administrator=False` when the filter applies on this runner.
+      - name: Parity as a non-elevated administrator
+        if: always()
+        shell: powershell
+        run: |
+          $root = $env:PARITY_ROOT
+          $user = 'op_adm_' + [Guid]::NewGuid().ToString('N').Substring(0,8)
+          $password = ConvertTo-SecureString ('Op!7' + [Guid]::NewGuid().ToString('N')) -AsPlainText -Force
+          $task = 'open-pact-parity-' + [Guid]::NewGuid().ToString('N')
+          try {
+            New-LocalUser -Name $user -Password $password -AccountNeverExpires | Out-Null
+            Add-LocalGroupMember -Group (Get-LocalGroup -SID 'S-1-5-32-544') -Member $user
+            $sid = (Get-LocalUser $user).SID.Value
+            & icacls.exe $root /grant "*${sid}:(OI)(CI)M" /T | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw 'ACL failed' }
+            $credential = New-Object PSCredential("$env:COMPUTERNAME\$user", $password)
+            $arguments = "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$(Join-Path $root 'worker.ps1')`" -root `"$root`" -label limitedadmin"
+            $principal = New-ScheduledTaskPrincipal -UserId $credential.UserName -LogonType Password -RunLevel Limited
+            $command = New-ScheduledTaskAction -Execute powershell.exe -Argument $arguments
+            Register-ScheduledTask -TaskName $task -InputObject (New-ScheduledTask -Action $command -Principal $principal) -User $credential.UserName -Password ($credential.GetNetworkCredential().Password) | Out-Null
+            Start-ScheduledTask -TaskName $task
+            $deadline = (Get-Date).AddMinutes(5)
+            while (-not (Test-Path (Join-Path $root 'limitedadmin.exit')) -and (Get-Date) -lt $deadline) { Start-Sleep -Seconds 1 }
+            Get-Content (Join-Path $root 'limitedadmin.log'), (Join-Path $root 'limitedadmin.log.out'), (Join-Path $root 'limitedadmin.log.err') -ErrorAction SilentlyContinue
+            if ((Get-Content (Join-Path $root 'limitedadmin.exit') -ErrorAction SilentlyContinue) -ne '0') { throw 'parity differs or the run failed for the non-elevated administrator' }
+          } finally {
+            Unregister-ScheduledTask -TaskName $task -Confirm:$false -ErrorAction SilentlyContinue
+            Remove-LocalUser -Name $user -ErrorAction SilentlyContinue
           }
 
       - name: Remove the files
