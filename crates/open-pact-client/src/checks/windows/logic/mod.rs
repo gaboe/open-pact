@@ -5,6 +5,7 @@
 pub(crate) mod bitlocker;
 pub(crate) mod cim;
 pub(crate) mod defender;
+pub(crate) mod eventlog;
 pub(crate) mod os;
 pub(crate) mod policy;
 pub(crate) mod regtext;

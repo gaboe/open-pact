@@ -16,7 +16,6 @@ function PolicyValue($path, $name) {
         return RegValue $path $name
     } catch { return '!' }
 }
-$admin = ([Security.Principal.WindowsPrincipal]::new($identity)).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 RunSection {
     try {
         $rollups = @(Get-WindowsPackage -Online -ErrorAction Stop | Where-Object {
@@ -45,117 +44,6 @@ RunSection {
     } catch { Emit 'patch_date' '' }
 }
 
-$now = [DateTime]::UtcNow
-function Age($date, $unit) {
-    if ($null -eq $date -or $date -isnot [DateTime] -or $date.Year -lt 2000) { return 'unknown' }
-    $span = $now - $date.ToUniversalTime()
-    if ($span.Ticks -lt 0) { return 'unknown' }
-    if ($unit -eq 'days') { return [Math]::Floor($span.TotalDays).ToString([Globalization.CultureInfo]::InvariantCulture) }
-    return [Math]::Floor($span.TotalHours).ToString([Globalization.CultureInfo]::InvariantCulture)
-}
-function EventEpoch($date) {
-    if ($null -eq $date) { return 'none' }
-    return [DateTimeOffset]::new($date.ToUniversalTime()).ToUnixTimeSeconds().ToString([Globalization.CultureInfo]::InvariantCulture)
-}
-# Event 104 of the System log is also written when another log is cleared. The name of the cleared
-# log is in the event data (UserData/LogFileCleared/Channel), not in the System header, whose
-# Channel is the log that holds the event. An event of another provider gives $null: it is not a
-# clear event. An event of Microsoft-Windows-Eventlog whose cleared log is empty or unreadable gives
-# '', and the client counts that as a clear of an unknown log.
-function ClearedLogName([string]$xml) {
-    try {
-        $doc = [xml]$xml
-        $provider = $doc.SelectSingleNode("/*[local-name()='Event']/*[local-name()='System']/*[local-name()='Provider']")
-        if ($null -eq $provider -or $provider.GetAttribute('Name') -ne 'Microsoft-Windows-Eventlog') { return $null }
-        $node = $doc.SelectSingleNode("/*[local-name()='Event']/*[local-name()='UserData']/*[local-name()='LogFileCleared']/*[local-name()='Channel']")
-        if ($null -eq $node) { return '' }
-        return ([string]$node.InnerText) -replace '[^A-Za-z0-9 _-]', ''
-    } catch { return '' }
-}
-function EventDate($log, $xpath, $newest) {
-    $query = [Diagnostics.Eventing.Reader.EventLogQuery]::new($log, [Diagnostics.Eventing.Reader.PathType]::LogName, $xpath)
-    $query.ReverseDirection = $newest
-    $reader = [Diagnostics.Eventing.Reader.EventLogReader]::new($query)
-    try {
-        $event = $reader.ReadEvent()
-        if ($null -eq $event) { return $null }
-        try { return $event.TimeCreated } finally { $event.Dispose() }
-    } finally { $reader.Dispose() }
-}
-RunSection {
-    try { Emit 'security_log_cleared_epoch' (EventEpoch (EventDate 'Security' '*[System[EventID=1102]]' $true)) }
-    catch { Emit 'security_log_cleared_epoch' 'unknown' }
-}
-RunSection {
-    # Each oldest record is read once. Both outputs come from it.
-    $oldestSecurity = $null; $oldestSystem = $null; $oldestRead = $false
-    try {
-        if (-not $admin) { throw 'Privilege required' }
-        $oldestSecurity = EventDate 'Security' '*' $false
-        $oldestSystem = EventDate 'System' '*' $false
-        $oldestRead = $true
-    } catch { }
-    try {
-        if (-not $oldestRead) { throw 'Unreadable oldest record' }
-        Emit 'log_retention' ((Age $oldestSecurity 'days') + '|' + (Age $oldestSystem 'days'))
-    } catch { Emit 'log_retention' 'unknown' }
-    try {
-        if (-not $oldestRead) { throw 'Unreadable oldest record' }
-        Emit 'log_oldest_epochs' ((EventEpoch $oldestSecurity) + '|' + (EventEpoch $oldestSystem))
-    } catch { Emit 'log_oldest_epochs' 'unknown' }
-    # InstallTime is a FILETIME (QWORD); InstallDate is Unix seconds (DWORD). Both are readable without elevation.
-    # Each has its own try, so a bad InstallTime falls back to InstallDate.
-    $key = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion'
-    $install = 'unknown'
-    try {
-        $time = RegValue $key 'InstallTime'
-        if ($time -match '^[0-9]+$' -and [long]$time -gt 0) {
-            $stamp = [DateTime]::FromFileTimeUtc([long]$time)
-            # A time before 2000-01-01 is not an install time; InstallDate then decides.
-            if ($stamp.Year -ge 2000) { $install = EventEpoch $stamp }
-        }
-    } catch { }
-    if ($install -eq 'unknown') {
-        try {
-            $date = RegValue $key 'InstallDate'
-            if ($date -match '^[0-9]+$' -and [long]$date -ge 946684800) { $install = $date }
-        } catch { }
-    }
-    Emit 'os_install_epoch' $install
-    # The newest Security clear event is read once for log_cleared@1 and log_clear_events.
-    $securityClear = $null; $securityClearRead = $false
-    try {
-        if (-not $admin) { throw 'Privilege required' }
-        $securityClear = EventDate 'Security' '*[System[EventID=1102]]' $true
-        $securityClearRead = $true
-    } catch { }
-    # log_cleared@1 keeps its read: the newest record of each log, as before.
-    try {
-        if (-not $securityClearRead) { throw 'Unreadable Security clear event' }
-        $clears = @($securityClear; EventDate 'System' '*[System[EventID=104]]' $true) | Where-Object { $null -ne $_ }
-        if (@($clears).Count -eq 0) { Emit 'log_cleared' 'null' }
-        else { Emit 'log_cleared' (($clears | Sort-Object -Descending | Select-Object -First 1).ToUniversalTime().ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", [Globalization.CultureInfo]::InvariantCulture)) }
-    } catch { Emit 'log_cleared' 'unknown' }
-    # log_clear_events feeds log_oldest_record_days@3 only.
-    try {
-        if (-not $securityClearRead) { throw 'Unreadable Security clear event' }
-        # Entries: 1102:<epoch> for the newest Security clear, 104:<epoch>:<Channel> for every System
-        # clear event. Event 104 also records the clearing of other logs, so it names the log it cleared.
-        $entries = @()
-        if ($null -ne $securityClear) { $entries += ('1102:' + (EventEpoch $securityClear)) }
-        $query = [Diagnostics.Eventing.Reader.EventLogQuery]::new('System', [Diagnostics.Eventing.Reader.PathType]::LogName, '*[System[EventID=104]]')
-        $reader = [Diagnostics.Eventing.Reader.EventLogReader]::new($query)
-        try {
-            while ($null -ne ($event = $reader.ReadEvent())) {
-                try {
-                    $channel = ClearedLogName $event.ToXml()
-                    if ($null -ne $channel) { $entries += ('104:' + (EventEpoch $event.TimeCreated) + ':' + $channel) }
-                } finally { $event.Dispose() }
-            }
-        } finally { $reader.Dispose() }
-        if ($entries.Count -eq 0) { Emit 'log_clear_events' 'none' } else { Emit 'log_clear_events' ($entries -join ';') }
-    } catch { Emit 'log_clear_events' 'unknown' }
-}
 RunSection {
     try {
         $au = New-Object -ComObject Microsoft.Update.AutoUpdate

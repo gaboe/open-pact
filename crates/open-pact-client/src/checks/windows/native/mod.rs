@@ -9,6 +9,7 @@ mod bitlocker;
 mod com;
 mod defender;
 mod error;
+mod eventlog;
 mod firewall;
 mod registry;
 mod registry_sections;
@@ -78,6 +79,8 @@ const SECTIONS: &[Section] = &[
     ("defender_ages", security_sections::defender_ages),
     ("defender_state", security_sections::defender_state),
     ("uptime", security_sections::uptime),
+    ("security_cleared", eventlog::security_cleared),
+    ("logs", eventlog::logs),
     ("desktop", registry_sections::desktop),
     ("os", registry_sections::os),
     ("process_audit", win32_sections::process_audit),

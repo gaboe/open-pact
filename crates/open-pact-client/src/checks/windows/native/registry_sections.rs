@@ -8,7 +8,7 @@ use super::error::ReadError;
 use super::registry::{self, Read, Root};
 use super::{Ctx, Output, user_hives};
 
-const CURRENT_VERSION: &str = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion";
+pub(super) const CURRENT_VERSION: &str = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion";
 const DESKTOP: &str = r"Control Panel\Desktop";
 const DESKTOP_POLICY: &str = r"Software\Policies\Microsoft\Windows\Control Panel\Desktop";
 const SCRIPT_BLOCK_LOGGING: &str =

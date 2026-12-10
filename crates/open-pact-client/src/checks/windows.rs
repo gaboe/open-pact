@@ -1231,65 +1231,6 @@ mod tests {
         }
     }
 
-    /// Runs `ClearedLogName` of windows.ps1 on a sample event.
-    #[cfg(windows)]
-    fn cleared_log_name(xml: &str) -> String {
-        let start = POWERSHELL
-            .find("function ClearedLogName")
-            .expect("windows.ps1 defines ClearedLogName");
-        let body = &POWERSHELL[start..];
-        let end = body.find("\n}").expect("the function ends") + 2;
-        let script = format!(
-            "{}\n$name = ClearedLogName $env:PACT_EVENT_XML; if ($null -eq $name) {{ $name = '<skip>' }}; [Console]::Out.Write($name)",
-            &body[..end]
-        );
-        let output = std::process::Command::new(crate::machine::system_powershell())
-            .args([
-                "-NoLogo",
-                "-NoProfile",
-                "-NonInteractive",
-                "-Command",
-                &script,
-            ])
-            .env("PACT_EVENT_XML", xml)
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        String::from_utf8_lossy(&output.stdout).trim().to_owned()
-    }
-
-    #[test]
-    #[cfg(windows)]
-    fn cleared_log_name_comes_from_the_event_data() {
-        let event = |header: &str, cleared: &str| {
-            format!(
-                "<Event xmlns='http://schemas.microsoft.com/win/2004/08/events/event'>\
-                 <System><Provider Name='Microsoft-Windows-Eventlog' Guid='{{fc65ddd8-d6ef-4962-83d5-6e5cfe9ce148}}'/>\
-                 <EventID>104</EventID><Channel>{header}</Channel></System>\
-                 <UserData><LogFileCleared xmlns='http://manifests.microsoft.com/win/2004/08/windows/eventlog'>\
-                 <SubjectUserName>user</SubjectUserName><Channel>{cleared}</Channel></LogFileCleared></UserData></Event>"
-            )
-        };
-        // The System header holds the event; the user data names the cleared log.
-        assert_eq!(
-            cleared_log_name(&event("System", "Application")),
-            "Application"
-        );
-        assert_eq!(cleared_log_name(&event("System", "System")), "System");
-        // Another provider is not a clear event at all.
-        let other = event("System", "System").replace("Microsoft-Windows-Eventlog", "Other");
-        assert_eq!(cleared_log_name(&other), "<skip>");
-        // No user data, an empty name, or unreadable XML names no log: the client counts a clear.
-        assert_eq!(cleared_log_name(&event("System", "")), "");
-        assert_eq!(cleared_log_name("<Event"), "");
-        let bare = "<Event xmlns='http://schemas.microsoft.com/win/2004/08/events/event'><System><Provider Name='Microsoft-Windows-Eventlog'/><Channel>System</Channel></System></Event>";
-        assert_eq!(cleared_log_name(bare), "");
-    }
-
     #[test]
     fn clear_events_count_only_for_the_security_and_the_system_log() {
         // Sample event data of Windows: event 104 of the System log names the log it cleared.
