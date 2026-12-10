@@ -123,6 +123,13 @@ pub(super) fn run_limited(
         late_exit_is_timeout: false,
     };
     let output = capture_with(program, args, None, timeout, limits, POLL, env).ok()?;
+    limited_from(output, max_stdout, may_cut)
+}
+
+/// What `run_limited` makes of a finished run: a stop on purpose, a failure of the command itself
+/// after the limit, or a whole stream. It reads only `output`, so a test can build the run by hand.
+#[cfg(any(target_os = "macos", test))]
+fn limited_from(output: CapturedOutput, max_stdout: usize, may_cut: bool) -> Option<Limited> {
     if output.timed_out || output.stderr_overflowed || !output.stderr_complete || output.read_failed
     {
         return None;
@@ -266,52 +273,108 @@ fn spawn(
         .spawn()
 }
 
+/// A process that descends from the child, with the start time of the process that held its pid when
+/// it was seen. A pid that the system gave to another process since then has another start time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(unix), allow(dead_code))]
+struct Tracked {
+    pid: u32,
+    started: u64,
+}
+
 /// Kills the child, then the processes that it started (`seen`, see `track_descendants`). The
 /// child stays in the process group of this process, which the desktop runner and Ctrl-C signal,
 /// so the tree is found by parent links, not by group. The child goes first, so that a command
 /// that ends because its helper was killed is still read as killed.
-fn kill_tree(child: &mut std::process::Child, seen: &[u32]) {
+fn kill_tree(child: &mut std::process::Child, seen: &[Tracked]) {
     let _ = child.kill();
     kill_descendants(seen);
 }
 
 /// Adds to `seen` every process that now descends from `root`, parents before their children. A
 /// process whose parent exited is no longer found from `root`, so the loop in `capture_with` calls
-/// this on every look and keeps what it saw. Linux reads `/proc/<pid>/task/*/children`, which
-/// needs a kernel with CONFIG_PROC_CHILDREN; without it nothing is found. This code has not run on Linux.
+/// this on every look and keeps what it saw.
+///
+/// Two limits are known. A process whose parent exits between two looks (10 ms) is reparented to
+/// init before it is seen, so a double fork such as `(helper &)` escapes; the process group of the
+/// desktop runner still reaches it. Linux reads `/proc/<pid>/task/*/children`, which needs a kernel
+/// with CONFIG_PROC_CHILDREN (without it nothing is found) and which the kernel documents as exact
+/// only for a stopped task, so a child that starts during a read can be missed until the next look.
 #[cfg(unix)]
-fn track_descendants(seen: &mut Vec<u32>, root: u32) {
+fn track_descendants(seen: &mut Vec<Tracked>, root: u32) {
     let mut pending = vec![root];
     while let Some(parent) = pending.pop() {
-        for child in children_of(parent) {
-            if !seen.contains(&child) {
-                seen.push(child);
+        for pid in children_of(parent) {
+            if !seen.iter().any(|tracked| tracked.pid == pid) {
+                // A process that exited since the listing has no start time and is not kept.
+                if let Some(started) = start_time(pid) {
+                    seen.push(Tracked { pid, started });
+                }
             }
-            pending.push(child);
+            pending.push(pid);
         }
     }
 }
 
 #[cfg(not(unix))]
-fn track_descendants(_: &mut Vec<u32>, _: u32) {}
+fn track_descendants(_: &mut Vec<Tracked>, _: u32) {}
 
-/// SIGKILLs the processes of `seen`, the deepest first. One that already exited is gone (ESRCH).
+/// SIGKILLs the processes of `seen`, parents first: a dead parent cannot start another child that
+/// `seen` does not hold, and its children are killed next by pid. A process that exited is gone
+/// (ESRCH), and a pid that another process holds now (another start time) is left alone. The pid
+/// can still pass to another process between the check and the signal, a window of microseconds.
 #[cfg(unix)]
-fn kill_descendants(seen: &[u32]) {
-    for &pid in seen.iter().rev() {
-        let Ok(pid) = libc::pid_t::try_from(pid) else {
+fn kill_descendants(seen: &[Tracked]) {
+    for tracked in seen {
+        let Ok(pid) = libc::pid_t::try_from(tracked.pid) else {
             continue;
         };
         // Never 0 or 1: `kill` would reach a whole group, or init.
-        if pid > 1 {
-            // SAFETY: kill only sends a signal, to a process that the child started.
+        if pid > 1 && start_time(tracked.pid) == Some(tracked.started) {
+            // SAFETY: kill only sends a signal, to the process that the child started.
             unsafe { libc::kill(pid, libc::SIGKILL) };
         }
     }
 }
 
 #[cfg(not(unix))]
-fn kill_descendants(_: &[u32]) {}
+fn kill_descendants(_: &[Tracked]) {}
+
+/// When the process with this pid started, in microseconds since the epoch. None when it is gone.
+#[cfg(target_os = "macos")]
+fn start_time(pid: u32) -> Option<u64> {
+    let pid = libc::pid_t::try_from(pid).ok()?;
+    let size = libc::c_int::try_from(std::mem::size_of::<libc::proc_bsdinfo>()).ok()?;
+    // SAFETY: every field of `proc_bsdinfo` is a number or an array of them, so all zeros is valid.
+    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    // SAFETY: `info` has `size` bytes.
+    let written = unsafe {
+        libc::proc_pidinfo(
+            pid,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            std::ptr::addr_of_mut!(info).cast(),
+            size,
+        )
+    };
+    if written != size {
+        return None;
+    }
+    info.pbi_start_tvsec
+        .checked_mul(1_000_000)?
+        .checked_add(info.pbi_start_tvusec)
+}
+
+/// When the process with this pid started, in clock ticks after boot (field 22 of its stat file).
+/// None when it is gone.
+#[cfg(all(unix, not(target_os = "macos")))]
+fn start_time(pid: u32) -> Option<u64> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // The command name (field 2) sits in parentheses and can hold spaces and `)`, so the fields
+    // after it are counted from the last `)`. They begin with field 3.
+    let after_name = &stat[stat.rfind(')')? + 1..];
+    after_name.split_whitespace().nth(19)?.parse().ok()
+}
 
 #[cfg(target_os = "macos")]
 fn children_of(parent: u32) -> Vec<u32> {
@@ -319,13 +382,15 @@ fn children_of(parent: u32) -> Vec<u32> {
     let Ok(parent) = libc::pid_t::try_from(parent) else {
         return Vec::new();
     };
-    // SAFETY: a null buffer only asks how many bytes the children need.
-    let bytes = unsafe { libc::proc_listchildpids(parent, std::ptr::null_mut(), 0) };
-    let Ok(bytes) = usize::try_from(bytes) else {
+    // SAFETY: a null buffer writes nothing. It returns a count of pids, but an estimate for all
+    // processes of the system, not the children of `parent`. It only sizes the buffer below.
+    let estimate = unsafe { libc::proc_listchildpids(parent, std::ptr::null_mut(), 0) };
+    let Ok(estimate) = usize::try_from(estimate) else {
         return Vec::new();
     };
-    // Room for a few children that start between the two calls. Unused entries stay 0.
-    let mut pids: Vec<libc::pid_t> = vec![0; bytes / PID + 16];
+    // Far more room than a check has children, and room for those that start between the two
+    // calls. The second call returns a count too, and leaves the unused entries 0.
+    let mut pids: Vec<libc::pid_t> = vec![0; estimate + 16];
     let size = libc::c_int::try_from(pids.len() * PID).unwrap_or(0);
     // SAFETY: `pids` has `size` bytes.
     unsafe { libc::proc_listchildpids(parent, pids.as_mut_ptr().cast(), size) };
@@ -489,9 +554,8 @@ fn capture_with(
             // is not a stop, and a deadline that has passed is a timeout, not a stop.
             if let Ok(Some(status)) = child.try_wait() {
                 timed_out = Instant::now() >= deadline;
-                if timed_out {
-                    kill_descendants(&seen);
-                }
+                // The limit ends the run either way: a helper that the child left must not live on.
+                kill_descendants(&seen);
                 break Some(status);
             }
             kill_tree(&mut child, &seen);
@@ -665,26 +729,72 @@ mod tests {
         assert!(handle.join().unwrap().is_err());
     }
 
-    #[test]
-    fn a_run_with_a_failed_pipe_read_is_an_error_for_whole_output_callers() {
-        let output = |read_failed| CapturedOutput {
+    /// A finished run with nothing wrong: no status, whole streams, `stdout` as given.
+    fn captured(stdout: &str) -> CapturedOutput {
+        CapturedOutput {
             status: None,
             timed_out: false,
             stdout_overflowed: false,
             stdout_invalid_utf8: false,
             stderr_invalid_utf8: false,
-            stdout_valid_len: 0,
+            stdout_valid_len: stdout.len(),
             stderr_overflowed: false,
             stdout_complete: true,
             stderr_complete: true,
             stopped_on_limit: false,
-            read_failed,
+            read_failed: false,
             elapsed: Duration::ZERO,
-            stdout: "partial".to_owned(),
+            stdout: stdout.to_owned(),
             stderr: String::new(),
+        }
+    }
+
+    #[test]
+    fn a_run_with_a_failed_pipe_read_is_an_error_for_whole_output_callers() {
+        let output = |read_failed| CapturedOutput {
+            read_failed,
+            ..captured("partial")
         };
         assert!(readable(output(true)).is_err());
         assert_eq!(readable(output(false)).unwrap().stdout, "partial");
+    }
+
+    /// A run that printed past a limit of 100 bytes and ended as `status` says, with whole records
+    /// kept and the marker after them. `stopped` is whether this module killed it.
+    #[cfg(unix)]
+    fn over_the_limit(raw_status: i32, stopped: bool) -> CapturedOutput {
+        use std::os::unix::process::ExitStatusExt;
+        let kept = "fictional-record\n".repeat(5);
+        CapturedOutput {
+            status: Some(ExitStatus::from_raw(raw_status)),
+            stdout_overflowed: true,
+            stopped_on_limit: stopped,
+            ..captured(&format!("{kept}{}", cut_marker(100)))
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_command_that_fails_by_itself_after_the_limit_is_an_error_not_a_cut() {
+        // Exit status 3 (the wait status holds the code in its second byte), not killed by this module.
+        let ran = limited_from(over_the_limit(3 << 8, false), 100, true).unwrap();
+        assert!(!ran.success && !ran.cut, "a natural error is not a stop");
+        assert_eq!(ran.stdout, "fictional-record\n".repeat(5));
+        // The failure is the same for a caller that does not accept a cut.
+        let ran = limited_from(over_the_limit(3 << 8, false), 100, false).unwrap();
+        assert!(!ran.success && !ran.cut);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_command_that_this_module_killed_at_the_limit_is_a_cut() {
+        let ran = limited_from(over_the_limit(libc::SIGKILL, true), 100, true).unwrap();
+        assert!(ran.cut && !ran.success);
+        assert_eq!(ran.stdout, "fictional-record\n".repeat(5));
+        assert!(limited_from(over_the_limit(libc::SIGKILL, true), 100, false).is_none());
+        // A command that ended with status 0 by itself after the limit is read as a cut too.
+        let ran = limited_from(over_the_limit(0, false), 100, true).unwrap();
+        assert!(ran.cut && !ran.success);
     }
 
     fn limited(script: &str, max: usize, may_cut: bool) -> Option<Limited> {
@@ -804,14 +914,6 @@ mod tests {
 
     #[test]
     #[cfg(unix)]
-    fn a_command_that_fails_by_itself_after_the_limit_is_an_error_not_a_cut() {
-        let ran = limited("yes fictional-record | head -c 300; exit 3", 100, true).unwrap();
-        assert!(!ran.success && !ran.cut, "a natural error is not a stop");
-        assert!(!ran.stdout.contains("output cut"), "{}", ran.stdout);
-    }
-
-    #[test]
-    #[cfg(unix)]
     fn a_stream_over_the_limit_is_cut_at_a_whole_line_only_for_a_caller_that_accepts_it() {
         let ran = limited("yes fictional-record | head -n 20", 100, true).unwrap();
         assert!(ran.cut);
@@ -883,40 +985,21 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn a_timeout_kills_a_grandchild_too() {
-        let pid_of_grandchild = |output: &CapturedOutput| {
-            output
-                .stdout
-                .trim()
-                .parse::<libc::pid_t>()
-                .unwrap_or_else(|_| {
-                    panic!("the shell prints the pid of its grandchild first: {output:?}")
-                })
-        };
-        let alive = |pid: libc::pid_t| {
-            // SAFETY: signal 0 only checks that the process exists.
-            unsafe { libc::kill(pid, 0) == 0 }
-        };
         let output = capture(
             "sh",
             &["-c", "sleep 30 & echo $!; wait"],
             Duration::from_millis(500),
         )
         .unwrap();
-        let pid = pid_of_grandchild(&output);
+        let pid = echoed_pid(&output);
         assert!(output.timed_out, "{output:?}");
-        let gone_by = Instant::now() + Duration::from_secs(5);
-        while alive(pid) && Instant::now() < gone_by {
-            thread::sleep(Duration::from_millis(20));
-        }
-        let survived = alive(pid);
-        if survived {
-            // SAFETY: the test started this process and ends it, so that it does not outlive the run.
-            unsafe { libc::kill(pid, libc::SIGKILL) };
-        }
-        assert!(!survived, "the grandchild {pid} outlived the timeout");
+        assert!(
+            ended_within_5_s(pid),
+            "the grandchild {pid} outlived the timeout"
+        );
     }
 
-    /// The pid that `echo $!` printed first, and whether that process still runs.
+    /// The pid that `echo $!` printed on the first line of stdout.
     #[cfg(unix)]
     fn echoed_pid(output: &CapturedOutput) -> libc::pid_t {
         let first = output.stdout.lines().next().unwrap_or_default();
@@ -953,6 +1036,43 @@ mod tests {
         let _ = child.kill();
         let _ = child.wait();
         assert_eq!(group_of_child, own_group);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_stop_at_the_limit_kills_a_helper_of_the_command_too() {
+        // The helper holds no pipe, so only the tree kill can end it. It starts at once and is
+        // seen at the first looks. The flood starts after 300 ms and passes the limit of 100 bytes.
+        let output = capture_limited(
+            "sh",
+            &["-c", "sleep 30 >/dev/null 2>&1 & echo $!; sleep 0.3; yes"],
+            Duration::from_secs(20),
+            Some(100),
+            POLL,
+        )
+        .unwrap();
+        let pid = echoed_pid(&output);
+        assert!(output.stopped_on_limit && !output.timed_out, "{output:?}");
+        assert!(ended_within_5_s(pid), "the helper {pid} outlived the stop");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_pid_that_another_process_holds_now_is_not_killed() {
+        let mut child = spawn("sleep", &["30"], &[], false).unwrap();
+        let started = start_time(child.id()).expect("a running process has a start time");
+        let pid = child.id();
+        // The pid is the same and the start time is not: the process of the record is gone.
+        kill_descendants(&[Tracked {
+            pid,
+            started: started + 1,
+        }]);
+        thread::sleep(Duration::from_millis(100));
+        let alive = child.try_wait().unwrap().is_none();
+        kill_descendants(&[Tracked { pid, started }]);
+        let status = child.wait().unwrap();
+        assert!(alive, "a record with another start time killed the process");
+        assert!(killed(&status), "the record of the process did not kill it");
     }
 
     #[test]
