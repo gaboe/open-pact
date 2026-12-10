@@ -650,6 +650,17 @@ impl Prepared {
         };
         crate::report_log(LogSync::Verified(verified, own), home);
         let accepted = matches!(result, ClaimResult::Accepted);
+        // The one place both the job and `check` learn the gateway's verdict: the indicator reads it
+        // from the enrolment, so a manual check changes it the way the job's claim does.
+        if enrolment.claim_denied == accepted {
+            enrolment.claim_denied = !accepted;
+            let saved = serde_json::to_vec_pretty(&enrolment)
+                .map_err(anyhow::Error::from)
+                .and_then(|bytes| home.write("enrolment.json", &bytes));
+            if let Err(error) = saved {
+                eprintln!("warning: could not save the gateway's verdict: {error:#}");
+            }
+        }
         if crate::json_out::active() {
             crate::json_out::set_claim(crate::json_out::ClaimReport::new(
                 open_pact_core::timestamp::rfc3339_auto(claimed_at),

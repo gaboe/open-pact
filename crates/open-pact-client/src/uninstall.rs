@@ -333,6 +333,9 @@ impl Plan {
 pub(crate) struct Found {
     pub(crate) path: PathBuf,
     pub(crate) directory: bool,
+    /// A name that the client uses, on something it did not write: a `job-wake` that holds data or
+    /// is a link. It stays with the owner.
+    pub(crate) not_ours: bool,
 }
 
 /// What `plan` read from the disk and the OS. `plan_from` turns it into a plan without touching
@@ -419,6 +422,7 @@ pub(crate) fn plan_from(facts: Facts) -> Plan {
             let names: Option<Vec<&str>> = entry.path.iter().map(|name| name.to_str()).collect();
             let mut owner = names
                 .as_deref()
+                .filter(|_| !entry.not_ours)
                 .map_or(Owner::Foreign, |names| classify(names, entry.directory));
             if owner == Owner::Folder {
                 let shown = if entry.path == Path::new(vpn_names::DIR) {
@@ -603,9 +607,13 @@ fn list_home(home: &Path) -> Result<Option<Vec<Found>>> {
         if entry.directory && entry.name == vpn_names::DIR {
             walk_vpn(home, &path, &mut found)?;
         }
+        let not_ours = entry.name == schedule::JOB_WAKE
+            && !entry.directory
+            && !schedule::wake_file_is_ours(&home.join(&path));
         found.push(Found {
             path,
             directory: entry.directory,
+            not_ours,
         });
     }
     Ok(Some(found))
@@ -630,6 +638,7 @@ fn walk_vpn(home: &Path, relative: &Path, found: &mut Vec<Found>) -> Result<()> 
         found.push(Found {
             path,
             directory: entry.directory,
+            not_ours: false,
         });
     }
     Ok(())
@@ -1137,6 +1146,7 @@ mod tests {
             salt: "salt".into(),
             log_entries: None,
             last_status: None,
+            claim_denied: false,
         };
         home.write("enrolment.json", &serde_json::to_vec(&enrolment).unwrap())
             .unwrap();
@@ -1323,6 +1333,7 @@ mod tests {
         Found {
             path: PathBuf::from(path),
             directory,
+            not_ours: false,
         }
     }
 
@@ -1710,6 +1721,7 @@ mod tests {
         facts.entries = Some(vec![Found {
             path: PathBuf::from(std::ffi::OsStr::from_bytes(b"a\xff")),
             directory: false,
+            not_ours: false,
         }]);
         let plan = plan_from(facts);
         assert_eq!(plan.kept.len(), 1);
@@ -2139,6 +2151,61 @@ mod tests {
             left.contains("claims.jsonl") && !left.contains("claim.lock"),
             "what is left excludes what went: {left}"
         );
+    }
+
+    fn listed(home: &Home) -> Plan {
+        plan_from(Facts {
+            home: home.0.clone(),
+            entries: list_home(&home.0).unwrap(),
+            job: None,
+            system_job: None,
+            tpm_key: None,
+            enrolled: None,
+            package: None,
+            job_identity: None,
+            tpm_deletable: true,
+            identities: Vec::new(),
+            lock_file: None,
+            home_id: None,
+            folder_ids: Vec::new(),
+            tpm_owner: None,
+        })
+    }
+
+    fn removed_files(plan: &Plan) -> Vec<String> {
+        plan.steps
+            .iter()
+            .filter_map(|step| match step {
+                Step::RemoveFiles { files, .. } => Some(files.clone()),
+                _ => None,
+            })
+            .flatten()
+            .collect()
+    }
+
+    #[test]
+    fn the_empty_wake_file_of_the_client_is_removed_and_a_file_of_the_owner_with_that_name_stays() {
+        let (_dir, home) = joined_home(false);
+        std::fs::write(home.file(schedule::JOB_WAKE), b"").unwrap();
+        let ours = listed(&home);
+        assert!(removed_files(&ours).contains(&schedule::JOB_WAKE.to_owned()));
+        assert!(!ours.kept.contains(&home.file(schedule::JOB_WAKE)));
+        // The owner's own file in a home of their choice: it holds data.
+        std::fs::write(home.file(schedule::JOB_WAKE), b"my notes\n").unwrap();
+        let theirs = listed(&home);
+        assert!(!removed_files(&theirs).contains(&schedule::JOB_WAKE.to_owned()));
+        assert!(theirs.kept.contains(&home.file(schedule::JOB_WAKE)));
+        // A link is not the client's either, and nothing is read through it.
+        #[cfg(unix)]
+        {
+            std::fs::remove_file(home.file(schedule::JOB_WAKE)).unwrap();
+            let target = home.0.join("target-of-the-link");
+            std::fs::write(&target, b"").unwrap();
+            std::os::unix::fs::symlink(&target, home.file(schedule::JOB_WAKE)).unwrap();
+            let linked = listed(&home);
+            assert!(!removed_files(&linked).contains(&schedule::JOB_WAKE.to_owned()));
+            assert!(linked.kept.contains(&home.file(schedule::JOB_WAKE)));
+        }
     }
 
     /// Runs an uninstall of a home whose TPM marker names `name_of(home)`. This computer is no

@@ -197,6 +197,7 @@ impl Fixture {
             salt: "00".repeat(32),
             log_entries: None,
             last_status: Some(last_status),
+            claim_denied: false,
         };
         if state != "not_enrolled" {
             home.write("enrolment.json", &serde_json::to_vec(&enrolment).unwrap())
@@ -423,8 +424,17 @@ async fn a_local_report_words_a_job_that_the_owner_turned_off_apart_from_one_nev
         job(on.clone()).await,
         "no installation record; OS job not checked"
     );
+    // Sending is off and the owner never said no: an install that failed leaves exactly this.
     assert_eq!(
         job(crate::device_config::DeviceConfig::default()).await,
+        "no installation record; OS job not checked"
+    );
+    let off = crate::device_config::DeviceConfig {
+        owner_chose_off: true,
+        ..Default::default()
+    };
+    assert_eq!(
+        job(off.clone()).await,
         "no installation record; sending is off; OS job not checked"
     );
     // A SYSTEM install that waits, or a join that did not finish step 5, is a setup to finish.
@@ -445,10 +455,32 @@ async fn a_local_report_words_a_job_that_the_owner_turned_off_apart_from_one_nev
         "no installation record; OS job not checked"
     );
     std::fs::write(fixture.home.file(crate::schedule::APPLIED), b"{}").unwrap();
-    assert_eq!(
-        job(crate::device_config::DeviceConfig::default()).await,
-        "installation recorded; OS job not checked"
-    );
+    assert_eq!(job(off).await, "installation recorded; OS job not checked");
+}
+
+#[tokio::test]
+async fn an_online_report_words_the_absent_job_by_who_turned_sending_off() {
+    for (owner_chose_off, expected) in [
+        (true, "not installed; sending is off; OS checked now"),
+        (false, "not installed; OS checked now"),
+    ] {
+        let fixture = Fixture::new("auto_off").await;
+        let _ = std::fs::remove_file(fixture.home.file(crate::schedule::APPLIED));
+        let mut config = DeviceConfig::load(&fixture.home).unwrap();
+        config.owner_chose_off = owner_chose_off;
+        config.save(&fixture.home).unwrap();
+        let report = collect_with(
+            &fixture.home,
+            true,
+            false,
+            &std::env::current_exe().unwrap(),
+            fixture.now,
+            |_, _| Ok(JobStatus::Absent.into()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(report.schedule.job, expected);
+    }
 }
 
 #[tokio::test]

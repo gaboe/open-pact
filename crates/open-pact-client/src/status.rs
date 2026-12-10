@@ -438,14 +438,16 @@ async fn collect_with_pending(
             None
         }
     };
-    if manifest.is_some()
+    // The owner's choice, not a setup to finish: the apps word the two differently. A failed or
+    // unfinished install also leaves sending off, and it is not this.
+    let turned_off = manifest.is_some()
         && !config_damaged
+        && config.owner_chose_off
         && !config.auto_send
         && !config.system_job_pending
         && !config.join_is_unfinished()
-        && !home.file(crate::schedule::APPLIED).exists()
-    {
-        // The owner's choice, not a setup to finish: the apps word the two differently.
+        && !home.file(crate::schedule::APPLIED).exists();
+    if turned_off {
         report.schedule.job = "no installation record; sending is off; OS job not checked".into();
     }
     report.manifest = Some(ManifestEvidence {
@@ -529,7 +531,7 @@ async fn collect_with_pending(
             inspect_job(home, &config).map(Some)
         } {
             Ok(None) => (),
-            Ok(Some(job)) => report.job(&job, home, &command),
+            Ok(Some(job)) => report.job(&job, home, &command, turned_off),
             Err(error) => {
                 report.schedule.job = format!("unknown; OS query failed: {error:#}");
                 report.issue(
@@ -1191,7 +1193,7 @@ impl Report {
         Ok(())
     }
 
-    fn job(&mut self, inspection: &JobInspection, home: &Home, command: &str) {
+    fn job(&mut self, inspection: &JobInspection, home: &Home, command: &str, turned_off: bool) {
         let job = inspection.job;
         self.schedule.job_status = Some(job);
         self.schedule.job = match job {
@@ -1199,6 +1201,7 @@ impl Report {
             JobStatus::Missing => "missing; OS checked now",
             JobStatus::Outdated => "out of date; OS checked now",
             JobStatus::Leftover => "leftover job or saved state; OS checked now",
+            JobStatus::Absent if turned_off => "not installed; sending is off; OS checked now",
             JobStatus::Absent => "not installed; OS checked now",
             JobStatus::SystemUnconfirmed => {
                 "SYSTEM job; installation and protected state not inspected"

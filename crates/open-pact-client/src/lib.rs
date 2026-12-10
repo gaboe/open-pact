@@ -263,6 +263,11 @@ struct Enrolment {
     /// The last device status this client learned from a signed gateway request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     last_status: Option<DeviceStatus>,
+    /// The gateway denied the last claim it judged. Every send writes it, the job's and `check`'s,
+    /// so the background indicator reads one answer. A claim the gateway accepts clears it; an
+    /// answer without a verdict (a lost answer, a refused nonce, off the VPN) changes nothing.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    claim_denied: bool,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -4717,6 +4722,7 @@ async fn join(
             Some("revoked") => Some(DeviceStatus::Revoked),
             _ => None,
         },
+        claim_denied: false,
     };
     // The flag as given, whatever the manifest defines: a manifest without a schedule can get one.
     let owner_chose_off = owner_flag_says_off();
@@ -6724,11 +6730,15 @@ pub async fn run(cli: Invocation, executable: &Path) -> Result<ExitCode> {
     // that waits for IT: it sets the lock down for the wait through the lease (see `home_lock`).
     let lock = match home_access(&command) {
         HomeAccess::Writes => Some(home_lock::writer(&home.0).await?),
-        HomeAccess::Tick => match home_lock::tick(&home.0)? {
-            Some(lock) => Some(lock),
-            // Another command writes the home: this tick does nothing, the next one runs.
-            None => return Ok(ExitCode::SUCCESS),
-        },
+        HomeAccess::Tick => {
+            // The wake is marked before the lock: a tick that finds the home busy is still a wake.
+            schedule::touch_wake(&home, &home);
+            match home_lock::tick(&home.0)? {
+                Some(lock) => Some(lock),
+                // Another command writes the home: this tick does nothing, the next one runs.
+                None => return Ok(ExitCode::SUCCESS),
+            }
+        }
         HomeAccess::Reads | HomeAccess::Own => None,
     };
     // The dispatch future is large: it lives on the heap, not on the caller's stack.
@@ -8119,6 +8129,7 @@ mod tests {
             salt: "00".repeat(32),
             log_entries: None,
             last_status: None,
+            claim_denied: false,
         };
         home.write("enrolment.json", &serde_json::to_vec(&enrolment).unwrap())
             .unwrap();
@@ -9405,6 +9416,7 @@ mod tests {
             salt: "00".repeat(32),
             log_entries: None,
             last_status: None,
+            claim_denied: false,
         })
         .unwrap();
         let entries = vec![
@@ -10189,6 +10201,69 @@ mod tests {
             log.contains("denied") && log.contains("firewall must be on"),
             "{log}"
         );
+    }
+
+    fn save_claim_denied(fixture: &ClaimFixture, denied: bool) {
+        let mut enrolment = fixture.home.enrolment().unwrap();
+        enrolment.claim_denied = denied;
+        fixture
+            .home
+            .write("enrolment.json", &serde_json::to_vec(&enrolment).unwrap())
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_job_saves_the_verdict_of_the_gateway_where_the_indicator_reads_it() {
+        let denied = r#"{"status":"denied","reasons":["firewall must be on"]}"#;
+        let fixture = scheduled_fixture(Some(denied), unchanged, grown_checkpoint).await;
+        let (_probe, address) = open_probe();
+        assert!(!fixture.home.enrolment().unwrap().claim_denied);
+        tick_once(&fixture, &address).await.unwrap();
+        assert!(fixture.home.enrolment().unwrap().claim_denied);
+        // An accepted claim clears it.
+        let fixture = scheduled_fixture(None, unchanged, grown_checkpoint).await;
+        save_claim_denied(&fixture, true);
+        tick_once(&fixture, &address).await.unwrap();
+        assert!(!fixture.home.enrolment().unwrap().claim_denied);
+    }
+
+    #[tokio::test]
+    async fn a_manual_check_saves_the_verdict_of_the_gateway_the_way_the_job_does() {
+        let denied = json!({"status":"denied","reasons":["password too short"]}).to_string();
+        let executable = std::env::current_exe().unwrap();
+        let fixture = claim_fixture_replying(
+            Some(&denied),
+            |signed| signed.to_string(),
+            grown_checkpoint,
+            valid_pair,
+            None,
+            None,
+        )
+        .await;
+        assert!(!fixture.home.enrolment().unwrap().claim_denied);
+        check_run(&fixture.home, false, &executable, false)
+            .await
+            .unwrap();
+        assert!(
+            fixture.home.enrolment().unwrap().claim_denied,
+            "a denied manual check blocks, as a denied job claim does"
+        );
+        // The next manual check is accepted: the device is not blocked any more, without the
+        // job running.
+        let fixture = claim_fixture_replying(
+            None,
+            |signed| signed.to_string(),
+            grown_checkpoint,
+            valid_pair,
+            None,
+            None,
+        )
+        .await;
+        save_claim_denied(&fixture, true);
+        check_run(&fixture.home, false, &executable, false)
+            .await
+            .unwrap();
+        assert!(!fixture.home.enrolment().unwrap().claim_denied);
     }
 
     #[tokio::test]
@@ -16123,6 +16198,7 @@ grace = "1d"
             salt: "salt".into(),
             log_entries: None,
             last_status: None,
+            claim_denied: false,
         };
         // The enrolment file cannot be written: a folder holds its name. The process ends there.
         std::fs::create_dir(home.file("enrolment.json")).unwrap();

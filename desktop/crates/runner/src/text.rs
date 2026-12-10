@@ -238,13 +238,11 @@ pub fn approval_text(w: &Words, state: Option<&str>, live: bool) -> String {
 pub fn job_text(w: &Words, raw: &str) -> String {
     let words = &w.issue;
     let lower = raw.to_lowercase();
-    if lower.starts_with("no installation record") {
-        // The status says so when the owner turned sending off; else the job still needs setup.
-        if lower.contains("sending is off") {
-            words.job_turned_off.into()
-        } else {
-            words.job_not_set_up.into()
-        }
+    if lower.contains("sending is off") {
+        // The status says so only when the owner turned sending off and setup finished.
+        words.job_turned_off.into()
+    } else if lower.starts_with("no installation record") {
+        words.job_not_set_up.into()
     } else if lower.contains("not checked") {
         if lower.starts_with("installation recorded") {
             words.job_installed_not_checked.into()
@@ -259,8 +257,8 @@ pub fn job_text(w: &Words, raw: &str) -> String {
             "out of date" => words.job_needs_update.into(),
             "missing" => words.job_needs_installation.into(),
             "installed and current" => words.job_installed.into(),
-            // Sending is off and no job runs: the owner's choice.
-            "not installed" => words.job_turned_off.into(),
+            // No job runs and sending is off, but not by the owner's choice (an install that failed).
+            "not installed" => words.job_not_set_up.into(),
             "leftover job or saved state" => words.job_leftover.into(),
             _ => match library_text(w, raw) {
                 text if text != raw => text,
@@ -526,7 +524,11 @@ mod tests {
             ),
             "Turned off"
         );
-        assert_eq!(job_text(&EN, "not installed; OS checked now"), "Turned off");
+        assert_eq!(job_text(&EN, "not installed; OS checked now"), "Not set up");
+        assert_eq!(
+            job_text(&EN, "not installed; sending is off; OS checked now"),
+            "Turned off"
+        );
         assert_eq!(
             job_text(&CS, "no installation record; OS job not checked"),
             "Nenastaveno"
@@ -538,7 +540,14 @@ mod tests {
             ),
             "Vypnuto"
         );
-        assert_eq!(job_text(&CS, "not installed; OS checked now"), "Vypnuto");
+        assert_eq!(
+            job_text(&CS, "not installed; OS checked now"),
+            "Nenastaveno"
+        );
+        assert_eq!(
+            job_text(&CS, "not installed; sending is off; OS checked now"),
+            "Vypnuto"
+        );
         assert_eq!(agreement_text(&EN, "unknown; gateway not checked"), None);
         assert_eq!(
             agreement_text(&EN, "yes; gateway checked now").unwrap(),
