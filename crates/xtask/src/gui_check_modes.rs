@@ -1,0 +1,296 @@
+//! Headless GUI check of the client app in every mode that its screens ship in: the light and the
+//! dark theme, a window of 520 and of 420 px, and the languages a script supports. Each run writes
+//! its trees and pictures to <out>/<script>/<lang>-<theme>-<width>/. Exit 0 when every run passed.
+//! A failed run is named, and the other runs still run. macOS only (headless Metal).
+//!
+//! Run from the repository root: `cargo xtask gui-check-modes --out <dir> [--script <name>]`.
+
+use anyhow::{Context, Result, bail};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+#[derive(clap::Args)]
+pub struct Args {
+    /// Folder that receives the trees and pictures (default: target/gui-check-modes)
+    #[arg(long)]
+    pub out: Option<PathBuf>,
+    /// Run only the scripts whose name contains this text, such as fix
+    #[arg(long)]
+    pub script: Option<String>,
+}
+
+/// The two themes of the client app.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Theme {
+    Light,
+    Dark,
+}
+
+impl Theme {
+    fn as_str(self) -> &'static str {
+        match self {
+            Theme::Light => "light",
+            Theme::Dark => "dark",
+        }
+    }
+}
+
+const THEMES: [Theme; 2] = [Theme::Light, Theme::Dark];
+/// The window widths, in px, that every script runs at.
+const WIDTHS: [u32; 2] = [520, 420];
+
+/// One gui_check script and the languages it runs in. A script that waits for text runs only in the
+/// language of that text. fix_buttons waits for probe ids, so it runs in both languages.
+struct Case {
+    script: &'static str,
+    sample: Option<&'static str>,
+    langs: &'static [&'static str],
+}
+
+const CASES: &[Case] = &[
+    Case {
+        script: "status",
+        sample: None,
+        langs: &["cs"],
+    },
+    Case {
+        script: "consent_deadline",
+        sample: None,
+        langs: &["cs"],
+    },
+    Case {
+        script: "lock_hint",
+        sample: Some("lock"),
+        langs: &["cs"],
+    },
+    Case {
+        script: "fix_buttons",
+        sample: Some("fix"),
+        langs: &["en", "cs"],
+    },
+    Case {
+        script: "update_available",
+        sample: None,
+        langs: &["cs"],
+    },
+    Case {
+        script: "just_updated",
+        sample: None,
+        langs: &["cs"],
+    },
+];
+
+/// One gui_check run: its name (script/mode) and the environment that selects its mode.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Run {
+    pub name: String,
+    pub env: Vec<(&'static str, String)>,
+}
+
+/// Every run of the matrix whose script name contains `only`, in table order. The scripts are read
+/// from desktop/crates/client/tests/gui_check and the pictures go under `out`.
+pub fn matrix(desktop: &Path, out: &Path, only: Option<&str>) -> Vec<Run> {
+    let scripts = desktop.join("crates/client/tests/gui_check");
+    let mut runs = Vec::new();
+    for case in CASES
+        .iter()
+        .filter(|case| only.is_none_or(|text| case.script.contains(text)))
+    {
+        for lang in case.langs {
+            for theme in THEMES {
+                for width in WIDTHS {
+                    let name = format!("{}/{lang}-{}-{width}", case.script, theme.as_str());
+                    let mut env = vec![
+                        (
+                            "OPEN_PACT_GUI_CHECK_SCRIPT",
+                            scripts
+                                .join(format!("{}.json", case.script))
+                                .display()
+                                .to_string(),
+                        ),
+                        (
+                            "OPEN_PACT_GUI_CHECK_OUT",
+                            out.join(&name).display().to_string(),
+                        ),
+                        ("OPEN_PACT_GUI_CHECK_LANG", (*lang).to_string()),
+                        ("OPEN_PACT_GUI_CHECK_THEME", theme.as_str().to_string()),
+                        ("OPEN_PACT_GUI_CHECK_WIDTH", width.to_string()),
+                    ];
+                    if let Some(sample) = case.sample {
+                        env.push(("OPEN_PACT_GUI_CHECK_SAMPLE", sample.to_string()));
+                    }
+                    runs.push(Run { name, env });
+                }
+            }
+        }
+    }
+    runs
+}
+
+/// Runs every matrix entry in order and fails with the names of the runs that failed.
+pub fn run(args: Args) -> Result<()> {
+    let root = crate::repo::root()?;
+    let desktop = root.join("desktop");
+    let out = match args.out {
+        Some(out) => std::path::absolute(out).context("resolve --out")?,
+        None => root.join("target/gui-check-modes"),
+    };
+    let only = args.script;
+    let runs = matrix(&desktop, &out, only.as_deref());
+    if runs.is_empty() {
+        bail!("no gui_check script matches {:?}", only.unwrap_or_default());
+    }
+
+    let mut failed = Vec::new();
+    for run in &runs {
+        let result = Command::new("cargo")
+            .args([
+                "test",
+                "-p",
+                "open-pact-app",
+                "gui_check",
+                "--",
+                "--nocapture",
+            ])
+            .current_dir(&desktop)
+            .envs(run.env.iter().map(|(key, value)| (*key, value.as_str())))
+            .output()
+            .with_context(|| format!("start cargo test for {}", run.name))?;
+        if result.status.success() {
+            println!("ok   {}", run.name);
+        } else {
+            println!("FAIL {}", run.name);
+            print!("{}", String::from_utf8_lossy(&result.stdout));
+            print!("{}", String::from_utf8_lossy(&result.stderr));
+            failed.push(run.name.clone());
+        }
+    }
+    println!(
+        "{} of {} runs passed",
+        runs.len() - failed.len(),
+        runs.len()
+    );
+    if failed.is_empty() {
+        Ok(())
+    } else {
+        bail!(
+            "{} of {} runs failed: {}",
+            failed.len(),
+            runs.len(),
+            failed.join(", ")
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    #[derive(Parser)]
+    struct Cli {
+        #[command(flatten)]
+        args: Args,
+    }
+
+    fn value<'a>(run: &'a Run, key: &str) -> Option<&'a str> {
+        run.env
+            .iter()
+            .find(|(k, _)| *k == key)
+            .map(|(_, v)| v.as_str())
+    }
+
+    fn names(runs: &[Run]) -> Vec<&str> {
+        runs.iter().map(|run| run.name.as_str()).collect()
+    }
+
+    #[test]
+    fn test_full_matrix_has_28_distinct_runs() {
+        let runs = matrix(Path::new("/d"), Path::new("/o"), None);
+        assert_eq!(runs.len(), 28);
+        let mut unique = names(&runs);
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(unique.len(), 28);
+    }
+
+    #[test]
+    fn test_fix_buttons_runs_in_both_languages_with_the_fix_sample() {
+        let runs = matrix(Path::new("/d"), Path::new("/o"), Some("fix"));
+        assert_eq!(runs.len(), 8);
+        assert!(
+            runs.iter()
+                .all(|run| value(run, "OPEN_PACT_GUI_CHECK_SAMPLE") == Some("fix"))
+        );
+        assert!(
+            names(&runs)
+                .iter()
+                .any(|name| name.starts_with("fix_buttons/en-"))
+        );
+        assert!(
+            names(&runs)
+                .iter()
+                .any(|name| name.starts_with("fix_buttons/cs-"))
+        );
+    }
+
+    #[test]
+    fn test_only_lock_hint_sets_the_lock_sample() {
+        let runs = matrix(Path::new("/d"), Path::new("/o"), None);
+        let with_sample: Vec<&Run> = runs
+            .iter()
+            .filter(|run| value(run, "OPEN_PACT_GUI_CHECK_SAMPLE").is_some())
+            .collect();
+        assert_eq!(with_sample.len(), 4 + 8);
+        assert!(with_sample.iter().all(|run| {
+            run.name.starts_with("lock_hint/") || run.name.starts_with("fix_buttons/")
+        }));
+    }
+
+    #[test]
+    fn test_filter_keeps_matching_scripts_only() {
+        let status = matrix(Path::new("/d"), Path::new("/o"), Some("status"));
+        assert_eq!(status.len(), 4);
+        assert!(matrix(Path::new("/d"), Path::new("/o"), Some("no-such-script")).is_empty());
+    }
+
+    #[test]
+    fn test_run_env_names_the_script_and_the_mode() {
+        let runs = matrix(Path::new("/d"), Path::new("/o"), Some("status"));
+        let run = runs
+            .iter()
+            .find(|run| run.name == "status/cs-dark-420")
+            .expect("status/cs-dark-420 is in the matrix");
+        assert_eq!(
+            value(run, "OPEN_PACT_GUI_CHECK_SCRIPT"),
+            Some("/d/crates/client/tests/gui_check/status.json")
+        );
+        assert_eq!(
+            value(run, "OPEN_PACT_GUI_CHECK_OUT"),
+            Some("/o/status/cs-dark-420")
+        );
+        assert_eq!(value(run, "OPEN_PACT_GUI_CHECK_LANG"), Some("cs"));
+        assert_eq!(value(run, "OPEN_PACT_GUI_CHECK_THEME"), Some("dark"));
+        assert_eq!(value(run, "OPEN_PACT_GUI_CHECK_WIDTH"), Some("420"));
+        assert_eq!(value(run, "OPEN_PACT_GUI_CHECK_SAMPLE"), None);
+    }
+
+    #[test]
+    fn test_arguments_parse_out_and_script() {
+        let cli = Cli::try_parse_from(["xtask", "--out", "pics", "--script", "fix"]).unwrap();
+        assert_eq!(cli.args.out, Some(PathBuf::from("pics")));
+        assert_eq!(cli.args.script.as_deref(), Some("fix"));
+    }
+
+    #[test]
+    fn test_no_arguments_leave_both_defaults_open() {
+        let cli = Cli::try_parse_from(["xtask"]).unwrap();
+        assert_eq!(cli.args.out, None);
+        assert_eq!(cli.args.script, None);
+    }
+
+    #[test]
+    fn test_an_unknown_flag_is_rejected() {
+        assert!(Cli::try_parse_from(["xtask", "--theme", "dark"]).is_err());
+    }
+}

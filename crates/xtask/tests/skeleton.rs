@@ -18,6 +18,7 @@ const COMMANDS: &[&str] = &[
     "linux-docker",
     "smoke",
     "demo",
+    "gui-check-modes",
     "check-helm",
     "check-helm-upgrade",
     "check-nonce-durability",

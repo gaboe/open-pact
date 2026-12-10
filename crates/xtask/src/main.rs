@@ -1,8 +1,9 @@
 use clap::{Parser, Subcommand};
 use xtask::{
     NotImplemented, check_helm, check_helm_upgrade, check_nonce_durability, checkpoint_proxy, demo,
-    image_notes, linux_checks, linux_docker, linux_selftest, log_lookup_gate, publish_winget,
-    release_metadata, release_notes, release_version, rerun_no_runner, smoke, windows_imports,
+    gui_check_modes, image_notes, linux_checks, linux_docker, linux_selftest, log_lookup_gate,
+    publish_winget, release_metadata, release_notes, release_version, rerun_no_runner, smoke,
+    windows_imports,
 };
 
 /// The dev tooling of the repository.
@@ -46,6 +47,10 @@ enum Command {
     #[command(about = "Walk through the gateway demo (PAUSE=1 waits for Enter between steps)")]
     Demo(demo::Args),
     #[command(
+        about = "Run the headless GUI check of the client in every mode (light and dark, 520 and 420 px, both languages)"
+    )]
+    GuiCheckModes(gui_check_modes::Args),
+    #[command(
         about = "Check that the Helm chart refuses to render without its secrets (needs helm)"
     )]
     CheckHelm(check_helm::Args),
@@ -77,6 +82,7 @@ fn main() {
         Command::LinuxDocker(args) => linux_docker::run(args),
         Command::Smoke(args) => smoke::run(args),
         Command::Demo(args) => demo::run(args),
+        Command::GuiCheckModes(args) => gui_check_modes::run(args),
         Command::CheckHelm(args) => check_helm::run(args),
         Command::CheckHelmUpgrade(args) => check_helm_upgrade::run(args),
         Command::CheckNonceDurability(args) => check_nonce_durability::run(args),

@@ -5,6 +5,7 @@ pub mod check_helm_upgrade;
 pub mod check_nonce_durability;
 pub mod checkpoint_proxy;
 pub mod demo;
+pub mod gui_check_modes;
 pub mod image_notes;
 pub mod linux_checks;
 pub mod linux_docker;
