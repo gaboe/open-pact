@@ -5,6 +5,28 @@
 //! Run it under a different operator than the gateway: a witness the gateway operator controls
 //! detects nothing.
 
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::fn_params_excessive_bools,
+        clippy::undocumented_unsafe_blocks,
+        clippy::allow_attributes_without_reason,
+        clippy::let_underscore_must_use,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_lossless,
+        unsafe_code,
+        missing_debug_implementations
+    )
+)]
+#![allow(
+    clippy::print_stdout,
+    clippy::print_stderr,
+    reason = "CLI output is the interface"
+)]
+
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -127,11 +149,13 @@ impl Memory {
                 Ok(id)
             });
         if written.is_err() {
-            let _ = std::fs::remove_file(&tmp);
+            // The write error is the one to report, so a failed cleanup of the temporary file
+            // is dropped.
+            std::fs::remove_file(&tmp).ok();
         }
         let written = Some(written?);
         let durable = (|| {
-            std::fs::File::open(path.parent().expect("an absolute path"))?.sync_all()?;
+            std::fs::File::open(path.parent().context("an absolute path")?)?.sync_all()?;
             state.check_lock()?;
             state.check_file(written)
         })();
@@ -283,11 +307,8 @@ struct Witness {
     memory: Mutex<Memory>,
 }
 
-fn now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .expect("clock after 1970")
-        .as_secs()
+fn now() -> Result<u64, std::time::SystemTimeError> {
+    Ok(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())
 }
 
 fn text(status: StatusCode, body: String) -> Response {
@@ -314,6 +335,12 @@ async fn add(State(w): State<Arc<Witness>>, body: String) -> Response {
     let logs: Vec<LogKey> = w.logs.iter().chain(&memory.pinned).cloned().collect();
     match add_checkpoint(&logs, &memory.latest, &req) {
         Ok(cp) => {
+            let Ok(at) = now() else {
+                return text(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "the clock reads before 1970\n".into(),
+                );
+            };
             let previous = memory.latest.insert(cp.origin.clone(), cp.clone());
             if let Err(e) = memory.save(&w.state) {
                 match previous {
@@ -326,10 +353,7 @@ async fn add(State(w): State<Arc<Witness>>, body: String) -> Response {
                     "state not stored\n".into(),
                 );
             }
-            text(
-                StatusCode::OK,
-                w.key.cosign(&w.signer, &cp, now()).to_string(),
-            )
+            text(StatusCode::OK, w.key.cosign(&w.signer, &cp, at).to_string())
         }
         Err(Refusal::Conflict(size)) => (
             StatusCode::CONFLICT,
@@ -339,7 +363,8 @@ async fn add(State(w): State<Arc<Witness>>, body: String) -> Response {
             .into_response(),
         Err(refusal) => {
             eprintln!("refused: {refusal}");
-            let status = StatusCode::from_u16(refusal.status()).expect("tlog-witness status");
+            let status =
+                StatusCode::from_u16(refusal.status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
             text(status, format!("{refusal}\n"))
         }
     }
@@ -379,28 +404,28 @@ fn root_store() -> rustls::RootCertStore {
 /// fails when the client is built. This client trusts the Mozilla roots of the webpki-roots crate,
 /// the same trust as reqwest 0.12, and uses the aws-lc-rs provider, whose default group list starts
 /// with the hybrid X25519MLKEM768 key exchange.
-fn tls_config() -> rustls::ClientConfig {
+fn tls_config() -> anyhow::Result<rustls::ClientConfig> {
     let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(
         rustls::crypto::aws_lc_rs::default_provider(),
     ))
     .with_safe_default_protocol_versions()
-    .expect("the aws-lc-rs provider supports the default protocol versions")
+    .context("the aws-lc-rs provider supports the default protocol versions")?
     .with_root_certificates(root_store())
     .with_no_client_auth();
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
-    config
+    Ok(config)
 }
 
-fn http_client() -> reqwest::Client {
-    reqwest::Client::builder()
-        .use_preconfigured_tls(tls_config())
+fn http_client() -> anyhow::Result<reqwest::Client> {
+    let client = reqwest::Client::builder()
+        .use_preconfigured_tls(tls_config()?)
         .build()
-        .expect("a client with preconfigured TLS builds")
+        .context("a client with preconfigured TLS builds")?;
+    Ok(client)
 }
 
 /// Demo only: trusts whatever key the URL serves first, then keeps it.
-async fn pin_log_key(w: Arc<Witness>, url: String) {
-    let http = http_client();
+async fn pin_log_key(w: Arc<Witness>, url: String, http: reqwest::Client) {
     loop {
         let fetched = async {
             let vkey = http
@@ -501,17 +526,15 @@ async fn serve() -> anyhow::Result<()> {
         }
         if let Some(url) = pin_url {
             eprintln!("WITNESS_LOG_KEY_URL is for demos: the first key {url} serves is trusted");
-            tokio::spawn(pin_log_key(witness.clone(), url));
+            tokio::spawn(pin_log_key(witness.clone(), url, http_client()?));
         }
     }
     let addr = env("LISTEN_ADDR").unwrap_or_else(|| "0.0.0.0:8080".into());
     let listener = tokio::net::TcpListener::bind(&addr).await?;
     eprintln!("listening on {}", listener.local_addr()?);
+    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     axum::serve(listener, router(witness))
-        .with_graceful_shutdown(async {
-            let mut term =
-                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-                    .expect("install SIGTERM handler");
+        .with_graceful_shutdown(async move {
             tokio::select! {
                 _ = term.recv() => {},
                 _ = tokio::signal::ctrl_c() => {},
@@ -632,6 +655,7 @@ mod tests {
 
     async fn post(url: &str, body: String) -> (u16, String) {
         let resp = http_client()
+            .expect("a client builds")
             .post(format!("{url}/add-checkpoint"))
             .body(body)
             .send()
@@ -643,11 +667,15 @@ mod tests {
     #[test]
     fn the_client_prefers_x25519_mlkem768_and_trusts_the_webpki_roots() {
         assert_eq!(
-            tls_config().crypto_provider().kx_groups[0].name(),
+            tls_config()
+                .expect("a TLS config builds")
+                .crypto_provider()
+                .kx_groups[0]
+                .name(),
             rustls::NamedGroup::X25519MLKEM768
         );
         assert!(!root_store().is_empty());
-        http_client();
+        http_client().expect("a client builds");
     }
 
     #[test]
@@ -674,6 +702,7 @@ mod tests {
 
     async fn health(url: &str) -> u16 {
         http_client()
+            .expect("a client builds")
             .get(format!("{url}/healthz"))
             .send()
             .await
@@ -780,7 +809,7 @@ mod tests {
             root: root(&log.leaves[..3]),
         };
         let at = witness.verify(&cp, &sig).unwrap().unwrap();
-        assert!(at.abs_diff(now()) < 60);
+        assert!(at.abs_diff(now().expect("the clock reads after 1970")) < 60);
 
         assert_eq!(post(&url, log.body(3, 6, false)).await.0, 200);
         assert_eq!(
