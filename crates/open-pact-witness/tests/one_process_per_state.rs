@@ -1,4 +1,7 @@
-#![allow(clippy::panic, reason = "integration test: a failed check panics with its message")]
+#![allow(
+    clippy::panic,
+    reason = "integration test: a failed check panics with its message"
+)]
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};

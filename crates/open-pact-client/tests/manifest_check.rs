@@ -1,4 +1,7 @@
-#![allow(clippy::panic, reason = "integration test: a failed check panics with its message")]
+#![allow(
+    clippy::panic,
+    reason = "integration test: a failed check panics with its message"
+)]
 
 //! The real binary on `manifest check`: a draft is judged by the rules a client and the gateway run,
 //! with no home, no enrolment and no network.

@@ -1,4 +1,7 @@
-#![allow(clippy::expect_used, reason = "build script: failing the build is the error path")]
+#![allow(
+    clippy::expect_used,
+    reason = "build script: failing the build is the error path"
+)]
 
 use std::path::PathBuf;
 

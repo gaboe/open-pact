@@ -1,4 +1,7 @@
-#![allow(clippy::panic, reason = "integration test: a failed check panics with its message")]
+#![allow(
+    clippy::panic,
+    reason = "integration test: a failed check panics with its message"
+)]
 
 //! The real binary on `log show --json`: stdout holds one document with the sends, newest first,
 //! and nothing else. The home is a temporary folder with a log of fictional sends.
