@@ -3,6 +3,11 @@
 //! The key is not stored in the keychain, so the client needs no keychain entitlement.
 //! The blob is useless on any other Mac. On this Mac, any program that can read the file can sign with it.
 
+#![allow(
+    unsafe_code,
+    reason = "Security framework FFI: the Secure Enclave key calls"
+)]
+
 use anyhow::{Context, Result, anyhow, bail};
 use core_foundation::base::{CFType, TCFType};
 use core_foundation::boolean::CFBoolean;
@@ -41,6 +46,7 @@ impl SecureEnclaveKey {
         .map_err(|e| anyhow!("create a Secure Enclave key: {e}"))?;
         let id = CFString::from_static_string(TOKEN_OBJECT_ID);
         let attributes = key.attributes();
+        // SAFETY: find returns a value that the dictionary holds; the Get rule retains it for the CFType.
         let Some(blob) = attributes
             .find(id.as_CFTypeRef())
             .map(|v| unsafe { CFType::wrap_under_get_rule(*v) })
@@ -54,7 +60,9 @@ impl SecureEnclaveKey {
 
     /// Fails on a blob from another Mac or a damaged file; it never creates a new key.
     pub fn from_blob(blob: &[u8]) -> Result<Self> {
+        // SAFETY: every caller passes a Security framework constant CFStringRef, which lives for the process; the Get rule retains it.
         let attr = |k| unsafe { CFString::wrap_under_get_rule(k) }.as_CFType();
+        // SAFETY: each kSec* constant is a CFStringRef that the Security framework exports for the life of the process.
         let attributes = CFDictionary::from_CFType_pairs(&[
             (
                 attr(unsafe { kSecAttrTokenID }),
@@ -82,6 +90,7 @@ impl SecureEnclaveKey {
             ),
         ]);
         let mut error = std::ptr::null_mut();
+        // SAFETY: the data and the attribute dictionary are valid for this call, which only reads them; `error` is a valid out-pointer.
         let key = unsafe {
             SecKeyCreateWithData(
                 CFData::from_buffer(&[]).as_concrete_TypeRef(),
@@ -90,9 +99,11 @@ impl SecureEnclaveKey {
             )
         };
         if key.is_null() {
+            // SAFETY: the call failed and set `error` to a Create-rule CFError, which this value releases once.
             let error = unsafe { CFError::wrap_under_create_rule(error) };
             bail!("load the Secure Enclave key: {error}");
         }
+        // SAFETY: key is not null here, and SecKeyCreateWithData returns it with a Create-rule retain.
         Self::from_key(unsafe { SecKey::wrap_under_create_rule(key) })
     }
 

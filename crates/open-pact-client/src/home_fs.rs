@@ -16,6 +16,11 @@
 //! Without a protection, each operation is the one of `std::fs`: a user run follows a link as
 //! `std::fs` does.
 
+#![allow(
+    unsafe_code,
+    reason = "POSIX and Windows file FFI: each call result is checked"
+)]
+
 use std::ffi::OsStr;
 use std::ffi::OsString;
 use std::fs::File;
@@ -139,23 +144,35 @@ pub(crate) fn is_protected(path: &Path) -> bool {
 }
 
 /// The reparse point bit of the file attributes.
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg_attr(
+    not(windows),
+    allow(dead_code, reason = "Windows-only: other systems do not call it")
+)]
 const ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
 
 /// The name surrogate bit of a reparse tag: the item stands for another name in the name space.
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg_attr(
+    not(windows),
+    allow(dead_code, reason = "Windows-only: other systems do not call it")
+)]
 const TAG_NAME_SURROGATE: u32 = 0x2000_0000;
 
 /// Whether an item with these file attributes and reparse tag is a link: a reparse point whose tag
 /// is a name surrogate (junction, symbolic link, mount point). Other reparse points, such as the
 /// cloud tags of OneDrive Files On-Demand, keep their own content and are no link.
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg_attr(
+    not(windows),
+    allow(dead_code, reason = "Windows-only: other systems do not call it")
+)]
 pub(crate) fn is_link(attributes: u32, tag: u32) -> bool {
     attributes & ATTRIBUTE_REPARSE_POINT != 0 && tag & TAG_NAME_SURROGATE != 0
 }
 
 /// What an open handle says about the name it opened, without following a link.
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg_attr(
+    not(windows),
+    allow(dead_code, reason = "Windows-only: other systems do not call it")
+)]
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Opened {
     /// A reparse point that is a link, see `is_link`.
@@ -164,21 +181,30 @@ pub(crate) struct Opened {
     pub(crate) links: u32,
 }
 
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg_attr(
+    not(windows),
+    allow(dead_code, reason = "Windows-only: other systems do not call it")
+)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Kind {
     File,
     Directory,
 }
 
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg_attr(
+    not(windows),
+    allow(dead_code, reason = "Windows-only: other systems do not call it")
+)]
 fn refused(what: &str) -> io::Error {
     io::Error::new(io::ErrorKind::PermissionDenied, what.to_owned())
 }
 
 /// Fails closed unless `opened` is a plain item of `kind`: no link (junction, symbolic link,
 /// mount point), and a file with no other hard link.
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg_attr(
+    not(windows),
+    allow(dead_code, reason = "Windows-only: other systems do not call it")
+)]
 pub(crate) fn check(opened: Opened, kind: Kind) -> io::Result<()> {
     if opened.link {
         return Err(refused("home file is a reparse point"));
@@ -193,7 +219,10 @@ pub(crate) fn check(opened: Opened, kind: Kind) -> io::Result<()> {
 
 /// Whether the final path Windows reports for an open handle names `expected`. Windows paths
 /// ignore case; the `\\?\` prefix and a final separator do not count.
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg_attr(
+    not(windows),
+    allow(dead_code, reason = "Windows-only: other systems do not call it")
+)]
 pub(crate) fn same_path(final_path: &str, expected: &str) -> bool {
     plain_path(final_path) == plain_path(expected)
 }
@@ -620,7 +649,10 @@ pub(crate) enum HomeRemoval {
 }
 
 /// Creates one folder; its parent must exist.
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg_attr(
+    not(windows),
+    allow(dead_code, reason = "Windows-only: other systems do not call it")
+)]
 pub(crate) fn create_dir(path: &Path) -> io::Result<()> {
     #[cfg(windows)]
     if let Some(target) = protected(path) {
@@ -693,6 +725,13 @@ mod sys {
         })
     }
 
+    /// A number of a file stat as u64. Only a negative one fails: no device or size of a file is negative.
+    fn stat_u64<T: TryInto<u64>>(value: T) -> io::Result<u64> {
+        value
+            .try_into()
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "a file stat is negative"))
+    }
+
     /// Who the plain file that `names` lead to is, read from its open parent folder. A link or a
     /// folder is refused.
     pub(super) fn file_id(root: &File, names: &[OsString]) -> io::Result<FileId> {
@@ -705,9 +744,9 @@ mod sys {
             return Err(refused("not a plain file"));
         }
         Ok(FileId {
-            dev: info.st_dev as u64,
+            dev: stat_u64(info.st_dev)?,
             ino: info.st_ino as u64,
-            size: info.st_size as u64,
+            size: stat_u64(info.st_size)?,
         })
     }
 
@@ -937,7 +976,9 @@ mod sys {
         }
         // The last read before the removal.
         let named = stat_at(&parent, name)?;
-        if named.st_dev as u64 != home.dev() || named.st_ino as u64 != home.ino() {
+        // A negative device number is no device of this home.
+        let same_device = stat_u64(named.st_dev).ok() == Some(home.dev());
+        if !same_device || named.st_ino as u64 != home.ino() {
             return Ok(HomeRemoval::Replaced);
         }
         unlink_in(&parent, name, true)?;

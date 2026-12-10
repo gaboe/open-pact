@@ -17,6 +17,8 @@
 //! CLI, the app and the job reach the same file whatever way each one spells the path. It is opened
 //! with mode 0600 and without following a link, and a file that another user owns is refused.
 
+#![allow(unsafe_code, reason = "geteuid FFI: one call, no pointers")]
+
 use std::fs::{File, OpenOptions, TryLockError};
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -31,7 +33,9 @@ use sha2::{Digest, Sha256};
 /// the scheduled job (`claim.lock`).
 pub(crate) const WAIT: Duration = Duration::from_secs(60);
 
-static WAIT_MS: AtomicU64 = AtomicU64::new(WAIT.as_millis() as u64);
+static WAIT_MS: AtomicU64 = AtomicU64::new(WAIT.as_secs() * 1_000);
+// WAIT_MS is exact only for whole seconds, so a fractional WAIT fails to compile.
+const _: () = assert!(WAIT.subsec_nanos() == 0);
 
 /// Shortens the wait of a test that holds the lock on purpose.
 #[cfg(test)]
@@ -45,7 +49,8 @@ pub(crate) struct HomeLock(File);
 
 impl Drop for HomeLock {
     fn drop(&mut self) {
-        let _ = self.0.unlock();
+        // A failed unlock needs no answer here: the file closes after this, and closing releases the lock.
+        self.0.unlock().ok();
     }
 }
 
@@ -240,7 +245,8 @@ pub(crate) async fn scoped<F: Future>(lease: Arc<Lease>, future: F) -> F::Output
 
 /// Sets the lock down for a wait that writes nothing. Does nothing without a lease.
 pub(crate) fn set_down() {
-    let _ = LEASE.try_with(|lease| lease.held().take());
+    // Without a lease there is nothing to set down: the task-local is not set.
+    LEASE.try_with(|lease| lease.held().take()).ok();
 }
 
 /// Takes the lock up again before a write, and waits for it like [`writer`] does. Does nothing

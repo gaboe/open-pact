@@ -1,6 +1,8 @@
 //! The `open-pact-client` command line: the parser, the terminal and the process. Everything else
 //! is the `open_pact_client` library, which the desktop apps call too.
 
+#![allow(unsafe_code, reason = "one libc call resets SIGPIPE")]
+
 use std::io::{IsTerminal, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -368,6 +370,10 @@ fn parse_manifest_hash(text: &str) -> Result<open_pact_core::ManifestHash, Strin
     open_pact_core::ManifestHash::try_from(text.to_owned())
 }
 
+#[allow(
+    clippy::expect_used,
+    reason = "a CLI that cannot start its runtime or its thread stops here, as it always has"
+)]
 fn main() -> ExitCode {
     // Windows gives the main thread 1 MiB, which the debug CLI future can exceed.
     std::thread::Builder::new()
@@ -417,6 +423,7 @@ async fn cli_main() -> ExitCode {
     // Text commands still exit quietly when their stdout pipe closes, such as `log show | head`.
     #[cfg(unix)]
     if !json {
+        // SAFETY: signal only sets the disposition of SIGPIPE; it reads and writes no Rust memory.
         unsafe {
             libc::signal(libc::SIGPIPE, libc::SIG_DFL);
         }

@@ -1,6 +1,8 @@
 //! Wall time and CPU time of one run, for `check --dry-run --timings`. IT reads these numbers to
 //! decide how often a fleet may check. A run writes nothing and sends nothing.
 
+#![allow(unsafe_code, reason = "getrusage and GetProcessTimes FFI")]
+
 use std::fmt;
 use std::time::Duration;
 
