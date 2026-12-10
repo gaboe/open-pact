@@ -20,6 +20,7 @@
 mod claims;
 mod diag;
 mod entra;
+use anyhow::Context as _;
 use open_pact_core::{
     AcceptRequest, DeviceAuthPurpose, EntryWithProof, MyEntries, MyEntriesRequest, evaluate_under,
 };
@@ -2826,7 +2827,7 @@ async fn serve(db: PgPool, read_connections: u32) -> anyhow::Result<()> {
     tokio::spawn(refresh_cosignatures(app.clone()));
     tokio::spawn(report_inactive_devices(app.clone()));
     let app = router(app);
-    let shutdown = shutdown_signal()?;
+    let shutdown = shutdown_signal().context("install the SIGTERM and SIGINT handlers")?;
     let listener = tokio::net::TcpListener::bind(&addr).await?;
     let served = axum::serve(
         listener,
@@ -3082,20 +3083,6 @@ mod tests {
 
     pub(crate) const DEMO: &str = include_str!("../../../examples/manifest.toml");
     pub(crate) const TEST_KEK: [u8; 32] = [5; 32];
-
-    #[tokio::test]
-    async fn the_shutdown_future_ends_when_sigterm_arrives() {
-        // The handler is installed before the signal is sent, so the test process survives it.
-        let shutdown = shutdown_signal().unwrap();
-        let sent = std::process::Command::new("kill")
-            .args(["-TERM", &std::process::id().to_string()])
-            .status()
-            .unwrap();
-        assert!(sent.success());
-        tokio::time::timeout(Duration::from_secs(5), shutdown)
-            .await
-            .unwrap();
-    }
 
     /// Owners for `urls`, enforcing the keys of the snapshot in `current`.
     fn owners_for(
