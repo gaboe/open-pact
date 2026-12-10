@@ -598,9 +598,14 @@ impl AppView {
     }
 
     /// What an open rule says: why the company asks for it, and the reference when the manifest
-    /// names one. The text is the manifest's own, else the built-in text of the check.
+    /// names one. The text is the manifest's own, as written in any language, else the built-in
+    /// text of the check in the language of the app.
     fn rule_details(&self, w: &Words, control: &SystemControl) -> Div {
-        let (said, tone) = match control.description.as_deref() {
+        let (said, tone) = match control
+            .description
+            .as_deref()
+            .or_else(|| runner::words::rule_about(w, &control.id))
+        {
             Some(text) => (text, pal().ink_2),
             None => (w.status.rules_no_description, pal().muted),
         };

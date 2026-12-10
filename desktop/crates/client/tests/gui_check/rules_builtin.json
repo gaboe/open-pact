@@ -11,7 +11,7 @@
       "press": "id:rules-rule-0-firewall"
     },
     {
-      "wait_for": "text:A device without a firewall accepts network connections that it should refuse. On macOS the client runs socketfilterfw --getglobalstate. On Windows it reads the Domain, Private and Public profiles with Get-NetFirewallProfile (all three must be on), and on Linux it asks firewalld (firewall-cmd --state) and reads the UFW configuration."
+      "wait_for": "text:Firewall zastaví síťová připojení, která počítač nemá přijímat. Bez něj se k počítači může dostat kdokoli ve stejné síti, třeba v kavárně. Proto firma žádá, aby byl firewall zapnutý."
     },
     {
       "tree": "listed"

@@ -14,7 +14,7 @@
       "press": "id:rules-rule-1-antimalware_active_threats"
     },
     {
-      "wait_for": "text:A threat that the antimalware program found and did not remove is still a risk. On Windows the client counts the Microsoft Defender threats marked active (Get-MpThreat). On macOS it reports n/a and on Linux it reports unknown, because the client has no threat list to read there."
+      "wait_for": "text:Hrozba, kterou antivirus našel a neodstranil, je pořád nebezpečná. Proto firma žádá, aby na počítači žádná taková hrozba nezůstala."
     },
     {
       "tree": "listed"

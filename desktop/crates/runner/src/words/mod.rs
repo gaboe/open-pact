@@ -586,6 +586,9 @@ pub struct StatusWords {
     pub rules_reference: &'static str,
     /// The line of an open rule that has no description in the manifest and none built in.
     pub rules_no_description: &'static str,
+    /// What a built-in check protects, for each control id, as an open rule says it when the
+    /// manifest gives no description. A manifest description is shown as written, never from here.
+    pub rule_about: &'static [(&'static str, &'static str)],
     pub rules_sent_heading: &'static str,
     pub rules_sent_what: &'static str,
     pub rules_sent_to: &'static str,
@@ -1027,6 +1030,16 @@ fn lookup_paths(
     })
 }
 
+/// What the built-in check of the control `id` protects, in the words of the language. `None` for a
+/// control that the client does not know.
+pub fn rule_about(w: &Words, id: &str) -> Option<&'static str> {
+    w.status
+        .rule_about
+        .iter()
+        .find(|(known, _)| *known == id)
+        .map(|(_, text)| *text)
+}
+
 /// The text of `english` in a table of library texts: an exact match, or an entry with `{}` marks.
 /// The part that a `{}` stands for stays as it is. `None` when no entry fits.
 pub fn translate_text(table: &[(&str, &str)], english: &str) -> Option<String> {
@@ -1390,6 +1403,7 @@ pub(crate) mod wording_checks {
         ]);
         texts.extend(ALL_STEPS.map(|step| (EN.screen.open_step)(step)));
         texts.extend(EN.issue.control_names.iter().map(|(_, name)| *name));
+        texts.extend(EN.status.rule_about.iter().map(|(_, text)| *text));
         texts.extend(CS.check.names.iter().map(|(english, _)| *english));
         texts.extend(CS.check.values.iter().map(|(english, _)| *english));
         texts.extend(CS.check.lines.iter().map(|(english, _)| *english));
@@ -1714,6 +1728,36 @@ pub(crate) mod wording_checks {
                 "the Czech text equals the English one: {english}"
             );
         }
+    }
+
+    /// Every built-in check says what it protects in both languages, and no text is listed for a
+    /// control that is not built in or listed twice.
+    #[test]
+    fn every_builtin_control_has_a_czech_and_an_english_rule_text() {
+        for (words, name) in [(&EN, "English"), (&CS, "Czech")] {
+            let listed: Vec<&str> = words.status.rule_about.iter().map(|(id, _)| *id).collect();
+            let builtin: Vec<&str> = open_pact_core::BUILTINS.iter().map(|(id, _)| *id).collect();
+            assert_eq!(
+                listed, builtin,
+                "the {name} texts follow the built-in checks"
+            );
+            for id in builtin {
+                let text = rule_about(words, id).unwrap_or_else(|| panic!("{name} text of {id}"));
+                assert!(text.ends_with('.'), "{name} text of {id} is a sentence");
+                assert!(
+                    !text.contains("{}"),
+                    "{name} text of {id} has a placeholder"
+                );
+            }
+        }
+        for (id, _) in open_pact_core::BUILTINS {
+            assert_ne!(
+                rule_about(&EN, id),
+                rule_about(&CS, id),
+                "the Czech text of {id} equals the English one"
+            );
+        }
+        assert_eq!(rule_about(&CS, "installed_apps"), None);
     }
 
     #[test]

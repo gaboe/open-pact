@@ -62,8 +62,8 @@ pub struct SystemControl {
     pub requirement: String,
     /// The time to fix, as the manifest writes it (`3d`).
     pub grace: String,
-    /// What the control protects: the text the manifest gives it, else the default text of its
-    /// built-in check. None when neither exists.
+    /// What the control protects, as the manifest writes it. None when the manifest gives no text:
+    /// the apps then say the built-in check in their own language, by the id of the control.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
     /// Where the rule comes from, such as a contract clause, when the manifest names it.
@@ -124,9 +124,7 @@ pub(crate) fn terms_of(
                         title: crate::control_title(&control.id),
                         requirement: requirement_text(control, os),
                         grace: control.grace.to_string(),
-                        description: non_blank(control.description.as_deref())
-                            .or_else(|| open_pact_core::builtin_about(&control.check))
-                            .map(str::to_owned),
+                        description: non_blank(control.description.as_deref()).map(str::to_owned),
                         reference: non_blank(control.reference.as_deref()).map(str::to_owned),
                         not_applicable: matches!(
                             control.required.get(&os),
@@ -1125,12 +1123,8 @@ mod tests {
             control("disk_encryption").reference.as_deref(),
             Some("Client contract, security annex, 4.2")
         );
-        // Without a text of its own, a built-in check gives its default text and no reference.
-        assert_eq!(
-            control("firewall").description.as_deref(),
-            open_pact_core::builtin_about("builtin:firewall@1")
-        );
-        assert!(control("firewall").description.is_some());
+        // Without a text of its own, the control carries none: the apps say its built-in check.
+        assert_eq!(control("firewall").description, None);
         assert_eq!(control("firewall").reference, None);
         // The example manifest says n/a on macOS for some controls, and the flag follows it.
         let not_applicable: Vec<&str> = terms.systems[0]
@@ -1184,9 +1178,6 @@ mod tests {
         );
         let disk = &terms.systems[0].controls[0];
         assert_eq!(disk.id, "disk_encryption");
-        assert_eq!(
-            disk.description.as_deref(),
-            open_pact_core::builtin_about("builtin:disk_encryption@1")
-        );
+        assert_eq!(disk.description, None);
     }
 }

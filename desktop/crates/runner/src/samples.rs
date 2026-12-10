@@ -1029,7 +1029,7 @@ pub fn changes() -> AcceptPreview {
 
 /// The terms of the sample manifest: this Mac has six controls and one of them does not apply to
 /// it, Windows has six, Linux two. The password length carries the text and the reference that its
-/// manifest gives; every other control has the default text of its built-in check.
+/// manifest gives; every other control has none, so the apps say its built-in check.
 pub fn rules_terms() -> RulesTerms {
     let schedule = serde_json::from_value::<Schedule>(serde_json::json!({
         "mode": "vpn",
@@ -1042,11 +1042,11 @@ pub fn rules_terms() -> RulesTerms {
         title: title.into(),
         requirement: requirement.into(),
         grace: grace.into(),
-        description: open_pact_core::builtin_about(&format!("builtin:{id}@1")).map(Into::into),
+        description: None,
         reference: None,
         not_applicable: requirement == "n/a",
     };
-    // What a manifest writes for a control: it wins over the default text.
+    // What a manifest writes for a control: it wins over the built-in text, whatever the language.
     let written = |control: SystemControl| SystemControl {
         description: Some(
             "Krátké heslo útočník prolomí za pár minut, proto firma žádá aspoň deset znaků.".into(),

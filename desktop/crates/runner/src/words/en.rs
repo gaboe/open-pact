@@ -507,6 +507,112 @@ pub const WORDS: Words = Words {
         },
         rules_reference: "Source:",
         rules_no_description: "The company gave no explanation for this rule.",
+        rule_about: &[
+            (
+                "os_auto_updates",
+                "Updates that need a manual start often wait for weeks. Automatic updates fix security holes before anyone can use them. This is why the company asks that updates install on their own.",
+            ),
+            (
+                "antimalware_realtime",
+                "Without continuous protection, malware is found only when someone starts a scan. Until then it can do harm. This is why the company asks that your antivirus watches your files all the time.",
+            ),
+            (
+                "antimalware_active_threats",
+                "A threat that your antivirus found and did not remove is still dangerous. This is why the company asks that no such threat stays on the computer.",
+            ),
+            (
+                "work_account",
+                "An account with administrator rights lets malware change the whole system. This is why the company asks you to use an account without those rights for daily work.",
+            ),
+            (
+                "uptime_days",
+                "Some updates finish only after a restart. A computer that never restarts misses them. This is why the company asks you to restart the computer regularly.",
+            ),
+            (
+                "disk_encryption",
+                "If a lost or stolen computer has an unencrypted disk, whoever finds it can read all its files. This is why the company asks that the disk is encrypted. FileVault on a Mac and BitLocker on Windows do this.",
+            ),
+            (
+                "firewall",
+                "A firewall blocks the network connections that the computer should not accept. Without it, anyone on the same network, such as in a café, can reach the computer. This is why the company asks that the firewall is on.",
+            ),
+            (
+                "sip_enabled",
+                "System Integrity Protection (SIP) stops programs from changing the most important parts of macOS. Without it, malware can change the system. This is why the company asks that it stays on.",
+            ),
+            (
+                "gatekeeper",
+                "Before an app from the internet starts for the first time, Gatekeeper checks that it comes from a known developer and that Apple has checked it. You can still allow a single app by hand. This is why the company asks that Gatekeeper stays on.",
+            ),
+            (
+                "screen_lock",
+                "An unlocked computer that nobody watches gives access to anyone nearby. This is why the company asks that the screen locks by itself after a short time.",
+            ),
+            (
+                "os_supported",
+                "The maker no longer releases updates for an old system, so nobody fixes its security holes. This is why the company asks you to use a version of the system that is still supported.",
+            ),
+            (
+                "os_patch_age_days",
+                "A computer that was not updated for a long time lacks the newest security fixes. This is why the company asks that the system is updated regularly.",
+            ),
+            (
+                "password_set",
+                "An account without a password lets in anyone who holds the computer. This is why the company asks that your account has a password.",
+            ),
+            (
+                "auto_login",
+                "With automatic sign-in, anyone who turns on the computer can reach your files without a password. This is why the company asks that automatic sign-in is off.",
+            ),
+            (
+                "secure_boot",
+                "Secure Boot makes sure that only trusted software loads at start-up. Without it, malware can replace the start-up software before the system runs. This is why the company asks that it is on.",
+            ),
+            (
+                "antimalware_active",
+                "A computer without a working antivirus has no defence against known malware. This is why the company asks that an antivirus runs on it.",
+            ),
+            (
+                "preboot_auth",
+                "A disk that unlocks by itself protects nothing when someone else holds the computer. This is why the company asks for a password or a PIN before the disk unlocks.",
+            ),
+            (
+                "antimalware_signature_age_days",
+                "An antivirus with old virus definitions cannot spot new malware. This is why the company asks that the definitions are updated regularly.",
+            ),
+            (
+                "antimalware_full_scan_age_days",
+                "A full scan can find malware that the continuous protection missed. This is why the company asks that it runs regularly.",
+            ),
+            (
+                "web_protection",
+                "A browser without protection opens fraud and malware sites. This is why the company asks that your browser has its protection against dangerous websites on.",
+            ),
+            (
+                "log_oldest_record_days",
+                "When the event log history is short, nobody can tell what happened on the computer before an incident. This is why the company asks that the log is kept long enough.",
+            ),
+            (
+                "process_audit",
+                "Windows can write a record each time a program starts. After an incident it shows what ran on the computer. This is why the company asks that this record is on.",
+            ),
+            (
+                "remote_wipe",
+                "A lost computer can be erased from a distance only when this is set up beforehand. This is why the company asks that remote wipe is on. On a Mac this is Activation Lock.",
+            ),
+            (
+                "powershell_logging",
+                "Malware often runs as PowerShell scripts. A record of these scripts helps to find out what happened after an incident. This is why the company asks that PowerShell logging is on.",
+            ),
+            (
+                "log_cleared",
+                "An attacker who clears the event log hides what was done on the computer. This is why the company watches when the log was last cleared.",
+            ),
+            (
+                "password_min_length",
+                "Short passwords are easy to guess. This is why the company asks that your password has the required minimum length.",
+            ),
+        ],
         rules_sent_heading: "What is sent and to whom",
         rules_sent_what: "What is sent",
         rules_sent_to: "Sent to",

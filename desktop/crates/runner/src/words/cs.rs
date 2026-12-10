@@ -562,6 +562,112 @@ pub const WORDS: Words = Words {
         },
         rules_reference: "Zdroj:",
         rules_no_description: "Firma k tomuto pravidlu nenapsala žádné vysvětlení.",
+        rule_about: &[
+            (
+                "os_auto_updates",
+                "Aktualizace, které se musí spouštět ručně, na počítači často čekají celé týdny. Automatické aktualizace opraví chyby zabezpečení dřív, než je někdo zneužije. Proto firma žádá, aby se instalovaly samy.",
+            ),
+            (
+                "antimalware_realtime",
+                "Bez průběžné ochrany se škodlivý program najde, až když někdo spustí kontrolu. Do té doby může dělat škodu. Proto firma žádá, aby antivirus hlídal soubory neustále.",
+            ),
+            (
+                "antimalware_active_threats",
+                "Hrozba, kterou antivirus našel a neodstranil, je pořád nebezpečná. Proto firma žádá, aby na počítači žádná taková hrozba nezůstala.",
+            ),
+            (
+                "work_account",
+                "Účet s právy správce dovolí škodlivému programu změnit celý systém. Proto firma žádá, abyste na běžnou práci používali účet bez práv správce.",
+            ),
+            (
+                "uptime_days",
+                "Některé aktualizace se dokončí až po restartu. Počítač, který se nikdy nerestartuje, je proto bez nich. Firma proto žádá, abyste počítač restartovali pravidelně.",
+            ),
+            (
+                "disk_encryption",
+                "Kdo najde nebo ukradne ztracený počítač, získá všechny jeho soubory, když disk není zašifrovaný. Proto firma žádá, aby byl disk zašifrovaný. Slouží k tomu FileVault na Macu a BitLocker ve Windows.",
+            ),
+            (
+                "firewall",
+                "Firewall zastaví síťová připojení, která počítač nemá přijímat. Bez něj se k počítači může dostat kdokoli ve stejné síti, třeba v kavárně. Proto firma žádá, aby byl firewall zapnutý.",
+            ),
+            (
+                "sip_enabled",
+                "Ochrana integrity systému (SIP) brání programům měnit nejdůležitější části macOS. Bez ní může škodlivý program systém upravit. Proto firma žádá, aby zůstala zapnutá.",
+            ),
+            (
+                "gatekeeper",
+                "Gatekeeper před prvním spuštěním ověří, že aplikace z internetu pochází od známého vývojáře a že ji zkontroloval Apple. Jednotlivou aplikaci můžete povolit ručně. Proto firma žádá, aby Gatekeeper zůstal zapnutý.",
+            ),
+            (
+                "screen_lock",
+                "Odemčený počítač bez dozoru dá přístup komukoli, kdo je poblíž. Proto firma žádá, aby se obrazovka po krátké době sama zamkla.",
+            ),
+            (
+                "os_supported",
+                "Pro starý systém už výrobce nevydává aktualizace, a jeho chyby zabezpečení tak nikdo neopraví. Proto firma žádá, abyste používali verzi systému, která je ještě podporovaná.",
+            ),
+            (
+                "os_patch_age_days",
+                "Počítač, který se dlouho neaktualizoval, nemá nejnovější opravy zabezpečení. Proto firma žádá, aby se systém aktualizoval pravidelně.",
+            ),
+            (
+                "password_set",
+                "Účet bez hesla pustí dovnitř každého, kdo má počítač v ruce. Proto firma žádá, aby měl váš účet heslo.",
+            ),
+            (
+                "auto_login",
+                "Při automatickém přihlášení se k vašim souborům dostane každý, kdo počítač zapne, i bez hesla. Proto firma žádá, aby bylo automatické přihlášení vypnuté.",
+            ),
+            (
+                "secure_boot",
+                "Secure Boot zajistí, že se při startu načte jen důvěryhodný software. Bez něj může škodlivý program nahradit startovací software dřív, než naběhne systém. Proto firma žádá, aby byl zapnutý.",
+            ),
+            (
+                "antimalware_active",
+                "Počítač bez fungujícího antiviru se nebrání známým škodlivým programům. Proto firma žádá, aby na něm antivirus běžel.",
+            ),
+            (
+                "preboot_auth",
+                "Disk, který se odemkne sám, nechrání nic, když počítač drží někdo cizí. Proto firma žádá, aby se před odemčením disku zadávalo heslo nebo PIN.",
+            ),
+            (
+                "antimalware_signature_age_days",
+                "Antivirus se starými definicemi nepozná nové škodlivé programy. Proto firma žádá, aby se definice virů aktualizovaly pravidelně.",
+            ),
+            (
+                "antimalware_full_scan_age_days",
+                "Úplná kontrola může najít škodlivý program, který průběžná ochrana přehlédla. Proto firma žádá, aby se spouštěla pravidelně.",
+            ),
+            (
+                "web_protection",
+                "Prohlížeč bez ochrany nechá otevřít podvodné a škodlivé stránky. Proto firma žádá, aby měl váš prohlížeč zapnutou ochranu před nebezpečnými weby.",
+            ),
+            (
+                "log_oldest_record_days",
+                "Když je historie protokolu událostí krátká, nedá se zjistit, co se na počítači dělo před incidentem. Proto firma žádá, aby se protokol uchovával dostatečně dlouho.",
+            ),
+            (
+                "process_audit",
+                "Windows umí zapsat záznam pokaždé, když se spustí program. Po incidentu je pak vidět, co na počítači běželo. Proto firma žádá, aby byl tento záznam zapnutý.",
+            ),
+            (
+                "remote_wipe",
+                "Ztracený počítač jde vymazat na dálku jen tehdy, když je to předem nastavené. Proto firma žádá, aby byla zapnutá funkce vzdáleného vymazání. Na Macu je to Zámek aktivace.",
+            ),
+            (
+                "powershell_logging",
+                "Škodlivé programy často běží jako skripty v PowerShellu. Záznam těchto skriptů pomůže po incidentu zjistit, co se stalo. Proto firma žádá, aby bylo protokolování PowerShellu zapnuté.",
+            ),
+            (
+                "log_cleared",
+                "Útočník, který smaže protokol událostí, skryje, co na počítači udělal. Proto firma sleduje, kdy byl protokol naposledy vymazán.",
+            ),
+            (
+                "password_min_length",
+                "Krátká hesla se snadno uhodnou. Proto firma žádá, aby mělo vaše heslo předepsanou minimální délku.",
+            ),
+        ],
         rules_sent_heading: "Co se odesílá a komu",
         rules_sent_what: "Co se odesílá",
         rules_sent_to: "Komu",

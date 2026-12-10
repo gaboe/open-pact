@@ -1,0 +1,23 @@
+{
+  "size": [
+    520,
+    2400
+  ],
+  "steps": [
+    {
+      "wait_for": "id:rules-rule-0-firewall"
+    },
+    {
+      "press": "id:rules-rule-0-firewall"
+    },
+    {
+      "wait_for": "text:A firewall blocks the network connections that the computer should not accept. Without it, anyone on the same network, such as in a café, can reach the computer. This is why the company asks that the firewall is on."
+    },
+    {
+      "tree": "listed"
+    },
+    {
+      "png": "explained"
+    }
+  ]
+}
