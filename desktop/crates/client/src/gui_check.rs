@@ -207,6 +207,7 @@ fn gui_check() {
     // loading state. This sample opens the dialog here and takes the picture of the loading dialog
     // before the first step; the script then waits for the notes.
     if sample.starts_with("update_loading") {
+        std::fs::create_dir_all(&out).expect("the output folder can be created");
         let view = app_view.borrow().clone().expect("the window made the view");
         driver.cx().update(|cx| {
             cx.update_window(handle.into(), |_, window, cx| {
