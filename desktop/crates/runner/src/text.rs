@@ -522,7 +522,7 @@ mod tests {
 
     #[test]
     fn job_states_read_as_needs_update_or_installation() {
-        assert_eq!(job_text(&EN, "out of date; OS checked now"), "To fix");
+        assert_eq!(job_text(&EN, "out of date; OS checked now"), "Needs repair");
         assert_eq!(job_text(&EN, "missing; OS checked now"), "Not installed");
         assert_eq!(
             job_text(&EN, "installed and current; OS checked now"),

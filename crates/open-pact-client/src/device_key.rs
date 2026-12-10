@@ -297,15 +297,14 @@ impl DeviceKey {
         if blob_path.exists() {
             #[cfg(target_os = "macos")]
             return Ok(Self::SecureEnclave(SecureEnclaveKey::from_blob(
-                &std::fs::read(&blob_path)
-                    .with_context(|| format!("{}", blob_path.display()))?,
+                &std::fs::read(&blob_path).with_context(|| format!("{}", blob_path.display()))?,
             )?));
             #[cfg(not(target_os = "macos"))]
             bail!("{} needs a Mac's Secure Enclave", blob_path.display());
         }
         let software = home.join(SOFTWARE_FILE);
-        let bytes = crate::home_fs::read(&software)
-            .with_context(|| format!("{}", software.display()))?;
+        let bytes =
+            crate::home_fs::read(&software).with_context(|| format!("{}", software.display()))?;
         let pem = std::str::from_utf8(&bytes)?;
         Ok(Self::Software(dev_key::from_pem(pem)?))
     }

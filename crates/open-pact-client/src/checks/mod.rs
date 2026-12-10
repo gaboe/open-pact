@@ -498,11 +498,10 @@ fn legacy_registry(os: Os) -> LegacyRegistry {
     }
 }
 
-/// Runs the registered checks whose id is in `ids`, and no other.
-/// The checks that wait for a system tool for seconds: `softwareupdate` takes 2 to 4 s on macOS,
-/// and all the other checks together take about 1.5 s.
+/// A check that waits for a system tool for seconds. It starts first, on a thread of its own.
 const SLOW: &[&str] = &["antimalware_signature_age_days"];
 
+/// Runs the registered checks whose id is in `ids`, and no other.
 pub(crate) fn run(
     os: Os,
     controls: &[Control],
@@ -543,7 +542,10 @@ pub(crate) fn run(
             values.insert((*id).to_string(), one());
         }
         for (id, value) in slow {
-            values.insert(id.to_string(), value.join().unwrap_or_else(|_| "unknown".into()));
+            values.insert(
+                id.to_string(),
+                value.join().unwrap_or_else(|_| "unknown".into()),
+            );
         }
         values
     })
@@ -631,6 +633,19 @@ mod tests {
             .collect::<Vec<_>>();
         let ran = run(Os::Windows, &controls, None, Run::Foreground);
         assert_eq!(ran.into_keys().collect::<Vec<_>>(), ["firewall"]);
+    }
+
+    #[test]
+    fn the_value_of_a_slow_check_reaches_the_run_output() {
+        let manifest =
+            Manifest::parse(include_bytes!("../../../../examples/manifest.toml")).unwrap();
+        let mut control = manifest.body().controls[0].clone();
+        control.id = "antimalware_signature_age_days".to_string();
+        let ran = run(Os::Linux, &[control], None, Run::Foreground);
+        assert_eq!(
+            ran.into_keys().collect::<Vec<_>>(),
+            ["antimalware_signature_age_days"]
+        );
     }
 
     #[test]

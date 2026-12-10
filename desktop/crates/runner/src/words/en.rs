@@ -122,10 +122,13 @@ pub const WORDS: Words = Words {
                 "Move the scheduled task to the job program",
                 "Move the background task",
             ),
-            ("Install the command line tool", "Set up the helper program"),
+            (
+                "Install the command line tool",
+                "Install the helper program",
+            ),
             (
                 "Schedule on --system (administrator)",
-                "Set up the computer-wide task (administrator)",
+                "Install the computer-wide task (administrator)",
             ),
             (
                 "Register the restart after an upgrade",
@@ -746,7 +749,7 @@ pub const WORDS: Words = Words {
         job_not_installed: "Not installed",
         job_installed_not_checked: "Installed (not checked yet)",
         job_unknown: "Unknown",
-        job_needs_update: "To fix",
+        job_needs_update: "Needs repair",
         job_needs_installation: "Not installed",
         job_installed: "Working",
         job_leftover: "Left over (remove it)",

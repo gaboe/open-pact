@@ -1946,7 +1946,7 @@ pub const SYSTEM_TASK_HINT_MACHINE: &str = "Run the client as a SYSTEM scheduled
 
 /// Makes the hint of a check name the button that the Background task row really shows. With the
 /// MSI button (`machine_msi`) the hint says so; any other state keeps the text of the library,
-/// which names the Set up button.
+/// which names the Install button.
 pub fn name_task_button(report: &mut Report, machine_msi: bool) {
     if !machine_msi {
         return;
@@ -2298,7 +2298,7 @@ mod tests {
     }
 
     /// The hint of a Windows check names the button that the Background task row shows: the MSI
-    /// button when the row offers the MSI, the Set up button otherwise.
+    /// button when the row offers the MSI, the Install button otherwise.
     #[test]
     fn the_hint_of_a_check_names_the_button_the_task_row_shows() {
         let mut report = crate::samples::report_good();
