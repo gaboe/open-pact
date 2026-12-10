@@ -75,6 +75,7 @@ fn cache_regression(dockerfile: &Path, platform: &str) -> Result<()> {
         write("deploy/compose/demo-witness.key", "fictional\n")?;
         write("README.md", "")?;
         write("tests/linux/expected.txt", "# fictional\n")?;
+        write("desktop/crates/client/tests/gui_check/status.json", "{}\n")?;
         for name in [
             "desktop/Cargo.toml",
             "desktop/scripts/install-desktop.ps1",

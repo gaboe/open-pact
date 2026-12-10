@@ -9,6 +9,7 @@ COPY crates crates
 COPY docs docs
 COPY examples examples
 COPY desktop/Cargo.toml desktop/Cargo.toml
+COPY desktop/crates/client/tests/gui_check desktop/crates/client/tests/gui_check
 COPY desktop/scripts/install-desktop.ps1 desktop/scripts/install-desktop.ps1
 COPY desktop/scripts/sign-macos.sh desktop/scripts/build-macos-pkg.sh desktop/scripts/macos-pkg-postinstall desktop/scripts/
 COPY scripts/verify-client-release.sh scripts/verify-client-release.sh
