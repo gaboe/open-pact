@@ -7,6 +7,7 @@ pub(crate) mod browsers;
 pub(crate) mod cim;
 pub(crate) mod defender;
 pub(crate) mod eventlog;
+pub(crate) mod nt_buffers;
 pub(crate) mod os;
 pub(crate) mod policy;
 pub(crate) mod regtext;

@@ -2,16 +2,11 @@
 //! browser of each user has. A SYSTEM run looks at every user profile and reads their files only
 //! when no link leads away from the path.
 
-use std::os::windows::fs::MetadataExt;
-
 use super::super::logic::browsers::{self, Directory, Failure, Hive, Probe, User};
 use super::error::ReadError;
 use super::registry::{self, Root};
 use super::wmi::Wmi;
 use super::{Ctx, Output, user_file};
-
-const ATTRIBUTE_DIRECTORY: u32 = 0x10;
-const ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
 
 pub(super) fn read(ctx: &Ctx) -> Output {
     let mut out = Output::default();
@@ -97,21 +92,7 @@ impl Probe for Machine {
     }
 
     fn directories(&self, path: &str) -> Result<Vec<Directory>, Failure> {
-        let mut found = Vec::new();
-        for entry in std::fs::read_dir(path).map_err(|_| Failure("Unreadable folder"))? {
-            let entry = entry.map_err(|_| Failure("Unreadable folder"))?;
-            let attributes = entry
-                .metadata()
-                .map_err(|_| Failure("Unreadable folder"))?
-                .file_attributes();
-            if attributes & ATTRIBUTE_DIRECTORY != 0 {
-                found.push(Directory {
-                    name: entry.file_name().to_string_lossy().into_owned(),
-                    reparse_point: attributes & ATTRIBUTE_REPARSE_POINT != 0,
-                });
-            }
-        }
-        Ok(found)
+        user_file::directories(path, self.system)
     }
 
     fn read_text(&self, path: &str) -> Result<String, Failure> {

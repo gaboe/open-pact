@@ -17,17 +17,22 @@ use std::io::{self, Read};
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::AsRawHandle;
 use std::ptr;
+use std::slice;
 
-use windows_sys::Win32::Foundation::HANDLE;
+use windows_sys::Win32::Foundation::{ERROR_NO_MORE_FILES, HANDLE};
 use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
     FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ,
-    FILE_READ_ATTRIBUTES, FILE_TYPE_DISK, GetFileInformationByHandle, GetFileType,
-    GetFinalPathNameByHandleW, GetFullPathNameW, GetLongPathNameW, SECURITY_ANONYMOUS,
+    FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_TYPE_DISK, FileIdBothDirectoryInfo,
+    FileIdBothDirectoryRestartInfo, GetFileInformationByHandle, GetFileInformationByHandleEx,
+    GetFileType, GetFinalPathNameByHandleW, GetFullPathNameW, GetLongPathNameW, SECURITY_ANONYMOUS,
     SECURITY_SQOS_PRESENT,
 };
+use windows_sys::Win32::System::IO::DeviceIoControl;
+use windows_sys::Win32::System::Ioctl::FSCTL_GET_REPARSE_POINT;
 
-use super::super::logic::browsers::Failure;
+use super::super::logic::browsers::{Directory, Failure};
+use super::super::logic::nt_buffers::{self, Link};
 use super::error::ReadError;
 use super::wide;
 use crate::home_fs::{self, Kind, Opened};
@@ -36,6 +41,14 @@ use crate::home_fs::{self, Kind, Opened};
 /// `prefs.js` hold some hundred KiB. A file above the limit counts as unreadable, so a user cannot
 /// make the run allocate without bound.
 const MAX_FILE_BYTES: u64 = 16 * 1024 * 1024;
+
+/// The buffer of one call that lists a folder, in 8-byte words (the alignment that the entries
+/// need) and in bytes.
+const LISTING_WORDS: usize = 8 * 1024;
+const LISTING_BYTES: u32 = 64 * 1024;
+
+/// The most bytes that a reparse point holds (`MAXIMUM_REPARSE_DATA_BUFFER_SIZE`).
+const REPARSE_BYTES: u32 = 16 * 1024;
 
 /// What a path of a user is.
 pub(super) struct Info {
@@ -111,6 +124,111 @@ pub(super) fn probe(path: &str, system: bool) -> Result<Info, ReadError> {
         directory: attributes & FILE_ATTRIBUTE_DIRECTORY != 0,
         reparse_point: attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0,
     })
+}
+
+/// The folders in the folder at `path`, hidden ones too. The folder is opened once, with the
+/// opener, and listed from that handle, so a path that the user swaps after a check cannot send the
+/// listing to a pipe or a device. A SYSTEM run does not follow a link at the folder, and refuses one
+/// that it opened; a user run lists what the user can list.
+pub(super) fn directories(path: &str, system: bool) -> Result<Vec<Directory>, Failure> {
+    let unreadable = || Failure("Unreadable folder");
+    let file = open(
+        path,
+        system,
+        FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES,
+        !system,
+    )
+    .map_err(|_| unreadable())?;
+    let attributes = file_information(&file)
+        .map_err(|_| unreadable())?
+        .dwFileAttributes;
+    if attributes & FILE_ATTRIBUTE_DIRECTORY == 0
+        || (system && attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0)
+    {
+        return Err(unreadable());
+    }
+    let mut found = Vec::new();
+    let mut buffer = vec![0u64; LISTING_WORDS];
+    let mut class = FileIdBothDirectoryRestartInfo;
+    loop {
+        // SAFETY: the handle belongs to the open folder, and the buffer holds LISTING_BYTES bytes.
+        let listed = unsafe {
+            GetFileInformationByHandleEx(
+                file.as_raw_handle(),
+                class,
+                buffer.as_mut_ptr().cast(),
+                LISTING_BYTES,
+            )
+        };
+        if listed == 0 {
+            let end = i32::try_from(ERROR_NO_MORE_FILES).ok();
+            return if io::Error::last_os_error().raw_os_error() == end {
+                Ok(found)
+            } else {
+                Err(unreadable())
+            };
+        }
+        class = FileIdBothDirectoryInfo;
+        // SAFETY: the buffer is LISTING_BYTES bytes of initialized memory, and a byte has no
+        // alignment need.
+        let bytes =
+            unsafe { slice::from_raw_parts(buffer.as_ptr().cast::<u8>(), LISTING_WORDS * 8) };
+        found.extend(nt_buffers::directories(bytes).ok_or_else(unreadable)?);
+    }
+}
+
+/// `Test-Path -PathType Leaf` for a path of a user: a file, not a folder. A symbolic link is
+/// followed one level, and only through the opener: its target is read from the link, refused when
+/// it names a share or a device, and must itself be a file. A link to a missing target is not a
+/// file. A file with another kind of reparse point (a cloud placeholder) is a file.
+pub(super) fn is_file(path: &str, system: bool) -> bool {
+    let Ok(file) = open(path, system, FILE_READ_ATTRIBUTES, false) else {
+        return false;
+    };
+    let Ok(info) = file_information(&file) else {
+        return false;
+    };
+    if info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0 {
+        return false;
+    }
+    if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT == 0 {
+        return true;
+    }
+    let Some(data) = reparse_data(&file) else {
+        return false;
+    };
+    match nt_buffers::symlink_target(&data, path) {
+        Link::NotASymlink => true,
+        Link::Unreadable => false,
+        Link::Target(target) => {
+            probe(&target, system).is_ok_and(|target| !target.directory && !target.reparse_point)
+        }
+    }
+}
+
+/// The reparse data of an open link.
+fn reparse_data(file: &File) -> Option<Vec<u8>> {
+    let mut data = vec![0u8; usize::try_from(REPARSE_BYTES).ok()?];
+    let mut returned = 0u32;
+    // SAFETY: the handle belongs to the open file, the buffer holds REPARSE_BYTES bytes, and
+    // `returned` outlives the call. There is no input and no overlapped structure.
+    let read = unsafe {
+        DeviceIoControl(
+            file.as_raw_handle(),
+            FSCTL_GET_REPARSE_POINT,
+            ptr::null(),
+            0,
+            data.as_mut_ptr().cast(),
+            REPARSE_BYTES,
+            &mut returned,
+            ptr::null_mut(),
+        )
+    };
+    if read == 0 {
+        return None;
+    }
+    data.truncate(usize::try_from(returned).ok()?);
+    Some(data)
 }
 
 /// The text of the file at `path`. `system` is a SYSTEM run, which checks the open file.
@@ -535,6 +653,147 @@ mod tests {
             level.is_none_or(|level| level == 0),
             "the server got impersonation level {level:?}, and only SecurityAnonymous (0) is allowed"
         );
+    }
+
+    /// The control of the test above: a plain open, without the opener's security QoS, gives the
+    /// server a token of impersonation level 1 or higher. So the harness can read a token, and the
+    /// assertion above passes because of the QoS and not because the harness saw nothing.
+    #[test]
+    fn a_plain_open_gives_a_pipe_server_a_token_the_harness_can_read() {
+        use std::io::Write;
+        let pipe = Pipe::serve("control");
+        let mut client = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&pipe.name)
+            .expect("the pipe opens");
+        client.write_all(b"x").expect("one byte");
+        let level = pipe.impersonation_level();
+        assert!(
+            level.is_some_and(|level| level >= 1),
+            "a plain open gave impersonation level {level:?}; the harness cannot see a token"
+        );
+    }
+
+    #[test]
+    fn a_folder_listing_never_connects_to_a_pipe() {
+        let pipe = Pipe::serve("listing");
+        let device = pipe.name.replace(r"\\.\", r"\??\");
+        for name in [pipe.name.as_str(), device.as_str()] {
+            assert!(directories(name, true).is_err(), "{name}");
+        }
+        assert!(!pipe.has_client(), "a SYSTEM run never reached the pipe");
+        // A user run may reach it, and the open refuses it: a pipe is not a file on a disk.
+        assert!(directories(&pipe.name, false).is_err());
+    }
+
+    #[test]
+    fn a_listing_gives_every_folder_with_its_link_flag_and_follows_no_link_in_a_system_run() {
+        let (_dir, root) = tree();
+        let home = root.join("listing-home");
+        let target = root.join("listing-target");
+        std::fs::create_dir_all(home.join("Default")).expect("folder");
+        std::fs::create_dir_all(home.join("Profile 1")).expect("folder");
+        std::fs::create_dir_all(&target).expect("target");
+        write_file(&home.join("Local State"), "{}");
+        junction(&home.join("Linked"), &target);
+        let path = home.to_str().expect("text");
+        for system in [true, false] {
+            let mut found: Vec<(String, bool)> = directories(path, system)
+                .expect("the listing")
+                .into_iter()
+                .map(|dir| (dir.name, dir.reparse_point))
+                .collect();
+            found.sort();
+            assert_eq!(
+                found,
+                [
+                    ("Default".to_owned(), false),
+                    ("Linked".to_owned(), true),
+                    ("Profile 1".to_owned(), false),
+                ],
+                "system: {system}"
+            );
+        }
+        // The folder itself is a link: a SYSTEM run refuses it, and a user run follows it.
+        let link = root.join("listing-link");
+        junction(&link, &home);
+        let through = link.to_str().expect("text");
+        assert!(directories(through, true).is_err());
+        assert_eq!(directories(through, false).expect("followed").len(), 3);
+        // A file is not a folder, and a missing path is unreadable.
+        assert!(directories(home.join("Local State").to_str().expect("text"), true).is_err());
+        assert!(directories(root.join("listing-missing").to_str().expect("text"), true).is_err());
+    }
+
+    #[test]
+    fn a_listing_longer_than_one_buffer_is_read_in_full() {
+        let (_dir, root) = tree();
+        let home = root.join("listing-many");
+        let name = |number: usize| format!("{number:04}-{}", "x".repeat(80));
+        for number in 0..900 {
+            std::fs::create_dir_all(home.join(name(number))).expect("folder");
+        }
+        let found = directories(home.to_str().expect("text"), true).expect("the listing");
+        let mut names: Vec<String> = found.into_iter().map(|dir| dir.name).collect();
+        names.sort();
+        let expected: Vec<String> = (0..900).map(name).collect();
+        assert_eq!(names, expected);
+    }
+
+    #[test]
+    fn a_screen_saver_path_is_a_file_when_it_is_a_file_or_a_link_to_one() {
+        let (_dir, root) = tree();
+        let real = write_file(&root.join(r"scr\real.scr"), "x");
+        let folder = root.join(r"scr\folder.scr");
+        std::fs::create_dir_all(&folder).expect("folder");
+        for system in [true, false] {
+            assert!(is_file(&real, system));
+            assert!(!is_file(folder.to_str().expect("text"), system));
+            assert!(!is_file(
+                root.join(r"scr\none.scr").to_str().expect("text"),
+                system
+            ));
+        }
+        let absolute = root.join(r"scr\absolute.scr");
+        let to_missing = root.join(r"scr\to-missing.scr");
+        let to_folder = root.join(r"scr\to-folder.scr");
+        let relative = root.join(r"scr\relative.scr");
+        let chained = root.join(r"scr\chained.scr");
+        let links = [
+            std::os::windows::fs::symlink_file(&real, &absolute),
+            std::os::windows::fs::symlink_file(root.join(r"scr\gone.scr"), &to_missing),
+            std::os::windows::fs::symlink_file(&folder, &to_folder),
+            std::os::windows::fs::symlink_file("real.scr", &relative),
+            std::os::windows::fs::symlink_file(&absolute, &chained),
+        ];
+        if let Some(Err(error)) = links.iter().find(|link| link.is_err()) {
+            eprintln!("skipped the symbolic links: {error}");
+            return;
+        }
+        for system in [true, false] {
+            let is = |path: &Path| is_file(path.to_str().expect("text"), system);
+            assert!(is(&absolute), "a link to a file");
+            assert!(is(&relative), "a relative link to a file");
+            assert!(!is(&to_missing), "a link to a missing file");
+            assert!(!is(&to_folder), "a link to a folder");
+            assert!(!is(&chained), "a link to a link is followed one level only");
+        }
+    }
+
+    #[test]
+    fn a_link_to_a_share_or_a_pipe_is_not_a_file_and_never_reaches_it() {
+        let (_dir, root) = tree();
+        let pipe = Pipe::serve("link");
+        let to_pipe = root.join(r"scr-device\pipe.scr");
+        std::fs::create_dir_all(to_pipe.parent().expect("parent")).expect("folder");
+        match std::os::windows::fs::symlink_file(&pipe.name, &to_pipe) {
+            Ok(()) => {
+                assert!(!is_file(to_pipe.to_str().expect("text"), true));
+                assert!(!pipe.has_client(), "the link was not followed to the pipe");
+            }
+            Err(error) => eprintln!("skipped the symbolic link: {error}"),
+        }
     }
 
     #[test]

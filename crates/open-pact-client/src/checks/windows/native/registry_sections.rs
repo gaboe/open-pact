@@ -76,13 +76,14 @@ fn screen_saver(root: &Root, windir: &str, system: bool) -> Result<String, ReadE
 }
 
 /// `Test-Path -PathType Leaf`. The user chooses the path, so the probe goes through
-/// `user_file::probe`. Like `Test-Path`, it answers "not a file" for a path that it cannot reach
-/// (not found, access denied, an offline share) and for one that a SYSTEM run refuses to touch (a
-/// share, a pipe or a device), and never fails.
+/// `user_file::is_file`. Like `Test-Path`, it answers "not a file" for a path that it cannot reach
+/// (not found, access denied, an offline share), for a symbolic link whose target is not a file,
+/// and for one that a SYSTEM run refuses to touch (a share, a pipe or a device), and never fails.
 fn probe_file(path: &str, system: bool) -> Probe {
-    match user_file::probe(path, system) {
-        Ok(info) if !info.directory => Probe::File,
-        Ok(_) | Err(_) => Probe::NotFile,
+    if user_file::is_file(path, system) {
+        Probe::File
+    } else {
+        Probe::NotFile
     }
 }
 
