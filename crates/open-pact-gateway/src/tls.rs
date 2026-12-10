@@ -17,6 +17,10 @@ fn root_store() -> RootCertStore {
     roots
 }
 
+#[allow(
+    clippy::expect_used,
+    reason = "the aws-lc-rs provider is built in and supports the default protocol versions"
+)]
 fn client_config(roots: RootCertStore) -> ClientConfig {
     let mut config = ClientConfig::builder_with_provider(Arc::new(
         rustls::crypto::aws_lc_rs::default_provider(),

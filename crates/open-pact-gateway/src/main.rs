@@ -1,3 +1,21 @@
+#![deny(clippy::allow_attributes_without_reason)]
+#![deny(clippy::cast_lossless)]
+#![deny(clippy::cast_possible_truncation)]
+#![deny(clippy::cast_sign_loss)]
+#![deny(clippy::expect_used)]
+#![deny(clippy::fn_params_excessive_bools)]
+#![deny(clippy::undocumented_unsafe_blocks)]
+#![deny(clippy::unwrap_used)]
+#![deny(missing_debug_implementations)]
+#![deny(unsafe_code)]
+// A test may drop a result with `let _ =`, as CI allows it for test code (plan section 3).
+#![cfg_attr(not(test), deny(clippy::let_underscore_must_use))]
+#![allow(
+    clippy::print_stderr,
+    clippy::print_stdout,
+    reason = "the gateway is a CLI: stdout holds the command output and stderr the log lines operators read"
+)]
+
 mod claims;
 mod diag;
 mod entra;
@@ -12,6 +30,7 @@ mod grace;
 mod hooks;
 mod invitations;
 mod keys;
+mod locks;
 mod manifests;
 mod metrics;
 mod nonces;
@@ -301,6 +320,10 @@ impl Tree {
     }
 
     /// The root of the first `size` leaves, in O(log n) hashes.
+    #[allow(
+        clippy::expect_used,
+        reason = "every caller checked `size` against the tree"
+    )]
     fn root_at(&self, size: u64) -> LogHash {
         self.view
             .cache
@@ -335,7 +358,7 @@ fn tree_step(
         let start = log.fetches.load(Ordering::SeqCst);
         hooks.hit("tree_start_captured").await;
         let mut frontier = log.grow.lock().await;
-        let view = log.view.lock().expect("log view").clone();
+        let view = locks::lock(&log.view, "log view").clone();
         if log.covered.load(Ordering::SeqCst) > start {
             return Ok(Tree {
                 view,
@@ -375,7 +398,8 @@ fn tree_step(
             Err(error) => {
                 // Release `grow` only after a failed batch is freed, so no second fetch starts
                 // while it is still live.
-                let _ = freed_rx.await;
+                // The sender is gone when the batch is freed; either way `grow` is free to release.
+                freed_rx.await.ok();
                 return Err(error);
             }
         };
@@ -442,7 +466,7 @@ fn catch_up(
         cache,
         roots,
     });
-    *log.view.lock().expect("log view") = next.clone();
+    *locks::lock(&log.view, "log view") = next.clone();
     (frontier, Ok(next))
 }
 
@@ -565,7 +589,7 @@ impl App {
         Note,
         Option<Vec<tokio::sync::oneshot::Receiver<Outcome>>>,
     ) {
-        let mut cache = self.log.cache.lock().expect("log cache");
+        let mut cache = locks::lock(&self.log.cache, "log cache");
         if let Some((cp, note)) = cache
             .signed
             .clone()
@@ -624,7 +648,8 @@ impl App {
         } else if short {
             // Another request may be pushing this checkpoint right now.
             for joined in self.owners.join_all() {
-                let _ = joined.await;
+                // A joined push that was dropped has nothing left to wait for.
+                joined.await.ok();
             }
             (reply, count, _) = self.assembled(policy, &checkpoint, &note).await?;
         }
@@ -922,7 +947,7 @@ async fn enforce_retention(app: App) {
     let mut tick = tokio::time::interval(Duration::from_secs(3600));
     loop {
         tick.tick().await;
-        let enforced = app.current.read().expect("manifest snapshot").clone();
+        let enforced = locks::read(&app.current, "manifest snapshot").clone();
         match claims::purge(
             &app.db,
             &enforced.manifest.body().claim_retention,
@@ -998,7 +1023,7 @@ async fn report_inactive_devices(app: App) {
     let mut tick = tokio::time::interval(INACTIVE_SWEEP);
     loop {
         tick.tick().await;
-        let enforced = app.current.read().expect("manifest snapshot").clone();
+        let enforced = locks::read(&app.current, "manifest snapshot").clone();
         if let Err(error) = report_inactive(
             &app.db,
             enforced.siem.as_ref(),
@@ -1802,7 +1827,15 @@ async fn claim(
     let admitted = reasons.len() == decided;
     let mut consent_pair = None;
     if enrolled {
-        let (result, listed) = devices::claim_outcome(&warnings, &reasons, oversharing);
+        let (result, listed) = devices::claim_outcome(
+            &warnings,
+            &reasons,
+            if oversharing {
+                devices::Disclosure::Oversharing
+            } else {
+                devices::Disclosure::Within
+            },
+        );
         // A claim that ends denied, here or at the certificate step, leaves no grace to count.
         let claim_denied = result == devices::ClaimResult::Denied;
         let grace_ends = if claim_denied {
@@ -1867,7 +1900,11 @@ async fn claim(
             &claim.device,
             &payload,
             verified.jws(),
-            reasons.is_empty(),
+            if reasons.is_empty() {
+                claims::Verdict::Allowed
+            } else {
+                claims::Verdict::Rejected
+            },
         )
         .await
         .map_err(internal)?;
@@ -1968,7 +2005,9 @@ fn stored_claim(
     access_until: Option<OffsetDateTime>,
 ) -> anyhow::Result<Value> {
     let mut payload = serde_json::to_value(claim)?;
-    let fields = payload.as_object_mut().expect("a claim is a JSON object");
+    let fields = payload
+        .as_object_mut()
+        .ok_or_else(|| anyhow::anyhow!("a claim is a JSON object"))?;
     let asserted = fields.remove("trust_level");
     fields.insert("asserted_trust_level".into(), asserted.into());
     fields.insert(
@@ -2162,16 +2201,37 @@ fn witness_urls() -> Vec<String> {
         .collect()
 }
 
+/// Whether the gateway has witnesses to cosign its checkpoint (`WITNESS_URLS`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WitnessUrls {
+    Listed,
+    Unlisted,
+}
+
+impl From<bool> for WitnessUrls {
+    /// `listed` is whether at least one witness is listed.
+    fn from(listed: bool) -> Self {
+        if listed {
+            WitnessUrls::Listed
+        } else {
+            WitnessUrls::Unlisted
+        }
+    }
+}
+
 /// Re-sends the current checkpoint so the cosignatures stay younger than checkpoint_max_age
 /// while the log does not grow.
-fn witness_refresh(manifest: &Manifest, has_witnesses: bool) -> anyhow::Result<Option<Duration>> {
+fn witness_refresh(
+    manifest: &Manifest,
+    witnesses: WitnessUrls,
+) -> anyhow::Result<Option<Duration>> {
     match manifest
         .body()
         .log
         .as_ref()
         .and_then(|p| p.checkpoint_max_age.min_duration())
     {
-        Some(age) if has_witnesses => {
+        Some(age) if witnesses == WitnessUrls::Listed => {
             let quarter = u64::try_from(age.whole_seconds() / 4).unwrap_or(600);
             Ok(Some(Duration::from_secs(env_number(
                 "WITNESS_REFRESH_SECS",
@@ -2186,15 +2246,17 @@ async fn refresh_cosignatures(mut app: App) {
     let mut last = Instant::now();
     let mut version = app.version;
     loop {
-        let delay = witness_refresh(&app.manifest, !app.owners.is_empty())
+        let delay = witness_refresh(&app.manifest, WitnessUrls::from(!app.owners.is_empty()))
             .ok()
             .flatten()
             .map(|every| every.saturating_sub(last.elapsed()))
             .unwrap_or(Duration::from_secs(10))
             .min(Duration::from_secs(10));
         tokio::time::sleep(delay).await;
-        app.enforced = app.current.read().expect("manifest snapshot").clone();
-        let Ok(Some(every)) = witness_refresh(&app.manifest, !app.owners.is_empty()) else {
+        app.enforced = locks::read(&app.current, "manifest snapshot").clone();
+        let Ok(Some(every)) =
+            witness_refresh(&app.manifest, WitnessUrls::from(!app.owners.is_empty()))
+        else {
             continue;
         };
         if version == app.version && last.elapsed() < every {
@@ -2308,13 +2370,27 @@ struct InviteDocument {
     note: String,
 }
 
+/// How a command prints its result: the JSON document of `--json`, or the text for a person.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Output {
+    Json,
+    Text,
+}
+
+impl From<bool> for Output {
+    /// `json` is the `--json` flag of the command.
+    fn from(json: bool) -> Self {
+        if json { Output::Json } else { Output::Text }
+    }
+}
+
 async fn invite(
     db: &PgPool,
     kek: &SealingKey,
     url: &str,
     ttl: time::Duration,
     note: &str,
-    json: bool,
+    output: Output,
     out: &mut impl std::io::Write,
 ) -> anyhow::Result<()> {
     let parsed = url.parse::<axum::http::Uri>()?;
@@ -2326,7 +2402,7 @@ async fn invite(
     let company = PublicKey::from(&keys.manifest);
     let invitation = Invitation::new(url, &company, &log_key(&keys)?, code);
     let expires_at = open_pact_core::timestamp::rfc3339_secs(expires);
-    if json {
+    if output == Output::Json {
         let document = InviteDocument {
             invitation: invitation.encode(),
             expires_at,
@@ -2371,7 +2447,7 @@ async fn status(
     db: &PgPool,
     kek: &SealingKey,
     manifest: &Manifest,
-    auto_approve: bool,
+    auto_approve: entra::AutoApprove,
     entra: Option<entra::Summary>,
 ) -> anyhow::Result<StatusDocument> {
     let keys = Keys::load_or_create(db, kek).await?;
@@ -2390,7 +2466,7 @@ async fn status(
             "builtin"
         },
         manifest_version: active.map(|row| row.version),
-        auto_approve,
+        auto_approve: auto_approve == entra::AutoApprove::On,
         devices: devices::counts(db).await?,
         company_key_fingerprint: PublicKey::from(&keys.manifest).fingerprint(),
     })
@@ -2552,7 +2628,7 @@ async fn snapshot(
     mut request: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> axum::response::Response {
-    app.enforced = app.current.read().expect("manifest snapshot").clone();
+    app.enforced = locks::read(&app.current, "manifest snapshot").clone();
     request.extensions_mut().insert(app);
     next.run(request).await
 }
@@ -2561,7 +2637,7 @@ async fn reload_manifest(app: &App) -> anyhow::Result<()> {
     let Some(row) = manifests::active(&app.db).await? else {
         return Ok(());
     };
-    let current = app.current.read().expect("manifest snapshot").clone();
+    let current = locks::read(&app.current, "manifest snapshot").clone();
     if current.version == Some(row.version) {
         return Ok(());
     }
@@ -2584,7 +2660,7 @@ async fn reload_manifest(app: &App) -> anyhow::Result<()> {
     // The owners accept a line of the new manifest's witnesses before the snapshot that asks for it.
     app.owners.add_keys(enforced.log.witnesses.keys());
     let enforced = Arc::new(enforced);
-    *app.current.write().expect("manifest snapshot") = enforced.clone();
+    *locks::write(&app.current, "manifest snapshot") = enforced.clone();
     app.owners.hooks().hit("reload_published").await;
     app.owners.reload_all();
     Ok(())
@@ -2674,7 +2750,7 @@ async fn serve(db: PgPool, read_connections: u32) -> anyhow::Result<()> {
             urls.len()
         );
     }
-    witness_refresh(&manifest, !urls.is_empty())?;
+    witness_refresh(&manifest, WitnessUrls::from(!urls.is_empty()))?;
     publish_manifest(&db, &manifest).await?;
     let company = Endorsement::sign(&keys.manifest, manifest.hash());
     eprintln!("company key {}", company.key.fingerprint());
@@ -2762,7 +2838,10 @@ async fn serve(db: PgPool, read_connections: u32) -> anyhow::Result<()> {
     .with_graceful_shutdown(shutdown_signal())
     .await;
     // The queued diagnostic lines are written before the process exits, for at most two seconds.
-    let _ = tokio::task::spawn_blocking(|| diag::shutdown(diag::SHUTDOWN_WAIT)).await;
+    // The writer thread ending abnormally leaves no lines to wait for.
+    tokio::task::spawn_blocking(|| diag::shutdown(diag::SHUTDOWN_WAIT))
+        .await
+        .ok();
     served?;
     Ok(())
 }
@@ -2786,8 +2865,21 @@ async fn log_entries(
 /// The Entra sign-in that `status` reports, read through `get`: None when it is off. A refused or
 /// half-set sign-in is an error, as it is for `serve`.
 fn sign_in_status(get: impl Fn(&str) -> Option<String>) -> anyhow::Result<Option<entra::Summary>> {
-    let auto_approve = parse_flag("AUTO_APPROVE", get("AUTO_APPROVE").as_deref())?;
+    let auto_approve = auto_approve_setting(&get)?;
     Ok(entra::Entra::from_lookup(&get)?.map(|sign_in| sign_in.summary(auto_approve)))
+}
+
+/// The `AUTO_APPROVE` setting, read through `get`.
+fn auto_approve_setting(
+    get: &impl Fn(&str) -> Option<String>,
+) -> anyhow::Result<entra::AutoApprove> {
+    Ok(
+        if parse_flag("AUTO_APPROVE", get("AUTO_APPROVE").as_deref())? {
+            entra::AutoApprove::On
+        } else {
+            entra::AutoApprove::Off
+        },
+    )
 }
 
 /// What `status` prints, with its settings read through `get`: the `status` command passes the
@@ -2796,14 +2888,14 @@ async fn status_command(
     db: &PgPool,
     kek: &SealingKey,
     manifest: &Manifest,
-    json: bool,
+    output: Output,
     get: impl Fn(&str) -> Option<String>,
     out: &mut impl std::io::Write,
 ) -> anyhow::Result<()> {
     let entra = sign_in_status(&get)?;
-    let auto_approve = parse_flag("AUTO_APPROVE", get("AUTO_APPROVE").as_deref())?;
+    let auto_approve = auto_approve_setting(&get)?;
     let document = status(db, kek, manifest, auto_approve, entra).await?;
-    if json {
+    if output == Output::Json {
         writeln!(out, "{}", serde_json::to_string_pretty(&document)?)?;
     } else {
         writeln!(
@@ -2834,17 +2926,19 @@ async fn main() -> anyhow::Result<()> {
         Ok(cli) => cli,
         Err(error) => match usage_error_line(&args, &error) {
             Some(line) => {
-                let _ = writeln!(std::io::stdout(), "{line}");
+                // A closed stdout leaves nowhere to print the usage error.
+                writeln!(std::io::stdout(), "{line}").ok();
                 std::process::exit(2)
             }
             None => error.exit(),
         },
     };
-    let json = cli.prints_json();
+    let output = Output::from(cli.prints_json());
     match run(cli).await {
-        Err(error) => match json_failure(json, &error) {
+        Err(error) => match json_failure(output, &error) {
             Some((line, code)) => {
-                let _ = writeln!(std::io::stdout(), "{line}");
+                // A closed stdout leaves nowhere to print the failure.
+                writeln!(std::io::stdout(), "{line}").ok();
                 std::process::exit(code)
             }
             None => Err(error),
@@ -2855,8 +2949,8 @@ async fn main() -> anyhow::Result<()> {
 
 /// The line a failed command prints, and its exit code, for a command that prints JSON: one error
 /// object and exit 1. A command without JSON output returns none, and `main` returns its error.
-fn json_failure(json: bool, error: &anyhow::Error) -> Option<(String, i32)> {
-    json.then(|| (json!({ "error": format!("{error:#}") }).to_string(), 1))
+fn json_failure(output: Output, error: &anyhow::Error) -> Option<(String, i32)> {
+    (output == Output::Json).then(|| (json!({ "error": format!("{error:#}") }).to_string(), 1))
 }
 
 /// The claims commands only read, so they do not migrate. A schema older than this gateway fails
@@ -2927,7 +3021,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                 &url,
                 ttl,
                 note.trim(),
-                json,
+                Output::from(json),
                 &mut std::io::stdout(),
             )
             .await
@@ -2953,7 +3047,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                 &db,
                 &SealingKey::kek_from_env()?,
                 &manifest,
-                json,
+                Output::from(json),
                 |name| std::env::var(name).ok(),
                 &mut std::io::stdout(),
             )
@@ -2965,6 +3059,10 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
     }
 }
 
+#[allow(
+    clippy::expect_used,
+    reason = "the gateway cannot finish open requests without the handler, so it stops at once"
+)]
 async fn shutdown_signal() {
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
         .expect("install SIGTERM handler");
@@ -3339,7 +3437,7 @@ mod tests {
             100,
             100,
             10,
-            true,
+            entra::AutoApprove::On,
             Some(siem::Exporter::file_for_test(sink.clone())),
         )
         .await;
@@ -3709,7 +3807,8 @@ mod tests {
     #[ignore = "needs TEST_DATABASE_URL"]
     async fn a_claim_stores_the_threshold_of_its_manifest_and_a_file_change_keeps_it() {
         let plain = demo_without_schedule();
-        let (app, db) = test_app_configured(&plain, 100, 100, 10, false, None).await;
+        let (app, db) =
+            test_app_configured(&plain, 100, 100, 10, entra::AutoApprove::Off, None).await;
         let plain_manifest = Manifest::parse(plain.as_bytes()).unwrap();
         let (key, _) = enrolled_claim(&app, &db, &plain).await;
         let device = Pseudonym::of(&PublicKey::from(&key));
@@ -3772,8 +3871,15 @@ mod tests {
     async fn a_claim_after_the_silence_sends_the_active_event_and_clears_the_mark() {
         let sink = temporary_sink("active-again");
         let exporter = siem::Exporter::file_for_test(sink.clone());
-        let (app, db) =
-            test_app_configured(DEMO, 100, 100, 10, false, Some(exporter.clone())).await;
+        let (app, db) = test_app_configured(
+            DEMO,
+            100,
+            100,
+            10,
+            entra::AutoApprove::Off,
+            Some(exporter.clone()),
+        )
+        .await;
         let manifest = Manifest::parse(DEMO.as_bytes()).unwrap();
         let (key, _) = enrolled_claim(&app, &db, DEMO).await;
         let device = Pseudonym::of(&PublicKey::from(&key));
@@ -3824,8 +3930,15 @@ mod tests {
     async fn the_counter_of_a_device_grows_with_each_transition() {
         let sink = temporary_sink("state-seq");
         let exporter = siem::Exporter::file_for_test(sink.clone());
-        let (app, db) =
-            test_app_configured(DEMO, 100, 100, 10, false, Some(exporter.clone())).await;
+        let (app, db) = test_app_configured(
+            DEMO,
+            100,
+            100,
+            10,
+            entra::AutoApprove::Off,
+            Some(exporter.clone()),
+        )
+        .await;
         let manifest = Manifest::parse(DEMO.as_bytes()).unwrap();
         let (key, _) = enrolled_claim(&app, &db, DEMO).await;
         let device = Pseudonym::of(&PublicKey::from(&key));
@@ -3857,8 +3970,15 @@ mod tests {
     async fn a_denied_claim_after_the_silence_sends_the_active_event() {
         let sink = temporary_sink("active-denied");
         let exporter = siem::Exporter::file_for_test(sink.clone());
-        let (app, db) =
-            test_app_configured(DEMO, 100, 100, 10, false, Some(exporter.clone())).await;
+        let (app, db) = test_app_configured(
+            DEMO,
+            100,
+            100,
+            10,
+            entra::AutoApprove::Off,
+            Some(exporter.clone()),
+        )
+        .await;
         let owned = device_on(&db, DEMO).await;
         let short_password = |claim: &mut Claim| {
             claim.results.insert("password_min_length".into(), 5.into());
@@ -3897,8 +4017,15 @@ mod tests {
     async fn a_refused_manifest_after_the_silence_sends_the_active_event() {
         let sink = temporary_sink("active-refused");
         let exporter = siem::Exporter::file_for_test(sink.clone());
-        let (app, db) =
-            test_app_configured(DEMO, 100, 100, 10, false, Some(exporter.clone())).await;
+        let (app, db) = test_app_configured(
+            DEMO,
+            100,
+            100,
+            10,
+            entra::AutoApprove::Off,
+            Some(exporter.clone()),
+        )
+        .await;
         let a = manifest_a();
         let owned = device_on(&db, &a).await;
         let claim = claim_under(&app, &owned.device, &a).await;
@@ -3934,8 +4061,15 @@ mod tests {
     async fn a_revoked_device_that_claims_is_heard_and_never_reported_again() {
         let sink = temporary_sink("active-revoked");
         let exporter = siem::Exporter::file_for_test(sink.clone());
-        let (app, db) =
-            test_app_configured(DEMO, 100, 100, 10, false, Some(exporter.clone())).await;
+        let (app, db) = test_app_configured(
+            DEMO,
+            100,
+            100,
+            10,
+            entra::AutoApprove::Off,
+            Some(exporter.clone()),
+        )
+        .await;
         let manifest = Manifest::parse(DEMO.as_bytes()).unwrap();
         let (key, _) = enrolled_claim(&app, &db, DEMO).await;
         let device = Pseudonym::of(&PublicKey::from(&key));
@@ -3988,8 +4122,15 @@ mod tests {
     async fn an_approval_after_a_pending_claim_needs_no_write_to_the_row() {
         let sink = temporary_sink("approve-after-pending");
         let exporter = siem::Exporter::file_for_test(sink.clone());
-        let (app, db) =
-            test_app_configured(DEMO, 100, 100, 10, false, Some(exporter.clone())).await;
+        let (app, db) = test_app_configured(
+            DEMO,
+            100,
+            100,
+            10,
+            entra::AutoApprove::Off,
+            Some(exporter.clone()),
+        )
+        .await;
         let manifest = Manifest::parse(DEMO.as_bytes()).unwrap();
         let key = open_pact_core::dev_key::generate();
         let device = Pseudonym::of(&PublicKey::from(&key));
@@ -4097,8 +4238,15 @@ mod tests {
     async fn a_claim_under_the_old_snapshot_after_an_activation_clears_the_mark() {
         let sink = temporary_sink("old-snapshot");
         let exporter = siem::Exporter::file_for_test(sink.clone());
-        let (app, db) =
-            test_app_configured(DEMO, 100, 100, 10, false, Some(exporter.clone())).await;
+        let (app, db) = test_app_configured(
+            DEMO,
+            100,
+            100,
+            10,
+            entra::AutoApprove::Off,
+            Some(exporter.clone()),
+        )
+        .await;
         let manifest = Manifest::parse(DEMO.as_bytes()).unwrap();
         let b = manifest_a_with_retention("3mo");
         let owned = device_on(&db, DEMO).await;
@@ -4626,8 +4774,15 @@ mod tests {
     async fn a_pending_claim_after_the_silence_sends_the_active_event() {
         let sink = temporary_sink("active-pending");
         let exporter = siem::Exporter::file_for_test(sink.clone());
-        let (app, db) =
-            test_app_configured(DEMO, 100, 100, 10, false, Some(exporter.clone())).await;
+        let (app, db) = test_app_configured(
+            DEMO,
+            100,
+            100,
+            10,
+            entra::AutoApprove::Off,
+            Some(exporter.clone()),
+        )
+        .await;
         let manifest = Manifest::parse(DEMO.as_bytes()).unwrap();
         let (key, _) = enrolled_claim(&app, &db, DEMO).await;
         let device = Pseudonym::of(&PublicKey::from(&key));
@@ -5098,7 +5253,17 @@ mod tests {
     #[tokio::test]
     #[ignore = "needs TEST_DATABASE_URL"]
     async fn an_enrolment_that_appears_after_the_lock_is_not_locked_out_of_order() {
-        let (app, db, hooks) = test_app_hooked(DEMO, 100, 1000, 10, false, None, None, None).await;
+        let (app, db, hooks) = test_app_hooked(
+            DEMO,
+            100,
+            1000,
+            10,
+            entra::AutoApprove::Off,
+            None,
+            None,
+            None,
+        )
+        .await;
         let (a, b) = (manifest_a(), manifest_a_with_retention("3mo"));
         let owned = device_on(&db, &a).await;
         let first_claim = claim_under(&app, &owned.device, &a).await;
@@ -5152,7 +5317,7 @@ mod tests {
             100,
             1000,
             10,
-            false,
+            entra::AutoApprove::Off,
             Some(siem::Exporter::file_for_test(sink.clone())),
             None,
             None,
@@ -5331,7 +5496,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "needs TEST_DATABASE_URL"]
     async fn an_acceptance_waits_for_no_second_connection() {
-        let (app, db) = test_app_configured(DEMO, 100, 100, 1, false, None).await;
+        let (app, db) = test_app_configured(DEMO, 100, 100, 1, entra::AutoApprove::Off, None).await;
         let a = manifest_a();
         let owned = device_on(&db, &a).await;
         set_last_claim_of(&db, owned.pseudonym.as_str(), &hash_of(&a), "1 hour").await;
@@ -5352,8 +5517,15 @@ mod tests {
     async fn a_sweep_a_claim_and_a_revocation_at_once_leave_no_false_inactive_and_no_deadlock() {
         let sink = temporary_sink("race");
         let exporter = siem::Exporter::file_for_test(sink.clone());
-        let (app, db) =
-            test_app_configured(DEMO, 100, 100, 10, false, Some(exporter.clone())).await;
+        let (app, db) = test_app_configured(
+            DEMO,
+            100,
+            100,
+            10,
+            entra::AutoApprove::Off,
+            Some(exporter.clone()),
+        )
+        .await;
         let manifest = Manifest::parse(DEMO.as_bytes()).unwrap();
         let a = manifest_a();
         for round in 0..30 {
@@ -5639,7 +5811,8 @@ mod tests {
     #[tokio::test]
     #[ignore = "needs TEST_DATABASE_URL"]
     async fn the_claim_time_comes_from_the_database_clock() {
-        let (app, db) = test_app_configured(DEMO, 100, 100, 10, false, None).await;
+        let (app, db) =
+            test_app_configured(DEMO, 100, 100, 10, entra::AutoApprove::Off, None).await;
         let manifest = Manifest::parse(DEMO.as_bytes()).unwrap();
         let (key, _) = enrolled_claim(&app, &db, DEMO).await;
         let device = Pseudonym::of(&PublicKey::from(&key));
@@ -5682,7 +5855,8 @@ mod tests {
     #[tokio::test]
     #[ignore = "needs TEST_DATABASE_URL"]
     async fn a_fresh_claim_is_not_judged_silent() {
-        let (app, db) = test_app_configured(DEMO, 100, 100, 10, false, None).await;
+        let (app, db) =
+            test_app_configured(DEMO, 100, 100, 10, entra::AutoApprove::Off, None).await;
         let manifest = Manifest::parse(DEMO.as_bytes()).unwrap();
         let (key, _) = enrolled_claim(&app, &db, DEMO).await;
         let device = Pseudonym::of(&PublicKey::from(&key));
@@ -5702,8 +5876,15 @@ mod tests {
     async fn an_acceptance_keeps_the_row_and_the_mark_of_the_device() {
         let sink = temporary_sink("accept-mark");
         let exporter = siem::Exporter::file_for_test(sink.clone());
-        let (app, db) =
-            test_app_configured(DEMO, 100, 100, 10, false, Some(exporter.clone())).await;
+        let (app, db) = test_app_configured(
+            DEMO,
+            100,
+            100,
+            10,
+            entra::AutoApprove::Off,
+            Some(exporter.clone()),
+        )
+        .await;
         let manifest = Manifest::parse(DEMO.as_bytes()).unwrap();
         let (a1, a2) = (manifest_a(), manifest_a_with_retention("3mo"));
         let owned = device_on(&db, &a1).await;
@@ -5741,7 +5922,8 @@ mod tests {
     #[tokio::test]
     #[ignore = "needs TEST_DATABASE_URL"]
     async fn an_acceptance_does_not_lose_the_last_claim_time() {
-        let (app, db) = test_app_configured(DEMO, 100, 100, 10, false, None).await;
+        let (app, db) =
+            test_app_configured(DEMO, 100, 100, 10, entra::AutoApprove::Off, None).await;
         let (a1, a2) = (manifest_a(), manifest_a_with_retention("3mo"));
         let owned = device_on(&db, &a1).await;
         another_enrolment(&db, &owned, &hash_of(&a1), &a2, 5).await;
@@ -5777,7 +5959,8 @@ mod tests {
     #[tokio::test]
     #[ignore = "needs TEST_DATABASE_URL"]
     async fn a_claim_under_the_older_enrolment_does_not_deadlock_with_revoke_and_accept() {
-        let (app, db) = test_app_configured(DEMO, 100, 1000, 10, false, None).await;
+        let (app, db) =
+            test_app_configured(DEMO, 100, 1000, 10, entra::AutoApprove::Off, None).await;
         with_statement_timeout(&db, "10s").await;
         let (a1, a2) = (manifest_a(), manifest_a_with_retention("3mo"));
         for batch in 0..25 {
@@ -6265,7 +6448,7 @@ mod tests {
             body.to_string().contains("open-pact-client accept"),
             "{body}"
         );
-        let status = status(&db, &app.kek, &app.manifest, false, None)
+        let status = status(&db, &app.kek, &app.manifest, entra::AutoApprove::Off, None)
             .await
             .unwrap();
         assert_eq!(status.manifest_source, "database");
@@ -6389,7 +6572,15 @@ mod tests {
         nonce_limit: u32,
         max_connections: u32,
     ) -> (Router, PgPool) {
-        test_app_configured(toml, enrol_limit, nonce_limit, max_connections, false, None).await
+        test_app_configured(
+            toml,
+            enrol_limit,
+            nonce_limit,
+            max_connections,
+            entra::AutoApprove::Off,
+            None,
+        )
+        .await
     }
 
     async fn test_app_configured(
@@ -6397,7 +6588,7 @@ mod tests {
         enrol_limit: u32,
         nonce_limit: u32,
         max_connections: u32,
-        auto_approve: bool,
+        auto_approve: entra::AutoApprove,
         siem: Option<siem::Exporter>,
     ) -> (Router, PgPool) {
         test_app_observed(
@@ -6417,7 +6608,7 @@ mod tests {
         enrol_limit: u32,
         nonce_limit: u32,
         max_connections: u32,
-        auto_approve: bool,
+        auto_approve: entra::AutoApprove,
         siem: Option<siem::Exporter>,
         observe: Option<Arc<metrics::Observation>>,
     ) -> (Router, PgPool) {
@@ -6434,13 +6625,16 @@ mod tests {
         .await
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "a test app is these settings; each test sets only the ones it needs"
+    )]
     pub(crate) async fn test_app_entra(
         toml: &str,
         enrol_limit: u32,
         nonce_limit: u32,
         max_connections: u32,
-        auto_approve: bool,
+        auto_approve: entra::AutoApprove,
         siem: Option<siem::Exporter>,
         observe: Option<Arc<metrics::Observation>>,
         entra: Option<Arc<entra::Entra>>,
@@ -6460,13 +6654,16 @@ mod tests {
     }
 
     /// `test_app_entra` with the pause points of the app, for a test that stops a request.
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "a test app is these settings; each test sets only the ones it needs"
+    )]
     async fn test_app_hooked(
         toml: &str,
         enrol_limit: u32,
         nonce_limit: u32,
         max_connections: u32,
-        auto_approve: bool,
+        auto_approve: entra::AutoApprove,
         siem: Option<siem::Exporter>,
         observe: Option<Arc<metrics::Observation>>,
         entra: Option<Arc<entra::Entra>>,
@@ -6515,7 +6712,7 @@ mod tests {
             db: db.clone(),
             read_db,
             keys: Arc::new(keys),
-            auto_approve,
+            auto_approve: auto_approve == entra::AutoApprove::On,
             limiter: Arc::new(Limiter::new(enrol_limit, minute, 100)),
             nonce_limiter: Arc::new(Limiter::new(nonce_limit, minute, 100)),
             max_nonces: 10_000,
@@ -6530,8 +6727,16 @@ mod tests {
     async fn observed_app(nonce_limit: u32) -> (Router, PgPool, Arc<metrics::Metrics>) {
         let metrics = Arc::new(metrics::Metrics::new());
         let observation = metrics::Observation::new(Some(metrics.clone()), None);
-        let (app, db) =
-            test_app_observed(DEMO, 10, nonce_limit, 10, false, None, observation).await;
+        let (app, db) = test_app_observed(
+            DEMO,
+            10,
+            nonce_limit,
+            10,
+            entra::AutoApprove::Off,
+            None,
+            observation,
+        )
+        .await;
         (app, db, metrics)
     }
 
@@ -7585,8 +7790,15 @@ grace = "1d"
             let enforced = demo_with_minimum(by);
             let sink = temporary_sink("siem-client-version");
             let exporter = siem::Exporter::file_for_test(sink.clone());
-            let (app, db) =
-                test_app_configured(&enforced, 10, 100, 10, false, Some(exporter)).await;
+            let (app, db) = test_app_configured(
+                &enforced,
+                10,
+                100,
+                10,
+                entra::AutoApprove::Off,
+                Some(exporter),
+            )
+            .await;
             // The device holds the manifest without the key and the gateway sends it along.
             let owned = device_on(&db, DEMO).await;
             let claim = claim_under(&app, &owned.device, DEMO).await;
@@ -8056,7 +8268,7 @@ grace = "1d"
         let (a, b) = (manifest_a(), manifest_a_with_retention("3mo"));
         let (app, db) = test_app_with(DEMO, 10, 100).await;
         let owned = device_on(&db, &a).await;
-        known_failure(&db, &owned, &a, "30 hours", true).await;
+        known_failure(&db, &owned, &a, "30 hours", KnownRow::Stored).await;
         another_enrolment(&db, &owned, &hash_of(&a), &b, 2).await;
         another_enrolment(&db, &owned, &hash_of(&a), DEMO, 1).await;
 
@@ -8093,7 +8305,7 @@ grace = "1d"
         let (app, db) = test_app_with(DEMO, 10, 100).await;
         let owned = device_on(&db, &a).await;
         another_enrolment(&db, &owned, &hash_of(&a), DEMO, 1).await;
-        known_failure(&db, &owned, DEMO, "30 hours", true).await;
+        known_failure(&db, &owned, DEMO, "30 hours", KnownRow::Stored).await;
 
         let claim = claim_under(&app, &owned.device, &a).await;
         let (status, body) = send_claim(&app, &owned.device, &claim, Some(&a)).await;
@@ -8128,7 +8340,7 @@ grace = "1d"
         let (app, db) = test_app_with(&b, 10, 100).await;
         let owned = device_on(&db, DEMO).await;
         another_enrolment(&db, &owned, &hash_of(DEMO), &b, 1).await;
-        known_failure(&db, &owned, DEMO, "30 hours", true).await;
+        known_failure(&db, &owned, DEMO, "30 hours", KnownRow::Stored).await;
 
         let mut claim = claim_under(&app, &owned.device, &b).await;
         claim.results.insert("firewall".into(), "unknown".into());
@@ -8166,7 +8378,7 @@ grace = "1d"
         .await
         .unwrap();
         assert_eq!(waiting, [(hash_of(&a), Some("not_collected".to_string()))]);
-        known_failure(&db, &owned, &b, "30 hours", true).await;
+        known_failure(&db, &owned, &b, "30 hours", KnownRow::Stored).await;
 
         let (status, body) = post_accept(&app, &accept_request(&app, &owned, &a).await).await;
         assert_eq!(status, StatusCode::OK, "{body}");
@@ -8202,7 +8414,7 @@ grace = "1d"
         let (app, db) = test_app_with(DEMO, 10, 100).await;
         let owned = device_on(&db, &a).await;
         another_enrolment(&db, &owned, &hash_of(&a), DEMO, 1).await;
-        known_failure(&db, &owned, &a, "30 hours", true).await;
+        known_failure(&db, &owned, &a, "30 hours", KnownRow::Stored).await;
 
         let mut claim = claim_under(&app, &owned.device, DEMO).await;
         claim.results.insert("firewall".into(), "on".into());
@@ -8271,8 +8483,8 @@ grace = "1d"
         let (app, db) = test_app_with(DEMO, 10, 100).await;
         let owned = device_on(&db, &a).await;
         another_enrolment(&db, &owned, &hash_of(&a), &b, 1).await;
-        known_failure(&db, &owned, &a, "10 hours", false).await;
-        known_failure(&db, &owned, &b, "30 hours", false).await;
+        known_failure(&db, &owned, &a, "10 hours", KnownRow::Missing).await;
+        known_failure(&db, &owned, &b, "30 hours", KnownRow::Missing).await;
 
         let (pem, der) = bare_csr();
         let mut claim = claim_under(&app, &owned.device, &a).await;
@@ -8347,8 +8559,8 @@ grace = "1d"
         let (app, db) = test_app_with(DEMO, 10, 100).await;
         let owned = device_on(&db, &a).await;
         another_enrolment(&db, &owned, &hash_of(&a), &b, 1).await;
-        known_failure(&db, &owned, &a, "10 hours", false).await;
-        known_failure(&db, &owned, &b, "30 hours", false).await;
+        known_failure(&db, &owned, &a, "10 hours", KnownRow::Missing).await;
+        known_failure(&db, &owned, &b, "30 hours", KnownRow::Missing).await;
         sqlx::query(
             "UPDATE control_failures SET cause = 'not_collected' \
              WHERE pseudonym = $1 AND manifest_hash = $2",
@@ -8436,7 +8648,7 @@ grace = "1d"
     async fn a_bad_request_signature_clears_nothing_and_a_good_one_clears_the_passing_control() {
         let (app, db) = test_app_with(DEMO, 10, 100).await;
         let owned = device_on(&db, DEMO).await;
-        known_failure(&db, &owned, DEMO, "30 hours", true).await;
+        known_failure(&db, &owned, DEMO, "30 hours", KnownRow::Stored).await;
 
         let (pem, _) = bare_csr();
         let mut lines: Vec<String> = pem.lines().map(str::to_string).collect();
@@ -8468,8 +8680,8 @@ grace = "1d"
         let (app, db) = test_app_with(&a, 10, 100).await;
         let owned = device_on(&db, &a).await;
         another_enrolment(&db, &owned, &hash_of(&a), &b, 1).await;
-        known_failure(&db, &owned, &a, "31 hours", false).await;
-        known_failure(&db, &owned, &b, "30 hours", true).await;
+        known_failure(&db, &owned, &a, "31 hours", KnownRow::Missing).await;
+        known_failure(&db, &owned, &b, "30 hours", KnownRow::Stored).await;
 
         let mut claim = claim_under(&app, &owned.device, &a).await;
         claim.results.insert("firewall".into(), "unknown".into());
@@ -8481,8 +8693,15 @@ grace = "1d"
         );
     }
 
+    /// Whether the device also has a `known_failures` row for the firewall.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum KnownRow {
+        Stored,
+        Missing,
+    }
+
     /// A stored failure of the firewall under the registration with hash of `toml`, begun `ago` ago.
-    async fn known_failure(db: &PgPool, owned: &Owned, toml: &str, ago: &str, seen: bool) {
+    async fn known_failure(db: &PgPool, owned: &Owned, toml: &str, ago: &str, known_row: KnownRow) {
         sqlx::query(
             "INSERT INTO control_failures (pseudonym, manifest_hash, control, first_failed_at, grace_ends_at, cause) \
              VALUES ($1, $2, 'firewall', now() - $3::interval, NULL, 'value')",
@@ -8493,7 +8712,7 @@ grace = "1d"
         .execute(db)
         .await
         .unwrap();
-        if seen {
+        if known_row == KnownRow::Stored {
             sqlx::query(
                 "INSERT INTO known_failures (pseudonym, control, first_failed_at) \
                  VALUES ($1, 'firewall', now() - $2::interval) ON CONFLICT DO NOTHING",
@@ -9495,7 +9714,7 @@ grace = "1d"
             "ftp://fictional.example/path",
             time::Duration::hours(1),
             "FICTIONAL",
-            false,
+            Output::Text,
             &mut Vec::new(),
         )
         .await
@@ -9661,7 +9880,7 @@ grace = "1d"
             "https://pact.example.com",
             time::Duration::hours(72),
             "MacBook, K. Example",
-            true,
+            Output::Json,
             &mut out,
         )
         .await
@@ -9684,7 +9903,7 @@ grace = "1d"
             "https://pact.example.com",
             time::Duration::hours(1),
             "",
-            false,
+            Output::Text,
             &mut plain,
         )
         .await
@@ -9713,7 +9932,9 @@ grace = "1d"
                 .unwrap();
         }
 
-        let document = status(&db, &kek, &manifest, true, None).await.unwrap();
+        let document = status(&db, &kek, &manifest, entra::AutoApprove::On, None)
+            .await
+            .unwrap();
 
         let keys = Keys::load_or_create(&db, &kek).await.unwrap();
         assert_eq!(
@@ -9739,10 +9960,16 @@ grace = "1d"
         db.close().await;
         let manifest = Manifest::parse(DEMO.as_bytes()).unwrap();
 
-        let error = status(&db, &SealingKey::new(&TEST_KEK), &manifest, false, None)
-            .await
-            .err()
-            .expect("a closed pool is an error");
+        let error = status(
+            &db,
+            &SealingKey::new(&TEST_KEK),
+            &manifest,
+            entra::AutoApprove::Off,
+            None,
+        )
+        .await
+        .err()
+        .expect("a closed pool is an error");
 
         let printed = json!({ "error": format!("{error:#}") });
         assert!(!printed["error"].as_str().unwrap().is_empty());
@@ -9805,10 +10032,17 @@ grace = "1d"
         let manifest = Manifest::parse(DEMO.as_bytes()).unwrap();
         let half = [("ENTRA_TENANT_ID", SIGN_IN_TENANT)];
 
-        let error = status_command(&db, &kek, &manifest, true, settings(&half), &mut Vec::new())
-            .await
-            .expect_err("a half set sign-in is refused before the database is read");
-        let (line, code) = json_failure(true, &error).expect("status prints JSON");
+        let error = status_command(
+            &db,
+            &kek,
+            &manifest,
+            Output::Json,
+            settings(&half),
+            &mut Vec::new(),
+        )
+        .await
+        .expect_err("a half set sign-in is refused before the database is read");
+        let (line, code) = json_failure(Output::Json, &error).expect("status prints JSON");
         assert_eq!(code, 1);
         let document: Value = serde_json::from_str(&line).unwrap();
         let object = document.as_object().unwrap();
@@ -9820,7 +10054,7 @@ grace = "1d"
                 .contains("ENTRA_CLIENT_SECRET")
         );
         assert!(!line.contains(SIGN_IN_TENANT), "{line}");
-        assert!(json_failure(false, &error).is_none());
+        assert!(json_failure(Output::Text, &error).is_none());
     }
 
     #[tokio::test]
@@ -9831,9 +10065,16 @@ grace = "1d"
         let manifest = Manifest::parse(DEMO.as_bytes()).unwrap();
 
         let mut as_json = Vec::new();
-        status_command(&db, &kek, &manifest, true, settings(&SIGN_IN), &mut as_json)
-            .await
-            .unwrap();
+        status_command(
+            &db,
+            &kek,
+            &manifest,
+            Output::Json,
+            settings(&SIGN_IN),
+            &mut as_json,
+        )
+        .await
+        .unwrap();
         let document: Value = serde_json::from_slice(&as_json).unwrap();
         assert_eq!(
             document["entra"]["join_url"],
@@ -9852,7 +10093,7 @@ grace = "1d"
             &db,
             &kek,
             &manifest,
-            false,
+            Output::Text,
             settings(&SIGN_IN),
             &mut as_text,
         )
@@ -9868,7 +10109,7 @@ grace = "1d"
         assert!(!text.contains("fictional-client-secret"), "{text}");
 
         let mut off = Vec::new();
-        status_command(&db, &kek, &manifest, true, settings(&[]), &mut off)
+        status_command(&db, &kek, &manifest, Output::Json, settings(&[]), &mut off)
             .await
             .unwrap();
         let off: Value = serde_json::from_slice(&off).unwrap();
@@ -9876,9 +10117,16 @@ grace = "1d"
         assert!(off["entra"].is_null());
 
         let half = [("ENTRA_TENANT_ID", SIGN_IN_TENANT)];
-        let error = status_command(&db, &kek, &manifest, true, settings(&half), &mut Vec::new())
-            .await
-            .expect_err("a half set sign-in is refused");
+        let error = status_command(
+            &db,
+            &kek,
+            &manifest,
+            Output::Json,
+            settings(&half),
+            &mut Vec::new(),
+        )
+        .await
+        .expect_err("a half set sign-in is refused");
         let printed = json!({ "error": format!("{error:#}") }).to_string();
         assert!(printed.contains("ENTRA_CLIENT_SECRET"), "{printed}");
         assert!(!printed.contains(SIGN_IN_TENANT), "{printed}");

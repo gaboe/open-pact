@@ -7,7 +7,7 @@ use axum::http::{HeaderMap, Method, Request, header};
 use tower::ServiceExt;
 
 use super::*;
-use crate::entra::{Entra, begin_login};
+use crate::entra::{AutoApprove, Entra, begin_login};
 use crate::testentra::{self, CLIENT_ID, FakeEntra, TENANT, TokenPlan};
 use crate::tests::{DEMO, TEST_KEK, post_json, test_app_entra};
 
@@ -20,20 +20,33 @@ struct Fixture {
     fake: FakeEntra,
 }
 
-async fn fixture(auto_approve: bool) -> Fixture {
+async fn fixture(auto_approve: AutoApprove) -> Fixture {
     fixture_with(auto_approve, &[]).await
 }
 
-async fn fixture_with(auto_approve: bool, extra: &[(&str, &str)]) -> Fixture {
+async fn fixture_with(auto_approve: AutoApprove, extra: &[(&str, &str)]) -> Fixture {
     let fake = FakeEntra::start().await;
     let entra = entra_for(&fake, auto_approve, extra);
-    let (app, db) =
-        test_app_entra(DEMO, 100, 100, 10, false, None, None, Some(Arc::new(entra))).await;
+    let (app, db) = test_app_entra(
+        DEMO,
+        100,
+        100,
+        10,
+        AutoApprove::Off,
+        None,
+        None,
+        Some(Arc::new(entra)),
+    )
+    .await;
     Fixture { app, db, fake }
 }
 
-fn entra_for(fake: &FakeEntra, auto_approve: bool, extra: &[(&str, &str)]) -> Entra {
-    let auto = if auto_approve { "true" } else { "false" };
+fn entra_for(fake: &FakeEntra, auto_approve: AutoApprove, extra: &[(&str, &str)]) -> Entra {
+    let auto = if auto_approve == AutoApprove::On {
+        "true"
+    } else {
+        "false"
+    };
     Entra::from_lookup(|name| {
         if let Some((_, value)) = extra.iter().find(|(key, _)| *key == name) {
             return Some((*value).to_owned());
@@ -184,7 +197,7 @@ fn opi1_of(page: &str) -> String {
 #[tokio::test]
 #[ignore = "needs TEST_DATABASE_URL and LOG_ORIGIN"]
 async fn feature_off_answers_404() {
-    let (app, db) = test_app_entra(DEMO, 100, 100, 10, false, None, None, None).await;
+    let (app, db) = test_app_entra(DEMO, 100, 100, 10, AutoApprove::Off, None, None, None).await;
     for uri in ["/join", "/v1/entra/callback?code=x&state=y"] {
         let (status, _, body) = get(&app, uri, None).await;
         assert_eq!(status, StatusCode::NOT_FOUND, "{uri}");
@@ -196,7 +209,7 @@ async fn feature_off_answers_404() {
 #[tokio::test]
 #[ignore = "needs TEST_DATABASE_URL and LOG_ORIGIN"]
 async fn a_sign_in_creates_an_entra_invitation() {
-    let f = fixture(false).await;
+    let f = fixture(AutoApprove::Off).await;
     let started = start(&f.app).await;
     assert_eq!(count(&f.db, "entra_logins").await, 1);
     f.fake.plan(plan_for(&f.fake, &started, |_| {}));
@@ -258,7 +271,7 @@ async fn a_sign_in_creates_an_entra_invitation() {
 #[tokio::test]
 #[ignore = "needs TEST_DATABASE_URL and LOG_ORIGIN"]
 async fn a_name_with_markup_is_escaped_on_the_page() {
-    let f = fixture(false).await;
+    let f = fixture(AutoApprove::Off).await;
     let (status, _, page) = sign_in(&f, |c| {
         c["preferred_username"] = json!("<img src=x onerror=alert(1)>@example.com");
     })
@@ -271,7 +284,7 @@ async fn a_name_with_markup_is_escaped_on_the_page() {
 #[tokio::test]
 #[ignore = "needs TEST_DATABASE_URL and LOG_ORIGIN"]
 async fn a_wrong_tenant_or_nonce_creates_no_invitation() {
-    let f = fixture(false).await;
+    let f = fixture(AutoApprove::Off).await;
     let (status, _, page) = sign_in(&f, |c| {
         c["tid"] = json!("00000000-0000-4000-8000-0000000000cc")
     })
@@ -297,7 +310,7 @@ async fn a_wrong_tenant_or_nonce_creates_no_invitation() {
 #[tokio::test]
 #[ignore = "needs TEST_DATABASE_URL and LOG_ORIGIN"]
 async fn a_replayed_state_works_once() {
-    let f = fixture(false).await;
+    let f = fixture(AutoApprove::Off).await;
     let started = start(&f.app).await;
     f.fake.plan(plan_for(&f.fake, &started, |_| {}));
     let first = finish(&f.app, &started, Some(&started.cookie)).await;
@@ -312,7 +325,7 @@ async fn a_replayed_state_works_once() {
 #[tokio::test]
 #[ignore = "needs TEST_DATABASE_URL and LOG_ORIGIN"]
 async fn an_expired_state_is_refused() {
-    let f = fixture(false).await;
+    let f = fixture(AutoApprove::Off).await;
     let started = start(&f.app).await;
     f.fake.plan(plan_for(&f.fake, &started, |_| {}));
     sqlx::query("UPDATE entra_logins SET created_at = now() - interval '11 minutes'")
@@ -329,7 +342,7 @@ async fn an_expired_state_is_refused() {
 #[tokio::test]
 #[ignore = "needs TEST_DATABASE_URL and LOG_ORIGIN"]
 async fn a_started_sign_in_older_than_ten_minutes_is_deleted_by_the_next_start() {
-    let f = fixture(false).await;
+    let f = fixture(AutoApprove::Off).await;
     start(&f.app).await;
     sqlx::query("UPDATE entra_logins SET created_at = now() - interval '11 minutes'")
         .execute(&f.db)
@@ -342,7 +355,7 @@ async fn a_started_sign_in_older_than_ten_minutes_is_deleted_by_the_next_start()
 #[tokio::test]
 #[ignore = "needs TEST_DATABASE_URL and LOG_ORIGIN"]
 async fn a_callback_without_the_cookie_of_the_browser_is_refused() {
-    let f = fixture(false).await;
+    let f = fixture(AutoApprove::Off).await;
     let started = start(&f.app).await;
     f.fake.plan(plan_for(&f.fake, &started, |_| {}));
     for cookie in [None, Some(OTHER_COOKIE)] {
@@ -357,7 +370,7 @@ async fn a_callback_without_the_cookie_of_the_browser_is_refused() {
 #[tokio::test]
 #[ignore = "needs TEST_DATABASE_URL and LOG_ORIGIN"]
 async fn microsoft_errors_are_named_on_the_page() {
-    let f = fixture(false).await;
+    let f = fixture(AutoApprove::Off).await;
     let started = start(&f.app).await;
     let mut plan = plan_for(&f.fake, &started, |_| {});
     plan.answer = Some((
@@ -422,7 +435,7 @@ async fn entra_code(f: &Fixture) -> open_pact_core::InvitationCode {
 #[tokio::test]
 #[ignore = "needs TEST_DATABASE_URL and LOG_ORIGIN"]
 async fn entra_auto_approve_approves_an_entra_invitation() {
-    let f = fixture(true).await;
+    let f = fixture(AutoApprove::On).await;
     let code = entra_code(&f).await;
     assert_eq!(enrol(&f, code).await, "approved");
     assert_eq!(
@@ -434,7 +447,7 @@ async fn entra_auto_approve_approves_an_entra_invitation() {
 #[tokio::test]
 #[ignore = "needs TEST_DATABASE_URL and LOG_ORIGIN"]
 async fn entra_auto_approve_leaves_a_manual_invitation_pending() {
-    let f = fixture(true).await;
+    let f = fixture(AutoApprove::On).await;
     let (code, _) = invitations::create(&f.db, time::Duration::hours(1), "manual", None)
         .await
         .unwrap();
@@ -448,7 +461,7 @@ async fn entra_auto_approve_leaves_a_manual_invitation_pending() {
 #[tokio::test]
 #[ignore = "needs TEST_DATABASE_URL and LOG_ORIGIN"]
 async fn an_entra_invitation_is_pending_when_entra_auto_approve_is_off() {
-    let f = fixture(false).await;
+    let f = fixture(AutoApprove::Off).await;
     let code = entra_code(&f).await;
     assert_eq!(enrol(&f, code).await, "pending");
 }
@@ -456,7 +469,7 @@ async fn an_entra_invitation_is_pending_when_entra_auto_approve_is_off() {
 #[tokio::test]
 #[ignore = "needs TEST_DATABASE_URL and LOG_ORIGIN"]
 async fn join_counts_requests_per_address_before_it_writes() {
-    let f = fixture_with(false, &[("ENTRA_JOIN_MAX_PER_WINDOW", "3")]).await;
+    let f = fixture_with(AutoApprove::Off, &[("ENTRA_JOIN_MAX_PER_WINDOW", "3")]).await;
     for _ in 0..3 {
         let (status, _, _) = request(&f.app, Method::GET, "/join", None, [192, 0, 2, 9]).await;
         assert_eq!(status, StatusCode::FOUND);
@@ -481,7 +494,7 @@ async fn join_counts_requests_per_address_before_it_writes() {
 #[tokio::test]
 #[ignore = "needs TEST_DATABASE_URL and LOG_ORIGIN"]
 async fn a_head_request_to_join_writes_no_login() {
-    let f = fixture(false).await;
+    let f = fixture(AutoApprove::Off).await;
     let (status, headers, body) =
         request(&f.app, Method::HEAD, "/join", None, [192, 0, 2, 7]).await;
     assert_eq!(status, StatusCode::OK);
@@ -490,7 +503,7 @@ async fn a_head_request_to_join_writes_no_login() {
     assert!(body.is_empty());
     assert_eq!(count(&f.db, "entra_logins").await, 0);
 
-    let (app, db) = test_app_entra(DEMO, 100, 100, 10, false, None, None, None).await;
+    let (app, db) = test_app_entra(DEMO, 100, 100, 10, AutoApprove::Off, None, None, None).await;
     let (status, _, _) = request(&app, Method::HEAD, "/join", None, [192, 0, 2, 7]).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
     assert_eq!(count(&db, "entra_logins").await, 0);
@@ -525,12 +538,12 @@ async fn concurrent_logins_never_pass_the_cap_and_old_ones_do_not_count() {
 #[ignore = "needs TEST_DATABASE_URL and LOG_ORIGIN"]
 async fn a_bad_query_is_a_404_when_the_feature_is_off_and_a_failure_page_when_it_is_on() {
     let uri = "/v1/entra/callback?code=x&code=y&state=s";
-    let (app, _db) = test_app_entra(DEMO, 100, 100, 10, false, None, None, None).await;
+    let (app, _db) = test_app_entra(DEMO, 100, 100, 10, AutoApprove::Off, None, None, None).await;
     let (status, _, body) = get(&app, uri, None).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
     assert!(body.is_empty());
 
-    let f = fixture(false).await;
+    let f = fixture(AutoApprove::Off).await;
     let started = start(&f.app).await;
     let (status, headers, page) = get(&f.app, uri, Some(&started.cookie)).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
@@ -544,7 +557,7 @@ async fn a_bad_query_is_a_404_when_the_feature_is_off_and_a_failure_page_when_it
 #[tokio::test]
 #[ignore = "needs TEST_DATABASE_URL and LOG_ORIGIN"]
 async fn a_refused_callback_clears_only_the_cookie_of_its_own_sign_in() {
-    let f = fixture(false).await;
+    let f = fixture(AutoApprove::Off).await;
     let first = start(&f.app).await;
     let second = start(&f.app).await;
     // The browser holds the cookie of the second sign-in; the answer of the first one arrives.
@@ -574,7 +587,7 @@ async fn a_refused_callback_clears_only_the_cookie_of_its_own_sign_in() {
 #[tokio::test]
 #[ignore = "needs TEST_DATABASE_URL and LOG_ORIGIN"]
 async fn a_callback_error_is_checked_against_the_cookie_and_shows_no_free_text() {
-    let f = fixture(false).await;
+    let f = fixture(AutoApprove::Off).await;
     let started = start(&f.app).await;
     let text = "Call%20the%20helpdesk%20at%20555";
 

@@ -55,19 +55,23 @@ impl SealingKey {
 
     pub fn seal(&self, name: &str, plaintext: &[u8]) -> String {
         let nonce: [u8; NONCE_LEN] = rand::random();
-        let nonce = Nonce::try_from(&nonce[..]).expect("nonce is exactly 12 bytes");
+        let nonce = Nonce::from(nonce);
         let mut out = nonce.to_vec();
-        out.extend(
-            self.0
-                .encrypt(
-                    &nonce,
-                    Payload {
-                        msg: plaintext,
-                        aad: name.as_bytes(),
-                    },
-                )
-                .expect("AES-GCM encrypts any message under 64 GiB"),
-        );
+        #[allow(
+            clippy::expect_used,
+            reason = "AES-GCM fails to encrypt only a message over 64 GiB"
+        )]
+        let encrypted = self
+            .0
+            .encrypt(
+                &nonce,
+                Payload {
+                    msg: plaintext,
+                    aad: name.as_bytes(),
+                },
+            )
+            .expect("AES-GCM encrypts any message under 64 GiB");
+        out.extend(encrypted);
         format!("{PREFIX}{}", STANDARD.encode(out))
     }
 
@@ -76,11 +80,10 @@ impl SealingKey {
             bail!("{name} is not sealed");
         };
         let bytes = STANDARD.decode(b64).with_context(|| name.to_string())?;
-        if bytes.len() < NONCE_LEN {
+        let Some((nonce, ciphertext)) = bytes.split_first_chunk::<NONCE_LEN>() else {
             bail!("{name} is too short");
-        }
-        let (nonce, ciphertext) = bytes.split_at(NONCE_LEN);
-        let nonce = Nonce::try_from(nonce).expect("nonce length was checked");
+        };
+        let nonce = Nonce::from(*nonce);
         self.0
             .decrypt(
                 &nonce,

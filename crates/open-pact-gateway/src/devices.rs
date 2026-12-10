@@ -282,15 +282,22 @@ impl ClaimResult {
     }
 }
 
+/// Whether a claim disclosed more than the manifest allows.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Disclosure {
+    Within,
+    Oversharing,
+}
+
 /// What a claim decision leaves on the device row: the result, and the warnings or reasons that
 /// went with it. A claim that carried data the manifest does not allow is not stored, and its
 /// reasons can quote that data, so they are not stored here either: one fixed line takes their place.
 pub fn claim_outcome(
     warnings: &[String],
     reasons: &[String],
-    oversharing: bool,
+    disclosure: Disclosure,
 ) -> (ClaimResult, Vec<String>) {
-    if oversharing {
+    if disclosure == Disclosure::Oversharing {
         (
             ClaimResult::Denied,
             vec!["the claim disclosed more than the manifest allows".to_owned()],
@@ -1495,22 +1502,22 @@ mod tests {
     fn a_decision_becomes_a_result_with_its_warnings_or_reasons() {
         let words = |text: &[&str]| text.iter().map(|t| t.to_string()).collect::<Vec<_>>();
         assert_eq!(
-            claim_outcome(&[], &[], false),
+            claim_outcome(&[], &[], Disclosure::Within),
             (ClaimResult::Accepted, vec![])
         );
         let warnings = words(&["firewall = unknown, access ends in 23h"]);
         assert_eq!(
-            claim_outcome(&warnings, &[], false),
+            claim_outcome(&warnings, &[], Disclosure::Within),
             (ClaimResult::AcceptedWithWarnings, warnings.clone())
         );
         let reasons = words(&["device revoked"]);
         assert_eq!(
-            claim_outcome(&[], &reasons, false),
+            claim_outcome(&[], &reasons, Disclosure::Within),
             (ClaimResult::Denied, reasons.clone())
         );
         let leaking =
             words(&["fictional_control = secret value is not an output the manifest allows"]);
-        let (result, stored) = claim_outcome(&[], &leaking, true);
+        let (result, stored) = claim_outcome(&[], &leaking, Disclosure::Oversharing);
         assert_eq!(result, ClaimResult::Denied);
         assert_eq!(stored.len(), 1);
         assert!(!stored[0].contains("secret"), "{stored:?}");

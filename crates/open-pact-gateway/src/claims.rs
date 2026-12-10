@@ -17,7 +17,9 @@ use crate::seal::SealingKey;
 use crate::translog;
 
 fn period_of(t: OffsetDateTime) -> Date {
-    t.date().replace_day(1).expect("day 1 exists")
+    #[allow(clippy::expect_used, reason = "every month has a first day")]
+    let first = t.date().replace_day(1).expect("day 1 exists");
+    first
 }
 
 fn key_name(period: Date) -> String {
@@ -65,8 +67,10 @@ async fn open_period_key(
 }
 
 fn sealed_body(device: &str, claim: &Value, jws: Option<&str>) -> Vec<u8> {
-    serde_json::to_vec(&json!({"device": device, "claim": claim, "jws": jws}))
-        .expect("JSON values serialize")
+    #[allow(clippy::expect_used, reason = "a JSON value always serializes")]
+    let body = serde_json::to_vec(&json!({"device": device, "claim": claim, "jws": jws}))
+        .expect("JSON values serialize");
+    body
 }
 
 fn deadline(retention: &Span, received_at: OffsetDateTime) -> anyhow::Result<OffsetDateTime> {
@@ -93,9 +97,19 @@ fn legacy_deadline(
     }
 }
 
+/// What the gateway decided about a claim: nothing rejected it, or at least one reason did.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Verdict {
+    Allowed,
+    Rejected,
+}
+
 /// The claim is deleted at `now + retention` and sealed under the key of that deadline's month,
 /// so claims kept for different spans never share a key.
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "one claim row takes a connection, the key, the retention, the time, its device, its body, its signature and its verdict"
+)]
 pub async fn store(
     conn: &mut PgConnection,
     kek: &SealingKey,
@@ -104,7 +118,7 @@ pub async fn store(
     device: &Pseudonym,
     claim: &Value,
     jws: &str,
-    allowed: bool,
+    verdict: Verdict,
 ) -> anyhow::Result<()> {
     let delete_after = deadline(retention, now)?;
     let period = period_of(delete_after);
@@ -119,7 +133,7 @@ pub async fn store(
         &row_name(period),
         &sealed_body(device.as_str(), claim, Some(jws)),
     ))
-    .bind(allowed)
+    .bind(verdict == Verdict::Allowed)
     .execute(conn)
     .await?;
     Ok(())
@@ -396,9 +410,18 @@ mod tests {
             "2026-10-15T09:30:00Z",
         ] {
             let claim = json!({"results": {"firewall": "on"}, "time": t});
-            store(&mut conn, &kek, &short, at(t), &device, &claim, "jws", true)
-                .await
-                .unwrap();
+            store(
+                &mut conn,
+                &kek,
+                &short,
+                at(t),
+                &device,
+                &claim,
+                "jws",
+                Verdict::Allowed,
+            )
+            .await
+            .unwrap();
         }
         let raw: Vec<String> = sqlx::query_scalar("SELECT sealed FROM claims")
             .fetch_all(&db)
@@ -477,7 +500,7 @@ mod tests {
             &device,
             &json!({"v": "short"}),
             "jws",
-            true,
+            Verdict::Allowed,
         )
         .await
         .unwrap();
@@ -489,7 +512,7 @@ mod tests {
             &device,
             &json!({"v": "long"}),
             "jws",
-            true,
+            Verdict::Allowed,
         )
         .await
         .unwrap();
@@ -535,7 +558,14 @@ mod tests {
         for manifest in [&earlier, &current] {
             let claim = json!({"manifest": manifest});
             store(
-                &mut conn, &kek, &hour, received, &device, &claim, "jws", true,
+                &mut conn,
+                &kek,
+                &hour,
+                received,
+                &device,
+                &claim,
+                "jws",
+                Verdict::Allowed,
             )
             .await
             .unwrap();
@@ -647,9 +677,18 @@ mod tests {
         let t = at("2026-01-31T08:00:00Z");
         let current = ManifestHash::of(b"fictional current manifest");
         let claim = json!({"manifest": current});
-        store(&mut conn, &kek, &hour, t, &device, &claim, "jws", true)
-            .await
-            .unwrap();
+        store(
+            &mut conn,
+            &kek,
+            &hour,
+            t,
+            &device,
+            &claim,
+            "jws",
+            Verdict::Allowed,
+        )
+        .await
+        .unwrap();
         sqlx::query("UPDATE claims SET delete_after = NULL")
             .execute(&db)
             .await

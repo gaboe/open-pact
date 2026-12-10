@@ -7,6 +7,7 @@
 //! method names, five status classes. No path, address, pseudonym, nonce or hash reaches a label or
 //! the slow-request log.
 
+use crate::locks;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicU64;
@@ -412,6 +413,7 @@ impl Metrics {
         set_pool(&self.pool_connections, &self.pool_max, pool);
         set_pool(&self.read_pool_connections, &self.read_pool_max, read_pool);
         let mut text = String::new();
+        #[allow(clippy::expect_used, reason = "encoding into a String cannot fail")]
         encode(&mut text, &self.registry).expect("encode into a String cannot fail");
         text
     }
@@ -536,7 +538,7 @@ impl SlowLog {
             return None;
         }
         let line = {
-            let mut state = self.state.lock().expect("slow log state");
+            let mut state = locks::lock(&self.state, "slow log state");
             if state
                 .last
                 .is_some_and(|last| Instant::now().saturating_duration_since(last) < self.window)
@@ -793,17 +795,22 @@ async fn serve_connection(
         let service = TowerToHyperService::new(router);
         match acceptor {
             None => {
-                let _ = http.serve_connection(TokioIo::new(stream), service).await;
+                // A connection that ends with an error has no peer left to tell.
+                http.serve_connection(TokioIo::new(stream), service)
+                    .await
+                    .ok();
             }
             Some(acceptor) => {
                 let shaken = tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(stream)).await;
                 if let Ok(Ok(tls)) = shaken {
-                    let _ = http.serve_connection(TokioIo::new(tls), service).await;
+                    // A connection that ends with an error has no peer left to tell.
+                    http.serve_connection(TokioIo::new(tls), service).await.ok();
                 }
             }
         }
     };
-    let _ = tokio::time::timeout(deadline, serving).await;
+    // The deadline only bounds how long the connection is served.
+    tokio::time::timeout(deadline, serving).await.ok();
 }
 
 #[derive(Clone)]

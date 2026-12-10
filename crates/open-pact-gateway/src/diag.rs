@@ -4,6 +4,7 @@
 //! thread writes the queue. The queue is process wide, so the error helper, the slow-request log
 //! and the witness owners all share it.
 
+use crate::locks;
 use std::io::Write;
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::sync::{Arc, LazyLock, Mutex};
@@ -33,7 +34,7 @@ struct Diag {
 fn stderr() -> Sink {
     // A closed stderr must not stop the writer: ignore the error instead of panicking.
     Arc::new(|line| {
-        let _ = writeln!(std::io::stderr().lock(), "{line}");
+        writeln!(std::io::stderr().lock(), "{line}").ok();
     })
 }
 
@@ -47,16 +48,19 @@ impl Diag {
             .name("diag-log".into())
             .spawn(move || {
                 for line in queue {
-                    let put = writer.lock().expect("diagnostic sink").clone();
+                    let put = locks::lock(&writer, "diagnostic sink").clone();
                     put(&line);
                 }
-                let _ = finished.send(());
+                // The waiting `shutdown` timed out and dropped its receiver: nobody reads this.
+                finished.send(()).ok();
             });
         if let Err(error) = spawned {
-            let _ = writeln!(
+            // A closed stderr leaves nowhere to report to.
+            writeln!(
                 std::io::stderr(),
                 "the diagnostic log thread did not start: {error}"
-            );
+            )
+            .ok();
         }
         Diag {
             lines: Mutex::new(Some(lines)),
@@ -69,7 +73,7 @@ impl Diag {
 
     /// Queues `line` and never waits. A full or closed queue drops the line and counts it.
     fn line(&self, line: String) {
-        let queued = match self.lines.lock().expect("diagnostic queue").as_ref() {
+        let queued = match locks::lock(&self.lines, "diagnostic queue").as_ref() {
             Some(lines) => lines.try_send(line).is_ok(),
             None => false,
         };
@@ -81,8 +85,8 @@ impl Diag {
     /// Closes the queue and waits up to `cap` for the writer to write what is queued. Returns
     /// whether it did. A writer stuck on a blocked stderr never holds the process past `cap`.
     fn shutdown(&self, cap: Duration) -> bool {
-        drop(self.lines.lock().expect("diagnostic queue").take());
-        let done = self.done.lock().expect("diagnostic writer").take();
+        drop(locks::lock(&self.lines, "diagnostic queue").take());
+        let done = locks::lock(&self.done, "diagnostic writer").take();
         done.is_some_and(|done| done.recv_timeout(cap).is_ok())
     }
 }

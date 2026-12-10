@@ -545,7 +545,8 @@ fn code(device: &str) -> &str {
 fn render_list(listing: &Listing) -> String {
     let mut out = String::new();
     for claim in &listing.claims {
-        let _ = writeln!(
+        // Writing to a String cannot fail.
+        writeln!(
             out,
             "{:>6}  {}  {:<8}  {}  {}  {}",
             claim.id,
@@ -554,14 +555,17 @@ fn render_list(listing: &Listing) -> String {
             code(&claim.device),
             claim.device_note,
             claim.failed_controls.join(","),
-        );
+        )
+        .ok();
     }
     if listing.unreadable > 0 {
-        let _ = writeln!(
+        // Writing to a String cannot fail.
+        writeln!(
             out,
             "{} claims cannot be read: their month key was deleted",
             listing.unreadable
-        );
+        )
+        .ok();
     }
     out
 }
@@ -586,7 +590,8 @@ fn render_detail(detail: &Detail) -> String {
         detail.trust_level,
     );
     for control in &detail.controls {
-        let _ = writeln!(
+        // Writing to a String cannot fail.
+        writeln!(
             out,
             "{:<32} {:<12} {:<14} required {}  deadline {}",
             control.id,
@@ -597,7 +602,8 @@ fn render_detail(detail: &Detail) -> String {
             status(control.status),
             control.required.as_deref().unwrap_or("-"),
             control.deadline.as_deref().unwrap_or("-"),
-        );
+        )
+        .ok();
     }
     out
 }
@@ -716,8 +722,8 @@ grace = "1d"
         }
     }
 
-    async fn put(db: &PgPool, retention: &str, claim: &Claim, allowed: bool) -> i64 {
-        put_with(db, retention, claim, allowed, None).await
+    async fn put(db: &PgPool, retention: &str, claim: &Claim, verdict: claims::Verdict) -> i64 {
+        put_with(db, retention, claim, verdict, None).await
     }
 
     /// Stores a claim as the handler does, with the end of the certificate it got.
@@ -725,7 +731,7 @@ grace = "1d"
         db: &PgPool,
         retention: &str,
         claim: &Claim,
-        allowed: bool,
+        verdict: claims::Verdict,
         access_until: Option<OffsetDateTime>,
     ) -> i64 {
         let retention: Span = retention.to_string().try_into().unwrap();
@@ -739,7 +745,7 @@ grace = "1d"
             &claim.device,
             &payload,
             "jws",
-            allowed,
+            verdict,
         )
         .await
         .unwrap();
@@ -803,7 +809,7 @@ grace = "1d"
                 &db,
                 "12mo",
                 &claim(&a, hash, Os::Linux, at("2026-10-01T08:00:00Z"), &ok),
-                true,
+                claims::Verdict::Allowed,
             )
             .await,
             put(
@@ -816,7 +822,7 @@ grace = "1d"
                     at("2026-10-02T08:00:00Z"),
                     &[("disk_encryption", "full"), ("firewall", "off")],
                 ),
-                true,
+                claims::Verdict::Allowed,
             )
             .await,
             put(
@@ -829,14 +835,14 @@ grace = "1d"
                     at("2026-10-03T08:00:00Z"),
                     &[("disk_encryption", "none"), ("firewall", "on")],
                 ),
-                false,
+                claims::Verdict::Rejected,
             )
             .await,
             put(
                 &db,
                 "12mo",
                 &claim(&b, hash, Os::Linux, at("2026-10-04T08:00:00Z"), &ok),
-                true,
+                claims::Verdict::Allowed,
             )
             .await,
             put(
@@ -849,7 +855,7 @@ grace = "1d"
                     at("2026-10-05T08:00:00Z"),
                     &[("disk_encryption", "unknown")],
                 ),
-                true,
+                claims::Verdict::Allowed,
             )
             .await,
         ];
@@ -883,7 +889,7 @@ grace = "1d"
                 now - Duration::minutes(1),
                 &ok,
             ),
-            true,
+            claims::Verdict::Allowed,
             Some(until),
         )
         .await;
@@ -1000,7 +1006,7 @@ grace = "1d"
                 now - Duration::minutes(1),
                 &ok,
             ),
-            true,
+            claims::Verdict::Allowed,
             None,
         )
         .await;
@@ -1152,7 +1158,7 @@ grace = "1d"
                 &w.db,
                 "12mo",
                 &claim(&w.b, hash, Os::Linux, time, &ok),
-                true,
+                claims::Verdict::Allowed,
             )
             .await;
         }
@@ -1178,7 +1184,7 @@ grace = "1d"
                 .unwrap()
                 .claims
                 .len(),
-            5 + BATCH as usize + 5
+            5 + usize::try_from(BATCH).unwrap() + 5
         );
     }
 
@@ -1197,7 +1203,7 @@ grace = "1d"
                 at("2026-08-10T08:00:00Z"),
                 &[("firewall", "on")],
             ),
-            true,
+            claims::Verdict::Allowed,
         )
         .await;
         sqlx::query("ALTER TABLE claims DROP CONSTRAINT claims_period_fkey")
@@ -1383,7 +1389,7 @@ grace = "1d"
             at("2026-10-06T08:00:00Z"),
             &[("firewall", "on")],
         );
-        let id = put(&w.db, "12mo", &no_disk, true).await;
+        let id = put(&w.db, "12mo", &no_disk, claims::Verdict::Allowed).await;
 
         let shown = show(&w.db, &w.kek, None, None, id).await.unwrap();
         let disk = &shown.controls[0];
@@ -1436,7 +1442,7 @@ grace = "1d"
                 evaluated,
                 &[("disk_encryption", "full"), ("firewall", "off")],
             ),
-            false,
+            claims::Verdict::Rejected,
         )
         .await;
         let unknown = put(
@@ -1449,7 +1455,7 @@ grace = "1d"
                 evaluated,
                 &[("disk_encryption", "full"), ("firewall", "unknown")],
             ),
-            false,
+            claims::Verdict::Rejected,
         )
         .await;
 
@@ -1523,7 +1529,7 @@ grace = "1d"
                 at("2026-10-01T08:00:00Z"),
                 &results,
             ),
-            true,
+            claims::Verdict::Allowed,
         )
         .await;
 

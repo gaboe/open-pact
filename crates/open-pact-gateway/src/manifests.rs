@@ -138,7 +138,7 @@ async fn change(
     let enforced = enforced(&toml, keys, version)?;
     witness_refresh(
         &enforced.manifest,
-        !witness::normalize_urls(witness_urls()).is_empty(),
+        WitnessUrls::from(!witness::normalize_urls(witness_urls()).is_empty()),
     )?;
     let hash = enforced.manifest.hash().to_string();
     sqlx::query("UPDATE manifest_versions SET active = false WHERE active")

@@ -138,7 +138,9 @@ impl Fixture {
 
     pub fn manifest_of(&self, keys: &[&WitnessKey], quorum: usize) -> String {
         let listed: Vec<String> = keys.iter().map(|k| listed_entry(k)).collect();
-        manifest_text(&listed, quorum, false, true)
+        let mut options = Options::new(0, quorum);
+        options.real_client = true;
+        manifest_text(&listed, &options)
     }
 
     pub fn policy_in(&self, toml: &str) -> LogPolicy {

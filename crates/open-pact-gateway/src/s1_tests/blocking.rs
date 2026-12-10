@@ -238,7 +238,7 @@ async fn drop_fixture(wait_ms: u64) -> Fixture {
     options.read_pool = 64;
     let f = Fixture::build(options).await;
     // No owner stores a line, so only the rows the test seeds exist.
-    f.app.owners.hooks().set_hold_retries(true);
+    f.app.owners.hooks().hold_retries();
     f
 }
 

@@ -3,6 +3,7 @@
 //! demand and renewal. So the sizes this process sends to one witness never go down, and a slow
 //! witness holds up only its own owner.
 
+use crate::locks;
 use std::collections::{BTreeMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
@@ -59,7 +60,7 @@ impl Witnesses {
 
     /// Whether a request may retry pushing now; at most once per RETRY_EVERY.
     pub fn retry_due(&self) -> bool {
-        let mut last = self.last_retry.lock().expect("witness retry time");
+        let mut last = locks::lock(&self.last_retry, "witness retry time");
         let due = last.is_none_or(|t| t.elapsed() >= RETRY_EVERY);
         if due {
             *last = Some(Instant::now());
@@ -125,6 +126,13 @@ where
             }
         }
     })
+}
+
+/// Whether an owner has a push waiting.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Idleness {
+    Idle,
+    Busy,
 }
 
 /// What an owner knows of its witness; readers look at it and never at the owner's state.
@@ -234,13 +242,14 @@ impl Shared {
                 diag::line(format!("witness {url} did not cosign: {error}"));
             }
         }
-        if let Some(events) = self.events.lock().expect("witness events").as_ref() {
-            let _ = events.send(event);
+        if let Some(events) = locks::lock(&self.events, "witness events").as_ref() {
+            // A send fails only when nobody listens for events any more.
+            events.send(event).ok();
         }
     }
 
     fn revision(&self) -> u64 {
-        self.current.read().expect("manifest snapshot").revision
+        locks::read(&self.current, "manifest snapshot").revision
     }
 }
 
@@ -309,7 +318,7 @@ impl Owners {
 
     /// Adds the witness keys of a manifest this process starts to enforce.
     pub fn add_keys(&self, keys: &[WitnessKey]) {
-        let mut known = self.shared.keys.lock().expect("owner keys");
+        let mut known = locks::lock(&self.shared.keys, "owner keys");
         for key in keys {
             if !known.contains(key) {
                 known.push(key.clone());
@@ -351,21 +360,25 @@ impl Owners {
         tree: &Tree,
         keys: &Arc<[WitnessKey]>,
     ) -> Vec<oneshot::Receiver<Outcome>> {
-        let _order = self.shared.ingress.lock().expect("owner ingress");
+        let _order = locks::lock(&self.shared.ingress, "owner ingress");
         #[cfg(test)]
         self.fanouts.fetch_add(1, Ordering::SeqCst);
         self.owners
             .iter()
             .map(|owner| {
                 let (reply, rx) = oneshot::channel();
-                let _ = owner.jobs.send(Job::Push(PushJob {
-                    size: cp.size,
-                    note: note.clone(),
-                    cp: cp.clone(),
-                    tree: tree.clone(),
-                    keys: keys.clone(),
-                    reply,
-                }));
+                // A send fails only when the owner has stopped; the dropped job closes its reply.
+                owner
+                    .jobs
+                    .send(Job::Push(PushJob {
+                        size: cp.size,
+                        note: note.clone(),
+                        cp: cp.clone(),
+                        tree: tree.clone(),
+                        keys: keys.clone(),
+                        reply,
+                    }))
+                    .ok();
                 rx
             })
             .collect()
@@ -373,12 +386,13 @@ impl Owners {
 
     /// Waits behind every Push already queued (the base `settled`).
     pub fn join_all(&self) -> Vec<oneshot::Receiver<()>> {
-        let _order = self.shared.ingress.lock().expect("owner ingress");
+        let _order = locks::lock(&self.shared.ingress, "owner ingress");
         self.owners
             .iter()
             .map(|owner| {
                 let (reply, rx) = oneshot::channel();
-                let _ = owner.jobs.send(Job::Join(reply));
+                // A send fails only when the owner has stopped; there is nothing left to wait behind.
+                owner.jobs.send(Job::Join(reply)).ok();
                 rx
             })
             .collect()
@@ -392,7 +406,8 @@ impl Owners {
 
     pub fn refresh_all(&self) {
         for owner in &self.owners {
-            let _ = owner.jobs.send(Job::Refresh);
+            // A send fails only when the owner has stopped.
+            owner.jobs.send(Job::Refresh).ok();
             owner.wake.notify_one();
         }
     }
@@ -400,7 +415,8 @@ impl Owners {
     /// A manifest reload changed the keys: forget what the owners reuse.
     pub fn reload_all(&self) {
         for owner in &self.owners {
-            let _ = owner.jobs.send(Job::Reload);
+            // A send fails only when the owner has stopped.
+            owner.jobs.send(Job::Reload).ok();
             owner.wake.notify_one();
         }
     }
@@ -525,15 +541,24 @@ impl Owner {
         }
     }
 
+    /// Idle when no push waits.
+    fn idleness(&self) -> Idleness {
+        if self.pushes.is_empty() {
+            Idleness::Idle
+        } else {
+            Idleness::Busy
+        }
+    }
+
     fn drain(&mut self) {
         while let Ok(job) = self.jobs.try_recv() {
             self.accept(job);
         }
     }
 
-    fn publish(&self, idle: bool) {
+    fn publish(&self, idleness: Idleness) {
         self.view.send_replace(View {
-            idle,
+            idle: idleness == Idleness::Idle,
             not_before: self.not_before,
             tried: self.tried,
             failures: self.failures,
@@ -553,7 +578,8 @@ impl Owner {
             .partition(|(n, _)| first.is_none_or(|f| *n < f));
         self.joins = waiting;
         for (_, reply) in ready {
-            let _ = reply.send(());
+            // The asker dropped its receiver: nobody waits for this answer.
+            reply.send(()).ok();
         }
     }
 
@@ -581,7 +607,7 @@ impl Owner {
                 continue;
             }
             self.answer_joins();
-            self.publish(self.pushes.is_empty());
+            self.publish(self.idleness());
             let timer = if self.due() {
                 [self.not_before, self.recheck].into_iter().flatten().min()
             } else {
@@ -615,7 +641,8 @@ impl Owner {
             let floor = self.floor();
             for key in self.keys_at(s) {
                 if let Some(push) = self.pushes.remove(&key) {
-                    let _ = push.reply.send(Outcome::Behind { floor });
+                    // The asker dropped its receiver: nobody waits for this answer.
+                    push.reply.send(Outcome::Behind { floor }).ok();
                 }
             }
             return true;
@@ -637,11 +664,12 @@ impl Owner {
                 .as_ref()
                 .map(|l| l.lines.clone())
                 .unwrap_or_default();
-            let known = self.shared.keys.lock().expect("owner keys").clone();
+            let known = locks::lock(&self.shared.keys, "owner keys").clone();
             for key in self.keys_at(s) {
                 if let Some(push) = self.pushes.remove(&key) {
                     let accepted = accepted_lines(&known, &push.keys, &push.cp, &lines);
-                    let _ = push.reply.send(Outcome::Cosigned(accepted));
+                    // The asker dropped its receiver: nobody waits for this answer.
+                    push.reply.send(Outcome::Cosigned(accepted)).ok();
                 }
             }
             return true;
@@ -659,13 +687,8 @@ impl Owner {
 
     /// Rule 2: reader demand, renewal or a retry. Returns whether it did something.
     async fn rule_two(&mut self, now: Instant) -> bool {
-        let snap = self
-            .shared
-            .current
-            .read()
-            .expect("manifest snapshot")
-            .clone();
-        self.publish(false);
+        let snap = locks::read(&self.shared.current, "manifest snapshot").clone();
+        self.publish(Idleness::Busy);
         // A step of the same snapshot that a Push interrupted is still the step to wait for. One
         // of an older snapshot reads a log nobody asks about now; it runs on detached.
         let mut step = match self.step.take() {
@@ -692,7 +715,7 @@ impl Owner {
                     self.answer_joins();
                     if push {
                         self.step = Some((snap.revision, step));
-                        self.publish(false);
+                        self.publish(Idleness::Busy);
                         return true;
                     }
                 }
@@ -715,7 +738,7 @@ impl Owner {
                     self.failures += 1;
                     self.not_before = Some(done + backoff(self.failures));
                 }
-                self.publish(self.pushes.is_empty());
+                self.publish(self.idleness());
                 self.shared.changed.send_modify(|n| *n += 1);
                 return true;
             }
@@ -735,7 +758,7 @@ impl Owner {
             self.refresh = false;
             self.tried = self.tried.max(tree.size());
             self.recheck = Some(now + Duration::from_secs(1));
-            self.publish(self.pushes.is_empty());
+            self.publish(self.idleness());
             return true;
         }
         let cp = Checkpoint {
@@ -750,9 +773,13 @@ impl Owner {
 
     /// The only caller of `send_push`, so the only code that sends add-checkpoint.
     async fn attempt(&mut self, target: Target) {
-        self.publish(false);
+        self.publish(Idleness::Busy);
         let (s, cp, note, tree, reader) = match &target {
             Target::Push(s) => {
+                #[allow(
+                    clippy::expect_used,
+                    reason = "rule 1 queued a push at this size before it chose this target"
+                )]
                 let lead = self
                     .pushes
                     .range((*s, 0)..=(*s, u64::MAX))
@@ -776,7 +803,7 @@ impl Owner {
         shared.hooks.hit("dispatch_commit_entered").await;
         // The dispatch commit: the order point between a Push and a reader or renewal send.
         let abandon = {
-            let _order = shared.ingress.lock().expect("owner ingress");
+            let _order = locks::lock(&shared.ingress, "owner ingress");
             self.drain();
             let floor = self.floor();
             let abandon = if reader {
@@ -795,12 +822,12 @@ impl Owner {
             abandon
         };
         if abandon {
-            self.publish(self.pushes.is_empty());
+            self.publish(self.idleness());
             return;
         }
         shared.hooks.hit("dispatch_committed").await;
         // Keys that may verify the answer: every key this process enforced and the keys of every Push at s.
-        let mut keys = shared.keys.lock().expect("owner keys").clone();
+        let mut keys = locks::lock(&shared.keys, "owner keys").clone();
         if !reader {
             for key in self.keys_at(s) {
                 keys.extend(self.pushes[&key].keys.iter().cloned());
@@ -872,7 +899,7 @@ impl Owner {
                 Staged::Behind => {}
             }
         }
-        self.publish(self.pushes.is_empty());
+        self.publish(self.idleness());
         self.shared.changed.send_modify(|n| *n += 1);
     }
 
@@ -887,22 +914,29 @@ impl Owner {
                         .iter()
                         .any(|l| verified(own.iter(), &self.pushes[&key].cp, l).is_some());
                     if key == lead || matched {
-                        let push = self.pushes.remove(&key).expect("queued");
+                        let Some(push) = self.pushes.remove(&key) else {
+                            continue;
+                        };
                         let accepted = accepted_lines(keys, &push.keys, &push.cp, raw);
-                        let _ = push.reply.send(Outcome::Cosigned(accepted));
+                        // The asker dropped its receiver: nobody waits for this answer.
+                        push.reply.send(Outcome::Cosigned(accepted)).ok();
                     }
                 }
             }
             Staged::Failed => {
                 if let Some(push) = self.pushes.remove(&lead) {
-                    let _ = push.reply.send(Outcome::Failed);
+                    // The asker dropped its receiver: nobody waits for this answer.
+                    push.reply.send(Outcome::Failed).ok();
                 }
             }
             Staged::Behind => {
                 let floor = self.floor();
                 for key in queued {
-                    let push = self.pushes.remove(&key).expect("queued");
-                    let _ = push.reply.send(Outcome::Behind { floor });
+                    let Some(push) = self.pushes.remove(&key) else {
+                        continue;
+                    };
+                    // The asker dropped its receiver: nobody waits for this answer.
+                    push.reply.send(Outcome::Behind { floor }).ok();
                 }
             }
         }
@@ -1002,10 +1036,14 @@ async fn push_with_retry(
         let pushed = send_push(&shared.http, &url, &note, &cp, &tree, old, &shared.hooks).await;
         let elapsed = started.map(|started| started.elapsed().as_secs_f64());
         let verifies = match &pushed {
-            Ok(Pushed::Cosigned(lines)) => lines
-                .iter()
-                .any(|l| verified(keys.iter(), &cp, l).is_some()),
-            _ => false,
+            Ok(Pushed::Cosigned(lines))
+                if lines
+                    .iter()
+                    .any(|l| verified(keys.iter(), &cp, l).is_some()) =>
+            {
+                Verification::Verified
+            }
+            _ => Verification::Unverified,
         };
         if let (Some(metrics), Some(elapsed)) =
             (shared.observe.as_ref().and_then(|o| o.metrics()), elapsed)
@@ -1013,7 +1051,7 @@ async fn push_with_retry(
             metrics.witness_push(push_result(&pushed, verifies), elapsed);
         }
         match pushed {
-            Ok(Pushed::Cosigned(lines)) if verifies => {
+            Ok(Pushed::Cosigned(lines)) if verifies == Verification::Verified => {
                 return Attempt {
                     ahead: None,
                     staged: Staged::Cosigned(lines),
@@ -1146,9 +1184,16 @@ enum Pushed {
     Refused(String),
 }
 
-fn push_result(pushed: &anyhow::Result<Pushed>, verified: bool) -> Push {
+/// Whether a witness answer carries a line that a known key verifies.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Verification {
+    Verified,
+    Unverified,
+}
+
+fn push_result(pushed: &anyhow::Result<Pushed>, verification: Verification) -> Push {
     match pushed {
-        Ok(Pushed::Cosigned(_)) if verified => Push::Cosigned,
+        Ok(Pushed::Cosigned(_)) if verification == Verification::Verified => Push::Cosigned,
         Ok(Pushed::Cosigned(_)) => Push::Invalid,
         Ok(Pushed::Conflict(_)) => Push::Conflict,
         Ok(Pushed::Refused(_)) => Push::Refused,

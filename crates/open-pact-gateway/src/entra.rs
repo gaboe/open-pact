@@ -36,7 +36,7 @@ const HOST_COOKIE: &str = "__Host-op_entra_state";
 const CALLBACK_PATH: &str = "/v1/entra/callback";
 const DEFAULT_AUTHORITY: &str = "https://login.microsoftonline.com";
 /// How long a started sign-in stays valid.
-const LOGIN_MINUTES: i64 = 10;
+const LOGIN_MINUTES: u8 = 10;
 /// How many started sign-ins the table holds at most. Bounds the rows an anonymous caller adds.
 const LOGINS_MAX: i64 = 10_000;
 /// How long the invitation of a sign-in works.
@@ -62,6 +62,13 @@ pub struct Entra {
     join_limiter: Limiter,
     http: reqwest::Client,
     keys: tokio::sync::Mutex<Option<Jwks>>,
+}
+
+/// The `AUTO_APPROVE` setting of the gateway: whether it approves every enrolled device.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum AutoApprove {
+    On,
+    Off,
 }
 
 /// The sign-in as `status` reports it. It holds no secret: `client_secret` only says that one is set.
@@ -470,16 +477,16 @@ impl Entra {
         )
     }
 
-    /// What `status` reports about the sign-in. `auto_approve_all` is the `AUTO_APPROVE` setting of the
+    /// What `status` reports about the sign-in. `gateway` is the `AUTO_APPROVE` setting of the
     /// gateway, which also approves a device that joins through Entra. The client secret never leaves
     /// this module.
-    pub fn summary(&self, auto_approve_all: bool) -> Summary {
+    pub fn summary(&self, gateway: AutoApprove) -> Summary {
         Summary {
             join_url: format!("{}/join", self.public_base()),
             tenant_id: self.tenant.clone(),
             client_id: self.client_id.clone(),
             auto_approve: self.auto_approve,
-            approves_devices: auto_approve_all || self.auto_approve,
+            approves_devices: gateway == AutoApprove::On || self.auto_approve,
             client_secret: "set",
         }
     }
@@ -495,6 +502,10 @@ impl Entra {
         url.to_string()
     }
 
+    #[allow(
+        clippy::expect_used,
+        reason = "the authority is an http(s) URL, which has path segments"
+    )]
     fn endpoint(&self, path: &str) -> String {
         let mut url = self.authority.clone();
         url.path_segments_mut()
@@ -540,7 +551,10 @@ impl Entra {
                 Err(_) => {}
             }
         }
-        Ok(cache.as_ref().expect("the cache is filled").keys.clone())
+        cache
+            .as_ref()
+            .map(|jwks| jwks.keys.clone())
+            .ok_or_else(|| anyhow::anyhow!("the key cache is empty"))
     }
 
     async fn fetch_keys(&self) -> anyhow::Result<HashMap<String, RsaKey>> {
@@ -668,22 +682,29 @@ fn page(status: StatusCode, html: Html<String>, cookie: Option<String>) -> Respo
     response
 }
 
-/// One refusal: one log line and one failure page. `clear` clears the state cookie, so a refused
-/// sign-in leaves nothing in the browser. Pass it only when the cookie belongs to this request:
-/// a request that carries another sign-in's state must not cancel the sign-in of the cookie.
+/// Whether a refusal clears the state cookie, so a refused sign-in leaves nothing in the browser.
+/// Clear it only when the cookie belongs to this request: a request that carries another sign-in's
+/// state must not cancel the sign-in of the cookie.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StateCookie {
+    Clear,
+    Keep,
+}
+
+/// One refusal: one log line and one failure page. `state_cookie` says what happens to the cookie.
 fn refuse(
     entra: &Entra,
     status: StatusCode,
     code: &str,
     detail: &str,
     reason: &str,
-    clear: bool,
+    state_cookie: StateCookie,
 ) -> Response {
     eprintln!("entra join refused: {code} ({})", clean(detail));
     page(
         status,
         failure_page(reason),
-        clear.then(|| cookie(entra, "", 0)),
+        (state_cookie == StateCookie::Clear).then(|| cookie(entra, "", 0)),
     )
 }
 
@@ -751,7 +772,7 @@ pub(crate) async fn begin_login(
         .execute(&mut *tx)
         .await?;
     sqlx::query("DELETE FROM entra_logins WHERE created_at < now() - make_interval(mins => $1)")
-        .bind(LOGIN_MINUTES as i32)
+        .bind(i32::from(LOGIN_MINUTES))
         .execute(&mut *tx)
         .await?;
     let (state, nonce, verifier) = (random_token(), random_token(), random_token());
@@ -786,7 +807,7 @@ pub async fn join(
             "join_rate",
             "too many sign-ins from this address",
             "Too many sign-ins were started from this address. Try again in a minute.",
-            false,
+            StateCookie::Keep,
         );
     }
     let (state, nonce, verifier) = match begin_login(&app.db, LOGINS_MAX).await {
@@ -798,7 +819,7 @@ pub async fn join(
                 "too_many_logins",
                 "the entra_logins table is full",
                 "Too many sign-ins are in progress. Try again in a few minutes.",
-                false,
+                StateCookie::Keep,
             );
         }
         Err(error) => {
@@ -808,7 +829,7 @@ pub async fn join(
                 "database",
                 &error.to_string(),
                 "The gateway could not start the sign-in. Try again.",
-                false,
+                StateCookie::Keep,
             );
         }
     };
@@ -838,14 +859,15 @@ pub async fn join(
             "authorize_url",
             "the authorize URL is not valid",
             "The gateway could not start the sign-in. Check ENTRA_AUTHORITY.",
-            false,
+            StateCookie::Keep,
         );
     };
     let mut response = StatusCode::FOUND.into_response();
     let headers = response.headers_mut();
     headers.insert(header::LOCATION, location);
     headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    if let Ok(value) = HeaderValue::from_str(&cookie(entra, &state, (LOGIN_MINUTES * 60) as u32)) {
+    if let Ok(value) = HeaderValue::from_str(&cookie(entra, &state, u32::from(LOGIN_MINUTES) * 60))
+    {
         headers.insert(header::SET_COOKIE, value);
     }
     response
@@ -902,7 +924,7 @@ pub async fn callback(
             "state_cookie",
             detail,
             "This sign-in did not start in this browser. Start again.",
-            false,
+            StateCookie::Keep,
         )
     };
     let Ok(Query(query)) = query else {
@@ -923,7 +945,14 @@ pub async fn callback(
             None => "Microsoft did not sign you in.".to_owned(),
         };
         let detail = microsoft_detail(error, description);
-        return refuse(entra, bad, "microsoft_error", detail, &reason, true);
+        return refuse(
+            entra,
+            bad,
+            "microsoft_error",
+            detail,
+            &reason,
+            StateCookie::Clear,
+        );
     }
     let Some(code) = query.code.as_deref() else {
         return refuse(
@@ -932,7 +961,7 @@ pub async fn callback(
             "no_code",
             "no code in the query",
             "Microsoft sent no sign-in code. Start again.",
-            true,
+            StateCookie::Clear,
         );
     };
     let login: Result<Option<(String, String, bool)>, _> = sqlx::query_as(
@@ -940,7 +969,7 @@ pub async fn callback(
          RETURNING nonce, verifier, created_at > now() - make_interval(mins => $2)",
     )
     .bind(state)
-    .bind(LOGIN_MINUTES as i32)
+    .bind(i32::from(LOGIN_MINUTES))
     .fetch_optional(&app.db)
     .await;
     let (nonce, verifier) = match login {
@@ -952,7 +981,7 @@ pub async fn callback(
                 "state_expired",
                 "the sign-in is older than 10 minutes",
                 "The sign-in took longer than 10 minutes. Start again.",
-                true,
+                StateCookie::Clear,
             );
         }
         Ok(None) => {
@@ -962,7 +991,7 @@ pub async fn callback(
                 "state_unknown",
                 "the state is not in the table",
                 "This sign-in link was already used. Start again.",
-                true,
+                StateCookie::Clear,
             );
         }
         Err(error) => {
@@ -972,7 +1001,7 @@ pub async fn callback(
                 "database",
                 &error.to_string(),
                 "The gateway could not finish the sign-in. Try again.",
-                true,
+                StateCookie::Clear,
             );
         }
     };
@@ -1016,7 +1045,7 @@ pub async fn callback(
             "token_endpoint",
             &shown,
             &format!("Microsoft refused the sign-in ({shown})."),
-            true,
+            StateCookie::Clear,
         );
     }
     let id_token = serde_json::from_slice::<TokenAnswer>(&body)
@@ -1029,7 +1058,7 @@ pub async fn callback(
             Refusal::Malformed.code(),
             "the token answer has no id_token",
             Refusal::Malformed.reason(),
-            true,
+            StateCookie::Clear,
         );
     };
 
@@ -1048,7 +1077,14 @@ pub async fn callback(
     let user = match verify_id_token(&id_token, &keys, &expected, now) {
         Ok(user) => user,
         Err(refusal) => {
-            return refuse(entra, bad, refusal.code(), "", refusal.reason(), true);
+            return refuse(
+                entra,
+                bad,
+                refusal.code(),
+                "",
+                refusal.reason(),
+                StateCookie::Clear,
+            );
         }
     };
 
@@ -1069,7 +1105,7 @@ pub async fn callback(
                 "database",
                 &error.to_string(),
                 "The gateway could not create the invitation. Try again.",
-                true,
+                StateCookie::Clear,
             );
         }
     };
@@ -1100,7 +1136,7 @@ fn unreachable_microsoft(entra: &Entra, detail: &str) -> Response {
         "token_unreachable",
         detail,
         "Microsoft did not answer. Try again.",
-        true,
+        StateCookie::Clear,
     )
 }
 
@@ -1321,7 +1357,7 @@ mod tests {
     #[test]
     fn the_status_summary_names_the_sign_in_and_never_the_secret() {
         let entra = Entra::from_lookup(lookup(&CONFIG)).unwrap().unwrap();
-        let value = serde_json::to_value(entra.summary(false)).unwrap();
+        let value = serde_json::to_value(entra.summary(AutoApprove::Off)).unwrap();
         assert_eq!(
             value,
             serde_json::json!({
@@ -1334,13 +1370,13 @@ mod tests {
             })
         );
         assert!(!value.to_string().contains("fictional-client-secret"));
-        let approved = serde_json::to_value(entra.summary(true)).unwrap();
+        let approved = serde_json::to_value(entra.summary(AutoApprove::On)).unwrap();
         assert_eq!(approved["auto_approve"], false);
         assert_eq!(approved["approves_devices"], true);
         let mut auto = CONFIG.to_vec();
         auto.push(("ENTRA_AUTO_APPROVE", "true"));
         let auto = Entra::from_lookup(lookup(&auto)).unwrap().unwrap();
-        let value = serde_json::to_value(auto.summary(false)).unwrap();
+        let value = serde_json::to_value(auto.summary(AutoApprove::Off)).unwrap();
         assert_eq!(value["auto_approve"], true);
         assert_eq!(value["approves_devices"], true);
     }

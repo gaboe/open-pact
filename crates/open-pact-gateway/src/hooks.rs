@@ -227,8 +227,8 @@ impl Hooks {
     }
 
     /// Rule 2 of every owner stays ineligible while this is set (Push jobs are not affected).
-    pub fn set_hold_retries(&self, hold: bool) {
-        self.hold_retries.store(hold, Ordering::SeqCst);
+    pub fn hold_retries(&self) {
+        self.hold_retries.store(true, Ordering::SeqCst);
     }
 
     pub fn holding_retries(&self) -> bool {

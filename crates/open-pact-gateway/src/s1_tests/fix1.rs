@@ -397,7 +397,7 @@ async fn no_row_step_starts_when_the_bind_arrays_end_past_the_deadline() {
     options.wait_ms = 500;
     let f = Fixture::build(options).await;
     let hooks = f.app.owners.hooks();
-    hooks.set_hold_retries(true);
+    hooks.hold_retries();
     let before = hooks.count("row_step_start");
     // The first read is held after its last check, until the deadline has passed.
     hooks.arm_past_deadline("row_step_prepare", Duration::from_millis(1));

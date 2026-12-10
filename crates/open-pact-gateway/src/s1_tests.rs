@@ -97,8 +97,10 @@ fn witness_seed(index: usize) -> [u8; 32] {
 }
 
 /// The demo manifest with this witness list ("{ name = .., key = .. }" entries) and quorum.
-/// `split_views`: no witness and `allow_split_views`. `real_client`: one control every host passes.
-fn manifest_text(listed: &[String], quorum: usize, split_views: bool, real_client: bool) -> String {
+/// The `split_views` and `real_client` of `options`: no witness and `allow_split_views`, and one control every host passes.
+fn manifest_text(listed: &[String], options: &Options) -> String {
+    let (quorum, split_views, real_client) =
+        (options.quorum, options.split_views, options.real_client);
     let start = DEMO.find("witnesses = [").unwrap();
     let end =
         DEMO[start..].find("witness_quorum = 1").unwrap() + start + "witness_quorum = 1".len();
@@ -173,12 +175,7 @@ impl Fixture {
             .filter(|(i, _)| options.listed.as_ref().is_none_or(|l| l.contains(i)))
             .map(|(_, w)| listed_entry(&w.inner.key))
             .collect();
-        let toml = manifest_text(
-            &listed,
-            options.quorum,
-            options.split_views,
-            options.real_client,
-        );
+        let toml = manifest_text(&listed, &options);
         let manifest = Manifest::parse(toml.as_bytes()).unwrap();
         let policy = manifest.body().log.clone().unwrap();
         let log_state = Log::new(keys.log.clone(), log.clone(), Witnesses::new(Some(&policy)));
@@ -835,10 +832,17 @@ async fn a_lower_push_queued_at_the_commit_goes_first() {
     f.assert_no_fork_line().await;
 }
 
+/// The request that waits in `held_at_n`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HeldRequest {
+    Enrolment,
+    Claim,
+}
+
 /// A held enrolment or claim at size N while the log grows to N+1 and a reader's push of N+1 runs.
 async fn held_at_n(
     f: &Fixture,
-    mode_claim: bool,
+    request: HeldRequest,
 ) -> (
     u64,
     tokio::task::JoinHandle<Result<(Note, metrics::Served), Reply>>,
@@ -850,7 +854,7 @@ async fn held_at_n(
     let app = f.app.clone();
     let policy = f.policy.clone();
     let task = tokio::spawn(async move {
-        if mode_claim {
+        if request == HeldRequest::Claim {
             app.checkpoint(Mode::Claim {
                 policy: Some(&policy),
             })
@@ -872,7 +876,7 @@ mod hooks_point {
 #[ignore = "needs TEST_DATABASE_URL and LOG_ORIGIN"]
 async fn an_enrolment_signs_its_own_size() {
     let f = Fixture::new(1, 1).await;
-    let (size, task, release) = held_at_n(&f, false).await;
+    let (size, task, release) = held_at_n(&f, HeldRequest::Enrolment).await;
     let reader = f.get(Some(&f.query)).await;
     assert_eq!(reader.status, StatusCode::OK, "{}", reader.body);
     release.release();
@@ -889,7 +893,7 @@ async fn an_enrolment_signs_its_own_size() {
 #[ignore = "needs TEST_DATABASE_URL and LOG_ORIGIN"]
 async fn a_failed_push_raises_the_floor() {
     let f = Fixture::new(1, 1).await;
-    let (size, task, release) = held_at_n(&f, false).await;
+    let (size, task, release) = held_at_n(&f, HeldRequest::Enrolment).await;
     f.witnesses[0].set(Behaviour::Answer(500));
     let reader = f.get(Some(&f.query)).await;
     assert_eq!(reader.status, StatusCode::SERVICE_UNAVAILABLE);
@@ -910,7 +914,7 @@ async fn a_failed_push_raises_the_floor() {
 #[ignore = "needs TEST_DATABASE_URL and LOG_ORIGIN"]
 async fn a_claim_behind_a_reader_push_advances_once() {
     let f = Fixture::new(1, 1).await;
-    let (size, task, release) = held_at_n(&f, true).await;
+    let (size, task, release) = held_at_n(&f, HeldRequest::Claim).await;
     let reader = f.get(Some(&f.query)).await;
     assert_eq!(reader.status, StatusCode::OK, "{}", reader.body);
     release.release();
@@ -930,7 +934,7 @@ async fn a_claim_behind_a_reader_push_advances_once() {
 #[ignore = "needs TEST_DATABASE_URL and LOG_ORIGIN"]
 async fn a_failed_claim_advance_answers_the_short_note() {
     let f = Fixture::new(1, 1).await;
-    let (size, task, release) = held_at_n(&f, true).await;
+    let (size, task, release) = held_at_n(&f, HeldRequest::Claim).await;
     f.witnesses[0].set(Behaviour::Answer(500));
     let reader = f.get(Some(&f.query)).await;
     assert_eq!(reader.status, StatusCode::SERVICE_UNAVAILABLE);

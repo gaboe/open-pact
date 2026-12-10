@@ -1,6 +1,12 @@
 //! The real binary on the claims read commands against a database with no schema: they fail with
 //! a hint and write nothing, so reading results never migrates the database.
 
+#![allow(
+    clippy::expect_used,
+    clippy::unwrap_used,
+    reason = "integration test: a failed step panics with its message"
+)]
+
 use std::process::{Command, Output};
 
 use base64::Engine;

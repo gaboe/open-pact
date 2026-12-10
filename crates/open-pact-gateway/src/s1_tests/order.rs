@@ -401,7 +401,7 @@ async fn a_failed_candidate_past_the_deadline_starts_no_read() {
         assert_eq!(first.status, StatusCode::SERVICE_UNAVAILABLE);
         owners_tried(&f, n).await;
         // No ordinary retry may store a w2 line or change a view from here on.
-        hooks.set_hold_retries(true);
+        hooks.hold_retries();
         if case == 2 {
             until("w2 left its cooldown", Duration::from_secs(5), || {
                 let views = f.app.owners.views();
@@ -657,7 +657,7 @@ async fn a_failed_final_read_answers_the_database_text() {
     let first = f.get(Some(&f.query)).await;
     assert_eq!(first.status, StatusCode::SERVICE_UNAVAILABLE);
     owners_tried(&f, n).await;
-    hooks.set_hold_retries(true);
+    hooks.hold_retries();
     let row_starts = hooks.count("row_step_start");
     // The first read returns its rows; the table is renamed before the final read runs.
     let row_returned = hooks.arm("row_step_returned");
@@ -697,7 +697,7 @@ async fn the_mine_route_names_the_exhausted_cause_in_its_json_reason() {
     let first = f.get(Some(&f.query)).await;
     assert_eq!(first.status, StatusCode::SERVICE_UNAVAILABLE);
     owners_tried(&f, n).await;
-    hooks.set_hold_retries(true);
+    hooks.hold_retries();
     let manifest = f.app.manifest.hash().as_str().to_string();
     let signed = mine_request(&f.router, &f.db, &manifest).await;
     let mut request = Request::post(format!("/v1/log/mine?{}", f.query))

@@ -1,3 +1,4 @@
+use crate::locks;
 use std::{
     collections::{BTreeMap, VecDeque},
     fs::{File, OpenOptions},
@@ -403,8 +404,9 @@ impl Exporter {
     }
 
     pub fn submit(&self, event: Value) {
+        #[allow(clippy::expect_used, reason = "a JSON value always serializes")]
         let bytes = serde_json::to_vec(&event).expect("JSON value serializes");
-        let mut queue = self.0.queue.lock().unwrap();
+        let mut queue = locks::lock(&self.0.queue, "siem queue");
         if queue.events.len() == CAPACITY {
             queue.events.pop_front();
             self.0.dropped.fetch_add(1, Ordering::Relaxed);
@@ -420,15 +422,17 @@ impl Exporter {
         let mut backoff = 1;
         loop {
             let (id, bytes) = {
-                let mut queue = self.0.queue.lock().unwrap();
-                while queue.events.is_empty() {
-                    queue = self.0.ready.wait(queue).unwrap();
+                let mut queue = locks::lock(&self.0.queue, "siem queue");
+                loop {
+                    if let Some(front) = queue.events.front() {
+                        break front.clone();
+                    }
+                    queue = locks::wait(&self.0.ready, queue, "siem queue");
                 }
-                queue.events.front().unwrap().clone()
             };
             match sink.deliver(&bytes) {
                 Ok(()) => {
-                    let mut queue = self.0.queue.lock().unwrap();
+                    let mut queue = locks::lock(&self.0.queue, "siem queue");
                     if queue.events.front().is_some_and(|(front, _)| *front == id) {
                         queue.events.pop_front();
                     }
@@ -481,12 +485,13 @@ impl OneShot {
 
     /// Delivers `event` once and waits at most `ONE_SHOT_TIMEOUT`. No retry.
     pub fn send(self, event: &Value) -> anyhow::Result<()> {
-        let bytes = serde_json::to_vec(event).expect("JSON value serializes");
+        let bytes = serde_json::to_vec(event)?;
         let (done, result) = std::sync::mpsc::channel();
         std::thread::Builder::new()
             .name("siem-one-shot".into())
             .spawn(move || {
-                let _ = done.send(self.0.deliver(&bytes));
+                // The caller stopped waiting after `ONE_SHOT_TIMEOUT`: nobody reads this answer.
+                done.send(self.0.deliver(&bytes)).ok();
             })?;
         match result.recv_timeout(ONE_SHOT_TIMEOUT) {
             Ok(delivered) => delivered,

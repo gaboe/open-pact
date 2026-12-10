@@ -198,9 +198,16 @@ struct Run {
     size: u64,
 }
 
+/// Whether the candidate of a case runs past the deadline.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Candidate {
+    PastDeadline,
+    OnTime,
+}
+
 /// One reader that starts at the cached size S with no row, waits, and sees the log at S + 5,000
 /// with the case's rows.
-async fn case(f: &Fixture, query: String, seeded: &[Seeded], hold: bool) -> Run {
+async fn case(f: &Fixture, query: String, seeded: &[Seeded], candidate: Candidate) -> Run {
     let hooks = f.app.owners.hooks();
     let wait = f.app.wait;
     let base = f.app.tree().await.unwrap();
@@ -271,7 +278,7 @@ async fn case(f: &Fixture, query: String, seeded: &[Seeded], hold: bool) -> Run 
     })
     .await;
     f.append_bulk(i64::try_from(GROWTH).unwrap()).await;
-    if hold {
+    if candidate == Candidate::PastDeadline {
         hooks.arm_past_deadline("candidate_started", Duration::from_millis(1));
     }
     f.app.owners.notify_changed();
@@ -325,7 +332,7 @@ async fn served_bounds_the_work_after_the_last_read() {
     let f = Fixture::build(options).await;
     let hooks = f.app.owners.hooks();
     // No owner reads, sends or stores during the fixture, so none adds a candidate.
-    hooks.set_hold_retries(true);
+    hooks.hold_retries();
     let start = i64::try_from(f.size().await).unwrap();
     f.append_bulk(F - start).await;
     let wait = f.app.wait;
@@ -337,7 +344,7 @@ async fn served_bounds_the_work_after_the_last_read() {
             at: At::Top(10),
             valid: vec![0, 1, 2, 3, 4],
         }],
-        true,
+        Candidate::PastDeadline,
     )
     .await;
     assert_eq!(one.reply.status, StatusCode::OK, "{}", one.reply.body);
@@ -364,7 +371,7 @@ async fn served_bounds_the_work_after_the_last_read() {
             at: At::Start(100),
             valid: vec![0, 1, 2, 3, 4],
         }],
-        true,
+        Candidate::PastDeadline,
     )
     .await;
     assert_eq!(two.reply.status, StatusCode::OK, "{}", two.reply.body);
@@ -387,7 +394,7 @@ async fn served_bounds_the_work_after_the_last_read() {
                 valid: vec![0, 1, 2, 3, 4],
             },
         ],
-        true,
+        Candidate::PastDeadline,
     )
     .await;
     expect_unavailable(
@@ -415,7 +422,7 @@ async fn served_bounds_the_work_after_the_last_read() {
                 valid: vec![0, 1, 2, 3, 4],
             },
         ],
-        true,
+        Candidate::PastDeadline,
     )
     .await;
     expect_unavailable(
@@ -428,7 +435,7 @@ async fn served_bounds_the_work_after_the_last_read() {
         "the walk looked at the next group after the deadline"
     );
     // Case 4: no rows.
-    let four = case(&f, f.query.clone(), &[], false).await;
+    let four = case(&f, f.query.clone(), &[], Candidate::OnTime).await;
     expect_unavailable(
         &four.reply,
         wait + Duration::from_millis(ONE_CANDIDATE_MS + 50),

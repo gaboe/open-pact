@@ -104,7 +104,10 @@ const NOT_COLLECTED: &str = "not_collected";
 /// rejected) loses that row and its rows under every registration: only a pass clears a known
 /// failure. A claim that nothing accepted
 /// passes an empty `cleared`: it may add a failure and never removes a known one.
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "one device's grace state is these seven tables of facts and the connection that writes them"
+)]
 pub async fn save(
     conn: &mut PgConnection,
     device: &Pseudonym,

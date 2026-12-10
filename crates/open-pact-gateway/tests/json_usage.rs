@@ -1,6 +1,11 @@
 //! The real binary on a command line that does not parse: with `--json`, stdout holds one error
 //! document and nothing else. The failure happens before the database is read.
 
+#![allow(
+    clippy::unwrap_used,
+    reason = "integration test: a failed step panics with its message"
+)]
+
 use std::process::Command;
 
 fn run(args: &[&str]) -> std::process::Output {

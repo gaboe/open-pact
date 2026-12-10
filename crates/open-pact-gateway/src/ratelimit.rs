@@ -1,3 +1,4 @@
+use crate::locks;
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::Mutex;
@@ -39,19 +40,19 @@ impl Limiter {
     }
 
     pub fn blocked(&self, ip: IpAddr, now: Instant) -> bool {
-        let mut seen = self.seen.lock().expect("limiter lock");
+        let mut seen = locks::lock(&self.seen, "limiter lock");
         self.blocked_in(&mut seen, ip, now)
     }
 
     pub fn record(&self, ip: IpAddr, now: Instant) {
-        let mut seen = self.seen.lock().expect("limiter lock");
+        let mut seen = locks::lock(&self.seen, "limiter lock");
         Self::record_in(&mut seen, self.window, ip, now);
     }
 
     /// Counts one event unless the address is blocked, and says whether it was counted. The check
     /// and the count share one lock, so concurrent requests cannot all pass the last free place.
     pub fn admit(&self, ip: IpAddr, now: Instant) -> bool {
-        let mut seen = self.seen.lock().expect("limiter lock");
+        let mut seen = locks::lock(&self.seen, "limiter lock");
         if self.blocked_in(&mut seen, ip, now) {
             return false;
         }
