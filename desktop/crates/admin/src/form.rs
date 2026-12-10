@@ -384,14 +384,14 @@ fn send_part(title: &'static str, switch: impl IntoElement) -> Div {
 }
 
 /// Whether a segment of a choice is the one in use.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(PartialEq, Eq)]
 enum Selection {
     Selected,
     Unselected,
 }
 
 /// Whether a checkbox is ticked.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(PartialEq, Eq)]
 enum CheckState {
     Checked,
     Unchecked,
@@ -404,11 +404,14 @@ pub(super) enum EditView {
     Toml,
 }
 
-/// Whether an input or a note holds text that is not applied yet.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Unread {
-    Text,
-    Clean,
+/// The low 32 bits of a count, which is how GPUI takes a line or a column. A draft past 4 GiB
+/// keeps the wrapped value that the code had before the lint floor, so its mark does not move.
+#[allow(
+    clippy::cast_possible_truncation,
+    reason = "GPUI takes u32 positions; the wrap keeps the mark where it was before the refactor"
+)]
+fn low_u32(count: usize) -> u32 {
+    count as u32
 }
 
 fn rows(items: Vec<Div>) -> Div {
@@ -594,11 +597,8 @@ impl AppView {
                 let last = draft.lines().count().saturating_sub(1);
                 for (line, message) in marks {
                     let line = line.saturating_sub(1).min(last);
-                    // Saturates: no draft has more than u32::MAX lines or columns.
-                    let width =
-                        u32::try_from(draft.lines().nth(line).map_or(1, |l| l.chars().count()))
-                            .unwrap_or(u32::MAX);
-                    let line = u32::try_from(line).unwrap_or(u32::MAX);
+                    let width = low_u32(draft.lines().nth(line).map_or(1, |l| l.chars().count()));
+                    let line = low_u32(line);
                     diagnostics.push(
                         Diagnostic::new(
                             Position::new(line, 0)..Position::new(line, width.max(1)),
@@ -1074,12 +1074,7 @@ impl AppView {
         } else {
             EditView::Toml
         };
-        let pending = if unread.is_some() {
-            Unread::Text
-        } else {
-            Unread::Clean
-        };
-        match view_switch(now, to, pending) {
+        match view_switch(now, to, unread.as_deref()) {
             ViewSwitch::Stay => {}
             ViewSwitch::Refuse => self.error = unread,
             ViewSwitch::Switch if to == EditView::Form => {
@@ -1102,12 +1097,7 @@ impl AppView {
     ) {
         let note = self.panel_note();
         self.fv.add_open = false;
-        let pending = if note.is_some() {
-            Unread::Text
-        } else {
-            Unread::Clean
-        };
-        match panel_switch(self.fv.selected.as_deref(), id.as_deref(), pending) {
+        match panel_switch(self.fv.selected.as_deref(), id.as_deref(), note.as_deref()) {
             PanelSwitch::Keep => {}
             PanelSwitch::Refuse => self.error = note,
             PanelSwitch::Replace => {
@@ -1614,7 +1604,7 @@ impl AppView {
 
     pub fn manifest_editor(&self, cx: &Context<Self>) -> Div {
         let parse_error = self.draft.parse::<toml_edit::DocumentMut>().err();
-        let form_blocked = parse_error.is_some() || self.busy;
+        let form_dimmed = parse_error.is_some() || self.busy;
         let top = self
             .manifest_head(
                 if self.form {
@@ -1622,10 +1612,10 @@ impl AppView {
                 } else {
                     history::ManifestView::Toml
                 },
-                if form_blocked {
-                    history::FormGate::Blocked
+                if form_dimmed {
+                    history::Dimming::Dimmed
                 } else {
-                    history::FormGate::Open
+                    history::Dimming::Normal
                 },
                 cx,
             )
@@ -2956,10 +2946,10 @@ enum ViewSwitch {
     Switch,
 }
 
-fn view_switch(now: EditView, to: EditView, unread: Unread) -> ViewSwitch {
+fn view_switch(now: EditView, to: EditView, unread: Option<&str>) -> ViewSwitch {
     if now == to {
         ViewSwitch::Stay
-    } else if now == EditView::Form && unread == Unread::Text {
+    } else if now == EditView::Form && unread.is_some() {
         ViewSwitch::Refuse
     } else {
         ViewSwitch::Switch
@@ -2996,10 +2986,14 @@ fn group_heading(group: manifest::Group, inset: f32) -> Div {
         .child(group.label())
 }
 
-fn panel_switch(selected: Option<&str>, requested: Option<&str>, unread: Unread) -> PanelSwitch {
+fn panel_switch(
+    selected: Option<&str>,
+    requested: Option<&str>,
+    unread: Option<&str>,
+) -> PanelSwitch {
     if requested == selected {
         PanelSwitch::Keep
-    } else if unread == Unread::Text {
+    } else if unread.is_some() {
         PanelSwitch::Refuse
     } else {
         PanelSwitch::Replace
@@ -3034,7 +3028,7 @@ fn kept_description<'a>(
 
 #[cfg(test)]
 mod tests {
-    use super::{EditView, Unread};
+    use super::EditView;
     use super::{
         PanelSwitch, PopoverPlace, ViewSwitch, kept_description, panel_switch, popover_place,
         stored_description, view_switch,
@@ -3120,27 +3114,24 @@ mod tests {
     #[test]
     fn clicking_the_open_check_keeps_its_panel_even_with_unread_input() {
         assert_eq!(
-            panel_switch(Some("a"), Some("a"), Unread::Text),
+            panel_switch(Some("a"), Some("a"), Some("draft")),
             PanelSwitch::Keep
         );
-        assert_eq!(
-            panel_switch(Some("a"), Some("a"), Unread::Clean),
-            PanelSwitch::Keep
-        );
+        assert_eq!(panel_switch(Some("a"), Some("a"), None), PanelSwitch::Keep);
     }
 
     #[test]
     fn clicking_the_active_view_changes_nothing() {
         assert_eq!(
-            view_switch(EditView::Form, EditView::Form, Unread::Clean),
+            view_switch(EditView::Form, EditView::Form, None),
             ViewSwitch::Stay
         );
         assert_eq!(
-            view_switch(EditView::Form, EditView::Form, Unread::Text),
+            view_switch(EditView::Form, EditView::Form, Some("draft")),
             ViewSwitch::Stay
         );
         assert_eq!(
-            view_switch(EditView::Toml, EditView::Toml, Unread::Clean),
+            view_switch(EditView::Toml, EditView::Toml, None),
             ViewSwitch::Stay
         );
     }
@@ -3148,15 +3139,15 @@ mod tests {
     #[test]
     fn leaving_the_form_waits_while_an_input_holds_unread_text() {
         assert_eq!(
-            view_switch(EditView::Form, EditView::Toml, Unread::Text),
+            view_switch(EditView::Form, EditView::Toml, Some("draft")),
             ViewSwitch::Refuse
         );
         assert_eq!(
-            view_switch(EditView::Form, EditView::Toml, Unread::Clean),
+            view_switch(EditView::Form, EditView::Toml, None),
             ViewSwitch::Switch
         );
         assert_eq!(
-            view_switch(EditView::Toml, EditView::Form, Unread::Clean),
+            view_switch(EditView::Toml, EditView::Form, None),
             ViewSwitch::Switch
         );
     }
@@ -3164,17 +3155,21 @@ mod tests {
     #[test]
     fn another_check_waits_while_the_panel_holds_unread_input() {
         assert_eq!(
-            panel_switch(Some("a"), Some("b"), Unread::Text),
+            panel_switch(Some("a"), Some("b"), Some("draft")),
             PanelSwitch::Refuse
         );
         assert_eq!(
-            panel_switch(Some("a"), Some("b"), Unread::Clean),
+            panel_switch(Some("a"), Some("b"), None),
             PanelSwitch::Replace
         );
-        assert_eq!(
-            panel_switch(None, Some("b"), Unread::Clean),
-            PanelSwitch::Replace
-        );
+        assert_eq!(panel_switch(None, Some("b"), None), PanelSwitch::Replace);
+    }
+
+    #[test]
+    fn low_u32_keeps_the_low_bits_of_a_count() {
+        assert_eq!(super::low_u32(7), 7);
+        assert_eq!(super::low_u32(1 << 32), 0);
+        assert_eq!(super::low_u32((1 << 32) + 1), 1);
     }
 
     #[test]

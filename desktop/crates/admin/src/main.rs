@@ -108,21 +108,21 @@ enum Operation {
 }
 
 /// Whether a command runs in the window. A step does not start beside one.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(PartialEq, Eq)]
 enum Activity {
     Busy,
     Idle,
 }
 
 /// Whether the draft is the manifest in force on the gateway.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(PartialEq, Eq)]
 enum Draft {
     Active,
     Other,
 }
 
 /// Whether the manifest in force on the gateway changed since the last refresh.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(PartialEq, Eq)]
 enum ActiveManifest {
     Changed,
     Unchanged,

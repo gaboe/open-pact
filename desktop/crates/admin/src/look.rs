@@ -46,7 +46,7 @@ pub fn standing_pill(w: &Words, device: &Device) -> Div {
 }
 
 /// Whether a cell's text may wrap onto a second line.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(PartialEq, Eq)]
 pub enum TextFlow {
     Wrap,
     NoWrap,

@@ -12,20 +12,21 @@ pub(super) enum ManifestView {
     History,
 }
 
-/// Whether the Form view is open, or blocked while the TOML cannot be parsed or a command runs.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum FormGate {
-    Open,
-    Blocked,
+/// Whether the Form segment is drawn dimmed. It is dimmed while the TOML cannot be parsed or a
+/// command runs. Dimming only changes the look: a click on it is refused only while a command runs.
+#[derive(PartialEq, Eq)]
+pub(super) enum Dimming {
+    Dimmed,
+    Normal,
 }
 
 impl AppView {
-    /// The title, the manifest in force and the segmented choice of the view. The form is blocked
-    /// while the text cannot be parsed, and every view change waits while a command runs.
+    /// The title, the manifest in force and the segmented choice of the view. The Form segment is
+    /// dimmed while the text cannot be parsed, and every view change waits while a command runs.
     pub(super) fn manifest_head(
         &self,
         selected: ManifestView,
-        form_blocked: FormGate,
+        form_dimming: Dimming,
         cx: &Context<Self>,
     ) -> Div {
         div()
@@ -46,7 +47,7 @@ impl AppView {
             )
             .child(segmented(vec![
                 segment("form", "Form", selected == ManifestView::Form)
-                    .when(form_blocked == FormGate::Blocked, |item| item.opacity(0.45))
+                    .when(form_dimming == Dimming::Dimmed, |item| item.opacity(0.45))
                     .on_click(cx.listener(|this, _, window, cx| {
                         if !this.busy {
                             this.show_history = false;
@@ -73,7 +74,7 @@ impl AppView {
     pub(super) fn manifest_history(&self, cx: &Context<Self>) -> Div {
         let mut view = column().gap(px(14.)).child(self.manifest_head(
             ManifestView::History,
-            FormGate::Open,
+            Dimming::Normal,
             cx,
         ));
         let Some(history) = &self.history else {

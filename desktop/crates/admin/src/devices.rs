@@ -58,7 +58,7 @@ impl Columns {
 }
 
 /// Whether a focus handle takes part in Tab navigation.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(PartialEq, Eq)]
 pub(super) enum TabStop {
     /// A row or a field: Tab moves to it.
     Stop,
