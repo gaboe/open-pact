@@ -5159,6 +5159,7 @@ dependencies = [
  "toml 1.2.1+spec-1.1.0",
  "uuid",
  "webpki-roots",
+ "windows 0.62.2",
  "windows-sys 0.61.2",
  "winresource",
  "x509-parser",

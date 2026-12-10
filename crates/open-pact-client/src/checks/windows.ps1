@@ -51,37 +51,7 @@ function UserScreenSaver($userRoot) {
     }
     return (@($values['ScreenSaveActive'], $values['ScreenSaverIsSecure'], $values['ScreenSaveTimeOut'], $valid) -join '|')
 }
-# The Shell property needs an interactive session: a job that runs as SYSTEM gets nothing from it.
-# An administrator or SYSTEM reads the volume through WMI instead, and the answer is mapped to the
-# codes that the Shell property gives, so the parser stays the same.
-function BitLockerCode($conversion, $protection) {
-    switch ([int]$conversion) {
-        0 { return '2' }
-        1 { if ([int]$protection -eq 1) { return '1' } elseif ([int]$protection -eq 0) { return '5' } else { return '' } }
-        { $_ -in 2, 4 } { return '3' }
-        { $_ -in 3, 5 } { return '4' }
-        default { return '' }
-    }
-}
 $admin = ([Security.Principal.WindowsPrincipal]::new($identity)).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
-RunSection {
-    $bitlocker = ''
-    if ($admin) {
-        try {
-            $volume = Get-CimInstance -Namespace root/CIMV2/Security/MicrosoftVolumeEncryption -ClassName Win32_EncryptableVolume -Filter "DriveLetter='$env:SystemDrive'" -ErrorAction Stop
-            if ($null -eq $volume) { throw 'No volume result' }
-            $conversion = Invoke-CimMethod -InputObject $volume -MethodName GetConversionStatus -ErrorAction Stop
-            if ($conversion.ReturnValue -ne 0) { throw 'Conversion query failed' }
-            $protection = Invoke-CimMethod -InputObject $volume -MethodName GetProtectionStatus -ErrorAction Stop
-            if ($protection.ReturnValue -ne 0) { throw 'Protection query failed' }
-            $bitlocker = BitLockerCode $conversion.ConversionStatus $protection.ProtectionStatus
-        } catch { $bitlocker = '' }
-    }
-    if ($bitlocker -eq '') {
-        try { $bitlocker = (New-Object -ComObject Shell.Application).NameSpace($env:SystemDrive).Self.ExtendedProperty('System.Volume.BitLockerProtection') } catch { $bitlocker = '' }
-    }
-    Emit 'bitlocker' $bitlocker
-}
 RunSection {
     try {
         $profiles = @(Get-NetFirewallProfile -PolicyStore ActiveStore | Sort-Object Name)

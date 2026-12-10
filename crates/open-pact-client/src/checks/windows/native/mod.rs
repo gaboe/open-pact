@@ -1,0 +1,164 @@
+//! The native reads of the Windows checks. One thread enters a COM apartment and runs the sections
+//! one after the other. Each section hands its `key`/value pairs to the caller as it ends, so a
+//! section that still runs at the deadline loses only its own keys.
+//!
+//! Every section emits the exact strings that windows.ps1 emitted, and every error ends in the
+//! fallback value that the PowerShell `catch` gave. The parsers in windows.rs stay as they are.
+
+mod bitlocker;
+mod com;
+mod error;
+mod token;
+mod wmi;
+
+use std::collections::BTreeMap;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::time::{Duration, Instant};
+
+use error::ReadError;
+
+/// What a section may need to know about the machine and the caller.
+struct Ctx {
+    /// The token has BUILTIN\Administrators enabled: an elevated token or SYSTEM.
+    admin: bool,
+    /// `%SystemDrive%`, such as `C:`.
+    system_drive: String,
+}
+
+/// What one section produced: its `key`/value pairs, and the errors that made it fall back.
+#[derive(Default)]
+struct Output {
+    pairs: Vec<(&'static str, String)>,
+    errors: Vec<String>,
+}
+
+impl Output {
+    fn emit(&mut self, key: &'static str, value: impl Into<String>) {
+        self.pairs.push((key, value.into()));
+    }
+
+    /// Records why a read fell back. The fallback value itself goes out through `emit`.
+    fn note(&mut self, what: &str, error: &ReadError) {
+        self.errors.push(format!("{what}: {error}"));
+    }
+}
+
+type Section = (&'static str, fn(&Ctx) -> Output);
+
+/// The sections in run order.
+const SECTIONS: &[Section] = &[("bitlocker", bitlocker::read)];
+
+enum Message {
+    Section {
+        name: &'static str,
+        output: Output,
+        elapsed: Duration,
+    },
+    Done,
+}
+
+/// The values of one batch, and how the run went.
+pub(super) struct Collected {
+    pub(super) values: BTreeMap<String, String>,
+    pub(super) diagnostics: String,
+    pub(super) completed: bool,
+}
+
+/// A collector thread that runs.
+pub(super) struct Running {
+    receiver: mpsc::Receiver<Message>,
+    started: Instant,
+    spawn_error: Option<String>,
+}
+
+/// Starts the collector thread and returns at once.
+pub(super) fn start() -> Running {
+    let (sender, receiver) = mpsc::channel();
+    let spawned = std::thread::Builder::new()
+        .name("windows-reads".to_owned())
+        .spawn(move || worker(&sender));
+    Running {
+        receiver,
+        started: Instant::now(),
+        spawn_error: spawned.err().map(|error| error.to_string()),
+    }
+}
+
+fn worker(sender: &mpsc::Sender<Message>) {
+    let _apartment = com::Apartment::enter(com::Kind::Multi);
+    let ctx = Ctx {
+        admin: token::is_administrator().unwrap_or(false),
+        system_drive: std::env::var("SystemDrive").unwrap_or_default(),
+    };
+    for (name, section) in SECTIONS {
+        let begin = Instant::now();
+        let output = catch_unwind(AssertUnwindSafe(|| section(&ctx))).unwrap_or_else(|_| Output {
+            pairs: Vec::new(),
+            errors: vec![format!("{name}: the section panicked")],
+        });
+        let message = Message::Section {
+            name,
+            output,
+            elapsed: begin.elapsed(),
+        };
+        if sender.send(message).is_err() {
+            return;
+        }
+    }
+    sender.send(Message::Done).ok();
+}
+
+impl Running {
+    /// Takes what the thread has produced until it ends or `timeout` after the start has passed.
+    /// A section that is still running then leaves its keys out and the batch is not complete.
+    pub(super) fn finish(self, timeout: Duration) -> Collected {
+        let deadline = self.started + timeout;
+        let mut values = BTreeMap::new();
+        let mut timings = Vec::new();
+        let mut errors = Vec::new();
+        let mut completed = false;
+        if let Some(error) = &self.spawn_error {
+            errors.push(format!("could not start the thread: {error}"));
+        }
+        while self.spawn_error.is_none() {
+            match self
+                .receiver
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            {
+                Ok(Message::Section {
+                    name,
+                    output,
+                    elapsed,
+                }) => {
+                    timings.push(format!("{name} {}ms", elapsed.as_millis()));
+                    errors.extend(output.errors);
+                    values.extend(output.pairs.into_iter().map(|(k, v)| (k.to_owned(), v)));
+                }
+                Ok(Message::Done) => {
+                    completed = true;
+                    break;
+                }
+                Err(RecvTimeoutError::Timeout) => {
+                    errors.push(format!("timed out after {timeout:?}"));
+                    break;
+                }
+                Err(RecvTimeoutError::Disconnected) => {
+                    errors.push("the thread ended early".to_owned());
+                    break;
+                }
+            }
+        }
+        let diagnostics = format!(
+            "native reads: completed={completed}, elapsed={:?}, sections=[{}], errors=[{}]",
+            self.started.elapsed(),
+            timings.join(", "),
+            errors.join("; ")
+        );
+        Collected {
+            values,
+            diagnostics,
+            completed,
+        }
+    }
+}

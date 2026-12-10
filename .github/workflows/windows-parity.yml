@@ -1,0 +1,117 @@
+name: windows-parity
+
+# Temporary. It compares the native Windows reads of the client with windows.ps1 of the commit
+# before the port, as an elevated administrator, a standard user and SYSTEM, and prints one row per
+# key. Delete this file before the merge, together with parity.rs and its `mod` line in windows.rs.
+on:
+  pull_request:
+    paths:
+      - 'crates/open-pact-client/src/checks/windows**'
+      - '.github/workflows/windows-parity.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  # The commit before the first commit of the port: its windows.ps1 is the reference.
+  PARITY_REFERENCE_SHA: 3dfc1aecf69dc7344cd289f4848f56debb56271b
+
+jobs:
+  parity:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - uses: dtolnay/rust-toolchain@1.100.0
+      - uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
+        with:
+          save-if: false
+
+      - name: Build the test executable and write the reference script
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $build = cargo test -p open-pact-client --no-run --message-format=json | ForEach-Object { $_ | ConvertFrom-Json }
+          if ($LASTEXITCODE -ne 0) { throw 'test build failed' }
+          $test = ($build | Where-Object { $_.reason -eq 'compiler-artifact' -and $_.profile.test -and $_.target.name -eq 'open-pact-client' -and $_.executable } | Select-Object -First 1).executable
+          if (-not $test) { throw 'test executable missing' }
+          $root = Join-Path $env:PUBLIC ('open-pact-parity-' + [Guid]::NewGuid().ToString('N'))
+          New-Item -ItemType Directory $root | Out-Null
+          Copy-Item $test (Join-Path $root 'tests.exe')
+          # cmd keeps the bytes of git: Windows PowerShell would re-encode them.
+          cmd /c "git show ${env:PARITY_REFERENCE_SHA}:crates/open-pact-client/src/checks/windows.ps1 > $root\reference.ps1"
+          if ($LASTEXITCODE -ne 0) { throw 'the reference script is missing' }
+          @'
+          param($root, $label)
+          $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+          $admin = ([Security.Principal.WindowsPrincipal]::new($identity)).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+          $log = Join-Path $root "$label.log"
+          "identity=$($identity.Name) administrator=$admin system=$($identity.IsSystem)" | Set-Content $log
+          $env:OPEN_PACT_PARITY_REFERENCE = Join-Path $root 'reference.ps1'
+          $process = Start-Process (Join-Path $root 'tests.exe') -ArgumentList @('windows_parity', '--ignored', '--nocapture', '--test-threads=1') -RedirectStandardOutput "$log.out" -RedirectStandardError "$log.err" -Wait -PassThru -NoNewWindow
+          Set-Content (Join-Path $root "$label.exit") $process.ExitCode
+          '@ | Set-Content (Join-Path $root 'worker.ps1')
+          "PARITY_ROOT=$root" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Parity as the elevated administrator
+        if: always()
+        shell: powershell
+        run: |
+          $root = $env:PARITY_ROOT
+          & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File (Join-Path $root 'worker.ps1') -root $root -label elevated
+          Get-Content (Join-Path $root 'elevated.log'), (Join-Path $root 'elevated.log.out'), (Join-Path $root 'elevated.log.err') -ErrorAction SilentlyContinue
+          if ((Get-Content (Join-Path $root 'elevated.exit') -ErrorAction SilentlyContinue) -ne '0') { throw 'parity differs or the run failed for the elevated administrator' }
+
+      - name: Parity as a standard user
+        if: always()
+        shell: powershell
+        run: |
+          $root = $env:PARITY_ROOT
+          $user = 'op_par_' + [Guid]::NewGuid().ToString('N').Substring(0,8)
+          $password = ConvertTo-SecureString ('Op!7' + [Guid]::NewGuid().ToString('N')) -AsPlainText -Force
+          try {
+            New-LocalUser -Name $user -Password $password -AccountNeverExpires | Out-Null
+            $sid = (Get-LocalUser $user).SID.Value
+            & icacls.exe $root /grant "*${sid}:(OI)(CI)M" /T | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw 'ACL failed' }
+            $credential = New-Object PSCredential("$env:COMPUTERNAME\$user", $password)
+            $arguments = "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$(Join-Path $root 'worker.ps1')`" -root `"$root`" -label limited"
+            Start-Process powershell.exe -Credential $credential -LoadUserProfile -ArgumentList $arguments -Wait | Out-Null
+            Get-Content (Join-Path $root 'limited.log'), (Join-Path $root 'limited.log.out'), (Join-Path $root 'limited.log.err') -ErrorAction SilentlyContinue
+            if ((Get-Content (Join-Path $root 'limited.exit') -ErrorAction SilentlyContinue) -ne '0') { throw 'parity differs or the run failed for the standard user' }
+          } finally {
+            Remove-LocalUser -Name $user -ErrorAction SilentlyContinue
+          }
+
+      - name: Parity as SYSTEM
+        if: always()
+        shell: powershell
+        run: |
+          $root = $env:PARITY_ROOT
+          $task = 'open-pact-parity-' + [Guid]::NewGuid().ToString('N')
+          try {
+            $arguments = "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$(Join-Path $root 'worker.ps1')`" -root `"$root`" -label system"
+            $principal = New-ScheduledTaskPrincipal -UserId SYSTEM -LogonType ServiceAccount -RunLevel Highest
+            $command = New-ScheduledTaskAction -Execute powershell.exe -Argument $arguments
+            Register-ScheduledTask -TaskName $task -Action $command -Principal $principal | Out-Null
+            Start-ScheduledTask -TaskName $task
+            $deadline = (Get-Date).AddMinutes(5)
+            while (-not (Test-Path (Join-Path $root 'system.exit')) -and (Get-Date) -lt $deadline) { Start-Sleep -Seconds 1 }
+            Get-Content (Join-Path $root 'system.log'), (Join-Path $root 'system.log.out'), (Join-Path $root 'system.log.err') -ErrorAction SilentlyContinue
+            if ((Get-Content (Join-Path $root 'system.exit') -ErrorAction SilentlyContinue) -ne '0') { throw 'parity differs or the run failed for SYSTEM' }
+          } finally {
+            Unregister-ScheduledTask -TaskName $task -Confirm:$false -ErrorAction SilentlyContinue
+          }
+
+      - name: Remove the files
+        if: always()
+        shell: powershell
+        run: Remove-Item $env:PARITY_ROOT -Recurse -Force -ErrorAction SilentlyContinue

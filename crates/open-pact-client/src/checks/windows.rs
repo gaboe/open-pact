@@ -8,6 +8,13 @@ use super::buckets::Lock;
 use super::exec::capture_with_stdin;
 use open_pact_core::ControlValue;
 use time::Date;
+#[cfg(any(windows, test))]
+mod logic;
+#[cfg(windows)]
+mod native;
+#[cfg(all(windows, test))]
+mod parity;
+
 const POWERSHELL: &str = include_str!("windows.ps1");
 const BATCH_TIMEOUT: Duration = Duration::from_secs(60);
 /// The script goes to stdin, because Windows limits a command line to 32767 characters and the
@@ -463,6 +470,8 @@ fn batch() -> &'static Batch {
     }
     VALUES.get_or_init(|| {
         let start = std::time::Instant::now();
+        #[cfg(windows)]
+        let native = native::start();
         let output = capture_with_stdin(
             &crate::machine::system_powershell().to_string_lossy(),
             &batch_args(),
@@ -489,11 +498,24 @@ fn batch() -> &'static Batch {
             }
         };
         let batch = Batch { values, diagnostics, completed };
+        #[cfg(windows)]
+        let batch = with_native(batch, native);
         if !batch.completed {
             eprintln!("warning: {}", batch.diagnostics);
         }
         batch
     })
+}
+
+/// Adds what the native reads gave to what the script gave. A key has one producer, so the two
+/// sets of keys do not meet.
+#[cfg(windows)]
+fn with_native(mut batch: Batch, native: native::Running) -> Batch {
+    let collected = native.finish(BATCH_TIMEOUT);
+    batch.values.extend(collected.values);
+    batch.diagnostics = format!("{}; {}", batch.diagnostics, collected.diagnostics);
+    batch.completed &= collected.completed;
+    batch
 }
 
 fn parse_values(out: &str) -> BTreeMap<String, String> {
