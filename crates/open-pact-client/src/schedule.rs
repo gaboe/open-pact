@@ -541,21 +541,6 @@ fn next_due(schedule: &Schedule, state: &State, now: i64) -> NextDue {
     }
 }
 
-/// The device is off the VPN, and the schedule sends only on it: no check is due until it connects.
-fn off_company_network(schedule: &Schedule, state: &State) -> bool {
-    !state.vpn_up && !schedule.may_send(Place::Elsewhere)
-}
-
-/// When the next check falls due, for the background indicator: from the same `plan` the job runs.
-fn next_check(schedule: &Schedule, state: &State, now: i64) -> crate::background::NextCheck {
-    use crate::background::NextCheck;
-    match next_due(schedule, state, now).check {
-        Some(at) => NextCheck::At(at),
-        None if off_company_network(schedule, state) => NextCheck::OnCompanyNetwork,
-        None => NextCheck::Never,
-    }
-}
-
 fn time_text(time: i64) -> String {
     time::OffsetDateTime::from_unix_timestamp(time).map_or_else(
         |_| "an unknown time".to_owned(),
@@ -566,7 +551,7 @@ fn time_text(time: i64) -> String {
 /// What `schedule status` and `accept` say about the job's next steps.
 fn next_due_lines(schedule: &Schedule, state: &State, now: i64) -> Vec<String> {
     let next = next_due(schedule, state, now);
-    let off_vpn = off_company_network(schedule, state);
+    let off_vpn = !state.vpn_up && !schedule.may_send(Place::Elsewhere);
     let line = |what: &str, due: Option<i64>| match due {
         Some(time) if time <= now => format!("Next {what} due: at the next wake, within a minute."),
         Some(time) => format!("Next {what} due: {}.", time_text(time)),
@@ -650,27 +635,20 @@ fn plan(schedule: &Schedule, state: &State, place: Place, now: i64, check_floor:
             None
         }
     });
+    let check_period = match place {
+        Place::Vpn => schedule
+            .vpn_check_period()
+            .map_or(CheckPeriod::DEFAULT.as_secs(), |period| period.as_secs())
+            .max(check_floor),
+        Place::Elsewhere => ELSEWHERE_CHECK_SECS.max(check_floor),
+    };
+    let checks_here = match place {
+        Place::Vpn => true,
+        Place::Elsewhere => schedule.may_send(place),
+    };
     Plan {
-        check: send.is_some()
-            || check_every(schedule, place, check_floor)
-                .is_some_and(|period| state.check_older_than(now, period)),
+        check: send.is_some() || (checks_here && state.check_older_than(now, check_period)),
         send,
-    }
-}
-
-/// Seconds between two checks where the device is at `place`, or `None` where the job does not
-/// check at all (off the VPN, with a schedule that sends only on it).
-fn check_every(schedule: &Schedule, place: Place, check_floor: i64) -> Option<i64> {
-    match place {
-        Place::Vpn => Some(
-            schedule
-                .vpn_check_period()
-                .map_or(CheckPeriod::DEFAULT.as_secs(), |period| period.as_secs())
-                .max(check_floor),
-        ),
-        Place::Elsewhere => schedule
-            .may_send(place)
-            .then(|| ELSEWHERE_CHECK_SECS.max(check_floor)),
     }
 }
 
@@ -3943,6 +3921,9 @@ async fn change_job_approved(
     match change {
         Change::Install | Change::Update => {
             let desired = desired.as_ref().unwrap();
+            if desired.run_as == RunAs::User {
+                prepare_wake(&home);
+            }
             if observed.system && desired.run_as == RunAs::User {
                 operate(
                     &home,
@@ -5064,7 +5045,7 @@ pub(crate) fn read_system_job_results(
         .unwrap_or_default()
 }
 
-/// The facts of the job state that the account of the job may read.
+/// The two facts of the job state that the account of the job may read.
 #[derive(Deserialize)]
 struct SystemJobSeen {
     last_check: Option<i64>,
@@ -5085,62 +5066,23 @@ fn system_job_state_folder(home: &Home) -> Option<Home> {
     Some(Home(folder.parent()?.to_path_buf()))
 }
 
-/// What the state folder of the job and the signed schedule say for the background indicator.
-/// A reader that cannot read the folder (a SYSTEM job seen by another account) sees nothing.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct JobSeen {
-    /// When the job last woke: the modification time of its `job-wake` file.
-    pub(crate) wake: Option<i64>,
-    /// Start of the last wake that checked.
-    pub(crate) last_check: Option<i64>,
-    pub(crate) next_check: crate::background::NextCheck,
-    /// Seconds between two checks where the job last found the device, and `None` where it does
-    /// not check.
-    pub(crate) check_every: Option<i64>,
-    /// When the job was last installed or changed: the modification time of its installation
-    /// record. A job that has not checked yet counts from then.
-    pub(crate) installed_at: Option<i64>,
+/// The last wake of the job: the modification time of its `job-wake` file, in the state folder of
+/// the job that `home` has (the home itself for a user job, the protected folder for a SYSTEM job).
+/// A reader that cannot read the folder (a SYSTEM job seen by another account) sees no wake. It
+/// starts no process and changes no file.
+pub(crate) fn read_wake(home: &Home, run_as: RunAs) -> Option<i64> {
+    let folder = match run_as {
+        RunAs::User => home.clone(),
+        RunAs::System => system_job_state_folder(home)?,
+    };
+    wake_time(&folder)
 }
 
-/// Reads `JobSeen` from the state folder of the job that `home` has: the home itself for a user
-/// job, the protected folder for a SYSTEM job. `schedule` is the signed one, when there is one. It
-/// starts no process and changes no file.
-pub(crate) fn read_job_seen(
-    home: &Home,
-    run_as: RunAs,
-    schedule: Option<&Schedule>,
-    now: i64,
-) -> JobSeen {
-    let folder = match run_as {
-        RunAs::User => Some(home.clone()),
-        RunAs::System => system_job_state_folder(home),
-    };
-    let Some(folder) = folder else {
-        return JobSeen::default();
-    };
-    // One read of the whole state: the next check is the job's own `plan` over it, not a copy of
-    // its rules. A state that does not read is a state the job cannot use either.
-    let state: State = folder.read_json(STATE).ok().flatten().unwrap_or_default();
-    let (next_check, check_every) = schedule.map_or_else(Default::default, |schedule| {
-        let place = if state.vpn_up {
-            Place::Vpn
-        } else {
-            Place::Elsewhere
-        };
-        (
-            next_check(schedule, &state, now),
-            check_every(schedule, place, check_floor_secs()),
-        )
-    });
-    JobSeen {
-        wake: wake_time(&folder),
-        last_check: state.last_check,
-        next_check,
-        check_every,
-        installed_at: std::fs::metadata(home.file(APPLIED))
-            .ok()
-            .and_then(|metadata| modified_secs(&metadata)),
-    }
+/// When the job was installed or last changed: the modification time of its installation record.
+pub(crate) fn installed_at(home: &Home) -> Option<i64> {
+    std::fs::metadata(home.file(APPLIED))
+        .ok()
+        .and_then(|metadata| modified_secs(&metadata))
 }
 
 /// The modification time of a file in Unix seconds.
@@ -5175,21 +5117,27 @@ fn wake_time(folder: &Home) -> Option<i64> {
 /// state file that the claim logic owns. It comes first in a wake, before any lock, so a wake that
 /// finds the home busy still leaves its mark.
 ///
-/// The file is made only for a job that is installed (`home` holds its installation record), so a
-/// hand-run `schedule run` leaves nothing behind; `schedule off` and `uninstall` remove it. A
-/// `job-wake` that is not the client's is left as it is. A failure is ignored: a heartbeat must
-/// never stop a claim, and a job that cannot write it shows as not responding, which is what the
-/// owner should see.
+/// The file is made only for a job that is installed (`home` holds its installation record, or
+/// `prepare_wake` made the file), so a hand-run `schedule run` leaves nothing behind; `schedule off`
+/// and `uninstall` remove it. A `job-wake` that is not the client's is left as it is. A failure
+/// never stops a claim: the wake says so on stderr, which is the job log, and the job shows as not
+/// responding, which is what the owner should see.
 pub(crate) fn touch_wake(home: &Home, state_home: &Home) {
-    let path = state_home.file(JOB_WAKE);
-    let create = match std::fs::symlink_metadata(&path) {
+    mark_wake(&state_home.file(JOB_WAKE), home.file(APPLIED).exists());
+}
+
+/// Makes the empty `job-wake` of a job that runs as the user before the OS starts the job, so the
+/// first start (macOS runs the job at load, before the installation record is saved) leaves its
+/// mark too.
+fn prepare_wake(home: &Home) {
+    mark_wake(&home.file(JOB_WAKE), true);
+}
+
+fn mark_wake(path: &Path, may_create: bool) {
+    let create = match std::fs::symlink_metadata(path) {
         Ok(metadata) if is_wake_file(&metadata) => false,
         Ok(_) => return,
-        Err(error)
-            if error.kind() == std::io::ErrorKind::NotFound && home.file(APPLIED).exists() =>
-        {
-            true
-        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound && may_create => true,
         Err(_) => return,
     };
     let mut options = OpenOptions::new();
@@ -5199,9 +5147,15 @@ pub(crate) fn touch_wake(home: &Home, state_home: &Home) {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    let _ = options
+    if let Err(error) = options
         .open(path)
-        .and_then(|file| file.set_modified(std::time::SystemTime::now()));
+        .and_then(|file| file.set_modified(std::time::SystemTime::now()))
+    {
+        eprintln!(
+            "warning: could not mark the wake in {}: {error}",
+            path.display()
+        );
+    }
 }
 
 /// The text that tells the owner how to stop a SYSTEM job: the removal block when the task is not
@@ -11254,7 +11208,6 @@ Write-Output 'refused'
                 salt: "fictional-review-fixture".into(),
                 log_entries: None,
                 last_status: None,
-                claim_denied: false,
             })
             .unwrap(),
         )
@@ -12540,8 +12493,25 @@ Write-Output 'refused'
             "the new wake time"
         );
         assert_eq!(std::fs::metadata(&path).unwrap().len(), 0);
-        let seen = read_job_seen(&home, RunAs::User, None, now_secs());
-        assert_eq!(seen.wake, Some(mtime_secs(&path)));
+        assert_eq!(read_wake(&home, RunAs::User), Some(mtime_secs(&path)));
+    }
+
+    #[test]
+    fn the_place_of_the_wake_is_made_before_the_first_start_of_the_job() {
+        // macOS starts the job at load, before the installation record is saved: that first wake
+        // must find its file and mark it.
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home(dir.path().to_path_buf());
+        prepare_wake(&home);
+        assert!(wake_file_is_ours(&home.file(JOB_WAKE)));
+        assert!(!home.file(APPLIED).exists());
+        set_mtime(&home.file(JOB_WAKE), 1_000);
+        touch_wake(&home, &home);
+        assert!((mtime_secs(&home.file(JOB_WAKE)) - now_secs()).abs() <= 2);
+        // A file of the owner stays as it is.
+        std::fs::write(home.file(JOB_WAKE), b"my notes\n").unwrap();
+        prepare_wake(&home);
+        assert_eq!(std::fs::read(home.file(JOB_WAKE)).unwrap(), b"my notes\n");
     }
 
     #[test]
@@ -12562,10 +12532,7 @@ Write-Output 'refused'
         touch_wake(&home, &home);
         assert_eq!(std::fs::read(home.file(JOB_WAKE)).unwrap(), b"my notes\n");
         assert_eq!(mtime_secs(&home.file(JOB_WAKE)), 1_000);
-        assert_eq!(
-            read_job_seen(&home, RunAs::User, None, now_secs()).wake,
-            None
-        );
+        assert_eq!(read_wake(&home, RunAs::User), None);
         // A link is not followed.
         #[cfg(unix)]
         {
@@ -12585,54 +12552,6 @@ Write-Output 'refused'
         let home = installed_home(dir.path());
         touch_wake(&home, &Home(dir.path().join("missing folder")));
         assert!(!dir.path().join("missing folder").exists());
-    }
-
-    #[test]
-    fn a_missing_or_unreadable_state_reads_as_nothing_seen() {
-        let dir = tempfile::tempdir().unwrap();
-        let home = Home(dir.path().to_path_buf());
-        let seen = |home: &Home| read_job_seen(home, RunAs::User, None, 10_000);
-        assert_eq!(seen(&home), JobSeen::default());
-        std::fs::write(home.file(STATE), b"not json").unwrap();
-        assert_eq!(seen(&home), JobSeen::default());
-        std::fs::write(home.file(STATE), br#"{"vpn_up":true,"last_check":42}"#).unwrap();
-        assert_eq!(seen(&home).last_check, Some(42));
-        assert_eq!(seen(&home).wake, None);
-    }
-
-    #[test]
-    fn the_indicator_gets_the_next_check_and_the_check_period_from_the_signed_schedule() {
-        let dir = tempfile::tempdir().unwrap();
-        let home = enrolled_home_with_schedule(dir.path(), Some(&vpn_table("127.0.0.1:9")));
-        let schedule = home.signed_manifest().unwrap().body().schedule.clone();
-        let now = now_secs();
-        let seen = |state: &str| {
-            std::fs::write(home.file(STATE), state).unwrap();
-            read_job_seen(&home, RunAs::User, schedule.as_ref(), now)
-        };
-        // On the VPN a check falls due after the default check period, less its margin.
-        let on = seen(&format!(
-            r#"{{"vpn_up":true,"last_check":{0},"last_attempt":{0},"last_success":{0}}}"#,
-            now - 60
-        ));
-        assert_eq!(on.check_every, Some(5 * 60));
-        assert_eq!(
-            on.next_check,
-            crate::background::NextCheck::At(now - 60 + 5 * 60 - CHECK_MARGIN_SECS),
-            "{on:?}"
-        );
-        // Off the VPN a VPN-only schedule checks nowhere: it waits for the company network.
-        let off = seen(r#"{"vpn_up":false}"#);
-        assert_eq!(off.check_every, None);
-        assert_eq!(
-            off.next_check,
-            crate::background::NextCheck::OnCompanyNetwork
-        );
-        // No signed schedule, no answer.
-        assert_eq!(
-            read_job_seen(&home, RunAs::User, None, now).next_check,
-            crate::background::NextCheck::Never
-        );
     }
 
     #[tokio::test]

@@ -1,505 +1,305 @@
 //! What the background job is doing, as one answer that every surface shares: the status screen of
 //! the app and the icon in the menu bar or the notification area.
 //!
-//! The answer comes from files only. The reader starts no process, asks no gateway and no OS about
-//! the job, so a tray can call it every 30 seconds. The job leaves two traces: the modification time
-//! of its empty `job-wake` file (the last wake, written at every wake, before any lock) and its
-//! saved state (the last check). The gateway's last verdict and IT's revoke are in `enrolment.json`,
-//! where every send writes them.
+//! The answer comes from files only, and the model keeps nothing between two calls. The reader
+//! starts no process, asks no gateway and no OS about the job, so a tray can call it every 30
+//! seconds. It rests on three facts: what the client stores about the setup, the modification time
+//! of the job's empty `job-wake` file (written at every wake, before any lock), and the last answer
+//! of the gateway (`claims.jsonl`, which the job and a manual `check` both write, and the device
+//! status in `enrolment.json`).
 //!
-//! `decide` is the pure part. `background` reads the facts and calls it.
+//! `decide` is the pure part. `background` reads the facts and calls it. `with_wake_grace` is the
+//! one thing a long-lived reader adds: it keeps the last colour for `WAKE_GRACE` after the computer
+//! woke from sleep.
 
 use std::path::Path;
+use std::time::Duration;
 
-use crate::device_config::DeviceConfig;
-use crate::{Home, schedule};
+use serde::Serialize;
 
-/// How long a wake may be missing before the job counts as not responding: five wakes of the
-/// job's minute.
-pub const STALE_SECS: i64 = 5 * 60;
+use crate::device_config::{DeviceConfig, RunAs};
+use crate::{Home, locallog, schedule};
 
-/// A job that does check where the device is must have checked within this many check periods of
-/// the signed schedule. The plan sets no limit of its own, so it is three periods: a wake that
-/// does not check once or twice is late, one that does not check three times in a row is not
-/// doing its work.
+/// The job counts as working only when its last wake is younger than this: ten wakes of its minute.
+pub const WAKE_STALE_SECS: i64 = 10 * 60;
+
+/// How many signed claim periods may pass without a successful send before the job counts as not
+/// doing its work. One or two missed sends are late, three in a row are not.
 pub const CHECK_PERIODS: i64 = 3;
 
-/// How far a time may lie in the future of the clock before it counts for nothing: the slack of a
-/// clock that was set back a little, or of a file system that rounds times. A wake that is further
-/// ahead says the clock ran back, and the reader refuses it for good (see `Memory`).
+/// How far a time may lie in the future of the clock and still count as now: the slack of a clock
+/// that was set back a little, or of a file system that rounds times. A time further ahead is
+/// stale. Nothing is remembered about it.
 pub const CLOCK_SKEW_SECS: i64 = 60;
 
-/// Two reads further apart than this mean the computer slept in between: a reader polls every 30
-/// seconds.
-pub const SLEEP_GAP_SECS: i64 = 90;
+/// How long after the computer woke from sleep a tray keeps the colour it showed before (see
+/// `with_wake_grace`). A sleeping computer runs no wakes, so the first minute after it woke would
+/// show amber for a job that is fine.
+pub const WAKE_GRACE: Duration = Duration::from_secs(2 * 60);
+
+/// How many of the newest records of `claims.jsonl` are read to find the last successful send.
+const ANSWERS_READ: usize = 8;
 
 /// What the background job is doing. The icon colour follows it: green `Ok`, grey `TurnedOff` and
 /// `NotSetUp`, amber `NotResponding`, red `Blocked`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum State {
-    /// The job is wanted and woke within `STALE_SECS`, and it checked within `CHECK_PERIODS` periods
-    /// where it checks. A computer that slept meanwhile gets `STALE_SECS` of grace after it woke, but
-    /// only when the job was working when it went to sleep.
+    /// The job is wanted and set up, it woke less than `WAKE_STALE_SECS` ago, and it sent
+    /// successfully within `CHECK_PERIODS` signed claim periods. A job that never sent counts
+    /// from its install, for one period.
     Ok,
-    /// The job is wanted and set up, but it does not do its work: no wake shows, the wake shows
-    /// and no check follows, or the signed manifest it works from is damaged, not the one the owner
-    /// signed, or has no schedule.
+    /// The job is wanted and set up, and it does not do its work: no wake shows, or no send
+    /// followed.
     NotResponding,
     /// The owner chose no automatic checks, and setup is finished.
     TurnedOff,
-    /// The device is not joined yet, the join or the install is unfinished (also one that failed),
-    /// the signed manifest is missing, or the job is wanted and nothing registered it.
+    /// The device is not joined, or the join or the install is unfinished (also one that failed), or
+    /// the signed manifest is missing or unusable, or the job is wanted and nothing registered it.
     NotSetUp,
-    /// The gateway refuses the device: IT revoked it, or the gateway denied the last claim it
-    /// judged (a rule failed past its grace, or the company rules waited for the owner's consent
-    /// past their deadline).
+    /// The gateway refuses the device: its last answer denied the claim, or IT revoked the device.
     Blocked,
-}
-
-/// When the next check falls due.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum NextCheck {
-    /// At this Unix second. A time that is not after now means the next wake.
-    At(i64),
-    /// None until the device is on the company network: the schedule checks only there.
-    OnCompanyNetwork,
-    /// None is due: checks are off, or none falls within three days.
-    #[default]
-    Never,
 }
 
 /// The answer of the model: the state, and what a menu shows in every state. Times are Unix
 /// seconds.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub struct Background {
     pub state: State,
     /// The last wake that shows: the time of the `job-wake` file, if it is the client's.
     pub last_wake: Option<i64>,
-    /// Start of the last wake that checked.
+    /// The last successful send to the gateway, from this device's own log: the job's or a manual
+    /// check's.
     pub last_check: Option<i64>,
-    /// `Never` where the owner turned checks off or the job is not set up.
-    pub next_check: NextCheck,
+    /// When the next send falls due at the latest: a period after the last send (after the install,
+    /// for a job that never sent). A result that changes brings it sooner. None where the job is
+    /// off or not set up.
+    pub next_check: Option<i64>,
+}
+
+/// What the client stores about the setup.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Setup {
+    /// No join, an unfinished or failed install, or a manifest that is missing, is not the one the
+    /// owner signed, or has no schedule. A damaged `device.json` reads as this too.
+    #[default]
+    NotSetUp,
+    /// The owner chose no automatic checks, and setup is finished.
+    TurnedOff,
+    /// Automatic checks are on and the job is registered. `period` is the longest gap in seconds
+    /// that the signed schedule allows between two claims.
+    On { period: i64 },
 }
 
 /// What `decide` needs, read from the client home.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Facts {
-    /// Joined, the join finished, a manifest on disk, and no SYSTEM choice that waits for its
-    /// install.
-    pub set_up: bool,
-    /// The owner wants automatic checks (`device.json`: `auto_send`).
-    pub wanted: bool,
-    /// The owner said no (`device.json`: `owner_chose_off`). Checks that are not wanted without
-    /// it are a setup to finish: a failed install leaves them off.
-    pub owner_off: bool,
-    /// An installation record of the job exists.
-    pub registered: bool,
-    /// The stored manifest is the one the owner signed, it reads, and it has a schedule: the same
-    /// test the job makes at every wake.
-    pub manifest_usable: bool,
-    /// The saved device status is revoked.
-    pub revoked: bool,
-    /// The gateway denied the last claim it judged (`enrolment.json`: `claim_denied`).
-    pub refused: bool,
+    pub setup: Setup,
     /// Modification time of the job's `job-wake` file, when it is the client's.
     pub wake: Option<i64>,
-    /// Start of the job's last wake that checked.
-    pub last_check: Option<i64>,
-    /// Seconds between two checks where the job last found the device; `None` where it does not
-    /// check.
-    pub check_every: Option<i64>,
-    /// When the job was last installed or changed. A job that has not checked yet counts from then.
+    /// When the gateway last answered a claim of this device with success.
+    pub last_send: Option<i64>,
+    /// When the job was installed or last changed. A job that never sent counts from then.
     pub installed_at: Option<i64>,
-    pub next_check: NextCheck,
+    /// The gateway's last answer denied the claim, or IT revoked the device.
+    pub blocked: bool,
 }
 
-/// A stretch in which the reader saw its computer sleep: its reads were `began` and `ended` apart.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Sleep {
-    began: i64,
-    ended: i64,
-}
-
-/// What a long-lived reader remembers between two reads. A reader that reads once passes
-/// `Memory::default()`, and then a stale job reads as not responding.
-///
-/// - A sleeping computer runs no wakes, so after the computer woke, a job that was working when it
-///   went to sleep keeps its state for `STALE_SECS`. One that had stopped before does not.
-/// - A wake time that lay further ahead of the clock than `CLOCK_SKEW_SECS` is refused for good:
-///   when the clock catches up with it, that old wake must not count again. A job that works
-///   writes a new time within a minute.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Memory {
-    last_read: Option<i64>,
-    slept: Option<Sleep>,
-    refused_wake: Option<i64>,
-}
-
-impl Memory {
-    fn observe(&mut self, now: i64, wake: Option<i64>) {
-        if let Some(previous) = self.last_read
-            && now.saturating_sub(previous) > SLEEP_GAP_SECS
-        {
-            self.slept = Some(Sleep {
-                began: previous,
-                ended: now,
-            });
-        }
-        self.last_read = Some(now);
-        if let Some(wake) = wake
-            && wake > now.saturating_add(CLOCK_SKEW_SECS)
-        {
-            self.refused_wake = Some(wake);
-        }
-    }
-
-    /// The sleep that ended within `STALE_SECS` before `now`, if there is one.
-    fn recent_sleep(&self, now: i64) -> Option<Sleep> {
-        self.slept
-            .filter(|sleep| sleep.ended <= now && now.saturating_sub(sleep.ended) <= STALE_SECS)
-    }
-}
-
-/// The state of the background job at `now`: `decide` over the facts of the home `home`. The reader
-/// notes in `memory` what it saw. All times are Unix seconds.
-pub fn background(home: &Path, now: i64, memory: &mut Memory) -> Background {
-    let facts = read_facts(&Home(home.to_path_buf()), now);
-    memory.observe(now, facts.wake);
-    decide(&facts, now, memory)
+/// The state of the background job at `now`: `decide` over the facts of the home `home`. All times
+/// are Unix seconds.
+pub fn background(home: &Path, now: i64) -> Background {
+    decide(&read_facts(&Home(home.to_path_buf())), now)
 }
 
 /// The answer for `facts` at `now`.
 ///
-/// The order is the order of what the owner must do first: set up, then a blocked device, then the
-/// owner's own off, then the job itself.
-pub fn decide(facts: &Facts, now: i64, memory: &Memory) -> Background {
-    let state = state(facts, now, memory);
+/// The order is the order of what the owner must do first: set up, then the owner's own off, then a
+/// blocked device, then the job itself.
+pub fn decide(facts: &Facts, now: i64) -> Background {
+    let (state, next_check) = match facts.setup {
+        Setup::NotSetUp => (State::NotSetUp, None),
+        Setup::TurnedOff => (State::TurnedOff, None),
+        Setup::On { period } => {
+            let state = if facts.blocked {
+                State::Blocked
+            } else if works(facts, period, now) {
+                State::Ok
+            } else {
+                State::NotResponding
+            };
+            let since = facts.last_send.or(facts.installed_at);
+            (state, since.map(|since| since.saturating_add(period)))
+        }
+    };
     Background {
         state,
         last_wake: facts.wake,
-        last_check: facts.last_check,
-        next_check: match state {
-            State::TurnedOff | State::NotSetUp => NextCheck::Never,
-            _ => facts.next_check,
-        },
+        last_check: facts.last_send,
+        next_check,
     }
 }
 
-fn state(facts: &Facts, now: i64, memory: &Memory) -> State {
-    if !facts.set_up {
-        return State::NotSetUp;
-    }
-    if facts.revoked || (facts.wanted && facts.refused) {
-        return State::Blocked;
-    }
-    if !facts.wanted {
-        return if facts.owner_off {
-            State::TurnedOff
-        } else {
-            State::NotSetUp
-        };
-    }
-    if !facts.registered {
-        return State::NotSetUp;
-    }
-    let Some(wake) = facts.wake.filter(|wake| memory.refused_wake != Some(*wake)) else {
-        return State::NotResponding;
+/// The job woke less than `WAKE_STALE_SECS` ago and sent within `CHECK_PERIODS` periods; a job that
+/// never sent is given one period from its install.
+fn works(facts: &Facts, period: i64, now: i64) -> bool {
+    let woke = facts
+        .wake
+        .and_then(|wake| age(now, wake))
+        .is_some_and(|age| age < WAKE_STALE_SECS);
+    let sent = match facts.last_send {
+        Some(sent) => age(now, sent).is_some_and(|age| age <= CHECK_PERIODS.saturating_mul(period)),
+        None => facts
+            .installed_at
+            .and_then(|installed| age(now, installed))
+            .is_some_and(|age| age <= period),
     };
-    if !facts.manifest_usable {
-        return State::NotResponding;
-    }
-    let slept = memory.recent_sleep(now);
-    // A sleep that began after the job had stopped explains nothing: only a wake that was current
-    // at the sleep (or came after it) is excused, and only a check that was in time then.
-    let woke = (-CLOCK_SKEW_SECS..=STALE_SECS).contains(&now.saturating_sub(wake))
-        || slept.is_some_and(|sleep| {
-            wake >= sleep.began.saturating_sub(STALE_SECS)
-                && wake <= now.saturating_add(CLOCK_SKEW_SECS)
-        });
-    let checked =
-        checked_in_time(facts, now) || slept.is_some_and(|s| checked_in_time(facts, s.began));
-    if woke && checked {
-        State::Ok
+    woke && sent
+}
+
+/// How long ago `time` was, or `None` for a time further ahead than `CLOCK_SKEW_SECS`.
+fn age(now: i64, time: i64) -> Option<i64> {
+    let age = now.saturating_sub(time);
+    (age >= -CLOCK_SKEW_SECS).then_some(age.max(0))
+}
+
+/// What a tray shows: `current`, except that for `WAKE_GRACE` after the computer woke (`woke_at`,
+/// Unix seconds, from the system's wake notification) an amber `NotResponding` shows as the
+/// `previous` state it showed before, when that was not amber. A job that really stopped is amber
+/// when the grace ends.
+pub fn with_wake_grace(current: State, previous: State, woke_at: Option<i64>, now: i64) -> State {
+    let in_grace = woke_at
+        .and_then(|woke_at| u64::try_from(now.saturating_sub(woke_at)).ok())
+        .is_some_and(|since| since <= WAKE_GRACE.as_secs());
+    if in_grace && current == State::NotResponding && previous != State::NotResponding {
+        previous
     } else {
-        State::NotResponding
+        current
     }
 }
 
-/// The job checked within `CHECK_PERIODS` periods before `at`, or does not check where it is.
-fn checked_in_time(facts: &Facts, at: i64) -> bool {
-    let Some(every) = facts.check_every else {
-        return true;
-    };
-    let Some(since) = facts.last_check.or(facts.installed_at) else {
-        return false;
-    };
-    let age = at.saturating_sub(since);
-    (-CLOCK_SKEW_SECS..=every.saturating_mul(CHECK_PERIODS)).contains(&age)
+/// The longest gap between two claims that the signed schedule allows, in seconds: the longest
+/// interval of its parts, because the reader does not probe where the device is.
+fn period_secs(schedule: &open_pact_core::Schedule) -> i64 {
+    [schedule.vpn_interval(), schedule.always_interval()]
+        .into_iter()
+        .flatten()
+        .max()
+        .map_or(0, |interval| interval.as_secs())
+}
+
+/// What the stored answers of the gateway say.
+#[derive(Default)]
+struct Answers {
+    last_send: Option<i64>,
+    denied: bool,
+}
+
+/// The last successful send and whether the last answer denied the claim, from the end of the log
+/// that the job and a manual `check` both append to. Only its end is read, so the cost does not grow
+/// with the log. A log that does not read says nothing.
+fn read_answers(home: &Home) -> Answers {
+    let records = locallog::read_tail(&home.file("claims.jsonl"), ANSWERS_READ).unwrap_or_default();
+    Answers {
+        last_send: records
+            .iter()
+            .rev()
+            .find(|record| {
+                record
+                    .status
+                    .is_some_and(|status| (200..300).contains(&status))
+            })
+            .and_then(|record| open_pact_core::timestamp::parse_rfc3339(&record.time))
+            .map(|time| time.unix_timestamp()),
+        denied: records.last().is_some_and(crate::is_denial),
+    }
 }
 
 /// Reads the facts. A file that cannot be read counts as missing: the indicator never fails, and
 /// a damaged `device.json` reads as not set up, which is where the owner fixes it.
-fn read_facts(home: &Home, now: i64) -> Facts {
-    let Ok(config) = DeviceConfig::load(home) else {
-        return Facts::default();
-    };
-    let Ok(enrolment) = home.enrolment() else {
-        return Facts::default();
-    };
-    let schedule = home
-        .signed_manifest()
-        .ok()
+fn read_facts(home: &Home) -> Facts {
+    let config = DeviceConfig::load(home);
+    let enrolment = home.enrolment().ok();
+    let schedule = enrolment
+        .as_ref()
+        .and_then(|enrolment| home.manifest_signed_in(enrolment).ok())
         .and_then(|manifest| manifest.body().schedule.clone());
-    let seen = schedule::read_job_seen(home, config.run_as, schedule.as_ref(), now);
+    let setup = match (&config, &schedule) {
+        (Ok(config), Some(schedule))
+            if !config.join_is_unfinished() && !config.system_job_pending =>
+        {
+            if config.auto_send {
+                if home.file(schedule::APPLIED).exists() {
+                    Setup::On {
+                        period: period_secs(schedule),
+                    }
+                } else {
+                    Setup::NotSetUp
+                }
+            } else if config.owner_chose_off {
+                Setup::TurnedOff
+            } else {
+                Setup::NotSetUp
+            }
+        }
+        _ => Setup::NotSetUp,
+    };
+    let answers = read_answers(home);
+    let revoked = enrolment.as_ref().is_some_and(|enrolment| {
+        enrolment.last_status == Some(open_pact_core::DeviceStatus::Revoked)
+    });
     Facts {
-        set_up: home.file("manifest.toml").exists()
-            && !config.join_is_unfinished()
-            && !config.system_job_pending,
-        wanted: config.auto_send,
-        owner_off: config.owner_chose_off,
-        registered: home.file(schedule::APPLIED).exists(),
-        manifest_usable: schedule.is_some(),
-        revoked: enrolment.last_status == Some(open_pact_core::DeviceStatus::Revoked),
-        refused: enrolment.claim_denied,
-        wake: seen.wake,
-        last_check: seen.last_check,
-        check_every: seen.check_every,
-        installed_at: seen.installed_at,
-        next_check: seen.next_check,
+        setup,
+        wake: schedule::read_wake(
+            home,
+            config.as_ref().map_or(RunAs::User, |config| config.run_as),
+        ),
+        last_send: answers.last_send,
+        installed_at: schedule::installed_at(home),
+        blocked: revoked || answers.denied,
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::time::{Duration, UNIX_EPOCH};
+    use std::io::Write;
+    use std::time::{Duration as StdDuration, UNIX_EPOCH};
 
     use super::*;
 
     const NOW: i64 = 1_800_000_000;
-    const FRESH: Memory = Memory {
-        last_read: None,
-        slept: None,
-        refused_wake: None,
-    };
-    /// A check every five minutes: three periods are fifteen.
-    const EVERY: i64 = 300;
+    /// A claim every hour: three periods are three hours.
+    const PERIOD: i64 = 3600;
 
     fn running() -> Facts {
         Facts {
-            set_up: true,
-            wanted: true,
-            registered: true,
-            manifest_usable: true,
+            setup: Setup::On { period: PERIOD },
             wake: Some(NOW - 60),
-            last_check: Some(NOW - 600),
-            check_every: Some(EVERY),
+            last_send: Some(NOW - 600),
             installed_at: Some(NOW - 86_400),
-            next_check: NextCheck::At(NOW + 120),
-            ..Facts::default()
+            blocked: false,
         }
     }
 
     fn state_of(facts: &Facts) -> State {
-        decide(facts, NOW, &FRESH).state
-    }
-
-    fn slept(began: i64, ended: i64) -> Memory {
-        Memory {
-            slept: Some(Sleep { began, ended }),
-            ..FRESH
-        }
+        decide(facts, NOW).state
     }
 
     #[test]
-    fn a_job_that_woke_within_five_minutes_works() {
+    fn a_job_that_woke_and_sent_in_time_is_ok_and_gives_the_menu_its_times() {
         assert_eq!(
-            decide(&running(), NOW, &FRESH),
+            decide(&running(), NOW),
             Background {
                 state: State::Ok,
                 last_wake: Some(NOW - 60),
                 last_check: Some(NOW - 600),
-                next_check: NextCheck::At(NOW + 120),
+                next_check: Some(NOW - 600 + PERIOD),
             }
         );
-        let wake = |age: i64| Facts {
-            wake: Some(NOW - age),
-            ..running()
-        };
-        assert_eq!(state_of(&wake(0)), State::Ok);
-        assert_eq!(state_of(&wake(STALE_SECS)), State::Ok);
-        assert_eq!(state_of(&wake(STALE_SECS + 1)), State::NotResponding);
     }
 
     #[test]
-    fn a_wanted_job_without_a_wake_is_not_responding_and_a_sleep_does_not_excuse_it() {
-        let facts = Facts {
-            wake: None,
-            ..running()
-        };
-        assert_eq!(state_of(&facts), State::NotResponding);
-        assert_eq!(
-            decide(&facts, NOW, &slept(NOW - 600, NOW - 30)).state,
-            State::NotResponding
-        );
-    }
-
-    #[test]
-    fn a_job_that_wakes_but_cannot_check_does_not_show_green() {
-        let checked = |age: i64| Facts {
-            last_check: Some(NOW - age),
-            ..running()
-        };
-        assert_eq!(state_of(&checked(CHECK_PERIODS * EVERY)), State::Ok);
-        assert_eq!(
-            state_of(&checked(CHECK_PERIODS * EVERY + 1)),
-            State::NotResponding
-        );
-        // It never checked: it counts from its install.
-        let new = |installed: i64| Facts {
-            last_check: None,
-            installed_at: Some(NOW - installed),
-            ..running()
-        };
-        assert_eq!(state_of(&new(60)), State::Ok);
-        assert_eq!(
-            state_of(&new(CHECK_PERIODS * EVERY + 1)),
-            State::NotResponding
-        );
-        let unknown = Facts {
-            last_check: None,
-            installed_at: None,
-            ..running()
-        };
-        assert_eq!(state_of(&unknown), State::NotResponding);
-        // Where the job does not check (off the VPN of a VPN-only schedule), no check is owed.
-        let elsewhere = Facts {
-            check_every: None,
-            last_check: Some(NOW - 7 * 86_400),
-            ..running()
-        };
-        assert_eq!(state_of(&elsewhere), State::Ok);
-        // A check time ahead of the clock by more than the slack is no check.
-        let ahead = Facts {
-            last_check: Some(NOW + CLOCK_SKEW_SECS + 1),
-            ..running()
-        };
-        assert_eq!(state_of(&ahead), State::NotResponding);
-    }
-
-    #[test]
-    fn a_manifest_the_job_cannot_use_is_not_responding() {
-        let facts = Facts {
-            manifest_usable: false,
-            ..running()
-        };
-        assert_eq!(state_of(&facts), State::NotResponding);
-    }
-
-    #[test]
-    fn the_owners_off_reads_as_turned_off_whatever_the_job_left() {
-        let off = Facts {
-            wanted: false,
-            owner_off: true,
-            ..running()
-        };
-        assert_eq!(state_of(&off), State::TurnedOff);
-        let leftover = Facts {
-            registered: false,
-            wake: None,
-            ..off
-        };
-        assert_eq!(state_of(&leftover), State::TurnedOff);
-        // A denial that was saved before the owner turned it off is old news.
-        let refused = Facts {
-            refused: true,
-            ..off
-        };
-        assert_eq!(state_of(&refused), State::TurnedOff);
-    }
-
-    #[test]
-    fn checks_that_are_off_without_the_owners_no_are_a_setup_to_finish() {
-        // A failed install leaves sending off and the signed manifest stored.
-        let failed = Facts {
-            wanted: false,
-            owner_off: false,
-            registered: false,
-            wake: None,
-            ..running()
-        };
-        assert_eq!(state_of(&failed), State::NotSetUp);
-        // Even a job that still wakes and is not wanted: the owner never said no.
-        let waking = Facts {
-            registered: true,
-            wake: Some(NOW - 10),
-            ..failed
-        };
-        assert_eq!(state_of(&waking), State::NotSetUp);
-    }
-
-    #[test]
-    fn a_device_that_is_not_set_up_reads_as_not_set_up() {
-        for facts in [
-            Facts::default(),
-            Facts {
-                set_up: false,
-                ..running()
-            },
-            // Wanted, and nothing registered the job.
-            Facts {
-                registered: false,
-                wake: None,
-                ..running()
-            },
-            // The owner is off, and the join is unfinished.
-            Facts {
-                set_up: false,
-                wanted: false,
-                owner_off: true,
-                ..running()
-            },
-        ] {
-            assert_eq!(state_of(&facts), State::NotSetUp, "{facts:?}");
-        }
-        // Not set up outranks even a revoked mark: no join, nothing to block.
-        let facts = Facts {
-            set_up: false,
-            revoked: true,
-            ..running()
-        };
-        assert_eq!(state_of(&facts), State::NotSetUp);
-    }
-
-    #[test]
-    fn a_refused_device_is_blocked_even_when_the_job_is_late() {
-        let refused = Facts {
-            refused: true,
-            ..running()
-        };
-        assert_eq!(state_of(&refused), State::Blocked);
-        let late = Facts {
-            wake: Some(NOW - 3600),
-            ..refused
-        };
-        assert_eq!(state_of(&late), State::Blocked);
-        let revoked = Facts {
-            revoked: true,
-            ..running()
-        };
-        assert_eq!(state_of(&revoked), State::Blocked);
-        // IT's revoke holds also when the owner turned the checks off.
-        let off = Facts {
-            wanted: false,
-            owner_off: true,
-            revoked: true,
-            ..running()
-        };
-        assert_eq!(state_of(&off), State::Blocked);
-    }
-
-    #[test]
-    fn the_menu_gets_the_last_and_the_next_check_in_every_state() {
-        let all = [
+    fn every_state_has_its_case() {
+        let cases = [
             (running(), State::Ok),
             (
                 Facts {
@@ -510,207 +310,201 @@ mod tests {
             ),
             (
                 Facts {
-                    refused: true,
-                    ..running()
-                },
-                State::Blocked,
-            ),
-            (
-                Facts {
-                    wanted: false,
-                    owner_off: true,
+                    setup: Setup::TurnedOff,
                     ..running()
                 },
                 State::TurnedOff,
             ),
+            (Facts::default(), State::NotSetUp),
             (
                 Facts {
-                    set_up: false,
+                    blocked: true,
                     ..running()
                 },
-                State::NotSetUp,
+                State::Blocked,
             ),
         ];
-        for (facts, state) in all {
-            let answer = decide(&facts, NOW, &FRESH);
-            assert_eq!(answer.state, state);
-            // The last check is the job's own, whatever the state says of the job.
-            assert_eq!(answer.last_check, Some(NOW - 600), "{state:?}");
-            let off = matches!(state, State::TurnedOff | State::NotSetUp);
-            assert_eq!(
-                answer.next_check,
-                if off {
-                    NextCheck::Never
-                } else {
-                    NextCheck::At(NOW + 120)
-                },
-                "{state:?}"
-            );
+        for (facts, state) in cases {
+            assert_eq!(state_of(&facts), state, "{facts:?}");
         }
-        let elsewhere = Facts {
-            next_check: NextCheck::OnCompanyNetwork,
-            ..running()
-        };
-        assert_eq!(
-            decide(&elsewhere, NOW, &FRESH).next_check,
-            NextCheck::OnCompanyNetwork
-        );
     }
 
     #[test]
-    fn a_sleep_excuses_a_job_that_was_working_when_it_began() {
-        // The job woke a minute before the computer slept; it wakes again a minute after the
-        // resume, which has not happened yet.
-        let wake = NOW - 3 * 3600;
-        let facts = Facts {
-            wake: Some(wake),
-            last_check: Some(wake - 60),
+    fn the_order_is_not_set_up_then_turned_off_then_blocked_then_not_responding() {
+        let stopped = Facts {
+            wake: None,
+            blocked: true,
             ..running()
         };
-        let began = wake + 60;
-        assert_eq!(state_of(&facts), State::NotResponding, "no sleep seen");
         assert_eq!(
-            decide(&facts, NOW, &slept(began, NOW - 60)).state,
-            State::Ok
+            state_of(&stopped),
+            State::Blocked,
+            "blocked outranks a silent job"
         );
+        let off = Facts {
+            setup: Setup::TurnedOff,
+            ..stopped
+        };
         assert_eq!(
-            decide(&facts, NOW, &slept(began, NOW - STALE_SECS)).state,
-            State::Ok
+            state_of(&off),
+            State::TurnedOff,
+            "the owner's off outranks a block"
         );
-        // The grace is over, and the job still did not wake.
-        assert_eq!(
-            decide(&facts, NOW, &slept(began, NOW - STALE_SECS - 1)).state,
-            State::NotResponding
-        );
-        // A resume in the future of the clock is no resume.
-        assert_eq!(
-            decide(&facts, NOW, &slept(began, NOW + 10)).state,
-            State::NotResponding
-        );
+        let unset = Facts {
+            setup: Setup::NotSetUp,
+            ..off
+        };
+        assert_eq!(state_of(&unset), State::NotSetUp);
     }
 
     #[test]
-    fn a_sleep_does_not_excuse_a_job_that_had_stopped_before_it() {
-        // Last wake at 08:00, asleep from 09:00, awake again at 12:00; read at 12:01.
-        let facts = Facts {
-            wake: Some(NOW - 4 * 3600),
-            last_check: Some(NOW - 4 * 3600),
-            ..running()
-        };
-        let memory = slept(NOW - 3 * 3600, NOW - 60);
-        assert_eq!(decide(&facts, NOW, &memory).state, State::NotResponding);
-        // Just inside the five minutes before the sleep it was still working.
-        let late = Facts {
-            wake: Some(NOW - 3 * 3600 - STALE_SECS),
-            last_check: Some(NOW - 3 * 3600 - 60),
-            ..facts
-        };
-        assert_eq!(decide(&late, NOW, &memory).state, State::Ok);
-        let later = Facts {
-            wake: Some(NOW - 3 * 3600 - STALE_SECS - 1),
-            ..late
-        };
-        assert_eq!(decide(&later, NOW, &memory).state, State::NotResponding);
-    }
-
-    #[test]
-    fn a_sleep_does_not_excuse_a_job_that_woke_but_no_longer_checked() {
-        let wake = NOW - 3 * 3600;
-        let facts = Facts {
-            wake: Some(wake),
-            // The last check came an hour before the sleep.
-            last_check: Some(wake - 3600),
-            ..running()
-        };
-        assert_eq!(
-            decide(&facts, NOW, &slept(wake + 60, NOW - 60)).state,
-            State::NotResponding
-        );
-    }
-
-    #[test]
-    fn a_wake_after_the_resume_counts_and_the_job_that_stopped_after_it_does_not() {
-        let memory = slept(NOW - 3 * 3600, NOW - 200);
-        let woke = Facts {
-            wake: Some(NOW - 100),
-            ..running()
-        };
-        assert_eq!(decide(&woke, NOW, &memory).state, State::Ok);
-        // Woke at the resume, then silent for longer than the grace: it is the job.
-        let silent = Facts {
-            wake: Some(NOW - 200),
-            ..running()
-        };
-        let later = NOW + 4 * 60;
-        assert_eq!(decide(&silent, later, &memory).state, State::NotResponding);
-    }
-
-    #[test]
-    fn a_clock_that_ran_back_is_tolerated_a_little_and_an_old_wake_never_turns_green() {
-        let ahead = |secs: i64| Facts {
-            wake: Some(NOW + secs),
-            ..running()
-        };
-        assert_eq!(state_of(&ahead(30)), State::Ok);
-        assert_eq!(state_of(&ahead(CLOCK_SKEW_SECS)), State::Ok);
-        // The clock ran back an hour: the wake is an hour ahead.
-        let wake = NOW + 3600;
-        let facts = ahead(3600);
-        let mut memory = Memory::default();
-        memory.observe(NOW, facts.wake);
-        assert_eq!(decide(&facts, NOW, &memory).state, State::NotResponding);
-        // The clock catches up: the same old wake is still refused, whatever its age now.
-        for later in [wake - 30, wake, wake + 120, wake + STALE_SECS] {
-            memory.observe(later, facts.wake);
-            assert_eq!(
-                decide(&facts, later, &memory).state,
-                State::NotResponding,
-                "{}",
-                later - wake
-            );
+    fn the_menu_has_no_next_check_where_the_job_is_off_or_not_set_up() {
+        for setup in [Setup::TurnedOff, Setup::NotSetUp] {
+            let answer = decide(&Facts { setup, ..running() }, NOW);
+            assert_eq!(answer.next_check, None, "{setup:?}");
+            assert_eq!(answer.last_check, Some(NOW - 600));
+            assert_eq!(answer.last_wake, Some(NOW - 60));
         }
-        // A job that works writes a new time.
-        let written = Facts {
-            wake: Some(wake + 120),
-            last_check: Some(wake + 90),
+    }
+
+    #[test]
+    fn the_wake_is_fresh_until_ten_minutes() {
+        let wake = |age: i64| Facts {
+            wake: Some(NOW - age),
             ..running()
         };
-        assert_eq!(decide(&written, wake + 130, &memory).state, State::Ok);
-        // The extremes do not overflow.
-        for (wake, now) in [(i64::MIN, i64::MAX), (i64::MAX, i64::MIN), (0, i64::MAX)] {
+        assert_eq!(state_of(&wake(0)), State::Ok);
+        assert_eq!(state_of(&wake(WAKE_STALE_SECS - 1)), State::Ok);
+        assert_eq!(state_of(&wake(WAKE_STALE_SECS)), State::NotResponding);
+        assert_eq!(state_of(&wake(7 * 86_400)), State::NotResponding);
+    }
+
+    #[test]
+    fn the_send_is_fresh_for_three_signed_periods() {
+        let sent = |age: i64| Facts {
+            last_send: Some(NOW - age),
+            ..running()
+        };
+        assert_eq!(state_of(&sent(CHECK_PERIODS * PERIOD)), State::Ok);
+        assert_eq!(
+            state_of(&sent(CHECK_PERIODS * PERIOD + 1)),
+            State::NotResponding
+        );
+        // The period is the signed one.
+        let short = |age: i64| Facts {
+            setup: Setup::On { period: 300 },
+            last_send: Some(NOW - age),
+            ..running()
+        };
+        assert_eq!(state_of(&short(900)), State::Ok);
+        assert_eq!(state_of(&short(901)), State::NotResponding);
+    }
+
+    #[test]
+    fn a_time_in_the_future_counts_as_now_for_a_minute_and_as_stale_beyond() {
+        let wake = |ahead: i64| Facts {
+            wake: Some(NOW + ahead),
+            ..running()
+        };
+        assert_eq!(state_of(&wake(CLOCK_SKEW_SECS)), State::Ok);
+        assert_eq!(state_of(&wake(CLOCK_SKEW_SECS + 1)), State::NotResponding);
+        assert_eq!(state_of(&wake(3600)), State::NotResponding);
+        let sent = |ahead: i64| Facts {
+            last_send: Some(NOW + ahead),
+            ..running()
+        };
+        assert_eq!(state_of(&sent(CLOCK_SKEW_SECS)), State::Ok);
+        assert_eq!(state_of(&sent(CLOCK_SKEW_SECS + 1)), State::NotResponding);
+        // The model keeps nothing: the same facts give the same answer, and a wake that the
+        // clock caught up with is judged by its age alone.
+        assert_eq!(state_of(&wake(3600)), State::NotResponding);
+        assert_eq!(decide(&wake(3600), NOW + 3600).state, State::Ok);
+    }
+
+    #[test]
+    fn a_job_that_never_sent_is_given_one_period_from_its_install() {
+        let new = |installed: i64| Facts {
+            last_send: None,
+            installed_at: Some(NOW - installed),
+            ..running()
+        };
+        assert_eq!(state_of(&new(60)), State::Ok);
+        assert_eq!(state_of(&new(PERIOD)), State::Ok);
+        assert_eq!(state_of(&new(PERIOD + 1)), State::NotResponding);
+        // Not three periods: the install counts for the first one only.
+        assert_eq!(state_of(&new(2 * PERIOD)), State::NotResponding);
+        let unknown = Facts {
+            last_send: None,
+            installed_at: None,
+            ..running()
+        };
+        assert_eq!(state_of(&unknown), State::NotResponding);
+        assert_eq!(decide(&new(60), NOW).next_check, Some(NOW - 60 + PERIOD));
+    }
+
+    #[test]
+    fn the_extremes_do_not_overflow() {
+        for (time, now) in [(i64::MIN, i64::MAX), (i64::MAX, i64::MIN), (0, i64::MAX)] {
             let facts = Facts {
-                wake: Some(wake),
-                last_check: Some(wake),
-                installed_at: Some(wake),
-                ..running()
+                setup: Setup::On { period: i64::MAX },
+                wake: Some(time),
+                last_send: Some(time),
+                installed_at: Some(time),
+                blocked: false,
             };
-            assert_eq!(decide(&facts, now, &FRESH).state, State::NotResponding);
+            decide(&facts, now);
         }
     }
 
     #[test]
-    fn the_reader_notes_a_sleep_by_the_gap_between_its_reads() {
-        let mut memory = Memory::default();
-        memory.observe(NOW, None);
-        memory.observe(NOW + 30, None);
-        memory.observe(NOW + 30 + SLEEP_GAP_SECS, None);
-        assert_eq!(memory.slept, None, "a late timer is no sleep");
-        memory.observe(NOW + 30 + SLEEP_GAP_SECS + SLEEP_GAP_SECS + 1, None);
+    fn the_wake_grace_keeps_the_color_from_before_the_sleep_for_two_minutes() {
+        let woke = NOW - 100;
+        let shown =
+            |current, previous, woke_at, now| with_wake_grace(current, previous, woke_at, now);
+        // Inside the grace an amber answer shows what was shown before.
         assert_eq!(
-            memory.slept,
-            Some(Sleep {
-                began: NOW + 30 + SLEEP_GAP_SECS,
-                ended: NOW + 30 + 2 * SLEEP_GAP_SECS + 1,
-            })
+            shown(State::NotResponding, State::Ok, Some(woke), NOW),
+            State::Ok
         );
-        // A clock that ran back is no sleep.
-        let mut memory = Memory::default();
-        memory.observe(NOW, None);
-        memory.observe(NOW - 3600, None);
-        assert_eq!(memory.slept, None);
+        assert_eq!(
+            shown(State::NotResponding, State::Ok, Some(NOW), NOW),
+            State::Ok
+        );
+        assert_eq!(
+            shown(State::NotResponding, State::Ok, Some(NOW - 120), NOW),
+            State::Ok,
+            "the grace lasts two minutes"
+        );
+        assert_eq!(
+            shown(State::NotResponding, State::Ok, Some(NOW - 121), NOW),
+            State::NotResponding
+        );
+        assert_eq!(WAKE_GRACE.as_secs(), 120);
+        // The previous colour must not be amber, and only amber is held back.
+        assert_eq!(
+            shown(State::NotResponding, State::NotResponding, Some(woke), NOW),
+            State::NotResponding
+        );
+        assert_eq!(
+            shown(State::NotResponding, State::TurnedOff, Some(woke), NOW),
+            State::TurnedOff
+        );
+        for current in [State::Ok, State::Blocked, State::TurnedOff, State::NotSetUp] {
+            assert_eq!(shown(current, State::Ok, Some(woke), NOW), current);
+        }
+        // No wake seen, or a wake time ahead of the clock: no grace.
+        assert_eq!(
+            shown(State::NotResponding, State::Ok, None, NOW),
+            State::NotResponding
+        );
+        assert_eq!(
+            shown(State::NotResponding, State::Ok, Some(NOW + 1), NOW),
+            State::NotResponding
+        );
     }
 
-    /// A home that joined and agreed to automatic checks, with the job registered.
+    /// A home that joined and agreed to automatic checks, with the job registered. Its schedule
+    /// asks for a claim every 55 minutes unless `schedule` says otherwise.
     fn working_home(dir: &Path, schedule: Option<&str>) -> Home {
         let home = Home(dir.to_path_buf());
         let key = crate::DeviceKey::load_or_create(dir, true).unwrap();
@@ -734,13 +528,14 @@ mod tests {
         .join("\n");
         let parsed = open_pact_core::Manifest::parse(manifest.as_bytes()).unwrap();
         home.write("manifest.toml", manifest.as_bytes()).unwrap();
-        write_enrolment(&home, &key, parsed.hash().clone(), None, false);
+        write_enrolment(&home, &key, parsed.hash().clone(), None);
         std::fs::write(
             home.file("device.json"),
             br#"{"auto_send":true,"setup_answered":true}"#,
         )
         .unwrap();
         std::fs::write(home.file(schedule::APPLIED), b"{}").unwrap();
+        set_time(&home.file(schedule::APPLIED), NOW - 60);
         home
     }
 
@@ -749,7 +544,6 @@ mod tests {
         key: &crate::DeviceKey,
         manifest: open_pact_core::ManifestHash,
         last_status: Option<open_pact_core::DeviceStatus>,
-        claim_denied: bool,
     ) {
         home.write(
             "enrolment.json",
@@ -760,30 +554,50 @@ mod tests {
                 salt: "fictional-review-fixture".into(),
                 log_entries: None,
                 last_status,
-                claim_denied,
             })
             .unwrap(),
         )
         .unwrap();
     }
 
-    fn signed(home: &Home) -> open_pact_core::ManifestHash {
-        home.signed_manifest().unwrap().hash().clone()
-    }
-
-    fn wake_at(home: &Home, secs: i64) {
-        let file = std::fs::OpenOptions::new()
+    fn set_time(path: &Path, secs: i64) {
+        std::fs::OpenOptions::new()
             .write(true)
             .create(true)
             .truncate(false)
-            .open(home.file(schedule::JOB_WAKE))
-            .unwrap();
-        file.set_modified(UNIX_EPOCH + Duration::from_secs(secs.unsigned_abs()))
+            .open(path)
+            .unwrap()
+            .set_modified(UNIX_EPOCH + StdDuration::from_secs(secs.unsigned_abs()))
             .unwrap();
     }
 
+    fn wake_at(home: &Home, secs: i64) {
+        set_time(&home.file(schedule::JOB_WAKE), secs);
+    }
+
+    /// The gateway answered a claim with `status` and `response` at `secs`.
+    fn answer(home: &Home, secs: i64, status: u16, response: &str) {
+        let mut record =
+            locallog::make_record(b"{}", response.as_bytes(), Some(status), None, None);
+        record.time = open_pact_core::timestamp::rfc3339_secs(
+            time::OffsetDateTime::from_unix_timestamp(secs).unwrap(),
+        );
+        let mut line = serde_json::to_vec(&record).unwrap();
+        line.push(b'\n');
+        std::fs::OpenOptions::new()
+            .append(true)
+            .create(true)
+            .open(home.file("claims.jsonl"))
+            .unwrap()
+            .write_all(&line)
+            .unwrap();
+    }
+
+    const DENIED: &str = r#"{"status":"denied","reasons":["firewall must be on"]}"#;
+    const REFUSED: &str = r#"{"status":"denied","reasons":["expired nonce"]}"#;
+
     fn read(dir: &Path) -> Background {
-        background(dir, NOW, &mut Memory::default())
+        background(dir, NOW)
     }
 
     fn state_in(dir: &Path) -> State {
@@ -807,69 +621,86 @@ mod tests {
             "no wake file yet"
         );
         wake_at(&home, NOW - 90);
-        // On the VPN, and no check since the install, which is long before the test clock.
-        std::fs::write(home.file("report-state.json"), br#"{"vpn_up":true}"#).unwrap();
+        // Never sent, installed a minute ago: the first period.
+        let answer_now = read(dir.path());
+        assert_eq!(answer_now.state, State::Ok);
+        assert_eq!(answer_now.last_wake, Some(NOW - 90));
+        assert_eq!(answer_now.last_check, None);
+        assert_eq!(answer_now.next_check, Some(NOW - 60 + 55 * 60));
+        // The first period is over and nothing was sent.
+        set_time(&home.file(schedule::APPLIED), NOW - 55 * 60 - 1);
         assert_eq!(state_in(dir.path()), State::NotResponding);
-        std::fs::write(
-            home.file("report-state.json"),
-            br#"{"vpn_up":true,"last_check":1799999400}"#,
-        )
-        .unwrap();
-        let answer = read(dir.path());
-        assert_eq!(answer.state, State::Ok);
-        assert_eq!(answer.last_wake, Some(NOW - 90));
-        assert_eq!(answer.last_check, Some(1_799_999_400));
-        assert!(
-            matches!(answer.next_check, NextCheck::At(at) if at > 1_799_999_400),
-            "{answer:?}"
-        );
+        // A send in time.
+        answer(&home, NOW - 600, 200, "{}");
+        let sent = read(dir.path());
+        assert_eq!(sent.state, State::Ok);
+        assert_eq!(sent.last_check, Some(NOW - 600));
+        assert_eq!(sent.next_check, Some(NOW - 600 + 55 * 60));
         wake_at(&home, NOW - 20 * 60);
         assert_eq!(state_in(dir.path()), State::NotResponding);
     }
 
     #[test]
-    fn off_the_vpn_the_job_owes_no_check_and_the_menu_says_where_the_next_one_waits() {
+    fn the_last_successful_send_is_found_behind_answers_that_were_not_one() {
         let dir = tempfile::tempdir().unwrap();
         let home = working_home(dir.path(), None);
         wake_at(&home, NOW - 30);
-        std::fs::write(
-            home.file("report-state.json"),
-            br#"{"vpn_up":false,"last_check":1790000000}"#,
-        )
-        .unwrap();
-        let answer = read(dir.path());
-        assert_eq!(answer.state, State::Ok);
-        assert_eq!(answer.next_check, NextCheck::OnCompanyNetwork);
-        assert_eq!(answer.last_check, Some(1_790_000_000));
+        answer(&home, NOW - 7200, 200, "{}");
+        answer(&home, NOW - 600, 200, "{}");
+        answer(&home, NOW - 300, 502, "upstream unavailable");
+        let seen = read(dir.path());
+        assert_eq!(seen.last_check, Some(NOW - 600));
+        assert_eq!(seen.state, State::Ok);
     }
 
     #[test]
-    fn the_reader_reads_the_verdict_of_the_gateway_and_the_revoke_of_it() {
+    fn a_denial_that_the_gateway_answered_blocks_and_the_next_acceptance_clears_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = working_home(dir.path(), None);
+        wake_at(&home, NOW - 30);
+        answer(&home, NOW - 900, 200, "{}");
+        assert_eq!(state_in(dir.path()), State::Ok);
+        // The last answer, the job's or a manual check's, denied the claim.
+        answer(&home, NOW - 600, 403, DENIED);
+        assert_eq!(state_in(dir.path()), State::Blocked);
+        // An answer that is no verdict (a refused nonce, a lost answer) is no denial.
+        answer(&home, NOW - 300, 403, REFUSED);
+        assert_ne!(state_in(dir.path()), State::Blocked);
+        answer(&home, NOW - 200, 403, DENIED);
+        assert_eq!(state_in(dir.path()), State::Blocked);
+        answer(&home, NOW - 100, 200, "{}");
+        assert_eq!(state_in(dir.path()), State::Ok);
+    }
+
+    #[test]
+    fn a_revoked_device_is_blocked_and_the_owner_s_off_and_an_unfinished_setup_come_first() {
         let dir = tempfile::tempdir().unwrap();
         let home = working_home(dir.path(), None);
         let key = crate::DeviceKey::load_or_create(dir.path(), true).unwrap();
-        let hash = signed(&home);
+        let hash = home.signed_manifest().unwrap().hash().clone();
         wake_at(&home, NOW - 30);
-        write_enrolment(&home, &key, hash.clone(), None, true);
+        answer(&home, NOW - 600, 200, "{}");
+        let revoked = Some(open_pact_core::DeviceStatus::Revoked);
+        write_enrolment(&home, &key, hash.clone(), revoked);
         assert_eq!(state_in(dir.path()), State::Blocked);
-        // The next accepted claim clears it.
-        write_enrolment(&home, &key, hash.clone(), None, false);
-        assert_ne!(state_in(dir.path()), State::Blocked);
-        // The job is off: its old refusal does not show.
-        write_enrolment(&home, &key, hash.clone(), None, true);
+        let approved = Some(open_pact_core::DeviceStatus::Approved);
+        write_enrolment(&home, &key, hash.clone(), approved);
+        assert_eq!(state_in(dir.path()), State::Ok);
+        // The owner turned checks off: that shows, not an old denial or a revoke.
+        write_enrolment(&home, &key, hash, revoked);
+        answer(&home, NOW - 300, 403, DENIED);
         std::fs::write(
             home.file("device.json"),
             br#"{"auto_send":false,"owner_chose_off":true,"setup_answered":true}"#,
         )
         .unwrap();
         assert_eq!(state_in(dir.path()), State::TurnedOff);
-        // IT revoked the device: that shows also with the job off.
-        let revoked = Some(open_pact_core::DeviceStatus::Revoked);
-        write_enrolment(&home, &key, hash.clone(), revoked, false);
-        assert_eq!(state_in(dir.path()), State::Blocked);
-        let approved = Some(open_pact_core::DeviceStatus::Approved);
-        write_enrolment(&home, &key, hash, approved, false);
-        assert_eq!(state_in(dir.path()), State::TurnedOff);
+        std::fs::write(
+            home.file("device.json"),
+            r#"{"auto_send":true,"join_unfinished":true}"#,
+        )
+        .unwrap();
+        assert_eq!(state_in(dir.path()), State::NotSetUp);
     }
 
     #[test]
@@ -904,52 +735,37 @@ mod tests {
     }
 
     #[test]
-    fn a_manifest_that_is_damaged_or_not_the_signed_one_never_shows_green() {
+    fn a_manifest_that_is_damaged_or_not_the_signed_one_or_has_no_schedule_is_not_set_up() {
         let dir = tempfile::tempdir().unwrap();
         let home = working_home(dir.path(), None);
         wake_at(&home, NOW - 30);
-        std::fs::write(
-            home.file("report-state.json"),
-            br#"{"vpn_up":true,"last_check":1799999400}"#,
-        )
-        .unwrap();
         assert_eq!(state_in(dir.path()), State::Ok);
         let good = std::fs::read(home.file("manifest.toml")).unwrap();
         // A damaged copy.
         std::fs::write(home.file("manifest.toml"), b"not a manifest").unwrap();
-        assert_eq!(state_in(dir.path()), State::NotResponding);
+        assert_eq!(state_in(dir.path()), State::NotSetUp);
         // A manifest that is not the one enrolment.json signed (an accept stopped part way).
         let other = String::from_utf8(good.clone())
             .unwrap()
             .replace("unknown_grace = \"7d\"", "unknown_grace = \"6d\"");
         std::fs::write(home.file("manifest.toml"), other).unwrap();
-        assert_eq!(state_in(dir.path()), State::NotResponding);
+        assert_eq!(state_in(dir.path()), State::NotSetUp);
         std::fs::write(home.file("manifest.toml"), &good).unwrap();
         assert_eq!(state_in(dir.path()), State::Ok);
         // New signed rules without a schedule: the job does nothing under them.
         let dir = tempfile::tempdir().unwrap();
         let home = working_home(dir.path(), Some(""));
         wake_at(&home, NOW - 30);
-        assert_eq!(state_in(dir.path()), State::NotResponding);
+        assert_eq!(state_in(dir.path()), State::NotSetUp);
     }
 
     #[test]
     fn a_wake_file_that_is_not_the_clients_is_no_wake() {
         let dir = tempfile::tempdir().unwrap();
         let home = working_home(dir.path(), None);
-        std::fs::write(
-            home.file("report-state.json"),
-            br#"{"vpn_up":true,"last_check":1799999400}"#,
-        )
-        .unwrap();
         // A file of the owner with this name holds data.
         std::fs::write(home.file(schedule::JOB_WAKE), b"my notes\n").unwrap();
-        let file = std::fs::OpenOptions::new()
-            .write(true)
-            .open(home.file(schedule::JOB_WAKE))
-            .unwrap();
-        file.set_modified(UNIX_EPOCH + Duration::from_secs(NOW as u64 - 10))
-            .unwrap();
+        wake_at(&home, NOW - 10);
         assert_eq!(read(dir.path()).last_wake, None);
         assert_eq!(state_in(dir.path()), State::NotResponding);
         // The same for a link.
@@ -968,11 +784,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let home = working_home(dir.path(), None);
         wake_at(&home, NOW - 30);
-        std::fs::write(
-            home.file("report-state.json"),
-            br#"{"vpn_up":true,"last_check":1799999400}"#,
-        )
-        .unwrap();
+        answer(&home, NOW - 600, 200, "{}");
         let snapshot = || {
             let mut files: Vec<_> = std::fs::read_dir(dir.path())
                 .unwrap()

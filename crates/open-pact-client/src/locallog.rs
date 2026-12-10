@@ -143,6 +143,44 @@ pub fn read_newest(path: &Path, limit: Option<usize>) -> io::Result<(Vec<Record>
     ))
 }
 
+/// The newest `limit` readable records, oldest first, found by reading the end of the file only: its
+/// cost does not grow with the log, which a reader that polls needs. The window at the end of the
+/// file grows until it holds `limit` records or the whole file. A damaged line is skipped.
+pub fn read_tail(path: &Path, limit: usize) -> io::Result<Vec<Record>> {
+    let mut file = match crate::home_fs::open_read(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error),
+    };
+    let length = file.metadata()?.len();
+    let mut window: u64 = 64 * 1024;
+    loop {
+        let start = length.saturating_sub(window);
+        file.seek(SeekFrom::Start(start))?;
+        let mut bytes = Vec::new();
+        (&mut file).take(length - start).read_to_end(&mut bytes)?;
+        // A window that starts inside a line drops that line: it is cut.
+        let whole = if start == 0 {
+            &bytes[..]
+        } else {
+            bytes
+                .iter()
+                .position(|byte| *byte == b'\n')
+                .map_or(&[][..], |newline| &bytes[newline + 1..])
+        };
+        let mut records: Vec<Record> = whole
+            .split(|byte| *byte == b'\n')
+            .filter_map(|line| serde_json::from_slice::<Record>(line).ok())
+            .filter(|record| record.sent().is_ok() && record.response().is_ok())
+            .collect();
+        if records.len() >= limit || start == 0 {
+            records.drain(..records.len().saturating_sub(limit));
+            return Ok(records);
+        }
+        window = window.saturating_mul(4);
+    }
+}
+
 /// `read_newest`, with the line number of each record: its 0-based index among all the lines of
 /// the file, blank and damaged ones included. Appends never move a line, so a number names one
 /// record for the life of the log.
@@ -274,6 +312,42 @@ mod tests {
         assert_eq!(records[0].sent().unwrap(), b"valid claim");
         assert_eq!(damaged, 1);
         assert_eq!(fs::read(&path).unwrap(), history);
+    }
+
+    #[test]
+    fn the_tail_reader_gives_the_newest_records_and_reads_only_the_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("claims.jsonl");
+        assert!(
+            read_tail(&path, 3).unwrap().is_empty(),
+            "no file, no records"
+        );
+        // 300 records of about 1 KB: far more than the first window of the reader.
+        let padding = vec![b'x'; 700];
+        for number in 0..300 {
+            append(&path, format!("claim {number}").as_bytes(), &padding).unwrap();
+        }
+        assert!(fs::metadata(&path).unwrap().len() > 256 * 1024);
+        let tail = read_tail(&path, 3).unwrap();
+        let sent: Vec<_> = tail.iter().map(|record| record.sent().unwrap()).collect();
+        assert_eq!(
+            sent,
+            [
+                b"claim 297".to_vec(),
+                b"claim 298".to_vec(),
+                b"claim 299".to_vec()
+            ]
+        );
+        // A limit larger than the log gives the whole log, and the same as the full reader.
+        let all = read_tail(&path, 1000).unwrap();
+        assert_eq!(all, read_lenient(&path).unwrap().0);
+        // A damaged newest line is skipped, and a line without its newline still counts.
+        let mut text = fs::read(&path).unwrap();
+        text.extend_from_slice(b"{\"time\":\n");
+        fs::write(&path, &text).unwrap();
+        let tail = read_tail(&path, 1).unwrap();
+        assert_eq!(tail[0].sent().unwrap(), b"claim 299");
+        assert!(read_tail(&path, 0).unwrap().is_empty());
     }
 
     #[test]

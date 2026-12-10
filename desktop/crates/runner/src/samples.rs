@@ -1,6 +1,7 @@
 //! Fictional reports for pictures and tests, built as values of the client library's types. A
 //! picture of a screen needs a report in a known state, and the library has no fixture files.
 
+use open_pact_client::background::{Background, State as BackgroundState};
 use open_pact_client::status::{
     ApprovalEvidence, ClaimEvidence, Issue, ManifestEvidence, Report, ScheduleEvidence,
     ScheduledClaim, Urgency, Verdict,
@@ -86,6 +87,12 @@ fn base() -> Report {
             agreement: "unknown; gateway not checked".into(),
             consent_deadline: None,
         }),
+        background: Background {
+            state: BackgroundState::Ok,
+            last_wake: Some(1794841170),
+            last_check: Some(1794826380),
+            next_check: Some(1794829680),
+        },
         schedule: ScheduleEvidence {
             owner_consented: Some(true),
             policy: "only while vpn.example.test answers at 192.0.2.1:443, every 55 minutes, and at once when a result gets worse or a failing control passes again".into(),

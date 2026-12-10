@@ -161,6 +161,9 @@ pub struct Report {
     pub last_claim: Option<ClaimEvidence>,
     pub manifest: Option<ManifestEvidence>,
     pub schedule: ScheduleEvidence,
+    /// What the background job is doing: the state the apps and the tray show, with the times of
+    /// its last wake, its last check and its next one.
+    pub background: crate::background::Background,
     pub log: String,
     pub issues: Vec<Issue>,
     pub limitations: Vec<String>,
@@ -312,6 +315,7 @@ async fn collect_with_pending(
         },
         last_claim: None,
         manifest: None,
+        background: crate::background::background(&home.0, now.unix_timestamp()),
         schedule: ScheduleEvidence {
             owner_consented: (!config_damaged).then_some(config.auto_send),
             policy: "unknown without a signed manifest".into(),
@@ -438,17 +442,17 @@ async fn collect_with_pending(
             None
         }
     };
-    // The owner's choice, not a setup to finish: the apps word the two differently. A failed or
-    // unfinished install also leaves sending off, and it is not this.
-    let turned_off = manifest.is_some()
-        && !config_damaged
-        && config.owner_chose_off
-        && !config.auto_send
-        && !config.system_job_pending
-        && !config.join_is_unfinished()
-        && !home.file(crate::schedule::APPLIED).exists();
+    // The owner's choice, not a setup to finish: the apps word the two differently. The window and
+    // the tray take it from one place, the background state. A failed or unfinished install also
+    // leaves sending off, and it is not this.
+    let turned_off = report.background.state == crate::background::State::TurnedOff;
     if turned_off {
-        report.schedule.job = "no installation record; sending is off; OS job not checked".into();
+        report.schedule.job = if home.file(crate::schedule::APPLIED).exists() {
+            "installation recorded; sending is off; OS job not checked"
+        } else {
+            "no installation record; sending is off; OS job not checked"
+        }
+        .into();
     }
     report.manifest = Some(ManifestEvidence {
         signed: enrolment.manifest.clone(),

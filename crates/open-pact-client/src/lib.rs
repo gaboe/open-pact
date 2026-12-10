@@ -263,11 +263,6 @@ struct Enrolment {
     /// The last device status this client learned from a signed gateway request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     last_status: Option<DeviceStatus>,
-    /// The gateway denied the last claim it judged. Every send writes it, the job's and `check`'s,
-    /// so the background indicator reads one answer. A claim the gateway accepts clears it; an
-    /// answer without a verdict (a lost answer, a refused nonce, off the VPN) changes nothing.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    claim_denied: bool,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -1154,7 +1149,11 @@ impl Home {
 
     /// The manifest this owner signed: the stored text, checked against the signed hash.
     fn signed_manifest(&self) -> Result<Manifest> {
-        let enrolment = self.enrolment()?;
+        self.manifest_signed_in(&self.enrolment()?)
+    }
+
+    /// `signed_manifest` for a caller that holds the enrolment already.
+    fn manifest_signed_in(&self, enrolment: &Enrolment) -> Result<Manifest> {
         let manifest = Manifest::parse(&self.read_file("manifest.toml")?)?;
         if manifest.hash() != &enrolment.manifest {
             return Err(stored_manifest_mismatch(
@@ -2767,17 +2766,19 @@ async fn after_approval(
 /// The last valid claim got the gateway's signed denial (403 with a reasons list). A refusal of
 /// the nonce alone is no denial: the gateway looked at no result.
 fn last_claim_denied(home: &Home) -> bool {
-    let Ok((records, _)) = locallog::read_lenient(&home.file("claims.jsonl")) else {
-        return false;
-    };
-    records.last().is_some_and(|record| {
-        record.status == Some(403) && record.response().is_ok_and(|response| {
+    locallog::read_tail(&home.file("claims.jsonl"), 1)
+        .is_ok_and(|records| records.last().is_some_and(is_denial))
+}
+
+/// The gateway answered this send with its signed denial (see `last_claim_denied`).
+pub(crate) fn is_denial(record: &locallog::Record) -> bool {
+    record.status == Some(403)
+        && record.response().is_ok_and(|response| {
             matches!(
                 serde_json::from_slice::<Response>(&response),
                 Ok(Response::Denied { reasons, .. }) if !open_pact_core::is_nonce_refusal(&reasons)
             )
         })
-    })
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -4722,7 +4723,6 @@ async fn join(
             Some("revoked") => Some(DeviceStatus::Revoked),
             _ => None,
         },
-        claim_denied: false,
     };
     // The flag as given, whatever the manifest defines: a manifest without a schedule can get one.
     let owner_chose_off = owner_flag_says_off();
@@ -5618,6 +5618,17 @@ fn finish_join_first(
     .then(|| format!("Finish joining first: run {command} join."))
 }
 
+/// Forgets the owner's earlier no: the choice that signing the schedule replaces.
+async fn forget_owner_off(home: &Home) -> Result<()> {
+    let _claim_lock = claim::lock(home).await?;
+    let mut config = device_config::DeviceConfig::load_or_migrate(home, true)?;
+    if config.owner_chose_off {
+        config.owner_chose_off = false;
+        config.save(home)?;
+    }
+    Ok(())
+}
+
 /// Turns sending on when `sending_turns_on` says so. A failure is printed with the command to
 /// run again, and kept as a warning for a caller that shows it. Gives whether it tried.
 async fn turn_sending_on_after_accept(
@@ -5632,6 +5643,11 @@ async fn turn_sending_on_after_accept(
             println!("{text}");
         }
         return false;
+    }
+    // Signing the schedule overrules an earlier `schedule off` (decision C1). Save that before the
+    // install, so an install that fails is a setup to finish, not the owner's off.
+    if let Err(error) = forget_owner_off(home).await {
+        println!("warning: could not save your choice: {error:#}");
     }
     if let Err(error) = turn_job_on(home, None, executable).await {
         let retry = match device_config::DeviceConfig::load(home).map(|config| config.run_as) {
@@ -8129,7 +8145,6 @@ mod tests {
             salt: "00".repeat(32),
             log_entries: None,
             last_status: None,
-            claim_denied: false,
         };
         home.write("enrolment.json", &serde_json::to_vec(&enrolment).unwrap())
             .unwrap();
@@ -9416,7 +9431,6 @@ mod tests {
             salt: "00".repeat(32),
             log_entries: None,
             last_status: None,
-            claim_denied: false,
         })
         .unwrap();
         let entries = vec![
@@ -9479,7 +9493,15 @@ mod tests {
                 "GET /v1/log/key" => (200, format!("{log}\n")),
                 "GET /v1/log/checkpoint" => (200, stored.clone()),
                 "POST /v1/nonce" => (200, r#"{"nonce":"n"}"#.into()),
-                "POST /v1/claim" => (200, claim.clone()),
+                // The real gateway answers a denial with 403.
+                "POST /v1/claim" => (
+                    if claim.contains(r#""status":"denied""#) {
+                        403
+                    } else {
+                        200
+                    },
+                    claim.clone(),
+                ),
                 "POST /v1/log/mine" => (200, mine_response.clone()),
                 "POST /v1/device/accept" => {
                     (200, r#"{"status":"accepted","state":"approved"}"#.into())
@@ -10203,67 +10225,82 @@ mod tests {
         );
     }
 
-    fn save_claim_denied(fixture: &ClaimFixture, denied: bool) {
-        let mut enrolment = fixture.home.enrolment().unwrap();
-        enrolment.claim_denied = denied;
-        fixture
-            .home
-            .write("enrolment.json", &serde_json::to_vec(&enrolment).unwrap())
-            .unwrap();
+    /// What the background indicator says about the device of `fixture`, with its job registered and
+    /// woken now. The gateway's answers are read from the home, as the job and the tray read them.
+    fn background_state(fixture: &ClaimFixture) -> background::State {
+        std::fs::write(fixture.home.file(schedule::APPLIED), b"{}").unwrap();
+        schedule::touch_wake(&fixture.home, &fixture.home);
+        background::background(
+            &fixture.home.0,
+            time::OffsetDateTime::now_utc().unix_timestamp(),
+        )
+        .state
     }
 
     #[tokio::test]
-    async fn the_job_saves_the_verdict_of_the_gateway_where_the_indicator_reads_it() {
+    async fn the_gateways_denial_of_a_job_claim_blocks_until_an_accepted_answer() {
         let denied = r#"{"status":"denied","reasons":["firewall must be on"]}"#;
-        let fixture = scheduled_fixture(Some(denied), unchanged, grown_checkpoint).await;
         let (_probe, address) = open_probe();
-        assert!(!fixture.home.enrolment().unwrap().claim_denied);
+        let schedule = vpn_table("127.0.0.1:9");
+        let fixture = claim_fixture_replying(
+            Some(denied),
+            unchanged,
+            grown_checkpoint,
+            valid_pair,
+            Some(AGREED),
+            Some(&schedule),
+        )
+        .await;
         tick_once(&fixture, &address).await.unwrap();
-        assert!(fixture.home.enrolment().unwrap().claim_denied);
-        // An accepted claim clears it.
-        let fixture = scheduled_fixture(None, unchanged, grown_checkpoint).await;
-        save_claim_denied(&fixture, true);
-        tick_once(&fixture, &address).await.unwrap();
-        assert!(!fixture.home.enrolment().unwrap().claim_denied);
+        assert!(last_claim_denied(&fixture.home));
+        assert_eq!(background_state(&fixture), background::State::Blocked);
+        // The next claim the gateway accepts clears it: the same log, read the same way.
+        let accepted = claim_fixture_replying(
+            None,
+            unchanged,
+            grown_checkpoint,
+            valid_pair,
+            Some(AGREED),
+            Some(&schedule),
+        )
+        .await;
+        tick_once(&accepted, &address).await.unwrap();
+        assert!(!last_claim_denied(&accepted.home));
+        assert_eq!(background_state(&accepted), background::State::Ok);
     }
 
     #[tokio::test]
-    async fn a_manual_check_saves_the_verdict_of_the_gateway_the_way_the_job_does() {
+    async fn the_gateways_denial_of_a_manual_check_blocks_the_same_way() {
         let denied = json!({"status":"denied","reasons":["password too short"]}).to_string();
         let executable = std::env::current_exe().unwrap();
+        let schedule = vpn_table("127.0.0.1:9");
         let fixture = claim_fixture_replying(
             Some(&denied),
             |signed| signed.to_string(),
             grown_checkpoint,
             valid_pair,
-            None,
-            None,
+            Some(AGREED),
+            Some(&schedule),
         )
         .await;
-        assert!(!fixture.home.enrolment().unwrap().claim_denied);
         check_run(&fixture.home, false, &executable, false)
             .await
             .unwrap();
-        assert!(
-            fixture.home.enrolment().unwrap().claim_denied,
-            "a denied manual check blocks, as a denied job claim does"
-        );
-        // The next manual check is accepted: the device is not blocked any more, without the
-        // job running.
-        let fixture = claim_fixture_replying(
+        assert_eq!(background_state(&fixture), background::State::Blocked);
+        // A manual check the gateway accepts: not blocked any more, without the job running.
+        let accepted = claim_fixture_replying(
             None,
             |signed| signed.to_string(),
             grown_checkpoint,
             valid_pair,
-            None,
-            None,
+            Some(AGREED),
+            Some(&schedule),
         )
         .await;
-        save_claim_denied(&fixture, true);
-        check_run(&fixture.home, false, &executable, false)
+        check_run(&accepted.home, false, &executable, false)
             .await
             .unwrap();
-        assert!(!fixture.home.enrolment().unwrap().claim_denied);
+        assert_eq!(background_state(&accepted), background::State::Ok);
     }
 
     #[tokio::test]
@@ -10933,6 +10970,26 @@ grace = "1d"
         assert_eq!(code, ExitCode::SUCCESS);
         PRETEND_JOB_ON.set(false);
         assert_eq!(sending_saved(&home), (true, false));
+    }
+
+    #[tokio::test]
+    async fn a_failed_install_after_an_earlier_off_is_a_setup_to_finish_not_the_owners_off() {
+        let witness = Witness::new();
+        let old = witnessed_manifest(&witness);
+        let (_dir, _gateway, home, _) = accept_fixture(&old, &old).await;
+        let mut config = device_config::DeviceConfig::load(&home).unwrap();
+        config.auto_send = false;
+        config.owner_chose_off = true;
+        config.save(&home).unwrap();
+        FAIL_JOB_STEP.set(true);
+        let code = accept(&home, true, false, &std::env::current_exe().unwrap())
+            .await
+            .unwrap();
+        FAIL_JOB_STEP.set(false);
+        assert_eq!(code, ExitCode::SUCCESS);
+        // Signing the schedule overruled the earlier off, and the install failed: sending is off
+        // and the owner did not say no, which the apps word as a setup to finish.
+        assert_eq!(sending_saved(&home), (false, false));
     }
 
     #[tokio::test]
@@ -16198,7 +16255,6 @@ grace = "1d"
             salt: "salt".into(),
             log_entries: None,
             last_status: None,
-            claim_denied: false,
         };
         // The enrolment file cannot be written: a folder holds its name. The process ends there.
         std::fs::create_dir(home.file("enrolment.json")).unwrap();

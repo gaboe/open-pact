@@ -1146,7 +1146,6 @@ mod tests {
             salt: "salt".into(),
             log_entries: None,
             last_status: None,
-            claim_denied: false,
         };
         home.write("enrolment.json", &serde_json::to_vec(&enrolment).unwrap())
             .unwrap();

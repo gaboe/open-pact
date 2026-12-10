@@ -197,7 +197,6 @@ impl Fixture {
             salt: "00".repeat(32),
             log_entries: None,
             last_status: Some(last_status),
-            claim_denied: false,
         };
         if state != "not_enrolled" {
             home.write("enrolment.json", &serde_json::to_vec(&enrolment).unwrap())
@@ -455,7 +454,50 @@ async fn a_local_report_words_a_job_that_the_owner_turned_off_apart_from_one_nev
         "no installation record; OS job not checked"
     );
     std::fs::write(fixture.home.file(crate::schedule::APPLIED), b"{}").unwrap();
-    assert_eq!(job(off).await, "installation recorded; OS job not checked");
+    // The owner's off with a record left over is still the owner's off: the window and the tray
+    // read it from one place.
+    assert_eq!(
+        job(off).await,
+        "installation recorded; sending is off; OS job not checked"
+    );
+}
+
+#[tokio::test]
+async fn the_json_report_carries_the_background_state_and_its_three_times() {
+    let fixture = Fixture::new("approved_ok").await;
+    let config = crate::device_config::DeviceConfig {
+        auto_send: true,
+        ..Default::default()
+    };
+    config.save(&fixture.home).unwrap();
+    std::fs::write(fixture.home.file(crate::schedule::APPLIED), b"{}").unwrap();
+    // The job woke half a minute before the report.
+    std::fs::File::create(fixture.home.file(crate::schedule::JOB_WAKE))
+        .unwrap()
+        .set_modified(
+            std::time::UNIX_EPOCH
+                + std::time::Duration::from_secs(
+                    u64::try_from(fixture.now.unix_timestamp() - 30).unwrap(),
+                ),
+        )
+        .unwrap();
+    let report = fixture.report(false).await;
+    let json = serde_json::to_value(&report).unwrap();
+    let background = json["background"].as_object().expect("the report has it");
+    let mut keys: Vec<_> = background.keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    assert_eq!(keys, ["last_check", "last_wake", "next_check", "state"]);
+    assert_eq!(background["state"], "ok", "{background:?}");
+    assert!(background["last_wake"].is_i64());
+    // The turned-off split of the window is the model's state.
+    let off = crate::device_config::DeviceConfig {
+        owner_chose_off: true,
+        ..Default::default()
+    };
+    off.save(&fixture.home).unwrap();
+    let json = serde_json::to_value(fixture.report(false).await).unwrap();
+    assert_eq!(json["background"]["state"], "turned_off");
+    assert_eq!(json["background"]["next_check"], serde_json::Value::Null);
 }
 
 #[tokio::test]
