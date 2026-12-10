@@ -1,4 +1,5 @@
-# ohmyrust: no raw bool parameters. Tests may unwrap, expect, panic and print.
+# ohmyrust: no raw bool parameters. The allow-*-in-tests keys below cover #[test] functions and #[cfg(test)]
+# modules only, not helper functions in tests/ files; those need a file-level #![allow(..., reason = "...")].
 max-fn-params-bools = 0
 allow-unwrap-in-tests = true
 allow-expect-in-tests = true

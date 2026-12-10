@@ -35,7 +35,8 @@ opt-level = 3
 # with hits starts at `allow`. Each comment gives the production hit count and the slice that owns it.
 # Rule for the slices: when a crate has no hit left for a lint, its owner adds
 # `#![deny(clippy::<lint>)]` (or `#![deny(<lint>)]` for a rustc lint) at that crate's root.
-# The last slice (S7) moves each level to `deny` here and deletes those crate attributes.
+# Each lint moves to its final level at the slice named in its own comment below; that comment is
+# authoritative. The named slice then deletes the crate attributes for that lint.
 # This table is the same in the root Cargo.toml and desktop/Cargo.toml.
 
 [workspace.lints.rust]
@@ -72,5 +73,5 @@ cast_sign_loss = "allow"
 cast_lossless = "allow"
 # 12 hits (root 12, desktop 0). Owners: S1, S2 and S4 waive their bin files; S4 fixes the rest. Final level: deny (S7).
 print_stdout = "allow"
-# 57 hits (root 53, desktop 4). Owners: S1, S2, S4 (bin waivers); S5 (desktop runner). Final level: deny (S7).
+# 57 hits (root 53, desktop 4). Owners: S1, S2, S4 (bin waivers); S5 (desktop runner); S7 (desktop client main.rs:4285). Final level: deny (S7).
 print_stderr = "allow"
