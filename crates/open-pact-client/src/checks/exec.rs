@@ -128,6 +128,11 @@ pub(super) fn run_limited(
         return None;
     }
     if output.stdout_overflowed {
+        // The marker is for a reader of the text; the lines below are parsed.
+        let kept = output
+            .stdout
+            .strip_suffix(&cut_marker(max_stdout))
+            .unwrap_or(&output.stdout);
         if !output.stopped_on_limit && !output.status?.success() {
             // The command failed by itself. Its output over the limit does not make it a stop.
             return Some(Limited {
@@ -140,7 +145,7 @@ pub(super) fn run_limited(
         if !may_cut {
             return None;
         }
-        let end = output.stdout.rfind('\n')? + 1;
+        let end = kept.rfind('\n')? + 1;
         // The cut can fall inside a character of the last line, which is dropped. A byte that is not
         // UTF-8 in a whole line is an error.
         if output.stdout_valid_len < end {
@@ -149,7 +154,7 @@ pub(super) fn run_limited(
         return Some(Limited {
             success: false,
             cut: true,
-            stdout: output.stdout[..end].to_owned(),
+            stdout: kept[..end].to_owned(),
             stderr: output.stderr,
         });
     }
@@ -244,8 +249,13 @@ fn spawn(
     env: &[(&str, &str)],
     piped_stdin: bool,
 ) -> std::io::Result<std::process::Child> {
+    let mut command = Command::new(program);
     // The job program has no console: a console child gets a window of its own without this.
-    crate::child_window::hide(&mut Command::new(program))
+    crate::child_window::hide(&mut command);
+    // The child leads a process group of its own, so that a kill reaches the processes that it started.
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut command, 0);
+    command
         .args(args)
         .env("LC_ALL", "C")
         .envs(env.iter().copied())
@@ -257,6 +267,25 @@ fn spawn(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
+}
+
+/// Kills the child and, on unix, every process in its group: a grandchild that outlives the
+/// deadline would otherwise keep running, with the pipes open. Call it before the child is reaped,
+/// while its process group id still belongs to it.
+fn kill_group(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    if let Ok(pid) = libc::pid_t::try_from(child.id()) {
+        // SAFETY: killpg only sends a signal. The child leads its own group (see `spawn`) and is not
+        // reaped yet, so the group id cannot belong to another process.
+        unsafe { libc::killpg(pid, libc::SIGKILL) };
+    }
+    let _ = child.kill();
+}
+
+/// The line after a stream that was kept only up to its limit. The text before it is the whole
+/// stream up to the limit, so a caller that parses the stream takes the marker off again.
+fn cut_marker(limit: usize) -> String {
+    format!("\n[output cut at {limit} bytes]\n")
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux", test))]
@@ -390,7 +419,7 @@ fn capture_with(
                 timed_out = Instant::now() >= deadline;
                 break Some(status);
             }
-            let _ = child.kill();
+            kill_group(&mut child);
             let status = child.wait().ok();
             timed_out = Instant::now() >= deadline;
             stopped_on_limit = status.as_ref().is_some_and(killed);
@@ -407,7 +436,7 @@ fn capture_with(
             Ok(None) if Instant::now() < deadline => thread::sleep(poll),
             result => {
                 timed_out = matches!(result, Ok(None));
-                let _ = child.kill();
+                kill_group(&mut child);
                 let status = child.wait();
                 result?;
                 break status.ok();
@@ -424,6 +453,7 @@ fn capture_with(
     let mut stdout_complete = true;
     let mut stderr_complete = true;
     let mut read_failed = false;
+    let mut overflowed = [false; 2];
     for (index, (stream, reader)) in streams.iter_mut().zip(readers).enumerate() {
         let Some((buf, reader)) = reader else {
             continue;
@@ -458,16 +488,25 @@ fn capture_with(
             stderr_invalid_utf8 = std::str::from_utf8(&bytes).is_err();
         }
         *stream = String::from_utf8_lossy(&bytes).into_owned();
+        // The reader sets the flag while it holds the lock that this thread holds now.
+        let (flag, limit) = match index {
+            0 => (&overflow, limits.stdout),
+            _ => (&stderr_overflow, limits.stderr),
+        };
+        overflowed[index] = flag.load(Ordering::Relaxed);
+        if let (true, Some(limit)) = (overflowed[index], limit) {
+            stream.push_str(&cut_marker(limit));
+        }
     }
     let [stdout, stderr] = streams;
     Ok(CapturedOutput {
         status,
         timed_out,
-        stdout_overflowed: overflow.load(Ordering::Relaxed),
+        stdout_overflowed: overflowed[0],
         stdout_invalid_utf8,
         stderr_invalid_utf8,
         stdout_valid_len,
-        stderr_overflowed: stderr_overflow.load(Ordering::Relaxed),
+        stderr_overflowed: overflowed[1],
         stdout_complete,
         stderr_complete,
         stopped_on_limit,
@@ -755,6 +794,78 @@ mod tests {
         assert!(!output.status.unwrap().success());
         assert_eq!(output.stdout, "bitlocker\t1\nsecure_boot\t1");
         assert_eq!(output.stderr, "diagnostic");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_timeout_kills_a_grandchild_too() {
+        let pid_of_grandchild = |output: &CapturedOutput| {
+            output
+                .stdout
+                .trim()
+                .parse::<libc::pid_t>()
+                .unwrap_or_else(|_| {
+                    panic!("the shell prints the pid of its grandchild first: {output:?}")
+                })
+        };
+        let alive = |pid: libc::pid_t| {
+            // SAFETY: signal 0 only checks that the process exists.
+            unsafe { libc::kill(pid, 0) == 0 }
+        };
+        let output = capture(
+            "sh",
+            &["-c", "sleep 30 & echo $!; wait"],
+            Duration::from_millis(500),
+        )
+        .unwrap();
+        let pid = pid_of_grandchild(&output);
+        assert!(output.timed_out, "{output:?}");
+        let gone_by = Instant::now() + Duration::from_secs(5);
+        while alive(pid) && Instant::now() < gone_by {
+            thread::sleep(Duration::from_millis(20));
+        }
+        let survived = alive(pid);
+        if survived {
+            // SAFETY: the test started this process and ends it, so that it does not outlive the run.
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+        }
+        assert!(!survived, "the grandchild {pid} outlived the timeout");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_stream_cut_at_the_limit_ends_with_a_marker_and_a_whole_stream_has_none() {
+        let cut = capture_limited(
+            "sh",
+            &["-c", "head -c 5000 /dev/zero | tr '\\0' 'x'"],
+            Duration::from_secs(5),
+            Some(1000),
+            POLL,
+        )
+        .unwrap();
+        assert!(cut.stdout_overflowed, "{cut:?}");
+        assert_eq!(
+            cut.stdout,
+            format!("{}\n[output cut at 1000 bytes]\n", "x".repeat(1000))
+        );
+        let whole = capture_limited(
+            "sh",
+            &["-c", "printf 'fictional-record\\n'"],
+            Duration::from_secs(5),
+            Some(1000),
+            POLL,
+        )
+        .unwrap();
+        assert!(!whole.stdout_overflowed);
+        assert_eq!(whole.stdout, "fictional-record\n");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_cut_stream_that_a_caller_parses_has_no_marker() {
+        let head = limited("while true; do echo fictional-record; done", 100, true).unwrap();
+        assert!(head.cut);
+        assert!(!head.stdout.contains("output cut"), "{}", head.stdout);
     }
 
     #[test]
