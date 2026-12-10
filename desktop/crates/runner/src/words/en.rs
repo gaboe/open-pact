@@ -159,6 +159,13 @@ pub const WORDS: Words = Words {
             )
         },
         update_button: "Update",
+        whats_new_button: "What's new",
+        whats_new_title: |version| format!("What's new in {version}"),
+        updated: |version| format!("Updated to {version}"),
+        close_button: "Close",
+        notes_loading: "Loading the release notes…",
+        notes_unavailable: "The release notes are unavailable.",
+        release_page_button: "Open the release page",
         retry_button: "Try again",
         restart_button: "Restart open-pact",
         check_newer: |version: &str| format!("open-pact {version} is available."),

@@ -26,6 +26,7 @@ pub mod status_text;
 pub mod text;
 pub mod theme;
 pub mod update;
+pub mod whats_new;
 pub mod words;
 pub mod zone;
 

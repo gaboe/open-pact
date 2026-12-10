@@ -1,0 +1,35 @@
+{
+  "size": [
+    520,
+    680
+  ],
+  "steps": [
+    {
+      "wait_for": "id:whats-new-notice-button"
+    },
+    {
+      "press": "id:whats-new-notice-button"
+    },
+    {
+      "wait_for": "id:whats-new-dialog-close"
+    },
+    {
+      "tree": "open"
+    },
+    {
+      "png": "open"
+    },
+    {
+      "key": "escape"
+    },
+    {
+      "wait_for": "id:client-page"
+    },
+    {
+      "tree": "after"
+    },
+    {
+      "png": "after"
+    }
+  ]
+}

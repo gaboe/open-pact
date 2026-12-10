@@ -1,0 +1,29 @@
+{
+  "size": [
+    520,
+    680
+  ],
+  "steps": [
+    {
+      "tree": "start"
+    },
+    {
+      "wait_for": "id:whats-new-notice-button"
+    },
+    {
+      "png": "notice"
+    },
+    {
+      "press": "id:whats-new-notice-button"
+    },
+    {
+      "wait_for": "id:whats-new-dialog-close"
+    },
+    {
+      "tree": "embedded"
+    },
+    {
+      "png": "embedded"
+    }
+  ]
+}

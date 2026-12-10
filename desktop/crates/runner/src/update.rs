@@ -164,6 +164,22 @@ pub fn check_invocation(platform: Platform) -> Invocation {
     )
 }
 
+/// The call for the notes of the release `version`: the release note file at its tag. Both
+/// platforms ship curl.
+pub fn notes_invocation(platform: Platform, version: &str) -> Invocation {
+    let url = format!(
+        "https://raw.githubusercontent.com/{REPOSITORY}/v{version}/docs/release-notes/v{version}.md"
+    );
+    Invocation::new(
+        &if platform == Platform::Windows {
+            windows_curl()
+        } else {
+            "curl".to_owned()
+        },
+        &["-fsS", "--connect-timeout", "5", "-m", "10", url.as_str()],
+    )
+}
+
 /// The Scoop bucket that lists the desktop package, as the owner of the repository publishes it.
 /// `scoop update` installs what this manifest says, and the manifest is published after the
 /// release, so a Scoop install offers the version of the manifest, not the one of the release.

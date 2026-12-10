@@ -1375,6 +1375,7 @@ impl Render for AppView {
                     });
                 }),
                 None,
+                None,
             ))
             .child(
                 div().flex().flex_1().min_h_0().child(

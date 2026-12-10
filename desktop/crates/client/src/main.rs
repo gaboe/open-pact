@@ -14,6 +14,10 @@ use open_pact_client::{
 };
 use open_pact_core::{DeviceStatus, Manifest, Schedule};
 use runner::desktop::{CopyNote, Details, StripCopy, copy_text};
+use runner::whats_new;
+use std::rc::Rc;
+
+mod whats_new_view;
 use runner::{
     Runner,
     client::{self, RemovalNote},
@@ -1120,6 +1124,12 @@ struct AppView {
     /// Why the saved language choice could not be read at start. The window shows the system
     /// language instead. A save that works clears it, because the file is written again.
     language_load: Option<lang::Failure>,
+    /// The version of the notice after an update, while the notice shows.
+    just_updated: Option<String>,
+    /// The settings file that keeps the last seen version. A GUI check points it at a temp file.
+    last_seen_path: Option<std::path::PathBuf>,
+    /// How the notes of an offered update are fetched.
+    notes_fetch: whats_new_view::Fetch,
     /// Light, Dark or System, as the user chose it.
     theme: ThemeChoice,
     /// Why the last save of the theme choice failed. A save that works clears it.
@@ -1261,6 +1271,9 @@ impl AppView {
             language_load: None,
             theme: ThemeChoice::System,
             theme_save: None,
+            just_updated: None,
+            last_seen_path: lang::settings_path(),
+            notes_fetch: whats_new::fetch_notes,
             language_saves: Default::default(),
             theme_saves: Default::default(),
             old_copy: None,
@@ -1898,6 +1911,109 @@ impl AppView {
         }
         cx.notify();
         true
+    }
+
+    /// "What's new" of an offered update: the notes of that version are fetched.
+    fn open_offer_notes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let UpdateState::Available(version) = self.update.clone() else {
+            return;
+        };
+        whats_new_view::open(
+            &version,
+            self.lang.words(),
+            whats_new_view::Source::Fetch(self.notes_fetch),
+            None,
+            window,
+            cx,
+        );
+    }
+
+    /// "What's new" of the notice after an update: the notes that the app carries.
+    fn open_just_updated_notes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(version) = self.just_updated.clone() else {
+            return;
+        };
+        let source = match RELEASE_NOTES {
+            Some(text) => whats_new_view::Source::Given(text),
+            None => whats_new_view::Source::Unavailable,
+        };
+        let view = cx.entity();
+        let closed: whats_new_view::Closed = Rc::new(move |_, cx| {
+            view.update(cx, |this, cx| this.dismiss_just_updated(cx));
+        });
+        whats_new_view::open(
+            &version,
+            self.lang.words(),
+            source,
+            Some(closed),
+            window,
+            cx,
+        );
+    }
+
+    /// Ends the notice after an update, and records the version as seen, so it shows once.
+    fn dismiss_just_updated(&mut self, cx: &mut Context<Self>) {
+        if self.just_updated.take().is_none() {
+            return;
+        }
+        let path = self.last_seen_path.clone();
+        cx.background_executor()
+            .spawn(async move { save_last_seen(path.as_deref()) })
+            .detach();
+        cx.notify();
+    }
+
+    /// The notice after an update, on the status screen: the version that runs, with its notes and a
+    /// Close button.
+    fn just_updated_notice(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let version = self.just_updated.as_ref()?;
+        if !matches!(self.screen, Screen::Status(_)) {
+            return None;
+        }
+        let w = self.lang.words();
+        let (ink, _, wash) = runner::desktop::tone_colors(runner::text::Tone::Info);
+        Some(
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .px_4()
+                .py(px(6.))
+                .bg(rgb(wash))
+                .text_color(rgb(ink))
+                .text_size(px(13.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(div().flex_1().min_w_0().child((w.update.updated)(version)))
+                .child(
+                    div()
+                        .flex()
+                        .gap_2()
+                        .child(
+                            Button::new("whats-new-notice")
+                                .label(w.update.whats_new_button)
+                                .small()
+                                .primary()
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.open_just_updated_notes(window, cx)
+                                }))
+                                .probe("whats-new-notice-button")
+                                .role("button"),
+                        )
+                        .child(
+                            Button::new("whats-new-close")
+                                .label(w.update.close_button)
+                                .small()
+                                .ghost()
+                                .on_click(
+                                    cx.listener(|this, _, _, cx| this.dismiss_just_updated(cx)),
+                                )
+                                .probe("whats-new-close-button")
+                                .role("button"),
+                        ),
+                ),
+        )
     }
 
     /// The click on the update bar: the update of the app starts unless an operation of this
@@ -4174,6 +4290,17 @@ impl Render for AppView {
                 pal().bad_wash,
             ));
         }
+        // The "What's new" button of an offered update: the app builds it, so a GUI check can find it.
+        let whats_new = matches!(self.update, UpdateState::Available(_)).then(|| {
+            Button::new("whats-new")
+                .label(w.update.whats_new_button)
+                .small()
+                .ghost()
+                .on_click(cx.listener(|this, _, window, cx| this.open_offer_notes(window, cx)))
+                .probe("whats-new-button")
+                .role("button")
+                .into_any_element()
+        });
         let banner = update_banner(
             w,
             &self.update,
@@ -4184,7 +4311,9 @@ impl Render for AppView {
                     runner::desktop::restart_app(&this.update, cx, &this.runner);
                 }
             }))),
+            whats_new,
         );
+        let notice = self.just_updated_notice(cx);
         // The cards of the status screen lie on a warm page; every other screen stays white.
         let page_color = match &self.screen {
             Screen::Status(status) if status.approval.state != Some(DeviceStatus::Revoked) => {
@@ -4230,6 +4359,7 @@ impl Render for AppView {
             .text_color(rgb(pal().ink))
             .text_size(px(15.))
             .children(banner)
+            .children(notice)
             .child(header)
             .child(page)
             .child(terminal_drawer_with(
@@ -4258,6 +4388,21 @@ impl Render for AppView {
     }
 }
 
+/// Saves the running version as the last one seen. A failure is printed, and the notice shows
+/// again at the next start.
+fn save_last_seen(path: Option<&std::path::Path>) {
+    if let Some(failure) = lang::save_last_seen(path, update::CURRENT) {
+        eprintln!("Cannot save the last seen version: {failure:?}");
+    }
+}
+
+/// The release notes of this version, which build.rs embeds when the repository has them.
+#[cfg(has_release_notes)]
+const RELEASE_NOTES: Option<&str> =
+    Some(include_str!(concat!(env!("OUT_DIR"), "/release-notes.md")));
+#[cfg(not(has_release_notes))]
+const RELEASE_NOTES: Option<&str> = None;
+
 fn main() {
     // One window per session: a second process brings the first window to the front and ends, before
     // it reads any outcome file or opens a window of its own.
@@ -4272,6 +4417,17 @@ fn main() {
     let runner = Runner::default();
     let (lang, language_load) = lang::start_language(lang::settings_path().as_deref());
     let theme = lang::start_theme(lang::settings_path().as_deref());
+    // A first start records the version and shows nothing; a newer version than the last one that
+    // started shows the notice after an update (see `runner::whats_new::at_start`).
+    let last_seen = lang::start_last_seen(lang::settings_path().as_deref());
+    let just_updated = match whats_new::at_start(last_seen.as_deref(), update::CURRENT) {
+        whats_new::Start::Record => {
+            save_last_seen(lang::settings_path().as_deref());
+            None
+        }
+        whats_new::Start::Updated(version) => Some(version),
+        whats_new::Start::Nothing => None,
+    };
     let engine = Engine::start(lang.words()).expect("the background runtime");
     // Join links reach the app as an argument (a new process, on Windows) or from the system while
     // it runs (macOS). Both go to the window through one channel.
@@ -4360,6 +4516,7 @@ fn main() {
                 app.lang = lang;
                 app.theme = theme;
                 app.language_load = language_load;
+                app.just_updated = just_updated;
                 app.old_copy = old_copy;
                 app.package = package;
                 app.status_clock = Some(AppView::status_clock(cx));

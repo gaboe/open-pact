@@ -221,6 +221,16 @@ pub struct UpdateWords {
     /// rights for it, so the app does not update it. The text says the command. The argument is the version.
     pub scoop_global: fn(&str) -> String,
     pub update_button: &'static str,
+    /// The button that opens the release notes of an offered update.
+    pub whats_new_button: &'static str,
+    /// The title of the release notes dialog, for a version.
+    pub whats_new_title: fn(&str) -> String,
+    /// The notice after an update, for the version that runs.
+    pub updated: fn(&str) -> String,
+    pub close_button: &'static str,
+    pub notes_loading: &'static str,
+    pub notes_unavailable: &'static str,
+    pub release_page_button: &'static str,
     pub retry_button: &'static str,
     /// The button of the banner that restarts the app into the version that is installed.
     pub restart_button: &'static str,
@@ -2259,6 +2269,11 @@ mod tests {
             (EN.update.update_button, CS.update.update_button),
             (EN.update.retry_button, CS.update.retry_button),
             (EN.update.restart_button, CS.update.restart_button),
+            (EN.update.whats_new_button, CS.update.whats_new_button),
+            (EN.update.close_button, CS.update.close_button),
+            (EN.update.notes_loading, CS.update.notes_loading),
+            (EN.update.notes_unavailable, CS.update.notes_unavailable),
+            (EN.update.release_page_button, CS.update.release_page_button),
             (
                 EN.update.app_update_brings_cli,
                 CS.update.app_update_brings_cli,

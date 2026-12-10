@@ -59,6 +59,10 @@ pub struct Settings {
     /// Light, Dark or System. A missing or unknown value is System.
     #[serde(default, deserialize_with = "theme::lenient")]
     pub theme: ThemeChoice,
+    /// The version that the app started with last. A first start has none, so a fresh install
+    /// shows no "What's new" notice. A file that was written before this field has none too.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_seen_version: Option<String>,
 }
 
 /// `open-pact-app/settings.json` in the OS config folder, such as `~/Library/Application Support`.
@@ -216,6 +220,7 @@ pub fn save_choice(path: Option<&Path>, lang: Lang) -> Option<Failure> {
         &Settings {
             language: Some(lang),
             theme: kept.theme,
+            last_seen_version: kept.last_seen_version,
         },
     )
     .err()
@@ -241,6 +246,41 @@ pub fn save_theme(path: Option<&Path>, choice: ThemeChoice) -> Option<Failure> {
         &Settings {
             language: kept.language,
             theme: choice,
+            last_seen_version: kept.last_seen_version,
+        },
+    )
+    .err()
+    .map(Failure::Write)
+}
+
+/// The version that the app started with last, or None when nothing is saved or the file cannot
+/// be read.
+pub fn start_last_seen(path: Option<&Path>) -> Option<String> {
+    path.and_then(|path| load(path).ok())
+        .and_then(|settings| settings.last_seen_version)
+}
+
+/// Saves `version` as the version that the app started with last, and keeps the other settings.
+/// `None` means that the save worked.
+pub fn save_last_seen(path: Option<&Path>, version: &str) -> Option<Failure> {
+    let Some(path) = path else {
+        return Some(Failure::FolderUnknown);
+    };
+    let _lock = match file_lock::lock(path) {
+        Ok(lock) => lock,
+        Err(error) => return Some(Failure::Write(error)),
+    };
+    // A damaged file is kept as it is: the language start shows its damage, and the user repairs it.
+    let kept = match load(path) {
+        Ok(kept) => kept,
+        Err(failure) => return Some(failure),
+    };
+    save(
+        path,
+        &Settings {
+            language: kept.language,
+            theme: kept.theme,
+            last_seen_version: Some(version.to_owned()),
         },
     )
     .err()
@@ -310,7 +350,8 @@ mod tests {
             load(&path),
             Ok(Settings {
                 language: Some(Lang::Cs),
-                theme: ThemeChoice::Dark
+                theme: ThemeChoice::Dark,
+                last_seen_version: None,
             })
         );
         assert_eq!(save_theme(Some(&path), ThemeChoice::Light), None);
@@ -336,7 +377,8 @@ mod tests {
                 load(&path),
                 Ok(Settings {
                     language: Some(Lang::Cs),
-                    theme: ThemeChoice::System
+                    theme: ThemeChoice::System,
+                    last_seen_version: None,
                 }),
                 "{text}"
             );
@@ -448,6 +490,7 @@ mod tests {
         let settings = Settings {
             language: Some(Lang::En),
             theme: ThemeChoice::System,
+            last_seen_version: None,
         };
         save(&path, &settings).unwrap();
         assert_eq!(load(&path), Ok(settings));
@@ -467,6 +510,7 @@ mod tests {
             &Settings {
                 language: Some(Lang::En),
                 theme: ThemeChoice::System,
+                last_seen_version: None,
             },
         )
         .unwrap();
@@ -475,6 +519,7 @@ mod tests {
             &Settings {
                 language: Some(Lang::Cs),
                 theme: ThemeChoice::System,
+                last_seen_version: None,
             },
         )
         .unwrap();
@@ -500,6 +545,7 @@ mod tests {
                             &Settings {
                                 language: Some(language),
                                 theme: ThemeChoice::System,
+                                last_seen_version: None,
                             },
                         )
                         .unwrap();
@@ -523,6 +569,7 @@ mod tests {
         let settings = Settings {
             language: Some(Lang::Cs),
             theme: ThemeChoice::System,
+            last_seen_version: None,
         };
         assert!(save(&path, &settings).is_err());
         assert_eq!(
@@ -582,5 +629,36 @@ mod tests {
         let stored = load(&path).unwrap();
         assert_eq!(stored.language, Some(Lang::Cs));
         assert_eq!(stored.theme, ThemeChoice::Dark);
+    }
+}
+
+#[cfg(test)]
+mod last_seen_tests {
+    use super::*;
+
+    #[test]
+    fn a_file_without_the_version_loads_none_and_a_later_save_keeps_the_other_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("open-pact-app").join("settings.json");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, r#"{"language":"cs"}"#).unwrap();
+        assert_eq!(start_last_seen(Some(&path)), None);
+        assert_eq!(save_last_seen(Some(&path), "0.12.0"), None);
+        assert_eq!(start_last_seen(Some(&path)).as_deref(), Some("0.12.0"));
+        assert_eq!(save_theme(Some(&path), ThemeChoice::Dark), None);
+        let stored = load(&path).unwrap();
+        assert_eq!(stored.last_seen_version.as_deref(), Some("0.12.0"));
+        assert_eq!(stored.language, Some(Lang::Cs));
+        assert_eq!(stored.theme, ThemeChoice::Dark);
+    }
+
+    #[test]
+    fn a_damaged_file_gives_no_version_and_is_not_overwritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        std::fs::write(&path, "not json").unwrap();
+        assert_eq!(start_last_seen(Some(&path)), None);
+        assert!(save_last_seen(Some(&path), "0.12.0").is_some());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "not json");
     }
 }

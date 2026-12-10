@@ -193,6 +193,13 @@ pub const WORDS: Words = Words {
             )
         },
         update_button: "Aktualizovat",
+        whats_new_button: "Co je nového",
+        whats_new_title: |version| format!("Co je nového ve verzi {version}"),
+        updated: |version| format!("Aktualizováno na {version}"),
+        close_button: "Zavřít",
+        notes_loading: "Načítám poznámky k vydání…",
+        notes_unavailable: "Poznámky k vydání nejsou dostupné.",
+        release_page_button: "Otevřít stránku vydání",
         retry_button: "Zkusit znovu",
         restart_button: "Restartovat open-pact",
         check_newer: |version: &str| format!("open-pact {version} je k dispozici."),

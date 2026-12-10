@@ -191,6 +191,7 @@ pub fn update_banner(
     busy: bool,
     update: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     restart: Option<RestartClick>,
+    whats_new: Option<AnyElement>,
 ) -> Option<Div> {
     let text = state.text(w)?;
     let (ink, _, wash) = tone_colors(if matches!(state, UpdateState::Failed(..)) {
@@ -212,6 +213,7 @@ pub fn update_banner(
             .text_size(px(13.))
             .font_weight(FontWeight::SEMIBOLD)
             .child(div().flex_1().min_w_0().child(text))
+            .children(whats_new)
             .when_some(
                 state
                     .button(w)
@@ -2999,6 +3001,7 @@ mod banner_tests {
                 self.busy,
                 move |_, _, _| updated.set(updated.get() + 1),
                 restart,
+                None,
             ))
         }
     }
