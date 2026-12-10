@@ -1343,7 +1343,9 @@ fn run_installer_on(machine: &str, hw_arm64: &str) -> (std::process::Output, boo
         ),
         (
             "sysctl",
-            format!("case \"$*\" in \"-n hw.optional.arm64\") echo '{hw_arm64}' ;; *) exit 1 ;; esac\n"),
+            format!(
+                "case \"$*\" in \"-n hw.optional.arm64\") echo '{hw_arm64}' ;; *) exit 1 ;; esac\n"
+            ),
         ),
         ("curl", format!("touch {}\nexit 99\n", called.display())),
     ];
