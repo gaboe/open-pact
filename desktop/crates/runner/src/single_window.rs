@@ -180,6 +180,10 @@ pub fn mutex_name(app: App, key: &str) -> String {
 /// this process opens its own, with its own link. A link that could not be handed over is shown in
 /// a message box, never written to a file. Off Windows nothing is claimed: macOS hands a link to the
 /// running app itself (see `Application::on_open_urls`), and Linux is not supported.
+#[allow(
+    clippy::print_stderr,
+    reason = "the text is the answer of a console start, and the message box is for the others"
+)]
 pub fn claim_or_exit(app: App, title: &str) {
     #[cfg(windows)]
     {
@@ -224,10 +228,6 @@ pub fn claim_or_exit(app: App, title: &str) {
             );
             if !failed.is_empty() {
                 let text = not_handed_text(&failed);
-                #[allow(
-                    clippy::print_stderr,
-                    reason = "the text is the answer of a console start, and the message box is for the others"
-                )]
                 eprintln!("{text}");
                 windows::message(title, &text);
             }

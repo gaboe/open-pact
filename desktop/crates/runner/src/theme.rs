@@ -272,12 +272,8 @@ pub const DARK: Palette = Palette {
 };
 
 impl Palette {
-    pub fn is_dark(&self) -> bool {
-        self == &DARK
-    }
-
     pub fn appearance(&self) -> Appearance {
-        if self.is_dark() {
+        if self == &DARK {
             Appearance::Dark
         } else {
             Appearance::Light
@@ -381,9 +377,9 @@ mod tests {
     fn the_active_palette_is_the_one_that_was_set() {
         assert_eq!(pal(), &LIGHT);
         activate(&DARK);
-        assert!(pal().is_dark());
+        assert_eq!(pal().appearance(), Appearance::Dark);
         activate(&LIGHT);
-        assert!(!pal().is_dark());
+        assert_eq!(pal().appearance(), Appearance::Light);
     }
 
     #[test]

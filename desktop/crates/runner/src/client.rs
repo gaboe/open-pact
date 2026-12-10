@@ -77,7 +77,7 @@ pub enum InstallKind {
 /// deciding which apps count as package installs.
 const PKGUTIL: &str = "/usr/sbin/pkgutil";
 
-/// MacPackage only on `platform` macOS, only for an app that `same` finds to be the folder its package
+/// MacPackage only when `platform` is Mac, only for an app that `same` finds to be the folder its package
 /// installs to (device and inode, as install-desktop.sh compares them with -ef), only when
 /// `receipt` finds the package, and only when `root_owns` says root owns that app on disk and it
 /// is no link. A zip copy that a person dragged to /Applications is owned by that person, so it

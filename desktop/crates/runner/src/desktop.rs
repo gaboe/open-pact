@@ -375,7 +375,7 @@ pub fn check_prompt(words: &Words, outcome: &CheckOutcome, current: &str) -> Che
 
 /// Whether a step runs now: a check with its dialog, or an update.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Activity {
+enum Activity {
     Idle,
     Running,
 }
@@ -388,7 +388,7 @@ impl From<bool> for Activity {
 
 /// Whether the menu action may start a check now. It waits while a check or its dialog is open,
 /// and while an update runs.
-pub fn may_check_now(check: Activity, update: Activity) -> bool {
+fn may_check_now(check: Activity, update: Activity) -> bool {
     check == Activity::Idle && update == Activity::Idle
 }
 
@@ -1327,7 +1327,15 @@ impl AssetSource for AppAssets {
 /// for dark, and for System the one of the appearance that the OS gives now.
 pub fn theme_icons() -> Vec<gpui_kit_assets::IconName> {
     use gpui_kit_assets::IconName::{Moon, Sun};
-    vec![Sun, Moon, if pal().is_dark() { Moon } else { Sun }]
+    vec![
+        Sun,
+        Moon,
+        if pal().appearance() == Appearance::Dark {
+            Moon
+        } else {
+            Sun
+        },
+    ]
 }
 
 /// A card of the status screen: white on the page, a thin rule, rounded.
@@ -1771,7 +1779,7 @@ fn restyle(choice: ThemeChoice, os: Appearance, cx: &mut App) {
     let palette = resolve(choice, os);
     activate(palette);
     Theme::change(
-        if palette.is_dark() {
+        if palette.appearance() == Appearance::Dark {
             ThemeMode::Dark
         } else {
             ThemeMode::Light
@@ -1808,7 +1816,7 @@ fn style_components(theme: &mut Theme, p: &Palette) {
     theme.border = color(p.field_border);
     // The text and the outline of a danger button: the failure text, which reads at AA on its wash.
     theme.danger = color(p.bad);
-    if p.is_dark() {
+    if p.appearance() == Appearance::Dark {
         // The library draws the outline of a danger button at about half of this colour over the
         // card, so the paler failure ink is what lifts that outline to 3:1.
         theme.danger = color(p.bad_ink);
@@ -1875,7 +1883,7 @@ pub fn toml_highlight_theme(
     p: &Palette,
 ) -> std::sync::Arc<gpui_component::highlighter::HighlightTheme> {
     use gpui_component::highlighter::HighlightTheme;
-    let base = if p.is_dark() {
+    let base = if p.appearance() == Appearance::Dark {
         HighlightTheme::default_dark()
     } else {
         HighlightTheme::default_light()
