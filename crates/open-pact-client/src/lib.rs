@@ -2770,7 +2770,9 @@ fn last_claim_denied(home: &Home) -> bool {
         .is_ok_and(|records| records.last().is_some_and(is_denial))
 }
 
-/// The gateway accepted this send and the log in its answer verified: a successful send.
+/// The gateway accepted this send: a successful send, unless a later record of the same bytes
+/// marks it `unverified` (the log in its answer did not verify). That later record is no send of
+/// its own and is no acceptance here; the reader that finds the first record must look for it.
 pub(crate) fn is_acceptance(record: &locallog::Record) -> bool {
     !record.unverified
         && record
@@ -15133,7 +15135,11 @@ grace = "1d"
         assert_eq!(sent_claims(&fixture), 1);
         // The record of the accepted response is kept, and the send does not count as verified.
         let records = locallog::read(&fixture.home.file("claims.jsonl")).unwrap();
-        assert_eq!(records.len(), 1);
+        assert_eq!(
+            records.len(),
+            2,
+            "the record, then the same bytes marked unverified"
+        );
         assert_eq!(records[0].status, Some(200));
         assert!(
             matches!(
@@ -15142,9 +15148,15 @@ grace = "1d"
             ),
             "the accepted response is recorded"
         );
-        assert!(
-            records[0].unverified && !is_acceptance(&records[0]),
-            "a send whose log was not verified is no successful send"
+        assert!(!records[0].unverified && records[1].unverified);
+        assert_eq!(records[0].sent_sha256, records[1].sent_sha256);
+        assert_eq!(
+            crate::sent_data::read(&fixture.home, None)
+                .unwrap()
+                .sends
+                .len(),
+            1,
+            "the pair is one send"
         );
         assert_eq!(
             background::background(
@@ -15237,17 +15249,8 @@ grace = "1d"
             "the accepted response is recorded"
         );
         assert!(
-            records[0].unverified && !is_acceptance(&records[0]),
-            "a send whose log was not verified is no successful send"
-        );
-        assert_eq!(
-            background::background(
-                &fixture.home.0,
-                time::OffsetDateTime::now_utc().unix_timestamp()
-            )
-            .last_check,
-            None,
-            "and the background state does not show it as the last check"
+            !records[0].unverified && is_acceptance(&records[0]),
+            "the gateway accepted it, and nothing took that back"
         );
         assert!(!DeviceConfig::load(&fixture.home).unwrap().verified_send);
         // The next join asks, and its line says that a send happened.
@@ -15262,6 +15265,48 @@ grace = "1d"
             needed.steps
         );
         assert_eq!(sent_claims(&fixture), 1, "nothing more was sent");
+    }
+
+    #[tokio::test]
+    async fn the_record_of_an_accepted_send_is_written_before_its_checkpoint_check_starts() {
+        // The consistency proof that the check of the accepted response needs never arrives, so
+        // the check stays in its verification. A killed process stops it there.
+        let fixture = claim_fixture_slow(
+            None,
+            |signed| signed.to_string(),
+            grown_checkpoint,
+            valid_pair,
+            None,
+            None,
+            (Duration::from_secs(600), json!([])),
+        )
+        .await;
+        let mut config = DeviceConfig::load(&fixture.home).unwrap();
+        config.setup_answered = true;
+        config.join_approval = None;
+        config.save(&fixture.home).unwrap();
+        let executable = executable();
+        let run = check_run(&fixture.home, false, &executable, false);
+        tokio::pin!(run);
+        let proof_asked = async {
+            while !fixture
+                .gateway
+                .requests()
+                .iter()
+                .any(|line| line.starts_with("GET /v1/log/proof/consistency"))
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::select! {
+            result = &mut run => panic!("the check ended before the proof: {}", result.is_ok()),
+            () = proof_asked => {}
+        }
+        // The check is inside its verification and is not dropped: the file already holds the send.
+        let records = locallog::read(&fixture.home.file("claims.jsonl")).unwrap();
+        assert_eq!(records.len(), 1, "the accepted response is recorded");
+        assert!(is_acceptance(&records[0]));
+        assert!(claims_may_have_been_sent(&fixture.home));
     }
 
     #[tokio::test]

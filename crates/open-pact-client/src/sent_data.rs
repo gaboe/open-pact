@@ -11,8 +11,8 @@ use crate::{Home, locallog, status};
 /// What the gateway decided about a send, as the log shows it.
 ///
 /// A send whose answer is lost, incomplete or unusable has no result: that is no verdict, and the
-/// log does not say more. The log also does not keep whether the client checked the checkpoint of
-/// an accepted answer, so no send has a result for that.
+/// log does not say more. A send whose accepted answer failed the checkpoint check has a second
+/// record with the same bytes (`Record::unverified`): it is the same send, so it is listed once.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SendResult {
@@ -105,6 +105,7 @@ pub(crate) fn read(home: &Home, limit: Option<usize>) -> Result<SentData> {
     let sends = records
         .iter()
         .rev()
+        .filter(|(_, record)| !record.unverified)
         .map(|(id, record)| send_of(*id, record, identity.as_ref()))
         .collect::<Result<Vec<_>>>()?;
     Ok(SentData {

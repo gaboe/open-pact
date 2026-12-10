@@ -540,15 +540,11 @@ impl Prepared {
             Some(claim.device.to_string()),
         );
         let response = serde_json::from_slice::<Response>(&received);
-        // An acceptance is kept once the log in its answer is checked, marked unverified when that
-        // check fails or is cut off, so that it never counts as a successful send. Every other
-        // answer is kept at once.
-        let mut accepted = None;
-        if status.is_success() && matches!(response, Ok(Response::Accepted { .. })) {
-            accepted = Some(AcceptedRecord::new(home.file("claims.jsonl"), record));
-        } else {
-            crate::locallog::append_record(&home.file("claims.jsonl"), &record)?;
-        }
+        // Every answer is kept at once, before anything else can fail or be cut off: this is the
+        // proof of the send. An acceptance whose log then fails to verify gets a second record
+        // below, which takes it back as a successful send.
+        let claims_path = home.file("claims.jsonl");
+        crate::locallog::append_record(&claims_path, &record)?;
 
         println!(
             "Sent {} results for {}:",
@@ -592,8 +588,14 @@ impl Prepared {
                         Err(error) => Err(error),
                     },
                 };
-                if let Some(accepted) = accepted {
-                    accepted.keep(matches!(checked, Ok(Ok(_))))?;
+                if !matches!(checked, Ok(Ok(_))) {
+                    // The same bytes again, marked unverified: the send happened, and the answer
+                    // is not proven. The reader of the log counts the pair as no successful send.
+                    let mut unverified = record;
+                    unverified.unverified = true;
+                    if let Err(error) = crate::locallog::append_record(&claims_path, &unverified) {
+                        eprintln!("warning: could not keep that the answer is unverified: {error}");
+                    }
                 }
                 match checked? {
                     Ok(cp) => verified = cp,
@@ -686,44 +688,6 @@ impl Prepared {
         } else {
             Outcome::Denied { reasons, changed }
         })
-    }
-}
-
-/// The record of an accepted send, until the log in the answer is checked: `keep` appends it with
-/// the result of that check. Dropped before that, because the check was cut off or stopped by an
-/// error, it is appended as unverified: the send happened, and the answer is not proven.
-struct AcceptedRecord {
-    path: std::path::PathBuf,
-    record: Option<crate::locallog::Record>,
-}
-
-impl AcceptedRecord {
-    fn new(path: std::path::PathBuf, record: crate::locallog::Record) -> Self {
-        Self {
-            path,
-            record: Some(record),
-        }
-    }
-
-    fn keep(mut self, verified: bool) -> std::io::Result<()> {
-        match self.record.take() {
-            Some(mut record) => {
-                record.unverified = !verified;
-                crate::locallog::append_record(&self.path, &record)
-            }
-            None => Ok(()),
-        }
-    }
-}
-
-impl Drop for AcceptedRecord {
-    fn drop(&mut self) {
-        if let Some(mut record) = self.record.take() {
-            record.unverified = true;
-            if let Err(error) = crate::locallog::append_record(&self.path, &record) {
-                eprintln!("warning: could not keep the record of the send: {error}");
-            }
-        }
     }
 }
 

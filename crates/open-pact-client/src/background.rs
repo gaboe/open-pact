@@ -218,7 +218,8 @@ struct Answers {
 /// the log that the job and a manual `check` both append to. Only records of the current enrolment
 /// (its pseudonym and its gateway) count. A verdict is an acceptance that verified or a signed
 /// denial: an answer that is none (a refused nonce, a 5xx, an acceptance whose log did not verify)
-/// neither blocks nor clears. Only the end of the log is read, as far back as `ANSWERS_BYTES`, so
+/// neither blocks nor clears. An acceptance whose log did not verify is one that a later record of
+/// the same bytes, marked `unverified`, takes back. Only the end of the log is read, as far back as `ANSWERS_BYTES`, so
 /// the cost does not grow with the log. A log that does not read says nothing.
 fn read_answers(home: &Home, enrolment: &crate::Enrolment) -> Answers {
     let path = home.file("claims.jsonl");
@@ -229,9 +230,20 @@ fn read_answers(home: &Home, enrolment: &crate::Enrolment) -> Answers {
             && record.device.as_deref() == Some(enrolment.device.as_str())
     };
     let newest = |wanted: fn(&locallog::Record) -> bool| {
-        locallog::newest_where(&path, ANSWERS_BYTES, |record| own(record) && wanted(record))
-            .ok()
-            .flatten()
+        // The log is read from its end, so the record that takes an acceptance back comes first.
+        let mut taken_back = std::collections::HashSet::new();
+        locallog::newest_where(&path, ANSWERS_BYTES, |record| {
+            if !own(record) {
+                return false;
+            }
+            if record.unverified {
+                taken_back.insert(record.sent_sha256.clone());
+                return false;
+            }
+            !taken_back.contains(&record.sent_sha256) && wanted(record)
+        })
+        .ok()
+        .flatten()
     };
     Answers {
         last_send: newest(crate::is_acceptance)
@@ -853,18 +865,20 @@ mod tests {
         wake_at(&home, NOW - 30);
         set_time(&home.file(schedule::APPLIED), NOW - 55 * 60 - 1);
         let enrolment = home.enrolment().unwrap();
+        // The record of the send, then the same bytes marked unverified, as `check` writes them.
         let unverified = |secs: i64| {
             let mut record = locallog::make_record(
-                b"{}",
+                &secs.to_le_bytes(),
                 ACCEPTED.as_bytes(),
                 Some(200),
                 crate::sent_data::origin_of(&enrolment.gateway),
                 Some(enrolment.device.to_string()),
             );
-            record.unverified = true;
             record.time = open_pact_core::timestamp::rfc3339_secs(
                 time::OffsetDateTime::from_unix_timestamp(secs).unwrap(),
             );
+            locallog::append_record(&home.file("claims.jsonl"), &record).unwrap();
+            record.unverified = true;
             locallog::append_record(&home.file("claims.jsonl"), &record).unwrap();
         };
         unverified(NOW - 300);

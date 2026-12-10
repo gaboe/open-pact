@@ -25,8 +25,9 @@ pub struct Record {
     /// this field have none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device: Option<String>,
-    /// The gateway accepted the claim, but the transparency log in its answer did not verify. Such
-    /// a send is kept as evidence and never counts as a successful one.
+    /// A second record of an accepted send, with the same bytes: the transparency log in the
+    /// answer did not verify. It follows the first record of that send, and the pair never counts
+    /// as a successful send.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unverified: bool,
 }
