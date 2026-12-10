@@ -7,6 +7,7 @@ use gpui_component::{
     Sizable, WindowExt,
     button::{Button, ButtonVariants},
     dialog::DialogEntrance,
+    spinner::Spinner,
     text::TextView,
 };
 use runner::whats_new;
@@ -21,14 +22,11 @@ pub type Closed = Rc<dyn Fn(&mut Window, &mut App)>;
 pub type Fetch = fn(&str) -> Result<String, String>;
 
 /// Where the notes of the dialog come from.
-#[derive(Clone, Copy)]
 pub enum Source {
-    /// The notes of the release, fetched when the dialog opens.
+    /// The notes of the release, fetched when the dialog opens. A failed fetch shows the release page.
     Fetch(Fetch),
     /// Notes that the app carries.
     Given(&'static str),
-    /// No notes: the dialog shows the release page instead.
-    Unavailable,
 }
 
 enum Notes {
@@ -38,7 +36,7 @@ enum Notes {
 }
 
 /// The content of the notes dialog. The text fills in when the fetch ends.
-pub struct NotesView {
+struct NotesView {
     words: &'static Words,
     version: String,
     notes: Notes,
@@ -50,8 +48,14 @@ impl Render for NotesView {
         let w = self.words;
         match &self.notes {
             Notes::Loading => div()
+                .flex()
+                .items_center()
+                .gap_2()
                 .text_size(px(13.))
+                .child(Spinner::new().small())
                 .child(w.update.notes_loading)
+                .probe("release-notes-loading")
+                .text(w.update.notes_loading)
                 .into_any_element(),
             Notes::Ready(text) => {
                 let scrolled = self.scroll.clone();
@@ -62,6 +66,7 @@ impl Render for NotesView {
                     .track_scroll(&self.scroll)
                     .child(TextView::markdown("release-notes-text", text.clone()))
                     .probe("release-notes")
+                    .text(text.clone())
                     .scroll_y()
                     .scroll_offset(move || scrolled.offset())
                     .into_any_element()
@@ -73,7 +78,12 @@ impl Render for NotesView {
                     .flex_col()
                     .gap_3()
                     .text_size(px(13.))
-                    .child(div().child(w.update.notes_unavailable))
+                    .child(
+                        div()
+                            .child(w.update.notes_unavailable)
+                            .probe("release-notes-unavailable")
+                            .text(w.update.notes_unavailable),
+                    )
                     .child(
                         Button::new("release-page")
                             .label(w.update.release_page_button)
@@ -100,7 +110,6 @@ pub fn open(
     let notes = match source {
         Source::Fetch(_) => Notes::Loading,
         Source::Given(text) => Notes::Ready(text.into()),
-        Source::Unavailable => Notes::Unavailable,
     };
     let view = cx.new(|_| NotesView {
         words,

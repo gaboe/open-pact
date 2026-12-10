@@ -14,6 +14,9 @@
       "press": "id:whats-new-button"
     },
     {
+      "wait_for": "text:Poznámky k vydání nejsou dostupné."
+    },
+    {
       "wait_for": "id:release-page-button"
     },
     {

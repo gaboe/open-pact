@@ -225,7 +225,16 @@ pub fn manifest_version(manifest: &str) -> Option<String> {
     let value: Value = serde_json::from_str(manifest).ok()?;
     let version = value.get("version")?.as_str()?.trim();
     let version = version.strip_prefix('v').unwrap_or(version);
-    version_key(version).map(|_| version.to_owned())
+    release_version(version)
+}
+
+/// `text` when it is a release version: semver with no build part and nothing else around it. The
+/// notes of an offered version go into a URL, so nothing else may pass.
+fn release_version(text: &str) -> Option<String> {
+    semver::Version::parse(text)
+        .ok()
+        .filter(|version| version.build.is_empty())
+        .map(|_| text.to_owned())
 }
 
 /// The version in a GitHub latest-release redirect URL, without a leading `v`.
@@ -240,12 +249,11 @@ pub fn latest_version(redirect_url: &str) -> Result<String, &'static str> {
         return Err("latest release URL has an invalid tag path");
     }
     let version = tag.strip_prefix('v').unwrap_or(tag);
-    version_key(version)
-        .map(|_| version.to_owned())
-        .ok_or("latest release URL has an invalid version tag")
+    release_version(version).ok_or("latest release URL has an invalid version tag")
 }
 
-/// True when `latest` is a higher version than `current`. A prerelease sorts before its release.
+/// True when `latest` is a higher version than `current` by semver precedence: a prerelease sorts
+/// before its release, and `rc.1` before `rc.2`.
 pub fn newer(latest: &str, current: &str) -> bool {
     matches!((version_key(latest), version_key(current)), (Some(latest), Some(current)) if latest > current)
 }
@@ -972,6 +980,19 @@ impl UpdateState {
     pub fn installed(&self) -> Option<&str> {
         match self {
             Self::Done(version) | Self::RestartWindows(version) => Some(version),
+            _ => None,
+        }
+    }
+
+    /// The version of an offer that nothing has installed yet: its release notes are there to read.
+    /// An offer that this app cannot start itself (an administrator window, a global Scoop install)
+    /// and the retry of a failed update count.
+    pub fn offered(&self) -> Option<&str> {
+        match self {
+            Self::Available(version) | Self::Elevated(version) | Self::ScoopGlobal(version) => {
+                Some(version)
+            }
+            Self::Failed(version, _) if newer(version, CURRENT) => Some(version),
             _ => None,
         }
     }
@@ -2457,6 +2478,51 @@ mod tests {
         assert!(newer("0.2.0", "0.2.0-rc.1"));
         assert!(!newer("0.2.0-rc.1", "0.2.0"));
         assert!(!newer("latest", "0.1.0"));
+    }
+
+    #[test]
+    fn newer_orders_prereleases_by_semver_precedence() {
+        assert!(newer("0.13.0-rc.2", "0.13.0-rc.1"));
+        assert!(!newer("0.13.0-rc.1", "0.13.0-rc.2"));
+        assert!(newer("0.13.0-rc.10", "0.13.0-rc.9"));
+        assert!(newer("0.13.0-rc.1", "0.13.0-beta.2"));
+        assert!(!newer("0.13.0-rc.1", "0.13.0-rc.1"));
+        assert!(!newer("0.13.0-rc.1+build.2", "0.13.0-rc.1+build.1"));
+    }
+
+    #[test]
+    fn a_release_version_has_no_build_part_and_nothing_around_it() {
+        for bad in [
+            "0.2.0+build",
+            "0.2.0 ",
+            "vv0.2.0",
+            "0.2",
+            "0.2.0/../x",
+            "0.2.0-",
+        ] {
+            let url = format!("https://github.com/gaboe/open-pact/releases/tag/{bad}");
+            assert!(latest_version(&url).is_err(), "{bad}");
+        }
+        assert_eq!(manifest_version(r#"{"version":"0.10.3+x"}"#), None);
+    }
+
+    #[test]
+    fn every_unstarted_offer_has_notes_to_read() {
+        let version = || "9.9.9".to_owned();
+        assert_eq!(UpdateState::Available(version()).offered(), Some("9.9.9"));
+        assert_eq!(UpdateState::Elevated(version()).offered(), Some("9.9.9"));
+        assert_eq!(UpdateState::ScoopGlobal(version()).offered(), Some("9.9.9"));
+        assert_eq!(
+            UpdateState::Failed(version(), "x".into()).offered(),
+            Some("9.9.9")
+        );
+        assert_eq!(
+            UpdateState::Failed(CURRENT.into(), "x".into()).offered(),
+            None
+        );
+        assert_eq!(UpdateState::Running(version()).offered(), None);
+        assert_eq!(UpdateState::Done(version()).offered(), None);
+        assert_eq!(UpdateState::None.offered(), None);
     }
 
     #[test]

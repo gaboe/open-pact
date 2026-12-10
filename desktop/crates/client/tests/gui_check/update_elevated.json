@@ -1,0 +1,26 @@
+{
+  "size": [
+    520,
+    680
+  ],
+  "steps": [
+    {
+      "wait_for": "id:whats-new-button"
+    },
+    {
+      "png": "offer"
+    },
+    {
+      "press": "id:whats-new-button"
+    },
+    {
+      "wait_for": "text:## Fictional release\n\n- Fictional change 1 for the GUI check.\n- Fictional change 2 for the GUI check.\n- Fictional change 3 for the GUI check.\n- Fictional change 4 for the GUI check.\n- Fictional change 5 for the GUI check.\n- Fictional change 6 for the GUI check.\n- Fictional change 7 for the GUI check.\n- Fictional change 8 for the GUI check.\n- Fictional change 9 for the GUI check.\n- Fictional change 10 for the GUI check.\n- Fictional change 11 for the GUI check.\n- Fictional change 12 for the GUI check.\n- Fictional change 13 for the GUI check.\n- Fictional change 14 for the GUI check.\n- Fictional change 15 for the GUI check.\n- Fictional change 16 for the GUI check.\n- Fictional change 17 for the GUI check.\n- Fictional change 18 for the GUI check.\n- Fictional change 19 for the GUI check.\n- Fictional change 20 for the GUI check.\n- Fictional change 21 for the GUI check.\n- Fictional change 22 for the GUI check.\n- Fictional change 23 for the GUI check.\n- Fictional change 24 for the GUI check.\n"
+    },
+    {
+      "tree": "notes"
+    },
+    {
+      "png": "notes"
+    }
+  ]
+}

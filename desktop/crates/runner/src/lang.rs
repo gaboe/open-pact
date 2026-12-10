@@ -4,7 +4,7 @@
 use crate::file_lock;
 use crate::theme::{self, ThemeChoice};
 use crate::words::{self, Words};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -60,9 +60,22 @@ pub struct Settings {
     #[serde(default, deserialize_with = "theme::lenient")]
     pub theme: ThemeChoice,
     /// The version that the app started with last. A first start has none, so a fresh install
-    /// shows no "What's new" notice. A file that was written before this field has none too.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// shows no "What's new" notice. A file that was written before this field has none too, and a
+    /// value that is not a string is none, so a damaged version never costs the language or the theme.
+    #[serde(
+        default,
+        deserialize_with = "lenient_version",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub last_seen_version: Option<String>,
+}
+
+/// Reads the saved version. Anything but a string gives none.
+fn lenient_version<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D::Error> {
+    Ok(match serde_json::Value::deserialize(deserializer)? {
+        serde_json::Value::String(text) => Some(text),
+        _ => None,
+    })
 }
 
 /// `open-pact-app/settings.json` in the OS config folder, such as `~/Library/Application Support`.
@@ -650,6 +663,30 @@ mod last_seen_tests {
         assert_eq!(stored.last_seen_version.as_deref(), Some("0.12.0"));
         assert_eq!(stored.language, Some(Lang::Cs));
         assert_eq!(stored.theme, ThemeChoice::Dark);
+    }
+
+    #[test]
+    fn a_damaged_version_keeps_the_language_and_the_theme() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        for damaged in ["123", "null", "[]", "{}", "true"] {
+            std::fs::write(
+                &path,
+                format!(r#"{{"language":"cs","theme":"dark","last_seen_version":{damaged}}}"#),
+            )
+            .unwrap();
+            let stored = load(&path).unwrap();
+            assert_eq!(stored.language, Some(Lang::Cs), "{damaged}");
+            assert_eq!(stored.theme, ThemeChoice::Dark, "{damaged}");
+            assert_eq!(stored.last_seen_version, None, "{damaged}");
+            assert_eq!(start_last_seen(Some(&path)), None, "{damaged}");
+            // The next save of either choice keeps the other one, and the version heals.
+            assert_eq!(save_choice(Some(&path), Lang::En), None);
+            let stored = load(&path).unwrap();
+            assert_eq!(stored.theme, ThemeChoice::Dark, "{damaged}");
+            assert_eq!(save_last_seen(Some(&path), "0.12.0"), None);
+            assert_eq!(start_last_seen(Some(&path)).as_deref(), Some("0.12.0"));
+        }
     }
 
     #[test]

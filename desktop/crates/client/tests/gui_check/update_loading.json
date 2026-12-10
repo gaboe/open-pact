@@ -1,0 +1,17 @@
+{
+  "size": [
+    520,
+    680
+  ],
+  "steps": [
+    {
+      "wait_for": "id:release-notes"
+    },
+    {
+      "tree": "loaded"
+    },
+    {
+      "png": "loaded"
+    }
+  ]
+}

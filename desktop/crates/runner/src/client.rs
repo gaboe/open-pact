@@ -239,23 +239,32 @@ pub fn version(runner: &Runner, path: &Path) -> Result<String, String> {
         .into())
 }
 
-/// Orders `open-pact-client 0.6.0` style version lines. A prerelease sorts before its release.
-pub(crate) fn version_key(text: &str) -> Option<(Vec<u64>, bool)> {
+/// Orders `open-pact-client 0.6.0` style version lines by semver precedence: a prerelease sorts
+/// before its release, and `rc.1` before `rc.2`. A core with fewer than three numbers is padded with
+/// zeros, and a build part (`+...`) does not count.
+pub(crate) fn version_key(text: &str) -> Option<semver::Version> {
     let token = text.split_whitespace().last()?;
     let token = token.strip_prefix('v').unwrap_or(token);
     let token = token.split('+').next()?;
     let (core, prerelease) = match token.split_once('-') {
-        Some((core, _)) => (core, true),
-        None => (token, false),
+        Some((core, prerelease)) => (core, Some(prerelease)),
+        None => (token, None),
     };
-    let mut numbers = core
+    let numbers = core
         .split('.')
         .map(|part| part.parse::<u64>().ok())
         .collect::<Option<Vec<_>>>()?;
-    if numbers.len() < 3 {
-        numbers.resize(3, 0);
+    let [major, minor, patch] = match numbers[..] {
+        [major] => [major, 0, 0],
+        [major, minor] => [major, minor, 0],
+        [major, minor, patch] => [major, minor, patch],
+        _ => return None,
+    };
+    let mut version = semver::Version::new(major, minor, patch);
+    if let Some(prerelease) = prerelease {
+        version.pre = semver::Prerelease::new(prerelease).ok()?;
     }
-    Some((numbers, !prerelease))
+    Some(version)
 }
 
 /// The program that the per-user Windows job runs: the same `schedule run` as the command line

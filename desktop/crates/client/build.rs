@@ -17,10 +17,14 @@ fn release_notes() {
     let version = std::env::var("CARGO_PKG_VERSION").expect("cargo sets the package version");
     let manifest =
         PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").expect("cargo sets the manifest dir"));
-    let source = manifest
-        .join("../../../docs/release-notes")
-        .join(format!("v{version}.md"));
-    println!("cargo:rerun-if-changed={}", source.display());
+    let folder = manifest.join("../../../docs/release-notes");
+    let source = folder.join(format!("v{version}.md"));
+    // The folder, not the file: Cargo counts a watched path that does not exist as changed, so a
+    // version without a notes file would run this script at every build. A new file in the folder
+    // still reruns it.
+    if folder.is_dir() {
+        println!("cargo:rerun-if-changed={}", folder.display());
+    }
     if source.is_file() {
         let out = PathBuf::from(std::env::var("OUT_DIR").expect("cargo sets OUT_DIR"))
             .join("release-notes.md");

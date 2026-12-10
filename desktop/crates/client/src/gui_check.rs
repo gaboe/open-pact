@@ -6,10 +6,14 @@
 //! time is the macOS default, instead of the pending rules. OPEN_PACT_GUI_CHECK_SAMPLE=fix shows
 //! the cards to fix with their fix buttons, in English. update_available shows an offered update
 //! with fictional notes, update_unavailable the same offer whose notes cannot be fetched, and
-//! just_updated the notice after an update with the notes that the build carries. A script named
+//! just_updated the notice after an update with fictional embedded notes, and just_updated_nonotes
+//! the same notice of a build without a notes file. update_loading keeps the dialog loading for a
+//! moment, and update_elevated is an offer that this app cannot start itself. A script named
 //! after a sample picks it without the variable. just_updated_esc and just_updated_close end the
 //! notice by Esc and by the Close button, and the check then asserts that the notice is gone from
 //! the tree named "after" and that the version was saved (to a temp file, not to the settings).
+//! just_updated_slow_save does the same while the settings file is locked, and asserts that the
+//! save counts as pending, which is what the wait of a quit looks at.
 //!
 //! OPEN_PACT_GUI_CHECK_SCRIPT=<file.json> OPEN_PACT_GUI_CHECK_OUT=<dir> \
 //!     cargo test -p open-pact-app gui_check -- --nocapture
@@ -45,6 +49,9 @@ fn unavailable_notes(_: &str) -> Result<String, String> {
     Err("the GUI check has no network".into())
 }
 
+/// The notes that the notice after an update opens, in place of the ones that the build carries.
+const EMBEDDED_NOTES: &str = "## Fictional embedded notes\n\n- A fictional change.";
+
 #[test]
 fn gui_check() {
     let (Ok(script_path), Ok(out)) = (
@@ -71,7 +78,12 @@ fn gui_check() {
     });
     // A script of the notice that ends it ("just_updated_esc", "just_updated_close") must leave the
     // notice gone and the version saved. The version goes to a temp file, never to the user's settings.
-    let dismissed = sample.starts_with("just_updated_");
+    // "just_updated_slow_save" ends it while the settings file is locked: the version must still be
+    // saved before a quit, which waits for the saves that run.
+    let dismissed = matches!(
+        sample.as_str(),
+        "just_updated_esc" | "just_updated_close" | "just_updated_slow_save"
+    );
     let saved =
         std::env::temp_dir().join(format!("open-pact-gui-check-{}.json", std::process::id()));
     let _ = std::fs::remove_file(&saved);
@@ -98,6 +110,7 @@ fn gui_check() {
             theme.motion.duration_normal = std::time::Duration::ZERO
         })
     });
+    let app_view = std::rc::Rc::new(std::cell::RefCell::new(None));
     let handle = cx
         .open_window(size(px(width as f32), px(height as f32)), |window, cx| {
             let view = cx.new(|cx| {
@@ -126,9 +139,20 @@ fn gui_check() {
                         app.update = UpdateState::Available("0.12.1".into());
                         app.notes_fetch = unavailable_notes;
                     }
+                    s if s.starts_with("update_loading") => {
+                        app.update = UpdateState::Available("0.12.1".into());
+                        app.notes_fetch = fictional_notes;
+                    }
+                    // An offer that the app cannot start itself still has its notes to read.
+                    s if s.starts_with("update_elevated") => {
+                        app.update = UpdateState::Elevated("0.12.1".into());
+                        app.notes_fetch = fictional_notes;
+                    }
                     s if s.starts_with("just_updated") => {
-                        app.just_updated = Some(runner::update::CURRENT.into());
+                        app.just_updated = true;
                         app.last_seen_path = Some(saved.clone());
+                        // "just_updated_nonotes" is a build without the notes file.
+                        app.release_notes = (s != "just_updated_nonotes").then_some(EMBEDDED_NOTES);
                     }
                     _ => {}
                 }
@@ -140,19 +164,80 @@ fn gui_check() {
                 }
                 app
             });
+            *app_view.borrow_mut() = Some(view.clone());
             cx.new(|cx| Root::new(view, window, cx))
         })
         .expect("headless Metal window");
+    // The settings file is locked while the notice ends, so the save of the version has to wait for
+    // the lock. The background task of this headless app runs on the thread of the check, so the
+    // check cannot watch it from there: a thread of its own asks, as a quit does, whether a save is
+    // pending, and the thread that holds the lock lets go when the answer is yes (or after 2.5 s,
+    // which is before the save gives up on the lock).
+    let pending_seen = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let held = (sample == "just_updated_slow_save").then(|| {
+        let (locked, ready) = std::sync::mpsc::channel();
+        let path = saved.clone();
+        let seen = pending_seen.clone();
+        let holder = std::thread::spawn(move || {
+            let _lock = runner::file_lock::lock(&path).expect("the check locks the settings file");
+            locked.send(()).expect("the check waits for the lock");
+            let begun = std::time::Instant::now();
+            while !seen.load(std::sync::atomic::Ordering::SeqCst)
+                && begun.elapsed() < std::time::Duration::from_millis(2500)
+            {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        });
+        ready.recv().expect("the lock is taken");
+        let seen = pending_seen.clone();
+        let watcher = std::thread::spawn(move || {
+            let begun = std::time::Instant::now();
+            while begun.elapsed() < std::time::Duration::from_secs(4) {
+                if !runner::file_lock::wait_for_saves(std::time::Duration::from_millis(1)) {
+                    seen.store(true, std::sync::atomic::Ordering::SeqCst);
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        });
+        (holder, watcher)
+    });
     let mut driver = GpuiDriver::from_context(cx, handle.into()).expect("the first frame draws");
+    // Every step of a script runs the fetch to its end before it looks, so a script never sees the
+    // loading state. This sample opens the dialog here and takes the picture of the loading dialog
+    // before the first step; the script then waits for the notes.
+    if sample.starts_with("update_loading") {
+        let view = app_view.borrow().clone().expect("the window made the view");
+        driver.cx().update(|cx| {
+            cx.update_window(handle.into(), |_, window, cx| {
+                view.update(cx, |app, cx| app.open_offer_notes(window, cx))
+            })
+            .expect("the window is open");
+        });
+        driver
+            .cx()
+            .capture_screenshot(handle.into())
+            .expect("the loading dialog draws")
+            .save(Path::new(&out).join("loading.png"))
+            .expect("the picture of the loading dialog is written");
+    }
     let code = rust_gui_testing_core::run(&mut driver, &script, Path::new(&out), Pictures::Write);
     assert_eq!(
         code,
         ExitCode::SUCCESS,
         "a step failed; read {out}/report.jsonl"
     );
+    if let Some((holder, watcher)) = held {
+        holder.join().expect("the holder ends");
+        watcher.join().expect("the watcher ends");
+        assert!(
+            pending_seen.load(std::sync::atomic::Ordering::SeqCst),
+            "the save of the version did not count as pending, so a quit would not wait for it"
+        );
+    }
     if dismissed {
         let stored = std::fs::read_to_string(&saved).unwrap_or_default();
-        let _ = std::fs::remove_file(&saved);
+        remove_saved(&saved);
         assert!(
             stored.contains(&format!(
                 "\"last_seen_version\":\"{}\"",
@@ -160,17 +245,7 @@ fn gui_check() {
             )),
             "the notice ended, but the version was not saved: {stored:?}"
         );
-        let after = std::fs::read_dir(&out)
-            .expect("the output folder")
-            .flatten()
-            .find(|entry| {
-                entry
-                    .file_name()
-                    .to_string_lossy()
-                    .ends_with("-tree-after.json")
-            })
-            .expect("the script writes a tree named \"after\" once the notice ended");
-        let tree = std::fs::read_to_string(after.path()).expect("the tree is readable");
+        let tree = tree_named(&out, "after");
         for gone in [
             "whats-new-notice-button",
             "whats-new-close-button",
@@ -182,6 +257,39 @@ fn gui_check() {
             );
         }
     } else {
-        let _ = std::fs::remove_file(&saved);
+        remove_saved(&saved);
     }
+    // A build without the notes file opens the release page: no dialog opens, and the notice stays.
+    if sample == "just_updated_nonotes" {
+        let tree = tree_named(&out, "after-press");
+        assert!(
+            tree.contains("whats-new-notice-button"),
+            "the notice went away"
+        );
+        assert!(
+            !tree.contains("whats-new-dialog-close"),
+            "a dialog opened, where the release page should have opened"
+        );
+    }
+}
+
+/// The temp file of the saved version, and the lock file that the save leaves beside it.
+fn remove_saved(saved: &Path) {
+    let _ = std::fs::remove_file(saved);
+    let mut lock = saved.as_os_str().to_owned();
+    lock.push(".lock");
+    let _ = std::fs::remove_file(lock);
+}
+
+/// The newest tree that a step named `name` wrote in `out`. A folder that an earlier run used holds
+/// trees of the same name, so the newest one is the one of this run.
+fn tree_named(out: &str, name: &str) -> String {
+    let suffix = format!("-tree-{name}.json");
+    let newest = std::fs::read_dir(out)
+        .expect("the output folder")
+        .flatten()
+        .filter(|entry| entry.file_name().to_string_lossy().ends_with(&suffix))
+        .max_by_key(|entry| entry.metadata().and_then(|meta| meta.modified()).ok())
+        .unwrap_or_else(|| panic!("the script writes a tree named \"{name}\""));
+    std::fs::read_to_string(newest.path()).expect("the tree is readable")
 }

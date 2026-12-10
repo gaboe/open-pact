@@ -1,0 +1,38 @@
+{
+  "size": [
+    520,
+    680
+  ],
+  "steps": [
+    {
+      "wait_for": "id:whats-new-notice-button"
+    },
+    {
+      "press": "id:whats-new-notice-button"
+    },
+    {
+      "wait_for": "text:## Fictional embedded notes\n\n- A fictional change."
+    },
+    {
+      "wait_for": "id:whats-new-dialog-close"
+    },
+    {
+      "tree": "open"
+    },
+    {
+      "png": "open"
+    },
+    {
+      "press": "id:whats-new-dialog-close"
+    },
+    {
+      "wait_for": "id:client-page"
+    },
+    {
+      "tree": "after"
+    },
+    {
+      "png": "after"
+    }
+  ]
+}

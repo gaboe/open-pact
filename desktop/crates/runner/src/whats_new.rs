@@ -1,27 +1,32 @@
 //! The "What's new" notice: the release notes of an offered update, and the decision at start whether
 //! the app has just been updated.
 
-use crate::update::{self, Platform, newer};
+use crate::client::version_key;
+use crate::update::{self, Platform};
 use std::path::Path;
 use std::process::Stdio;
 
 /// What the app does at start, given the version that it started with last.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub enum Start {
-    /// A first start, or a start after a downgrade: the current version is recorded, and nothing shows.
+    /// A first start, or a saved version that is not a version: the current version is recorded,
+    /// and nothing shows.
     Record,
-    /// The app runs a newer version than it last started with: the notice shows this version.
-    Updated(String),
-    /// The same version as last time: nothing changes.
+    /// The app runs a newer version than it last started with: the notice shows.
+    Updated,
+    /// The same version as last time, or an older one after a downgrade: nothing changes, so the
+    /// saved version stays and the notice that the user closed does not come back.
     Nothing,
 }
 
+/// Compares by semver precedence, prerelease part included.
 pub fn at_start(last_seen: Option<&str>, current: &str) -> Start {
-    match last_seen {
-        None => Start::Record,
-        Some(seen) if seen == current => Start::Nothing,
-        Some(seen) if newer(current, seen) => Start::Updated(current.to_owned()),
-        Some(_) => Start::Record,
+    let Some(seen) = last_seen.and_then(version_key) else {
+        return Start::Record;
+    };
+    match version_key(current) {
+        Some(current) if current > seen => Start::Updated,
+        _ => Start::Nothing,
     }
 }
 
@@ -64,17 +69,20 @@ mod tests {
 
     #[test]
     fn a_newer_version_than_the_last_seen_one_is_the_update_notice() {
-        assert_eq!(
-            at_start(Some("0.11.0"), "0.12.0"),
-            Start::Updated("0.12.0".into())
-        );
+        assert_eq!(at_start(Some("0.11.0"), "0.12.0"), Start::Updated);
     }
 
     #[test]
     fn a_prerelease_of_the_same_version_counts_as_an_older_one() {
+        assert_eq!(at_start(Some("0.12.0-rc.1"), "0.12.0"), Start::Updated);
+    }
+
+    #[test]
+    fn the_next_prerelease_of_the_same_version_is_the_update_notice() {
+        assert_eq!(at_start(Some("0.13.0-rc.1"), "0.13.0-rc.2"), Start::Updated);
         assert_eq!(
-            at_start(Some("0.12.0-rc.1"), "0.12.0"),
-            Start::Updated("0.12.0".into())
+            at_start(Some("0.13.0-rc.9"), "0.13.0-rc.10"),
+            Start::Updated
         );
     }
 
@@ -84,8 +92,18 @@ mod tests {
     }
 
     #[test]
-    fn a_downgrade_records_without_a_notice() {
-        assert_eq!(at_start(Some("0.12.0"), "0.11.0"), Start::Record);
+    fn a_downgrade_leaves_the_saved_version_alone() {
+        assert_eq!(at_start(Some("0.12.0"), "0.11.0"), Start::Nothing);
+        assert_eq!(at_start(Some("0.13.0-rc.2"), "0.13.0-rc.1"), Start::Nothing);
+        assert_eq!(at_start(Some("0.13.0"), "0.13.0-rc.2"), Start::Nothing);
+    }
+
+    #[test]
+    fn a_version_that_differs_only_in_the_build_part_shows_nothing() {
+        assert_eq!(
+            at_start(Some("0.12.0+build.1"), "0.12.0+build.2"),
+            Start::Nothing
+        );
     }
 
     #[test]
