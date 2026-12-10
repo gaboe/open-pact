@@ -50,6 +50,7 @@ say() { printf '%s\n' "$*" || true; }
 fail() { printf 'open-pact: %s\n' "$*" >&2 || true; exit 1; }
 
 [ "$(uname -s)" = Darwin ] || fail "this installer is for macOS. On Windows use scoop or install-desktop.ps1."
+[ "$(uname -m)" = arm64 ] || fail "open-pact supports only Apple Silicon Macs (arm64). This Mac is $(uname -m)."
 
 if [ -n "${OPEN_PACT_DESKTOP_VERSION:-}" ]; then
   api="https://api.github.com/repos/$repo/releases/tags/v$OPEN_PACT_DESKTOP_VERSION"

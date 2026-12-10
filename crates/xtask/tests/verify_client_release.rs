@@ -161,6 +161,7 @@ fi
 "####;
 
 const MSI: &str = "open-pact-client-x86_64-pc-windows-msvc.msi";
+const INTEL: &str = "open-pact-client-x86_64-apple-darwin";
 const MAC_PACKAGES: [&str; 2] = [
     "open-pact-desktop-0.9.0-macos.pkg",
     "open-pact-desktop-admin-0.9.0-macos.pkg",
@@ -333,6 +334,23 @@ fn test_a_listed_macos_package_that_was_not_downloaded_fails() {
         let (result, _) = run_verify(&shipped, &listed);
         assert!(!result.status.success(), "{missing}");
     }
+}
+
+#[test]
+fn test_an_older_release_with_the_intel_client_still_verifies() {
+    let mut shipped: Vec<&str> = CORE_ASSETS.to_vec();
+    shipped.push(INTEL);
+    let (result, verified) = run_verify(&shipped, &shipped);
+    assert_eq!(result.status.code(), Some(0), "{}", stderr(&result));
+    assert!(verified.iter().any(|v| v == INTEL));
+}
+
+#[test]
+fn test_a_listed_intel_client_that_was_not_downloaded_fails() {
+    let mut listed: Vec<&str> = CORE_ASSETS.to_vec();
+    listed.push(INTEL);
+    let (result, _) = run_verify(&CORE_ASSETS, &listed);
+    assert!(!result.status.success());
 }
 
 // The cases of the old tests/verify-client-release.sh: mock gh, cosign and mktemp that build the

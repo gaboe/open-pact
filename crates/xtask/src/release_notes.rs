@@ -141,7 +141,7 @@ pub fn notes(tag: &str, repo: &str, files: &[(&'static str, String)]) -> String 
         String::new(),
         "| System | Employee app (`open-pact`) | Admin app (`open-pact-admin`) |".to_string(),
         "| --- | --- | --- |".to_string(),
-        format!("| **macOS** (Apple Silicon and Intel) | {} | {} |", link(pkg), link(pkg_admin)),
+        format!("| **macOS** (Apple Silicon) | {} | {} |", link(pkg), link(pkg_admin)),
         format!("| **Windows** x64 | {} | {} (both apps) |", link(msi), link(zip)),
         format!(
             "| **Linux** x64, command line only | Debian, Ubuntu: {} · Fedora: {} | none |",

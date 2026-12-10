@@ -117,6 +117,20 @@ fn test_the_table_links_the_six_installers_under_the_names_dist_holds() {
 }
 
 #[test]
+fn test_the_macos_row_names_only_apple_silicon() {
+    let names = installers("v1.2.3");
+    let all: Vec<&str> = names
+        .iter()
+        .map(String::as_str)
+        .chain(OTHER_FILES)
+        .collect();
+    let result = notes("v1.2.3", dist(&all).path());
+    assert_eq!(result.code, 0, "{}", result.stderr);
+    assert!(result.stdout.contains("| **macOS** (Apple Silicon) |"));
+    assert!(!result.stdout.contains("Intel"));
+}
+
+#[test]
 fn test_a_name_that_does_not_carry_the_tag_version_is_linked_as_it_is() {
     let names = [
         "open-pact-desktop-7.0.0-macos.pkg",

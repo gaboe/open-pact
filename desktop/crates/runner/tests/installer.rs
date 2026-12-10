@@ -1327,3 +1327,50 @@ fn a_downloaded_file_that_is_no_plain_file_is_not_copied() {
         assert!(run.installs.is_empty(), "{mode}");
     }
 }
+
+/// Runs install-desktop.sh on a Mac of the machine type `machine` (what uname -m prints). The stub
+/// curl records a call; the guard must stop the script before its first download.
+fn run_installer_on(machine: &str) -> (std::process::Output, bool) {
+    let work = tempfile::tempdir().unwrap();
+    let bin = work.path().join("bin");
+    fs::create_dir(&bin).unwrap();
+    let called = work.path().join("curl-called");
+    let stubs = [
+        (
+            "uname",
+            format!("case \"$1\" in -s) echo Darwin ;; -m) echo {machine} ;; esac\n"),
+        ),
+        ("curl", format!("touch {}\nexit 99\n", called.display())),
+    ];
+    for (name, body) in stubs {
+        let path = bin.join(name);
+        fs::write(&path, format!("#!/bin/sh\n{body}")).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let output = Command::new("/bin/sh")
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/install-desktop.sh"))
+        .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+        .output()
+        .unwrap();
+    (output, called.exists())
+}
+
+#[test]
+fn an_intel_mac_is_refused_before_anything_is_downloaded() {
+    let (output, called) = run_installer_on("x86_64");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success());
+    assert!(
+        stderr.contains("open-pact supports only Apple Silicon Macs (arm64). This Mac is x86_64."),
+        "{stderr}"
+    );
+    assert!(!called, "{stderr}");
+}
+
+#[test]
+fn an_apple_silicon_mac_passes_the_machine_check() {
+    let (output, called) = run_installer_on("arm64");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(called, "{stderr}");
+    assert!(!stderr.contains("Apple Silicon Macs"), "{stderr}");
+}

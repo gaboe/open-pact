@@ -133,11 +133,10 @@ class OpenPact < Formula
   desc "Verifiable security checks for personally owned devices"
   homepage "{repo_url}"
   license "MIT"
-  depends_on :macos
-  depends_on arch: :arm64
-
   url "{release_url}/v{version}/{MAC_ARM64}"
   sha256 "{arm_hash}"
+  depends_on :macos
+  depends_on arch: :arm64
 
   {note}
   def install

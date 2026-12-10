@@ -324,6 +324,15 @@ fn test_extra_checksum_lines_do_not_break_the_cli_files() {
     assert!(tmp.path().join("Formula/open-pact.rb").exists());
 }
 
+#[test]
+fn test_the_formula_refuses_intel_macs_after_its_url_and_hash() {
+    let tmp = TempDir::new().unwrap();
+    generate_full(tmp.path(), &sums(), |_| {}).unwrap();
+    let formula = fs::read_to_string(tmp.path().join("Formula/open-pact.rb")).unwrap();
+    has(&formula, "depends_on arch: :arm64");
+    assert!(ix(&formula, "sha256 \"") < ix(&formula, "depends_on arch: :arm64"));
+}
+
 // ForkRepositoryTest: a fork's release workflow sets GITHUB_REPOSITORY, so every URL names the fork.
 
 fn generate_for(repository: &str, dir: &Path) -> String {
