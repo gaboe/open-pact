@@ -499,30 +499,54 @@ fn legacy_registry(os: Os) -> LegacyRegistry {
 }
 
 /// Runs the registered checks whose id is in `ids`, and no other.
+/// The checks that wait for a system tool for seconds: `softwareupdate` takes 2 to 4 s on macOS,
+/// and all the other checks together take about 1.5 s.
+const SLOW: &[&str] = &["antimalware_signature_age_days"];
+
 pub(crate) fn run(
     os: Os,
     controls: &[Control],
     device_config: Option<&DeviceConfig>,
     run: Run<'_>,
 ) -> BTreeMap<String, ControlValue> {
-    registry(os)
-        .checks
-        .iter()
-        .filter_map(|(id, check)| {
-            let control = controls.iter().find(|control| control.id == *id)?;
+    // The checks do not depend on each other and some wait for a system tool for seconds. A slow
+    // one starts first, on a thread of its own, and the others run beside it, so the run takes
+    // as long as the slowest tool and not as long as all of them. The rest stay on this thread:
+    // a test fixture of a reader is local to the thread that sets it.
+    std::thread::scope(|scope| {
+        let mut slow = Vec::new();
+        let mut values = BTreeMap::new();
+        let mut checked = Vec::new();
+        for (id, check) in registry(os).checks {
+            let Some(control) = controls.iter().find(|control| control.id == *id) else {
+                continue;
+            };
             let input = CheckInput {
                 control,
                 device_config,
                 run,
             };
-            let value = if requires_only_not_applicable(control, os) {
-                ControlValue::from("n/a")
-            } else {
-                std::panic::catch_unwind(|| check(&input)).unwrap_or_else(|_| "unknown".into())
+            let one = move || {
+                if requires_only_not_applicable(control, os) {
+                    ControlValue::from("n/a")
+                } else {
+                    std::panic::catch_unwind(|| check(&input)).unwrap_or_else(|_| "unknown".into())
+                }
             };
-            Some(((*id).to_string(), value))
-        })
-        .collect()
+            if SLOW.contains(id) {
+                slow.push((*id, scope.spawn(one)));
+            } else {
+                checked.push((*id, one));
+            }
+        }
+        for (id, one) in checked {
+            values.insert((*id).to_string(), one());
+        }
+        for (id, value) in slow {
+            values.insert(id.to_string(), value.join().unwrap_or_else(|_| "unknown".into()));
+        }
+        values
+    })
 }
 
 #[cfg(test)]
