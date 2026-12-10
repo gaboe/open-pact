@@ -215,7 +215,11 @@ impl Fixture {
             enforced,
             current,
             keys: Arc::new(keys),
-            auto_approve: options.real_client,
+            auto_approve: if options.real_client {
+                entra::AutoApprove::On
+            } else {
+                entra::AutoApprove::Off
+            },
             limiter: Arc::new(Limiter::new(100, Duration::from_secs(60), 100)),
             nonce_limiter: Arc::new(Limiter::new(
                 if options.real_client { 100_000 } else { 100 },

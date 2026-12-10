@@ -16,10 +16,9 @@ use time::{Date, OffsetDateTime};
 use crate::seal::SealingKey;
 use crate::translog;
 
+#[allow(clippy::expect_used, reason = "every month has a first day")]
 fn period_of(t: OffsetDateTime) -> Date {
-    #[allow(clippy::expect_used, reason = "every month has a first day")]
-    let first = t.date().replace_day(1).expect("day 1 exists");
-    first
+    t.date().replace_day(1).expect("day 1 exists")
 }
 
 fn key_name(period: Date) -> String {
@@ -66,11 +65,10 @@ async fn open_period_key(
     Ok(SealingKey::new(&key))
 }
 
+#[allow(clippy::expect_used, reason = "a JSON value always serializes")]
 fn sealed_body(device: &str, claim: &Value, jws: Option<&str>) -> Vec<u8> {
-    #[allow(clippy::expect_used, reason = "a JSON value always serializes")]
-    let body = serde_json::to_vec(&json!({"device": device, "claim": claim, "jws": jws}))
-        .expect("JSON values serialize");
-    body
+    serde_json::to_vec(&json!({"device": device, "claim": claim, "jws": jws}))
+        .expect("JSON values serialize")
 }
 
 fn deadline(retention: &Span, received_at: OffsetDateTime) -> anyhow::Result<OffsetDateTime> {

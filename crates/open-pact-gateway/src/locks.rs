@@ -1,7 +1,8 @@
-//! The locks of the gateway stop the process when a thread panicked while it held one.
+//! The locks of the gateway panic in the calling thread when another thread panicked while it held one.
 //!
 //! A poisoned lock means the state behind it may be half written, so no caller goes on with it. These
-//! functions are the one place that says so; the caller names the state in `what`.
+//! functions are the one place that says so; the caller names the state in `what`. A panic ends only
+//! the thread or task that locks; it does not stop the process by itself.
 
 use std::sync::{Condvar, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 

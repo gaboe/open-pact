@@ -111,6 +111,9 @@ async fn change(
     text: Option<(&str, &str)>,
     version: Option<i64>,
 ) -> anyhow::Result<Value> {
+    // Read before the table lock, so a slow file never holds up a writer. Its error counts only
+    // when no version is active, as before.
+    let startup = tokio::task::spawn_blocking(startup_manifest_hash).await?;
     let mut tx = db.begin().await?;
     sqlx::query("LOCK TABLE manifest_versions IN EXCLUSIVE MODE")
         .execute(&mut *tx)
@@ -121,7 +124,7 @@ async fn change(
             .await?;
     let previous = match previous {
         Some(hash) => Some(hash),
-        None => startup_manifest_hash()?,
+        None => startup?,
     };
     let (toml, note) = match text {
         Some((toml, note)) => (toml.to_owned(), note.to_owned()),
@@ -138,7 +141,7 @@ async fn change(
     let enforced = enforced(&toml, keys, version)?;
     witness_refresh(
         &enforced.manifest,
-        WitnessUrls::from(!witness::normalize_urls(witness_urls()).is_empty()),
+        WitnessUrls::of(witness::normalize_urls(witness_urls()).len()),
     )?;
     let hash = enforced.manifest.hash().to_string();
     sqlx::query("UPDATE manifest_versions SET active = false WHERE active")

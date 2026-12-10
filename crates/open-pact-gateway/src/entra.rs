@@ -477,16 +477,16 @@ impl Entra {
         )
     }
 
-    /// What `status` reports about the sign-in. `gateway` is the `AUTO_APPROVE` setting of the
+    /// What `status` reports about the sign-in. `gateway_auto_approve` is the `AUTO_APPROVE` setting of the
     /// gateway, which also approves a device that joins through Entra. The client secret never leaves
     /// this module.
-    pub fn summary(&self, gateway: AutoApprove) -> Summary {
+    pub fn summary(&self, gateway_auto_approve: AutoApprove) -> Summary {
         Summary {
             join_url: format!("{}/join", self.public_base()),
             tenant_id: self.tenant.clone(),
             client_id: self.client_id.clone(),
             auto_approve: self.auto_approve,
-            approves_devices: gateway == AutoApprove::On || self.auto_approve,
+            approves_devices: gateway_auto_approve == AutoApprove::On || self.auto_approve,
             client_secret: "set",
         }
     }

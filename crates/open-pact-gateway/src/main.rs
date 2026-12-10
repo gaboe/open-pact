@@ -1,3 +1,4 @@
+// These lints stay at zero in this crate while the workspace table still allows some of them.
 #![deny(clippy::allow_attributes_without_reason)]
 #![deny(clippy::cast_lossless)]
 #![deny(clippy::cast_possible_truncation)]
@@ -8,7 +9,7 @@
 #![deny(clippy::unwrap_used)]
 #![deny(missing_debug_implementations)]
 #![deny(unsafe_code)]
-// A test may drop a result with `let _ =`, as CI allows it for test code (plan section 3).
+// Tests may drop a result with `let _ =`.
 #![cfg_attr(not(test), deny(clippy::let_underscore_must_use))]
 #![allow(
     clippy::print_stderr,
@@ -200,7 +201,7 @@ struct App {
     enforced: Arc<Enforced>,
     current: Arc<RwLock<Arc<Enforced>>>,
     keys: Arc<Keys>,
-    auto_approve: bool,
+    auto_approve: entra::AutoApprove,
     limiter: Arc<Limiter>,
     nonce_limiter: Arc<Limiter>,
     max_nonces: i64,
@@ -1155,7 +1156,7 @@ async fn try_enroll(
                 return Err(invalid_invitation());
             };
             let salt = hex::encode(rand::random::<[u8; 32]>());
-            let approve = app.auto_approve
+            let approve = app.auto_approve == entra::AutoApprove::On
                 || (consumed.entra && app.entra.as_ref().is_some_and(|e| e.auto_approve));
             let state = if approve {
                 DeviceState::Approved
@@ -2208,13 +2209,13 @@ enum WitnessUrls {
     Unlisted,
 }
 
-impl From<bool> for WitnessUrls {
-    /// `listed` is whether at least one witness is listed.
-    fn from(listed: bool) -> Self {
-        if listed {
-            WitnessUrls::Listed
-        } else {
+impl WitnessUrls {
+    /// The witnesses of `count` listed URLs or owner tasks.
+    fn of(count: usize) -> Self {
+        if count == 0 {
             WitnessUrls::Unlisted
+        } else {
+            WitnessUrls::Listed
         }
     }
 }
@@ -2246,7 +2247,7 @@ async fn refresh_cosignatures(mut app: App) {
     let mut last = Instant::now();
     let mut version = app.version;
     loop {
-        let delay = witness_refresh(&app.manifest, WitnessUrls::from(!app.owners.is_empty()))
+        let delay = witness_refresh(&app.manifest, WitnessUrls::of(app.owners.len()))
             .ok()
             .flatten()
             .map(|every| every.saturating_sub(last.elapsed()))
@@ -2254,8 +2255,7 @@ async fn refresh_cosignatures(mut app: App) {
             .min(Duration::from_secs(10));
         tokio::time::sleep(delay).await;
         app.enforced = locks::read(&app.current, "manifest snapshot").clone();
-        let Ok(Some(every)) =
-            witness_refresh(&app.manifest, WitnessUrls::from(!app.owners.is_empty()))
+        let Ok(Some(every)) = witness_refresh(&app.manifest, WitnessUrls::of(app.owners.len()))
         else {
             continue;
         };
@@ -2334,10 +2334,6 @@ mod inactive_after_tests {
             .to_string();
         assert!(error.contains("INACTIVE_AFTER"), "{error}");
     }
-}
-
-fn env_flag(name: &str) -> anyhow::Result<bool> {
-    parse_flag(name, std::env::var(name).ok().as_deref())
 }
 
 fn parse_flag(name: &str, value: Option<&str>) -> anyhow::Result<bool> {
@@ -2704,7 +2700,7 @@ async fn serve(db: PgPool, read_connections: u32) -> anyhow::Result<()> {
             manifest.body().min_trust_level
         );
     }
-    let auto_approve = env_flag("AUTO_APPROVE")?;
+    let auto_approve = auto_approve_setting(&|name| std::env::var(name).ok())?;
     let inactive_after = inactive_after()?;
     devices::check_threshold(
         standing::inactive_after(Some(&manifest), inactive_after),
@@ -2750,12 +2746,12 @@ async fn serve(db: PgPool, read_connections: u32) -> anyhow::Result<()> {
             urls.len()
         );
     }
-    witness_refresh(&manifest, WitnessUrls::from(!urls.is_empty()))?;
+    witness_refresh(&manifest, WitnessUrls::of(urls.len()))?;
     publish_manifest(&db, &manifest).await?;
     let company = Endorsement::sign(&keys.manifest, manifest.hash());
     eprintln!("company key {}", company.key.fingerprint());
     eprintln!("CA {}", keys.ca.fingerprint);
-    if auto_approve {
+    if auto_approve == entra::AutoApprove::On {
         eprintln!("AUTO_APPROVE=true: enrolled devices are approved without IT");
     }
     let download_url = entra::download_url_from_env()?;
@@ -2830,12 +2826,13 @@ async fn serve(db: PgPool, read_connections: u32) -> anyhow::Result<()> {
     tokio::spawn(refresh_cosignatures(app.clone()));
     tokio::spawn(report_inactive_devices(app.clone()));
     let app = router(app);
+    let shutdown = shutdown_signal()?;
     let listener = tokio::net::TcpListener::bind(&addr).await?;
     let served = axum::serve(
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
     )
-    .with_graceful_shutdown(shutdown_signal())
+    .with_graceful_shutdown(shutdown)
     .await;
     // The queued diagnostic lines are written before the process exits, for at most two seconds.
     // The writer thread ending abnormally leaves no lines to wait for.
@@ -3059,17 +3056,20 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
     }
 }
 
-#[allow(
-    clippy::expect_used,
-    reason = "the gateway cannot finish open requests without the handler, so it stops at once"
-)]
-async fn shutdown_signal() {
-    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-        .expect("install SIGTERM handler");
-    tokio::select! {
-        _ = term.recv() => eprintln!("SIGTERM: finishing open requests"),
-        _ = tokio::signal::ctrl_c() => eprintln!("SIGINT: finishing open requests"),
-    }
+/// Installs the SIGTERM and SIGINT handlers, and returns the future that ends when one arrives.
+/// Installing here, not inside the future, lets `serve` refuse to start when the system refuses a
+/// handler: a handler that fails inside the task of `axum::serve` would end that task and look like a
+/// shutdown request.
+fn shutdown_signal() -> std::io::Result<impl std::future::Future<Output = ()>> {
+    use tokio::signal::unix::{SignalKind, signal};
+    let mut term = signal(SignalKind::terminate())?;
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    Ok(async move {
+        tokio::select! {
+            _ = term.recv() => eprintln!("SIGTERM: finishing open requests"),
+            _ = interrupt.recv() => eprintln!("SIGINT: finishing open requests"),
+        }
+    })
 }
 
 #[cfg(test)]
@@ -3082,6 +3082,20 @@ mod tests {
 
     pub(crate) const DEMO: &str = include_str!("../../../examples/manifest.toml");
     pub(crate) const TEST_KEK: [u8; 32] = [5; 32];
+
+    #[tokio::test]
+    async fn the_shutdown_future_ends_when_sigterm_arrives() {
+        // The handler is installed before the signal is sent, so the test process survives it.
+        let shutdown = shutdown_signal().unwrap();
+        let sent = std::process::Command::new("kill")
+            .args(["-TERM", &std::process::id().to_string()])
+            .status()
+            .unwrap();
+        assert!(sent.success());
+        tokio::time::timeout(Duration::from_secs(5), shutdown)
+            .await
+            .unwrap();
+    }
 
     /// Owners for `urls`, enforcing the keys of the snapshot in `current`.
     fn owners_for(
@@ -3131,7 +3145,7 @@ mod tests {
             enforced,
             current,
             keys: Arc::new(keys),
-            auto_approve: false,
+            auto_approve: entra::AutoApprove::Off,
             limiter: Arc::new(Limiter::new(100, Duration::from_secs(60), 100)),
             nonce_limiter: Arc::new(Limiter::new(100, Duration::from_secs(60), 100)),
             max_nonces: 10000,
@@ -6419,7 +6433,7 @@ mod tests {
             enforced,
             current,
             keys: Arc::new(keys),
-            auto_approve: false,
+            auto_approve: entra::AutoApprove::Off,
             limiter: Arc::new(Limiter::new(100, Duration::from_secs(60), 100)),
             nonce_limiter: Arc::new(Limiter::new(100, Duration::from_secs(60), 100)),
             max_nonces: 10000,
@@ -6712,7 +6726,7 @@ mod tests {
             db: db.clone(),
             read_db,
             keys: Arc::new(keys),
-            auto_approve: auto_approve == entra::AutoApprove::On,
+            auto_approve,
             limiter: Arc::new(Limiter::new(enrol_limit, minute, 100)),
             nonce_limiter: Arc::new(Limiter::new(nonce_limit, minute, 100)),
             max_nonces: 10_000,
@@ -7269,7 +7283,7 @@ mod tests {
             enforced,
             current,
             keys: Arc::new(keys),
-            auto_approve: false,
+            auto_approve: entra::AutoApprove::Off,
             limiter: Arc::new(Limiter::new(100, Duration::from_secs(60), 100)),
             nonce_limiter: Arc::new(Limiter::new(100, Duration::from_secs(60), 100)),
             max_nonces: 10000,
@@ -7328,7 +7342,7 @@ mod tests {
             enforced,
             current,
             keys: Arc::new(keys),
-            auto_approve: false,
+            auto_approve: entra::AutoApprove::Off,
             limiter: Arc::new(Limiter::new(100, Duration::from_secs(60), 100)),
             nonce_limiter: Arc::new(Limiter::new(100, Duration::from_secs(60), 100)),
             max_nonces: 10000,

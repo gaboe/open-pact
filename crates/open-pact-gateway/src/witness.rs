@@ -308,8 +308,8 @@ impl Owners {
         })
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.owners.is_empty()
+    pub fn len(&self) -> usize {
+        self.owners.len()
     }
 
     pub fn hooks(&self) -> Arc<Hooks> {
@@ -678,6 +678,15 @@ impl Owner {
         true
     }
 
+    /// Removes the push at `key`, which `keys_at` just returned.
+    #[allow(
+        clippy::expect_used,
+        reason = "keys_at read the key from this map and nothing removed it since"
+    )]
+    fn take_queued(&mut self, key: &(u64, u64)) -> PushJob {
+        self.pushes.remove(key).expect("queued")
+    }
+
     fn keys_at(&self, s: u64) -> Vec<(u64, u64)> {
         self.pushes
             .range((s, 0)..=(s, u64::MAX))
@@ -914,9 +923,7 @@ impl Owner {
                         .iter()
                         .any(|l| verified(own.iter(), &self.pushes[&key].cp, l).is_some());
                     if key == lead || matched {
-                        let Some(push) = self.pushes.remove(&key) else {
-                            continue;
-                        };
+                        let push = self.take_queued(&key);
                         let accepted = accepted_lines(keys, &push.keys, &push.cp, raw);
                         // The asker dropped its receiver: nobody waits for this answer.
                         push.reply.send(Outcome::Cosigned(accepted)).ok();
@@ -932,9 +939,7 @@ impl Owner {
             Staged::Behind => {
                 let floor = self.floor();
                 for key in queued {
-                    let Some(push) = self.pushes.remove(&key) else {
-                        continue;
-                    };
+                    let push = self.take_queued(&key);
                     // The asker dropped its receiver: nobody waits for this answer.
                     push.reply.send(Outcome::Behind { floor }).ok();
                 }
