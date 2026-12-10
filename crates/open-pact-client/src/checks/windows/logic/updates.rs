@@ -1,0 +1,689 @@
+//! The Windows Update reads of windows.ps1: `os_auto_updates`, which weighs the update policy, and
+//! `patch_date`, which picks the newest cumulative update that the running build has.
+
+use super::cim::days_from_civil;
+
+const AU_POLICY: &str = r"SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU";
+const UX_SETTINGS: &str = r"SOFTWARE\Microsoft\WindowsUpdate\UX\Settings";
+const EFFECTIVE_SETTINGS: &str = r"SOFTWARE\Microsoft\WindowsUpdate\UpdatePolicy\Settings";
+const PAUSE_ROOTS: [&str; 3] = [
+    r"SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate",
+    r"SOFTWARE\Microsoft\PolicyManager\current\device\Update",
+    r"SOFTWARE\Microsoft\PolicyManager\default\Update",
+];
+const PAUSE_DAYS: i64 = 35;
+
+/// What `os_auto_updates` reads. A registry lookup is `PolicyValue`: `""` for a missing key or value,
+/// `!` for one that cannot be read.
+pub(crate) struct Sources<'a> {
+    /// `PolicyValue` of a value of a key below `HKLM`.
+    pub(crate) policy: &'a dyn Fn(&str, &str) -> String,
+    /// `Settings.NotificationLevel` of the Windows Update agent; `None` when it cannot be read.
+    pub(crate) notification_level: &'a dyn Fn() -> Option<i32>,
+    /// Unix seconds.
+    pub(crate) now: i64,
+    /// Local time to UTC, for a time text that names no offset.
+    pub(crate) local_to_utc: &'a dyn Fn(i64) -> Option<i64>,
+}
+
+/// `os_auto_updates`: `off`, `on` or `unknown`. Any value that is not understood is `unknown`.
+pub(crate) fn auto_updates(sources: &Sources) -> &'static str {
+    auto_updates_checked(sources).unwrap_or("unknown")
+}
+
+fn auto_updates_checked(sources: &Sources) -> Option<&'static str> {
+    let policy = sources.policy;
+    let time = |text: &str| parse_time(text, sources.local_to_utc);
+    let disabled = policy(AU_POLICY, "NoAutoUpdate");
+    if !matches!(disabled.as_str(), "" | "0" | "1") {
+        return None;
+    }
+    let mut paused = false;
+    let expiry = policy(UX_SETTINGS, "PauseUpdatesExpiryTime");
+    if expiry == "!" {
+        return None;
+    }
+    for kind in ["Feature", "Quality"] {
+        let status = policy(EFFECTIVE_SETTINGS, &format!("Paused{kind}Status"));
+        if !matches!(status.as_str(), "" | "0" | "1" | "2") {
+            return None;
+        }
+        let mut policy_paused = false;
+        let mut undated_pause = false;
+        for (index, root) in PAUSE_ROOTS.iter().enumerate() {
+            let flag_name = format!("Pause{kind}Updates");
+            let start_name = format!("{flag_name}StartTime");
+            let (flag, start) = if index == PAUSE_ROOTS.len() - 1 {
+                (
+                    policy(&format!("{root}\\{flag_name}"), "value"),
+                    policy(&format!("{root}\\{start_name}"), "value"),
+                )
+            } else {
+                (policy(root, &flag_name), policy(root, &start_name))
+            };
+            if !matches!(flag.as_str(), "" | "0" | "1") || start == "!" {
+                return None;
+            }
+            if !start.is_empty() {
+                let date = time(&start)?;
+                if date <= sources.now && date + PAUSE_DAYS * 86_400 > sources.now {
+                    policy_paused = true;
+                }
+            } else if flag == "1" {
+                undated_pause = true;
+            }
+        }
+        let end = policy(UX_SETTINGS, &format!("Pause{kind}UpdatesEndTime"));
+        if end == "!" {
+            return None;
+        }
+        if status == "1" {
+            paused = true;
+        } else if status.is_empty() {
+            if undated_pause {
+                return None;
+            }
+            if policy_paused {
+                paused = true;
+            }
+            for until in [&expiry, &end] {
+                if !until.is_empty() && time(until)? > sources.now {
+                    paused = true;
+                }
+            }
+        }
+    }
+    if disabled == "1" || paused {
+        return Some("off");
+    }
+    match (sources.notification_level)()? {
+        1 => Some("off"),
+        2..=4 => Some("on"),
+        _ => Some("unknown"),
+    }
+}
+
+/// `[DateTimeOffset]::Parse($text, InvariantCulture).UtcDateTime` for the forms that Windows
+/// writes: `2026-12-01T00:00:00Z` with up to 7 fraction digits, an offset or none, the same with a
+/// space for the `T`, a date alone, and `M/d/yyyy H:mm:ss` with an optional `AM` or `PM`. A text
+/// without an offset is local time. Any other text gives `None`, as a refused text threw.
+pub(crate) fn parse_time(text: &str, local_to_utc: &dyn Fn(i64) -> Option<i64>) -> Option<i64> {
+    let text = text.trim();
+    let (naive, zone) = parse_iso(text).or_else(|| parse_us(text))?;
+    match zone {
+        Zone::Utc => Some(naive),
+        Zone::Offset(minutes) => Some(naive - minutes * 60),
+        Zone::Local => local_to_utc(naive),
+    }
+}
+
+enum Zone {
+    Utc,
+    /// Minutes east of UTC.
+    Offset(i64),
+    Local,
+}
+
+fn digits(text: &str, length: usize) -> Option<(i64, &str)> {
+    let head = text.get(..length)?;
+    if !head.bytes().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    Some((head.parse().ok()?, &text[length..]))
+}
+
+fn civil(year: i64, month: i64, day: i64, hour: i64, minute: i64, second: i64) -> Option<i64> {
+    let valid = (1..=12).contains(&month)
+        && (1..=31).contains(&day)
+        && hour < 24
+        && minute < 60
+        && second < 60;
+    if !valid || !(1..=9999).contains(&year) {
+        return None;
+    }
+    let last_day = match month {
+        2 if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    };
+    if day > last_day {
+        return None;
+    }
+    Some(days_from_civil(year, month, day) * 86_400 + hour * 3_600 + minute * 60 + second)
+}
+
+fn parse_iso(text: &str) -> Option<(i64, Zone)> {
+    let (year, rest) = digits(text, 4)?;
+    let rest = rest.strip_prefix('-')?;
+    let (month, rest) = digits(rest, 2)?;
+    let rest = rest.strip_prefix('-')?;
+    let (day, rest) = digits(rest, 2)?;
+    if rest.is_empty() {
+        return Some((civil(year, month, day, 0, 0, 0)?, Zone::Local));
+    }
+    let rest = rest.strip_prefix(['T', ' '])?;
+    let (hour, rest) = digits(rest, 2)?;
+    let (minute, rest) = digits(rest.strip_prefix(':')?, 2)?;
+    let (second, rest) = match rest.strip_prefix(':') {
+        Some(rest) => digits(rest, 2)?,
+        None => (0, rest),
+    };
+    let rest = match rest.strip_prefix('.') {
+        Some(fraction) => {
+            let length = fraction.bytes().take_while(u8::is_ascii_digit).count();
+            if !(1..=7).contains(&length) {
+                return None;
+            }
+            &fraction[length..]
+        }
+        None => rest,
+    };
+    let zone = match rest {
+        "" => Zone::Local,
+        "Z" | "z" => Zone::Utc,
+        _ => {
+            let (sign, offset) = match rest.split_at_checked(1)? {
+                ("+", offset) => (1, offset),
+                ("-", offset) => (-1, offset),
+                _ => return None,
+            };
+            let (hours, rest) = digits(offset, 2)?;
+            let minutes = match rest.strip_prefix(':') {
+                Some(rest) => {
+                    let (minutes, rest) = digits(rest, 2)?;
+                    rest.is_empty().then_some(minutes)?
+                }
+                None => rest.is_empty().then_some(0)?,
+            };
+            if hours > 14 || minutes > 59 {
+                return None;
+            }
+            Zone::Offset(sign * (hours * 60 + minutes))
+        }
+    };
+    Some((civil(year, month, day, hour, minute, second)?, zone))
+}
+
+fn parse_us(text: &str) -> Option<(i64, Zone)> {
+    let (date, time) = match text.split_once(' ') {
+        Some((date, time)) => (date, Some(time.trim())),
+        None => (text, None),
+    };
+    let mut parts = date.split('/');
+    let month: i64 = parts.next()?.parse().ok()?;
+    let day: i64 = parts.next()?.parse().ok()?;
+    let year: i64 = parts.next()?.parse().ok()?;
+    if parts.next().is_some() || date.len() > 10 {
+        return None;
+    }
+    let (mut hour, mut minute, mut second) = (0, 0, 0);
+    if let Some(time) = time {
+        let (clock, meridian) = match time.split_once(' ') {
+            Some((clock, meridian)) => (clock, Some(meridian.trim())),
+            None => (time, None),
+        };
+        let mut fields = clock.split(':');
+        hour = fields.next()?.parse().ok()?;
+        minute = fields.next()?.parse().ok()?;
+        if let Some(field) = fields.next() {
+            second = field.parse().ok()?;
+        }
+        if fields.next().is_some() {
+            return None;
+        }
+        match meridian {
+            None => {}
+            Some(mark) if mark.eq_ignore_ascii_case("AM") && (1..=12).contains(&hour) => {
+                hour %= 12;
+            }
+            Some(mark) if mark.eq_ignore_ascii_case("PM") && (1..=12).contains(&hour) => {
+                hour = hour % 12 + 12;
+            }
+            Some(_) => return None,
+        }
+    }
+    Some((civil(year, month, day, hour, minute, second)?, Zone::Local))
+}
+
+/// `DismPackageFeatureState`.
+pub(crate) const STATE_NOT_PRESENT: i32 = 0;
+pub(crate) const STATE_INSTALLED: i32 = 4;
+
+/// A package of `Get-WindowsPackage -Online`.
+pub(crate) struct Package {
+    pub(crate) name: String,
+    pub(crate) state: i32,
+    /// `InstallTime`, or `None` when the package has none.
+    pub(crate) installed: Option<Stamp>,
+}
+
+/// A date and time in two views.
+pub(crate) struct Stamp {
+    /// The year of the local time.
+    pub(crate) year: i64,
+    /// Unix seconds.
+    pub(crate) utc: i64,
+}
+
+/// `^Package_for_RollupFix~31bf3856ad364e35~(amd64|arm64|x86)~~[0-9.]+$`, without regard to case.
+fn is_rollup(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    let Some(rest) = lower.strip_prefix("package_for_rollupfix~31bf3856ad364e35~") else {
+        return false;
+    };
+    ["amd64", "arm64", "x86"].iter().any(|architecture| {
+        rest.strip_prefix(architecture)
+            .and_then(|version| version.strip_prefix("~~"))
+            .is_some_and(|version| {
+                !version.is_empty() && version.bytes().all(|c| c.is_ascii_digit() || c == b'.')
+            })
+    })
+}
+
+/// `patch_date`: the UTC date, `yyyy-MM-dd`, of the newest cumulative update of the running build,
+/// `""` for none, and `None` when a package has a date that cannot be a patch date. `build` and
+/// `ubr` are `CurrentBuild` and `UBR`. Between Patch Tuesday and the restart no package is
+/// installed, and the package of the running build still decides: it is `UninstallPending`.
+pub(crate) fn patch_date(packages: &[Package], build: &str, ubr: &str, now: i64) -> Option<String> {
+    let rollups: Vec<&Package> = packages.iter().filter(|p| is_rollup(&p.name)).collect();
+    let number = |text: &str| !text.is_empty() && text.bytes().all(|c| c.is_ascii_digit());
+    let mut chosen: Vec<&Package> = if number(build) && number(ubr) {
+        let prefix = format!("~~{build}.{ubr}.");
+        rollups
+            .iter()
+            .copied()
+            .filter(|p| p.state != STATE_NOT_PRESENT && p.name.contains(&prefix))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    if chosen.is_empty() {
+        chosen = rollups
+            .iter()
+            .copied()
+            .filter(|p| p.state == STATE_INSTALLED)
+            .collect();
+    }
+    let mut selected: Option<i64> = None;
+    for package in chosen {
+        let stamp = package.installed.as_ref()?;
+        if stamp.year < 2000 || stamp.utc > now {
+            return None;
+        }
+        selected = selected.max(Some(stamp.utc));
+    }
+    let Some(utc) = selected else {
+        return Some(String::new());
+    };
+    let date = time::OffsetDateTime::from_unix_timestamp(utc).ok()?;
+    Some(format!(
+        "{:04}-{:02}-{:02}",
+        date.year(),
+        u8::from(date.month()),
+        date.day()
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    const NOW: i64 = 1_796_884_222;
+    const GPO: &str = r"SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate";
+    const CURRENT: &str = r"SOFTWARE\Microsoft\PolicyManager\current\device\Update";
+    const MDM: &str = r"SOFTWARE\Microsoft\PolicyManager\default\Update";
+
+    fn iso(unix: i64) -> String {
+        let time = time::OffsetDateTime::from_unix_timestamp(unix).expect("valid time");
+        format!(
+            "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.0000000Z",
+            time.year(),
+            u8::from(time.month()),
+            time.day(),
+            time.hour(),
+            time.minute(),
+            time.second()
+        )
+    }
+
+    /// The cases of windows_update_tests.ps1, which fed `PolicyValue` from a table.
+    fn check(values: &[(&str, &str, String)], level: i32) -> &'static str {
+        let table: HashMap<(String, String), String> = values
+            .iter()
+            .map(|(key, name, value)| ((key.to_string(), name.to_string()), value.clone()))
+            .collect();
+        let lookup = |key: &str, name: &str| {
+            table
+                .get(&(key.to_owned(), name.to_owned()))
+                .cloned()
+                .unwrap_or_default()
+        };
+        auto_updates(&Sources {
+            policy: &lookup,
+            notification_level: &|| Some(level),
+            now: NOW,
+            local_to_utc: &|naive| Some(naive),
+        })
+    }
+
+    type Values = Vec<(String, String, String)>;
+
+    fn v(key: &str, name: &str, value: &str) -> (String, String, String) {
+        (key.to_owned(), name.to_owned(), value.to_owned())
+    }
+
+    fn run(values: Values) -> &'static str {
+        let table: Vec<(&str, &str, String)> = values
+            .iter()
+            .map(|(key, name, value)| (key.as_str(), name.as_str(), value.clone()))
+            .collect();
+        check(&table, 4)
+    }
+
+    #[test]
+    fn an_unpaused_computer_with_automatic_updates_is_on() {
+        assert_eq!(run(vec![]), "on");
+    }
+
+    #[test]
+    fn both_kinds_of_pause_are_read_from_every_source() {
+        let recent = iso(NOW - 86_400);
+        let old = iso(NOW - 40 * 86_400);
+        let future = iso(NOW + 5 * 86_400);
+        for kind in ["Feature", "Quality"] {
+            let status = format!("Paused{kind}Status");
+            let flag = format!("Pause{kind}Updates");
+            let start = format!("Pause{kind}UpdatesStartTime");
+            let end = format!("Pause{kind}UpdatesEndTime");
+            let mdm_flag = format!("{MDM}\\{flag}");
+            let mdm_start = format!("{MDM}\\{start}");
+            let effective = r"SOFTWARE\Microsoft\WindowsUpdate\UpdatePolicy\Settings";
+            let ux = r"SOFTWARE\Microsoft\WindowsUpdate\UX\Settings";
+            let cases: Vec<(&str, &str, Values)> = vec![
+                ("effective pause", "off", vec![v(effective, &status, "1")]),
+                (
+                    "resumed",
+                    "on",
+                    vec![
+                        v(effective, &status, "2"),
+                        v(GPO, &flag, "1"),
+                        v(GPO, &start, &recent),
+                        v(ux, &end, &future),
+                    ],
+                ),
+                (
+                    "not paused",
+                    "on",
+                    vec![v(effective, &status, "0"), v(GPO, &flag, "1")],
+                ),
+                (
+                    "expired policy",
+                    "on",
+                    vec![v(GPO, &flag, "1"), v(GPO, &start, &old)],
+                ),
+                (
+                    "active policy",
+                    "off",
+                    vec![v(GPO, &flag, "1"), v(GPO, &start, &recent)],
+                ),
+                ("undated policy", "unknown", vec![v(GPO, &flag, "1")]),
+                ("mdm policy", "off", vec![v(&mdm_start, "value", &recent)]),
+                ("mdm current", "off", vec![v(CURRENT, &start, &recent)]),
+                (
+                    "denied effective",
+                    "unknown",
+                    vec![v(effective, &status, "!")],
+                ),
+                ("denied mdm", "unknown", vec![v(&mdm_start, "value", "!")]),
+                ("denied gpo", "unknown", vec![v(GPO, &start, "!")]),
+                (
+                    "invalid effective",
+                    "unknown",
+                    vec![v(effective, &status, "3")],
+                ),
+                (
+                    "unreadable mdm flag",
+                    "unknown",
+                    vec![v(&mdm_flag, "value", "!")],
+                ),
+            ];
+            for (label, expected, values) in cases {
+                assert_eq!(run(values), expected, "{kind} {label}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_shared_pause_values_and_the_agent_settings_count() {
+        let ux = r"SOFTWARE\Microsoft\WindowsUpdate\UX\Settings";
+        let effective = r"SOFTWARE\Microsoft\WindowsUpdate\UpdatePolicy\Settings";
+        let future = iso(NOW + 5 * 86_400);
+        assert_eq!(run(vec![v(ux, "PauseUpdatesExpiryTime", &future)]), "off");
+        assert_eq!(run(vec![v(ux, "PauseUpdatesExpiryTime", "!")]), "unknown");
+        assert_eq!(
+            run(vec![
+                v(effective, "PausedFeatureStatus", "2"),
+                v(effective, "PausedQualityStatus", "1"),
+            ]),
+            "off"
+        );
+        let aud = r"SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU";
+        assert_eq!(run(vec![v(aud, "NoAutoUpdate", "1")]), "off");
+        assert_eq!(run(vec![v(aud, "NoAutoUpdate", "7")]), "unknown");
+        assert_eq!(check(&[], 1), "off");
+        assert_eq!(check(&[], 0), "unknown");
+        assert_eq!(check(&[], 3), "on");
+    }
+
+    #[test]
+    fn the_agent_level_is_read_last() {
+        // A disabled policy decides before the agent is asked.
+        let aud = r"SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU";
+        let lookup = |key: &str, name: &str| {
+            if key == aud && name == "NoAutoUpdate" {
+                "1".to_owned()
+            } else {
+                String::new()
+            }
+        };
+        let answer = auto_updates(&Sources {
+            policy: &lookup,
+            notification_level: &|| None,
+            now: NOW,
+            local_to_utc: &|naive| Some(naive),
+        });
+        assert_eq!(answer, "off");
+        let answer = auto_updates(&Sources {
+            policy: &|_, _| String::new(),
+            notification_level: &|| None,
+            now: NOW,
+            local_to_utc: &|naive| Some(naive),
+        });
+        assert_eq!(answer, "unknown");
+    }
+
+    #[test]
+    fn times_are_read_as_dotnet_reads_them() {
+        let utc = |text: &str| parse_time(text, &|naive| Some(naive + 3_600));
+        // 2026-12-10 06:30:22 UTC.
+        assert_eq!(utc("2026-12-10T06:30:22Z"), Some(NOW));
+        assert_eq!(utc("2026-12-10T06:30:22.1234567Z"), Some(NOW));
+        assert_eq!(utc("2026-12-10T07:30:22+01:00"), Some(NOW));
+        assert_eq!(utc("2026-12-10T07:30:22+01"), Some(NOW));
+        assert_eq!(utc("2026-12-09T23:30:22-07:00"), Some(NOW));
+        assert_eq!(utc(" 2026-12-10T06:30:22Z "), Some(NOW));
+        // No offset: local time, which the closure puts one hour ahead.
+        assert_eq!(utc("2026-12-10 05:30:22"), Some(NOW));
+        assert_eq!(
+            utc("2026-12-10"),
+            Some(NOW - (6 * 3_600 + 30 * 60 + 22) + 3_600)
+        );
+        assert_eq!(utc("12/10/2026 5:30:22 AM"), Some(NOW));
+        assert_eq!(utc("12/10/2026 5:30 PM"), utc("12/10/2026 17:30:00"));
+        for text in [
+            "",
+            "yesterday",
+            "2026-13-01",
+            "2026-02-30",
+            "2026-12-10T25:00:00Z",
+            "2026-12-10T06:30:22Q",
+            "2026-12-10T06:30:22.12345678Z",
+            "12/10/2026 13:00 PM",
+        ] {
+            assert_eq!(utc(text), None, "{text}");
+        }
+        assert_eq!(parse_time("2026-12-10", &|_| None), None);
+    }
+
+    fn package(name: &str, state: i32, days_ago: Option<i64>) -> Package {
+        Package {
+            name: name.to_owned(),
+            state,
+            installed: days_ago.map(|days| Stamp {
+                year: 2026,
+                utc: NOW - days * 86_400,
+            }),
+        }
+    }
+
+    const ROLLUP: &str = "Package_for_RollupFix~31bf3856ad364e35~amd64~~26100.33650.1.0";
+
+    #[test]
+    fn unrelated_packages_never_give_a_patch_date() {
+        // windows_fix_tests.ps1, case 1.
+        for name in [
+            "Package_for_DotNetRollup~31bf3856ad364e35~amd64~~1.0",
+            "Package_for_KB890830",
+            "Package_for_Defender",
+            "Package_for_Office",
+            "Package_for_Driver",
+        ] {
+            let found = patch_date(&[package(name, STATE_INSTALLED, Some(7))], "", "", NOW);
+            assert_eq!(found.as_deref(), Some(""), "{name}");
+        }
+    }
+
+    #[test]
+    fn an_installed_rollup_gives_its_date_without_a_known_kb() {
+        let found = patch_date(
+            &[package(
+                "Package_for_RollupFix~31bf3856ad364e35~amd64~~14393.9612.1.0",
+                STATE_INSTALLED,
+                Some(7),
+            )],
+            "",
+            "",
+            NOW,
+        );
+        // 7 days before 2026-12-10 06:30:22 UTC.
+        assert_eq!(found.as_deref(), Some("2026-12-03"));
+    }
+
+    #[test]
+    fn a_timestamp_in_the_future_or_missing_is_unknown() {
+        let future = Package {
+            name: ROLLUP.to_owned(),
+            state: STATE_INSTALLED,
+            installed: Some(Stamp {
+                year: 2026,
+                utc: NOW + 120,
+            }),
+        };
+        assert_eq!(patch_date(&[future], "", "", NOW), None);
+        assert_eq!(
+            patch_date(&[package(ROLLUP, STATE_INSTALLED, None)], "", "", NOW),
+            None
+        );
+        let old = Package {
+            name: ROLLUP.to_owned(),
+            state: STATE_INSTALLED,
+            installed: Some(Stamp {
+                year: 1999,
+                utc: NOW - 86_400,
+            }),
+        };
+        assert_eq!(patch_date(&[old], "", "", NOW), None);
+    }
+
+    #[test]
+    fn only_installed_rollups_count_without_a_running_build() {
+        for state in [2, 5, 1, STATE_NOT_PRESENT] {
+            let found = patch_date(&[package(ROLLUP, state, Some(7))], "26100", "1", NOW);
+            assert_eq!(found.as_deref(), Some(""), "state {state}");
+        }
+    }
+
+    #[test]
+    fn the_running_build_decides_while_a_restart_waits() {
+        let packages = [
+            package(
+                "Package_for_RollupFix~31bf3856ad364e35~amd64~~26100.9711.1.0",
+                1,
+                Some(20),
+            ),
+            package(
+                "Package_for_RollupFix~31bf3856ad364e35~amd64~~26100.9974.1.0",
+                5,
+                Some(1),
+            ),
+        ];
+        // 20 days before 2026-12-10 is 2026-11-20.
+        assert_eq!(
+            patch_date(&packages, "26100", "9711", NOW).as_deref(),
+            Some("2026-11-20")
+        );
+        // A pending newer build alone is not the running build.
+        assert_eq!(
+            patch_date(&packages[1..], "26100", "9711", NOW).as_deref(),
+            Some("")
+        );
+        // A removed running build is not either.
+        let removed = package(
+            "Package_for_RollupFix~31bf3856ad364e35~amd64~~26100.9711.1.0",
+            STATE_NOT_PRESENT,
+            Some(1),
+        );
+        assert_eq!(
+            patch_date(&[removed], "26100", "9711", NOW).as_deref(),
+            Some("")
+        );
+    }
+
+    #[test]
+    fn the_newest_of_the_matching_rollups_wins() {
+        let packages = [
+            package(
+                "Package_for_RollupFix~31bf3856ad364e35~arm64~~26100.9711.1.0",
+                STATE_INSTALLED,
+                Some(20),
+            ),
+            package(
+                "Package_for_RollupFix~31bf3856ad364e35~arm64~~26100.9711.2.0",
+                STATE_INSTALLED,
+                Some(3),
+            ),
+        ];
+        assert_eq!(
+            patch_date(&packages, "26100", "9711", NOW).as_deref(),
+            Some("2026-12-07")
+        );
+    }
+
+    #[test]
+    fn rollup_names_follow_the_pattern() {
+        assert!(is_rollup(ROLLUP));
+        assert!(is_rollup("PACKAGE_FOR_ROLLUPFIX~31BF3856AD364E35~X86~~1.2"));
+        for name in [
+            "Package_for_RollupFix~31bf3856ad364e35~amd64~~",
+            "Package_for_RollupFix~31bf3856ad364e35~ia64~~1.0",
+            "Package_for_RollupFix~31bf3856ad364e35~amd64~1.0",
+            "Package_for_RollupFix~31bf3856ad364e35~amd64~~1.0x",
+            "Package_for_RollupFix~31bf3856ad364e35~amd64~~1.0~x",
+            "x",
+        ] {
+            assert!(!is_rollup(name), "{name}");
+        }
+    }
+}

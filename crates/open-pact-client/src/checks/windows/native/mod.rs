@@ -8,13 +8,16 @@
 mod bitlocker;
 mod com;
 mod defender;
+mod dism;
 mod error;
 mod eventlog;
 mod firewall;
+mod localtime;
 mod registry;
 mod registry_sections;
 mod security_sections;
 mod token;
+mod updates;
 mod user_hives;
 mod win32_sections;
 mod wmi;
@@ -87,6 +90,8 @@ const SECTIONS: &[Section] = &[
     ("powershell_logging", registry_sections::powershell_logging),
     ("password_min_length", win32_sections::password_min_length),
     ("work_account", win32_sections::work_account),
+    ("os_auto_updates", updates::auto_updates),
+    ("patch_date", updates::patch_date),
 ];
 
 enum Message {

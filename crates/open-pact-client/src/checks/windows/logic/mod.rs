@@ -11,4 +11,5 @@ pub(crate) mod policy;
 pub(crate) mod regtext;
 pub(crate) mod screensaver;
 pub(crate) mod security;
+pub(crate) mod updates;
 pub(crate) mod user;
