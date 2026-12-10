@@ -1,4 +1,9 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
+#![deny(
+    clippy::fn_params_excessive_bools,
+    clippy::cast_possible_truncation,
+    clippy::let_underscore_must_use
+)]
 
 mod devices;
 mod form;
@@ -9,6 +14,7 @@ mod panel;
 mod results;
 mod words;
 
+use crate::devices::TabStop;
 use form::FormState;
 use gpui::{prelude::*, *};
 use gpui_component::{
@@ -101,6 +107,27 @@ enum Operation {
     Invite(String, String),
 }
 
+/// Whether a command runs in the window. A step does not start beside one.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Activity {
+    Busy,
+    Idle,
+}
+
+/// Whether the draft is the manifest in force on the gateway.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Draft {
+    Active,
+    Other,
+}
+
+/// Whether the manifest in force on the gateway changed since the last refresh.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ActiveManifest {
+    Changed,
+    Unchanged,
+}
+
 /// What a refresh does with the draft and the inputs of the form.
 #[derive(Debug, PartialEq, Eq)]
 enum RefreshStep {
@@ -116,13 +143,13 @@ enum RefreshStep {
 /// manifest and no input holds unread text.
 fn refresh_step(
     unread: Option<String>,
-    draft_is_active: bool,
-    active_changed: bool,
+    draft: Draft,
+    active_manifest: ActiveManifest,
 ) -> RefreshStep {
     match unread {
-        Some(field) if active_changed => RefreshStep::Warn(field),
+        Some(field) if active_manifest == ActiveManifest::Changed => RefreshStep::Warn(field),
         Some(_) => RefreshStep::Keep,
-        None if draft_is_active => RefreshStep::Rebuild,
+        None if draft == Draft::Active => RefreshStep::Rebuild,
         None => RefreshStep::Keep,
     }
 }
@@ -167,8 +194,8 @@ impl Listing {
 
 /// True when a step may not start: one runs, or an update of the app runs (its script and a step
 /// of the window would race for the same files).
-fn step_blocked(busy: bool, update: &UpdateState) -> bool {
-    busy || update.running()
+fn step_blocked(busy: Activity, update: &UpdateState) -> bool {
+    busy == Activity::Busy || update.running()
 }
 
 /// The error line after a failed update was noted: the line that is shown stays, and the cause of
@@ -183,8 +210,10 @@ fn with_failure(shown: Option<String>, cause: String) -> String {
 
 /// Save may run only when the cluster and the namespace on screen are final. While kubectl lists,
 /// the hidden text field would be saved.
-fn can_save(contexts: &Listing, namespaces: &Listing, busy: bool) -> bool {
-    !busy && !matches!(contexts, Listing::Loading) && !matches!(namespaces, Listing::Loading)
+fn can_save(contexts: &Listing, namespaces: &Listing, busy: Activity) -> bool {
+    busy == Activity::Idle
+        && !matches!(contexts, Listing::Loading)
+        && !matches!(namespaces, Listing::Loading)
 }
 
 type Choice = Entity<SelectState<Vec<SharedString>>>;
@@ -467,7 +496,8 @@ impl AppView {
                     Ok::<_, String>((contexts, current))
                 })
                 .await;
-            let _ = this.update_in(cx, |this, window, cx| {
+            // The entity may be gone (its window closed); then there is nothing to update.
+            this.update_in(cx, |this, window, cx| {
                 if this.generation != generation {
                     return;
                 }
@@ -483,7 +513,8 @@ impl AppView {
                     Err(error) => this.contexts = Listing::Failed(error),
                 }
                 cx.notify();
-            });
+            })
+            .ok();
         })
         .detach();
         cx.notify();
@@ -502,7 +533,8 @@ impl AppView {
                 .background_executor()
                 .spawn(async move { admin::list_namespaces(&runner, &kubectl, &context) })
                 .await;
-            let _ = this.update_in(cx, |this, window, cx| {
+            // The entity may be gone (its window closed); then there is nothing to update.
+            this.update_in(cx, |this, window, cx| {
                 if this.generation != generation {
                     return;
                 }
@@ -511,7 +543,8 @@ impl AppView {
                     Err(error) => this.namespaces = Listing::Failed(error),
                 }
                 cx.notify();
-            });
+            })
+            .ok();
         })
         .detach();
         cx.notify();
@@ -606,8 +639,17 @@ impl AppView {
             .then(|| format!("Skipped {skipped} backup file(s). See Manifest, then History."));
     }
 
+    /// Whether a command runs. A step and the save button ask this.
+    fn activity(&self) -> Activity {
+        if self.busy {
+            Activity::Busy
+        } else {
+            Activity::Idle
+        }
+    }
+
     fn run(&mut self, operation: Operation, window: &mut Window, cx: &mut Context<Self>) {
-        if step_blocked(self.busy, &self.update) {
+        if step_blocked(self.activity(), &self.update) {
             return;
         }
         self.busy = true;
@@ -670,14 +712,19 @@ impl AppView {
                     Operation::Invite(ttl, note) => admin.invite(&ttl, &note).map(Outcome::Invitation),
                 }
             }).await;
-            let _ = this.update_in(cx, |this, window, cx| {
+            // The entity may be gone (its window closed); then there is nothing to update.
+            this.update_in(cx, |this, window, cx| {
                 this.busy = false;
                 match result {
                     Ok(Outcome::Setup(settings, active, overview, history)) => {
                         this.setup_done(settings, active, overview, history, window, cx);
                     }
                     Ok(Outcome::Refresh(overview, active)) => {
-                        match refresh_step(this.unread_field(), this.draft == this.active, this.active != active) {
+                        match refresh_step(
+                            this.unread_field(),
+                            if this.draft == this.active { Draft::Active } else { Draft::Other },
+                            if this.active != active { ActiveManifest::Changed } else { ActiveManifest::Unchanged },
+                        ) {
                             RefreshStep::Rebuild => {
                                 let edit = (this.active == active).then(|| this.fv.description_edit.take()).flatten();
                                 this.replace_draft(active.clone());
@@ -724,7 +771,8 @@ impl AppView {
                     Err(error) => { this.error = Some(error); this.status = None; }
                 }
                 cx.notify();
-            });
+            })
+            .ok();
         }).detach();
         cx.notify();
     }
@@ -810,7 +858,7 @@ impl AppView {
         }
         view.child(actions()
                 .child(Button::new("reload-kube").label("Reload from kubectl").ghost().small().disabled(self.busy).on_click(cx.listener(|this, _, window, cx| this.load_contexts(window, cx))))
-                .child(Button::new("save").label("Save and open").primary().disabled(!can_save(&self.contexts, &self.namespaces, self.busy)).on_click(cx.listener(|this, _, window, cx| {
+                .child(Button::new("save").label("Save and open").primary().disabled(!can_save(&self.contexts, &self.namespaces, self.activity())).on_click(cx.listener(|this, _, window, cx| {
                     let settings = this.chosen(cx);
                     this.run(Operation::Setup(settings), window, cx);
                 }))))
@@ -1127,7 +1175,7 @@ impl AppView {
     fn give_focus(&mut self, request: FocusRequest, window: &mut Window, cx: &mut Context<Self>) {
         match request {
             FocusRequest::Panel => {
-                let panel = self.handle("panel", false, cx);
+                let panel = self.handle("panel", TabStop::Skip, cx);
                 window.focus(&panel, cx);
                 window.on_next_frame(|window, cx| window.focus_next(cx));
             }
@@ -1190,11 +1238,13 @@ impl AppView {
                 + Duration::from_millis(500);
             let task = cx.spawn(async move |this, cx| {
                 cx.background_executor().timer(wait).await;
-                let _ = this.update(cx, |this, cx| {
+                // The entity may be gone (its window closed); then there is nothing to update.
+                this.update(cx, |this, cx| {
                     this.deadline_due = true;
                     this.deadline_wakes += 1;
                     cx.notify();
-                });
+                })
+                .ok();
             });
             (at, task)
         });
@@ -1400,9 +1450,11 @@ impl Render for AppView {
                     on_copy: Box::new({
                         let view = cx.weak_entity();
                         move |text, _, cx| {
-                            let _ = view.update(cx, |this, cx| {
+                            // The entity may be gone (its window closed); then there is nothing to update.
+                            view.update(cx, |this, cx| {
                                 copy_text(this, cx, text, |view| &mut view.copy_note)
-                            });
+                            })
+                            .ok();
                         }
                     }),
                 },
@@ -1754,12 +1806,14 @@ fn snapshot_check(name: &str, draft: &str) -> Vec<runner::admin::CheckError> {
 #[cfg(test)]
 mod tests {
     use super::words;
+    use super::{ActiveManifest, Activity, Draft};
     #[cfg(debug_assertions)]
     use super::{AppView, Overview, Panel, Screen};
     use super::{
         Device, DeviceKey, Listing, RefreshStep, can_save, device_state_label, in_tab,
         listed_device, refresh_step, standing_label, step_blocked, with_failure,
     };
+    use crate::devices::TabStop;
     use gpui::{TestAppContext, TestDispatcher};
     use runner::Runner;
     #[cfg(debug_assertions)]
@@ -1772,13 +1826,16 @@ mod tests {
     #[test]
     fn a_step_and_an_update_never_run_beside_each_other() {
         use runner::update::UpdateState;
-        assert!(!step_blocked(false, &UpdateState::None));
+        assert!(!step_blocked(Activity::Idle, &UpdateState::None));
         assert!(!step_blocked(
-            false,
+            Activity::Idle,
             &UpdateState::Available("0.1.1".into())
         ));
-        assert!(step_blocked(true, &UpdateState::None));
-        assert!(step_blocked(false, &UpdateState::Running("0.1.1".into())));
+        assert!(step_blocked(Activity::Busy, &UpdateState::None));
+        assert!(step_blocked(
+            Activity::Idle,
+            &UpdateState::Running("0.1.1".into())
+        ));
     }
 
     /// The cause of a failed update is not dropped when another error is shown (verify10 A-P3-8).
@@ -1816,9 +1873,11 @@ mod tests {
                 runner::desktop::StripCopy {
                     note: self.note.outcome(),
                     on_copy: Box::new(move |text, _, cx| {
-                        let _ = view.update(cx, |this, cx| {
+                        // The entity may be gone (its window closed); then there is nothing to update.
+                        view.update(cx, |this, cx| {
                             runner::desktop::copy_text(this, cx, text, |view| &mut view.note)
-                        });
+                        })
+                        .ok();
                     }),
                 },
                 |_, _, _| {},
@@ -2043,53 +2102,68 @@ mod tests {
     #[test]
     fn a_refresh_keeps_unread_input_and_says_when_the_gateway_changed() {
         let field = Some("Valid from".to_owned());
-        assert_eq!(refresh_step(field.clone(), true, false), RefreshStep::Keep);
-        assert_eq!(refresh_step(field.clone(), false, false), RefreshStep::Keep);
         assert_eq!(
-            refresh_step(field.clone(), true, true),
+            refresh_step(field.clone(), Draft::Active, ActiveManifest::Unchanged),
+            RefreshStep::Keep
+        );
+        assert_eq!(
+            refresh_step(field.clone(), Draft::Other, ActiveManifest::Unchanged),
+            RefreshStep::Keep
+        );
+        assert_eq!(
+            refresh_step(field.clone(), Draft::Active, ActiveManifest::Changed),
             RefreshStep::Warn("Valid from".to_owned())
         );
         assert_eq!(
-            refresh_step(field, false, true),
+            refresh_step(field, Draft::Other, ActiveManifest::Changed),
             RefreshStep::Warn("Valid from".to_owned())
         );
     }
 
     #[test]
     fn a_refresh_without_unread_input_takes_the_gateway_only_into_an_active_draft() {
-        assert_eq!(refresh_step(None, true, true), RefreshStep::Rebuild);
-        assert_eq!(refresh_step(None, true, false), RefreshStep::Rebuild);
-        assert_eq!(refresh_step(None, false, true), RefreshStep::Keep);
+        assert_eq!(
+            refresh_step(None, Draft::Active, ActiveManifest::Changed),
+            RefreshStep::Rebuild
+        );
+        assert_eq!(
+            refresh_step(None, Draft::Active, ActiveManifest::Unchanged),
+            RefreshStep::Rebuild
+        );
+        assert_eq!(
+            refresh_step(None, Draft::Other, ActiveManifest::Changed),
+            RefreshStep::Keep
+        );
     }
 
     #[test]
     fn save_waits_while_kubectl_lists_namespaces() {
         let listed = Listing::Listed(vec!["open-pact".to_owned()]);
-        assert!(!can_save(&listed, &Listing::Loading, false));
-        assert!(!can_save(&listed, &listed, true));
-        assert!(can_save(&listed, &listed, false));
+        assert!(!can_save(&listed, &Listing::Loading, Activity::Idle));
+        assert!(!can_save(&listed, &listed, Activity::Busy));
+        assert!(can_save(&listed, &listed, Activity::Idle));
         assert!(can_save(
             &listed,
             &Listing::Failed("forbidden".to_owned()),
-            false
+            Activity::Idle
         ));
-        assert!(can_save(&Listing::Idle, &Listing::Idle, false));
+        assert!(can_save(&Listing::Idle, &Listing::Idle, Activity::Idle));
     }
 
     #[test]
     fn save_waits_while_kubectl_lists_clusters() {
         let listed = Listing::Listed(vec!["open-pact".to_owned()]);
-        assert!(!can_save(&Listing::Loading, &Listing::Idle, false));
-        assert!(!can_save(&Listing::Loading, &listed, false));
+        assert!(!can_save(&Listing::Loading, &Listing::Idle, Activity::Idle));
+        assert!(!can_save(&Listing::Loading, &listed, Activity::Idle));
         assert!(can_save(
             &Listing::Failed("no kubectl".to_owned()),
             &Listing::Idle,
-            false
+            Activity::Idle
         ));
         assert!(can_save(
             &Listing::Listed(Vec::new()),
             &Listing::Idle,
-            false
+            Activity::Idle
         ));
     }
 
@@ -2284,7 +2358,7 @@ mod tests {
         let first = DeviceKey::of(&devices[0]);
         let (view, cx) = devices_window(cx, devices, None);
         let row = view.read_with(cx, |view, cx| {
-            view.handle(AppView::row_name(&first), true, cx)
+            view.handle(AppView::row_name(&first), TabStop::Stop, cx)
         });
         cx.update(|window, cx| window.focus(&row, cx));
         draw_frames(cx);
@@ -2308,7 +2382,7 @@ mod tests {
             ),
             "Enter on the row opens its panel"
         );
-        let panel = view.read_with(cx, |view, cx| view.handle("panel", false, cx));
+        let panel = view.read_with(cx, |view, cx| view.handle("panel", TabStop::Skip, cx));
         assert!(
             cx.update(|window, cx| panel.contains_focused(window, cx)),
             "the focus is in the panel"
@@ -2506,7 +2580,7 @@ mod tests {
         let key = DeviceKey::of(&approved);
         let (view, cx) = devices_window(cx, devices, None);
         let row = AppView::row_name(&key);
-        let handle = view.read_with(cx, |view, cx| view.handle(row.clone(), true, cx));
+        let handle = view.read_with(cx, |view, cx| view.handle(row.clone(), TabStop::Stop, cx));
         cx.update(|window, cx| window.focus(&handle, cx));
         draw_frames(cx);
         press_key(cx, "enter");
@@ -2546,7 +2620,7 @@ mod tests {
         assert!(
             cx.update(|window, cx| !view
                 .read(cx)
-                .handle("panel", false, cx)
+                .handle("panel", TabStop::Skip, cx)
                 .contains_focused(window, cx)),
             "the focus is outside the panel"
         );
@@ -2573,7 +2647,9 @@ mod tests {
         let (view, cx) = devices_window(cx, devices, None);
         view.update(cx, |view, _| view.screen = Screen::Overview);
         draw_frames(cx);
-        let row = view.read_with(cx, |view, cx| view.handle(second.clone(), true, cx));
+        let row = view.read_with(cx, |view, cx| {
+            view.handle(second.clone(), TabStop::Stop, cx)
+        });
         cx.update(|window, cx| window.focus(&row, cx));
         draw_frames(cx);
         press_key(cx, "enter");
@@ -2605,7 +2681,7 @@ mod tests {
         view.update(cx, |view, _| view.screen = Screen::Overview);
         draw_frames(cx);
         let row = view.read_with(cx, |view, cx| {
-            view.handle(overview_row_name(&second), true, cx)
+            view.handle(overview_row_name(&second), TabStop::Stop, cx)
         });
         cx.update(|window, cx| window.focus(&row, cx));
         draw_frames(cx);
@@ -2656,7 +2732,11 @@ mod tests {
         view.update(cx, |view, _| view.device_filter = "approved".into());
         draw_frames(cx);
         let row = view.read_with(cx, |view, cx| {
-            view.handle(AppView::row_name(&DeviceKey::of(&approved)), true, cx)
+            view.handle(
+                AppView::row_name(&DeviceKey::of(&approved)),
+                TabStop::Stop,
+                cx,
+            )
         });
         cx.update(|window, cx| window.focus(&row, cx));
         draw_frames(cx);
@@ -2670,7 +2750,11 @@ mod tests {
         draw_frames(cx);
         press_key(cx, "escape");
         let first = view.read_with(cx, |view, cx| {
-            view.handle(AppView::row_name(&DeviceKey::of(&waiting)), true, cx)
+            view.handle(
+                AppView::row_name(&DeviceKey::of(&waiting)),
+                TabStop::Stop,
+                cx,
+            )
         });
         assert!(view.read_with(cx, |view, _| view.panel.is_none()));
         assert!(
@@ -2694,7 +2778,9 @@ mod tests {
             cx.notify();
         });
         draw_frames(cx);
-        let copy = view.read_with(cx, |view, cx| view.handle("copy-invitation", false, cx));
+        let copy = view.read_with(cx, |view, cx| {
+            view.handle("copy-invitation", TabStop::Skip, cx)
+        });
         assert!(
             cx.update(|window, cx| copy.contains_focused(window, cx) && !copy.is_focused(window)),
             "the focus is on the Copy invitation button itself, not on its wrapper"
@@ -2847,7 +2933,7 @@ mod tests {
             });
             draw_frames(cx);
             let row = view.read_with(cx, |view, cx| {
-                view.handle(AppView::row_name(&first), true, cx)
+                view.handle(AppView::row_name(&first), TabStop::Stop, cx)
             });
             cx.update(|window, cx| window.focus(&row, cx));
             draw_frames(cx);
@@ -2937,7 +3023,7 @@ mod tests {
         view.update(cx, |view, _| view.screen = Screen::Overview);
         draw_frames(cx);
         let row = view.read_with(cx, |view, cx| {
-            view.handle(overview_row_name(&opened), true, cx)
+            view.handle(overview_row_name(&opened), TabStop::Stop, cx)
         });
         cx.update(|window, cx| window.focus(&row, cx));
         draw_frames(cx);
@@ -2961,7 +3047,7 @@ mod tests {
             assert!(view.screen == Screen::Overview, "back on the Overview");
         });
         let first = view.read_with(cx, |view, cx| {
-            view.handle(overview_row_name(&first_left), true, cx)
+            view.handle(overview_row_name(&first_left), TabStop::Stop, cx)
         });
         assert!(
             cx.update(|window, _| first.is_focused(window)),
@@ -2983,7 +3069,7 @@ mod tests {
         view.update(cx, |view, _| view.screen = Screen::Overview);
         draw_frames(cx);
         let row = view.read_with(cx, |view, cx| {
-            view.handle(overview_row_name(&opened), true, cx)
+            view.handle(overview_row_name(&opened), TabStop::Stop, cx)
         });
         cx.update(|window, cx| window.focus(&row, cx));
         draw_frames(cx);
@@ -3048,7 +3134,7 @@ mod tests {
         draw_frames(cx);
         let first_now = view.read_with(cx, |view, _| view.first_row.borrow().clone().unwrap());
         assert!(first_now != first_before, "another row is first now");
-        let first = view.read_with(cx, |view, cx| view.handle(first_now, true, cx));
+        let first = view.read_with(cx, |view, cx| view.handle(first_now, TabStop::Stop, cx));
         view.read_with(cx, |view, _| {
             assert!(view.panel.is_none());
             assert!(view.screen == Screen::Devices);
@@ -3262,8 +3348,8 @@ mod tests {
                 },
             )
         };
-        let accent = runner::theme::LIGHT.blue;
-        let accent = [(accent >> 16) as u8, (accent >> 8) as u8, accent as u8, 255];
+        let [_, r, g, b] = runner::theme::LIGHT.blue.to_be_bytes();
+        let accent = [r, g, b, 255];
         let first = AppView::row_name(&DeviceKey::of(&fleet_devices()[0]));
         for (what, screen, name) in [
             ("a device row", Screen::Devices, first),

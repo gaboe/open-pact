@@ -1,6 +1,7 @@
 //! The manifest head with its three views, and the history of the manifest as two cards.
 
 use super::*;
+use crate::form::EditView;
 use crate::look::*;
 
 /// The three views of the manifest screen.
@@ -11,13 +12,20 @@ pub(super) enum ManifestView {
     History,
 }
 
+/// Whether the Form view is open, or blocked while the TOML cannot be parsed or a command runs.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum FormGate {
+    Open,
+    Blocked,
+}
+
 impl AppView {
     /// The title, the manifest in force and the segmented choice of the view. The form is blocked
     /// while the text cannot be parsed, and every view change waits while a command runs.
     pub(super) fn manifest_head(
         &self,
         selected: ManifestView,
-        form_blocked: bool,
+        form_blocked: FormGate,
         cx: &Context<Self>,
     ) -> Div {
         div()
@@ -38,11 +46,11 @@ impl AppView {
             )
             .child(segmented(vec![
                 segment("form", "Form", selected == ManifestView::Form)
-                    .when(form_blocked, |item| item.opacity(0.45))
+                    .when(form_blocked == FormGate::Blocked, |item| item.opacity(0.45))
                     .on_click(cx.listener(|this, _, window, cx| {
                         if !this.busy {
                             this.show_history = false;
-                            this.switch_view(true, window, cx);
+                            this.switch_view(EditView::Form, window, cx);
                         }
                     })),
                 segment("toml", "TOML", selected == ManifestView::Toml)
@@ -50,7 +58,7 @@ impl AppView {
                     .on_click(cx.listener(|this, _, window, cx| {
                         if !this.busy {
                             this.show_history = false;
-                            this.switch_view(false, window, cx);
+                            this.switch_view(EditView::Toml, window, cx);
                         }
                     })),
                 segment("history-view", "History", selected == ManifestView::History).on_click(
@@ -63,10 +71,11 @@ impl AppView {
     }
 
     pub(super) fn manifest_history(&self, cx: &Context<Self>) -> Div {
-        let mut view =
-            column()
-                .gap(px(14.))
-                .child(self.manifest_head(ManifestView::History, false, cx));
+        let mut view = column().gap(px(14.)).child(self.manifest_head(
+            ManifestView::History,
+            FormGate::Open,
+            cx,
+        ));
         let Some(history) = &self.history else {
             return view
                 .child(note("No history synced yet."))

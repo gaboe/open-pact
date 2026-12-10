@@ -45,20 +45,27 @@ pub fn standing_pill(w: &Words, device: &Device) -> Div {
     }
 }
 
+/// Whether a cell's text may wrap onto a second line.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum TextFlow {
+    Wrap,
+    NoWrap,
+}
+
 /// The time to fix of a device as text over a bar: the deadline over the share of the grace that
 /// has gone, or that the time is over. A dash when there is none.
 pub fn fix_cell(w: &Words, fix: Option<Fix>) -> Div {
-    fix_cell_in(w, fix, false)
+    fix_cell_in(w, fix, TextFlow::NoWrap)
 }
 
-/// `fix_cell`, whose text may wrap onto a second line when `wrap` is set, for a cell that is
-/// narrower than the deadline.
-pub fn fix_cell_in(w: &Words, fix: Option<Fix>, wrap: bool) -> Div {
+/// `fix_cell`, whose text may wrap onto a second line when `flow` is `TextFlow::Wrap`, for a cell
+/// that is narrower than the deadline.
+pub fn fix_cell_in(w: &Words, fix: Option<Fix>, flow: TextFlow) -> Div {
     let text = |text: String, color: u32| {
         div()
             .text_size(px(11.5))
             .text_color(rgb(color))
-            .when(!wrap, |text| text.whitespace_nowrap())
+            .when(flow == TextFlow::NoWrap, |text| text.whitespace_nowrap())
             .child(text)
     };
     match fix {

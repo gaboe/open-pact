@@ -1,6 +1,7 @@
 //! The overview: one hero card for the fleet, then only what needs the operator.
 
 use super::*;
+use crate::devices::TabStop;
 use crate::look::*;
 use runner::fleet::{self, Standing};
 
@@ -245,7 +246,7 @@ impl AppView {
                 .join(", ");
             // The name follows the device, not the row, so a refresh that reorders the list keeps it.
             let name: SharedString = format!("overview-{}", Self::row_name(&key)).into();
-            let handle = self.handle(name.clone(), true, cx);
+            let handle = self.handle(name.clone(), TabStop::Stop, cx);
             if index == 0 {
                 self.note_first_row(name.clone());
             }
@@ -414,7 +415,7 @@ impl AppView {
             let reasons =
                 (result_tone(&result) == Tone::Bad && !reasons.is_empty()).then_some(reasons);
             let code = device.code.clone();
-            let handle = self.handle(format!("latest-{index}"), true, cx);
+            let handle = self.handle(format!("latest-{index}"), TabStop::Stop, cx);
             card = card.child(
                 div().border_t_1().border_color(rgb(pal().rule_2)).child(
                     row_button(("latest-result", index), &handle)

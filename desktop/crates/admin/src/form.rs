@@ -383,11 +383,44 @@ fn send_part(title: &'static str, switch: impl IntoElement) -> Div {
     )
 }
 
+/// Whether a segment of a choice is the one in use.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Selection {
+    Selected,
+    Unselected,
+}
+
+/// Whether a checkbox is ticked.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CheckState {
+    Checked,
+    Unchecked,
+}
+
+/// The view of the manifest that is open: the Form or the TOML text.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum EditView {
+    Form,
+    Toml,
+}
+
+/// Whether an input or a note holds text that is not applied yet.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Unread {
+    Text,
+    Clean,
+}
+
 fn rows(items: Vec<Div>) -> Div {
     div().flex().flex_col().gap(px(10.)).children(items)
 }
 
-fn seg2_item(id: impl Into<ElementId>, text: impl Into<SharedString>, on: bool) -> Stateful<Div> {
+fn seg2_item(
+    id: impl Into<ElementId>,
+    text: impl Into<SharedString>,
+    selection: Selection,
+) -> Stateful<Div> {
+    let on = selection == Selection::Selected;
     div()
         .id(id)
         .px(px(12.))
@@ -418,7 +451,8 @@ fn seg2(items: Vec<Stateful<Div>>) -> Div {
 }
 
 /// The square of the design's checkbox lists, drawn here so it needs no icon asset.
-fn check_box(id: impl Into<ElementId>, on: bool) -> Stateful<Div> {
+fn check_box(id: impl Into<ElementId>, state: CheckState) -> Stateful<Div> {
+    let on = state == CheckState::Checked;
     div()
         .id(id)
         .flex()
@@ -560,8 +594,11 @@ impl AppView {
                 let last = draft.lines().count().saturating_sub(1);
                 for (line, message) in marks {
                     let line = line.saturating_sub(1).min(last);
-                    let width = draft.lines().nth(line).map_or(1, |l| l.chars().count()) as u32;
-                    let line = line as u32;
+                    // Saturates: no draft has more than u32::MAX lines or columns.
+                    let width =
+                        u32::try_from(draft.lines().nth(line).map_or(1, |l| l.chars().count()))
+                            .unwrap_or(u32::MAX);
+                    let line = u32::try_from(line).unwrap_or(u32::MAX);
                     diagnostics.push(
                         Diagnostic::new(
                             Position::new(line, 0)..Position::new(line, width.max(1)),
@@ -599,12 +636,14 @@ impl AppView {
                 .background_executor()
                 .spawn(async move { runner::admin::check_draft(&asked) })
                 .await;
-            let _ = this.update(cx, |this, cx| {
+            // The entity may be gone (its window closed); then there is nothing to update.
+            this.update(cx, |this, cx| {
                 if this.fv.check.finish(generation, &draft, outcome) {
                     this.mark_lines(cx);
                     cx.notify();
                 }
-            });
+            })
+            .ok();
         })
         .detach();
     }
@@ -1025,15 +1064,25 @@ impl AppView {
     /// that is not a value yet, so that text is never dropped.
     pub(super) fn switch_view(
         &mut self,
-        to_form: bool,
+        to: EditView,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let unread = self.unread_note();
-        match view_switch(self.form, to_form, unread.is_some()) {
+        let now = if self.form {
+            EditView::Form
+        } else {
+            EditView::Toml
+        };
+        let pending = if unread.is_some() {
+            Unread::Text
+        } else {
+            Unread::Clean
+        };
+        match view_switch(now, to, pending) {
             ViewSwitch::Stay => {}
             ViewSwitch::Refuse => self.error = unread,
-            ViewSwitch::Switch if to_form => {
+            ViewSwitch::Switch if to == EditView::Form => {
                 self.form = true;
                 self.build_form(window, cx);
             }
@@ -1053,7 +1102,12 @@ impl AppView {
     ) {
         let note = self.panel_note();
         self.fv.add_open = false;
-        match panel_switch(self.fv.selected.as_deref(), id.as_deref(), note.is_some()) {
+        let pending = if note.is_some() {
+            Unread::Text
+        } else {
+            Unread::Clean
+        };
+        match panel_switch(self.fv.selected.as_deref(), id.as_deref(), pending) {
             PanelSwitch::Keep => {}
             PanelSwitch::Refuse => self.error = note,
             PanelSwitch::Replace => {
@@ -1568,7 +1622,11 @@ impl AppView {
                 } else {
                     history::ManifestView::Toml
                 },
-                form_blocked,
+                if form_blocked {
+                    history::FormGate::Blocked
+                } else {
+                    history::FormGate::Open
+                },
                 cx,
             )
             .px(px(28.))
@@ -1671,7 +1729,6 @@ impl AppView {
         };
         let before = Form::parse(&self.active).ok();
         let issues = self.problems().fields;
-        let disabled = self.busy;
         let jumps = [
             "Agreement".to_owned(),
             "Results".to_owned(),
@@ -1714,7 +1771,7 @@ impl AppView {
             .px(px(28.))
             .pt(px(22.))
             .child(jump)
-            .child(self.agreement(&form, inputs, disabled, &issues, cx))
+            .child(self.agreement(&form, inputs, &issues, cx))
             .child(self.results(&form, inputs, &issues, cx))
             .child(self.sent(&form, cx))
             .child(self.sending(inputs, &issues, cx))
@@ -1753,10 +1810,10 @@ impl AppView {
         &self,
         form: &Form,
         inputs: &FormInputs,
-        disabled: bool,
         issues: &[FieldError],
         cx: &Context<Self>,
     ) -> Div {
+        let disabled = self.busy;
         let mut chips = div().flex().flex_wrap().items_center().gap(px(6.));
         for (i, name) in form.recipients.iter().enumerate() {
             chips = chips.child(
@@ -1879,13 +1936,19 @@ impl AppView {
                 .enumerate()
                 .map(|(i, (level, name))| {
                     let key = manifest::trust_code(*level);
-                    seg2_item(("trust", i), *name, form.trust == key).on_click(cx.listener(
-                        move |this, _, window, cx| {
-                            let result =
-                                manifest::set_top_text(&this.draft, "min_trust_level", key);
-                            this.edit_form(result, Rebuild::No, window, cx);
+                    seg2_item(
+                        ("trust", i),
+                        *name,
+                        if form.trust == key {
+                            Selection::Selected
+                        } else {
+                            Selection::Unselected
                         },
-                    ))
+                    )
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        let result = manifest::set_top_text(&this.draft, "min_trust_level", key);
+                        this.edit_form(result, Rebuild::No, window, cx);
+                    }))
                 })
                 .collect(),
         );
@@ -1938,24 +2001,37 @@ impl AppView {
                     .items_start()
                     .gap(px(9.))
                     .min_w_0()
-                    .child(check_box(("metadata", i), checked).on_click(cx.listener(
-                        move |this, _, window, cx| {
-                            if fixed || this.busy {
-                                return;
-                            }
-                            let mut items = Form::parse(&this.draft)
-                                .map(|f| f.metadata)
-                                .unwrap_or_default();
-                            if let Some(at) = items.iter().position(|item| *item == toggled) {
-                                items.remove(at);
+                    .child(
+                        check_box(
+                            ("metadata", i),
+                            if checked {
+                                CheckState::Checked
                             } else {
-                                items.push(toggled.clone());
-                            }
-                            let result =
-                                manifest::set_top_list(&this.draft, "disclosed_metadata", &items);
-                            this.edit_form(result, Rebuild::No, window, cx);
-                        },
-                    )))
+                                CheckState::Unchecked
+                            },
+                        )
+                        .on_click(cx.listener(
+                            move |this, _, window, cx| {
+                                if fixed || this.busy {
+                                    return;
+                                }
+                                let mut items = Form::parse(&this.draft)
+                                    .map(|f| f.metadata)
+                                    .unwrap_or_default();
+                                if let Some(at) = items.iter().position(|item| *item == toggled) {
+                                    items.remove(at);
+                                } else {
+                                    items.push(toggled.clone());
+                                }
+                                let result = manifest::set_top_list(
+                                    &this.draft,
+                                    "disclosed_metadata",
+                                    &items,
+                                );
+                                this.edit_form(result, Rebuild::No, window, cx);
+                            },
+                        )),
+                    )
                     .child(
                         column()
                             .gap(px(0.))
@@ -2086,12 +2162,19 @@ impl AppView {
             .into_iter()
             .enumerate()
             .map(|(i, (filter, name))| {
-                seg2_item(("filter", i), name, self.fv.filter == filter).on_click(cx.listener(
-                    move |this, _, _, cx| {
-                        this.fv.filter = filter;
-                        cx.notify();
+                seg2_item(
+                    ("filter", i),
+                    name,
+                    if self.fv.filter == filter {
+                        Selection::Selected
+                    } else {
+                        Selection::Unselected
                     },
-                ))
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.fv.filter = filter;
+                    cx.notify();
+                }))
             })
             .collect(),
         );
@@ -2873,10 +2956,10 @@ enum ViewSwitch {
     Switch,
 }
 
-fn view_switch(form_now: bool, to_form: bool, unread: bool) -> ViewSwitch {
-    if form_now == to_form {
+fn view_switch(now: EditView, to: EditView, unread: Unread) -> ViewSwitch {
+    if now == to {
         ViewSwitch::Stay
-    } else if form_now && unread {
+    } else if now == EditView::Form && unread == Unread::Text {
         ViewSwitch::Refuse
     } else {
         ViewSwitch::Switch
@@ -2913,10 +2996,10 @@ fn group_heading(group: manifest::Group, inset: f32) -> Div {
         .child(group.label())
 }
 
-fn panel_switch(selected: Option<&str>, requested: Option<&str>, blocked: bool) -> PanelSwitch {
+fn panel_switch(selected: Option<&str>, requested: Option<&str>, unread: Unread) -> PanelSwitch {
     if requested == selected {
         PanelSwitch::Keep
-    } else if blocked {
+    } else if unread == Unread::Text {
         PanelSwitch::Refuse
     } else {
         PanelSwitch::Replace
@@ -2951,6 +3034,7 @@ fn kept_description<'a>(
 
 #[cfg(test)]
 mod tests {
+    use super::{EditView, Unread};
     use super::{
         PanelSwitch, PopoverPlace, ViewSwitch, kept_description, panel_switch, popover_place,
         stored_description, view_switch,
@@ -2968,20 +3052,40 @@ mod tests {
         assert_eq!(kept_description(None, Some("screen_lock")), None);
     }
 
-    fn place(above: bool, height: f32) -> PopoverPlace {
-        PopoverPlace { above, height }
-    }
-
     #[test]
     fn the_add_check_options_open_below_and_fit_the_window() {
-        assert_eq!(popover_place(860., 100.), place(false, 708.));
-        assert_eq!(popover_place(860., 608.), place(false, 200.));
+        assert_eq!(
+            popover_place(860., 100.),
+            PopoverPlace {
+                above: false,
+                height: 708.
+            }
+        );
+        assert_eq!(
+            popover_place(860., 608.),
+            PopoverPlace {
+                above: false,
+                height: 200.
+            }
+        );
     }
 
     #[test]
     fn the_add_check_options_open_above_when_the_window_ends_just_below_the_button() {
-        assert_eq!(popover_place(860., 650.), place(true, 630.));
-        assert_eq!(popover_place(860., 700.), place(true, 680.));
+        assert_eq!(
+            popover_place(860., 650.),
+            PopoverPlace {
+                above: true,
+                height: 630.
+            }
+        );
+        assert_eq!(
+            popover_place(860., 700.),
+            PopoverPlace {
+                above: true,
+                height: 680.
+            }
+        );
     }
 
     #[test]
@@ -2997,41 +3101,80 @@ mod tests {
 
     #[test]
     fn the_add_check_options_keep_200_px_in_a_window_that_is_too_small() {
-        assert_eq!(popover_place(300., 150.), place(true, 200.));
-        assert_eq!(popover_place(300., 120.), place(false, 200.));
+        assert_eq!(
+            popover_place(300., 150.),
+            PopoverPlace {
+                above: true,
+                height: 200.
+            }
+        );
+        assert_eq!(
+            popover_place(300., 120.),
+            PopoverPlace {
+                above: false,
+                height: 200.
+            }
+        );
     }
 
     #[test]
     fn clicking_the_open_check_keeps_its_panel_even_with_unread_input() {
-        assert_eq!(panel_switch(Some("a"), Some("a"), true), PanelSwitch::Keep);
-        assert_eq!(panel_switch(Some("a"), Some("a"), false), PanelSwitch::Keep);
+        assert_eq!(
+            panel_switch(Some("a"), Some("a"), Unread::Text),
+            PanelSwitch::Keep
+        );
+        assert_eq!(
+            panel_switch(Some("a"), Some("a"), Unread::Clean),
+            PanelSwitch::Keep
+        );
     }
 
     #[test]
     fn clicking_the_active_view_changes_nothing() {
-        assert_eq!(view_switch(true, true, false), ViewSwitch::Stay);
-        assert_eq!(view_switch(true, true, true), ViewSwitch::Stay);
-        assert_eq!(view_switch(false, false, false), ViewSwitch::Stay);
+        assert_eq!(
+            view_switch(EditView::Form, EditView::Form, Unread::Clean),
+            ViewSwitch::Stay
+        );
+        assert_eq!(
+            view_switch(EditView::Form, EditView::Form, Unread::Text),
+            ViewSwitch::Stay
+        );
+        assert_eq!(
+            view_switch(EditView::Toml, EditView::Toml, Unread::Clean),
+            ViewSwitch::Stay
+        );
     }
 
     #[test]
     fn leaving_the_form_waits_while_an_input_holds_unread_text() {
-        assert_eq!(view_switch(true, false, true), ViewSwitch::Refuse);
-        assert_eq!(view_switch(true, false, false), ViewSwitch::Switch);
-        assert_eq!(view_switch(false, true, false), ViewSwitch::Switch);
+        assert_eq!(
+            view_switch(EditView::Form, EditView::Toml, Unread::Text),
+            ViewSwitch::Refuse
+        );
+        assert_eq!(
+            view_switch(EditView::Form, EditView::Toml, Unread::Clean),
+            ViewSwitch::Switch
+        );
+        assert_eq!(
+            view_switch(EditView::Toml, EditView::Form, Unread::Clean),
+            ViewSwitch::Switch
+        );
     }
 
     #[test]
     fn another_check_waits_while_the_panel_holds_unread_input() {
         assert_eq!(
-            panel_switch(Some("a"), Some("b"), true),
+            panel_switch(Some("a"), Some("b"), Unread::Text),
             PanelSwitch::Refuse
         );
         assert_eq!(
-            panel_switch(Some("a"), Some("b"), false),
+            panel_switch(Some("a"), Some("b"), Unread::Clean),
             PanelSwitch::Replace
         );
-        assert_eq!(panel_switch(None, Some("b"), false), PanelSwitch::Replace);
+        assert_eq!(
+            panel_switch(None, Some("b"), Unread::Clean),
+            PanelSwitch::Replace
+        );
     }
 
     #[test]

@@ -251,7 +251,8 @@ impl AppView {
                 .background_executor()
                 .spawn(async move { admin.claims(&filters, now) })
                 .await;
-            let _ = this.update_in(cx, |this, _, cx| {
+            // The entity may be gone (its window closed); then there is nothing to update.
+            this.update_in(cx, |this, _, cx| {
                 if !this.results.state.list_is_current(generation) {
                     return;
                 }
@@ -260,7 +261,8 @@ impl AppView {
                     Err(error) => Fetch::Failed(error),
                 };
                 cx.notify();
-            });
+            })
+            .ok();
         })
         .detach();
         cx.notify();
@@ -276,7 +278,8 @@ impl AppView {
                 .background_executor()
                 .spawn(async move { admin.claim(id) })
                 .await;
-            let _ = this.update_in(cx, |this, _, cx| {
+            // The entity may be gone (its window closed); then there is nothing to update.
+            this.update_in(cx, |this, _, cx| {
                 if !this.results.state.detail_is_current(generation) {
                     return;
                 }
@@ -285,7 +288,8 @@ impl AppView {
                     Err(error) => Fetch::Failed(error),
                 };
                 cx.notify();
-            });
+            })
+            .ok();
         })
         .detach();
         cx.notify();

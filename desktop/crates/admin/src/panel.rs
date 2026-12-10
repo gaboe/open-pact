@@ -2,6 +2,7 @@
 //! so the list stays in view while the operator reads why a device fails.
 
 use super::*;
+use crate::devices::TabStop;
 use gpui_component::Icon;
 use runner::fleet::{self, Fix, Standing};
 use runner::text::failing_detail_at;
@@ -13,7 +14,7 @@ impl AppView {
     /// The shell of the panel: a column that scrolls and takes the focus as a container. Escape
     /// closes it from the root of the window, after an open dialog has taken its own.
     fn panel_shell(&self, name: &'static str, cx: &Context<Self>) -> Stateful<Div> {
-        let handle = self.handle("panel", false, cx);
+        let handle = self.handle("panel", TabStop::Skip, cx);
         div()
             .id(name)
             .track_focus(&handle)
@@ -301,7 +302,7 @@ impl AppView {
             );
         let mut shell = shell.child(self.panel_head(heading, cx)).child(form);
         if let Some(invitation) = invitation {
-            let copy = self.handle("copy-invitation", false, cx);
+            let copy = self.handle("copy-invitation", TabStop::Skip, cx);
             let text = invitation.invitation.clone();
             shell = shell
                 .child(

@@ -57,13 +57,22 @@ impl Columns {
     }
 }
 
+/// Whether a focus handle takes part in Tab navigation.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum TabStop {
+    /// A row or a field: Tab moves to it.
+    Stop,
+    /// A button or a container: Tab passes over it.
+    Skip,
+}
+
 impl AppView {
     /// The focus handle kept under `name`. A row is a tab stop; a container is not. The name is
     /// also noted as drawn in this frame, so the focus goes back only to a control that exists.
     pub(super) fn handle(
         &self,
         name: impl Into<SharedString>,
-        tab_stop: bool,
+        tab_stop: TabStop,
         cx: &App,
     ) -> FocusHandle {
         let name = name.into();
@@ -71,7 +80,7 @@ impl AppView {
         self.handles
             .borrow_mut()
             .entry(name)
-            .or_insert_with(|| cx.focus_handle().tab_stop(tab_stop))
+            .or_insert_with(|| cx.focus_handle().tab_stop(tab_stop == TabStop::Stop))
             .clone()
     }
 
@@ -235,7 +244,7 @@ impl AppView {
             }
             runner::admin::EntraSignIn::On { join_url, .. } => {
                 let join_url = join_url.clone();
-                let copy = self.handle("copy-join-link", false, cx);
+                let copy = self.handle("copy-join-link", TabStop::Skip, cx);
                 row.child(note(text)).child(
                     div().track_focus(&copy).child(
                         Button::new("copy-join-link")
@@ -263,7 +272,7 @@ impl AppView {
             Some(Panel::Device(key)) => Some(key.clone()),
             _ => None,
         };
-        let invite = self.handle("invite", false, cx);
+        let invite = self.handle("invite", TabStop::Skip, cx);
         let head = div()
             .flex()
             .items_center()
@@ -293,7 +302,7 @@ impl AppView {
                     format!("{name} {}", count(state)),
                     self.device_filter == state,
                 )
-                .track_focus(&self.handle(format!("filter-{i}"), true, cx))
+                .track_focus(&self.handle(format!("filter-{i}"), TabStop::Stop, cx))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.device_filter = state.into();
                     cx.notify();
@@ -414,7 +423,7 @@ impl AppView {
                 } else {
                     None
                 };
-                let handle = self.handle(Self::row_name(&opened), true, cx);
+                let handle = self.handle(Self::row_name(&opened), TabStop::Stop, cx);
                 if i == 0 {
                     self.note_first_row(Self::row_name(&opened));
                 }
@@ -454,7 +463,11 @@ impl AppView {
                     fix_cell_in(
                         w,
                         fleet::time_to_fix(device, now),
-                        columns_shown == Columns::Stacked,
+                        if columns_shown == Columns::Stacked {
+                            TextFlow::Wrap
+                        } else {
+                            TextFlow::NoWrap
+                        },
                     )
                     .debug_selector(move || format!("fix-cell {i}")),
                 );
