@@ -1,6 +1,6 @@
 FROM rust:1.100.0-slim-bookworm AS build
 WORKDIR /src
-COPY Cargo.toml Cargo.lock README.md ./
+COPY Cargo.toml Cargo.lock clippy.toml README.md ./
 COPY crates crates
 COPY docs docs
 COPY examples examples

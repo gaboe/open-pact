@@ -4,7 +4,7 @@ RUN rustup component add rustfmt clippy
 FROM tools AS build
 WORKDIR /src
 RUN apt-get update && apt-get install -y --no-install-recommends git jq && rm -rf /var/lib/apt/lists/*
-COPY Cargo.toml Cargo.lock PAPER.md README.md ./
+COPY Cargo.toml Cargo.lock clippy.toml PAPER.md README.md ./
 COPY crates crates
 COPY docs docs
 COPY examples examples
