@@ -64,3 +64,6 @@ winresource = "0.1"
 p256 = "0.14.0"
 ed25519-dalek = "3.0.0"
 tempfile = "3"
+
+[lints]
+workspace = true

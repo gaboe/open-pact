@@ -1,3 +1,5 @@
+#![allow(clippy::panic, reason = "integration test: a failed check panics with its message")]
+
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};

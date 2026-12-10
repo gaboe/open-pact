@@ -43,3 +43,6 @@ gpui-apple.workspace = true
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 rust-gui-testing-gpui = { git = "https://github.com/gaboe/rust-gui-testing", rev = "c8948f5" }
 rust-gui-testing-core = { git = "https://github.com/gaboe/rust-gui-testing", rev = "c8948f5" }
+
+[lints]
+workspace = true

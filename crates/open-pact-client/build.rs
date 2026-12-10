@@ -1,3 +1,5 @@
+#![allow(clippy::expect_used, reason = "build script: failing the build is the error path")]
+
 fn main() {
     // The release workflow names its own repository, so a fork's build updates from the fork.
     println!("cargo:rerun-if-env-changed=OPEN_PACT_REPOSITORY");

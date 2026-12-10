@@ -1,3 +1,5 @@
+#![allow(clippy::panic, reason = "integration test: a failed check panics with its message")]
+
 //! The running() check of scripts/install-desktop.sh decides only by its exit status. It must not
 //! print anything, because the in-app update logs the installer output. The package mode of the
 //! script runs with stub tools, so no test installs anything. The script runs as a copy whose
