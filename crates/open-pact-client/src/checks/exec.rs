@@ -138,7 +138,7 @@ pub(super) fn run_limited(
             return Some(Limited {
                 success: false,
                 cut: false,
-                stdout: output.stdout,
+                stdout: kept.to_owned(),
                 stderr: output.stderr,
             });
         }
@@ -174,7 +174,7 @@ pub struct CapturedOutput {
     pub status: Option<ExitStatus>,
     /// The child did not exit before the deadline. With a stdout limit, a child that exits after it counts too.
     pub timed_out: bool,
-    /// The child printed more than the stdout limit. `stdout` holds only the bytes before it.
+    /// The child printed more than the stdout limit. `stdout` holds the bytes up to it, then the cut marker.
     #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
     pub stdout_overflowed: bool,
     /// The child's stdout was not valid UTF-8. `stdout` then has U+FFFD in place of those bytes.
@@ -190,7 +190,7 @@ pub struct CapturedOutput {
     /// The child's stderr was not valid UTF-8. `stderr` then has U+FFFD in place of those bytes.
     #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
     pub stderr_invalid_utf8: bool,
-    /// The child printed more than the stderr limit. `stderr` then holds only the bytes before it.
+    /// The child printed more than the stderr limit. `stderr` then holds the bytes up to it, then the cut marker.
     #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
     pub stderr_overflowed: bool,
     /// The stderr read ended: the pipe closed, or the limit stopped it. False when a process that
@@ -252,9 +252,6 @@ fn spawn(
     let mut command = Command::new(program);
     // The job program has no console: a console child gets a window of its own without this.
     crate::child_window::hide(&mut command);
-    // The child leads a process group of its own, so that a kill reaches the processes that it started.
-    #[cfg(unix)]
-    std::os::unix::process::CommandExt::process_group(&mut command, 0);
     command
         .args(args)
         .env("LC_ALL", "C")
@@ -269,17 +266,90 @@ fn spawn(
         .spawn()
 }
 
-/// Kills the child and, on unix, every process in its group: a grandchild that outlives the
-/// deadline would otherwise keep running, with the pipes open. Call it before the child is reaped,
-/// while its process group id still belongs to it.
-fn kill_group(child: &mut std::process::Child) {
-    #[cfg(unix)]
-    if let Ok(pid) = libc::pid_t::try_from(child.id()) {
-        // SAFETY: killpg only sends a signal. The child leads its own group (see `spawn`) and is not
-        // reaped yet, so the group id cannot belong to another process.
-        unsafe { libc::killpg(pid, libc::SIGKILL) };
-    }
+/// Kills the child, then the processes that it started (`seen`, see `track_descendants`). The
+/// child stays in the process group of this process, which the desktop runner and Ctrl-C signal,
+/// so the tree is found by parent links, not by group. The child goes first, so that a command
+/// that ends because its helper was killed is still read as killed.
+fn kill_tree(child: &mut std::process::Child, seen: &[u32]) {
     let _ = child.kill();
+    kill_descendants(seen);
+}
+
+/// Adds to `seen` every process that now descends from `root`, parents before their children. A
+/// process whose parent exited is no longer found from `root`, so the loop in `capture_with` calls
+/// this on every look and keeps what it saw. Linux reads `/proc/<pid>/task/*/children`, which
+/// needs a kernel with CONFIG_PROC_CHILDREN; without it nothing is found. This code has not run on Linux.
+#[cfg(unix)]
+fn track_descendants(seen: &mut Vec<u32>, root: u32) {
+    let mut pending = vec![root];
+    while let Some(parent) = pending.pop() {
+        for child in children_of(parent) {
+            if !seen.contains(&child) {
+                seen.push(child);
+            }
+            pending.push(child);
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn track_descendants(_: &mut Vec<u32>, _: u32) {}
+
+/// SIGKILLs the processes of `seen`, the deepest first. One that already exited is gone (ESRCH).
+#[cfg(unix)]
+fn kill_descendants(seen: &[u32]) {
+    for &pid in seen.iter().rev() {
+        let Ok(pid) = libc::pid_t::try_from(pid) else {
+            continue;
+        };
+        // Never 0 or 1: `kill` would reach a whole group, or init.
+        if pid > 1 {
+            // SAFETY: kill only sends a signal, to a process that the child started.
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn kill_descendants(_: &[u32]) {}
+
+#[cfg(target_os = "macos")]
+fn children_of(parent: u32) -> Vec<u32> {
+    const PID: usize = std::mem::size_of::<libc::pid_t>();
+    let Ok(parent) = libc::pid_t::try_from(parent) else {
+        return Vec::new();
+    };
+    // SAFETY: a null buffer only asks how many bytes the children need.
+    let bytes = unsafe { libc::proc_listchildpids(parent, std::ptr::null_mut(), 0) };
+    let Ok(bytes) = usize::try_from(bytes) else {
+        return Vec::new();
+    };
+    // Room for a few children that start between the two calls. Unused entries stay 0.
+    let mut pids: Vec<libc::pid_t> = vec![0; bytes / PID + 16];
+    let size = libc::c_int::try_from(pids.len() * PID).unwrap_or(0);
+    // SAFETY: `pids` has `size` bytes.
+    unsafe { libc::proc_listchildpids(parent, pids.as_mut_ptr().cast(), size) };
+    pids.into_iter()
+        .filter_map(|pid| u32::try_from(pid).ok())
+        .filter(|&pid| pid > 0)
+        .collect()
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn children_of(parent: u32) -> Vec<u32> {
+    let Ok(tasks) = std::fs::read_dir(format!("/proc/{parent}/task")) else {
+        return Vec::new();
+    };
+    let mut children = Vec::new();
+    for task in tasks.flatten() {
+        let listed = std::fs::read_to_string(task.path().join("children")).unwrap_or_default();
+        children.extend(
+            listed
+                .split_whitespace()
+                .filter_map(|pid| pid.parse::<u32>().ok()),
+        );
+    }
+    children
 }
 
 /// The line after a stream that was kept only up to its limit. The text before it is the whole
@@ -411,15 +481,20 @@ fn capture_with(
     let deadline = Instant::now() + timeout;
     let timed_out;
     let mut stopped_on_limit = false;
+    let mut seen = Vec::new();
     let status = loop {
+        track_descendants(&mut seen, child.id());
         if overflow.load(Ordering::Relaxed) || stderr_overflow.load(Ordering::Relaxed) {
             // The child can have ended by itself just before this look, with an error. That exit
             // is not a stop, and a deadline that has passed is a timeout, not a stop.
             if let Ok(Some(status)) = child.try_wait() {
                 timed_out = Instant::now() >= deadline;
+                if timed_out {
+                    kill_descendants(&seen);
+                }
                 break Some(status);
             }
-            kill_group(&mut child);
+            kill_tree(&mut child, &seen);
             let status = child.wait().ok();
             timed_out = Instant::now() >= deadline;
             stopped_on_limit = status.as_ref().is_some_and(killed);
@@ -431,12 +506,15 @@ fn capture_with(
             Ok(Some(status)) => {
                 timed_out = (limits.stdout.is_some() || limits.late_exit_is_timeout)
                     && Instant::now() >= deadline;
+                if timed_out {
+                    kill_descendants(&seen);
+                }
                 break Some(status);
             }
             Ok(None) if Instant::now() < deadline => thread::sleep(poll),
             result => {
                 timed_out = matches!(result, Ok(None));
-                kill_group(&mut child);
+                kill_tree(&mut child, &seen);
                 let status = child.wait();
                 result?;
                 break status.ok();
@@ -497,6 +575,11 @@ fn capture_with(
         if let (true, Some(limit)) = (overflowed[index], limit) {
             stream.push_str(&cut_marker(limit));
         }
+    }
+    if !stdout_complete || !stderr_complete {
+        // A process that the child started holds a pipe after the grace period. The caller reads the
+        // run as incomplete; the process must not live on.
+        kill_descendants(&seen);
     }
     let [stdout, stderr] = streams;
     Ok(CapturedOutput {
@@ -724,6 +807,7 @@ mod tests {
     fn a_command_that_fails_by_itself_after_the_limit_is_an_error_not_a_cut() {
         let ran = limited("yes fictional-record | head -c 300; exit 3", 100, true).unwrap();
         assert!(!ran.success && !ran.cut, "a natural error is not a stop");
+        assert!(!ran.stdout.contains("output cut"), "{}", ran.stdout);
     }
 
     #[test]
@@ -832,6 +916,77 @@ mod tests {
         assert!(!survived, "the grandchild {pid} outlived the timeout");
     }
 
+    /// The pid that `echo $!` printed first, and whether that process still runs.
+    #[cfg(unix)]
+    fn echoed_pid(output: &CapturedOutput) -> libc::pid_t {
+        let first = output.stdout.lines().next().unwrap_or_default();
+        first
+            .trim()
+            .parse()
+            .unwrap_or_else(|_| panic!("the shell prints a pid first: {output:?}"))
+    }
+
+    /// Waits up to 5 s for the process to end, and ends it if it does not.
+    #[cfg(unix)]
+    fn ended_within_5_s(pid: libc::pid_t) -> bool {
+        // SAFETY: signal 0 only checks that the process exists.
+        let alive = || unsafe { libc::kill(pid, 0) == 0 };
+        let gone_by = Instant::now() + Duration::from_secs(5);
+        while alive() && Instant::now() < gone_by {
+            thread::sleep(Duration::from_millis(20));
+        }
+        let ended = !alive();
+        if !ended {
+            // SAFETY: the test started this process and ends it, so that it does not outlive the run.
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+        }
+        ended
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_check_command_stays_in_the_process_group_of_this_process() {
+        let mut child = spawn("sleep", &["5"], &[], false).unwrap();
+        let pid = libc::pid_t::try_from(child.id()).unwrap();
+        // SAFETY: getpgid only reads the group of a process that this test started.
+        let (group_of_child, own_group) = unsafe { (libc::getpgid(pid), libc::getpgid(0)) };
+        let _ = child.kill();
+        let _ = child.wait();
+        assert_eq!(group_of_child, own_group);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_child_that_exits_after_the_deadline_leaves_no_helper_running() {
+        // The helper holds no pipe. The child exits at about 850 ms, after the 700 ms deadline and
+        // before the look at 1000 ms, which is the first one after the deadline.
+        let output = capture_limited(
+            "sh",
+            &["-c", "sleep 30 >/dev/null 2>&1 & echo $!; sleep 0.85"],
+            Duration::from_millis(700),
+            Some(1000),
+            Duration::from_millis(500),
+        )
+        .unwrap();
+        let pid = echoed_pid(&output);
+        assert!(output.timed_out, "{output:?}");
+        assert!(ended_within_5_s(pid), "the helper {pid} outlived the run");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_helper_that_holds_a_pipe_after_the_child_exited_in_time_is_killed() {
+        let output = capture(
+            "sh",
+            &["-c", "sleep 30 & echo $!; sleep 0.3"],
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        let pid = echoed_pid(&output);
+        assert!(!output.timed_out && !output.stdout_complete, "{output:?}");
+        assert!(ended_within_5_s(pid), "the helper {pid} outlived the run");
+    }
+
     #[test]
     #[cfg(unix)]
     fn a_stream_cut_at_the_limit_ends_with_a_marker_and_a_whole_stream_has_none() {
@@ -858,14 +1013,6 @@ mod tests {
         .unwrap();
         assert!(!whole.stdout_overflowed);
         assert_eq!(whole.stdout, "fictional-record\n");
-    }
-
-    #[test]
-    #[cfg(unix)]
-    fn a_cut_stream_that_a_caller_parses_has_no_marker() {
-        let head = limited("while true; do echo fictional-record; done", 100, true).unwrap();
-        assert!(head.cut);
-        assert!(!head.stdout.contains("output cut"), "{}", head.stdout);
     }
 
     #[test]
