@@ -1,8 +1,6 @@
 //! The `open-pact-client` command line: the parser, the terminal and the process. Everything else
 //! is the `open_pact_client` library, which the desktop apps call too.
 
-#![allow(unsafe_code, reason = "one libc call resets SIGPIPE")]
-
 use std::io::{IsTerminal, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -370,29 +368,42 @@ fn parse_manifest_hash(text: &str) -> Result<open_pact_core::ManifestHash, Strin
     open_pact_core::ManifestHash::try_from(text.to_owned())
 }
 
-#[allow(
-    clippy::expect_used,
-    reason = "a CLI that cannot start its runtime or its thread stops here, as it always has"
-)]
 fn main() -> ExitCode {
     // Windows gives the main thread 1 MiB, which the debug CLI future can exceed.
-    std::thread::Builder::new()
+    let thread = std::thread::Builder::new()
         .name("open-pact-client".into())
         .stack_size(8 * 1024 * 1024)
-        .spawn(|| {
-            let runtime = tokio::runtime::Builder::new_multi_thread()
-                .enable_all()
-                .build()
-                .expect("build the CLI runtime");
-            let code = runtime.block_on(cli_main());
-            // A blocking task, such as a read that waits on a FIFO, cannot be stopped.
-            // Dropping the runtime would wait for it, so the command ends without waiting.
-            runtime.shutdown_background();
-            code
-        })
-        .expect("start the CLI thread")
-        .join()
-        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+        .spawn(run_on_thread);
+    match thread {
+        Ok(thread) => thread
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
+        Err(error) => start_failure("start the CLI thread", error),
+    }
+}
+
+/// Runs the command on the thread that `main` starts, with a runtime of its own.
+fn run_on_thread() -> ExitCode {
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(error) => return start_failure("build the CLI runtime", error),
+    };
+    let code = runtime.block_on(cli_main());
+    // A blocking task, such as a read that waits on a FIFO, cannot be stopped.
+    // Dropping the runtime would wait for it, so the command ends without waiting.
+    runtime.shutdown_background();
+    code
+}
+
+/// A failure to start is written like the error of a failed command, and exits with its code.
+fn start_failure(what: &'static str, error: std::io::Error) -> ExitCode {
+    let error = anyhow::Error::from(error).context(what);
+    // A warning that cannot be written must not stop the command.
+    let _ = writeln!(std::io::stderr(), "error: {error:#}");
+    failure_code(&error)
 }
 
 /// The exit code of a failed command. `schedule off --system` with no SYSTEM job exits with 3, so
@@ -424,6 +435,7 @@ async fn cli_main() -> ExitCode {
     #[cfg(unix)]
     if !json {
         // SAFETY: signal only sets the disposition of SIGPIPE; it reads and writes no Rust memory.
+        #[allow(unsafe_code, reason = "one libc call resets SIGPIPE")]
         unsafe {
             libc::signal(libc::SIGPIPE, libc::SIG_DFL);
         }

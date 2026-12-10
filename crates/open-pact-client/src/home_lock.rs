@@ -17,8 +17,6 @@
 //! CLI, the app and the job reach the same file whatever way each one spells the path. It is opened
 //! with mode 0600 and without following a link, and a file that another user owns is refused.
 
-#![allow(unsafe_code, reason = "geteuid FFI: one call, no pointers")]
-
 use std::fs::{File, OpenOptions, TryLockError};
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -49,7 +47,7 @@ pub(crate) struct HomeLock(File);
 
 impl Drop for HomeLock {
     fn drop(&mut self) {
-        // A failed unlock needs no answer here: the file closes after this, and closing releases the lock.
+        // A failed unlock needs no answer: closing the file releases the lock anyway.
         self.0.unlock().ok();
     }
 }
@@ -122,7 +120,9 @@ fn open(home: &Path) -> std::io::Result<File> {
             )));
         }
         // SAFETY: geteuid has no arguments and cannot fail.
-        require_owner(metadata.uid(), unsafe { libc::geteuid() }, &path)?;
+        #[allow(unsafe_code, reason = "geteuid FFI: one call, no pointers")]
+        let effective = unsafe { libc::geteuid() };
+        require_owner(metadata.uid(), effective, &path)?;
     }
     Ok(file)
 }

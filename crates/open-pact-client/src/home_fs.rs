@@ -18,7 +18,7 @@
 
 #![allow(
     unsafe_code,
-    reason = "POSIX and Windows file FFI: each call result is checked"
+    reason = "FFI for handle-relative POSIX calls (openat, fstatat, unlinkat, directory streams) and for Windows path and handle calls, which std does not offer"
 )]
 
 use std::ffi::OsStr;
@@ -191,10 +191,6 @@ pub(crate) enum Kind {
     Directory,
 }
 
-#[cfg_attr(
-    not(windows),
-    allow(dead_code, reason = "Windows-only: other systems do not call it")
-)]
 fn refused(what: &str) -> io::Error {
     io::Error::new(io::ErrorKind::PermissionDenied, what.to_owned())
 }
@@ -219,10 +215,6 @@ pub(crate) fn check(opened: Opened, kind: Kind) -> io::Result<()> {
 
 /// Whether the final path Windows reports for an open handle names `expected`. Windows paths
 /// ignore case; the `\\?\` prefix and a final separator do not count.
-#[cfg_attr(
-    not(windows),
-    allow(dead_code, reason = "Windows-only: other systems do not call it")
-)]
 pub(crate) fn same_path(final_path: &str, expected: &str) -> bool {
     plain_path(final_path) == plain_path(expected)
 }
@@ -725,10 +717,20 @@ mod sys {
         })
     }
 
-    /// A number of a file stat as u64. Only a negative one fails: no device or size of a file is negative.
-    fn stat_u64<T: TryInto<u64>>(value: T) -> io::Result<u64> {
-        value
-            .try_into()
+    /// The device number as `std::os::unix::fs::MetadataExt::dev` reports it. On macOS `st_dev`
+    /// is signed, and a volume such as `devfs` has the top bit set: std sign-extends it, so this
+    /// does too and the two numbers match.
+    #[allow(
+        clippy::cast_sign_loss,
+        reason = "std sign-extends st_dev too, so the home's device number must match it"
+    )]
+    pub(super) fn device_number(dev: libc::dev_t) -> u64 {
+        dev as u64
+    }
+
+    /// The size of a file as u64. A negative one fails: a file has no negative size.
+    fn file_size<T: TryInto<u64>>(size: T) -> io::Result<u64> {
+        size.try_into()
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "a file stat is negative"))
     }
 
@@ -744,9 +746,9 @@ mod sys {
             return Err(refused("not a plain file"));
         }
         Ok(FileId {
-            dev: stat_u64(info.st_dev)?,
+            dev: device_number(info.st_dev),
             ino: info.st_ino as u64,
-            size: stat_u64(info.st_size)?,
+            size: file_size(info.st_size)?,
         })
     }
 
@@ -976,9 +978,7 @@ mod sys {
         }
         // The last read before the removal.
         let named = stat_at(&parent, name)?;
-        // A negative device number is no device of this home.
-        let same_device = stat_u64(named.st_dev).ok() == Some(home.dev());
-        if !same_device || named.st_ino as u64 != home.ino() {
+        if device_number(named.st_dev) != home.dev() || named.st_ino as u64 != home.ino() {
             return Ok(HomeRemoval::Replaced);
         }
         unlink_in(&parent, name, true)?;
@@ -1547,6 +1547,16 @@ mod sys {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_negative_device_number_keeps_the_bits_std_reads() {
+        // /dev on macOS reports this device number; std's MetadataExt::dev gives the same bits.
+        assert_eq!(
+            sys::device_number(-1_298_466_014_i32),
+            18_446_744_072_411_085_602
+        );
+    }
 
     fn plain() -> Opened {
         Opened {
