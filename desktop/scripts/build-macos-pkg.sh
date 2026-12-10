@@ -68,7 +68,7 @@ build() {
 <?xml version="1.0" encoding="utf-8"?>
 <installer-gui-script minSpecVersion="2">
   <title>$title</title>
-  <options customize="never" hostArchitectures="arm64,x86_64"/>
+  <options customize="never" hostArchitectures="arm64"/>
   <domains enable_localSystem="true"/>
   <volume-check><allowed-os-versions><os-version min="11.0"/></allowed-os-versions></volume-check>
   <choices-outline><line choice="default"><line choice="$id"/></line></choices-outline>

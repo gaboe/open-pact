@@ -39,11 +39,10 @@ pub struct Args {
 }
 
 const MAC_ARM64: &str = "open-pact-client-aarch64-apple-darwin";
-const MAC_X86_64: &str = "open-pact-client-x86_64-apple-darwin";
 const WINDOWS_X86_64: &str = "open-pact-client-x86_64-pc-windows-msvc.exe";
 // The per-user scheduled task runs it: the same job as the client, with no console window.
 const WINDOWS_JOB_X86_64: &str = "open-pact-client-job-x86_64-pc-windows-msvc.exe";
-const RELEASE_FILES: [&str; 4] = [MAC_ARM64, MAC_X86_64, WINDOWS_X86_64, WINDOWS_JOB_X86_64];
+const RELEASE_FILES: [&str; 3] = [MAC_ARM64, WINDOWS_X86_64, WINDOWS_JOB_X86_64];
 // Scoop saves the job program under this name beside the client, where the client looks for it.
 const SCOOP_JOB_NAME: &str = "open-pact-client-job.exe";
 pub const MSI_FILE: &str = "open-pact-client-x86_64-pc-windows-msvc.msi";
@@ -115,26 +114,15 @@ pub fn read_checksums(
     Ok(checksums)
 }
 
-fn formula(
-    version: &str,
-    mac_arm: &str,
-    mac_x86: &str,
-    placeholder: bool,
-    repo_url: &str,
-) -> String {
+fn formula(version: &str, mac_arm: &str, placeholder: bool, repo_url: &str) -> String {
     let release_url = format!("{repo_url}/releases/download");
-    let (note, arm_hash, intel_hash) = if placeholder {
+    let (note, arm_hash) = if placeholder {
         (
             "# PLACEHOLDER HASHES: replace these values from the published SHA256SUMS.",
             "PLACEHOLDER",
-            "PLACEHOLDER",
         )
     } else {
-        (
-            "# Generated from the published SHA256SUMS.",
-            mac_arm,
-            mac_x86,
-        )
+        ("# Generated from the published SHA256SUMS.", mac_arm)
     };
     format!(
         r##"# typed: strict
@@ -146,26 +134,14 @@ class OpenPact < Formula
   homepage "{repo_url}"
   license "MIT"
   depends_on :macos
+  depends_on arch: :arm64
 
-  on_macos do
-    on_arm do
-      url "{release_url}/v{version}/{MAC_ARM64}"
-      sha256 "{arm_hash}"
-    end
-
-    on_intel do
-      url "{release_url}/v{version}/{MAC_X86_64}"
-      sha256 "{intel_hash}"
-    end
-  end
+  url "{release_url}/v{version}/{MAC_ARM64}"
+  sha256 "{arm_hash}"
 
   {note}
   def install
-    if Hardware::CPU.arm?
-      bin.install "{MAC_ARM64}" => "open-pact-client"
-    else
-      bin.install "{MAC_X86_64}" => "open-pact-client"
-    end
+    bin.install "{MAC_ARM64}" => "open-pact-client"
   end
 
   test do
@@ -505,7 +481,6 @@ pub fn generate(args: &Args, repository: &str, root: &Path) -> Result<Vec<PathBu
             formula(
                 &args.version,
                 sum(MAC_ARM64),
-                sum(MAC_X86_64),
                 args.placeholder_hashes,
                 &repo_url,
             ),

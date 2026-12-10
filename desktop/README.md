@@ -105,7 +105,7 @@ Only the client app (`open-pact`) is translated. The admin app and the command l
 
 ## Release
 
-Maintainers: the apps release with the command line tool and the gateway image from one tag. Set the same version in the root `Cargo.toml` and in `desktop/Cargo.toml`, refresh `desktop/Cargo.lock`, and merge. Push an annotated tag `vX.Y.Z` on that commit. `.github/workflows/client-release.yml` stops when the tag and either version differ. It builds universal macOS apps and Windows x64 apps with the command line tool of the same run, signs every asset with Cosign, and adds these files to the GitHub release next to the command line tool assets. `SHA256SUMS` covers them.
+Maintainers: the apps release with the command line tool and the gateway image from one tag. Set the same version in the root `Cargo.toml` and in `desktop/Cargo.toml`, refresh `desktop/Cargo.lock`, and merge. Push an annotated tag `vX.Y.Z` on that commit. `.github/workflows/client-release.yml` stops when the tag and either version differ. It builds the macOS apps for Apple Silicon and the Windows x64 apps with the command line tool of the same run, signs every asset with Cosign, and adds these files to the GitHub release next to the command line tool assets. `SHA256SUMS` covers them.
 
 - `open-pact-desktop-X.Y.Z-macos.zip`
 - `open-pact-desktop-X.Y.Z-macos.pkg` (client app) and `open-pact-desktop-admin-X.Y.Z-macos.pkg` (admin app)

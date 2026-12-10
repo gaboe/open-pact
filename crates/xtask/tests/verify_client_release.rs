@@ -48,7 +48,6 @@ case "$1" in
     [ "$1" = --jq ] && [ "$2" = '.assets[].name' ] || exit 94
     assets=(
       open-pact-client-aarch64-apple-darwin
-      open-pact-client-x86_64-apple-darwin
       open-pact-client-x86_64-unknown-linux-musl
       open-pact-client-x86_64-pc-windows-msvc.exe
       open-pact-client-job-x86_64-pc-windows-msvc.exe
@@ -91,7 +90,6 @@ while [ "$#" -gt 0 ]; do
 done
 assets=(
   open-pact-client-aarch64-apple-darwin
-  open-pact-client-x86_64-apple-darwin
   open-pact-client-x86_64-unknown-linux-musl
   open-pact-client-x86_64-pc-windows-msvc.exe
   open-pact-client-job-x86_64-pc-windows-msvc.exe
@@ -167,9 +165,8 @@ const MAC_PACKAGES: [&str; 2] = [
     "open-pact-desktop-0.9.0-macos.pkg",
     "open-pact-desktop-admin-0.9.0-macos.pkg",
 ];
-const CORE_ASSETS: [&str; 6] = [
+const CORE_ASSETS: [&str; 5] = [
     "open-pact-client-aarch64-apple-darwin",
-    "open-pact-client-x86_64-apple-darwin",
     "open-pact-client-x86_64-unknown-linux-musl",
     "open-pact-client-x86_64-pc-windows-msvc.exe",
     "open-pact-client-job-x86_64-pc-windows-msvc.exe",
@@ -510,7 +507,6 @@ fn test_mocked_downloads_keep_exactly_the_verified_files_in_a_private_folder() {
 fn test_mocked_failures_leave_no_working_directory() {
     let base = [
         "open-pact-client-aarch64-apple-darwin",
-        "open-pact-client-x86_64-apple-darwin",
         "open-pact-client-x86_64-unknown-linux-musl",
         "open-pact-client-x86_64-pc-windows-msvc.exe",
         "open-pact-client-job-x86_64-pc-windows-msvc.exe",
@@ -585,7 +581,6 @@ fn test_mocked_failures_leave_no_working_directory() {
 fn test_a_mocked_missing_asset_gets_its_diagnostic_and_leaves_no_working_directory() {
     let mut cases: Vec<(&str, Vec<(&str, &str)>)> = [
         "open-pact-client-aarch64-apple-darwin",
-        "open-pact-client-x86_64-apple-darwin",
         "open-pact-client-x86_64-unknown-linux-musl",
         "open-pact-client-x86_64-pc-windows-msvc.exe",
         "open-pact-client-job-x86_64-pc-windows-msvc.exe",

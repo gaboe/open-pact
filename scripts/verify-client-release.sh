@@ -31,7 +31,6 @@ trap cleanup EXIT
 
 assets=(
   open-pact-client-aarch64-apple-darwin
-  open-pact-client-x86_64-apple-darwin
   open-pact-client-x86_64-unknown-linux-musl
   open-pact-client-x86_64-pc-windows-msvc.exe
 )

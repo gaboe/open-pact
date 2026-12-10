@@ -181,7 +181,7 @@ fn the_client_package_installs_the_app_and_the_path_entry_under_the_known_receip
         "{distribution}"
     );
     assert!(
-        distribution.contains("hostArchitectures=\"arm64,x86_64\""),
+        distribution.contains("hostArchitectures=\"arm64\""),
         "{distribution}"
     );
 }

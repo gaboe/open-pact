@@ -2,7 +2,7 @@
 set -eu
 cd "$(dirname "$0")/.."
 # OPEN_PACT_APP_DIR names a folder that already holds the built open-pact and open-pact-admin
-# executables (the release workflow puts universal ones there). Without it, this builds them.
+# executables (the release workflow puts the Apple Silicon ones there). Without it, this builds them.
 cli=${1:?Usage: scripts/build-macos.sh /path/to/open-pact-client}
 case "$cli" in /*) ;; *) cli="$(pwd)/$cli" ;; esac
 test -x "$cli"

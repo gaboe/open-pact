@@ -62,7 +62,6 @@ Command: `cargo tree -p open-pact-client -e normal --target <t> --prefix none | 
 
 | Target | Crates |
 | --- | --- |
-| x86_64-apple-darwin | 184 |
 | aarch64-apple-darwin | 183 |
 | x86_64-unknown-linux-musl | 182 |
 | x86_64-pc-windows-msvc | 182 |

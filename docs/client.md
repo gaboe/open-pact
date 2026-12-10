@@ -47,7 +47,7 @@ A zip or Scoop install has no machine client. The app never copies its own tool 
 
 ## Install the macOS packages
 
-A release has two macOS packages, one for each desktop app. Both are universal (Apple Silicon and Intel) and need macOS 11 or later.
+A release has two macOS packages, one for each desktop app. Both are for Macs with Apple Silicon only, and need macOS 11 or later. An Intel Mac cannot install them.
 
 | File | Installs | Receipt |
 | --- | --- | --- |
@@ -128,17 +128,11 @@ Set `verified_dir` to the printed path:
 verified_dir="/path/printed/by/script"
 ```
 
-For Apple Silicon macOS, run:
+For macOS on Apple Silicon, run:
 
 ```sh
 mkdir -p "$HOME/.local/bin"
 install -m 0755 "$verified_dir/open-pact-client-aarch64-apple-darwin" "$HOME/.local/bin/open-pact-client"
-```
-
-For Intel macOS, install this binary:
-
-```sh
-install -m 0755 "$verified_dir/open-pact-client-x86_64-apple-darwin" "$HOME/.local/bin/open-pact-client"
 ```
 
 For Linux x86-64, install this binary:

@@ -75,7 +75,6 @@ const VERSION: &str = "1.2.3";
 fn sums() -> Vec<(&'static str, String)> {
     vec![
         ("open-pact-client-aarch64-apple-darwin", "a".repeat(64)),
-        ("open-pact-client-x86_64-apple-darwin", "b".repeat(64)),
         ("open-pact-client-x86_64-unknown-linux-musl", "c".repeat(64)),
         (
             "open-pact-client-x86_64-pc-windows-msvc.exe",
