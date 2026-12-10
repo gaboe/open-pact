@@ -1202,6 +1202,11 @@ mod tests {
 }
 
 #[cfg(all(test, unix))]
+#[allow(
+    clippy::unwrap_used,
+    clippy::panic,
+    reason = "test module behind cfg(all(test, ...)): clippy treats only a plain cfg(test) as test code"
+)]
 mod unix_resolution_tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;

@@ -433,6 +433,11 @@ impl<V: Copy + PartialEq + 'static> Render for Choice<V> {
 }
 
 #[cfg(all(test, feature = "snapshot"))]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "test module behind cfg(all(test, ...)): clippy treats only a plain cfg(test) as test code"
+)]
 mod tests {
     use super::Choice;
     use gpui_kit_assets::IconName;

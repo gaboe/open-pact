@@ -1688,6 +1688,10 @@ mod tests {
 /// The Win32 calls, with a real hidden window of this process. They need a desktop, which the
 /// Windows runner of CI has.
 #[cfg(all(test, windows))]
+#[allow(
+    clippy::unwrap_used,
+    reason = "test module behind cfg(all(test, windows)); clippy treats only a plain cfg(test) as test code"
+)]
 mod window_tests {
     use super::windows::{find_link_window, open_link_window, request_close, send_link};
     use super::*;

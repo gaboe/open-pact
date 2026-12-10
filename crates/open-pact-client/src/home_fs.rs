@@ -240,6 +240,10 @@ pub(crate) fn with_long_names(path: &Path) -> PathBuf {
 /// volume keeps no short names (the spelling is the long one). A failed lookup or a buffer that is
 /// too small panics, so a broken lookup cannot pass as "no short names".
 #[cfg(all(test, windows))]
+#[allow(
+    clippy::unwrap_used,
+    reason = "test-only function behind cfg(all(test, windows)): clippy treats only a plain cfg(test) as test code"
+)]
 pub(crate) fn short_spelling(path: &Path) -> Option<PathBuf> {
     use std::os::windows::ffi::{OsStrExt, OsStringExt};
     use windows_sys::Win32::Storage::FileSystem::GetShortPathNameW;

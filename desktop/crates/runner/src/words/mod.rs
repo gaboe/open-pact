@@ -3131,6 +3131,10 @@ mod tests {
 }
 
 #[cfg(all(test, feature = "client"))]
+#[allow(
+    clippy::expect_used,
+    reason = "test module behind cfg(all(test, ...)): clippy treats only a plain cfg(test) as test code"
+)]
 mod windows_length_text_tests {
     use super::*;
     use open_pact_core::{Accepted, Minimum, Os};
