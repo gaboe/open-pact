@@ -1,6 +1,7 @@
 //! Plain-words wording for CLI and gateway JSON. No UI code lives here.
 
 use crate::admin::FailingControl;
+use crate::update::Platform;
 use crate::words::{Words, library_text, translate};
 use crate::zone;
 use open_pact_core::Os;
@@ -28,11 +29,11 @@ pub struct Headline {
 /// between backslashes, so every separator is shown as a backslash. Display only: the stored path,
 /// and the task id that is made from it, stay as they are.
 pub fn shown_path(path: &std::path::Path) -> String {
-    separators_shown(&path.display().to_string(), cfg!(windows))
+    separators_shown(&path.display().to_string(), Platform::current())
 }
 
-fn separators_shown(path: &str, windows: bool) -> String {
-    if windows {
+fn separators_shown(path: &str, platform: Platform) -> String {
+    if platform == Platform::Windows {
         path.replace('/', "\\")
     } else {
         path.to_owned()
@@ -296,11 +297,14 @@ mod tests {
     #[test]
     fn a_windows_path_is_shown_with_backslashes_only() {
         assert_eq!(
-            super::separators_shown(r"C:\Users\x\.config/open-pact\device-tpm.key", true),
+            super::separators_shown(
+                r"C:\Users\x\.config/open-pact\device-tpm.key",
+                Platform::Windows
+            ),
             r"C:\Users\x\.config\open-pact\device-tpm.key"
         );
         assert_eq!(
-            super::separators_shown("/home/x/.config/open-pact", false),
+            super::separators_shown("/home/x/.config/open-pact", Platform::Mac),
             "/home/x/.config/open-pact"
         );
     }

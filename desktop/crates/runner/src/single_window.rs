@@ -85,7 +85,10 @@ struct ExeIdentity {
 
 impl ExeIdentity {
     /// Whether both names stand for the same exe.
-    #[cfg_attr(not(any(windows, test)), allow(dead_code))]
+    #[cfg_attr(
+        not(any(windows, test)),
+        allow(dead_code, reason = "only the Windows start and the tests use it")
+    )]
     fn matches(&self, other: &ExeIdentity) -> bool {
         if self.exact && other.exact {
             self.text == other.text
@@ -96,7 +99,10 @@ impl ExeIdentity {
 
     /// Whether both names are written in full and are the same exe, compared literally. The link handoff needs proof of
     /// the same file: a name the system could not write in full is no proof.
-    #[cfg_attr(not(any(windows, test)), allow(dead_code))]
+    #[cfg_attr(
+        not(any(windows, test)),
+        allow(dead_code, reason = "only the Windows start and the tests use it")
+    )]
     fn is_exactly(&self, other: &ExeIdentity) -> bool {
         match (&self.canonical, &other.canonical) {
             (Some(a), Some(b)) => a.as_os_str() == b.as_os_str(),
@@ -120,12 +126,18 @@ pub fn install_key(exe: &Path) -> String {
 pub const AFTER_PID: &str = "--after-pid";
 
 /// The most a start waits for the process of `--after-pid` to end.
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg_attr(
+    not(windows),
+    allow(dead_code, reason = "only the Windows start uses it")
+)]
 const PARENT_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// The start step before the single-window claim: waits for the process that `--after-pid` names,
 /// through `wait` (the real wait on Windows, a recorder in tests). Returns the pid it waited for.
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg_attr(
+    not(windows),
+    allow(dead_code, reason = "only the Windows start uses it")
+)]
 fn wait_for_starter(
     arguments: impl IntoIterator<Item = String>,
     own: u32,
@@ -138,7 +150,10 @@ fn wait_for_starter(
 
 /// The process id that `--after-pid` names in `arguments`, unless it is missing, is no number, is 0,
 /// or is the id of this process (`own`): a process never waits for itself.
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg_attr(
+    not(windows),
+    allow(dead_code, reason = "only the Windows start uses it")
+)]
 fn parent_to_wait_for(arguments: impl IntoIterator<Item = String>, own: u32) -> Option<u32> {
     let mut arguments = arguments.into_iter();
     while let Some(argument) = arguments.next() {
@@ -209,6 +224,10 @@ pub fn claim_or_exit(app: App, title: &str) {
             );
             if !failed.is_empty() {
                 let text = not_handed_text(&failed);
+                #[allow(
+                    clippy::print_stderr,
+                    reason = "the text is the answer of a console start, and the message box is for the others"
+                )]
                 eprintln!("{text}");
                 windows::message(title, &text);
             }
@@ -254,21 +273,33 @@ pub enum UpdateLock {
 
 /// An app that starts while the Scoop update script runs does not open: Scoop would see its process
 /// and skip the update, and the script would open the old version again.
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg_attr(
+    not(windows),
+    allow(dead_code, reason = "only the Windows start uses it")
+)]
 pub fn refuse_while_updating(lock: UpdateLock) -> bool {
     lock != UpdateLock::Free
 }
 
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg_attr(
+    not(windows),
+    allow(dead_code, reason = "only the Windows start uses it")
+)]
 const UPDATE_RUNNING_TEXT: &str = "open-pact is being updated. It opens again when the update ends. Open it again in a minute if it does not.";
 
 /// How long a second process looks for the window of the first one without asking whether that
 /// process still runs.
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg_attr(
+    not(windows),
+    allow(dead_code, reason = "only the Windows start uses it")
+)]
 const WINDOW_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// The longest a second process waits for the window of a first one that is still there.
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg_attr(
+    not(windows),
+    allow(dead_code, reason = "only the Windows start uses it")
+)]
 const WINDOW_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Whether a process of the exe that holds the mutex still runs.
@@ -286,7 +317,10 @@ pub enum Owner {
 /// does without a question. After it, it waits while the owner of the mutex runs or cannot be
 /// checked, up to the longest wait; then it opens a window of its own. `owner` is asked only when
 /// its answer decides.
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg_attr(
+    not(windows),
+    allow(dead_code, reason = "only the Windows start uses it")
+)]
 pub fn keep_waiting(waited: std::time::Duration, owner: impl FnOnce() -> Owner) -> bool {
     if waited >= WINDOW_WAIT {
         false
@@ -301,7 +335,10 @@ pub fn keep_waiting(waited: std::time::Duration, owner: impl FnOnce() -> Owner) 
 /// is there (`receiver`, already checked for its owner): the hidden window comes first at start,
 /// and a link needs only it. Stops when `keep_waiting` says to. The clock and the pause are given,
 /// so a test needs no real time.
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg_attr(
+    not(windows),
+    allow(dead_code, reason = "only the Windows start uses it")
+)]
 fn wait_for_window(
     mut front: impl FnMut() -> bool,
     mut receiver: impl FnMut() -> bool,
@@ -321,7 +358,10 @@ fn wait_for_window(
 }
 
 /// The join links given on the command line: the same arguments the client reads at its start.
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg_attr(
+    not(windows),
+    allow(dead_code, reason = "only the Windows start uses it")
+)]
 pub fn link_arguments() -> Vec<String> {
     let prefix = format!("{SCHEME}:");
     std::env::args()
@@ -410,7 +450,10 @@ impl NotHanded {
 /// final for that link. A timeout is final for it, and no message is sent again, because the window
 /// may still take it: a link is never taken twice. Every link after it is `NotSent`, so none
 /// overtakes it and none is blamed for a timeout it did not have.
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg_attr(
+    not(windows),
+    allow(dead_code, reason = "only the Windows start uses it")
+)]
 pub fn hand_links<W>(
     links: &[String],
     mut find: impl FnMut() -> Option<W>,
@@ -453,7 +496,10 @@ pub fn hand_links<W>(
 /// What a second process says when a link did not reach the open window: the link is in the text,
 /// so the owner can open it again. A link that was not confirmed may be open in the window already,
 /// and the text says to look there first.
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg_attr(
+    not(windows),
+    allow(dead_code, reason = "only the Windows start uses it")
+)]
 pub fn not_handed_text(failed: &[(String, NotHanded)]) -> String {
     let mut text =
         "open-pact is open already, and an invitation link could not be handed to it.".to_owned();
@@ -518,6 +564,7 @@ pub fn remove_legacy_link_files(
 }
 
 #[cfg(windows)]
+#[allow(unsafe_code, reason = "Win32 FFI")]
 mod windows {
     use std::os::windows::ffi::OsStrExt;
 
@@ -904,7 +951,9 @@ mod windows {
                     if RegisterClassW(&kind) == 0 {
                         let error = GetLastError();
                         if error != ERROR_CLASS_ALREADY_EXISTS {
-                            let _ = done.send(Err(format!("RegisterClassW failed ({error})")));
+                            // The caller stopped waiting.
+                            done.send(Err(format!("RegisterClassW failed ({error})")))
+                                .ok();
                             return;
                         }
                     }
@@ -923,8 +972,9 @@ mod windows {
                         std::ptr::null(),
                     );
                     if window == 0 {
-                        let _ =
-                            done.send(Err(format!("CreateWindowExW failed ({})", GetLastError())));
+                        // The caller stopped waiting.
+                        done.send(Err(format!("CreateWindowExW failed ({})", GetLastError())))
+                            .ok();
                         return;
                     }
                     SetWindowLongPtrW(
@@ -932,7 +982,8 @@ mod windows {
                         GWLP_USERDATA,
                         Box::into_raw(Box::new(sink)) as isize,
                     );
-                    let _ = done.send(Ok(window));
+                    // The caller stopped waiting.
+                    done.send(Ok(window)).ok();
                     let mut message: Message = std::mem::zeroed();
                     while GetMessageW(&mut message, 0, 0, 0) > 0 {
                         DispatchMessageW(&message);
@@ -1176,15 +1227,21 @@ mod tests {
         assert_eq!(decide(Claim::Denied), Start::HandOver);
     }
 
-    fn identity_of(text: &str, exact: bool) -> ExeIdentity {
+    /// A name the system wrote in full: it has a canonical path.
+    fn full_identity(text: &str) -> ExeIdentity {
         ExeIdentity {
             text: text.to_owned(),
-            exact,
-            canonical: if exact {
-                Some(std::path::PathBuf::from(text))
-            } else {
-                None
-            },
+            exact: true,
+            canonical: Some(std::path::PathBuf::from(text)),
+        }
+    }
+
+    /// A name the system could not write in full: it has no canonical path.
+    fn raw_identity(text: &str) -> ExeIdentity {
+        ExeIdentity {
+            text: text.to_owned(),
+            exact: false,
+            canonical: None,
         }
     }
 
@@ -1192,8 +1249,8 @@ mod tests {
     /// a folder that tells the case apart holds two files.
     #[test]
     fn two_full_paths_that_differ_by_case_are_not_one_exe() {
-        let a = identity_of(r"c:\apps\Pact\open-pact.exe", true);
-        let b = identity_of(r"c:\apps\pact\open-pact.exe", true);
+        let a = full_identity(r"c:\apps\Pact\open-pact.exe");
+        let b = full_identity(r"c:\apps\pact\open-pact.exe");
         assert!(a.matches(&a.clone()));
         assert!(!a.matches(&b));
     }
@@ -1201,24 +1258,24 @@ mod tests {
     /// A path that could not be written in full is compared without regard to case.
     #[test]
     fn a_path_that_could_not_be_written_in_full_is_compared_without_case() {
-        let full = identity_of(r"c:\apps\Pact\open-pact.exe", true);
-        let raw = identity_of(r"C:\Apps\PACT\open-pact.exe", false);
+        let full = full_identity(r"c:\apps\Pact\open-pact.exe");
+        let raw = raw_identity(r"C:\Apps\PACT\open-pact.exe");
         assert!(full.matches(&raw) && raw.matches(&full));
-        assert!(!full.matches(&identity_of(r"c:\apps\other\open-pact.exe", false)));
+        assert!(!full.matches(&raw_identity(r"c:\apps\other\open-pact.exe")));
     }
 
     #[test]
     fn two_exact_identities_with_equal_text_are_exactly_the_same() {
-        let a = identity_of(r"c:\apps\pact\open-pact.exe", true);
-        let b = identity_of(r"c:\apps\pact\open-pact.exe", true);
+        let a = full_identity(r"c:\apps\pact\open-pact.exe");
+        let b = full_identity(r"c:\apps\pact\open-pact.exe");
         assert!(a.is_exactly(&b));
     }
 
     /// A raw path that matches only without regard to case is no proof of the link's install.
     #[test]
     fn an_exact_and_a_raw_identity_that_differ_only_by_case_are_not_exactly_the_same() {
-        let full = identity_of(r"c:\apps\Pact\open-pact.exe", true);
-        let raw = identity_of(r"C:\Apps\PACT\open-pact.exe", false);
+        let full = full_identity(r"c:\apps\Pact\open-pact.exe");
+        let raw = raw_identity(r"C:\Apps\PACT\open-pact.exe");
         assert!(full.matches(&raw));
         assert!(!full.is_exactly(&raw));
         assert!(!raw.is_exactly(&full));
@@ -1226,8 +1283,8 @@ mod tests {
 
     #[test]
     fn two_raw_identities_with_equal_text_are_not_exactly_the_same() {
-        let a = identity_of(r"c:\apps\pact\open-pact.exe", false);
-        let b = identity_of(r"c:\apps\pact\open-pact.exe", false);
+        let a = raw_identity(r"c:\apps\pact\open-pact.exe");
+        let b = raw_identity(r"c:\apps\pact\open-pact.exe");
         assert!(a.matches(&b));
         assert!(!a.is_exactly(&b));
     }

@@ -1,3 +1,8 @@
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "integration test: a failed step ends the test"
+)]
 //! Every colour of the desktop apps lives in `runner/src/theme.rs`. A colour written anywhere else
 //! stays the same in the dark theme, so it would be unreadable there.
 

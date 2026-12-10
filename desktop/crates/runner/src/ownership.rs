@@ -326,16 +326,41 @@ fn same_path(a: &Path, b: &Path) -> bool {
             .eq_ignore_ascii_case(&b.to_string_lossy())
 }
 
+/// Whose account the OS job of this device runs in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JobScope {
+    /// The task of the user who runs the app.
+    User,
+    /// The computer-wide task that runs as SYSTEM.
+    System,
+}
+
+/// `System` when the flag says the device has a SYSTEM job.
+impl From<bool> for JobScope {
+    fn from(system: bool) -> Self {
+        if system { Self::System } else { Self::User }
+    }
+}
+
+/// Whether the owner already agreed to automatic sending.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Consent {
+    Given,
+    NotGiven,
+}
+
 /// True when the recorded OS job runs another executable than the installed copy, and the owner
 /// already agreed to automatic sending. Rewriting the job then only changes its executable. A
 /// SYSTEM job is never rewritten here: it needs an elevated process.
 pub fn job_needs_rewrite(
     job_executable: Option<&Path>,
     installed: &Path,
-    consented: bool,
-    system_job: bool,
+    consent: Consent,
+    scope: JobScope,
 ) -> bool {
-    consented && !system_job && job_executable.is_some_and(|job| !same_path(job, installed))
+    consent == Consent::Given
+        && scope == JobScope::User
+        && job_executable.is_some_and(|job| !same_path(job, installed))
 }
 
 /// A PowerShell single-quoted string. PowerShell reads the typographic single quotes as quotes
@@ -575,11 +600,11 @@ pub fn msi_product_code() -> Option<String> {
 pub fn msi_removal_script(
     machine: &Path,
     home: &Path,
-    system_job: bool,
+    scope: JobScope,
     pid: u32,
     product_code: &str,
 ) -> String {
-    let commands = msi_removal_commands_text(machine, home, system_job, product_code);
+    let commands = msi_removal_commands_text(machine, home, scope, product_code);
     let mut lines = vec![
         "$ErrorActionPreference = 'Stop'".to_owned(),
         format!(
@@ -587,7 +612,7 @@ pub fn msi_removal_script(
             powershell_literal(&commands),
         ),
     ];
-    if system_job {
+    if scope == JobScope::System {
         // A client that cannot start throws, so the call sits in a try that reaches Stop-WithFailure.
         // The reset keeps a value left by an earlier command from passing the check after a client that did not start.
         lines.push("$LASTEXITCODE = 1".to_owned());
@@ -618,14 +643,14 @@ pub fn msi_removal_script(
 pub fn msi_removal_commands_text(
     machine: &Path,
     home: &Path,
-    system_job: bool,
+    scope: JobScope,
     product_code: &str,
 ) -> String {
     let msi = format!(
         "msiexec.exe /x {} /passive /norestart",
         powershell_literal(product_code)
     );
-    if !system_job {
+    if scope == JobScope::User {
         return msi;
     }
     // The MSI goes only after the schedule off step succeeded: a failed step leaves the SYSTEM job registered.
@@ -831,12 +856,13 @@ mod tests {
     fn the_job_is_rewritten_only_when_it_names_another_executable_with_consent() {
         let installed = Path::new("/home/fictional/.local/bin/open-pact-client");
         let brew = Path::new("/opt/fictional/bin/open-pact-client");
-        assert!(job_needs_rewrite(Some(brew), installed, true, false));
-        assert!(!job_needs_rewrite(Some(installed), installed, true, false));
+        use {Consent::*, JobScope::*};
+        assert!(job_needs_rewrite(Some(brew), installed, Given, User));
+        assert!(!job_needs_rewrite(Some(installed), installed, Given, User));
         // No job recorded, no consent, or a SYSTEM job: nothing to rewrite.
-        assert!(!job_needs_rewrite(None, installed, true, false));
-        assert!(!job_needs_rewrite(Some(brew), installed, false, false));
-        assert!(!job_needs_rewrite(Some(brew), installed, true, true));
+        assert!(!job_needs_rewrite(None, installed, Given, User));
+        assert!(!job_needs_rewrite(Some(brew), installed, NotGiven, User));
+        assert!(!job_needs_rewrite(Some(brew), installed, Given, System));
     }
 
     const HOME: &str = r"C:\Users\Fictional\.config\open-pact";
@@ -1363,7 +1389,7 @@ mod tests {
         let machine = Path::new(r"C:\Program Files\open-pact-client\open-pact-client.exe");
         let home = Path::new(r"C:\Users\O'Fictional Name\.config\open-pact");
         let code = "{E1B7C572-13D3-4628-AFF3-453C870603F6}";
-        let with_job = msi_removal_script(machine, home, true, 4242, code);
+        let with_job = msi_removal_script(machine, home, JobScope::System, 4242, code);
         let off = with_job
             .find("schedule off --system }")
             .expect("schedule off call");
@@ -1377,7 +1403,7 @@ mod tests {
         )));
         assert!(with_job.contains(&format!("'/x', {}", powershell_literal(code))));
         assert!(with_job.contains("'/passive', '/norestart'"));
-        let without = msi_removal_script(machine, home, false, 4242, code);
+        let without = msi_removal_script(machine, home, JobScope::User, 4242, code);
         assert!(!without.contains("schedule off"), "{without}");
         assert!(without.contains("Wait-Process -Id 4242"));
     }
@@ -1387,7 +1413,7 @@ mod tests {
         let machine = Path::new(r"C:\Program Files\open-pact-client\open-pact-client.exe");
         let home = Path::new(r"C:\Users\O'Fictional Name\.config\open-pact");
         let code = "{E1B7C572-13D3-4628-AFF3-453C870603F6}";
-        let script = msi_removal_script(machine, home, true, 4242, code);
+        let script = msi_removal_script(machine, home, JobScope::System, 4242, code);
         assert!(script.contains(
             "if (-not $? -or $LASTEXITCODE -ne 0) { Stop-WithFailure 'schedule off' $LASTEXITCODE }"
         ));
@@ -1395,7 +1421,7 @@ mod tests {
         assert!(script.contains(
             "if (@(0, 1641, 3010) -notcontains $msi.ExitCode) { Stop-WithFailure 'msiexec' $msi.ExitCode }"
         ));
-        let commands = msi_removal_commands_text(machine, home, true, code);
+        let commands = msi_removal_commands_text(machine, home, JobScope::System, code);
         assert!(script.contains(&powershell_literal(&commands)), "{script}");
         assert!(script.contains("Run these exact commands from an elevated PowerShell prompt: "));
         assert_eq!(script.matches("MessageBox]::Show").count(), 1);
@@ -1418,13 +1444,16 @@ mod tests {
         let machine = Path::new(r"C:\Program Files\open-pact-client\open-pact-client.exe");
         let home = Path::new(r"C:\Users\Fictional\.config\open-pact");
         let code = "{E1B7C572-13D3-4628-AFF3-453C870603F6}";
-        let text = msi_removal_commands_text(machine, home, true, code);
+        let text = msi_removal_commands_text(machine, home, JobScope::System, code);
         assert!(text.contains("schedule off --system"), "{text}");
         assert!(text.starts_with("$LASTEXITCODE = 1; & '"), "{text}");
         assert!(text.ends_with(
             "; if ($? -and $LASTEXITCODE -eq 0) { msiexec.exe /x '{E1B7C572-13D3-4628-AFF3-453C870603F6}' /passive /norestart }"
         ));
-        assert!(!msi_removal_commands_text(machine, home, false, code).contains("schedule off"));
+        assert!(
+            !msi_removal_commands_text(machine, home, JobScope::User, code)
+                .contains("schedule off")
+        );
     }
 
     #[test]
@@ -1432,7 +1461,7 @@ mod tests {
         let machine = Path::new(r"C:Program Filesopen-pact-clientopen-pact-client.exe");
         let home = Path::new(r"C:UsersFictional.configopen-pact");
         let code = "{E1B7C572-13D3-4628-AFF3-453C870603F6}";
-        let text = msi_removal_commands_text(machine, home, true, code);
+        let text = msi_removal_commands_text(machine, home, JobScope::System, code);
         let off = text.find("schedule off --system").unwrap();
         let gate = text
             .find("if ($? -and $LASTEXITCODE -eq 0) { msiexec.exe")
@@ -1446,7 +1475,7 @@ mod tests {
     fn the_msi_script_turns_a_thrown_step_into_the_failure_message() {
         let machine = Path::new(r"C:Program Filesopen-pact-clientopen-pact-client.exe");
         let home = Path::new(r"C:UsersFictional.configopen-pact");
-        let script = msi_removal_script(machine, home, true, 4242, "{CODE}");
+        let script = msi_removal_script(machine, home, JobScope::System, 4242, "{CODE}");
         assert!(
             script.contains("schedule off --system } catch { Stop-WithFailure 'schedule off' 1 }"),
             "{script}"

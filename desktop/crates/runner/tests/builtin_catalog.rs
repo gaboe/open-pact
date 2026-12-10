@@ -1,3 +1,8 @@
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "integration test: a failed step ends the test"
+)]
 //! The admin app's control table and the core catalog list the same builtin checks, at the same versions.
 use open_pact_core::{BUILTINS as CORE_BUILTINS, LATER_VERSIONS};
 use runner::manifest::BUILTINS;

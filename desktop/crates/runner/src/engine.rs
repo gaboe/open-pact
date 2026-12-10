@@ -2,8 +2,9 @@
 //! it, and keeps the log of what the app asked the library to do. A call never runs on the GPUI
 //! thread, so a claim lock that a call holds never blocks the window.
 
+use crate::client::JobProgram;
 use crate::lang::Lang;
-use crate::ownership::{self, OtherCopy};
+use crate::ownership::{self, Consent, JobScope, OtherCopy};
 use crate::update;
 use crate::words::{OpenStep, Words};
 use crate::{Runner, args, client, find_on_path, tool_path};
@@ -91,7 +92,7 @@ pub struct OperationEntry {
 }
 
 /// What the app asked the library to do, in order: the operation, its time and its result.
-#[derive(Clone, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct OperationLog(Arc<Mutex<Vec<OperationEntry>>>);
 
 impl OperationLog {
@@ -104,6 +105,10 @@ impl OperationLog {
     }
 
     /// Starts an entry and gives its place, for `finish`.
+    #[allow(
+        clippy::expect_used,
+        reason = "the format is a constant and a time of day always has every part of it"
+    )]
     pub fn begin(&self, operation: &str) -> usize {
         let mut entries = self.lock();
         entries.push(OperationEntry {
@@ -133,6 +138,7 @@ impl OperationLog {
 
 /// The result of a call that runs on the runtime. The GPUI executor awaits it. A call that the
 /// runtime dropped, such as one in flight when the app quits, is an error.
+#[derive(Debug)]
 pub struct Reply<T>(oneshot::Receiver<Result<T, String>>, &'static str);
 
 impl<T> Future for Reply<T> {
@@ -157,6 +163,10 @@ struct Background(Option<tokio::runtime::Runtime>);
 impl std::ops::Deref for Background {
     type Target = tokio::runtime::Runtime;
 
+    #[allow(
+        clippy::expect_used,
+        reason = "only `drop` empties the option, and nothing reads the runtime after it"
+    )]
     fn deref(&self) -> &Self::Target {
         self.0
             .as_ref()
@@ -178,6 +188,15 @@ pub struct Engine {
     pub log: OperationLog,
     /// The words of the texts that a call writes into its result and its errors.
     words: &'static Words,
+}
+
+/// The runtime and the words hold nothing worth printing, so the log is all that shows.
+impl std::fmt::Debug for Engine {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Engine")
+            .field("log", &self.log)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Engine {
@@ -248,7 +267,8 @@ impl Engine {
                     Err(error) => Err(error.clone()),
                 },
             );
-            let _ = sender.send(result);
+            // The caller stopped waiting for the reply.
+            sender.send(result).ok();
         });
         Reply(receiver, words.chrome.background_stopped)
     }
@@ -272,6 +292,7 @@ pub async fn blocking<T: Send + 'static>(
 
 /// What the app found when it opened: the device status, the other copies of the command line
 /// tool, and a warning when something it tried did not work.
+#[derive(Debug)]
 pub struct Opened {
     pub status: Report,
     pub others: Vec<OtherCopy>,
@@ -309,10 +330,16 @@ pub fn refresh_installed(
     bundled: &Path,
     installed: &Path,
 ) -> Result<Installed, String> {
-    refresh_installed_with(runner, log, bundled, installed, cfg!(windows))
+    refresh_installed_with(
+        runner,
+        log,
+        bundled,
+        installed,
+        JobProgram::of_this_system(),
+    )
 }
 
-/// `refresh_installed`, with `with_job` saying whether the job program belongs to the install
+/// `refresh_installed`, with `job_program` saying whether the job program belongs to the install
 /// (Windows). Both files must match the bundle: a start after an install that stopped between them
 /// puts the missing or old one in place.
 fn refresh_installed_with(
@@ -320,7 +347,7 @@ fn refresh_installed_with(
     log: &OperationLog,
     bundled: &Path,
     installed: &Path,
-    with_job: bool,
+    job_program: JobProgram,
 ) -> Result<Installed, String> {
     // A version check that hangs must not keep the app from ever showing its first screen.
     let runner = &runner.with_timeout(STARTUP_TIMEOUT);
@@ -328,18 +355,19 @@ fn refresh_installed_with(
         // The install screen names the version of the bundled copy, from this run. A package app
         // has the bundled copy as its installed one, so there is nothing else to ask.
         if bundled != installed {
-            let _ = client::version(runner, bundled);
+            // The run is what the screen reads; its answer is not used here.
+            client::version(runner, bundled).ok();
         }
         return Ok(Installed::Missing);
     }
     let wanted = client::version(runner, bundled)?;
     if client::version(runner, installed).is_ok_and(|found| found == wanted)
-        && client::job_current(runner, bundled, installed, with_job)
+        && client::job_current(runner, bundled, installed, job_program)
     {
         return Ok(Installed::Current);
     }
     let place = log.begin("Replace the installed command line tool");
-    let result = client::install_with(runner, bundled, installed, with_job);
+    let result = client::install_with(runner, bundled, installed, job_program);
     log.finish(
         place,
         result.clone().map(|()| {
@@ -359,11 +387,11 @@ fn refresh_and_retarget(
     log: &OperationLog,
     bundled: &Path,
     installed: &Path,
-    with_job: bool,
+    job_program: JobProgram,
     retarget: impl FnOnce() -> Result<open_pact_client::Retarget, String>,
 ) -> Result<Installed, String> {
-    let state = refresh_installed_with(runner, log, bundled, installed, with_job)?;
-    if with_job && state != Installed::Missing {
+    let state = refresh_installed_with(runner, log, bundled, installed, job_program)?;
+    if job_program == JobProgram::Included && state != Installed::Missing {
         let place = log.begin("Move the scheduled task to the job program");
         log.finish(
             place,
@@ -586,9 +614,10 @@ pub fn remove_msi_program(
 ) -> Result<(), String> {
     let machine = open_pact_client::machine::usable_machine_executable()
         .map_err(|error| format!("{error:#}"))?;
+    let scope = JobScope::from(system_job);
     let script =
-        ownership::msi_removal_script(&machine, home, system_job, std::process::id(), product_code);
-    let commands = ownership::msi_removal_commands_text(&machine, home, system_job, product_code);
+        ownership::msi_removal_script(&machine, home, scope, std::process::id(), product_code);
+    let commands = ownership::msi_removal_commands_text(&machine, home, scope, product_code);
     let call = ownership::elevated_msi_removal(&script);
     runner
         .with_timeout(Duration::from_secs(300))
@@ -656,12 +685,13 @@ fn rewrite_wanted(
     installed: &Path,
     schedule: &open_pact_client::status::ScheduleEvidence,
 ) -> bool {
-    ownership::job_needs_rewrite(
-        job,
-        installed,
-        schedule.owner_consented == Some(true),
-        schedule.system_job || schedule.system_job_pending,
-    )
+    let consent = if schedule.owner_consented == Some(true) {
+        Consent::Given
+    } else {
+        Consent::NotGiven
+    };
+    let scope = JobScope::from(schedule.system_job || schedule.system_job_pending);
+    ownership::job_needs_rewrite(job, installed, consent, scope)
 }
 
 /// The status of a device, and the two things the app does for the device it owns: it moves the
@@ -740,7 +770,7 @@ pub async fn open(
         installed.clone(),
     );
     let state = tokio::task::spawn_blocking(move || {
-        refresh_and_retarget(&r, &l, &b, &i, cfg!(windows), || {
+        refresh_and_retarget(&r, &l, &b, &i, JobProgram::of_this_system(), || {
             let session = session(&i)?;
             session
                 .retarget_user_job()
@@ -955,14 +985,17 @@ mod tests {
         let (release, wait) = std::sync::mpsc::channel::<()>();
         let (started, running) = std::sync::mpsc::channel::<()>();
         engine.runtime.spawn_blocking(move || {
-            let _ = started.send(());
-            let _ = wait.recv_timeout(Duration::from_secs(10));
+            // The test thread may be gone already.
+            started.send(()).ok();
+            // The test ends this wait; a timeout is fine.
+            wait.recv_timeout(Duration::from_secs(10)).ok();
         });
         running.recv_timeout(Duration::from_secs(5)).unwrap();
         let before = std::time::Instant::now();
         drop(engine);
         let waited = before.elapsed();
-        let _ = release.send(());
+        // The blocked task may be gone already.
+        release.send(()).ok();
         assert!(
             waited < Duration::from_secs(3),
             "the drop waited {waited:?}"
@@ -1207,13 +1240,13 @@ mod tests {
         script(&bundled_job, "2.0.0");
         let installed = temp.path().join("bin/open-pact-client");
         let installed_job = temp.path().join("bin/open-pact-client-job.exe");
-        let start = |with_job| {
+        let start = |job_program| {
             refresh_installed_with(
                 &Runner::default(),
                 &OperationLog::default(),
                 &bundled,
                 &installed,
-                with_job,
+                job_program,
             )
             .unwrap()
         };
@@ -1221,22 +1254,22 @@ mod tests {
         // The tool is new and the job program is missing.
         script(&installed, "2.0.0");
         assert_eq!(
-            start(false),
+            start(JobProgram::Excluded),
             Installed::Current,
             "no job program on this OS"
         );
-        assert_eq!(start(true), Installed::Replaced);
+        assert_eq!(start(JobProgram::Included), Installed::Replaced);
         assert_eq!(version_of(&installed_job), "open-pact-client 2.0.0");
-        assert_eq!(start(true), Installed::Current);
+        assert_eq!(start(JobProgram::Included), Installed::Current);
         // The job program is old.
         script(&installed_job, "1.0.0");
-        assert_eq!(start(true), Installed::Replaced);
+        assert_eq!(start(JobProgram::Included), Installed::Replaced);
         assert_eq!(version_of(&installed_job), "open-pact-client 2.0.0");
-        assert_eq!(start(true), Installed::Current);
+        assert_eq!(start(JobProgram::Included), Installed::Current);
         // A bundle of an older release has no job program: nothing to keep in step.
         std::fs::remove_file(&bundled_job).unwrap();
         std::fs::remove_file(&installed_job).unwrap();
-        assert_eq!(start(true), Installed::Current);
+        assert_eq!(start(JobProgram::Included), Installed::Current);
     }
 
     /// The task moves only after the install step: the job program is in place when the call comes,
@@ -1257,13 +1290,13 @@ mod tests {
         script(&bundled);
         script(&temp.path().join("bundle/open-pact-client-job.exe"));
         let calls = std::cell::RefCell::new(Vec::new());
-        let start = |with_job| {
+        let start = |job_program| {
             refresh_and_retarget(
                 &Runner::default(),
                 &OperationLog::default(),
                 &bundled,
                 &installed,
-                with_job,
+                job_program,
                 || {
                     calls.borrow_mut().push(installed_job.is_file());
                     Ok(open_pact_client::Retarget::Changed)
@@ -1271,22 +1304,22 @@ mod tests {
             )
             .unwrap()
         };
-        assert_eq!(start(true), Installed::Missing);
+        assert_eq!(start(JobProgram::Included), Installed::Missing);
         assert!(calls.borrow().is_empty(), "no installed copy, no call");
         script(&installed);
-        assert_eq!(start(true), Installed::Replaced);
+        assert_eq!(start(JobProgram::Included), Installed::Replaced);
         assert_eq!(
             *calls.borrow(),
             [true],
             "called after the pair was put in place"
         );
-        assert_eq!(start(true), Installed::Current);
+        assert_eq!(start(JobProgram::Included), Installed::Current);
         assert_eq!(
             calls.borrow().len(),
             2,
             "also when the pair was already current"
         );
-        assert_eq!(start(false), Installed::Current);
+        assert_eq!(start(JobProgram::Excluded), Installed::Current);
         assert_eq!(calls.borrow().len(), 2, "no job program on this OS");
     }
 

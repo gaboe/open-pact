@@ -17,7 +17,7 @@ pub fn register_for_restart(register: impl FnOnce(u32) -> i32) -> Result<(), Str
         0 => Ok(()),
         hresult => Err(format!(
             "RegisterApplicationRestart failed with HRESULT {:#010x}",
-            hresult as u32
+            hresult.cast_unsigned()
         )),
     }
 }
@@ -29,6 +29,7 @@ pub fn at_start(register: impl FnOnce(u32) -> i32) -> Result<String, String> {
 
 /// `RegisterApplicationRestart` of Windows, with no command line.
 #[cfg(windows)]
+#[allow(unsafe_code, reason = "Win32 FFI")]
 pub fn register_application_restart(flags: u32) -> i32 {
     #[link(name = "kernel32")]
     unsafe extern "system" {

@@ -199,16 +199,16 @@ fn measured(w: &Words, id: &str, value: &str, required: &str) -> Option<String> 
             let limit: i64 = limit.parse().ok()?;
             let amount = match value.parse::<i64>() {
                 Ok(number) => amount(w, id, number),
-                Err(_) => value_text(w, id, value, true),
+                Err(_) => value_text(w, id, value),
             };
             return Some(format!("{amount}, {}", at_limit(&limit.to_string())));
         }
     }
     let wanted = match required.strip_prefix("one of ") {
         Some(list) => one_of_text(w, id, list),
-        None => value_text(w, id, required, true).to_lowercase(),
+        None => value_text(w, id, required).to_lowercase(),
     };
-    Some((w.check.must_be)(&value_text(w, id, value, true), &wanted))
+    Some((w.check.must_be)(&value_text(w, id, value), &wanted))
 }
 
 fn amount(w: &Words, id: &str, number: i64) -> String {
@@ -332,7 +332,7 @@ pub fn requirement_text(w: &Words, id: &str, required: &Accepted) -> String {
             let names: Vec<String> = limit
                 .values
                 .iter()
-                .map(|value| value_text(w, id, value, true).to_lowercase())
+                .map(|value| value_text(w, id, value).to_lowercase())
                 .collect();
             (w.check.or_else)(&at_least, &names.join(", "))
         }
@@ -396,7 +396,7 @@ pub fn requirement_label(w: &Words, id: &str, required: &str) -> String {
                 Some(others) => {
                     let names: Vec<String> = others
                         .split(", ")
-                        .map(|one| value_text(w, id, one, true).to_lowercase())
+                        .map(|one| value_text(w, id, one).to_lowercase())
                         .collect();
                     (w.check.or_else)(&limit, &names.join(", "))
                 }
@@ -407,21 +407,21 @@ pub fn requirement_label(w: &Words, id: &str, required: &str) -> String {
         Some(list) => one_of_text(w, id, list),
         None => match crate::words::translate_text(w.issue.library, required) {
             Some(text) => text,
-            None => value_text(w, id, required, true),
+            None => value_text(w, id, required),
         },
     }
 }
 
 /// The value label of the manifest, in the words of the language.
-fn value_text(w: &Words, check: &str, value: &str, long: bool) -> String {
-    translate(w.check.values, &value_label(check, value, long))
+fn value_text(w: &Words, check: &str, value: &str) -> String {
+    translate(w.check.values, &value_label(check, value, true))
 }
 
 /// The values that a check accepts. A single value stands alone: "one of" is for a choice.
 fn one_of_text(w: &Words, id: &str, list: &str) -> String {
     let values = list
         .split(", ")
-        .map(|one| value_text(w, id, one, true).to_lowercase())
+        .map(|one| value_text(w, id, one).to_lowercase())
         .collect::<Vec<_>>();
     match values.as_slice() {
         [one] => one.clone(),

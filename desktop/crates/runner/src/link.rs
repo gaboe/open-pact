@@ -28,7 +28,7 @@ pub enum Incoming {
 /// longer than `MAX_LINK` is stored as `Incoming::TooLong` without its text. Two ways in: `try_push`
 /// refuses the next link when the queue is full and keeps every link it holds; `push_newest` drops
 /// the oldest link to make room. Each method's doc says which path may use it.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct LinkQueue {
     sender: async_channel::Sender<Incoming>,
     receiver: async_channel::Receiver<Incoming>,
@@ -65,7 +65,8 @@ impl LinkQueue {
     pub fn push_newest(&self, link: String) {
         let mut item = Self::incoming(link);
         while let Err(async_channel::TrySendError::Full(back)) = self.sender.try_send(item) {
-            let _ = self.receiver.try_recv();
+            // An empty queue means another reader took the item; the send goes on.
+            self.receiver.try_recv().ok();
             item = back;
         }
     }

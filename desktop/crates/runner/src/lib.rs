@@ -1,3 +1,10 @@
+#![deny(
+    clippy::print_stderr,
+    clippy::print_stdout,
+    clippy::undocumented_unsafe_blocks,
+    clippy::unwrap_used
+)]
+
 pub mod admin;
 #[cfg(feature = "desktop")]
 pub mod choice;
@@ -69,7 +76,10 @@ pub fn login_path(shell: &Path, timeout: Duration) -> Option<OsString> {
     let (sender, receiver) = channel();
     std::thread::spawn(move || {
         let mut bytes = Vec::new();
-        let _ = sender.send(stdout.read_to_end(&mut bytes).map(|_| bytes));
+        // The reader left after its timeout.
+        sender
+            .send(stdout.read_to_end(&mut bytes).map(|_| bytes))
+            .ok();
     });
     let deadline = Instant::now() + timeout;
     let status = loop {
@@ -79,8 +89,10 @@ pub fn login_path(shell: &Path, timeout: Duration) -> Option<OsString> {
                 std::thread::sleep(Duration::from_millis(10));
             }
             _ => {
-                let _ = child.kill();
-                let _ = child.wait();
+                // The child may have ended already.
+                child.kill().ok();
+                // Reaping only; the exit status is of no use.
+                child.wait().ok();
                 break None;
             }
         }
@@ -167,7 +179,8 @@ pub fn open_folder(folder: &Path) -> Result<(), String> {
         .map_err(|e| format!("{program}: {e}"))?;
     // Reap the child; explorer exits with code 1 even when it opened the folder.
     std::thread::spawn(move || {
-        let _ = child.wait();
+        // Reaping only; the exit status is of no use.
+        child.wait().ok();
     });
     Ok(())
 }
@@ -269,6 +282,18 @@ pub struct Runner {
     shown_args: Option<Vec<String>>,
 }
 
+/// The environment and the shown arguments can hold a secret, so only the settings of the runner
+/// show.
+impl std::fmt::Debug for Runner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Runner")
+            .field("timeout", &self.timeout)
+            .field("clean_env", &self.clean_env)
+            .field("keep_running", &self.keep_running)
+            .finish_non_exhaustive()
+    }
+}
+
 /// How long a stopped command gets to be reaped, and how long its output may still arrive after a
 /// read failure, before the call stops waiting.
 const PIPE_GRACE: Duration = Duration::from_secs(1);
@@ -320,6 +345,7 @@ const TICK: Duration = Duration::from_millis(20);
 const ROW_PIECE: u64 = 64 * 1024;
 
 /// Ends the command and every process in its group.
+#[allow(unsafe_code, reason = "kill(2) on the process group of a command")]
 fn kill_tree(child: &mut Child) {
     #[cfg(unix)]
     if let Ok(group) = i32::try_from(child.id()) {
@@ -329,7 +355,8 @@ fn kill_tree(child: &mut Child) {
             libc::kill(-group, libc::SIGKILL);
         }
     }
-    let _ = child.kill();
+    // The child may have ended already.
+    child.kill().ok();
 }
 
 impl Runner {
@@ -440,7 +467,8 @@ impl Runner {
         // Reap it if it ends while this app still runs.
         std::thread::spawn(move || {
             let mut child = child;
-            let _ = child.wait();
+            // Reaping only; the exit status is of no use.
+            child.wait().ok();
         });
         Ok(())
     }
@@ -612,7 +640,8 @@ impl Runner {
                         Ok(0) => return,
                         Ok(_) => rows.send(Ok(row)),
                         Err(error) => {
-                            let _ = rows.send(Err(error));
+                            // The reader left; nobody is left to tell.
+                            rows.send(Err(error)).ok();
                             return;
                         }
                     };

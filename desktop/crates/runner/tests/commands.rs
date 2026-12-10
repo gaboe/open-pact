@@ -1,3 +1,8 @@
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "integration test: a failed step ends the test"
+)]
 #[cfg(unix)]
 use runner::{Runner, admin::Admin};
 use runner::{
@@ -1542,25 +1547,32 @@ mod results {
     }
 }
 
+/// Whether the writer of the test tool prints a line before it floods its stream.
+#[cfg(unix)]
+#[derive(Clone, Copy)]
+enum Marker {
+    Printed,
+    Silent,
+}
+
 /// A tool that starts a writer outside its process group, waits until that writer has left the
 /// group, and then exits. A deadline that fires before the writer left would end it with the
 /// group, so the tool waits for the pid file instead of trusting a delay. The wait has its own
 /// bound: when the writer never starts, the tool prints "writer did not start" on stderr and
 /// exits 3, so a broken start cannot pass as a deadline. The writer prints a line on its stream
-/// first when `mark` is set, then writes the pid file and floods the stream.
+/// first when `mark` is `Marker::Printed`, then writes the pid file and floods the stream.
 /// Returns the tool and the pid file.
 #[cfg(unix)]
 fn a_tool_with_a_writer_outside_its_group(
     dir: &std::path::Path,
     stream: &str,
-    mark: bool,
+    mark: Marker,
 ) -> (std::path::PathBuf, std::path::PathBuf) {
     let pid_file = dir.join("pid");
     let tool = dir.join("tool");
-    let marker = if mark {
-        format!("echo marker {stream}; ")
-    } else {
-        String::new()
+    let marker = match mark {
+        Marker::Printed => format!("echo marker {stream}; "),
+        Marker::Silent => String::new(),
     };
     executable(
         &tool,
@@ -1597,9 +1609,11 @@ fn the_stray_processes_of(pid_file: &std::path::Path) {
         if let Ok(text) = std::fs::read_to_string(pid_file)
             && !text.trim().is_empty()
         {
-            let _ = std::process::Command::new("kill")
+            // The process may be gone already.
+            std::process::Command::new("kill")
                 .args(["-9", text.trim()])
-                .status();
+                .status()
+                .ok();
             return;
         }
         std::thread::sleep(std::time::Duration::from_millis(100));
@@ -1638,9 +1652,11 @@ fn the_deadline_holds_when_a_background_process_keeps_stderr_open_after_the_tool
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
     if !gone {
-        let _ = std::process::Command::new("kill")
+        // The process may be gone already.
+        std::process::Command::new("kill")
             .args(["-9", &pid])
-            .status();
+            .status()
+            .ok();
     }
     assert!(
         waited >= timeout && waited < timeout + std::time::Duration::from_secs(3),
@@ -1801,7 +1817,7 @@ fn a_kept_command_that_ends_in_time_reports_its_exit() {
 #[cfg(unix)]
 fn the_deadline_holds_when_a_process_that_left_the_group_floods_stdout() {
     let temp = tempfile::tempdir().unwrap();
-    let (tool, pid_file) = a_tool_with_a_writer_outside_its_group(temp.path(), "", false);
+    let (tool, pid_file) = a_tool_with_a_writer_outside_its_group(temp.path(), "", Marker::Silent);
     let timeout = std::time::Duration::from_secs(2);
     let runner = Runner::default().with_timeout(timeout);
     let before = std::time::Instant::now();
@@ -1830,7 +1846,8 @@ fn the_deadline_holds_when_a_process_that_left_the_group_floods_stdout() {
 #[cfg(unix)]
 fn the_output_stops_growing_when_a_process_that_left_the_group_keeps_writing_stderr() {
     let temp = tempfile::tempdir().unwrap();
-    let (tool, pid_file) = a_tool_with_a_writer_outside_its_group(temp.path(), ">&2", true);
+    let (tool, pid_file) =
+        a_tool_with_a_writer_outside_its_group(temp.path(), ">&2", Marker::Printed);
     let timeout = std::time::Duration::from_secs(2);
     let runner = Runner::default().with_timeout(timeout);
     let before = std::time::Instant::now();

@@ -11,6 +11,10 @@ use time::OffsetDateTime;
 use time::macros::format_description;
 
 /// The time in a backup file name: `20261116T120000.123Z`.
+#[allow(
+    clippy::expect_used,
+    reason = "the format is a constant and a UTC time always has every part of it"
+)]
 fn backup_time(time: OffsetDateTime) -> String {
     time.format(format_description!(
         "[year][month][day]T[hour][minute][second].[subsecond digits:3]Z"
@@ -159,7 +163,8 @@ impl Settings {
         // The rename replaces the old file in one step on every platform (MoveFileExW with
         // REPLACE_EXISTING on Windows), so a crash never leaves the settings missing.
         std::fs::rename(&temporary, path).map_err(|e| {
-            let _ = std::fs::remove_file(&temporary);
+            // The rename error is the one to report; a staging file that stays is no second error.
+            std::fs::remove_file(&temporary).ok();
             e.to_string()
         })
     }
@@ -422,7 +427,7 @@ pub enum Restore {
     Local(Backup),
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct Admin {
     pub runner: Runner,
     pub settings: Settings,
@@ -625,7 +630,8 @@ fn save_backup(directory: &Path, filename: &str, text: &str) -> Result<PathBuf, 
     file.sync_all().map_err(|e| e.to_string())?;
     drop(file);
     std::fs::rename(&temporary, &path).map_err(|e| {
-        let _ = std::fs::remove_file(&temporary);
+        // The rename error is the one to report; a staging file that stays is no second error.
+        std::fs::remove_file(&temporary).ok();
         e.to_string()
     })?;
     Ok(path)

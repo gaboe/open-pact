@@ -1,5 +1,7 @@
 #![allow(
     clippy::panic,
+    clippy::unwrap_used,
+    clippy::expect_used,
     reason = "integration test: a failed check panics with its message"
 )]
 

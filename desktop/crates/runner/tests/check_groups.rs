@@ -1,3 +1,8 @@
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "integration test: a failed step ends the test"
+)]
 //! The groups of the built-in checks. A group is display only: the manifest keeps
 //! its own order.
 use runner::manifest::{self, BUILTINS, Filter, Form, Group};

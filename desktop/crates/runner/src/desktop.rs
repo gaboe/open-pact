@@ -1,6 +1,6 @@
 use crate::lang::Lang;
 use crate::text::{Tone, short_hash};
-use crate::theme::{self, Palette, activate, resolve};
+use crate::theme::{self, Appearance, Palette, activate, resolve};
 pub use crate::theme::{ThemeChoice, pal};
 use crate::update::{self, CheckError, Platform, UpdateState};
 use crate::words::{MenuWords, Words};
@@ -235,10 +235,21 @@ pub fn update_banner(
     )
 }
 
-/// False when `OPEN_PACT_NO_UPDATE_CHECK` turns the checks off, or the system has no installer.
-fn update_checks_on() -> bool {
+/// Whether this app checks for updates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UpdateChecks {
+    On,
+    Off,
+}
+
+/// Off when `OPEN_PACT_NO_UPDATE_CHECK` turns the checks off, or the system has no installer.
+fn update_checks() -> UpdateChecks {
     let disabled = std::env::var("OPEN_PACT_NO_UPDATE_CHECK").ok();
-    update::checks_enabled(disabled.as_deref()) && Platform::current() != Platform::Other
+    if update::checks_enabled(disabled.as_deref()) && Platform::current() != Platform::Other {
+        UpdateChecks::On
+    } else {
+        UpdateChecks::Off
+    }
 }
 
 /// How a check that the user asked for ended.
@@ -362,10 +373,23 @@ pub fn check_prompt(words: &Words, outcome: &CheckOutcome, current: &str) -> Che
     }
 }
 
+/// Whether a step runs now: a check with its dialog, or an update.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Activity {
+    Idle,
+    Running,
+}
+
+impl From<bool> for Activity {
+    fn from(running: bool) -> Self {
+        if running { Self::Running } else { Self::Idle }
+    }
+}
+
 /// Whether the menu action may start a check now. It waits while a check or its dialog is open,
 /// and while an update runs.
-pub fn may_check_now(busy: bool, updating: bool) -> bool {
-    !busy && !updating
+pub fn may_check_now(check: Activity, update: Activity) -> bool {
+    check == Activity::Idle && update == Activity::Idle
 }
 
 /// Clears the busy flag when a check ends, on every path, including a view that is gone.
@@ -386,7 +410,7 @@ pub fn handle_check_for_updates<V: 'static>(
     words: fn(&V) -> &'static Words,
     state: fn(&mut V) -> &mut UpdateState,
 ) {
-    if !update_checks_on() {
+    if update_checks() == UpdateChecks::Off {
         return;
     }
     let this = cx.entity().downgrade();
@@ -402,7 +426,11 @@ pub fn handle_check_for_updates<V: 'static>(
             .or_else(|| app.windows().first().copied());
         let runner = runner.clone();
         this.update(app, |view, cx| {
-            if !may_check_now(busy.get(), state(view).running()) {
+            let (check, update) = (
+                Activity::from(busy.get()),
+                Activity::from(state(view).running()),
+            );
+            if !may_check_now(check, update) {
                 return;
             }
             busy.set(true);
@@ -461,10 +489,12 @@ fn check_updates_now<V: 'static>(
         if let CheckOutcome::Newer(version) = outcome
             && answer.await == Ok(0)
         {
-            let _ = this.update(cx, |view, cx| {
+            // The view is gone when its window closed.
+            this.update(cx, |view, cx| {
                 let words = words(view);
                 begin_update(state(view), version, cx, runner, words, state);
-            });
+            })
+            .ok();
         }
     })
     .detach();
@@ -477,7 +507,7 @@ pub fn watch_updates<V: 'static>(
     runner: crate::Runner,
     state: fn(&mut V) -> &mut UpdateState,
 ) {
-    if !update_checks_on() {
+    if update_checks() == UpdateChecks::Off {
         return;
     }
     cx.spawn(async move |this, cx| {
@@ -629,7 +659,8 @@ fn begin_update<V: 'static>(
                 update::run(&runner, &call)
             })
             .await;
-        let _ = this.update(cx, |view, cx| {
+        // The view is gone when its window closed.
+        this.update(cx, |view, cx| {
             *state(view) = match &result {
                 // The update goes on in a process that waits for this app to quit.
                 Ok(finished) if finished.quit => UpdateState::Running(version),
@@ -640,7 +671,8 @@ fn begin_update<V: 'static>(
             if matches!(result, Ok(finished) if finished.quit) {
                 cx.quit();
             }
-        });
+        })
+        .ok();
     })
     .detach();
 }
@@ -677,62 +709,6 @@ pub fn actions() -> Div {
 
 pub fn ghost(id: impl Into<ElementId>, text: impl Into<SharedString>) -> Button {
     Button::new(id).label(text).ghost().small()
-}
-
-pub fn seg_item(id: impl Into<ElementId>, text: &'static str, selected: bool) -> Stateful<Div> {
-    div()
-        .id(id)
-        .px(px(14.))
-        .py(px(6.))
-        .text_size(px(13.))
-        .font_weight(FontWeight::SEMIBOLD)
-        .when(selected, |item| {
-            item.bg(rgb(pal().selected_bg))
-                .text_color(rgb(pal().selected_text))
-        })
-        .when(!selected, |item| {
-            item.text_color(rgb(pal().ink_2))
-                .hover(|hover| hover.bg(rgb(pal().side)))
-        })
-        .child(text)
-}
-
-pub fn seg(items: Vec<Stateful<Div>>) -> Div {
-    div()
-        .flex()
-        .self_start()
-        .overflow_hidden()
-        .rounded(px(8.))
-        .border_1()
-        .border_color(rgb(pal().field_border))
-        .children(items)
-}
-
-pub fn tab_item(id: impl Into<ElementId>, text: String, selected: bool) -> Stateful<Div> {
-    div()
-        .id(id)
-        .px(px(14.))
-        .py(px(8.))
-        .mb(px(-1.))
-        .font_weight(FontWeight::SEMIBOLD)
-        .border_b_2()
-        .when(selected, |tab| {
-            tab.text_color(rgb(pal().ink)).border_color(rgb(pal().ink))
-        })
-        .when(!selected, |tab| {
-            tab.text_color(rgb(pal().muted))
-                .border_color(rgba(pal().transparent))
-        })
-        .child(text)
-}
-
-pub fn tabs(items: Vec<Stateful<Div>>) -> Div {
-    div()
-        .flex()
-        .gap_1()
-        .border_b_1()
-        .border_color(rgb(pal().rule))
-        .children(items)
 }
 
 /// A segmented control: a quiet track with the chosen segment raised on it, as in the admin app.
@@ -793,10 +769,6 @@ pub fn bar(fraction: f32, color: u32) -> Div {
                 .rounded(px(2.))
                 .bg(rgb(color)),
         )
-}
-
-pub fn nav_item(id: impl Into<ElementId>, text: &'static str, selected: bool) -> Stateful<Div> {
-    nav_item_with_icon(id, None, text, selected)
 }
 
 /// A sidebar entry. The icon, when given, sits 16 px before the label in the entry's text colour.
@@ -1095,6 +1067,7 @@ pub fn terminal_drawer(
 
 /// The Copy button of a Terminal strip. `note` is what the button says after a click, and
 /// `on_copy` gets the text of the drawn blocks, so that the view can call `copy_text` with it.
+#[allow(missing_debug_implementations, reason = "holds the copy callback")]
 pub struct StripCopy {
     pub note: Option<CopyOutcome>,
     pub on_copy: OnCopy,
@@ -1171,7 +1144,8 @@ pub fn copy_text<V: 'static>(
         if fits {
             cx.background_executor().timer(READ_BACK_AFTER).await;
         }
-        let _ = this.update(cx, |view, cx| {
+        // The view is gone when its window closed.
+        this.update(cx, |view, cx| {
             let held = cx.read_from_clipboard().and_then(|item| item.text());
             let kept = fits && holds(&text, held);
             let note = field(view);
@@ -1183,15 +1157,18 @@ pub fn copy_text<V: 'static>(
                 });
                 cx.notify();
             }
-        });
+        })
+        .ok();
         cx.background_executor().timer(COPIED_FOR).await;
-        let _ = this.update(cx, |view, cx| {
+        // The view is gone when its window closed.
+        this.update(cx, |view, cx| {
             let note = field(view);
             if note.copies == copy {
                 note.outcome = None;
                 cx.notify();
             }
-        });
+        })
+        .ok();
     })
     .detach();
 }
@@ -1326,7 +1303,7 @@ gpui_kit_assets::icon_assets!(
 
 /// The icons of the apps: the default Lucide set of the component library, and the few more that
 /// the cards of the status screen use.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct AppAssets;
 
 impl AssetSource for AppAssets {
@@ -1388,6 +1365,7 @@ pub fn ring_arcs(count: usize) -> Vec<(f32, f32)> {
 }
 
 /// A control that a scrolling box shows when it gets the keyboard focus.
+#[derive(Debug)]
 pub struct FocusZone {
     pub handle: FocusHandle,
     /// Where the last draw put the control, in window coordinates.
@@ -1674,12 +1652,12 @@ struct ThemeSetting(ThemeChoice);
 
 impl Global for ThemeSetting {}
 
-/// `true` for a dark appearance of the OS, with or without vibrancy.
-pub fn appearance_is_dark(appearance: WindowAppearance) -> bool {
-    matches!(
-        appearance,
-        WindowAppearance::Dark | WindowAppearance::VibrantDark
-    )
+/// Dark for a dark appearance of the OS, with or without vibrancy.
+pub fn os_appearance(appearance: WindowAppearance) -> Appearance {
+    match appearance {
+        WindowAppearance::Dark | WindowAppearance::VibrantDark => Appearance::Dark,
+        WindowAppearance::Light | WindowAppearance::VibrantLight => Appearance::Light,
+    }
 }
 
 /// Starts the component library with the light theme. Tests and the first draw use it.
@@ -1704,7 +1682,7 @@ pub fn set_theme(choice: ThemeChoice, cx: &mut App) {
         ThemeChoice::Dark => Some(WindowAppearance::Dark),
         ThemeChoice::System => None,
     });
-    restyle(choice, appearance_is_dark(cx.window_appearance()), cx);
+    restyle(choice, os_appearance(cx.window_appearance()), cx);
     // A click handler runs while GPUI holds its window out of the window list, so `restyle` skips
     // that window. The frames are styled again once the handler has returned.
     cx.defer(style_frames);
@@ -1712,9 +1690,12 @@ pub fn set_theme(choice: ThemeChoice, cx: &mut App) {
 
 /// Styles the frame of every open window for the palette that is active now.
 fn style_frames(cx: &mut App) {
-    let dark = theme::pal().is_dark();
+    let appearance = theme::pal().appearance();
     for handle in cx.windows() {
-        let _ = handle.update(cx, |_, window, _| style_frame(window, dark));
+        // A window that is closing has no frame to style.
+        handle
+            .update(cx, |_, window, _| style_frame(window, appearance))
+            .ok();
     }
 }
 
@@ -1722,7 +1703,8 @@ fn style_frames(cx: &mut App) {
 /// on Windows the title bar follows the choice through `DWMWA_USE_IMMERSIVE_DARK_MODE`. A window
 /// without a Win32 handle keeps its title bar.
 #[cfg(windows)]
-fn style_frame(window: &Window, dark: bool) {
+#[allow(unsafe_code, reason = "Win32 DWM FFI")]
+fn style_frame(window: &Window, appearance: Appearance) {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use windows_sys::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
     // GPUI's own `Window::window_handle` returns another type, so the trait is named.
@@ -1732,7 +1714,7 @@ fn style_frame(window: &Window, dark: bool) {
     let RawWindowHandle::Win32(handle) = handle.as_raw() else {
         return;
     };
-    let value = i32::from(dark);
+    let value = i32::from(appearance == Appearance::Dark);
     // SAFETY: `handle` is the live window handle of `window`, and `value` outlives the call.
     let result = unsafe {
         DwmSetWindowAttribute(
@@ -1755,7 +1737,14 @@ static FRAME_FAILURE: std::sync::Mutex<(bool, Option<String>)> =
 /// Keeps the failed `HRESULT` of the title-bar call, the first one only. The app started from the
 /// file manager has no console, so `stderr` shows nothing; the app reads it with
 /// `take_frame_failure`.
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg_attr(
+    not(windows),
+    allow(dead_code, reason = "only the Windows title-bar call fails")
+)]
+#[allow(
+    clippy::print_stderr,
+    reason = "the app has no log; stderr is where a failed call shows for a console start"
+)]
 fn record_frame_failure(hresult: i32) {
     let mut slot = FRAME_FAILURE.lock().unwrap_or_else(|e| e.into_inner());
     if !slot.0 {
@@ -1775,11 +1764,11 @@ pub fn take_frame_failure() -> Option<String> {
 }
 
 #[cfg(not(windows))]
-fn style_frame(_window: &Window, _dark: bool) {}
+fn style_frame(_window: &Window, _appearance: Appearance) {}
 
 /// Resolves `choice` to a palette and applies it to the component library, then redraws.
-fn restyle(choice: ThemeChoice, os_dark: bool, cx: &mut App) {
-    let palette = resolve(choice, os_dark);
+fn restyle(choice: ThemeChoice, os: Appearance, cx: &mut App) {
+    let palette = resolve(choice, os);
     activate(palette);
     Theme::change(
         if palette.is_dark() {
@@ -1793,7 +1782,10 @@ fn restyle(choice: ThemeChoice, os_dark: bool, cx: &mut App) {
     Theme::update(cx, |theme| style_components(theme, palette));
     // A window that this call runs inside of styles its own frame in `watch_appearance`.
     for handle in cx.windows() {
-        let _ = handle.update(cx, |_, window, _| style_frame(window, palette.is_dark()));
+        // A window that is closing has no frame to style.
+        handle
+            .update(cx, |_, window, _| style_frame(window, palette.appearance()))
+            .ok();
     }
 }
 
@@ -1854,13 +1846,9 @@ fn style_components(theme: &mut Theme, p: &Palette) {
 pub fn watch_appearance(window: &mut Window, cx: &mut App) {
     // The first draw of a window knows its own appearance better than the app does.
     if cx.try_global::<ThemeSetting>().map(|setting| setting.0) == Some(ThemeChoice::System) {
-        restyle(
-            ThemeChoice::System,
-            appearance_is_dark(window.appearance()),
-            cx,
-        );
+        restyle(ThemeChoice::System, os_appearance(window.appearance()), cx);
     }
-    style_frame(window, theme::pal().is_dark());
+    style_frame(window, theme::pal().appearance());
     window
         .observe_window_appearance(|window, cx| {
             // GPUI sets the title bar for the appearance of the OS, also under a fixed choice of the
@@ -1868,16 +1856,13 @@ pub fn watch_appearance(window: &mut Window, cx: &mut App) {
             let fixed = cx.try_global::<ThemeSetting>().map(|setting| setting.0)
                 != Some(ThemeChoice::System);
             if fixed {
-                style_frame(window, theme::pal().is_dark());
+                style_frame(window, theme::pal().appearance());
             } else {
-                let palette = resolve(ThemeChoice::System, appearance_is_dark(window.appearance()));
+                let os = os_appearance(window.appearance());
+                let palette = resolve(ThemeChoice::System, os);
                 if palette != theme::pal() {
-                    restyle(
-                        ThemeChoice::System,
-                        appearance_is_dark(window.appearance()),
-                        cx,
-                    );
-                    style_frame(window, theme::pal().is_dark());
+                    restyle(ThemeChoice::System, os, cx);
+                    style_frame(window, theme::pal().appearance());
                 }
             }
         })
@@ -1895,8 +1880,13 @@ pub fn toml_highlight_theme(
     } else {
         HighlightTheme::default_light()
     };
-    let mut json = serde_json::to_value(&*base).expect("highlight theme as JSON");
-    let style = json["style"].as_object_mut().expect("theme style");
+    // A theme that cannot be rebuilt keeps the library colours.
+    let Ok(mut json) = serde_json::to_value(&*base) else {
+        return base;
+    };
+    let Some(style) = json["style"].as_object_mut() else {
+        return base;
+    };
     style.insert("editor.background".into(), theme::hex(p.panel).into());
     style.insert("editor.foreground".into(), theme::hex(p.ink).into());
     style.insert("editor.line_number".into(), theme::hex(p.faint).into());
@@ -1908,11 +1898,13 @@ pub fn toml_highlight_theme(
         "editor.active_line_number".into(),
         theme::hex(p.muted).into(),
     );
-    let syntax = style
+    let Some(syntax) = style
         .entry("syntax")
         .or_insert_with(|| serde_json::json!({}))
         .as_object_mut()
-        .expect("syntax colours");
+    else {
+        return base;
+    };
     for (name, color) in [
         ("type", p.syn_key),
         ("property", p.syn_key),
@@ -1931,7 +1923,10 @@ pub fn toml_highlight_theme(
             serde_json::json!({ "color": theme::hex(color) }),
         );
     }
-    std::sync::Arc::new(serde_json::from_value(json).expect("highlight theme from JSON"))
+    match serde_json::from_value(json) {
+        Ok(theme) => std::sync::Arc::new(theme),
+        Err(_) => base,
+    }
 }
 
 /// Both apps hold no background work (the scheduled job is a separate OS task), so closing the
@@ -1942,6 +1937,10 @@ pub const QUIT_MODE: QuitMode = QuitMode::LastWindowClosed;
 actions!(open_pact, [Quit, CloseWindow, Minimize, CheckForUpdates]);
 
 /// Cmd+W, Cmd+M and Cmd+Q, with the actions that they run.
+#[allow(
+    clippy::print_stderr,
+    reason = "the app has no log; stderr is where a failed window call shows"
+)]
 fn window_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("cmd-w", CloseWindow, None),
@@ -1970,10 +1969,10 @@ fn window_keys(cx: &mut App) {
     });
 }
 
-/// The app menu: "Check for Updates…" first, when `with_check`, then Quit.
-fn app_menu(name: &str, words: &MenuWords, with_check: bool) -> Menu {
+/// The app menu: "Check for Updates…" first, when the checks are on, then Quit.
+fn app_menu(name: &str, words: &MenuWords, checks: UpdateChecks) -> Menu {
     let mut items = Vec::new();
-    if with_check {
+    if checks == UpdateChecks::On {
         items.push(MenuItem::action(words.check_updates, CheckForUpdates));
         items.push(MenuItem::separator());
     }
@@ -1985,7 +1984,7 @@ fn app_menu(name: &str, words: &MenuWords, with_check: bool) -> Menu {
 /// when the language changes.
 pub fn set_menus(cx: &mut App, name: &str, words: &MenuWords) {
     cx.set_menus(vec![
-        app_menu(name, words, update_checks_on()),
+        app_menu(name, words, update_checks()),
         Menu::new(words.window).items([
             MenuItem::action(words.minimize, Minimize),
             MenuItem::action(words.close_window, CloseWindow),
@@ -2052,6 +2051,7 @@ pub fn clamp_to_work_area(outer: Rect, work: Rect) -> Rect {
 /// included, is not inside it. The real rectangle is read, so no guess of the frame is needed. A
 /// window without a Win32 handle, or a call that fails, leaves the window where it is.
 #[cfg(windows)]
+#[allow(unsafe_code, reason = "Win32 monitor FFI")]
 fn fit_window_to_work_area(window: &Window) {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use windows_sys::Win32::Foundation::RECT;
@@ -2121,6 +2121,7 @@ fn fit_window_to_work_area(window: &Window) {
 const SAVE_WAIT_AT_QUIT: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// What the app starts with: the language and the theme that it saved, or the defaults.
+#[derive(Debug)]
 pub struct Start {
     pub lang: Lang,
     pub theme: ThemeChoice,
@@ -2250,6 +2251,10 @@ pub fn launch<V: Render + 'static>(
             },
         );
         cx.spawn(async move |_cx| {
+            #[allow(
+                clippy::expect_used,
+                reason = "an app that cannot open its window has nothing to show, so it stops"
+            )]
             opened.await.expect("app window");
         })
         .detach();
@@ -2259,6 +2264,7 @@ pub fn launch<V: Render + 'static>(
 
 /// The pixels of a snapshot: RGBA, row by row.
 #[cfg(all(feature = "snapshot", target_os = "macos"))]
+#[derive(Debug)]
 pub struct Shot {
     pub width: u32,
     pub height: u32,
@@ -2326,6 +2332,10 @@ pub fn snapshot_pixels<V: Render + 'static>(
 }
 
 #[cfg(all(feature = "snapshot", target_os = "macos"))]
+#[allow(
+    clippy::expect_used,
+    reason = "snapshot support for tests: a step that fails ends the test"
+)]
 fn shoot<V: Render + 'static>(
     save: Option<(&std::path::Path, &str)>,
     width: f32,
@@ -2406,11 +2416,12 @@ fn shoot<V: Render + 'static>(
 #[cfg(test)]
 mod tests {
     use super::{
-        CheckOutcome, CheckPrompt, Rect, RingArc, SIDEBAR_MIN, SIDEBAR_WIDTH, app_menu,
-        appearance_is_dark, check_outcome_as, check_prompt, clamp_to_work_area, exit_line,
-        fit_to_work_area, may_check_now, min_for_work_area, record_frame_failure, ring_arcs,
-        sidebar_max_for, take_frame_failure, weighted_arcs,
+        Activity, CheckOutcome, CheckPrompt, Rect, RingArc, SIDEBAR_MIN, SIDEBAR_WIDTH,
+        UpdateChecks, app_menu, check_outcome_as, check_prompt, clamp_to_work_area, exit_line,
+        fit_to_work_area, may_check_now, min_for_work_area, os_appearance, record_frame_failure,
+        ring_arcs, sidebar_max_for, take_frame_failure, weighted_arcs,
     };
+    use crate::theme::Appearance;
     use crate::update::{CheckError, UpdateState};
     use crate::words::{CS, EN};
     use crate::{CommandLog, End};
@@ -2557,7 +2568,7 @@ mod tests {
 
     #[test]
     fn the_app_menu_starts_with_the_update_check_when_checks_are_on() {
-        let menu = app_menu("open-pact", &EN.menu, true);
+        let menu = app_menu("open-pact", &EN.menu, UpdateChecks::On);
         assert_eq!(
             action_names(&menu.items),
             [
@@ -2566,7 +2577,7 @@ mod tests {
                 "Quit open-pact / open_pact::Quit"
             ]
         );
-        let menu = app_menu("open-pact", &CS.menu, true);
+        let menu = app_menu("open-pact", &CS.menu, UpdateChecks::On);
         assert_eq!(
             action_names(&menu.items)[0],
             "Vyhledat aktualizace… / open_pact::CheckForUpdates"
@@ -2575,7 +2586,7 @@ mod tests {
 
     #[test]
     fn the_app_menu_has_only_quit_when_checks_are_off() {
-        let menu = app_menu("open-pact", &EN.menu, false);
+        let menu = app_menu("open-pact", &EN.menu, UpdateChecks::Off);
         assert_eq!(
             action_names(&menu.items),
             ["Quit open-pact / open_pact::Quit"]
@@ -2584,10 +2595,11 @@ mod tests {
 
     #[test]
     fn the_menu_check_waits_while_a_check_or_an_update_runs() {
-        assert!(may_check_now(false, false));
-        assert!(!may_check_now(true, false));
-        assert!(!may_check_now(false, true));
-        assert!(!may_check_now(true, true));
+        use Activity::{Idle, Running};
+        assert!(may_check_now(Idle, Idle));
+        assert!(!may_check_now(Running, Idle));
+        assert!(!may_check_now(Idle, Running));
+        assert!(!may_check_now(Running, Running));
     }
 
     #[test]
@@ -2794,10 +2806,10 @@ mod tests {
     #[test]
     fn only_a_dark_appearance_of_the_os_makes_system_dark() {
         use gpui::WindowAppearance::*;
-        assert!(appearance_is_dark(Dark));
-        assert!(appearance_is_dark(VibrantDark));
-        assert!(!appearance_is_dark(Light));
-        assert!(!appearance_is_dark(VibrantLight));
+        assert_eq!(os_appearance(Dark), Appearance::Dark);
+        assert_eq!(os_appearance(VibrantDark), Appearance::Dark);
+        assert_eq!(os_appearance(Light), Appearance::Light);
+        assert_eq!(os_appearance(VibrantLight), Appearance::Light);
     }
 
     #[test]
@@ -3056,6 +3068,20 @@ mod banner_tests {
     use gpui::{App, ClickEvent, Context, IntoElement, Render, Window, div, prelude::*};
     use std::{cell::Cell, rc::Rc};
 
+    /// Whether the window runs a step, which disables the button.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Step {
+        Idle,
+        Running,
+    }
+
+    /// Whether the window wires the restart of an installed update.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Restart {
+        Wired,
+        Unwired,
+    }
+
     struct Banner {
         state: UpdateState,
         busy: bool,
@@ -3088,15 +3114,15 @@ mod banner_tests {
     fn click(
         cx: &mut gpui::TestAppContext,
         state: UpdateState,
-        busy: bool,
-        wired: bool,
+        step: Step,
+        restart: Restart,
     ) -> Option<(u32, u32)> {
         cx.update(crate::desktop::init);
         let (updated, restarted) = (Rc::new(Cell::new(0)), Rc::new(Cell::new(0)));
         let (_, cx) = cx.add_window_view(|_, _| Banner {
             state,
-            busy,
-            wired,
+            busy: step == Step::Running,
+            wired: restart == Restart::Wired,
             updated: updated.clone(),
             restarted: restarted.clone(),
         });
@@ -3112,11 +3138,12 @@ mod banner_tests {
     fn the_installed_banner_restarts_only_where_the_window_wires_it(cx: &mut gpui::TestAppContext) {
         let done = || UpdateState::Done("0.1.1".into());
         let offer = || UpdateState::Available("0.1.1".into());
-        assert_eq!(click(cx, done(), false, true), Some((0, 1)));
-        assert_eq!(click(cx, done(), true, true), Some((0, 0)));
-        assert_eq!(click(cx, done(), false, false), None);
-        assert_eq!(click(cx, offer(), false, true), Some((1, 0)));
-        assert_eq!(click(cx, offer(), true, true), Some((0, 0)));
+        use {Restart::*, Step::*};
+        assert_eq!(click(cx, done(), Idle, Wired), Some((0, 1)));
+        assert_eq!(click(cx, done(), Running, Wired), Some((0, 0)));
+        assert_eq!(click(cx, done(), Idle, Unwired), None);
+        assert_eq!(click(cx, offer(), Idle, Wired), Some((1, 0)));
+        assert_eq!(click(cx, offer(), Running, Wired), Some((0, 0)));
     }
 }
 

@@ -1,3 +1,8 @@
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "integration test: a failed step ends the test"
+)]
 //! The two macOS packages that scripts/sign-macos.sh builds from the app bundles. This ties the
 //! shell scripts to the paths and receipts in `runner::client::Package`. Nothing is installed: each
 //! test expands a package with `pkgutil` in a temporary folder.
@@ -284,6 +289,13 @@ fn the_postinstall_never_fails_the_install() {
     }
 }
 
+/// How the package is installed: by the Installer app, or by `installer -pkg` on a command line.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Install {
+    Interactive,
+    CommandLine,
+}
+
 /// The postinstall with its system tools swapped for stubs: a console user, and a receipt that
 /// exists when the file `receipt` does. `launchctl` logs the command that would open the app.
 struct Postinstall {
@@ -322,7 +334,7 @@ impl Postinstall {
         Self { work, script }
     }
 
-    fn run(&self, command_line_install: bool) -> std::time::Duration {
+    fn run(&self, install: Install) -> std::time::Duration {
         let destination = self.work.path().join("dest");
         fs::create_dir_all(destination.join("Applications/open-pact.app")).unwrap();
         let mut command = Command::new("/bin/sh");
@@ -330,7 +342,7 @@ impl Postinstall {
             .arg(&self.script)
             .args(["pkg", &format!("{}/", destination.display()), "/"])
             .env_remove("COMMAND_LINE_INSTALL");
-        if command_line_install {
+        if install == Install::CommandLine {
             command.env("COMMAND_LINE_INSTALL", "1");
         }
         let started = std::time::Instant::now();
@@ -353,7 +365,7 @@ impl Postinstall {
 #[test]
 fn the_postinstall_opens_the_app_only_after_the_receipt_exists() {
     let postinstall = Postinstall::new();
-    let elapsed = postinstall.run(false);
+    let elapsed = postinstall.run(Install::Interactive);
     assert!(elapsed < std::time::Duration::from_secs(2), "{elapsed:?}");
     std::thread::sleep(std::time::Duration::from_millis(600));
     assert_eq!(
@@ -382,7 +394,7 @@ fn the_postinstall_opens_the_app_only_after_the_receipt_exists() {
 fn the_postinstall_opens_nothing_for_a_command_line_install() {
     let postinstall = Postinstall::new();
     postinstall.write_receipt();
-    postinstall.run(true);
+    postinstall.run(Install::CommandLine);
     std::thread::sleep(std::time::Duration::from_millis(600));
     assert_eq!(postinstall.launched(), "");
 }

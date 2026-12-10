@@ -161,6 +161,10 @@ pub fn time_to_fix(device: &Device, now: OffsetDateTime) -> Option<Fix> {
     let grace = parse_rfc3339(&control.first_failed_at)
         .map(|first| (deadline - first).as_seconds_f64())
         .filter(|grace| *grace > 0.);
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "the share is clamped to 0 to 1, and f32 holds it as exactly as a bar shows it"
+    )]
     let used = grace.map_or(0., |grace| {
         (1. - (deadline - now).as_seconds_f64() / grace).clamp(0., 1.) as f32
     });

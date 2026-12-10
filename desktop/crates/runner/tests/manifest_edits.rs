@@ -1,3 +1,8 @@
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "integration test: a failed step ends the test"
+)]
 //! Edits of the Form view that must keep the text and the meaning of the manifest.
 use runner::manifest::{self, Form, Os, Requirement};
 

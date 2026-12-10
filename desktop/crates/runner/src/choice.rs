@@ -21,6 +21,10 @@ type Pick<V> = Rc<dyn Fn(V, &mut Window, &mut App)>;
 
 /// A drop-down of values of `V`, each shown by a label and an icon. `pick` runs with the value that
 /// the user picks.
+#[allow(
+    missing_debug_implementations,
+    reason = "holds the pick callback and GPUI handles"
+)]
 pub struct Choice<V: Copy + PartialEq + 'static> {
     label: SharedString,
     /// The button fills the width, as in a narrow menu.
@@ -147,23 +151,29 @@ impl<V: Copy + PartialEq + 'static> Choice<V> {
         (self.pick)(value, window, cx);
     }
 
-    /// Opens or closes the menu. A menu that closes gives the focus back to the button.
-    fn set_open(&mut self, open: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if self.open == open {
+    /// Opens the menu.
+    fn open_menu(&mut self, cx: &mut Context<Self>) {
+        if self.open {
             return;
         }
-        self.open = open;
-        if !open {
-            let menu = self.menu.borrow_mut().take();
-            // The focus goes back to the button only while it is still in the menu. A click
-            // outside moves it to the element that the user clicked, and that element keeps it,
-            // as in the popover of gpui-base.
-            let in_menu =
-                menu.is_none_or(|menu| menu.focus_handle(cx).contains_focused(window, cx));
-            let trigger = self.trigger.borrow().clone();
-            if in_menu && let Some(trigger) = trigger {
-                window.focus(&trigger, cx);
-            }
+        self.open = true;
+        cx.notify();
+    }
+
+    /// Closes the menu, and gives the focus back to the button.
+    fn close_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.open {
+            return;
+        }
+        self.open = false;
+        let menu = self.menu.borrow_mut().take();
+        // The focus goes back to the button only while it is still in the menu. A click
+        // outside moves it to the element that the user clicked, and that element keeps it,
+        // as in the popover of gpui-base.
+        let in_menu = menu.is_none_or(|menu| menu.focus_handle(cx).contains_focused(window, cx));
+        let trigger = self.trigger.borrow().clone();
+        if in_menu && let Some(trigger) = trigger {
+            window.focus(&trigger, cx);
         }
         cx.notify();
     }
@@ -287,12 +297,11 @@ impl<V: Copy + PartialEq + 'static> IntoElement for ChoiceTrigger<V> {
             // the keyboard and for assistive technology that sends no press: it opens the menu.
             .on_click({
                 let this = this.clone();
-                move |event, window, cx| {
+                move |event, _, cx| {
                     if matches!(event, ClickEvent::Mouse(_)) {
                         return;
                     }
-                    this.update(cx, |choice, cx| choice.set_open(true, window, cx))
-                        .ok();
+                    this.update(cx, |choice, cx| choice.open_menu(cx)).ok();
                 }
             })
             // An arrow opens the closed menu, as the arrows of a select do.
@@ -303,8 +312,7 @@ impl<V: Copy + PartialEq + 'static> IntoElement for ChoiceTrigger<V> {
                     *trigger.borrow_mut() = window.focused(cx);
                     let key = event.keystroke.key.as_str();
                     if (key == "down" || key == "up") && !event.keystroke.modifiers.modified() {
-                        this.update(cx, |choice, cx| choice.set_open(true, window, cx))
-                            .ok();
+                        this.update(cx, |choice, cx| choice.open_menu(cx)).ok();
                         cx.stop_propagation();
                     }
                 }
@@ -358,8 +366,14 @@ impl<V: Copy + PartialEq + 'static> Render for Choice<V> {
                     .on_open_change({
                         let this = this.clone();
                         move |open, window, cx| {
-                            this.update(cx, |choice, cx| choice.set_open(*open, window, cx))
-                                .ok();
+                            this.update(cx, |choice, cx| {
+                                if *open {
+                                    choice.open_menu(cx);
+                                } else {
+                                    choice.close_menu(window, cx);
+                                }
+                            })
+                            .ok();
                         }
                     })
                     .trigger(trigger)
@@ -407,10 +421,8 @@ impl<V: Copy + PartialEq + 'static> Render for Choice<V> {
                             let this = this.clone();
                             window
                                 .subscribe(&menu, cx, move |_, _: &DismissEvent, window, cx| {
-                                    this.update(cx, |choice, cx| {
-                                        choice.set_open(false, window, cx)
-                                    })
-                                    .ok();
+                                    this.update(cx, |choice, cx| choice.close_menu(window, cx))
+                                        .ok();
                                 })
                                 .detach();
                             menu

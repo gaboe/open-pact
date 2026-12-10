@@ -843,6 +843,7 @@ pub fn by_group<T>(
 }
 
 /// A built-in check the client can run.
+#[derive(Debug)]
 pub struct Builtin {
     pub id: &'static str,
     pub name: &'static str,

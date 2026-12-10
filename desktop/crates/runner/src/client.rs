@@ -1,6 +1,7 @@
 //! Where the command line tool lives on this computer: the copy bundled with an app, the copy the
 //! client app installs for the OS job, and the PATH entry that makes it work in a terminal.
 
+use crate::update::Platform;
 use crate::words::{Words, library_text};
 use crate::{Runner, args, find_on_path};
 use std::path::{Path, PathBuf};
@@ -76,24 +77,26 @@ pub enum InstallKind {
 /// deciding which apps count as package installs.
 const PKGUTIL: &str = "/usr/sbin/pkgutil";
 
-/// MacPackage only on macOS, only for an app that `same` finds to be the folder its package
+/// MacPackage only on `platform` macOS, only for an app that `same` finds to be the folder its package
 /// installs to (device and inode, as install-desktop.sh compares them with -ef), only when
 /// `receipt` finds the package, and only when `root_owns` says root owns that app on disk and it
 /// is no link. A zip copy that a person dragged to /Applications is owned by that person, so it
 /// stays Direct even beside the receipt of a package that an earlier app left behind. The shell of
 /// install-desktop.sh (`package_owns`) applies the same rule to the zip update.
 pub(crate) fn kind_from(
-    mac: bool,
+    platform: Platform,
     bundle: Option<&Path>,
     same: impl Fn(&Path, &Path) -> Option<bool>,
     receipt: impl FnOnce(Package) -> bool,
     root_owns: impl FnOnce(Package) -> bool,
 ) -> InstallKind {
-    let package = bundle.filter(|_| mac).and_then(|bundle| {
-        [Package::Client, Package::Admin]
-            .into_iter()
-            .find(|package| same(bundle, Path::new(package.app())) == Some(true))
-    });
+    let package = bundle
+        .filter(|_| platform == Platform::Mac)
+        .and_then(|bundle| {
+            [Package::Client, Package::Admin]
+                .into_iter()
+                .find(|package| same(bundle, Path::new(package.app())) == Some(true))
+        });
     match package {
         Some(package) if receipt(package) && root_owns(package) => InstallKind::MacPackage(package),
         _ => InstallKind::Direct,
@@ -104,7 +107,7 @@ pub(crate) fn kind_from(
 /// reads passed in. `install_kind` passes the real ones, and the tests pass fakes through this same
 /// path.
 fn install_kind_with(
-    mac: bool,
+    platform: Platform,
     exe: &Path,
     same: impl Fn(&Path, &Path) -> Option<bool>,
     receipt: impl FnOnce(Package) -> bool,
@@ -113,14 +116,14 @@ fn install_kind_with(
     let bundle = exe
         .ancestors()
         .find(|path| path.extension().is_some_and(|extension| extension == "app"));
-    kind_from(mac, bundle, same, receipt, root_owns)
+    kind_from(platform, bundle, same, receipt, root_owns)
 }
 
 /// The install kind of the app that runs from `exe`. A failed receipt lookup, a link, or an app that
 /// root does not own, means Direct.
 pub fn install_kind(runner: &Runner, exe: &Path) -> InstallKind {
     install_kind_with(
-        cfg!(target_os = "macos"),
+        Platform::current(),
         exe,
         same_folder,
         |package| {
@@ -271,28 +274,47 @@ pub(crate) fn version_key(text: &str) -> Option<semver::Version> {
 /// tool, with no console window. The tool and this program are installed together.
 pub const JOB_PROGRAM: &str = "open-pact-client-job.exe";
 
+/// Whether the job program belongs to the install of the command line tool. It does on Windows,
+/// where the scheduled task runs it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum JobProgram {
+    Included,
+    Excluded,
+}
+
+impl JobProgram {
+    /// What this system does.
+    pub(crate) const fn of_this_system() -> Self {
+        if cfg!(windows) {
+            Self::Included
+        } else {
+            Self::Excluded
+        }
+    }
+}
+
 /// Installs the bundled command line tool at `destination`. On Windows it installs the job program
 /// beside it too, when the bundle has one.
 pub fn install(runner: &Runner, bundled: &Path, destination: &Path) -> Result<(), String> {
-    install_with(runner, bundled, destination, cfg!(windows))
+    install_with(runner, bundled, destination, JobProgram::of_this_system())
 }
 
-/// `install`, with `with_job` saying whether the job program belongs to the install (Windows).
+/// `install`, with `job_program` saying whether the job program belongs to the install (Windows).
 pub(crate) fn install_with(
     runner: &Runner,
     bundled: &Path,
     destination: &Path,
-    with_job: bool,
+    job_program: JobProgram,
 ) -> Result<(), String> {
     // One lock for the whole replacement of client files, the same lock that the PowerShell
     // installer takes: two installs never replace files of one folder at once.
     let _lock = InstallLock::take()?;
     let mut asides = Vec::new();
-    let result = install_files(runner, bundled, destination, with_job, &mut asides);
+    let result = install_files(runner, bundled, destination, job_program, &mut asides);
     // The cleanup deletes only the old copies that this run moved aside. A copy that still runs
     // stays, and a failed delete is no error.
     for aside in &asides {
-        let _ = std::fs::remove_file(aside);
+        std::fs::remove_file(aside).ok();
     }
     result
 }
@@ -301,11 +323,11 @@ fn install_files(
     runner: &Runner,
     bundled: &Path,
     destination: &Path,
-    with_job: bool,
+    job_program: JobProgram,
     asides: &mut Vec<PathBuf>,
 ) -> Result<(), String> {
     install_file(runner, bundled, destination, asides)?;
-    if let Some((job, installed)) = job_pair(bundled, destination, with_job) {
+    if let Some((job, installed)) = job_pair(bundled, destination, job_program) {
         install_file(runner, &job, &installed, asides)?;
     }
     Ok(())
@@ -313,9 +335,14 @@ fn install_files(
 
 /// The bundled job program and the place of its installed copy, when the job program belongs to the
 /// install and the bundle has one. A bundle of an older release has none.
-fn job_pair(bundled: &Path, destination: &Path, with_job: bool) -> Option<(PathBuf, PathBuf)> {
+fn job_pair(
+    bundled: &Path,
+    destination: &Path,
+    job_program: JobProgram,
+) -> Option<(PathBuf, PathBuf)> {
     let job = bundled.with_file_name(JOB_PROGRAM);
-    (with_job && job.is_file()).then(|| (job, destination.with_file_name(JOB_PROGRAM)))
+    (job_program == JobProgram::Included && job.is_file())
+        .then(|| (job, destination.with_file_name(JOB_PROGRAM)))
 }
 
 /// Whether the installed job program is the bundled one: it exists and prints the bundled version.
@@ -326,9 +353,9 @@ pub(crate) fn job_current(
     runner: &Runner,
     bundled: &Path,
     installed: &Path,
-    with_job: bool,
+    job_program: JobProgram,
 ) -> bool {
-    let Some((job, copy)) = job_pair(bundled, installed, with_job) else {
+    let Some((job, copy)) = job_pair(bundled, installed, job_program) else {
         return true;
     };
     copy.is_file()
@@ -351,18 +378,21 @@ fn install_file(
     std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     let temporary = temporary_path(destination);
     if let Err(error) = copy_exclusive(bundled, &temporary) {
-        let _ = std::fs::remove_file(&temporary);
+        // Best effort: the error below is the one to report.
+        std::fs::remove_file(&temporary).ok();
         return Err(error.to_string());
     }
     // A check that fails leaves no staging file behind.
     match version(runner, &temporary) {
         Ok(found) if found == wanted => {}
         Ok(_) => {
-            let _ = std::fs::remove_file(&temporary);
+            // Best effort: the error below is the one to report.
+            std::fs::remove_file(&temporary).ok();
             return Err("Installed CLI version does not match the bundled CLI".into());
         }
         Err(error) => {
-            let _ = std::fs::remove_file(&temporary);
+            // Best effort: the error below is the one to report.
+            std::fs::remove_file(&temporary).ok();
             return Err(error);
         }
     }
@@ -394,6 +424,7 @@ impl InstallLock {
 }
 
 #[cfg(windows)]
+#[allow(unsafe_code, reason = "Win32 named mutex FFI")]
 impl InstallLock {
     fn take() -> Result<Self, String> {
         #[link(name = "kernel32")]
@@ -431,6 +462,7 @@ impl InstallLock {
 }
 
 #[cfg(windows)]
+#[allow(unsafe_code, reason = "Win32 named mutex FFI")]
 impl Drop for InstallLock {
     fn drop(&mut self) {
         #[link(name = "kernel32")]
@@ -465,7 +497,7 @@ fn replace_aside_with(
     let aside = old_copy_path(destination);
     if let Err(error) = rename(destination, &aside) {
         // Nothing moved, and the staged copy has no other use.
-        let _ = std::fs::remove_file(temporary);
+        std::fs::remove_file(temporary).ok();
         return Err(error.to_string());
     }
     if let Err(error) = rename(temporary, destination) {
@@ -473,7 +505,8 @@ fn replace_aside_with(
         // missing from its place until they move it.
         return Err(match rename(&aside, destination) {
             Ok(()) => {
-                let _ = std::fs::remove_file(temporary);
+                // Best effort: the staged copy has no other use.
+                std::fs::remove_file(temporary).ok();
                 error.to_string()
             }
             Err(restore) => format!(
@@ -623,6 +656,7 @@ pub fn enable_terminal(destination: &Path) -> Result<(), String> {
 
 /// Tells Explorer and new terminals to reread the user environment.
 #[cfg(windows)]
+#[allow(unsafe_code, reason = "Win32 SendMessageTimeout FFI")]
 fn broadcast_environment_change() {
     #[link(name = "user32")]
     unsafe extern "system" {
@@ -873,7 +907,7 @@ mod tests {
         let root = |_| true;
         assert_eq!(
             kind_from(
-                true,
+                Platform::Mac,
                 Some(client),
                 by_text,
                 |package| package == Package::Client,
@@ -883,7 +917,7 @@ mod tests {
         );
         assert_eq!(
             kind_from(
-                true,
+                Platform::Mac,
                 Some(admin),
                 by_text,
                 |package| package == Package::Admin,
@@ -894,7 +928,7 @@ mod tests {
         // A receipt for the other package does not make this app a package install.
         assert_eq!(
             kind_from(
-                true,
+                Platform::Mac,
                 Some(admin),
                 by_text,
                 |package| package == Package::Client,
@@ -910,12 +944,12 @@ mod tests {
     fn a_zip_copy_owned_by_the_user_is_direct_beside_a_package_receipt() {
         let client = Path::new("/Applications/open-pact.app");
         assert_eq!(
-            kind_from(true, Some(client), by_text, |_| true, |_| false),
+            kind_from(Platform::Mac, Some(client), by_text, |_| true, |_| false),
             InstallKind::Direct
         );
         assert_eq!(
             kind_from(
-                true,
+                Platform::Mac,
                 Some(client),
                 by_text,
                 |_| true,
@@ -958,7 +992,7 @@ mod tests {
         // The zip app moved to /Applications has no receipt.
         assert_eq!(
             kind_from(
-                true,
+                Platform::Mac,
                 Some(Path::new("/Applications/open-pact.app")),
                 by_text,
                 |_| false,
@@ -969,7 +1003,7 @@ mod tests {
         // A receipt without the package path: the app was copied into the user's folder.
         assert_eq!(
             kind_from(
-                true,
+                Platform::Mac,
                 Some(Path::new("/Users/ana/Applications/open-pact.app")),
                 by_text,
                 receipt,
@@ -978,12 +1012,12 @@ mod tests {
             InstallKind::Direct
         );
         assert_eq!(
-            kind_from(true, None, by_text, receipt, root),
+            kind_from(Platform::Mac, None, by_text, receipt, root),
             InstallKind::Direct
         );
         assert_eq!(
             kind_from(
-                false,
+                Platform::Windows,
                 Some(Path::new("/Applications/open-pact.app")),
                 by_text,
                 receipt,
@@ -997,7 +1031,7 @@ mod tests {
     fn the_receipt_is_not_asked_for_a_path_that_no_package_installs() {
         let asked = std::cell::Cell::new(false);
         kind_from(
-            true,
+            Platform::Mac,
             Some(Path::new("/Users/ana/Applications/open-pact.app")),
             by_text,
             |_| {
@@ -1028,15 +1062,33 @@ mod tests {
             "/System/Volumes/Data/Applications/open-pact.app/Contents/Helpers/open-pact-client",
         );
         assert_eq!(
-            install_kind_with(true, second, same_folder_by_name, |_| true, |_| true),
+            install_kind_with(
+                Platform::Mac,
+                second,
+                same_folder_by_name,
+                |_| true,
+                |_| true
+            ),
             InstallKind::MacPackage(Package::Client)
         );
         assert_eq!(
-            install_kind_with(true, second, same_folder_by_name, |_| false, |_| true),
+            install_kind_with(
+                Platform::Mac,
+                second,
+                same_folder_by_name,
+                |_| false,
+                |_| true
+            ),
             InstallKind::Direct
         );
         assert_eq!(
-            install_kind_with(true, second, same_folder_by_name, |_| true, |_| false),
+            install_kind_with(
+                Platform::Mac,
+                second,
+                same_folder_by_name,
+                |_| true,
+                |_| false
+            ),
             InstallKind::Direct
         );
     }
@@ -1057,7 +1109,7 @@ mod tests {
             .join("link/open-pact.app/Contents/Helpers/open-pact-client");
         let same = |bundle: &Path, _package_app: &Path| same_folder(bundle, &installed);
         assert_eq!(
-            install_kind_with(true, &through_link, same, |_| true, |_| true),
+            install_kind_with(Platform::Mac, &through_link, same, |_| true, |_| true),
             InstallKind::MacPackage(Package::Client)
         );
     }
@@ -1608,19 +1660,30 @@ mod tests {
         let runner = Runner::default();
         let installed = dir.path().join("bin/open-pact-client");
         assert!(
-            job_current(&runner, &bundled, &installed, true),
+            job_current(&runner, &bundled, &installed, JobProgram::Included),
             "an older bundle has no job program"
         );
         script("bundle/open-pact-client-job.exe", "2.0.0");
-        assert!(!job_current(&runner, &bundled, &installed, true), "missing");
         assert!(
-            job_current(&runner, &bundled, &installed, false),
+            !job_current(&runner, &bundled, &installed, JobProgram::Included),
+            "missing"
+        );
+        assert!(
+            job_current(&runner, &bundled, &installed, JobProgram::Excluded),
             "not this OS"
         );
         script("bin/open-pact-client-job.exe", "1.0.0");
-        assert!(!job_current(&runner, &bundled, &installed, true), "old");
+        assert!(
+            !job_current(&runner, &bundled, &installed, JobProgram::Included),
+            "old"
+        );
         script("bin/open-pact-client-job.exe", "2.0.0");
-        assert!(job_current(&runner, &bundled, &installed, true));
+        assert!(job_current(
+            &runner,
+            &bundled,
+            &installed,
+            JobProgram::Included
+        ));
     }
 
     #[test]

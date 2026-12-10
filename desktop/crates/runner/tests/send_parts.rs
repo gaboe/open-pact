@@ -1,3 +1,8 @@
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "integration test: a failed step ends the test"
+)]
 //! The sending section: each part on or off, the values a part keeps while it is off, the older
 //! flat [schedule] it converts, and the forgetting of kept values when the draft is replaced.
 use runner::manifest::{self, Form, KeptSends, Pending, SeenSchedule, SendPart};

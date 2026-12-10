@@ -275,14 +275,29 @@ impl Palette {
     pub fn is_dark(&self) -> bool {
         self == &DARK
     }
+
+    pub fn appearance(&self) -> Appearance {
+        if self.is_dark() {
+            Appearance::Dark
+        } else {
+            Appearance::Light
+        }
+    }
 }
 
-/// The palette for `choice`. `os_dark` says whether the OS shows a dark appearance now.
-pub fn resolve(choice: ThemeChoice, os_dark: bool) -> &'static Palette {
+/// Whether the OS or a palette looks light or dark.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Appearance {
+    Light,
+    Dark,
+}
+
+/// The palette for `choice`. `os` is the appearance that the OS shows now.
+pub fn resolve(choice: ThemeChoice, os: Appearance) -> &'static Palette {
     match choice {
         ThemeChoice::Light => &LIGHT,
         ThemeChoice::Dark => &DARK,
-        ThemeChoice::System if os_dark => &DARK,
+        ThemeChoice::System if os == Appearance::Dark => &DARK,
         ThemeChoice::System => &LIGHT,
     }
 }
@@ -334,10 +349,10 @@ mod tests {
 
     #[test]
     fn a_choice_resolves_to_its_palette_and_system_follows_the_os() {
-        assert_eq!(resolve(ThemeChoice::Light, true), &LIGHT);
-        assert_eq!(resolve(ThemeChoice::Dark, false), &DARK);
-        assert_eq!(resolve(ThemeChoice::System, false), &LIGHT);
-        assert_eq!(resolve(ThemeChoice::System, true), &DARK);
+        assert_eq!(resolve(ThemeChoice::Light, Appearance::Dark), &LIGHT);
+        assert_eq!(resolve(ThemeChoice::Dark, Appearance::Light), &DARK);
+        assert_eq!(resolve(ThemeChoice::System, Appearance::Light), &LIGHT);
+        assert_eq!(resolve(ThemeChoice::System, Appearance::Dark), &DARK);
         assert_eq!(ThemeChoice::default(), ThemeChoice::System);
     }
 
