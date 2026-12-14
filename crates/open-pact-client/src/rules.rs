@@ -1,6 +1,10 @@
 //! The company rules and their history: the signed manifest, and each version the gateway stored,
 //! checked against the transparency log. The checks here are pure; the network part is in lib.rs.
 
+use crate::json_out;
+use crate::rules;
+use anyhow::Result;
+use anyhow::bail;
 use std::collections::BTreeMap;
 
 use open_pact_core::{
@@ -19,8 +23,6 @@ use crate::{
 use crate::{ManifestChange, PreviewControl, manifest_change_list, requirement_text};
 use anyhow::Context;
 use open_pact_core::{DeviceAuthPurpose, LogPolicy, MyEntriesRequest, device_auth_statement};
-#[cfg(test)]
-use serde_json::json;
 use std::process::ExitCode;
 use std::time::Duration;
 

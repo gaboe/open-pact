@@ -1,14 +1,14 @@
 //! Manifest output and comparison: the review summary, the builtins list, and the list of changes.
 
+use crate::ui;
 use crate::{
     COMPANY_KEY, Home, PublishedManifest, base, client_command, current_os, get_json,
     schedule_policy,
 };
 use anyhow::Context;
+use anyhow::Result;
 use open_pact_core::{Manifest, ManifestHash, Os};
 use serde::Serialize;
-#[cfg(test)]
-use serde_json::json;
 use std::io::Write;
 
 fn write_summary(
@@ -252,7 +252,7 @@ pub struct ManifestChange {
     pub before: Option<String>,
     pub after: Option<String>,
     #[serde(skip)]
-    line: String,
+    pub(crate) line: String,
 }
 
 impl ManifestChange {
