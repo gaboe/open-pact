@@ -119,10 +119,16 @@ fn run_script(
     }
     let apps = tmp.path().join("apps");
     for app in ["open-pact", "open-pact-admin"] {
-        let helper = apps.join(format!("{app}.app/Contents/Helpers/open-pact-client"));
-        fs::create_dir_all(helper.parent().unwrap()).unwrap();
-        fs::write(&helper, "#!/bin/sh\n").unwrap();
-        make_executable(&helper);
+        let mut helpers = vec!["open-pact-client"];
+        if app == "open-pact" {
+            helpers.push("open-pact-tray");
+        }
+        for helper_name in helpers {
+            let helper = apps.join(format!("{app}.app/Contents/Helpers/{helper_name}"));
+            fs::create_dir_all(helper.parent().unwrap()).unwrap();
+            fs::write(&helper, "#!/bin/sh\n").unwrap();
+            make_executable(&helper);
+        }
     }
     let mut path =
         std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()).collect::<Vec<_>>();
@@ -202,16 +208,24 @@ fn test_a_good_run_signs_inside_out_then_notarizes_then_staples_then_zips() {
         .iter()
         .filter(|c| c.starts_with("codesign --force"))
         .collect();
-    assert_eq!(signing.len(), 4);
+    assert_eq!(signing.len(), 5);
     for call in &signing {
         assert!(call.contains(&format!("--sign {APP_IDENTITY}")), "{call}");
         assert!(call.contains("--options runtime"), "{call}");
         assert!(call.contains("--timestamp"), "{call}");
         assert!(!call.contains("--deep"), "{call}");
     }
-    // The tool inside a bundle is signed before the bundle.
-    assert!(signing[0].ends_with("open-pact.app/Contents/Helpers/open-pact-client"));
-    assert!(signing[1].ends_with("open-pact.app"));
+    // The tools inside a bundle are signed before the bundle. Only the client app has the tray.
+    assert!(signing[0].ends_with("open-pact.app/Contents/Helpers/open-pact-tray"));
+    assert!(signing[1].ends_with("open-pact.app/Contents/Helpers/open-pact-client"));
+    assert!(signing[2].ends_with("open-pact.app"));
+    assert!(signing[3].ends_with("open-pact-admin.app/Contents/Helpers/open-pact-client"));
+    assert!(signing[4].ends_with("open-pact-admin.app"));
+    assert!(
+        !signing
+            .iter()
+            .any(|c| c.contains("open-pact-admin.app/Contents/Helpers/open-pact-tray"))
+    );
     // The packages are signed with the Installer identity of this team.
     let product: Vec<&String> = calls
         .iter()
