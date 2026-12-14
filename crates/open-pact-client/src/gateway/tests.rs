@@ -1,5 +1,4 @@
 use super::*;
-use std::io::Write;
 
 #[test]
 fn plain_http_only_to_this_machine_unless_insecure_dev() {

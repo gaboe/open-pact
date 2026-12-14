@@ -12136,15 +12136,18 @@ Write-Output 'refused'
     /// the system store (which a container image without CA certificates does not have).
     #[test]
     fn client_tls_config_prefers_x25519_mlkem768_and_trusts_the_webpki_roots() {
-        let config = crate::tls_config(&[]).unwrap();
+        let config = crate::gateway::tls_config(&[]).unwrap();
         assert_eq!(
             config.crypto_provider().kx_groups[0].name(),
             rustls::NamedGroup::X25519MLKEM768
         );
-        assert!(!crate::root_store(&[]).unwrap().is_empty());
+        assert!(!crate::gateway::root_store(&[]).unwrap().is_empty());
         let (root, _) = tls_identity("roots.example.org");
-        let with_extra = crate::root_store(&[root]).unwrap();
-        assert_eq!(with_extra.len(), crate::root_store(&[]).unwrap().len() + 1);
+        let with_extra = crate::gateway::root_store(&[root]).unwrap();
+        assert_eq!(
+            with_extra.len(),
+            crate::gateway::root_store(&[]).unwrap().len() + 1
+        );
         crate::http_client().expect("the client builds");
     }
 

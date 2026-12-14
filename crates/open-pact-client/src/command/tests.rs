@@ -1,8 +1,7 @@
 use super::*;
 use crate::session::{JoinChoices, Session};
 use crate::test_support::{executable, listing};
-use crate::{VPN_FILES, VPN_REMOVAL_MARKER, check, join, run};
-use serde_json::json;
+use crate::{VPN_FILES, VPN_REMOVAL_MARKER, home_lock, run};
 use std::process::ExitCode;
 use std::time::Duration;
 

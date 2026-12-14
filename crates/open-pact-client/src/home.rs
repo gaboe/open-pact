@@ -1,7 +1,7 @@
 //! The client home folder: its files, the enrolment record, and atomic writes.
 
-use crate::{OwnEntries, stored_manifest_mismatch};
-use anyhow::Context;
+use crate::{OwnEntries, home_fs, stored_manifest_mismatch};
+use anyhow::{Context, Result};
 use open_pact_core::{Checkpoint, DeviceStatus, Manifest, ManifestHash, Note, Pseudonym};
 use serde::{Deserialize, Serialize};
 use std::io::Write;
@@ -35,7 +35,7 @@ const PENDING_MANIFEST: &str = "manifest-to-sign.toml";
 pub(crate) struct ReadingCopy(pub(crate) PathBuf);
 
 impl ReadingCopy {
-    fn write(home: &Home, toml: &str) -> Result<Self> {
+    pub(crate) fn write(home: &Home, toml: &str) -> Result<Self> {
         Ok(Self(std::path::absolute(
             home.write(PENDING_MANIFEST, toml.as_bytes())?,
         )?))

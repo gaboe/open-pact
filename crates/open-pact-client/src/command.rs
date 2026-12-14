@@ -1,8 +1,7 @@
 //! The command line: commands, their home access, and how the client names itself in hints.
 
 use crate::Home;
-use crate::rules::History;
-use open_pact_core::Manifest;
+use crate::{schedule, status};
 use std::path::{Path, PathBuf};
 
 /// What a command line asks for, after a parser read it. The CLI maps its arguments to this and
@@ -130,7 +129,7 @@ pub(crate) fn shell_quote_arg(argument: &str) -> String {
 }
 
 #[cfg(not(windows))]
-fn shell_quote_arg(argument: &str) -> String {
+pub(crate) fn shell_quote_arg(argument: &str) -> String {
     format!("'{}'", argument.replace('\'', "'\\''"))
 }
 

@@ -28,10 +28,8 @@ use serde::{Serialize, Serializer};
 use crate::device_config;
 use crate::device_key::{DeviceKey, KeyStore, MarkerIdentity};
 use crate::{Enrolment, Home, foreground_value, home_fs, home_lock, schedule, tray, vpn_names};
-use crate::{client_command, confirm};
+use crate::{client_command, confirm, host, json_out, uninstall};
 use serde_json::Value;
-#[cfg(test)]
-use serde_json::json;
 use std::process::ExitCode;
 
 /// The files of the client home that open-pact wrote, besides the device key. Nothing else in the

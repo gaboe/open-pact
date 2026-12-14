@@ -1,6 +1,7 @@
 //! Terminal presentation for the owner-facing commands: step headings and bold text.
 
-use anyhow::Context;
+use crate::host;
+use anyhow::{Context, Result};
 use std::io::IsTerminal;
 use std::io::Write;
 

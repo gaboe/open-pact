@@ -135,7 +135,7 @@ pub use command::{
 pub(crate) use command::{HomeAccess, client_command, home_access, shell_quote_arg};
 pub(crate) use gateway::{
     Nonce, PublishedManifest, Response, base, check_scheme, client_builder, get_json, get_text,
-    http_client, http_client_with, is_retryable_http_error, read_limited, root_store, tls_config,
+    http_client, http_client_with, is_retryable_http_error, read_limited,
 };
 pub(crate) use home::{
     COMPANY_KEY, Enrolment, Home, LEGACY_LOG_HEAD, LOG_CHECKPOINT, LOG_KEY, ReadingCopy,

@@ -1,6 +1,6 @@
 //! HTTP to the gateway: the TLS client, timeouts, retries, and the shared response types.
 
-use anyhow::Context;
+use anyhow::{Context, Result, bail};
 use open_pact_core::Endorsement;
 use serde::Deserialize;
 use std::time::Duration;
