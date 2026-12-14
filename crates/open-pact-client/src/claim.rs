@@ -16,6 +16,8 @@ use crate::{
     CheckpointVerifyError, ClaimResult, DeviceKey, Enrolment, Home, LogSync, Nonce, OwnEntries,
     Pins, Response, base,
 };
+use crate::{client_command, run};
+use open_pact_core::Metadata;
 
 const LOCK: &str = "claim.lock";
 const WAIT: Duration = Duration::from_secs(60);
@@ -798,9 +800,171 @@ async fn admit(
     })
 }
 
+#[derive(Clone, Copy)]
+enum ClaimResult {
+    Accepted,
+    Denied,
+    ResponseUnverified,
+}
+
+pub(crate) fn current_os() -> Result<Os> {
+    match std::env::consts::OS {
+        "macos" => Ok(Os::Macos),
+        "windows" => Ok(Os::Windows),
+        "linux" => Ok(Os::Linux),
+        other => bail!("unsupported OS {other}"),
+    }
+}
+
+pub(crate) fn virtualized() -> Virtualized {
+    let probe = if cfg!(target_os = "macos") {
+        std::process::Command::new("sysctl")
+            .args(["-n", "kern.hv_vmm_present"])
+            .output()
+    } else {
+        std::process::Command::new("systemd-detect-virt")
+            .arg("--quiet")
+            .output()
+    };
+    match probe {
+        Ok(out) if cfg!(target_os = "macos") && out.stdout.trim_ascii() == b"1" => Virtualized::Yes,
+        Ok(out) if !cfg!(target_os = "macos") && out.status.success() => Virtualized::Yes,
+        _ => Virtualized::No,
+    }
+}
+
+fn collect_results(
+    manifest: &Manifest,
+    os: Os,
+    device_config: Option<&device_config::DeviceConfig>,
+    run: checks::Run<'_>,
+) -> BTreeMap<String, open_pact_core::ControlValue> {
+    disclosable(
+        manifest,
+        os,
+        checks::run(os, &manifest.body().controls, device_config, run),
+    )
+}
+
+fn disclosable(
+    manifest: &Manifest,
+    _os: Os,
+    mut all: BTreeMap<String, open_pact_core::ControlValue>,
+) -> BTreeMap<String, open_pact_core::ControlValue> {
+    manifest
+        .body()
+        .controls
+        .iter()
+        .filter_map(|c| {
+            let value = all.remove(&c.id)?;
+            if c.output.contains(&value) {
+                return Some((c.id.clone(), value));
+            }
+            if value == "n/a" {
+                let unknown = open_pact_core::ControlValue::from("unknown");
+                if c.output.contains(&unknown) {
+                    return Some((c.id.clone(), unknown));
+                }
+            }
+            None
+        })
+        .collect()
+}
+
+/// Probes and sends `virtualized` only if the signed manifest discloses it.
+fn disclosable_virtualized(
+    manifest: &Manifest,
+    probe: impl FnOnce() -> Virtualized,
+) -> Option<Virtualized> {
+    manifest.body().discloses(Metadata::Virtualized).then(probe)
+}
+
+/// The checkpoint goes into the claim only if the signed manifest discloses it.
+fn disclosable_checkpoint(manifest: &Manifest, cp: Option<Checkpoint>) -> Option<LogCheckpoint> {
+    cp.filter(|_| manifest.body().discloses(Metadata::LogCheckpoint))
+        .map(|cp| LogCheckpoint {
+            size: cp.size,
+            root: cp.root,
+        })
+}
+
+fn print_hints(
+    manifest: &Manifest,
+    results: &BTreeMap<String, open_pact_core::ControlValue>,
+    os: Os,
+) {
+    for line in hint_lines(manifest, results, os) {
+        println!("{line}");
+    }
+}
+
+/// One `  fix <id>: <hint>` line per failing control. The hint follows the rule version.
+fn hint_lines(
+    manifest: &Manifest,
+    results: &BTreeMap<String, open_pact_core::ControlValue>,
+    os: Os,
+) -> Vec<String> {
+    let mut lines = Vec::new();
+    for c in &manifest.body().controls {
+        let (Some(required), Some(value)) = (c.required.get(&os), results.get(&c.id)) else {
+            continue;
+        };
+        if required.contains(value) {
+            continue;
+        }
+        if let Some(hint) = checks::fix_hint_for_rule_requiring(
+            &c.check,
+            &c.id,
+            &value.to_string(),
+            os,
+            Some(required),
+        ) {
+            lines.push(format!("  fix {}: {hint}", c.id));
+        }
+    }
+    lines
+}
+
+pub(crate) fn print_claim_log_status(
+    home: &Home,
+    claim: Option<(String, ClaimResult, usize)>,
+    reason: Option<&str>,
+) {
+    println!("{}", claim_log_status_text(home, claim, reason));
+}
+
+fn claim_log_status_text(
+    home: &Home,
+    claim: Option<(String, ClaimResult, usize)>,
+    reason: Option<&str>,
+) -> String {
+    let path = home.file("claims.jsonl");
+    let command = client_command(&home.0);
+    let summary = match claim {
+        Some((time, result, controls)) => {
+            let outcome = match result {
+                ClaimResult::Accepted => "accepted",
+                ClaimResult::Denied => "denied",
+                ClaimResult::ResponseUnverified => "accepted response not verified",
+            };
+            format!("  Last claim: {time}, {outcome}, {controls} controls.")
+        }
+        None => format!(
+            "  No claim was sent because {}.",
+            reason.unwrap_or("the check stopped before it sent a claim")
+        ),
+    };
+    format!(
+        "\nLocal claim log: {}\n  It holds every claim this device sent and each response, byte for byte.\n  Show it with: {command} log show\n{summary}",
+        path.display()
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fake_gateway::DEMO_MANIFEST;
+    use open_pact_core::{LogHash, PublicKey, dev_key};
 
     #[tokio::test]
     async fn a_second_holder_cannot_take_the_lock() {
@@ -975,5 +1139,278 @@ mod tests {
         assert!(lock(&home).await.is_ok());
         assert!(try_lock(&home).unwrap().is_some());
         assert!(!home.0.exists());
+    }
+
+    #[test]
+    fn the_check_hint_of_a_macos_screen_lock_follows_the_rule_version() {
+        let demo = include_str!("../../../examples/manifest.toml");
+        let hint_of = |version: u8, value: open_pact_core::ControlValue| {
+            let manifest = Manifest::parse(
+                demo.replace(
+                    "builtin:screen_lock@1",
+                    &format!("builtin:screen_lock@{version}"),
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+            let results = BTreeMap::from([("screen_lock".to_owned(), value)]);
+            hint_lines(&manifest, &results, Os::Macos)
+                .into_iter()
+                .find(|line| line.starts_with("  fix screen_lock: "))
+                .expect("a screen_lock hint")
+        };
+        let v1 = hint_of(1, open_pact_core::ControlValue::Text("gt_15min".into()));
+        assert!(v1.contains("Require password after"), "{v1}");
+        assert!(
+            !v1.contains("Turn display off") && !v1.contains("add up"),
+            "{v1}"
+        );
+        let v2 = hint_of(2, open_pact_core::ControlValue::Integer(10));
+        assert!(
+            v2.contains("Turn display off") && v2.contains("Require password after"),
+            "{v2}"
+        );
+        assert!(v2.contains("add up"), "{v2}");
+    }
+
+    #[test]
+    fn local_claim_log_summary_explains_the_file_and_last_claim() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home(dir.path().to_path_buf());
+        let text = claim_log_status_text(
+            &home,
+            Some(("2026-11-05T12:00:00Z".into(), ClaimResult::Accepted, 21)),
+            None,
+        );
+        assert!(text.contains(&home.file("claims.jsonl").display().to_string()));
+        assert!(text.contains("every claim this device sent"));
+        assert!(text.contains("log show"));
+        assert!(text.contains("2026-11-05T12:00:00Z, accepted, 21 controls"));
+        let unverified = claim_log_status_text(
+            &home,
+            Some((
+                "2026-11-05T12:00:00Z".into(),
+                ClaimResult::ResponseUnverified,
+                21,
+            )),
+            None,
+        );
+        assert!(unverified.contains("Local claim log:"));
+        assert!(unverified.contains("Show it with:"));
+        assert!(unverified.contains("accepted response not verified"));
+        assert!(!unverified.contains("No claim was sent"));
+        let empty =
+            claim_log_status_text(&home, None, Some("the device is waiting for IT approval"));
+        assert!(empty.contains("No claim was sent because the device is waiting for IT approval."));
+    }
+
+    #[test]
+    fn sends_declared_results_even_without_an_os_requirement() {
+        let toml = include_str!("../../../examples/manifest.toml").replace(
+            r#"required = { macos = "on", windows = "on", linux = "on" }"#,
+            r#"required = { macos = "on" }"#,
+        );
+        let manifest = Manifest::parse(toml.as_bytes()).unwrap();
+        let all = BTreeMap::from(
+            [
+                ("disk_encryption", "full"),
+                ("firewall", "on"),
+                ("screen_lock", "le_5min"),
+                ("os_supported", "unknown"),
+                ("antimalware_active", "yes"),
+            ]
+            .map(|(k, v)| (k.to_string(), v.into())),
+        );
+        let ids = |os| -> Vec<String> {
+            disclosable(&manifest, os, all.clone())
+                .into_keys()
+                .collect()
+        };
+        assert_eq!(
+            ids(Os::Macos),
+            [
+                "antimalware_active",
+                "disk_encryption",
+                "firewall",
+                "os_supported",
+                "screen_lock"
+            ]
+        );
+        assert_eq!(
+            ids(Os::Linux),
+            [
+                "antimalware_active",
+                "disk_encryption",
+                "firewall",
+                "os_supported",
+                "screen_lock"
+            ]
+        );
+    }
+
+    #[test]
+    fn sends_numeric_results_only_within_declared_bounds() {
+        use open_pact_core::ControlValue;
+        let manifest = Manifest::parse(include_bytes!("../../../examples/manifest.toml")).unwrap();
+        for (value, expected) in [
+            (ControlValue::Integer(0), true),
+            (ControlValue::Integer(3650), true),
+            (ControlValue::Integer(-1), false),
+            (ControlValue::Integer(3651), false),
+            ("unknown".into(), true),
+            ("30".into(), false),
+        ] {
+            let all = BTreeMap::from([("os_patch_age_days".into(), value.clone())]);
+            let sent = disclosable(&manifest, Os::Linux, all);
+            assert_eq!(sent.get("os_patch_age_days"), expected.then_some(&value));
+        }
+    }
+
+    #[test]
+    fn substitutes_unknown_when_na_is_not_disclosed_but_unknown_is() {
+        let template = include_str!("../../../examples/manifest.toml");
+        let (body, log) = template.split_once("[log]").unwrap();
+        let mut fixture = body.split("[[control]]").next().unwrap().to_string();
+        for id in [
+            "antimalware_active_threats",
+            "antimalware_full_scan_age_days",
+        ] {
+            fixture.push_str(&format!("\n[[control]]\nid = \"{id}\"\nsource = \"company_policy\"\ncheck = \"builtin:{id}@1\"\noutput = {{ integer = {{ min = 0, max = 3650 }} }}\nrequired = {{ macos = {{ max = 0 }} }}\ngrace = \"1d\"\n"));
+        }
+        fixture.push_str("\n[[control]]\nid = \"web_protection\"\nsource = \"company_policy\"\ncheck = \"builtin:web_protection@1\"\noutput = [\"on\", \"off\", \"unknown\"]\nrequired = {}\ngrace = \"1d\"\n");
+        fixture.push_str(&format!("\n[log]{log}"));
+        let manifest = Manifest::parse(fixture.as_bytes()).unwrap();
+        let all = BTreeMap::from([
+            ("antimalware_active_threats".into(), "n/a".into()),
+            ("antimalware_full_scan_age_days".into(), "n/a".into()),
+            ("web_protection".into(), "n/a".into()),
+        ]);
+
+        let sent = disclosable(&manifest, Os::Macos, all);
+
+        assert_eq!(sent["antimalware_active_threats"], "unknown");
+        assert_eq!(sent["antimalware_full_scan_age_days"], "unknown");
+        assert_eq!(sent["web_protection"], "unknown");
+
+        let key = PublicKey::from(&dev_key::generate());
+        let time = open_pact_core::timestamp::parse_rfc3339("2026-10-20T12:00:00Z").unwrap();
+        let claim = Claim {
+            manifest: manifest.hash().clone(),
+            device: Pseudonym::of(&key),
+            device_key: key,
+            nonce: "n".into(),
+            time,
+            client: "open-pact-client 0.0.1".into(),
+            os: Os::Macos,
+            trust_level: open_pact_core::TrustLevel::L0,
+            virtualized: Some(Virtualized::No),
+            results: sent,
+            csr_sha256: None,
+            log_checkpoint: None,
+        };
+        let decision = open_pact_core::evaluate(
+            &manifest,
+            &claim,
+            time,
+            &open_pact_core::FirstFailures::new(),
+        )
+        .decision;
+        let open_pact_core::Decision::Allow { warnings } = decision else {
+            panic!("unknown detection results should receive unknown_grace");
+        };
+        let warnings = warnings.iter().map(ToString::to_string).collect::<Vec<_>>();
+        assert_eq!(warnings.len(), 2);
+        assert!(warnings.iter().any(|warning| {
+            warning.starts_with("antimalware_active_threats = unknown")
+                && warning.ends_with("access ends in 7d")
+        }));
+        assert!(warnings.iter().any(|warning| {
+            warning.starts_with("antimalware_full_scan_age_days = unknown")
+                && warning.ends_with("access ends in 7d")
+        }));
+    }
+
+    #[test]
+    fn keeps_na_when_declared_and_omits_na_when_unknown_is_not_declared() {
+        let template = include_str!("../../../examples/manifest.toml").replace("\r\n", "\n");
+        let manifest = Manifest::parse(template.as_bytes()).unwrap();
+        let all = BTreeMap::from([
+            ("antimalware_active_threats".into(), "n/a".into()),
+            ("antimalware_full_scan_age_days".into(), "n/a".into()),
+        ]);
+        let sent = disclosable(&manifest, Os::Macos, all);
+        assert_eq!(sent["antimalware_active_threats"], "n/a");
+        assert_eq!(sent["antimalware_full_scan_age_days"], "n/a");
+
+        let no_fallback = template
+            .split("[[control]]")
+            .map(|block| {
+                if block.starts_with("\nid = \"antimalware_active_threats\"")
+                    || block.starts_with("\nid = \"antimalware_full_scan_age_days\"")
+                {
+                    block
+                        .lines()
+                        .map(|line| {
+                            if line.starts_with("output = ") {
+                                "output = [\"0\", \"1\"]"
+                            } else if line.starts_with("required = ") {
+                                "required = {}"
+                            } else {
+                                line
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                        + "\n"
+                } else {
+                    block.to_string()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("[[control]]");
+        let manifest = Manifest::parse(no_fallback.as_bytes()).unwrap();
+        let all = BTreeMap::from([
+            ("antimalware_active_threats".into(), "n/a".into()),
+            ("antimalware_full_scan_age_days".into(), "n/a".into()),
+        ]);
+        assert!(disclosable(&manifest, Os::Macos, all).is_empty());
+    }
+
+    #[test]
+    fn sends_log_checkpoint_only_if_the_manifest_discloses_it() {
+        let toml = include_str!("../../../examples/manifest.toml");
+        let cp = Checkpoint {
+            origin: "pact.example.com/log".into(),
+            size: 3,
+            root: LogHash([1; 32]),
+        };
+        let listed = Manifest::parse(toml.as_bytes()).unwrap();
+        assert_eq!(
+            disclosable_checkpoint(&listed, Some(cp.clone())),
+            Some(LogCheckpoint {
+                size: 3,
+                root: LogHash([1; 32])
+            })
+        );
+        let unlisted = toml.replace(r#", "log_checkpoint"]"#, "]");
+        assert_ne!(unlisted, toml);
+        let unlisted = Manifest::parse(unlisted.as_bytes()).unwrap();
+        assert_eq!(disclosable_checkpoint(&unlisted, Some(cp)), None);
+    }
+
+    #[test]
+    fn probes_and_sends_virtualized_only_if_the_manifest_discloses_it() {
+        let listed = Manifest::parse(DEMO_MANIFEST.as_bytes()).unwrap();
+        assert_eq!(
+            disclosable_virtualized(&listed, || Virtualized::Yes),
+            Some(Virtualized::Yes)
+        );
+        let unlisted = DEMO_MANIFEST.replace(r#""virtualized", "#, "");
+        assert_ne!(unlisted, DEMO_MANIFEST);
+        let unlisted = Manifest::parse(unlisted.as_bytes()).unwrap();
+        assert_eq!(
+            disclosable_virtualized(&unlisted, || panic!("probed")),
+            None
+        );
     }
 }
