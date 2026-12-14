@@ -14,6 +14,9 @@ use crate::schedule::{self, text, xml};
 /// The exit code of `launchctl print` for a service that launchd does not hold.
 const NO_SUCH_SERVICE: i32 = 113;
 
+/// The counter of the temporary file names of `write_file`.
+static NEXT_TEMP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// The folder of the LaunchAgents of the user, the `launchctl` program and the launchd domain.
 /// A test points all three at a temporary folder and a stub, so it never reaches the real launchd.
 pub(crate) struct Launchd {
@@ -95,25 +98,27 @@ impl Launchd {
     /// there is never followed, and a failed write leaves the file that was there.
     fn write_file(&self, path: &Path, text: &str) -> Result<()> {
         use std::io::Write;
-        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         std::fs::create_dir_all(&self.agents)
             .with_context(|| format!("create {}", self.agents.display()))?;
         let mut temp = path.as_os_str().to_owned();
         temp.push(format!(
             ".{}-{}.tmp",
             std::process::id(),
-            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            NEXT_TEMP.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
         let temp = PathBuf::from(temp);
-        let written = std::fs::OpenOptions::new()
+        // A name that another file holds fails here, and that file is left as it is.
+        let mut file = std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(&temp)
-            .and_then(|mut file| file.write_all(text.as_bytes()))
+            .with_context(|| format!("write {}", path.display()))?;
+        let written = file
+            .write_all(text.as_bytes())
             .and_then(|()| std::fs::rename(&temp, path))
             .with_context(|| format!("write {}", path.display()));
         if written.is_err() {
-            // Best effort: the error above is the one to report.
+            // Best effort: the error above is the one to report. Only a file this call made is here.
             std::fs::remove_file(&temp).ok();
         }
         written
@@ -201,12 +206,12 @@ impl Launchd {
 
     /// What the agent of `home` is and how it is written, when it is there. The uninstall list
     /// names it, and its run removes only an agent written the same way. The second part is the
-    /// hash of the file text, or one of three words for a state with no readable file: `loaded`
+    /// hash of the file text, or one of two words for a state with no readable file: `loaded`
     /// (launchd holds the agent of this home, whose id carries the hash of the home, and its file
-    /// is gone: a bootout that failed after the file was removed), `unconfirmed` (no file, and
-    /// `launchctl` cannot say whether the agent is loaded) and `unreadable` (the path holds
-    /// something that is not a readable file). The last two make a step whose run reports its
-    /// error, so the owner sees what is left, and they never stop the whole list.
+    /// is gone: a bootout that failed after the file was removed) and `unreadable` (the path holds
+    /// something that is not a readable file). `unreadable` makes a step whose run reports its
+    /// error, so the owner sees what is left, and it never stops the whole list. With no file and
+    /// a `launchctl print` that fails, nothing of ours is known there: no state, no step.
     pub(crate) fn observe(&self, home: &Path) -> Result<Option<(String, String)>> {
         let label = label(home)?;
         let path = self.plist_path(&label);
@@ -217,15 +222,12 @@ impl Launchd {
             )),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 match self.loaded(&self.target(&label)) {
-                    Ok(false) => None,
                     Ok(true) => Some((
                         format!("menu bar item ({label}, loaded; its file is gone)"),
                         "loaded".into(),
                     )),
-                    Err(error) => Some((
-                        format!("menu bar item ({label}; {error:#})"),
-                        "unconfirmed".into(),
-                    )),
+                    // Not loaded, or launchd cannot say: the same as no agent at all.
+                    Ok(false) | Err(_) => None,
                 }
             }
             Err(error) => Some((
@@ -332,7 +334,7 @@ S='{state_text}'
 echo "$1" >> "$S/calls"
 case "$1" in
   print)
-    if test -f "$S/print-error"; then echo 'Operation not permitted' >&2; exit 1; fi
+    if test -f "$S/print-error"; then echo 'Operation not permitted' >&2; exit 125; fi
     test -f "$S/loaded" || exit 113 ;;
   bootstrap) touch "$S/loaded" ;;
   bootout)
@@ -559,9 +561,42 @@ esac
         );
         assert!(!fixture.calls().contains(&"bootout".to_owned()));
         assert!(fixture.ensure(TRAY).is_err());
-        let (location, state) = fixture.launchd.observe(&fixture.home).unwrap().unwrap();
-        assert_eq!(state, "unconfirmed", "{location}");
-        assert!(location.contains("Operation not permitted"), "{location}");
+        assert_eq!(fixture.launchd.observe(&fixture.home).unwrap(), None);
+    }
+
+    /// A home without the item, on a launchd that cannot answer for it: no file and no known
+    /// agent, so the uninstall plan has no tray step and nothing fails.
+    #[test]
+    fn a_home_without_the_item_has_no_tray_step_when_launchd_cannot_answer() {
+        let fixture = Fixture::new();
+        std::fs::write(fixture.dir.path().join("state/print-error"), "").unwrap();
+        assert_eq!(fixture.launchd.observe(&fixture.home).unwrap(), None);
+        assert!(fixture.launchd.verify(&fixture.home, None).is_ok());
+    }
+
+    /// A file that another process made at the next temporary name survives a failed write: only
+    /// a temporary file that this write created is removed.
+    #[test]
+    fn a_foreign_file_at_the_temporary_name_survives_a_failed_write() {
+        let fixture = Fixture::new();
+        fixture.ensure(TRAY).unwrap();
+        let next = NEXT_TEMP.load(std::sync::atomic::Ordering::Relaxed);
+        let pid = std::process::id();
+        let plist = fixture.plist_file().into_os_string();
+        let foreign: Vec<PathBuf> = (next..next + 64)
+            .map(|n| {
+                let mut name = plist.clone();
+                name.push(format!(".{pid}-{n}.tmp"));
+                PathBuf::from(name)
+            })
+            .collect();
+        for path in &foreign {
+            std::fs::write(path, "mine").unwrap();
+        }
+        assert!(fixture.ensure(MOVED).is_err());
+        for path in &foreign {
+            assert_eq!(std::fs::read_to_string(path).unwrap(), "mine");
+        }
     }
 
     #[test]
@@ -626,8 +661,15 @@ esac
     /// A write that fails after the bootout leaves the old file and no agent. The next call
     /// installs the agent again.
     #[test]
+    #[allow(unsafe_code, reason = "geteuid FFI: one call, no pointers")]
     fn a_failed_write_leaves_no_agent_and_the_next_ensure_installs_it() {
         use std::os::unix::fs::PermissionsExt;
+        // Root writes into a folder whatever its mode, so the forced write failure does not happen
+        // under root and the test skips.
+        // SAFETY: geteuid has no arguments and cannot fail.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
         let fixture = Fixture::new();
         fixture.ensure(TRAY).unwrap();
         let before = std::fs::read_to_string(fixture.plist_file()).unwrap();
@@ -703,8 +745,6 @@ esac
         );
         assert!(fixture.calls().is_empty());
         std::fs::write(fixture.home.join("enrolment.json"), "{}").unwrap();
-        // The shared wait limit is set by other tests: take the full one for this test.
-        crate::home_lock::set_wait_for_tests(crate::home_lock::WAIT);
         let lock = crate::home_lock::exclusive(&fixture.home).unwrap();
         let ensure = fixture
             .launchd
@@ -720,7 +760,6 @@ esac
         std::fs::remove_dir_all(&fixture.home).unwrap();
         drop(lock);
         let installed = ensure.await;
-        crate::home_lock::set_wait_for_tests(crate::home_lock::WAIT);
         assert!(!installed.unwrap());
         assert!(fixture.calls().is_empty());
         assert!(!fixture.plist_file().exists());
