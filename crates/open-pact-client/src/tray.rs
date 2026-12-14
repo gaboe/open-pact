@@ -33,7 +33,8 @@ impl Launchd {
 
     /// The launchd of this user. `None` off macOS: the other systems have no menu bar item yet.
     pub(crate) fn real() -> Result<Option<Self>> {
-        if crate::current_os()? != open_pact_core::Os::Macos {
+        // A test never reaches the real launchd: it builds a `Launchd::at` with a stub.
+        if cfg!(test) || crate::current_os()? != open_pact_core::Os::Macos {
             return Ok(None);
         }
         Ok(Some(Self::at(
@@ -89,15 +90,26 @@ impl Launchd {
         Ok(())
     }
 
-    /// Writes `text` to `path` through a temporary file and a rename, so a failed write leaves the
-    /// file that was there.
+    /// Writes `text` to `path` through a new temporary file in the same folder and a rename. The
+    /// temporary file is created exclusively under a name no other file has, so a link that was
+    /// there is never followed, and a failed write leaves the file that was there.
     fn write_file(&self, path: &Path, text: &str) -> Result<()> {
+        use std::io::Write;
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         std::fs::create_dir_all(&self.agents)
             .with_context(|| format!("create {}", self.agents.display()))?;
         let mut temp = path.as_os_str().to_owned();
-        temp.push(".tmp");
+        temp.push(format!(
+            ".{}-{}.tmp",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
         let temp = PathBuf::from(temp);
-        let written = std::fs::write(&temp, text)
+        let written = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)
+            .and_then(|mut file| file.write_all(text.as_bytes()))
             .and_then(|()| std::fs::rename(&temp, path))
             .with_context(|| format!("write {}", path.display()));
         if written.is_err() {
@@ -122,9 +134,11 @@ impl Launchd {
         self.ensure(&home.0, tray, client)
     }
 
-    /// Installs or refreshes the agent of `home`. It writes the file (before it boots out the old
-    /// agent) only when the text differs, and boots the agent only when the text changed or the
-    /// agent is not loaded. `true` when it changed something. A path inside App Translocation is refused: it is gone after the next
+    /// Installs or refreshes the agent of `home`. When the file has the wanted text and the agent
+    /// is loaded, nothing changes (`false`). Otherwise it boots out the old agent (an error
+    /// returns before anything is written), writes the new file, and boots the agent in. A
+    /// failure after the bootout leaves no agent, and the next call installs it again. `true` when
+    /// it changed something. A path inside App Translocation is refused: it is gone after the next
     /// reboot, and the agent would then stop with no message.
     pub(crate) fn ensure(&self, home: &Path, tray: &Path, client: &Path) -> Result<bool> {
         if tray
@@ -142,15 +156,16 @@ impl Launchd {
         let wanted = plist(&label, home, tray, client)?;
         let target = self.target(&label);
         let loaded = self.loaded(&target)?;
-        if std::fs::read_to_string(&path).ok().as_deref() == Some(wanted.as_str()) {
-            if loaded {
-                return Ok(false);
-            }
-        } else {
+        let current = std::fs::read_to_string(&path).ok();
+        let same = current.as_deref() == Some(wanted.as_str());
+        if same && loaded {
+            return Ok(false);
+        }
+        if loaded {
+            self.bootout(&target)?;
+        }
+        if !same {
             self.write_file(&path, &wanted)?;
-            if loaded {
-                self.bootout(&target)?;
-            }
         }
         let output = self.launchctl(&["bootstrap", &self.domain, text(&path)?])?;
         if !output.status.success() {
@@ -575,22 +590,88 @@ esac
         );
     }
 
+    const MOVED: &str = "/Applications/Other.app/Contents/Helpers/open-pact-tray";
+
+    /// A bootout that fails leaves the old file and the loaded agent as they were, so the next
+    /// call boots out and installs again instead of finding a new file next to an old agent.
     #[test]
-    fn a_failed_write_keeps_the_agent_that_works() {
+    fn a_stuck_bootout_writes_nothing_and_the_next_ensure_replaces_the_agent() {
         let fixture = Fixture::new();
         fixture.ensure(TRAY).unwrap();
         let before = std::fs::read_to_string(fixture.plist_file()).unwrap();
-        let mut temp = fixture.plist_file().into_os_string();
-        temp.push(".tmp");
-        std::fs::create_dir(&temp).unwrap();
-        let moved = "/Applications/Other.app/Contents/Helpers/open-pact-tray";
-        assert!(fixture.ensure(moved).is_err());
-        assert_eq!(fixture.calls(), ["print", "bootstrap", "print"]);
-        assert!(fixture.dir.path().join("state/loaded").exists());
+        let stuck = fixture.dir.path().join("state/stuck-bootout");
+        std::fs::write(&stuck, "").unwrap();
+        assert!(fixture.ensure(MOVED).is_err());
         assert_eq!(
             std::fs::read_to_string(fixture.plist_file()).unwrap(),
             before
         );
+        std::fs::remove_file(stuck).unwrap();
+        assert!(fixture.ensure(MOVED).unwrap());
+        assert!(
+            std::fs::read_to_string(fixture.plist_file())
+                .unwrap()
+                .contains(MOVED)
+        );
+        assert_eq!(
+            fixture.calls().last().map(String::as_str),
+            Some("bootstrap")
+        );
+        assert_eq!(
+            fixture.calls().iter().filter(|c| *c == "bootout").count(),
+            2
+        );
+    }
+
+    /// A write that fails after the bootout leaves the old file and no agent. The next call
+    /// installs the agent again.
+    #[test]
+    fn a_failed_write_leaves_no_agent_and_the_next_ensure_installs_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let fixture = Fixture::new();
+        fixture.ensure(TRAY).unwrap();
+        let before = std::fs::read_to_string(fixture.plist_file()).unwrap();
+        let agents = fixture.plist_file().parent().unwrap().to_path_buf();
+        std::fs::set_permissions(&agents, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let failed = fixture.ensure(MOVED);
+        std::fs::set_permissions(&agents, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(failed.is_err());
+        assert_eq!(fixture.calls(), ["print", "bootstrap", "print", "bootout"]);
+        assert!(!fixture.dir.path().join("state/loaded").exists());
+        assert_eq!(
+            std::fs::read_to_string(fixture.plist_file()).unwrap(),
+            before
+        );
+        assert!(fixture.ensure(MOVED).unwrap());
+        assert!(fixture.dir.path().join("state/loaded").exists());
+    }
+
+    /// The write never follows a link at the old fixed temporary name, and leaves no temporary
+    /// file behind.
+    #[test]
+    fn a_link_next_to_the_agent_file_is_never_written_through() {
+        let fixture = Fixture::new();
+        fixture.ensure(TRAY).unwrap();
+        let notes = fixture.dir.path().join("notes.txt");
+        std::fs::write(&notes, "mine").unwrap();
+        let mut old_temp = fixture.plist_file().into_os_string();
+        old_temp.push(".tmp");
+        std::os::unix::fs::symlink(&notes, &old_temp).unwrap();
+        assert!(fixture.ensure(MOVED).unwrap());
+        assert_eq!(std::fs::read_to_string(&notes).unwrap(), "mine");
+        assert!(
+            std::fs::read_to_string(fixture.plist_file())
+                .unwrap()
+                .contains(MOVED)
+        );
+        let leftovers = std::fs::read_dir(fixture.plist_file().parent().unwrap())
+            .unwrap()
+            .filter(|entry| {
+                let path = entry.as_ref().unwrap().path();
+                path.extension().is_some_and(|ext| ext == "tmp") && path != Path::new(&old_temp)
+            })
+            .count();
+        assert_eq!(leftovers, 0);
     }
 
     #[test]
@@ -622,20 +703,25 @@ esac
         );
         assert!(fixture.calls().is_empty());
         std::fs::write(fixture.home.join("enrolment.json"), "{}").unwrap();
+        // The shared wait limit is set by other tests: take the full one for this test.
+        crate::home_lock::set_wait_for_tests(crate::home_lock::WAIT);
         let lock = crate::home_lock::exclusive(&fixture.home).unwrap();
         let ensure = fixture
             .launchd
             .ensure_joined(&home, Path::new(TRAY), client);
         tokio::pin!(ensure);
+        // One poll while the lock is held: the ensure is pending on the lock, and nothing ran.
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
         assert!(
-            tokio::time::timeout(std::time::Duration::from_millis(300), &mut ensure)
-                .await
-                .is_err(),
+            std::future::Future::poll(ensure.as_mut(), &mut cx).is_pending(),
             "the ensure did not wait for the lock"
         );
+        assert!(fixture.calls().is_empty());
         std::fs::remove_dir_all(&fixture.home).unwrap();
         drop(lock);
-        assert!(!ensure.await.unwrap());
+        let installed = ensure.await;
+        crate::home_lock::set_wait_for_tests(crate::home_lock::WAIT);
+        assert!(!installed.unwrap());
         assert!(fixture.calls().is_empty());
         assert!(!fixture.plist_file().exists());
     }
