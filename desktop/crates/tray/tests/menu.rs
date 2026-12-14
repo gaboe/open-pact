@@ -128,6 +128,31 @@ fn a_home_with_no_setup_reads_as_not_set_up() {
     assert_eq!(titles(&dump)[0], "Not set up");
 }
 
+/// A home that joined and turned automatic checks off, with the signed manifest it joined under.
+/// The menu reads that state from the home it is given, with no `--state`.
+#[test]
+fn a_set_up_home_shows_the_state_it_has() {
+    let fixture = Fixture::new();
+    let home = fixture.dir.path().join("client-home");
+    let manifest = include_bytes!("../../../../examples/manifest.toml");
+    std::fs::write(home.join("manifest.toml"), manifest).unwrap();
+    let enrolment = serde_json::json!({
+        "gateway": "https://gateway.example.org",
+        "manifest": open_pact_core::ManifestHash::of(manifest).as_str(),
+        "device": format!("pseudonym:{}", "0".repeat(64)),
+        "salt": "fictional-review-fixture",
+    });
+    std::fs::write(home.join("enrolment.json"), enrolment.to_string()).unwrap();
+    std::fs::write(
+        home.join("device.json"),
+        r#"{"auto_send":false,"owner_chose_off":true}"#,
+    )
+    .unwrap();
+    let dump = fixture.dump(None);
+    assert_eq!(dump["state"], "turned_off");
+    assert_eq!(titles(&dump)[0], "Automatic checks are off");
+}
+
 #[test]
 fn a_copy_that_launchd_did_not_start_leaves_at_once() {
     let fixture = Fixture::new();

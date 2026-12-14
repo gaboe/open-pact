@@ -23,6 +23,7 @@ block2 = "0.6"
 dispatch2 = "0.3"
 
 [dev-dependencies]
+open-pact-core.workspace = true
 tempfile = "3"
 
 [build-dependencies]

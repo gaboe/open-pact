@@ -155,6 +155,7 @@ impl Launchd {
                 tray.display()
             );
         }
+        let home = &absolute_home(home)?;
         let label = label(home)?;
         let path = self.plist_path(&label);
         schedule::refuse_real_launch_agent(&path);
@@ -259,11 +260,18 @@ impl Launchd {
     }
 }
 
-/// The id of the agent of `home`, from the path as given: the path that the agent starts the item
+/// The home as an absolute path, without following links, so the plist and the id never depend on
+/// the folder that the caller runs in.
+fn absolute_home(home: &Path) -> Result<PathBuf> {
+    std::path::absolute(home).with_context(|| format!("absolute path of {}", home.display()))
+}
+
+/// The id of the agent of `home`, from its absolute path: the path that the agent starts the item
 /// with, and that the item hashes again for its own check. A link in it is not followed, so a
 /// folder that moves behind a link does not change the id of an agent that is registered.
 pub(crate) fn label(home: &Path) -> Result<String> {
-    Ok(format!("org.open-pact.tray.{}", schedule::home_hash(home)?))
+    let home = absolute_home(home)?;
+    Ok(format!("org.open-pact.tray.{}", schedule::home_hash(&home)?))
 }
 
 fn plist(label: &str, home: &Path, tray: &Path, client: &Path) -> Result<String> {
@@ -541,6 +549,31 @@ esac
         assert!(fixture.launchd.remove(&fixture.home).unwrap());
         assert!(!fixture.plist_file().exists());
         assert_eq!(fixture.launchd.observe(&fixture.home).unwrap(), None);
+    }
+
+    #[test]
+    fn a_relative_home_is_written_as_an_absolute_path() {
+        let fixture = Fixture::new();
+        let relative = Path::new("relative-client-home");
+        let absolute = std::path::absolute(relative).unwrap();
+        fixture
+            .launchd
+            .ensure(
+                relative,
+                Path::new(TRAY),
+                Path::new("/Applications/Example.app/Contents/MacOS/open-pact-client"),
+            )
+            .unwrap();
+        let plist = fixture.launchd.plist_path(&label(&absolute).unwrap());
+        let text = std::fs::read_to_string(plist).unwrap();
+        assert!(
+            text.contains(&format!("<string>{}</string>", absolute.display())),
+            "{text}"
+        );
+        assert!(
+            !text.contains("<string>relative-client-home</string>"),
+            "{text}"
+        );
     }
 
     #[test]
