@@ -804,9 +804,7 @@ pub fn real_menu_bar_agent(installed: &Path, tray: &Path, choice: MenuBar) -> Re
         MenuBar::Shown => tokio::runtime::Handle::current()
             .block_on(session.ensure_tray(tray))
             .map(drop),
-        MenuBar::Hidden => tokio::runtime::Handle::current()
-            .block_on(session.remove_tray())
-            .map(drop),
+        MenuBar::Hidden => session.remove_tray().map(drop),
     }
     .map_err(|error| format!("{error:#}"))
 }

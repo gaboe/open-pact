@@ -14,7 +14,6 @@ runner = { workspace = true, features = ["client"] }
 time = "0.3"
 serde_json.workspace = true
 anyhow.workspace = true
-tokio.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"

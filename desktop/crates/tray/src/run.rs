@@ -6,6 +6,23 @@ use std::path::{Path, PathBuf};
 use open_pact_client::background::State;
 use runner::lang::MenuBar;
 
+/// `<client> --home <home> check`, as the tray starts it for Check now. It leads a process group of
+/// its own: launchd ends every process of the group of the item at a bootout, and a check that a
+/// hide or a removal meets must not go with it.
+pub fn check_command(client: &Path, home: &Path) -> std::process::Command {
+    let mut command = std::process::Command::new(client);
+    command
+        .arg("--home")
+        .arg(home)
+        .arg("check")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut command, 0);
+    command
+}
+
 /// The command line.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Args {
@@ -146,6 +163,49 @@ pub fn app_bundle(exe: &Path) -> Option<&Path> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    #[test]
+    fn the_check_runs_in_a_process_group_of_its_own() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let client = dir.path().join("client");
+        // The stub writes its own process group and the arguments it got.
+        std::fs::write(
+            &client,
+            "#!/bin/sh\nps -o pgid= -p $$ > \"$2/pgid\"\necho \"$@\" > \"$2/args\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&client, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let status = super::check_command(&client, dir.path()).status().unwrap();
+        assert!(status.success());
+        let child: u32 = std::fs::read_to_string(dir.path().join("pgid"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let ours = own_pgid();
+        assert_ne!(child, ours, "the check leads a group of its own");
+        let args = std::fs::read_to_string(dir.path().join("args")).unwrap();
+        assert_eq!(
+            args.trim(),
+            format!("--home {} check", dir.path().display())
+        );
+    }
+
+    /// The group of this process, read the way the stub reads its own.
+    #[cfg(unix)]
+    fn own_pgid() -> u32 {
+        let out = std::process::Command::new("ps")
+            .args(["-o", "pgid=", "-p", &std::process::id().to_string()])
+            .output()
+            .unwrap();
+        String::from_utf8(out.stdout)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap()
+    }
+
     use super::*;
 
     fn args(list: &[&str]) -> Result<Args, String> {

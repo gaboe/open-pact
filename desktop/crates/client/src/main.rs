@@ -1422,6 +1422,17 @@ impl AppView {
     /// away. The engine runs both off the window thread. A save that fails changes nothing, and the
     /// switch keeps what the file says. An item that cannot be turned on or off keeps the saved
     /// choice and shows the reason under the switch.
+    /// Reads the choice from the settings file, which the item writes from its own process. It
+    /// leaves the choice alone while a switch of this window is in flight: that switch ends with its
+    /// own read. `true` when the choice changed.
+    fn read_menu_bar(&mut self) -> bool {
+        if self.menu_bar_busy {
+            return false;
+        }
+        let file = lang::start_menu_bar(self.menu_bar_settings.as_deref());
+        std::mem::replace(&mut self.menu_bar, file) != file
+    }
+
     fn set_menu_bar(&mut self, choice: lang::MenuBar, cx: &mut Context<Self>) {
         let Some(tray) = self.tray.clone() else {
             return;
@@ -2906,7 +2917,7 @@ impl AppView {
         }
         self.version_wanted = true;
         // The item can hide itself from its own menu, in another process: the file says what shows.
-        self.menu_bar = lang::start_menu_bar(self.menu_bar_settings.as_deref());
+        self.read_menu_bar();
         self.key_file = key_file_of(&self.installed, names_key_file());
         if self.key_file.is_none() {
             self.key_reason = None;
@@ -4647,6 +4658,14 @@ fn main() {
                 app.package = package;
                 app.tray = engine::own_tray();
                 app.menu_bar = lang::start_menu_bar(app.menu_bar_settings.as_deref());
+                // The item hides itself in another process: the window shows the file again
+                // whenever it comes to the front, not only at the next status refresh.
+                cx.observe_window_activation(window, |app, window, cx| {
+                    if window.is_window_active() && app.read_menu_bar() {
+                        cx.notify();
+                    }
+                })
+                .detach();
                 app.status_clock = Some(AppView::status_clock(cx));
                 let exe = std::env::current_exe().unwrap_or_default();
                 app.windows = cfg!(windows);
@@ -8514,6 +8533,30 @@ mod tests {
                 std::fs::write(&settings, r#"{"menu_bar":"hidden"}"#).unwrap();
                 app.show_status(missing_client_report());
                 assert_eq!(app.menu_bar, runner::lang::MenuBar::Hidden);
+            });
+            std::fs::remove_dir_all(&folder).ok();
+        }
+
+        /// The window shows the file again when it comes to the front, and leaves a switch in
+        /// flight alone.
+        #[gpui::test]
+        fn the_window_reads_the_menu_bar_choice_when_it_is_activated(cx: &mut TestAppContext) {
+            let (view, cx, _runner) = window(cx);
+            let folder = std::env::temp_dir()
+                .join(format!("open-pact-menu-bar-read-{}", std::process::id()));
+            std::fs::create_dir_all(&folder).unwrap();
+            let settings = folder.join("settings.json");
+            view.update(cx, |app, _| {
+                app.menu_bar_settings = Some(settings.clone());
+                app.menu_bar = runner::lang::MenuBar::Shown;
+                std::fs::write(&settings, r#"{"menu_bar":"hidden"}"#).unwrap();
+                app.menu_bar_busy = true;
+                assert!(!app.read_menu_bar(), "a switch in flight keeps its choice");
+                assert_eq!(app.menu_bar, runner::lang::MenuBar::Shown);
+                app.menu_bar_busy = false;
+                assert!(app.read_menu_bar());
+                assert_eq!(app.menu_bar, runner::lang::MenuBar::Hidden);
+                assert!(!app.read_menu_bar(), "no change, no redraw");
             });
             std::fs::remove_dir_all(&folder).ok();
         }

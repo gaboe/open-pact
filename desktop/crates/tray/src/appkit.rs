@@ -4,7 +4,7 @@
 
 use std::cell::RefCell;
 use std::path::PathBuf;
-use std::process::{Command, ExitCode, Stdio};
+use std::process::ExitCode;
 
 use block2::RcBlock;
 use dispatch2::DispatchQueue;
@@ -326,7 +326,7 @@ impl Tray {
             Some(Leave::HomeGone) => {
                 // The agent file goes first and the bootout ends this process, so nothing starts it
                 // again. An error leaves the agent for the next start to remove.
-                let _ = self.session().and_then(|session| remove_tray(&session));
+                let _ = self.session().and_then(|session| session.remove_tray());
                 std::process::exit(0);
             }
             Some(Leave::ProgramChanged) => std::process::exit(0),
@@ -362,7 +362,9 @@ impl Tray {
         Session::open(Some(iv.home.clone()), iv.client.clone())
     }
 
-    /// Runs `<client> --home <home> check` on a thread. Its exit code is not read: the state that
+    /// Runs `<client> --home <home> check` on a thread, in a process group of its own, so the bootout of
+    /// this item (a hide, or the removal of the home) does not end it: the check is short and ends by
+    /// itself. Its exit code is not read: the state that
     /// the next refresh reads says what happened, and an exit code cannot tell a failed run from a
     /// blocked device. The tray makes no network call of its own; this is the owner's click.
     fn start_check(&self) {
@@ -377,14 +379,7 @@ impl Tray {
         self.refresh();
         let (client, home) = (iv.client.clone(), iv.home.clone());
         std::thread::spawn(move || {
-            let _ = Command::new(client)
-                .arg("--home")
-                .arg(home)
-                .arg("check")
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
+            let _ = run::check_command(&client, &home).status();
             DispatchQueue::main().exec_async(|| {
                 TRAY.with_borrow(|tray| {
                     if let Some(tray) = tray {
@@ -420,7 +415,7 @@ impl Tray {
             Some(failure.text(words))
         } else {
             self.session()
-                .and_then(|session| remove_tray(&session))
+                .and_then(|session| session.remove_tray())
                 .err()
                 .map(|error| error.to_string())
         };
@@ -433,15 +428,6 @@ impl Tray {
             None => std::process::exit(0),
         }
     }
-}
-
-/// `Session::remove_tray` on a runtime of its own: the item has none. The removal waits for a
-/// running check, so the hide never ends it.
-fn remove_tray(session: &Session) -> anyhow::Result<bool> {
-    tokio::runtime::Builder::new_current_thread()
-        .enable_time()
-        .build()?
-        .block_on(session.remove_tray())
 }
 
 /// The application object, as an accessory: no Dock icon and no menu bar of its own.
@@ -489,7 +475,7 @@ pub fn main(args: Args) -> ExitCode {
             );
             ExitCode::from(2)
         }
-        Start::Hidden => match remove_tray(&session) {
+        Start::Hidden => match session.remove_tray() {
             Ok(_) => ExitCode::SUCCESS,
             Err(error) => {
                 eprintln!("open-pact-tray: {error:#}");
