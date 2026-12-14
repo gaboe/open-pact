@@ -135,6 +135,11 @@ struct Device {
     access_until: Option<i64>,
     /// The approval state of the enrolment: approved, pending or revoked.
     state: String,
+    /// `last_reasons` of `devices list --json`: the warnings of an accepted claim or the reasons of a
+    /// denied one.
+    last_reasons: Vec<String>,
+    /// `standing` of `devices list --json`.
+    standing: String,
 }
 
 /// A `manifest_accepted` entry of the transparency log: the manifest the device moved to and the
@@ -186,6 +191,8 @@ struct Rec {
     result: Option<String>,
     /// The end of the certificate this claim got, on the virtual clock.
     access_until: Option<i64>,
+    /// `standing` of `claims show`.
+    standing: String,
     controls: Vec<RecControl>,
 }
 
@@ -211,6 +218,8 @@ struct Reply {
     /// answer has no status field.
     status: String,
     reasons: Vec<String>,
+    /// The `warnings` of the answer.
+    warnings: Vec<String>,
     /// The end of the certificate in the answer, on the virtual clock.
     cert_end: Option<i64>,
     /// The real client printed ACCEPTED on a line of its own.
@@ -966,8 +975,19 @@ impl Sys {
                     .collect()
             })
             .unwrap_or_default();
+        let strings = |v: &Value| -> Vec<String> {
+            v.as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|s| s.as_str().map(str::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
         Ok(Device {
             state: item["state"].as_str().unwrap_or_default().to_owned(),
+            last_reasons: strings(&item["last_reasons"]),
+            standing: item["standing"].as_str().unwrap_or_default().to_owned(),
             deadlines,
             access_until: item["access_until"]
                 .as_str()
@@ -1104,6 +1124,7 @@ impl Sys {
                 .to_owned(),
             result: shown["result"].as_str().map(str::to_owned),
             access_until: time(&shown["access_until"]),
+            standing: shown["standing"].as_str().unwrap_or_default().to_owned(),
             controls,
         })
     }
@@ -1241,14 +1262,17 @@ impl Sys {
             return Ok(());
         };
         reply.status = answer["status"].as_str().unwrap_or_default().to_owned();
-        reply.reasons = answer["reasons"]
-            .as_array()
-            .map(|a| {
-                a.iter()
-                    .filter_map(|r| r.as_str().map(str::to_owned))
-                    .collect()
-            })
-            .unwrap_or_default();
+        let strings = |v: &Value| -> Vec<String> {
+            v.as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|r| r.as_str().map(str::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        reply.reasons = strings(&answer["reasons"]);
+        reply.warnings = strings(&answer["warnings"]);
         if let Some(pem) = answer["certificate_pem"].as_str() {
             reply.cert_end = Some(self.virtual_of(cert_not_after(pem)?));
         }
@@ -1837,17 +1861,73 @@ fn judge_device_row(r: &Reply, record: &Rec, consent_pending: bool) -> Result<()
             ),
         ));
     }
-    match r.device.last_claim_at {
-        // Both times are cut to whole seconds from the same moment.
-        Some(at) if at == record.at => Ok(()),
-        other => Err(failure(
+    // Both times are cut to whole seconds from the same moment.
+    if r.device.last_claim_at != Some(record.at) {
+        return Err(failure(
             NAME,
             format!(
-                "the device row holds a decision at {other:?}, the record {} was decided at {}",
-                record.id, record.at
+                "the device row holds a decision at {:?}, the record {} was decided at {}",
+                r.device.last_claim_at, record.id, record.at
             ),
-        )),
+        ));
     }
+    let denied = want == Some("denied");
+    // `access_until` of the row is the end of the certificate the claim got (the answer's, which
+    // the record holds); an accepted claim without one stores its own decision time; null after a
+    // denial.
+    let end = if denied {
+        None
+    } else {
+        Some(record.access_until.unwrap_or(record.at))
+    };
+    if r.device.access_until != end {
+        return Err(failure(
+            "I6-device-row-access-until-is-the-certificate-end",
+            format!(
+                "the device row holds access_until {:?}, the decision {:?} of record {} gave a certificate ending at {:?} (expected {end:?})",
+                r.device.access_until, record.result, record.id, record.access_until
+            ),
+        ));
+    }
+    // `last_reasons` holds the reasons of a denied claim and the warnings of an accepted one, as the
+    // answer said them.
+    let said = if denied { &r.reasons } else { &r.warnings };
+    if &r.device.last_reasons != said {
+        return Err(failure(
+            "I6-device-row-reasons-are-the-answer",
+            format!(
+                "the device row holds last_reasons {:?}, the answer to record {} said {said:?}",
+                r.device.last_reasons, record.id
+            ),
+        ));
+    }
+    // A denied decision leaves no grace to count: the list stores no end for any control.
+    if denied && let Some((control, end)) = r.device.deadlines.iter().find(|(_, e)| e.is_some()) {
+        return Err(failure(
+            "I2-denied-claim-lists-no-grace-end",
+            format!(
+                "{control} lists its grace end {end:?} after the denial of record {}",
+                record.id
+            ),
+        ));
+    }
+    // `standing` is derived from the last decision (no schedule, so never inactive), on the device
+    // row and on the record alike.
+    let standing = match want {
+        Some("denied") => "non_compliant",
+        Some("accepted_with_warnings") => "in_grace",
+        _ => "compliant",
+    };
+    if r.device.standing != standing || record.standing != standing {
+        return Err(failure(
+            "I6-standing-follows-the-last-decision",
+            format!(
+                "standing is {:?} on the device row and {:?} on record {}, the decision {:?} gives {standing}",
+                r.device.standing, record.standing, record.id, r.device.last_result
+            ),
+        ));
+    }
+    Ok(())
 }
 
 /// I6: the client prints ACCEPTED only for an acceptance that the gateway recorded for the claim
@@ -1901,6 +1981,16 @@ fn judge_record_controls(
             // A claim under the manifest that the owner has not accepted names a manifest that
             // the gateway does not enforce: it cannot evaluate the rows against it.
             if consent_pending {
+                // docs/gateway.md: with no manifest to evaluate against, the status is unknown.
+                if control.status != "unknown" {
+                    return Err(failure(
+                        "I2-record-status-of-control",
+                        format!(
+                            "the record {} holds {} as {:?} with no manifest to evaluate, not unknown",
+                            record.id, control.id, control.status
+                        ),
+                    ));
+                }
                 continue;
             }
             return Err(failure(
@@ -1926,12 +2016,12 @@ fn judge_record_controls(
             ));
         }
         if want == "pass" {
-            if control.first_failed_at.is_some() {
+            if control.first_failed_at.is_some() || control.deadline.is_some() {
                 return Err(failure(
                     "I3-passing-value-clears",
                     format!(
-                        "the record {} still holds a start for {}",
-                        record.id, control.id
+                        "the record {} still holds a start {:?} or a deadline {:?} for {}",
+                        record.id, control.first_failed_at, control.deadline, control.id
                     ),
                 ));
             }
@@ -1974,6 +2064,41 @@ fn judge_record_controls(
         }
     }
     Ok(())
+}
+
+/// The text of the gateway's `Remaining`: minutes under an hour, hours under two days, then days and
+/// hours, rounded down.
+fn remaining(secs: i64) -> String {
+    let (hours, days) = (secs / 3600, secs / 86_400);
+    match (days, hours % 24) {
+        _ if hours < 1 => format!("{}m", secs / 60),
+        _ if hours < 48 => format!("{hours}h"),
+        (d, 0) => format!("{d}d"),
+        (d, h) => format!("{d}d {h}h"),
+    }
+}
+
+/// I2: inside the consent grace, an accepted claim answers with a warning that names the control, the
+/// time left and `open-pact-client accept` (docs/gateway.md). `left` is the model's time left; the
+/// gateway reads it from the stored start, so it may differ by the cut to whole seconds.
+fn judge_consent_warning(r: &Reply, left: i64) -> Result<(), Failure> {
+    let accept = "run `open-pact-client accept`";
+    let fits = |w: &str| {
+        w.starts_with(CONSENT)
+            && w.contains(accept)
+            && (-SLACK..=SLACK)
+                .any(|k| w.ends_with(&format!(", access ends in {}", remaining(left + k))))
+    };
+    if r.warnings.iter().any(|w| fits(w)) {
+        return Ok(());
+    }
+    Err(failure(
+        "I2-consent-grace-warns-with-the-control-and-time-left",
+        format!(
+            "an accepted claim inside the consent grace of {CONSENT} ({left} s left) answered the warnings {:?}",
+            r.warnings
+        ),
+    ))
 }
 
 /// I6, and the whole evaluation of one claim: I1 to I5. Every claim is judged on the gateway's own
@@ -2101,6 +2226,13 @@ fn judge_claim(o: &mut Oracle, r: &Reply) -> Result<(), Failure> {
         });
     }
     judge_record_controls(o, record, &r.results, consent_pending)?;
+    if consent_pending
+        && allowed
+        && let Some(fail) = o.failing.get(CONSENT)
+        && fail.cause == Cause::Consent
+    {
+        judge_consent_warning(r, fail.since + EXTRA_GRACE - t)?;
+    }
     // The stored end of a grace is the one of the model, not only the one that `claims show`
     // computes from the manifest.
     // A denied claim leaves no grace to count: the gateway stores no end for any control. Every
@@ -2150,6 +2282,24 @@ fn judge_claim(o: &mut Oracle, r: &Reply) -> Result<(), Failure> {
                 return Err(failure(
                     "I1-certificate-ends-after-decision",
                     format!("the certificate ends at {end}, the gateway decided at {t}"),
+                ));
+            }
+            // When claim_max_age alone is the limit, the end is the decision time plus it, in whole
+            // seconds from one clock reading: no tolerance.
+            Some(end)
+                if end != t + CLAIM_MAX_AGE
+                    && o.failing
+                        .keys()
+                        .filter_map(|c| o.deadline(c))
+                        .all(|d| d > t + CLAIM_MAX_AGE + SLACK) =>
+            {
+                return Err(failure(
+                    "I1-certificate-ends-exactly-at-claim-max-age",
+                    format!(
+                        "certificate ends at {end}, claim_max_age alone limits it to {} (t={t}, failing {:?})",
+                        t + CLAIM_MAX_AGE,
+                        o.failing
+                    ),
                 ));
             }
             Some(end) if end > end_by + SLACK => {
@@ -2295,17 +2445,20 @@ fn judge_accept(o: &mut Oracle, r: &Reply) -> Result<(), Failure> {
         if before.state != r.device.state
             || before.last_result != r.device.last_result
             || before.last_claim_at != r.device.last_claim_at
+            || before.last_reasons != r.device.last_reasons
         {
             return Err(failure(
                 "I4-accept-keeps-state-and-last-decision",
                 format!(
-                    "accept number {number}: state {:?}, result {:?}, decided {:?} became {:?}, {:?}, {:?}",
+                    "accept number {number}: state {:?}, result {:?}, decided {:?}, reasons {:?} became {:?}, {:?}, {:?}, {:?}",
                     before.state,
                     before.last_result,
                     before.last_claim_at,
+                    before.last_reasons,
                     r.device.state,
                     r.device.last_result,
-                    r.device.last_claim_at
+                    r.device.last_claim_at,
+                    r.device.last_reasons
                 ),
             ));
         }
@@ -2476,6 +2629,7 @@ mod tests {
                 manifest_hash: OLD.into(),
                 result: Some("accepted".into()),
                 access_until: Some(100 + CLAIM_MAX_AGE),
+                standing: "compliant".into(),
                 controls: vec![
                     control("firewall", "on", None),
                     control("os_supported", "yes", None),
@@ -2486,6 +2640,8 @@ mod tests {
             device: Device {
                 last_result: Some("accepted".into()),
                 last_claim_at: Some(100),
+                access_until: Some(100 + CLAIM_MAX_AGE),
+                standing: "compliant".into(),
                 ..Device::default()
             },
             ..Reply::default()
@@ -2546,6 +2702,7 @@ mod tests {
         let mut r = clean();
         r.cert_end = Some(99);
         r.records[0].access_until = Some(99);
+        r.device.access_until = Some(99);
         assert_eq!(
             name(judge_claim(&mut Oracle::default(), &r)).as_deref(),
             Some("I1-certificate-ends-after-decision")
@@ -2729,6 +2886,9 @@ mod tests {
         r.cert_end = Some(end);
         r.records[0].access_until = Some(end);
         r.device.last_result = Some("accepted_with_warnings".into());
+        r.device.access_until = Some(end);
+        r.device.standing = "in_grace".into();
+        r.records[0].standing = "in_grace".into();
         r.device.failing = vec![("firewall".into(), 100)];
         r.device.deadlines = BTreeMap::from([("firewall".into(), Some(100 + FIREWALL_GRACE))]);
         (Oracle::default(), r)
@@ -2780,10 +2940,187 @@ mod tests {
         // The one exception: a clean claim that waits for the owner's acceptance.
         let mut r = clean();
         r.device.last_result = Some("accepted_with_warnings".into());
+        r.device.standing = "in_grace".into();
+        r.records[0].standing = "in_grace".into();
         assert_eq!(name(judge_device_row(&r, &r.records[0], true)), None);
         assert_eq!(
             name(judge_device_row(&r, &r.records[0], false)).as_deref(),
             Some("I6-device-row-is-the-last-decision")
+        );
+    }
+
+    #[test]
+    fn the_device_row_keeps_the_end_the_reasons_and_the_standing_of_the_decision() {
+        let (mut o, mut r) = firewall_off();
+        r.warnings = vec!["firewall = off, on required, access ends in 6h".into()];
+        r.device.last_reasons.clone_from(&r.warnings);
+        assert_eq!(name(judge_claim(&mut o, &r)), None);
+        // An empty end after an accepted claim.
+        let (mut o, mut r) = firewall_off();
+        r.device.access_until = None;
+        assert_eq!(
+            name(judge_claim(&mut o, &r)).as_deref(),
+            Some("I6-device-row-access-until-is-the-certificate-end")
+        );
+        // Lost warning text on the row.
+        let (mut o, mut r) = firewall_off();
+        r.warnings = vec!["firewall = off, on required, access ends in 6h".into()];
+        assert_eq!(
+            name(judge_claim(&mut o, &r)).as_deref(),
+            Some("I6-device-row-reasons-are-the-answer")
+        );
+        // A standing the last decision does not give.
+        let (mut o, mut r) = firewall_off();
+        r.device.standing = "compliant".into();
+        assert_eq!(
+            name(judge_claim(&mut o, &r)).as_deref(),
+            Some("I6-standing-follows-the-last-decision")
+        );
+        // A denial: no end, the reasons of the answer, no grace end listed.
+        let denied = |r: &mut Reply| {
+            r.http = Some(403);
+            r.status = "denied".into();
+            r.reasons = vec!["firewall = off, on required, grace 1d ended".into()];
+            r.cert_end = None;
+            r.records[0].result = Some("denied".into());
+            r.records[0].access_until = None;
+            r.records[0].standing = "non_compliant".into();
+            r.device.last_result = Some("denied".into());
+            r.device.access_until = None;
+            r.device.standing = "non_compliant".into();
+            r.device.last_reasons.clone_from(&r.reasons);
+            r.device.deadlines.insert("firewall".into(), None);
+        };
+        let (mut o, mut r) = firewall_off();
+        denied(&mut r);
+        assert_eq!(name(judge_device_row(&r, &r.records[0], false)), None);
+        r.device.deadlines.insert("firewall".into(), Some(100));
+        assert_eq!(
+            name(judge_device_row(&r, &r.records[0], false)).as_deref(),
+            Some("I2-denied-claim-lists-no-grace-end")
+        );
+        denied(&mut r);
+        r.device.access_until = Some(100);
+        assert_eq!(
+            name(judge_claim(&mut o, &r)).as_deref(),
+            Some("I6-device-row-access-until-is-the-certificate-end")
+        );
+    }
+
+    #[test]
+    fn an_accepted_claim_without_a_certificate_stores_its_decision_time() {
+        let mut r = clean();
+        r.cert_end = None;
+        r.records[0].access_until = None;
+        r.device.access_until = Some(100);
+        assert_eq!(name(judge_device_row(&r, &r.records[0], false)), None);
+        r.device.access_until = None;
+        assert_eq!(
+            name(judge_device_row(&r, &r.records[0], false)).as_deref(),
+            Some("I6-device-row-access-until-is-the-certificate-end")
+        );
+    }
+
+    #[test]
+    fn the_accept_leaves_the_reasons_of_the_last_decision() {
+        let mut r = accept_reply(NEW, NEW);
+        r.device_before.as_mut().unwrap().last_reasons = vec!["a warning".into()];
+        assert_eq!(
+            name(judge_accept(&mut oracle_after_change(), &r)).as_deref(),
+            Some("I4-accept-keeps-state-and-last-decision")
+        );
+    }
+
+    /// A clean claim under the signed manifest while the new one waits for the owner.
+    fn waiting(left_text: &str) -> (Oracle, Reply) {
+        let mut r = clean();
+        r.status = "accepted_with_warnings".into();
+        r.records[0].standing = "in_grace".into();
+        let warning = format!(
+            "{CONSENT} is required by a new manifest that waits for your acceptance; run `open-pact-client accept`, access ends in {left_text}"
+        );
+        r.warnings = vec![warning];
+        r.device.last_reasons.clone_from(&r.warnings);
+        r.device.last_result = Some("accepted_with_warnings".into());
+        r.device.standing = "in_grace".into();
+        r.device.failing = vec![(CONSENT.into(), 100)];
+        r.device.deadlines = BTreeMap::from([(CONSENT.into(), Some(100 + EXTRA_GRACE))]);
+        (oracle_after_change(), r)
+    }
+
+    #[test]
+    fn a_claim_inside_the_consent_grace_warns_with_the_control_and_the_time_left() {
+        let (mut o, r) = waiting("24h");
+        assert_eq!(name(judge_claim(&mut o, &r)), None);
+        // One second less than a day reads as 23h, which the cut to whole seconds can cause.
+        let (mut o, r) = waiting("23h");
+        assert_eq!(name(judge_claim(&mut o, &r)), None);
+        // The warning is gone, or it names no time or no command.
+        for text in [
+            None,
+            Some("an unrelated warning"),
+            Some(
+                "uptime_days is required by a new manifest that waits for your acceptance; run `open-pact-client accept`",
+            ),
+        ] {
+            let (mut o, mut r) = waiting("24h");
+            r.warnings = text.map(str::to_owned).into_iter().collect();
+            r.device.last_reasons.clone_from(&r.warnings);
+            assert_eq!(
+                name(judge_claim(&mut o, &r)).as_deref(),
+                Some("I2-consent-grace-warns-with-the-control-and-time-left")
+            );
+        }
+        let (mut o, r) = waiting("5h");
+        assert_eq!(
+            name(judge_claim(&mut o, &r)).as_deref(),
+            Some("I2-consent-grace-warns-with-the-control-and-time-left")
+        );
+    }
+
+    #[test]
+    fn a_certificate_one_second_past_claim_max_age_is_found() {
+        for end in [100 + CLAIM_MAX_AGE + 1, 100 + CLAIM_MAX_AGE - 1] {
+            let mut r = clean();
+            r.cert_end = Some(end);
+            r.records[0].access_until = Some(end);
+            r.device.access_until = Some(end);
+            assert_eq!(
+                name(judge_claim(&mut Oracle::default(), &r)).as_deref(),
+                Some("I1-certificate-ends-exactly-at-claim-max-age")
+            );
+        }
+    }
+
+    #[test]
+    fn a_passing_row_with_a_deadline_or_a_row_without_a_manifest_that_says_pass_is_found() {
+        let mut r = clean();
+        r.records[0].controls[0].deadline = Some(100 + DAY);
+        assert_eq!(
+            name(judge_claim(&mut Oracle::default(), &r)).as_deref(),
+            Some("I3-passing-value-clears")
+        );
+        let mut o = oracle_after_change();
+        let mut r = clean();
+        for c in &mut r.records[0].controls {
+            c.evaluated = false;
+            c.status = "unknown".into();
+        }
+        r.warnings = vec![format!(
+            "{CONSENT} is required by a new manifest that waits for your acceptance; run `open-pact-client accept`, access ends in 24h"
+        )];
+        r.status = "accepted_with_warnings".into();
+        r.records[0].standing = "in_grace".into();
+        r.device.last_reasons.clone_from(&r.warnings);
+        r.device.last_result = Some("accepted_with_warnings".into());
+        r.device.standing = "in_grace".into();
+        r.device.failing = vec![(CONSENT.into(), 100)];
+        r.device.deadlines = BTreeMap::from([(CONSENT.into(), Some(100 + EXTRA_GRACE))]);
+        assert_eq!(name(judge_claim(&mut o.clone(), &r)), None);
+        r.records[0].controls[0].status = "pass".into();
+        assert_eq!(
+            name(judge_claim(&mut o, &r)).as_deref(),
+            Some("I2-record-status-of-control")
         );
     }
 
@@ -2793,9 +3130,10 @@ mod tests {
         let early = 100 + 3_600;
         r.cert_end = Some(early);
         r.records[0].access_until = Some(early);
+        r.device.access_until = Some(early);
         assert_eq!(
             name(judge_claim(&mut Oracle::default(), &r)).as_deref(),
-            Some("I1-certificate-ends-at-earliest-limit")
+            Some("I1-certificate-ends-exactly-at-claim-max-age")
         );
     }
 
