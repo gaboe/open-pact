@@ -891,10 +891,10 @@ async fn refresh(
             .await?
             .map(|_| ())
             .map_err(|error| match error {
-                crate::CheckpointVerifyError::Network(error) => LogFailure::Unavailable(format!(
-                    "No consistency proof from the gateway: {error:#}"
-                )),
-                crate::CheckpointVerifyError::Alarm(text) => LogFailure::Alarm(text),
+                crate::log_sync::CheckpointVerifyError::Network(error) => LogFailure::Unavailable(
+                    format!("No consistency proof from the gateway: {error:#}"),
+                ),
+                crate::log_sync::CheckpointVerifyError::Alarm(text) => LogFailure::Alarm(text),
             }),
         };
     }

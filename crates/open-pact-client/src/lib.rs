@@ -119,8 +119,6 @@ pub use rules::{
 #[cfg(test)]
 use serde_json::json;
 
-#[cfg(test)]
-use accept::accept;
 pub use accept::{AcceptPreview, MANIFEST_CHANGED};
 use accept::{accept_expecting, accept_preview_json};
 use approval::APPROVAL_POLL_INTERVAL;
