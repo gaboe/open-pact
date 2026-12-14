@@ -7,6 +7,7 @@ use crate::device_config::DeviceConfig;
 use crate::fake_gateway::{
     Company, DEMO_MANIFEST, FakeGateway, Witness, checkpoint_of, not_found, snapshot,
 };
+#[cfg(target_os = "macos")]
 use crate::foreground_value;
 use crate::home::Enrolment;
 use crate::json_out;
