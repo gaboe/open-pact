@@ -17,6 +17,7 @@ scripts
 !.github/workflows/image.yml
 !.github/workflows/linux-checks.yml
 !.github/workflows/rerun-no-runner.yml
+!.github/workflows/tear.yml
 !.github/workflows/windows-checks.yml
 !.github/workflows/windows-packaging.yml
 !scripts/packaging/install-wix.ps1
