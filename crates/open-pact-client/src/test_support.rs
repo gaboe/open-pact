@@ -10,11 +10,10 @@ use crate::fake_gateway::{
     snapshot,
 };
 use crate::host::Host;
+use crate::join::setup::setup_device;
 use crate::json_out::JoinStep;
 use crate::session::Session;
-use crate::{
-    Enrolment, Home, JoinAction, LOG_CHECKPOINT, Pins, PlanInputs, check, commitment, setup_device,
-};
+use crate::{Enrolment, Home, JoinAction, LOG_CHECKPOINT, Pins, PlanInputs, check, commitment};
 use crate::{checks, claim, device_config, json_out, schedule};
 use anyhow::Result;
 use open_pact_core::{

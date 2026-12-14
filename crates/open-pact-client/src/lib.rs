@@ -95,7 +95,7 @@ mod vpn_names;
 
 use std::future::Future;
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::ExitCode;
 use std::time::Duration;
 
@@ -179,9 +179,8 @@ pub(crate) use join::plan::{
 #[cfg(test)]
 pub(crate) use join::setup::{FAIL_JOB_STEP, PRETEND_JOB_ON};
 pub(crate) use join::setup::{
-    JOIN_ANSWERS, WizardResume, after_approval, apply_setup, forget_join_approval,
-    interactive_answers, is_acceptance, is_denial, last_claim_denied, setup_device, stop_for_join,
-    turn_job_on, wizard_resume,
+    JOIN_ANSWERS, WizardResume, after_approval, interactive_answers, is_acceptance, is_denial,
+    last_claim_denied, stop_for_join, turn_job_on, wizard_resume,
 };
 pub(crate) use join::wizard::{
     WIZARD_APPROVAL_WAIT, run_wizard, set_wizard_step, stopped_message, wizard_enabled, wizard_step,
@@ -1554,16 +1553,18 @@ mod tests {
     use crate::approval::approval_exit;
     use crate::approval::approved_next_hint;
     use crate::device_config::DeviceConfig;
+    use crate::join::setup::setup_device;
     use crate::test_support::{
         accept_home, action_names, answering_host, approval_fixture, claim_fixture_replying,
         cosigned_empty_checkpoint, counting_host, demo_manifest, enrolled_home, enrolled_home_with,
-        executable, grown_checkpoint, join_fixture, json_capture, my_entries_response, plan_inputs,
+        grown_checkpoint, join_fixture, json_capture, my_entries_response, plan_inputs,
         preview_gateway, put_gateway_in_enrolment, save_approval, session_of, step_log, valid_pair,
         with_password_rule, witnessed_join_fixture, witnessed_manifest,
     };
     use open_pact_core::Checkpoint;
     use open_pact_core::LogHash;
     use open_pact_core::Note;
+    use std::path::PathBuf;
 
     #[cfg(unix)]
     #[test]
@@ -1635,8 +1636,6 @@ mod tests {
             String::from_utf8_lossy(&output.stderr)
         );
     }
-
-    use std::fs;
 
     use fake_gateway::{
         Company, DEMO_MANIFEST, FakeGateway, Reply, Witness, not_found, serve_log, snapshot,

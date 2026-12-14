@@ -1,5 +1,6 @@
 //! Typed errors that apps and the JSON output match on.
 
+use crate::device_config;
 use crate::{SetupChoices, SetupContext};
 
 /// The job that step 5 was to stop is not registered the way the approved list says: another

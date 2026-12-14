@@ -1,6 +1,13 @@
 use super::*;
+use crate::background;
+use crate::claim;
+use crate::device_config;
 use crate::device_config::DeviceConfig;
 use crate::fake_gateway::{Company, FakeGateway, Witness, not_found};
+use crate::host;
+use crate::json_out;
+use crate::locallog;
+use crate::schedule;
 use crate::test_support::{
     ClaimFixture, accept_home, always_schedule, claim_fixture, claim_fixture_replying,
     claim_fixture_slow, cosigned_empty_checkpoint, counting_host, demo_manifest,
@@ -9,8 +16,9 @@ use crate::test_support::{
 };
 use crate::{
     APPROVAL_NEEDED_CODE, ApprovedSetup, SETUP_FAILED_CODE, Toggle, accept, join_approval,
-    join_json_answers, run, user_profile,
+    join_json_answers, user_profile,
 };
+use anyhow::Result;
 use open_pact_core::{ManifestHash, dev_key};
 use serde_json::{Value, json};
 use std::fs;

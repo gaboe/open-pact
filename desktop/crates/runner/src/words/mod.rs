@@ -3134,7 +3134,7 @@ mod tests {
     /// from a sample that a test or a fixture holds.
     #[test]
     fn the_enable_automatic_checks_sentence_is_written_by_the_library_itself() {
-        let library = include_str!("../../../../../crates/open-pact-client/src/lib.rs");
+        let library = include_str!("../../../../../crates/open-pact-client/src/join/plan.rs");
         assert!(
             library.contains(
                 "After IT approves it, turn on automatic sending. {}. The job is the {location}."

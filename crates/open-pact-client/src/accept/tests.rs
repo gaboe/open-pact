@@ -2,6 +2,7 @@ use super::*;
 use crate::device_config;
 use crate::device_config::DeviceConfig;
 use crate::fake_gateway::{Company, FakeGateway, Witness, not_found, snapshot};
+use crate::join::setup::{apply_setup, forget_join_approval};
 use crate::json_out;
 use crate::schedule;
 use crate::test_support::{
@@ -9,10 +10,7 @@ use crate::test_support::{
     demo_manifest, enrolled_home_with, grown_checkpoint, json_capture, save_approval, session_of,
     step_5_with, valid_pair, with_password_rule, without_schedule, witnessed_manifest,
 };
-use crate::{
-    FAIL_JOB_STEP, PRETEND_JOB_ON, SetupChoices, apply_setup, forget_join_approval,
-    save_join_approval,
-};
+use crate::{FAIL_JOB_STEP, PRETEND_JOB_ON, SetupChoices, save_join_approval};
 use anyhow::Result;
 use open_pact_core::{PublicKey, verify_claim};
 
