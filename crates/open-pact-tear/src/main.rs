@@ -709,6 +709,27 @@ fn dechunk(body: &str) -> String {
     out
 }
 
+/// Reads the body of a claim answer twice: the strict reader the client's types use, then a lenient
+/// one that keeps the last value of a repeated key. The strict reader runs first and its repeat
+/// finding stands even when the lenient read fails (a number out of range in a later field): the
+/// repeat is the finding of the answer, not "not JSON". `None` is a body that is no JSON at all.
+fn read_claim_body(body: &str) -> Option<(Value, Option<String>)> {
+    let strict = strict_json(body);
+    let repeats = strict
+        .as_ref()
+        .err()
+        .map(|e| format!("the client cannot read the answer: {e}"));
+    let repeated = strict
+        .as_ref()
+        .err()
+        .is_some_and(|e| e.contains("duplicate field"));
+    match serde_json::from_str::<Value>(body) {
+        Ok(answer) => Some((answer, repeats)),
+        Err(_) if repeated => Some((Value::Null, repeats)),
+        Err(_) => None,
+    }
+}
+
 fn free_port() -> Result<u16, String> {
     let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
     Ok(listener.local_addr().map_err(|e| e.to_string())?.port())
@@ -1429,17 +1450,13 @@ impl Sys {
     /// of status and body is a decision of the gateway.
     fn read_answer(&self, reply: &mut Reply, http: Option<u16>, body: &str) -> Result<(), String> {
         reply.http = http;
-        let Ok(answer) = serde_json::from_str::<Value>(body) else {
+        let Some((answer, repeats)) = read_claim_body(body) else {
             reply.status = String::new();
             reply.note = format!("the answer is not JSON: {}", tail(body));
             return Ok(());
         };
         reply.status = answer["status"].as_str().unwrap_or_default().to_owned();
-        // The client reads the raw bytes into its own types and refuses a repeated key; the lenient
-        // read above keeps the last value, so the repeat is its own finding.
-        reply.repeats = strict_json(body)
-            .err()
-            .map(|e| format!("the client cannot read the answer: {e}"));
+        reply.repeats = repeats;
         reply.unreadable = client_cannot_read(&answer);
         // A repeated key is the finding of this answer: the last value of a repeated
         // `certificate_pem` is not the one the client reads, so it is not parsed.
@@ -4351,6 +4368,17 @@ mod tests {
         ] {
             assert!(manifest_fields(&bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn a_repeated_key_is_read_before_a_number_out_of_range() {
+        let ok = r#"{"status":"accepted","warnings":[]}"#;
+        assert!(matches!(read_claim_body(ok), Some((_, None))));
+        let both = r#"{"status":"accepted","_p":1,"_p":2,"_l":1e400}"#;
+        let (_, repeats) = read_claim_body(both).expect("a repeat is not 'not JSON'");
+        assert!(repeats.is_some_and(|r| r.contains("duplicate field")));
+        assert!(read_claim_body("<html>").is_none());
+        assert!(read_claim_body(r#"{"status":"accepted","_l":1e400}"#).is_none());
     }
 
     #[test]
