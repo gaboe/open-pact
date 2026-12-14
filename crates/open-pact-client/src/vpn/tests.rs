@@ -1,12 +1,17 @@
 use super::*;
+use crate::Home;
+use crate::LOG_CHECKPOINT;
+use crate::checks;
 use crate::fake_gateway::{Company, Witness, checkpoint_of};
+use crate::schedule;
 use crate::test_support::{
     AGREED, EARLIER_PAIR, VpnPair, ca_pem, check_with_response_checkpoint, claim_fixture_replying,
-    claim_posts, earlier_pair, executable, grown_checkpoint, issue_to, issue_with, job_log_text,
-    open_probe, schedule_state, test_ca, test_ca_with, tick_once, unchanged, valid_pair, vpn_table,
+    claim_posts, earlier_pair, grown_checkpoint, issue_to, issue_with, job_log_text, open_probe,
+    schedule_state, test_ca, test_ca_with, tick_once, unchanged, valid_pair, vpn_table,
 };
-use crate::{Command, Invocation, LOG_CHECKPOINT, run};
+use crate::vpn_names;
 use open_pact_core::{Checkpoint, Entry, LogHash, Note};
+use serde_json::json;
 use std::process::ExitCode;
 
 /// A valid pair whose certificate gets the extra leaf settings of `edit`.

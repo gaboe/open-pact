@@ -1,3 +1,4 @@
+use crate::checks;
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::process::ExitCode;
@@ -11,12 +12,12 @@ use open_pact_core::{
 use rcgen::KeyPair;
 use serde_json::{Value, json};
 
+use crate::client_command;
 use crate::device_config::{self, DeviceConfig};
 use crate::{
-    CheckpointVerifyError, ClaimResult, DeviceKey, Enrolment, Home, LogSync, Nonce, OwnEntries,
-    Pins, Response, base,
+    CheckpointVerifyError, DeviceKey, Enrolment, Home, LogSync, Nonce, OwnEntries, Pins, Response,
+    base,
 };
-use crate::{client_command, run};
 use open_pact_core::Metadata;
 
 const LOCK: &str = "claim.lock";
@@ -801,7 +802,7 @@ async fn admit(
 }
 
 #[derive(Clone, Copy)]
-enum ClaimResult {
+pub(crate) enum ClaimResult {
     Accepted,
     Denied,
     ResponseUnverified,
@@ -833,7 +834,7 @@ pub(crate) fn virtualized() -> Virtualized {
     }
 }
 
-fn collect_results(
+pub(crate) fn collect_results(
     manifest: &Manifest,
     os: Os,
     device_config: Option<&device_config::DeviceConfig>,
@@ -872,7 +873,7 @@ fn disclosable(
 }
 
 /// Probes and sends `virtualized` only if the signed manifest discloses it.
-fn disclosable_virtualized(
+pub(crate) fn disclosable_virtualized(
     manifest: &Manifest,
     probe: impl FnOnce() -> Virtualized,
 ) -> Option<Virtualized> {
@@ -880,7 +881,10 @@ fn disclosable_virtualized(
 }
 
 /// The checkpoint goes into the claim only if the signed manifest discloses it.
-fn disclosable_checkpoint(manifest: &Manifest, cp: Option<Checkpoint>) -> Option<LogCheckpoint> {
+pub(crate) fn disclosable_checkpoint(
+    manifest: &Manifest,
+    cp: Option<Checkpoint>,
+) -> Option<LogCheckpoint> {
     cp.filter(|_| manifest.body().discloses(Metadata::LogCheckpoint))
         .map(|cp| LogCheckpoint {
             size: cp.size,
@@ -888,7 +892,7 @@ fn disclosable_checkpoint(manifest: &Manifest, cp: Option<Checkpoint>) -> Option
         })
 }
 
-fn print_hints(
+pub(crate) fn print_hints(
     manifest: &Manifest,
     results: &BTreeMap<String, open_pact_core::ControlValue>,
     os: Os,

@@ -127,7 +127,10 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 
 pub use checks::fix_hint_for_rule_requiring;
-pub(crate) use claim::{current_os, print_claim_log_status, virtualized};
+pub(crate) use claim::{
+    collect_results, current_os, disclosable_checkpoint, disclosable_virtualized,
+    print_claim_log_status, print_hints, virtualized,
+};
 pub use command::{
     Command, Invocation, LogCommand, ManifestCommand, Toggle, prints_json, recovers_vpn_first,
 };
@@ -163,7 +166,7 @@ pub use uninstall::{
 pub use update::Notice;
 #[cfg(test)]
 pub(crate) use vpn::INTERRUPT_AFTER;
-pub(crate) use vpn::{VPN_DIR, VPN_FILES, VPN_REMOVAL_MARKER, check_vpn_pair, vpn_csr};
+pub(crate) use vpn::{check_vpn_pair, vpn_csr};
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 struct OwnEntries {

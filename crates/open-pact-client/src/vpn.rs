@@ -1,7 +1,12 @@
 //! The VPN certificate pair in the home: install, switch, removal, recovery, and the certificate request.
 
+use crate::Home;
+use crate::home_fs;
 use crate::remove_file_if_exists;
+use crate::vpn_names;
 use anyhow::Context;
+use anyhow::Result;
+use anyhow::bail;
 use rcgen::{CertificateParams, DistinguishedName, KeyPair};
 use std::io::Write;
 use std::path::{Path, PathBuf};

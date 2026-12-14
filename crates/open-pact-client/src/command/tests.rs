@@ -1,7 +1,8 @@
 use super::*;
 use crate::session::{JoinChoices, Session};
 use crate::test_support::{executable, listing};
-use crate::{VPN_FILES, VPN_REMOVAL_MARKER, home_lock, run};
+use crate::vpn::{VPN_FILES, VPN_REMOVAL_MARKER};
+use crate::{home_lock, run};
 use std::process::ExitCode;
 use std::time::Duration;
 
