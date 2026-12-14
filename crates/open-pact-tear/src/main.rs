@@ -2588,13 +2588,15 @@ fn judge_claim(o: &mut Oracle, r: &Reply) -> Result<(), Failure> {
             None => Ok(()),
         };
     }
-    judge_client_output(r, consent_pending)?;
+    // A repeated key comes first: the client skips or refuses the answer, so the fields that the
+    // client output checks read (the warnings) are not loaded.
     if let Some(why) = &r.repeats {
         return Err(failure(
             "claim-answer-is-readable-by-the-client",
             why.clone(),
         ));
     }
+    judge_client_output(r, consent_pending)?;
     if !is_decision(r) {
         return Err(failure(
             "claim-answer-is-not-a-decision",
@@ -4378,6 +4380,17 @@ mod tests {
         let mut r = clean();
         r.repeats = Some("duplicate field `status`".into());
         r.status = String::new();
+        assert_eq!(
+            name(judge_claim(&mut Oracle::default(), &r)).as_deref(),
+            Some("claim-answer-is-readable-by-the-client")
+        );
+        // The client skips an unknown repeated key and prints ACCEPTED, and the answer holds
+        // warnings that were not loaded: the repeat is still the finding, not an I6 one.
+        let mut r = clean();
+        r.repeats = Some("duplicate field `_tear_probe`".into());
+        r.client_shows_accepted = Some(true);
+        r.client_shows_denied = Some(false);
+        r.device.last_reasons = vec!["w".into()];
         assert_eq!(
             name(judge_claim(&mut Oracle::default(), &r)).as_deref(),
             Some("claim-answer-is-readable-by-the-client")
