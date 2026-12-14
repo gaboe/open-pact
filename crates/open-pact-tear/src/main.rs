@@ -8,18 +8,18 @@
 //! gateway, so the host knows which requests the gateway received and when. The invariants are in
 //! README.md.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::Engine;
-use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use open_pact_core::{
     Claim, ControlValue, CsrHash, Manifest, Os, Pseudonym, PublicKey, SigningKey, TrustLevel,
     dev_key, sign_claim,
@@ -82,8 +82,10 @@ const OS_GRACE: i64 = 14 * DAY;
 const UNKNOWN_GRACE: i64 = 7 * DAY;
 const EXTRA_GRACE: i64 = DAY;
 const CLAIM_MAX_AGE: i64 = 6 * 3600;
-/// What one trial may differ from the real clock by, in seconds: process starts and HTTP calls.
-const SLACK: i64 = 30;
+/// What the model and the gateway may differ by, in seconds. Every time the model uses is a time the
+/// gateway wrote itself (its record of the claim, whole seconds), so only the cut to whole seconds
+/// shows up.
+const SLACK: i64 = 2;
 
 fn grace_of(control: &str) -> i64 {
     match control {
@@ -117,7 +119,7 @@ enum Act {
     Accept,
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct Device {
     manifest_hash: String,
     last_result: Option<String>,
@@ -127,40 +129,88 @@ struct Device {
     failing: Vec<(String, i64)>,
 }
 
+/// One claim as the proxy saw it on its way to the gateway.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct ClaimSent {
+    nonce: String,
+    /// The manifest hash the claim names.
+    manifest: String,
+    /// What the claim carried: control and value.
+    results: BTreeMap<String, String>,
+}
+
+/// One control of a claim record (`claims show`).
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct RecControl {
+    id: String,
+    value: Option<String>,
+    /// The gateway knew the manifest of the claim and evaluated this control against it.
+    evaluated: bool,
+    /// pass, fail, unknown or not_required.
+    status: String,
+    /// The start and the deadline the gateway holds, on the virtual clock.
+    first_failed_at: Option<i64>,
+    deadline: Option<i64>,
+}
+
+/// The gateway's own stored record of one claim (`claims show <id> --json`).
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct Rec {
+    id: i64,
+    /// When the gateway decided the claim, on the virtual clock.
+    at: i64,
+    manifest_hash: String,
+    /// accepted, warnings or denied.
+    result: Option<String>,
+    /// The end of the certificate this claim got, on the virtual clock.
+    access_until: Option<i64>,
+    controls: Vec<RecControl>,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct Reply {
-    /// The virtual time at which the gateway received the claim (the proxy saw it), in seconds
-    /// since the trial began.
+    /// The virtual time at which the gateway decided the claim (its record), else the time of the
+    /// action.
     t: i64,
     /// What the claim carried: control and value.
     results: BTreeMap<String, String>,
     /// The claim time was ahead of the gateway clock by more than the gateway allows.
     future: bool,
+    /// The proxy forwarded a claim to the gateway during this action.
     sent: bool,
-    /// The HTTP status of the claim answer.
+    /// Every claim the proxy forwarded during this action, read from the request itself.
+    forwarded: Vec<ClaimSent>,
+    /// Every record the gateway stored for them (the claims that are newer than the newest one
+    /// before the action).
+    records: Vec<Rec>,
+    /// The HTTP status of the gateway answer, as the proxy saw it.
     http: Option<u16>,
     /// accepted, accepted_with_warnings, denied, or another word of the gateway. Empty when the
     /// answer has no status field.
     status: String,
     reasons: Vec<String>,
-    /// The end of the certificate, on the virtual clock.
+    /// The end of the certificate in the answer, on the virtual clock.
     cert_end: Option<i64>,
-    /// The real client printed ACCEPTED.
+    /// The real client printed ACCEPTED on a line of its own.
     client_shows_accepted: Option<bool>,
     /// The certificate file of the client changed during this action.
     cert_changed: Option<bool>,
     exit: Option<i32>,
-    /// How many POST /v1/device/accept the gateway received during an accept.
+    /// How many POST /v1/device/accept the proxy forwarded during an accept.
     accept_posts: Option<u64>,
-    /// The lines of the accept output that show the gateway answer.
+    /// The HTTP status of the accept answer.
+    accept_status: Option<u16>,
+    /// The body of the accept answer, as the proxy saw it.
     answer: String,
+    /// The hash of the manifest the gateway enforces, after a manifest change.
+    manifest: String,
     device: Device,
-    /// The device before the action, for a claim that must change nothing.
+    /// The device before the action: for a claim that must change nothing, and for an accept.
     device_before: Option<Device>,
     note: String,
 }
 
-/// Drops the trial database. It is created before the database, so no later failure leaves one.
+/// Drops the trial database that this trial created.
 struct DbGuard {
     pg: postgres::Client,
     name: String,
@@ -173,59 +223,132 @@ impl Drop for DbGuard {
     }
 }
 
-/// What the proxy saw of the requests that went to the gateway.
+/// One request that the proxy forwarded to the gateway, and the answer that the gateway gave.
+#[derive(Clone, Debug)]
+struct Exchange {
+    method: String,
+    path: String,
+    request: Vec<u8>,
+    status: Option<u16>,
+    response: Option<Vec<u8>>,
+}
+
+fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// What the proxy saw. A request is written down before its last byte goes to the gateway, and an
+/// answer before its last byte goes to the client, so the log is complete when the client has ended.
 #[derive(Default)]
 struct Seen {
-    /// POST /v1/claim requests.
-    claims: AtomicU64,
-    /// The real time (unix seconds) of the last POST /v1/claim.
-    last_claim: AtomicI64,
-    /// POST /v1/device/accept requests.
-    accepts: AtomicU64,
+    log: Mutex<Vec<Exchange>>,
 }
 
-/// A TCP forwarder between every client and the gateway that counts the claim and accept requests.
-struct Proxy {
-    seen: Arc<Seen>,
-    stop: Arc<AtomicBool>,
-    thread: Option<JoinHandle<()>>,
+impl Seen {
+    fn mark(&self) -> usize {
+        locked(&self.log).len()
+    }
+
+    fn since(&self, mark: usize) -> Vec<Exchange> {
+        locked(&self.log).iter().skip(mark).cloned().collect()
+    }
+
+    fn push_request(&self, start: &str, body: Vec<u8>) -> usize {
+        let mut words = start.split_whitespace();
+        let method = words.next().unwrap_or_default().to_owned();
+        let path = words.next().unwrap_or_default().to_owned();
+        let mut log = locked(&self.log);
+        log.push(Exchange {
+            method,
+            path,
+            request: body,
+            status: None,
+            response: None,
+        });
+        log.len() - 1
+    }
+
+    fn set_response(&self, index: usize, start: &str, body: Vec<u8>) {
+        let status = start
+            .split_whitespace()
+            .nth(1)
+            .and_then(|word| word.parse().ok());
+        if let Some(exchange) = locked(&self.log).get_mut(index) {
+            exchange.status = status;
+            exchange.response = Some(body);
+        }
+    }
 }
 
-const CLAIM_LINE: &[u8] = b"POST /v1/claim HTTP/";
-const ACCEPT_LINE: &[u8] = b"POST /v1/device/accept HTTP/";
-
-fn find_all(hay: &[u8], pat: &[u8]) -> Vec<usize> {
-    if hay.len() < pat.len() {
-        return Vec::new();
-    }
-    (0..=hay.len() - pat.len())
-        .filter(|&i| &hay[i..i + pat.len()] == pat)
-        .collect()
+fn find(hay: &[u8], pat: &[u8]) -> Option<usize> {
+    hay.windows(pat.len()).position(|window| window == pat)
 }
 
-/// Counts the request lines that end in this chunk. The tail of the last chunk is kept, so a line
-/// split between two reads is found once.
-fn sniff(seen: &Seen, carry: &mut Vec<u8>, chunk: &[u8]) {
-    let old = carry.len();
-    carry.extend_from_slice(chunk);
-    let ending_here = |pat: &[u8]| {
-        find_all(carry, pat)
-            .into_iter()
-            .filter(|start| start + pat.len() > old)
-            .count() as u64
-    };
-    let claims = ending_here(CLAIM_LINE);
-    if claims > 0 {
-        seen.last_claim.store(unix_now(), Ordering::SeqCst);
-        seen.claims.fetch_add(claims, Ordering::SeqCst);
+/// The body of a chunked message and the number of bytes it took, when it is complete.
+fn dechunk_bytes(raw: &[u8]) -> Option<(Vec<u8>, usize)> {
+    let mut out = Vec::new();
+    let mut at = 0;
+    loop {
+        let line_end = at + find(&raw[at..], b"\r\n")?;
+        let size_text = std::str::from_utf8(&raw[at..line_end]).ok()?;
+        let size = usize::from_str_radix(size_text.split(';').next()?.trim(), 16).ok()?;
+        let data = line_end + 2;
+        if size == 0 {
+            return (raw.len() >= data + 2).then_some((out, data + 2));
+        }
+        if raw.len() < data + size + 2 {
+            return None;
+        }
+        out.extend_from_slice(&raw[data..data + size]);
+        at = data + size + 2;
     }
-    let accepts = ending_here(ACCEPT_LINE);
-    if accepts > 0 {
-        seen.accepts.fetch_add(accepts, Ordering::SeqCst);
+}
+
+/// One HTTP message: its first line and its body.
+struct Frame {
+    start: String,
+    body: Vec<u8>,
+}
+
+/// Cuts a stream of HTTP/1.1 messages (requests or answers) into frames.
+#[derive(Default)]
+struct Framer {
+    buf: Vec<u8>,
+}
+
+impl Framer {
+    fn feed(&mut self, chunk: &[u8]) -> Vec<Frame> {
+        self.buf.extend_from_slice(chunk);
+        let mut frames = Vec::new();
+        while let Some(frame) = self.take() {
+            frames.push(frame);
+        }
+        frames
     }
-    let keep = ACCEPT_LINE.len();
-    if carry.len() > keep {
-        carry.drain(..carry.len() - keep);
+
+    fn take(&mut self) -> Option<Frame> {
+        let head_end = find(&self.buf, b"\r\n\r\n")?;
+        let head = String::from_utf8_lossy(&self.buf[..head_end]).into_owned();
+        let lower = head.to_ascii_lowercase();
+        let body_start = head_end + 4;
+        let (body, used) = if lower.contains("transfer-encoding: chunked") {
+            dechunk_bytes(&self.buf[body_start..])?
+        } else {
+            let length = lower
+                .lines()
+                .find_map(|line| line.strip_prefix("content-length:"))
+                .and_then(|value| value.trim().parse::<usize>().ok())
+                .unwrap_or(0);
+            if self.buf.len() < body_start + length {
+                return None;
+            }
+            (self.buf[body_start..body_start + length].to_vec(), length)
+        };
+        self.buf.drain(..body_start + used);
+        Some(Frame {
+            start: head.lines().next().unwrap_or_default().to_owned(),
+            body,
+        })
     }
 }
 
@@ -236,22 +359,60 @@ fn pipe(client: TcpStream, target_port: u16, seen: Arc<Seen>) {
     let (Ok(mut from_client), Ok(mut to_server)) = (client.try_clone(), server.try_clone()) else {
         return;
     };
+    // The requests that have no answer yet, oldest first.
+    let pending = Arc::new(Mutex::new(VecDeque::<usize>::new()));
+    let (seen_up, pending_up) = (Arc::clone(&seen), Arc::clone(&pending));
     let up = std::thread::spawn(move || {
-        let mut carry = Vec::new();
+        let mut framer = Framer::default();
         let mut buf = [0u8; 16 * 1024];
         while let Ok(n) = from_client.read(&mut buf) {
-            if n == 0 || to_server.write_all(&buf[..n]).is_err() {
+            if n == 0 {
                 break;
             }
-            sniff(&seen, &mut carry, &buf[..n]);
+            for frame in framer.feed(&buf[..n]) {
+                let index = seen_up.push_request(&frame.start, frame.body);
+                locked(&pending_up).push_back(index);
+            }
+            if to_server.write_all(&buf[..n]).is_err() {
+                break;
+            }
         }
         let _ = to_server.shutdown(Shutdown::Write);
     });
     let (mut from_server, mut to_client) = (server, client);
-    let _ = std::io::copy(&mut from_server, &mut to_client);
+    let mut framer = Framer::default();
+    let mut buf = [0u8; 16 * 1024];
+    while let Ok(n) = from_server.read(&mut buf) {
+        if n == 0 {
+            break;
+        }
+        for frame in framer.feed(&buf[..n]) {
+            let interim = frame
+                .start
+                .split_whitespace()
+                .nth(1)
+                .is_some_and(|status| status.starts_with('1'));
+            if interim {
+                continue;
+            }
+            if let Some(index) = locked(&pending).pop_front() {
+                seen.set_response(index, &frame.start, frame.body);
+            }
+        }
+        if to_client.write_all(&buf[..n]).is_err() {
+            break;
+        }
+    }
     let _ = to_client.shutdown(Shutdown::Both);
     let _ = from_server.shutdown(Shutdown::Both);
     let _ = up.join();
+}
+
+/// A TCP forwarder between every client and the gateway that writes down every request and answer.
+struct Proxy {
+    seen: Arc<Seen>,
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
 }
 
 impl Proxy {
@@ -305,6 +466,8 @@ struct Sys {
     /// The port the gateway itself listens on.
     gateway_port: u16,
     proxy: Proxy,
+    /// The hash of the manifest the gateway enforces: the one it must serve when it is ready.
+    enforced: String,
     /// manifest.toml and enrolment.json of the client before its first accept.
     pre_accept: Option<(Vec<u8>, Vec<u8>)>,
     child: Option<Child>,
@@ -394,17 +557,29 @@ fn run(
 }
 
 fn http_post(port: u16, path: &str, body: &str) -> Result<(u16, String), String> {
-    http_request(port, "POST", path, body)
+    http_request(port, "POST", path, body, Duration::from_secs(60))
 }
 
-fn http_request(port: u16, method: &str, path: &str, body: &str) -> Result<(u16, String), String> {
-    let mut stream = TcpStream::connect(("127.0.0.1", port)).map_err(|e| e.to_string())?;
-    let timeout = Some(Duration::from_secs(60));
+/// One request. `wait` is the whole time the call may take to connect, send and read.
+fn http_request(
+    port: u16,
+    method: &str,
+    path: &str,
+    body: &str,
+    wait: Duration,
+) -> Result<(u16, String), String> {
+    let started = Instant::now();
+    let mut stream =
+        TcpStream::connect_timeout(&std::net::SocketAddr::from(([127, 0, 0, 1], port)), wait)
+            .map_err(|e| e.to_string())?;
+    let left = wait
+        .saturating_sub(started.elapsed())
+        .max(Duration::from_millis(1));
     stream
-        .set_read_timeout(timeout)
+        .set_read_timeout(Some(left))
         .map_err(|e| e.to_string())?;
     stream
-        .set_write_timeout(timeout)
+        .set_write_timeout(Some(left))
         .map_err(|e| e.to_string())?;
     let request = format!(
         "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -414,7 +589,22 @@ fn http_request(port: u16, method: &str, path: &str, body: &str) -> Result<(u16,
         .write_all(request.as_bytes())
         .map_err(|e| e.to_string())?;
     let mut raw = Vec::new();
-    stream.read_to_end(&mut raw).map_err(|e| e.to_string())?;
+    let mut buf = [0u8; 8192];
+    loop {
+        // A listener that sends a byte now and then still ends the call at `wait`.
+        let left = wait.saturating_sub(started.elapsed());
+        if left.is_zero() {
+            return Err(format!("no complete answer within {} s", wait.as_secs()));
+        }
+        stream
+            .set_read_timeout(Some(left))
+            .map_err(|e| e.to_string())?;
+        match stream.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => raw.extend_from_slice(&buf[..n]),
+            Err(e) => return Err(e.to_string()),
+        }
+    }
     let text = String::from_utf8_lossy(&raw).into_owned();
     let (head, body) = text.split_once("\r\n\r\n").ok_or("no HTTP head")?;
     let status = head
@@ -456,6 +646,11 @@ fn free_port() -> Result<u16, String> {
     Ok(listener.local_addr().map_err(|e| e.to_string())?.port())
 }
 
+fn manifest_hash(toml: &[u8]) -> Result<String, String> {
+    let manifest = Manifest::parse(toml).map_err(|e| e.to_string())?;
+    Ok(manifest.hash().as_str().to_owned())
+}
+
 fn rfc3339(text: &str) -> Option<i64> {
     time::OffsetDateTime::parse(text, &time::format_description::well_known::Rfc3339)
         .ok()
@@ -479,19 +674,18 @@ impl Sys {
         let (host, port) = pg_addr
             .split_once(':')
             .ok_or("TEAR_MODEL_PG is host:port")?;
-        let pg = postgres::Client::connect(
+        let mut pg = postgres::Client::connect(
             &format!("host={host} port={port} user=pact password=pact dbname=postgres"),
             postgres::NoTls,
         )
         .map_err(|e| format!("connect to PostgreSQL: {e}"))?;
-        // The guard comes first: a failure from here on leaves no database behind.
-        let mut db = DbGuard {
-            pg,
-            name: format!("tear_{}_{seed}", std::process::id()),
-        };
-        db.pg
-            .batch_execute(&format!("CREATE DATABASE {}", db.name))
+        // The guard exists only once this trial has created its database, so it can only drop that
+        // one: a failed CREATE (the name is taken) leaves the other database alone. It is built in
+        // the next statement, so no failure falls between the two.
+        let name = format!("tear_{}_{seed}", std::process::id());
+        pg.batch_execute(&format!("CREATE DATABASE {name}"))
             .map_err(|e| e.to_string())?;
+        let db = DbGuard { pg, name };
         let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
         let home = dir.path().join("home");
         let epoch0 = unix_now();
@@ -510,6 +704,7 @@ impl Sys {
             port,
             gateway_port,
             proxy: Proxy::start(listener, gateway_port)?,
+            enforced: manifest_hash(MANIFEST_V1.as_bytes())?,
             pre_accept: None,
             child: None,
             key: dev_key::from_pem(&make_placeholder_key()?).map_err(|e| e.to_string())?,
@@ -606,8 +801,9 @@ impl Sys {
         self.child = Some(command.spawn().map_err(|e| format!("start gateway: {e}"))?);
         let started = Instant::now();
         while started.elapsed() < Duration::from_secs(30) {
-            // The gateway that we started must still run, and its port must answer as the gateway
-            // does: another process on a port that was free a moment ago is not a ready gateway.
+            // The gateway that we started must still run, and its port must serve the manifest that
+            // this trial set (its hash): another process on a port that was free a moment ago
+            // cannot.
             if let Some(child) = self.child.as_mut()
                 && let Ok(Some(status)) = child.try_wait()
             {
@@ -616,9 +812,23 @@ impl Sys {
                     self.gateway_log_tail()
                 ));
             }
-            if let Ok((200, body)) = http_request(self.gateway_port, "GET", "/v1/manifest", "")
-                && body.contains("\"toml\"")
+            if let Ok((200, body)) = http_request(
+                self.gateway_port,
+                "GET",
+                "/v1/manifest",
+                "",
+                Duration::from_secs(2),
+            ) && self.serves_enforced(&body)
             {
+                // The process that answered must be ours: it still runs after it answered.
+                if let Some(child) = self.child.as_mut()
+                    && let Ok(Some(status)) = child.try_wait()
+                {
+                    return Err(format!(
+                        "the gateway exited ({status}) as it answered: {}",
+                        self.gateway_log_tail()
+                    ));
+                }
                 return Ok(());
             }
             std::thread::sleep(Duration::from_millis(50));
@@ -627,6 +837,14 @@ impl Sys {
             "the gateway was not ready within 30 s: {}",
             self.gateway_log_tail()
         ))
+    }
+
+    fn serves_enforced(&self, body: &str) -> bool {
+        serde_json::from_str::<Value>(body)
+            .ok()
+            .and_then(|answer| answer["toml"].as_str().map(str::to_owned))
+            .and_then(|toml| manifest_hash(toml.as_bytes()).ok())
+            .is_some_and(|hash| hash == self.enforced)
     }
 
     fn gateway_log_tail(&self) -> String {
@@ -701,6 +919,80 @@ impl Sys {
         std::fs::read_to_string(self.home.join("vpn-cert.pem")).ok()
     }
 
+    /// A command of the gateway that prints one JSON document.
+    fn gateway_json(&self, args: &[&str]) -> Result<Value, String> {
+        let ran = run(&self.gateway_bin, args, &self.gateway_env(), None)?;
+        let start = ran
+            .stdout
+            .find(['{', '['])
+            .ok_or_else(|| format!("{}: {}", args.join(" "), ran.all()))?;
+        serde_json::from_str(&ran.stdout[start..])
+            .map_err(|e| format!("{}: {e}: {}", args.join(" "), ran.all()))
+    }
+
+    /// The id of the newest claim the gateway stored, 0 when it has none.
+    fn newest_claim_id(&self) -> Result<i64, String> {
+        let list = self.gateway_json(&["claims", "list", "--json", "--limit", "1"])?;
+        Ok(list["claims"][0]["id"].as_i64().unwrap_or(0))
+    }
+
+    /// The gateway's own records of the claims it stored after claim `after`, oldest first.
+    fn records_since(&self, after: i64) -> Result<Vec<Rec>, String> {
+        let list = self.gateway_json(&["claims", "list", "--json", "--limit", "1000"])?;
+        let mut ids: Vec<i64> = list["claims"]
+            .as_array()
+            .map(|claims| claims.iter().filter_map(|c| c["id"].as_i64()).collect())
+            .unwrap_or_default();
+        ids.retain(|id| *id > after);
+        ids.sort_unstable();
+        ids.into_iter()
+            .map(|id| {
+                let shown = self.gateway_json(&["claims", "show", &id.to_string(), "--json"])?;
+                self.read_rec(&shown)
+            })
+            .collect()
+    }
+
+    fn read_rec(&self, shown: &Value) -> Result<Rec, String> {
+        let time = |v: &Value| {
+            v.as_str()
+                .and_then(rfc3339)
+                .map(|real| self.virtual_of(real))
+        };
+        let text = |v: &Value| match v {
+            Value::Null => None,
+            Value::String(s) => Some(s.clone()),
+            other => Some(other.to_string()),
+        };
+        let controls = shown["controls"]
+            .as_array()
+            .map(|controls| {
+                controls
+                    .iter()
+                    .map(|c| RecControl {
+                        id: c["id"].as_str().unwrap_or_default().to_owned(),
+                        value: text(&c["value"]),
+                        evaluated: !c["required"].is_null(),
+                        status: c["status"].as_str().unwrap_or_default().to_owned(),
+                        first_failed_at: time(&c["first_failed_at"]),
+                        deadline: time(&c["deadline"]),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        Ok(Rec {
+            id: shown["id"].as_i64().ok_or("claims show: no id")?,
+            at: time(&shown["received_at"]).ok_or("claims show: no received_at")?,
+            manifest_hash: shown["manifest_hash"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned(),
+            result: shown["result"].as_str().map(str::to_owned),
+            access_until: time(&shown["access_until"]),
+            controls,
+        })
+    }
+
     fn claim(
         &mut self,
         firewall: &str,
@@ -725,6 +1017,8 @@ impl Sys {
         if future_secs > 0 {
             reply.device_before = Some(self.device()?);
         }
+        let newest = self.newest_claim_id()?;
+        let mark = self.proxy.seen.mark();
         let (nonce_status, nonce_body) = http_post(self.port, "/v1/nonce", "")?;
         if nonce_status != 200 {
             return Err(format!("nonce: HTTP {nonce_status}: {}", tail(&nonce_body)));
@@ -772,17 +1066,45 @@ impl Sys {
                 .map_err(|e| e.to_string())?
                 .into();
         }
-        reply.sent = true;
-        let claims_before = self.proxy.seen.claims.load(Ordering::SeqCst);
-        // The time is taken as late as possible: the proxy stamps the request it forwards.
-        reply.t = self.now_virtual();
-        let (status, body) = http_post(self.port, "/v1/claim", &request.to_string())?;
-        if self.proxy.seen.claims.load(Ordering::SeqCst) > claims_before {
-            reply.t = self.virtual_of(self.proxy.seen.last_claim.load(Ordering::SeqCst));
-        }
-        self.read_answer(&mut reply, Some(status), &body)?;
+        http_post(self.port, "/v1/claim", &request.to_string())?;
+        self.read_claims(&mut reply, mark, newest)?;
         reply.device = self.device()?;
         Ok(reply)
+    }
+
+    /// What the proxy forwarded since `mark`, the answer of the gateway, and the records the gateway
+    /// stored since claim `newest`. None of it comes from the client.
+    fn read_claims(&self, reply: &mut Reply, mark: usize, newest: i64) -> Result<(), String> {
+        let claims: Vec<Exchange> = self
+            .proxy
+            .seen
+            .since(mark)
+            .into_iter()
+            .filter(|e| e.method == "POST" && e.path == "/v1/claim")
+            .collect();
+        for exchange in &claims {
+            reply.forwarded.push(claim_sent(exchange)?);
+        }
+        reply.sent = !claims.is_empty();
+        if let Some(last) = claims.last() {
+            let body = last
+                .response
+                .as_deref()
+                .map(|b| String::from_utf8_lossy(b).into_owned());
+            match body {
+                Some(body) => self.read_answer(reply, last.status, &body)?,
+                None => reply.note = "the proxy saw no answer to the claim".into(),
+            }
+        }
+        if let Some(sent) = reply.forwarded.last() {
+            reply.results.clone_from(&sent.results);
+        }
+        reply.records = self.records_since(newest)?;
+        reply.t = reply
+            .records
+            .last()
+            .map_or_else(|| self.now_virtual(), |record| record.at);
+        Ok(())
     }
 
     /// Reads the answer of a claim. It keeps the HTTP status: the judge decides whether the pair
@@ -811,8 +1133,8 @@ impl Sys {
 
     fn check(&mut self) -> Result<Reply, String> {
         let before_cert = self.cert_text();
-        let before_lines = self.claim_lines();
-        let claims_before = self.proxy.seen.claims.load(Ordering::SeqCst);
+        let newest = self.newest_claim_id()?;
+        let mark = self.proxy.seen.mark();
         let t = self.now_virtual();
         let home = self.home.to_string_lossy().into_owned();
         let ran = run(
@@ -826,60 +1148,16 @@ impl Sys {
             exit: Some(ran.code),
             ..Reply::default()
         };
-        if self.proxy.seen.claims.load(Ordering::SeqCst) > claims_before {
-            // The time the gateway received the claim, not the time the client was started.
-            reply.t = self.virtual_of(self.proxy.seen.last_claim.load(Ordering::SeqCst));
-        }
-        let lines = self.claim_lines();
-        if lines.len() > before_lines.len() {
-            reply.sent = true;
-            if let Some(last) = lines.last() {
-                self.read_record(&mut reply, last)?;
-            }
-        } else {
+        self.read_claims(&mut reply, mark, newest)?;
+        if !reply.sent {
             reply.note = format!("the client sent nothing: {}", tail(&ran.all()));
         }
         // The client prints ACCEPTED before it checks and stores the certificate, so a later
         // failure (exit code not 0) does not hide it.
-        reply.client_shows_accepted = Some(ran.all().contains("ACCEPTED"));
+        reply.client_shows_accepted = Some(shows_accepted(&ran.all()));
         reply.cert_changed = Some(self.cert_text() != before_cert);
         reply.device = self.device()?;
         Ok(reply)
-    }
-
-    fn claim_lines(&self) -> Vec<String> {
-        std::fs::read_to_string(self.home.join("claims.jsonl"))
-            .map(|t| t.lines().map(str::to_owned).collect())
-            .unwrap_or_default()
-    }
-
-    /// The claim the real client sent and the answer it kept.
-    fn read_record(&self, reply: &mut Reply, line: &str) -> Result<(), String> {
-        let record: Value = serde_json::from_str(line).map_err(|e| e.to_string())?;
-        let sent = STANDARD
-            .decode(record["sent_b64"].as_str().ok_or("no sent_b64")?)
-            .map_err(|e| e.to_string())?;
-        let sent: Value = serde_json::from_slice(&sent).map_err(|e| e.to_string())?;
-        let jws = sent["jws"].as_str().ok_or("no jws")?;
-        let payload = jws.split('.').nth(1).ok_or("jws has no payload")?;
-        let claim: Value =
-            serde_json::from_slice(&URL_SAFE_NO_PAD.decode(payload).map_err(|e| e.to_string())?)
-                .map_err(|e| e.to_string())?;
-        if let Some(results) = claim["results"].as_object() {
-            for (k, v) in results {
-                reply.results.insert(
-                    k.clone(),
-                    v.as_str().map_or_else(|| v.to_string(), str::to_owned),
-                );
-            }
-        }
-        let answer = STANDARD
-            .decode(record["response_b64"].as_str().ok_or("no response_b64")?)
-            .map_err(|e| e.to_string())?;
-        let http = record["status"]
-            .as_u64()
-            .and_then(|s| u16::try_from(s).ok());
-        self.read_answer(reply, http, &String::from_utf8_lossy(&answer))
     }
 
     fn advance(&mut self, secs: i64) -> Result<Reply, String> {
@@ -926,10 +1204,12 @@ impl Sys {
             return Err(format!("manifest set: {}", ran.all()));
         }
         self.stop_gateway();
+        self.enforced = manifest_hash(v2.as_bytes())?;
         self.start_gateway()?;
         self.changed = true;
         Ok(Reply {
             t: self.now_virtual(),
+            manifest: self.enforced.clone(),
             device: self.device()?,
             ..Reply::default()
         })
@@ -957,31 +1237,86 @@ impl Sys {
                 std::fs::write(&enrolment_file, enrolment).map_err(|e| e.to_string())?;
             }
         }
-        let posts_before = self.proxy.seen.accepts.load(Ordering::SeqCst);
+        let before = self.device()?;
+        let mark = self.proxy.seen.mark();
         let ran = run(
             &self.client_bin,
             &["accept", "--home", &home, "--insecure-dev", "--yes"],
             &[],
             None,
         )?;
-        let posts = self.proxy.seen.accepts.load(Ordering::SeqCst) - posts_before;
-        let answer = ran
-            .stdout
-            .lines()
-            .map(str::trim)
-            .filter(|l| l.starts_with("Signed ") || l.starts_with("Device "))
-            .collect::<Vec<_>>()
-            .join(" | ");
+        let posts: Vec<Exchange> = self
+            .proxy
+            .seen
+            .since(mark)
+            .into_iter()
+            .filter(|e| e.method == "POST" && e.path == "/v1/device/accept")
+            .collect();
+        let last = posts.last();
         Ok(Reply {
             t,
             exit: Some(ran.code),
-            accept_posts: Some(posts),
-            answer,
+            accept_posts: Some(posts.len() as u64),
+            accept_status: last.and_then(|e| e.status),
+            answer: last
+                .and_then(|e| e.response.as_deref())
+                .map(|b| String::from_utf8_lossy(b).into_owned())
+                .unwrap_or_default(),
             note: tail(&ran.all()),
+            device_before: Some(before),
             device: self.device()?,
             ..Reply::default()
         })
     }
+}
+
+/// The claim in a forwarded POST /v1/claim request: its nonce, its manifest and its values.
+fn claim_sent(exchange: &Exchange) -> Result<ClaimSent, String> {
+    let body: Value = serde_json::from_slice(&exchange.request)
+        .map_err(|e| format!("the claim request is not JSON: {e}"))?;
+    let jws = body["jws"].as_str().ok_or("the claim request has no jws")?;
+    let payload = jws.split('.').nth(1).ok_or("jws has no payload")?;
+    let claim: Value =
+        serde_json::from_slice(&URL_SAFE_NO_PAD.decode(payload).map_err(|e| e.to_string())?)
+            .map_err(|e| e.to_string())?;
+    let results = claim["results"]
+        .as_object()
+        .map(|results| {
+            results
+                .iter()
+                .map(|(k, v)| {
+                    (
+                        k.clone(),
+                        v.as_str().map_or_else(|| v.to_string(), str::to_owned),
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok(ClaimSent {
+        nonce: claim["nonce"].as_str().unwrap_or_default().to_owned(),
+        manifest: claim["manifest"].as_str().unwrap_or_default().to_owned(),
+        results,
+    })
+}
+
+/// The client prints the word ACCEPTED on a line of its own. A path that holds the word, in
+/// another line, is not an acceptance.
+fn shows_accepted(output: &str) -> bool {
+    output.lines().any(|line| {
+        let mut plain = String::new();
+        let mut in_escape = false;
+        for c in line.chars() {
+            match (in_escape, c) {
+                (false, '\u{1b}') => in_escape = true,
+                (true, 'm') => in_escape = false,
+                (false, c) => plain.push(c),
+                (true, _) => {}
+            }
+        }
+        let plain = plain.trim();
+        plain == "ACCEPTED" || plain.starts_with("ACCEPTED,")
+    })
 }
 
 fn tail(text: &str) -> String {
@@ -1049,12 +1384,21 @@ impl Host for SysHost {
 // The test: actions and the six invariants.
 // ---------------------------------------------------------------------------------------------
 
+/// Why a control fails: the owner has not accepted the manifest that collects it (the accept ends
+/// that), or its value fails or is unknown (only a passing value ends that).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+enum Cause {
+    Consent,
+    Value,
+}
+
 #[derive(Clone, Debug, Serialize)]
 struct Fail {
     /// The start of the failure, on the virtual clock.
     since: i64,
     /// A known failing value was seen for this start. Only a passing value takes it back.
     known: bool,
+    cause: Cause,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -1064,10 +1408,11 @@ struct Oracle {
     /// The failing controls. While the new manifest waits for the owner, the control that the signed
     /// manifest does not collect (CONSENT) is in it, with the start of the consent grace.
     failing: BTreeMap<String, Fail>,
-    /// How many accepts ran, and the answer and device hash of the first one.
+    /// How many accepts ran, and the answer body of the first one.
     accepts: u32,
     first_answer: String,
-    accepted_hash: String,
+    /// The hash of the manifest the gateway enforces after the change.
+    enforced: String,
 }
 
 /// The control the second manifest adds. It fails until the owner accepts the manifest.
@@ -1134,6 +1479,7 @@ impl Oracle {
                         .or_insert(Fail {
                             since: t,
                             known: true,
+                            cause: Cause::Value,
                         })
                         .known = true;
                 }
@@ -1141,6 +1487,7 @@ impl Oracle {
                     self.failing.entry(control.clone()).or_insert(Fail {
                         since: t,
                         known: false,
+                        cause: Cause::Value,
                     });
                 }
             }
@@ -1252,13 +1599,17 @@ impl Test for Model {
         match action {
             Act::Claim { .. } | Act::Check => judge_claim(&mut *w.state, &reply),
             Act::Accept => judge_accept(&mut *w.state, &reply),
-            Act::Advance { .. } | Act::ChangeManifest => Ok(()),
+            Act::ChangeManifest => {
+                w.state.enforced = reply.manifest;
+                Ok(())
+            }
+            Act::Advance { .. } => Ok(()),
         }
     }
 }
 
-fn accepted(status: &str) -> bool {
-    status == "accepted" || status == "accepted_with_warnings"
+fn accepted(result: &str) -> bool {
+    matches!(result, "accepted" | "accepted_with_warnings" | "warnings")
 }
 
 /// The pairs of HTTP status and status word that are a decision of the gateway on a claim. Any
@@ -1270,26 +1621,78 @@ fn is_decision(r: &Reply) -> bool {
     )
 }
 
-/// I6: the client prints ACCEPTED only for an acceptance of this very check.
-fn judge_client_output(r: &Reply) -> Result<(), Failure> {
-    if r.client_shows_accepted == Some(true) {
-        if !r.sent {
-            return Err(failure(
-                "I6-client-shows-accepted-only-if-gateway-accepted",
+/// The gateway's own record of the one claim that the proxy forwarded during this action. The
+/// record is found by what the gateway stored since the action began, and it must be this claim:
+/// the same manifest hash and the same value for every control it lists. A gateway that answered
+/// without storing a record did not evaluate the claim (it refused it before the evaluation).
+fn record_of_claim(r: &Reply) -> Result<&Rec, (&'static str, String)> {
+    let [sent] = r.forwarded.as_slice() else {
+        return Err((
+            "claim-forwarded-once",
+            format!(
+                "the proxy forwarded {} claims during this action",
+                r.forwarded.len()
+            ),
+        ));
+    };
+    let [record] = r.records.as_slice() else {
+        return Err((
+            "claim-not-evaluated",
+            format!(
+                "the gateway stored {} records for the claim it received and answered HTTP {:?} {:?} {:?}",
+                r.records.len(),
+                r.http,
+                r.status,
+                r.reasons
+            ),
+        ));
+    };
+    if record.manifest_hash != sent.manifest {
+        return Err((
+            "claim-record-is-another-claim",
+            format!(
+                "the record {} is under {}, the claim sent is under {}",
+                record.id, record.manifest_hash, sent.manifest
+            ),
+        ));
+    }
+    for control in &record.controls {
+        if let (Some(stored), Some(sent_value)) = (&control.value, sent.results.get(&control.id))
+            && stored != sent_value
+        {
+            return Err((
+                "claim-record-is-another-claim",
                 format!(
-                    "the client printed ACCEPTED, but this check sent no claim ({})",
-                    r.note
+                    "the record {} holds {stored} for {}, the claim sent {sent_value}",
+                    record.id, control.id
                 ),
             ));
         }
-        let own_decision = r.device.last_claim_at.is_some_and(|at| at >= r.t);
-        let gateway_accepted = r.device.last_result.as_deref().is_some_and(accepted);
-        if !(accepted(&r.status) && own_decision && gateway_accepted) {
-            return Err(failure(
-                "I6-client-shows-accepted-only-if-gateway-accepted",
+    }
+    Ok(record)
+}
+
+/// I6: the client prints ACCEPTED only for an acceptance that the gateway recorded for the claim
+/// that this check sent.
+fn judge_client_output(r: &Reply) -> Result<(), Failure> {
+    const NAME: &str = "I6-client-shows-accepted-only-if-gateway-accepted";
+    if r.client_shows_accepted == Some(true) {
+        let record = record_of_claim(r).map_err(|(why, detail)| {
+            failure(
+                NAME,
                 format!(
-                    "the client printed ACCEPTED for the claim it sent at t={}: the answer it kept is HTTP {:?} {:?}, the gateway last decision is {:?} at {:?}",
-                    r.t, r.http, r.status, r.device.last_result, r.device.last_claim_at
+                    "the client printed ACCEPTED, but ({why}) {detail} (note: {})",
+                    r.note
+                ),
+            )
+        })?;
+        let result = record.result.as_deref().unwrap_or_default();
+        if !accepted(result) {
+            return Err(failure(
+                NAME,
+                format!(
+                    "the client printed ACCEPTED for a claim that the gateway recorded as {result:?} (record {})",
+                    record.id
                 ),
             ));
         }
@@ -1303,7 +1706,87 @@ fn judge_client_output(r: &Reply) -> Result<(), Failure> {
     Ok(())
 }
 
-/// I6, and the whole evaluation of one claim: I1 to I5.
+/// What the record says about each control, against what the model holds after the claim: the
+/// status of the value, and the start and the deadline of a failure.
+fn judge_record_controls(
+    o: &Oracle,
+    record: &Rec,
+    results: &BTreeMap<String, String>,
+) -> Result<(), Failure> {
+    for control in &record.controls {
+        let Some(value) = results.get(&control.id) else {
+            continue;
+        };
+        if !control.evaluated {
+            continue;
+        }
+        let want = match classify(&control.id, value) {
+            Class::Pass => "pass",
+            Class::Fail => "fail",
+            Class::Unknown => "unknown",
+        };
+        if control.status != want {
+            return Err(failure(
+                "I2-record-status-of-control",
+                format!(
+                    "the record {} holds {} as {:?} for the value {value}, not {want}",
+                    record.id, control.id, control.status
+                ),
+            ));
+        }
+        if want == "pass" {
+            if control.first_failed_at.is_some() {
+                return Err(failure(
+                    "I3-passing-value-clears",
+                    format!(
+                        "the record {} still holds a start for {}",
+                        record.id, control.id
+                    ),
+                ));
+            }
+            continue;
+        }
+        let (Some(start), Some(deadline), Some(fail)) = (
+            control.first_failed_at,
+            control.deadline,
+            o.failing.get(&control.id),
+        ) else {
+            return Err(failure(
+                "I3-record-holds-start",
+                format!(
+                    "the record {} has no start or no deadline for {} that fails with {value} (model {:?})",
+                    record.id,
+                    control.id,
+                    o.failing.get(&control.id)
+                ),
+            ));
+        };
+        if (start - fail.since).abs() > SLACK {
+            return Err(failure(
+                "I3-failure-start-kept",
+                format!(
+                    "{} started at {} but the record {} holds {start}",
+                    control.id, fail.since, record.id
+                ),
+            ));
+        }
+        if let Some(expected) = o.deadline(&control.id)
+            && (deadline - expected).abs() > SLACK
+        {
+            return Err(failure(
+                "I2-record-deadline-of-control",
+                format!(
+                    "{} has its grace end at {expected} in the model but at {deadline} in the record {}",
+                    control.id, record.id
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// I6, and the whole evaluation of one claim: I1 to I5. Every claim is judged on the gateway's own
+/// record of it.
 fn judge_claim(o: &mut Oracle, r: &Reply) -> Result<(), Failure> {
     judge_client_output(r)?;
     if !r.sent {
@@ -1325,12 +1808,36 @@ fn judge_claim(o: &mut Oracle, r: &Reply) -> Result<(), Failure> {
             format!("the gateway refused the nonce: {:?}", r.reasons),
         ));
     }
+    let record = record_of_claim(r).map_err(|(name, detail)| failure(name, detail))?;
+    let decision = record.result.as_deref().unwrap_or_default();
+    let allowed = accepted(decision);
+    if allowed != accepted(&r.status) {
+        return Err(failure(
+            "claim-answer-is-the-recorded-decision",
+            format!(
+                "the gateway answered {:?} and recorded {decision:?} (record {})",
+                r.status, record.id
+            ),
+        ));
+    }
+    if r.cert_end != record.access_until {
+        return Err(failure(
+            "I1-answer-certificate-is-the-recorded-one",
+            format!(
+                "the answer carries a certificate that ends at {:?}, the record {} holds {:?}",
+                r.cert_end, record.id, record.access_until
+            ),
+        ));
+    }
     if r.future {
-        // I5: a claim from a clock too far ahead is refused before evaluation and touches no start.
-        if accepted(&r.status) || r.cert_end.is_some() {
+        // I5: a claim from a clock too far ahead is evaluated, denied, and touches no start.
+        if allowed || record.access_until.is_some() {
             return Err(failure(
                 "I5-future-claim-refused",
-                format!("status {} with a clock 10 min ahead", r.status),
+                format!(
+                    "recorded {decision:?} with a certificate {:?} for a clock 10 min ahead",
+                    record.access_until
+                ),
             ));
         }
         if let Some(before) = &r.device_before {
@@ -1342,12 +1849,12 @@ fn judge_claim(o: &mut Oracle, r: &Reply) -> Result<(), Failure> {
         }
         return Ok(());
     }
-    let t = r.t;
+    let t = record.at;
     let consent_pending = o.changed && !o.accepted;
     let consent_deadline = o
         .failing
         .get(CONSENT)
-        .filter(|_| consent_pending)
+        .filter(|f| consent_pending && f.cause == Cause::Consent)
         .map(|f| f.since + EXTRA_GRACE);
     let consent_over = consent_deadline.is_some_and(|d| t > d + SLACK);
     let consent_maybe_over = consent_deadline.is_some_and(|d| t > d - SLACK);
@@ -1363,16 +1870,16 @@ fn judge_claim(o: &mut Oracle, r: &Reply) -> Result<(), Failure> {
     }
     let all_pass = r.results.iter().all(|(c, v)| classify(c, v) == Class::Pass);
     let signed_is_enforced = !consent_pending;
-    if (overdue || consent_over) && (accepted(&r.status) || r.cert_end.is_some()) {
+    if (overdue || consent_over) && allowed {
         return Err(failure(
             "I2-claim-after-grace-denied",
             format!(
-                "status {} at t={t} (overdue {overdue}, consent over {consent_over}) with {:?}",
-                r.status, r.results
+                "recorded {decision:?} at t={t} (overdue {overdue}, consent over {consent_over}) with {:?}",
+                r.results
             ),
         ));
     }
-    if r.status == "denied" && !maybe_overdue && !consent_maybe_over {
+    if !allowed && !maybe_overdue && !consent_maybe_over {
         let name = if all_pass && signed_is_enforced {
             "I4-clean-claim-under-accepted-manifest-accepted"
         } else {
@@ -1386,10 +1893,10 @@ fn judge_claim(o: &mut Oracle, r: &Reply) -> Result<(), Failure> {
             ),
         ));
     }
-    if !accepted(&r.status) && r.cert_end.is_some() {
+    if !allowed && record.access_until.is_some() {
         return Err(failure(
             "I2-denied-claim-has-no-certificate",
-            format!("status {} with a certificate", r.status),
+            format!("recorded {decision:?} with a certificate"),
         ));
     }
     o.apply(t, &r.results);
@@ -1398,27 +1905,34 @@ fn judge_claim(o: &mut Oracle, r: &Reply) -> Result<(), Failure> {
         o.failing.entry(CONSENT.to_owned()).or_insert(Fail {
             since: t,
             known: true,
+            cause: Cause::Consent,
         });
     }
-    // I1: the certificate ends at the earliest of claim_max_age and the nearest grace deadline,
-    // and an accepted claim with time left under these limits has one.
+    judge_record_controls(o, record, &r.results)?;
+    // I1: the certificate ends after the decision, and at the earliest of claim_max_age and the
+    // nearest grace deadline, and an accepted claim with time left under these limits has one.
     let mut end_by = t + CLAIM_MAX_AGE;
     for control in o.failing.keys() {
         if let Some(deadline) = o.deadline(control) {
             end_by = end_by.min(deadline);
         }
     }
-    if accepted(&r.status) {
-        match r.cert_end {
+    if allowed {
+        match record.access_until {
             None if end_by > t + SLACK => {
                 return Err(failure(
                     "I1-accepted-claim-has-certificate",
                     format!(
-                        "status {} at t={t} without a certificate, {} s are left under the limits (failing {:?})",
-                        r.status,
+                        "recorded {decision:?} at t={t} without a certificate, {} s are left under the limits (failing {:?})",
                         end_by - t,
                         o.failing
                     ),
+                ));
+            }
+            Some(end) if end <= t => {
+                return Err(failure(
+                    "I1-certificate-ends-after-decision",
+                    format!("the certificate ends at {end}, the gateway decided at {t}"),
                 ));
             }
             Some(end) if end > end_by + SLACK => {
@@ -1431,7 +1945,25 @@ fn judge_claim(o: &mut Oracle, r: &Reply) -> Result<(), Failure> {
                     ),
                 ));
             }
-            _ => {}
+            Some(end) => {
+                // The gateway's own deadlines of this claim: the end never passes the nearest.
+                let nearest = record
+                    .controls
+                    .iter()
+                    .filter(|c| c.status != "pass")
+                    .filter_map(|c| c.deadline)
+                    .min();
+                if let Some(nearest) = nearest.filter(|n| end > *n) {
+                    return Err(failure(
+                        "I1-certificate-ends-before-nearest-grace",
+                        format!(
+                            "certificate ends at {end}, the record {} holds a grace end at {nearest}",
+                            record.id
+                        ),
+                    ));
+                }
+            }
+            None => {}
         }
     }
     // I3: a failure stays until a passing value, and a passing value clears it.
@@ -1447,8 +1979,8 @@ fn judge_claim(o: &mut Oracle, r: &Reply) -> Result<(), Failure> {
                 return Err(failure(
                     "I3-failure-kept-until-passing-value",
                     format!(
-                        "{control} failing since {} is not listed after status {} with {:?}",
-                        fail.since, r.status, r.results
+                        "{control} failing since {} is not listed after {decision:?} with {:?}",
+                        fail.since, r.results
                     ),
                 ));
             }
@@ -1475,49 +2007,83 @@ fn judge_claim(o: &mut Oracle, r: &Reply) -> Result<(), Failure> {
     Ok(())
 }
 
-/// I4: an accept ends the consent wait, and a repeat reaches the gateway and gets the same answer.
+/// I4: an accept moves the device to the enforced manifest, and a repeat reaches the gateway,
+/// leaves the stored device as it was, and gets the same answer.
 fn judge_accept(o: &mut Oracle, r: &Reply) -> Result<(), Failure> {
     let exit = r.exit.unwrap_or(-1);
     let posts = r.accept_posts.unwrap_or(0);
+    let number = o.accepts + 1;
     if exit != 0 {
         return Err(failure(
             "I4-accept-succeeds",
-            format!(
-                "accept exit {exit} (accept number {}): {}",
-                o.accepts + 1,
-                r.note
-            ),
+            format!("accept exit {exit} (accept number {number}): {}", r.note),
         ));
     }
     if posts != 1 {
         return Err(failure(
             "I4-accept-reaches-gateway",
             format!(
-                "accept number {} sent {posts} POST /v1/device/accept to the gateway, not 1",
-                o.accepts + 1
+                "accept number {number} sent {posts} POST /v1/device/accept to the gateway, not 1"
+            ),
+        ));
+    }
+    let body: Value = serde_json::from_str(&r.answer).unwrap_or(Value::Null);
+    if r.accept_status != Some(200)
+        || body["status"] != "accepted"
+        || body["manifest"].as_str() != Some(o.enforced.as_str())
+    {
+        return Err(failure(
+            "I4-accept-answer",
+            format!(
+                "accept number {number}: the gateway answered HTTP {:?} {} and enforces {}",
+                r.accept_status, r.answer, o.enforced
+            ),
+        ));
+    }
+    if r.device.manifest_hash != o.enforced {
+        return Err(failure(
+            "I4-accept-moves-device",
+            format!(
+                "accept number {number}: the gateway stores {} for the device, it enforces {}",
+                r.device.manifest_hash, o.enforced
             ),
         ));
     }
     if o.accepts == 0 {
-        o.first_answer = r.answer.clone();
-        o.accepted_hash = r.device.manifest_hash.clone();
+        o.first_answer.clone_from(&r.answer);
     } else {
         expect_eq!("I4-repeated-accept-same-answer", &r.answer, &o.first_answer);
-        expect_eq!(
-            "I4-repeated-accept-same-device",
-            &r.device.manifest_hash,
-            &o.accepted_hash
-        );
+        if let Some(before) = &r.device_before {
+            expect_eq!("I4-repeated-accept-same-state", &r.device, before);
+        }
     }
     o.accepts += 1;
     o.accepted = true;
-    // Every accept ends the wait and drops its stored start.
-    o.failing.remove(CONSENT);
-    if r.device.failing.iter().any(|(c, _)| c == CONSENT) {
+    // Every accept ends the wait for the owner, and only that: a failing value of the same control
+    // keeps its start.
+    if o.failing
+        .get(CONSENT)
+        .is_some_and(|f| f.cause == Cause::Consent)
+    {
+        o.failing.remove(CONSENT);
+    }
+    let listed = r.device.failing.iter().any(|(c, _)| c == CONSENT);
+    let held = o.failing.contains_key(CONSENT);
+    if listed && !held {
         return Err(failure(
             "I3-accept-drops-consent-start",
             format!(
                 "{CONSENT} is still listed after accept: {:?}",
+                r.device.failing
+            ),
+        ));
+    }
+    if held && !listed {
+        return Err(failure(
+            "I3-accept-keeps-value-failure",
+            format!(
+                "{CONSENT} fails by its value ({:?}) and is not listed after accept: {:?}",
+                o.failing.get(CONSENT),
                 r.device.failing
             ),
         ));
@@ -1533,5 +2099,308 @@ fn main() {
         } else {
             1
         });
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+
+    const NEW: &str = "sha256:new";
+    const OLD: &str = "sha256:old";
+
+    fn results(firewall: &str, os_supported: &str) -> BTreeMap<String, String> {
+        BTreeMap::from([
+            ("firewall".to_owned(), firewall.to_owned()),
+            ("os_supported".to_owned(), os_supported.to_owned()),
+        ])
+    }
+
+    fn control(id: &str, value: &str, start: Option<i64>) -> RecControl {
+        let class = classify(id, value);
+        RecControl {
+            id: id.to_owned(),
+            value: Some(value.to_owned()),
+            evaluated: true,
+            status: match class {
+                Class::Pass => "pass",
+                Class::Fail => "fail",
+                Class::Unknown => "unknown",
+            }
+            .to_owned(),
+            first_failed_at: start,
+            deadline: start.map(|s| s + grace_of(id)),
+        }
+    }
+
+    /// A clean claim at t=100 that the gateway accepted, with a certificate.
+    fn clean() -> Reply {
+        let sent = ClaimSent {
+            nonce: "n".into(),
+            manifest: OLD.into(),
+            results: results("on", "yes"),
+        };
+        Reply {
+            t: 100,
+            results: sent.results.clone(),
+            sent: true,
+            http: Some(200),
+            status: "accepted".into(),
+            cert_end: Some(100 + CLAIM_MAX_AGE),
+            records: vec![Rec {
+                id: 1,
+                at: 100,
+                manifest_hash: OLD.into(),
+                result: Some("accepted".into()),
+                access_until: Some(100 + CLAIM_MAX_AGE),
+                controls: vec![
+                    control("firewall", "on", None),
+                    control("os_supported", "yes", None),
+                ],
+            }],
+            forwarded: vec![sent],
+            ..Reply::default()
+        }
+    }
+
+    fn name(result: Result<(), Failure>) -> Option<String> {
+        result.err().and_then(|f| f.name)
+    }
+
+    #[test]
+    fn a_clean_claim_with_its_record_passes() {
+        assert_eq!(name(judge_claim(&mut Oracle::default(), &clean())), None);
+    }
+
+    #[test]
+    fn a_403_before_the_evaluation_is_not_a_decision_of_the_model() {
+        // The gateway refused the claim ("device not enrolled") and stored no record.
+        let mut r = clean();
+        r.http = Some(403);
+        r.status = "denied".into();
+        r.reasons = vec!["device not enrolled".into()];
+        r.cert_end = None;
+        r.records.clear();
+        assert_eq!(
+            name(judge_claim(&mut Oracle::default(), &r)).as_deref(),
+            Some("claim-not-evaluated")
+        );
+        r.future = true;
+        assert_eq!(
+            name(judge_claim(&mut Oracle::default(), &r)).as_deref(),
+            Some("claim-not-evaluated")
+        );
+    }
+
+    #[test]
+    fn a_missing_record_of_the_second_claim_is_found() {
+        let mut r = clean();
+        r.records.clear();
+        assert_eq!(
+            name(judge_claim(&mut Oracle::default(), &r)).as_deref(),
+            Some("claim-not-evaluated")
+        );
+    }
+
+    #[test]
+    fn a_record_of_another_claim_is_found() {
+        let mut r = clean();
+        r.records[0].controls[0] = control("firewall", "off", Some(100));
+        assert_eq!(
+            name(judge_claim(&mut Oracle::default(), &r)).as_deref(),
+            Some("claim-record-is-another-claim")
+        );
+    }
+
+    #[test]
+    fn a_certificate_that_is_already_over_is_found() {
+        let mut r = clean();
+        r.cert_end = Some(99);
+        r.records[0].access_until = Some(99);
+        assert_eq!(
+            name(judge_claim(&mut Oracle::default(), &r)).as_deref(),
+            Some("I1-certificate-ends-after-decision")
+        );
+    }
+
+    #[test]
+    fn a_certificate_other_than_the_recorded_one_is_found() {
+        let mut r = clean();
+        r.cert_end = Some(100 + 60);
+        assert_eq!(
+            name(judge_claim(&mut Oracle::default(), &r)).as_deref(),
+            Some("I1-answer-certificate-is-the-recorded-one")
+        );
+    }
+
+    fn accept_reply(manifest: &str, stored: &str) -> Reply {
+        Reply {
+            exit: Some(0),
+            accept_posts: Some(1),
+            accept_status: Some(200),
+            answer: format!(
+                r#"{{"status":"accepted","state":"approved","manifest":"{manifest}"}}"#
+            ),
+            device: Device {
+                manifest_hash: stored.into(),
+                ..Device::default()
+            },
+            device_before: Some(Device {
+                manifest_hash: stored.into(),
+                ..Device::default()
+            }),
+            ..Reply::default()
+        }
+    }
+
+    fn oracle_after_change() -> Oracle {
+        Oracle {
+            changed: true,
+            enforced: NEW.into(),
+            ..Oracle::default()
+        }
+    }
+
+    #[test]
+    fn an_accept_that_moves_the_device_and_a_same_repeat_pass() {
+        let mut o = oracle_after_change();
+        assert_eq!(name(judge_accept(&mut o, &accept_reply(NEW, NEW))), None);
+        assert_eq!(name(judge_accept(&mut o, &accept_reply(NEW, NEW))), None);
+    }
+
+    #[test]
+    fn a_repeat_with_a_stale_manifest_in_its_answer_is_found() {
+        let mut o = oracle_after_change();
+        assert_eq!(name(judge_accept(&mut o, &accept_reply(NEW, NEW))), None);
+        assert_eq!(
+            name(judge_accept(&mut o, &accept_reply(OLD, NEW))).as_deref(),
+            Some("I4-accept-answer")
+        );
+    }
+
+    #[test]
+    fn an_accept_that_leaves_the_device_on_the_old_manifest_is_found() {
+        // Both requests were forwarded and answered 200, and the stored device did not move.
+        let mut o = oracle_after_change();
+        assert_eq!(
+            name(judge_accept(&mut o, &accept_reply(NEW, OLD))).as_deref(),
+            Some("I4-accept-moves-device")
+        );
+    }
+
+    #[test]
+    fn a_repeat_that_changes_the_stored_device_is_found() {
+        let mut o = oracle_after_change();
+        assert_eq!(name(judge_accept(&mut o, &accept_reply(NEW, NEW))), None);
+        let mut repeat = accept_reply(NEW, NEW);
+        repeat.device.last_result = Some("denied".into());
+        assert_eq!(
+            name(judge_accept(&mut o, &repeat)).as_deref(),
+            Some("I4-repeated-accept-same-state")
+        );
+    }
+
+    fn listed(control: &str) -> Vec<(String, i64)> {
+        vec![(control.to_owned(), 50)]
+    }
+
+    #[test]
+    fn an_accept_ends_the_wait_for_the_owner_and_keeps_a_failing_value() {
+        let value = Fail {
+            since: 50,
+            known: false,
+            cause: Cause::Value,
+        };
+        // The same control fails by its value: the gateway keeps it and lists it.
+        let mut o = oracle_after_change();
+        o.failing.insert(CONSENT.into(), value.clone());
+        let mut kept = accept_reply(NEW, NEW);
+        kept.device.failing = listed(CONSENT);
+        kept.device_before = None;
+        assert_eq!(name(judge_accept(&mut o, &kept)), None);
+        // A gateway that drops it loses the failure.
+        let mut o = oracle_after_change();
+        o.failing.insert(CONSENT.into(), value);
+        let mut dropped = accept_reply(NEW, NEW);
+        dropped.device_before = None;
+        assert_eq!(
+            name(judge_accept(&mut o, &dropped)).as_deref(),
+            Some("I3-accept-keeps-value-failure")
+        );
+        // The wait for the owner ends with the accept: still listed is a finding.
+        let mut o = oracle_after_change();
+        o.failing.insert(
+            CONSENT.into(),
+            Fail {
+                since: 50,
+                known: true,
+                cause: Cause::Consent,
+            },
+        );
+        let mut waiting = accept_reply(NEW, NEW);
+        waiting.device.failing = listed(CONSENT);
+        waiting.device_before = None;
+        assert_eq!(
+            name(judge_accept(&mut o, &waiting)).as_deref(),
+            Some("I3-accept-drops-consent-start")
+        );
+    }
+
+    #[test]
+    fn the_client_shows_accepted_only_for_a_recorded_acceptance() {
+        let mut r = clean();
+        r.client_shows_accepted = Some(true);
+        assert_eq!(name(judge_client_output(&r)), None);
+        // The gateway recorded a denial of the claim that this check forwarded.
+        r.records[0].result = Some("denied".into());
+        assert_eq!(
+            name(judge_client_output(&r)).as_deref(),
+            Some("I6-client-shows-accepted-only-if-gateway-accepted")
+        );
+        // The gateway stored no record for it (the old record of another claim is not used).
+        r.records.clear();
+        assert_eq!(
+            name(judge_client_output(&r)).as_deref(),
+            Some("I6-client-shows-accepted-only-if-gateway-accepted")
+        );
+        // The check forwarded no claim.
+        let mut none = clean();
+        none.client_shows_accepted = Some(true);
+        none.forwarded.clear();
+        none.records.clear();
+        assert_eq!(
+            name(judge_client_output(&none)).as_deref(),
+            Some("I6-client-shows-accepted-only-if-gateway-accepted")
+        );
+    }
+
+    #[test]
+    fn accepted_in_a_path_is_not_an_acceptance() {
+        assert!(!shows_accepted(
+            "DENIED\n  VPN certificate /tmp/ACCEPTED/claims.jsonl (x)\nNext: fix"
+        ));
+        assert!(shows_accepted("ACCEPTED\nVPN certificate /tmp/a"));
+        assert!(shows_accepted("\u{1b}[1mACCEPTED\u{1b}[0m"));
+        assert!(shows_accepted(
+            "ACCEPTED, but the response failed log verification"
+        ));
+    }
+
+    #[test]
+    fn the_proxy_cuts_messages_that_arrive_in_pieces() {
+        let mut framer = Framer::default();
+        let request = b"POST /v1/claim HTTP/1.1\r\nContent-Length: 5\r\n\r\nhello";
+        assert!(framer.feed(&request[..30]).is_empty());
+        assert!(framer.feed(&request[30..request.len() - 2]).is_empty());
+        let frames = framer.feed(&request[request.len() - 2..]);
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].start, "POST /v1/claim HTTP/1.1");
+        assert_eq!(frames[0].body, b"hello");
+        let chunked = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n2\r\nde\r\n0\r\n\r\nHTTP/1.1 403 Forbidden\r\nContent-Length: 1\r\n\r\nx";
+        let frames = framer.feed(chunked);
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames[0].body, b"abcde");
+        assert_eq!(frames[1].body, b"x");
     }
 }
