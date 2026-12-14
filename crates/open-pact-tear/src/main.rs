@@ -24,6 +24,7 @@ use open_pact_core::{
     Claim, ControlValue, CsrHash, Manifest, Os, Pseudonym, PublicKey, SigningKey, TrustLevel,
     dev_key, sign_claim,
 };
+use serde::de::{self, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tear_host::{
@@ -721,6 +722,79 @@ fn rfc3339(text: &str) -> Option<i64> {
         .map(time::OffsetDateTime::unix_timestamp)
 }
 
+/// Reads a document of the gateway the way the client does: a repeated key is an error, never the
+/// last value. Every output and answer of the gateway goes through here, so the model reads what the
+/// client reads.
+fn strict_json(text: &str) -> Result<Value, String> {
+    serde_json::from_str::<Strict>(text)
+        .map(|document| document.0)
+        .map_err(|e| e.to_string())
+}
+
+struct Strict(Value);
+
+impl<'de> Deserialize<'de> for Strict {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_any(StrictVisitor).map(Strict)
+    }
+}
+
+struct StrictVisitor;
+
+impl<'de> Visitor<'de> for StrictVisitor {
+    type Value = Value;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("any JSON value")
+    }
+
+    fn visit_bool<E: de::Error>(self, v: bool) -> Result<Value, E> {
+        Ok(Value::Bool(v))
+    }
+
+    fn visit_i64<E: de::Error>(self, v: i64) -> Result<Value, E> {
+        Ok(Value::from(v))
+    }
+
+    fn visit_u64<E: de::Error>(self, v: u64) -> Result<Value, E> {
+        Ok(Value::from(v))
+    }
+
+    fn visit_f64<E: de::Error>(self, v: f64) -> Result<Value, E> {
+        serde_json::Number::from_f64(v)
+            .map(Value::Number)
+            .ok_or_else(|| E::custom("a number that is not finite"))
+    }
+
+    fn visit_str<E: de::Error>(self, v: &str) -> Result<Value, E> {
+        Ok(Value::String(v.to_owned()))
+    }
+
+    fn visit_unit<E: de::Error>(self) -> Result<Value, E> {
+        Ok(Value::Null)
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Value, A::Error> {
+        let mut items = Vec::new();
+        while let Some(Strict(item)) = seq.next_element()? {
+            items.push(item);
+        }
+        Ok(Value::Array(items))
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
+        let mut object = serde_json::Map::new();
+        while let Some(key) = map.next_key::<String>()? {
+            let Strict(value) = map.next_value()?;
+            if object.contains_key(&key) {
+                return Err(de::Error::custom(format!("duplicate field `{key}`")));
+            }
+            object.insert(key, value);
+        }
+        Ok(Value::Object(object))
+    }
+}
+
 /// A field the gateway always writes. A missing field is a finding of the gateway, never a default.
 fn field<'a>(obj: &'a Value, key: &str, what: &str) -> Result<&'a Value, String> {
     obj.get(key)
@@ -857,8 +931,7 @@ impl Sys {
             return Err(format!("gateway invite failed: {}", invite.all()));
         }
         let json_start = invite.stdout.find('{').ok_or("no JSON from invite")?;
-        let document = serde_json::from_str::<Value>(&invite.stdout[json_start..])
-            .map_err(|e| e.to_string())?;
+        let document = strict_json(&invite.stdout[json_start..])?;
         let invitation = document["invitation"]
             .as_str()
             .ok_or("no invitation")?
@@ -978,20 +1051,18 @@ impl Sys {
     }
 
     fn serves_enforced(&self, body: &str) -> bool {
-        serde_json::from_str::<Value>(body)
-            .ok()
-            .is_some_and(|answer| {
-                // The answer is ours when its manifest is the enforced one and the key that signed
-                // it is the company key of this trial's invitation.
-                let manifest = answer["toml"]
-                    .as_str()
-                    .and_then(|toml| manifest_hash(toml.as_bytes()).ok());
-                let key = serde_json::from_value::<PublicKey>(answer["company"]["key"].clone())
-                    .ok()
-                    .map(|key| key.fingerprint());
-                manifest.as_deref() == Some(self.enforced.as_str())
-                    && key.is_some_and(|key| key == self.company_fingerprint)
-            })
+        strict_json(body).ok().is_some_and(|answer| {
+            // The answer is ours when its manifest is the enforced one and the key that signed
+            // it is the company key of this trial's invitation.
+            let manifest = answer["toml"]
+                .as_str()
+                .and_then(|toml| manifest_hash(toml.as_bytes()).ok());
+            let key = serde_json::from_value::<PublicKey>(answer["company"]["key"].clone())
+                .ok()
+                .map(|key| key.fingerprint());
+            manifest.as_deref() == Some(self.enforced.as_str())
+                && key.is_some_and(|key| key == self.company_fingerprint)
+        })
     }
 
     fn gateway_log_tail(&self) -> String {
@@ -1026,9 +1097,12 @@ impl Sys {
             .stdout
             .find('[')
             .ok_or_else(|| format!("devices list: {}", ran.all()))?;
-        let list: Vec<Value> =
-            serde_json::from_str(&ran.stdout[start..]).map_err(|e| e.to_string())?;
-        let item = list.first().ok_or("no device")?;
+        let list = strict_json(&ran.stdout[start..]).map_err(|e| format!("devices list: {e}"))?;
+        let item = list
+            .as_array()
+            .ok_or("devices list: not a list")?
+            .first()
+            .ok_or("no device")?;
         let what = "devices list";
         let rows = field(item, "failing", what)?
             .as_array()
@@ -1076,7 +1150,7 @@ impl Sys {
             .stdout
             .find(['{', '['])
             .ok_or_else(|| format!("{}: {}", args.join(" "), ran.all()))?;
-        serde_json::from_str(&ran.stdout[start..])
+        strict_json(&ran.stdout[start..])
             .map_err(|e| format!("{}: {e}: {}", args.join(" "), ran.all()))
     }
 
@@ -1124,8 +1198,7 @@ impl Sys {
             .lines()
             .filter(|l| l.trim_start().starts_with('{'))
         {
-            entries
-                .push(serde_json::from_str(line).map_err(|e| format!("log entries: {e}: {line}"))?);
+            entries.push(strict_json(line).map_err(|e| format!("log entries: {e}: {line}"))?);
         }
         let data_text = |entry: &Value, key: &str| -> Result<String, String> {
             let what = "log entries: data of an entry";
@@ -1245,11 +1318,11 @@ impl Sys {
         if nonce_status != 200 {
             return Err(format!("nonce: HTTP {nonce_status}: {}", tail(&nonce_body)));
         }
-        let nonce = serde_json::from_str::<Value>(&nonce_body)
-            .map_err(|e| format!("nonce: {e}: {nonce_body}"))?["nonce"]
-            .as_str()
-            .ok_or("no nonce")?
-            .to_owned();
+        let nonce =
+            strict_json(&nonce_body).map_err(|e| format!("nonce: {e}: {nonce_body}"))?["nonce"]
+                .as_str()
+                .ok_or("no nonce")?
+                .to_owned();
         let key = PublicKey::from(&self.key);
         let claim = Claim {
             manifest: manifest.hash().clone(),
@@ -1348,7 +1421,12 @@ impl Sys {
             return Ok(());
         };
         reply.status = answer["status"].as_str().unwrap_or_default().to_owned();
-        reply.unreadable = client_cannot_read(&answer);
+        // The client reads the raw bytes into its own types and refuses a repeated key; the lenient
+        // read above keeps the last value, so the repeat is its own finding.
+        reply.unreadable = strict_json(body)
+            .err()
+            .map(|e| format!("the client cannot read the answer: {e}"))
+            .or_else(|| client_cannot_read(&answer));
         let strings = |v: &Value| -> Vec<String> {
             v.as_array()
                 .map(|a| {
@@ -2312,10 +2390,22 @@ fn judge_record_controls(
         if !starts {
             // A claim that the gateway denied before the evaluation touches no start. Its record
             // shows the start the gateway holds for the control now (the device row's), or none.
+            // Both commands read the stored start and cut it to whole seconds, so the start is the
+            // same, not near. The deadline is that start plus the grace this claim's value gives.
             let start = held.iter().find(|(c, _)| *c == control.id).map(|(_, s)| *s);
             let fits = match (control.first_failed_at, start) {
                 (None, None) => control.deadline.is_none(),
-                (Some(shown), Some(held)) => (shown - held).abs() <= SLACK,
+                (Some(shown), Some(held)) if shown == held => {
+                    let class = classify(&control.id, value);
+                    match (control.deadline, o.failing.get(&control.id)) {
+                        (Some(deadline), Some(fail)) => {
+                            let span = o.deadline_for(&control.id, class).map(|d| d - fail.since);
+                            span.is_some_and(|span| deadline == held + span)
+                        }
+                        (Some(_), None) => true,
+                        (None, _) => false,
+                    }
+                }
                 _ => false,
             };
             if !fits {
@@ -2751,7 +2841,7 @@ fn judge_accept(o: &mut Oracle, r: &Reply) -> Result<(), Failure> {
             ),
         ));
     }
-    let body: Value = serde_json::from_str(&r.answer).unwrap_or(Value::Null);
+    let body: Value = strict_json(&r.answer).unwrap_or(Value::Null);
     if r.accept_status != Some(200)
         || body["status"] != "accepted"
         || body["manifest"].as_str() != Some(o.enforced.as_str())
@@ -2893,6 +2983,31 @@ fn judge_accept(o: &mut Oracle, r: &Reply) -> Result<(), Failure> {
     // keeps its start.
     if drops_consent {
         o.failing.remove(CONSENT);
+    }
+    // The list holds a failure only where the model holds one, from the same start: a row that was
+    // already there before the accept is no excuse.
+    for (control, start) in &r.device.failing {
+        match o.failing.get(control) {
+            None if control != CONSENT => {
+                return Err(failure(
+                    "I3-passing-value-clears",
+                    format!(
+                        "{control} is listed as failing ({:?}) after accept number {number} and the model holds no failure for it",
+                        r.device.failing
+                    ),
+                ));
+            }
+            Some(fail) if (start - fail.since).abs() > SLACK => {
+                return Err(failure(
+                    "I3-failure-start-kept",
+                    format!(
+                        "{control} started at {} but the gateway lists {start} after accept number {number}",
+                        fail.since
+                    ),
+                ));
+            }
+            _ => {}
+        }
     }
     let listed = r.device.failing.iter().any(|(c, _)| c == CONSENT);
     let held = o.failing.contains_key(CONSENT);
@@ -3235,21 +3350,21 @@ mod tests {
         r.device_before.as_mut().unwrap().deadlines =
             BTreeMap::from([("firewall".into(), Some(90))]);
         r.device.deadlines = BTreeMap::from([("firewall".into(), Some(90))]);
-        assert_eq!(name(judge_accept(&mut oracle_after_change(), &r)), None);
+        assert_eq!(name(judge_accept(&mut oracle_failing_firewall(), &r)), None);
         r.device.deadlines = BTreeMap::from([("firewall".into(), Some(3_690))]);
         assert_eq!(
-            name(judge_accept(&mut oracle_after_change(), &r)).as_deref(),
+            name(judge_accept(&mut oracle_failing_firewall(), &r)).as_deref(),
             Some("I4-accept-keeps-stored-deadlines")
         );
         r.device.deadlines = BTreeMap::from([("firewall".into(), None)]);
         assert_eq!(
-            name(judge_accept(&mut oracle_after_change(), &r)).as_deref(),
+            name(judge_accept(&mut oracle_failing_firewall(), &r)).as_deref(),
             Some("I4-accept-keeps-stored-deadlines")
         );
         let mut r = accept_reply(NEW, NEW);
         r.device_before.as_mut().unwrap().access_until = Some(500);
         assert_eq!(
-            name(judge_accept(&mut oracle_after_change(), &r)).as_deref(),
+            name(judge_accept(&mut oracle_failing_firewall(), &r)).as_deref(),
             Some("I4-accept-keeps-access-end")
         );
     }
@@ -3596,6 +3711,56 @@ mod tests {
         vec![(control.to_owned(), 50)]
     }
 
+    /// The model holds the failure that `listed` shows for the firewall.
+    fn oracle_failing_firewall() -> Oracle {
+        let mut o = oracle_after_change();
+        o.failing.insert(
+            "firewall".into(),
+            Fail {
+                since: 50,
+                known: true,
+                cause: Cause::Value,
+            },
+        );
+        o
+    }
+
+    #[test]
+    fn a_failing_row_that_the_model_holds_no_failure_for_is_found_at_an_accept() {
+        // The row is in the list before the accept and after it: it is no excuse.
+        let mut r = accept_reply(NEW, NEW);
+        r.device_before.as_mut().unwrap().failing = listed("firewall");
+        r.device.failing = listed("firewall");
+        assert_eq!(
+            name(judge_accept(&mut oracle_after_change(), &r)).as_deref(),
+            Some("I3-passing-value-clears")
+        );
+        assert_eq!(name(judge_accept(&mut oracle_failing_firewall(), &r)), None);
+        // The start of the row is not the start of the failure.
+        r.device_before.as_mut().unwrap().failing = vec![("firewall".into(), 500)];
+        r.device.failing = vec![("firewall".into(), 500)];
+        assert_eq!(
+            name(judge_accept(&mut oracle_failing_firewall(), &r)).as_deref(),
+            Some("I3-failure-start-kept")
+        );
+    }
+
+    #[test]
+    fn a_repeated_key_is_an_error_as_the_client_reads_it() {
+        for text in [
+            r#"{"status":"denied","warnings":null,"warnings":[]}"#,
+            r#"{"a":[{"b":1,"b":1}]}"#,
+        ] {
+            assert!(strict_json(text).is_err(), "{text}");
+            assert!(serde_json::from_str::<Value>(text).is_ok(), "{text}");
+        }
+        assert_eq!(
+            strict_json(r#"{"a":[1,2.5,null,"x",true],"b":{"c":-3}}"#).ok(),
+            serde_json::from_str::<Value>(r#"{"a":[1,2.5,null,"x",true],"b":{"c":-3}}"#).ok()
+        );
+        assert!(strict_json(r#"{"a":1} x"#).is_err());
+    }
+
     #[test]
     fn an_accept_ends_the_wait_for_the_owner_and_keeps_a_failing_value() {
         let value = Fail {
@@ -3863,6 +4028,37 @@ mod tests {
         r.records[0].controls[0].first_failed_at = Some(500);
         assert_eq!(
             name(judged(&mut Oracle::default(), &r)).as_deref(),
+            Some("I5-future-claim-record-shows-the-held-start")
+        );
+        // The model holds the start too: the same start, and the deadline of the grace of the value.
+        let held = || {
+            let mut o = Oracle::default();
+            o.failing.insert(
+                "firewall".into(),
+                Fail {
+                    since: 100,
+                    known: true,
+                    cause: Cause::Value,
+                },
+            );
+            o
+        };
+        r.device.failing = vec![("firewall".into(), 100)];
+        r.records[0].controls[0].first_failed_at = Some(100);
+        r.records[0].controls[0].deadline = Some(100 + FIREWALL_GRACE);
+        assert_eq!(name(judged(&mut held(), &r)), None);
+        for deadline in [None, Some(100 + 5), Some(100 + 2 * DAY)] {
+            r.records[0].controls[0].deadline = deadline;
+            assert_eq!(
+                name(judged(&mut held(), &r)).as_deref(),
+                Some("I5-future-claim-record-shows-the-held-start"),
+                "{deadline:?}"
+            );
+        }
+        r.records[0].controls[0].deadline = Some(100 + FIREWALL_GRACE);
+        r.records[0].controls[0].first_failed_at = Some(101);
+        assert_eq!(
+            name(judged(&mut held(), &r)).as_deref(),
             Some("I5-future-claim-record-shows-the-held-start")
         );
         r.records[0].controls[0].first_failed_at = Some(100);
