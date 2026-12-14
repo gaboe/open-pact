@@ -1,8 +1,13 @@
 //! The check command: dry run, report, JSON, and the run itself.
 
+use crate::claim;
+use crate::device_config;
+use crate::json_out;
+use crate::schedule;
 use crate::{
-    Home, WizardResume, client_command, last_claim_denied, print_log_upgrade, run, wizard_resume,
+    Home, WizardResume, client_command, last_claim_denied, print_log_upgrade, wizard_resume,
 };
+use anyhow::Result;
 #[cfg(test)]
 use serde_json::json;
 use std::path::Path;
@@ -74,9 +79,9 @@ pub(crate) async fn check_impl(
 
 /// What one `check` came to: the exit code of the CLI, and either the claim the gateway answered
 /// or the reason there is none.
-struct CheckRun {
-    code: ExitCode,
-    report: Result<json_out::ClaimReport, String>,
+pub(crate) struct CheckRun {
+    pub(crate) code: ExitCode,
+    pub(crate) report: Result<json_out::ClaimReport, String>,
 }
 
 /// Sends the claim like `check`. It runs under [`json_out::scope`], which keeps the claim.

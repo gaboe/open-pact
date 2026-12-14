@@ -1,15 +1,25 @@
 use super::*;
+use crate::background;
+use crate::checks;
+use crate::claim;
+use crate::device_config;
 use crate::device_config::DeviceConfig;
 use crate::fake_gateway::{
     Company, DEMO_MANIFEST, FakeGateway, Witness, checkpoint_of, not_found, snapshot,
 };
+use crate::foreground_value;
+use crate::json_out;
+use crate::locallog;
+use crate::notify;
+use crate::schedule;
+use crate::sent_data;
 use crate::test_support::{
     AGREED, ClaimFixture, EARLIER_PAIR, VpnPair, check_under, check_under_previewed,
     check_with_response_checkpoint, claim_fixture_replying, claim_fixture_slow, claim_posts,
     cosigned_empty_checkpoint, earlier_pair, enrolled_home, enrolled_home_with, every_55_minutes,
-    executable, first_send_pending, grown_checkpoint, job_log_text, json_capture, open_probe,
-    previewed_claim, schedule_state, sent_claim, tick_once, tick_under, unchanged, valid_pair,
-    vpn_schedule, vpn_table, with_password_rule, with_schedule, witnessed_manifest,
+    first_send_pending, grown_checkpoint, job_log_text, json_capture, open_probe, previewed_claim,
+    schedule_state, sent_claim, tick_once, tick_under, unchanged, valid_pair, vpn_schedule,
+    vpn_table, with_password_rule, with_schedule, witnessed_manifest,
 };
 use crate::{Enrolment, commitment, manifest_change_notice};
 use open_pact_core::{

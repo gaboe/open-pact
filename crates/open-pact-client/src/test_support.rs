@@ -2,6 +2,7 @@
 
 #[cfg(windows)]
 use crate::VPN_DIR;
+use crate::check::check_preview;
 use crate::device_config::DeviceConfig;
 use crate::device_key::DeviceKey;
 use crate::fake_gateway::{
@@ -12,8 +13,7 @@ use crate::host::Host;
 use crate::json_out::JoinStep;
 use crate::session::Session;
 use crate::{
-    Enrolment, Home, JoinAction, LOG_CHECKPOINT, Pins, PlanInputs, check, check_preview,
-    commitment, setup_device,
+    Enrolment, Home, JoinAction, LOG_CHECKPOINT, Pins, PlanInputs, check, commitment, setup_device,
 };
 use crate::{checks, claim, device_config, json_out, schedule};
 use anyhow::Result;

@@ -140,8 +140,7 @@ pub(crate) use approval::{
     APPROVAL_POLL_INTERVAL, WaitError, print_approved_next_step, setup_pending, wait_after_join,
 };
 pub(crate) use check::{
-    check, check_dry_run, check_impl, check_json, check_preview, check_report, check_run,
-    record_verified_send,
+    check, check_dry_run, check_impl, check_json, check_report, check_run, record_verified_send,
 };
 pub use checks::fix_hint_for_rule_requiring;
 pub(crate) use claim::{
@@ -2845,12 +2844,8 @@ mod tests {
         witnessed_join_fixture, witnessed_manifest,
     };
     use open_pact_core::Checkpoint;
-    use open_pact_core::Entry;
-    use open_pact_core::EntryKind;
     use open_pact_core::LogHash;
-    use open_pact_core::MyEntries;
     use open_pact_core::Note;
-    use open_pact_core::verify_claim;
 
     #[cfg(unix)]
     #[test]
@@ -3140,8 +3135,7 @@ mod tests {
     use std::fs;
 
     use fake_gateway::{
-        Company, DEMO_MANIFEST, FakeGateway, Reply, Witness, checkpoint_of, not_found, serve_log,
-        snapshot,
+        Company, DEMO_MANIFEST, FakeGateway, Reply, Witness, not_found, serve_log, snapshot,
     };
 
     #[tokio::test]
