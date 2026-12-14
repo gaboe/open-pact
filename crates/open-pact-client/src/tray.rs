@@ -1,7 +1,7 @@
 //! The LaunchAgent of the menu bar item (macOS). The app installs it, the uninstall and the item
-//! itself remove it. One agent belongs to one home: its id carries the same hash as the id of the
-//! job. The agent holds no association with the app bundle: the job has one, and one entry in
-//! System Settings must not switch both.
+//! itself remove it. One agent belongs to one home: its id carries the hash of the home path as
+//! given, as the id of the job does. The agent holds no association with the app bundle: the job
+//! has one, and one entry in System Settings must not switch both.
 
 use std::path::{Path, PathBuf};
 
@@ -259,21 +259,18 @@ impl Launchd {
     }
 }
 
-/// The id of the agent of `home`.
+/// The id of the agent of `home`, from the path as given: the path that the agent starts the item
+/// with, and that the item hashes again for its own check. A link in it is not followed, so a
+/// folder that moves behind a link does not change the id of an agent that is registered.
 pub(crate) fn label(home: &Path) -> Result<String> {
-    let home = schedule::schedule_home(home, true)?;
-    Ok(format!(
-        "org.open-pact.tray.{}",
-        schedule::home_hash(&home)?
-    ))
+    Ok(format!("org.open-pact.tray.{}", schedule::home_hash(home)?))
 }
 
 fn plist(label: &str, home: &Path, tray: &Path, client: &Path) -> Result<String> {
-    let home = schedule::schedule_home(home, true)?;
     let args = [
         text(tray)?,
         "--home",
-        text(&home)?,
+        text(home)?,
         "--client",
         text(client)?,
     ]
@@ -522,6 +519,28 @@ esac
         assert_ne!(one, two);
         assert!(one.starts_with("org.open-pact.tray."), "{one}");
         assert_eq!(one.len(), "org.open-pact.tray.".len() + 16);
+    }
+
+    #[test]
+    fn a_home_behind_a_link_keeps_one_agent_for_ensure_remove_and_the_item() {
+        let fixture = Fixture::new();
+        let moved = fixture.dir.path().join("moved-home");
+        std::fs::rename(&fixture.home, &moved).unwrap();
+        std::os::unix::fs::symlink(&moved, &fixture.home).unwrap();
+        assert_ne!(
+            label(&fixture.home).unwrap(),
+            label(&moved).unwrap(),
+            "the id follows the path as given"
+        );
+        fixture.ensure(TRAY).unwrap();
+        let text = std::fs::read_to_string(fixture.plist_file()).unwrap();
+        assert!(
+            text.contains(&format!("<string>{}</string>", fixture.home.display())),
+            "{text}"
+        );
+        assert!(fixture.launchd.remove(&fixture.home).unwrap());
+        assert!(!fixture.plist_file().exists());
+        assert_eq!(fixture.launchd.observe(&fixture.home).unwrap(), None);
     }
 
     #[test]

@@ -72,6 +72,7 @@ fn each_state_shows_its_line_and_its_colour() {
         let dump = fixture.dump(Some(state));
         assert_eq!(titles(&dump)[0], line, "{state}");
         assert_eq!(dump["icon"], icon, "{state}");
+        assert_eq!(dump["state"], state, "{state}");
     }
 }
 
@@ -142,4 +143,61 @@ fn a_copy_that_launchd_did_not_start_leaves_at_once() {
         .output()
         .unwrap();
     assert_eq!(output.status.code(), Some(2));
+}
+
+/// A start by launchd of a hidden icon removes the agent. The `launchctl` is a stub on `PATH`
+/// that logs each call; the agent file is in the temporary HOME.
+#[test]
+fn a_hidden_icon_removes_its_agent_when_launchd_starts_the_item() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fixture = Fixture::new();
+    let root = fixture.dir.path();
+    let settings = root.join("Library/Application Support/open-pact-app/settings.json");
+    std::fs::write(&settings, r#"{"language":"en","menu_bar":"hidden"}"#).unwrap();
+    let home = root.join("client-home");
+    let client = root.join("open-pact-client");
+    let label = open_pact_client::Session::open(Some(home.clone()), client.clone())
+        .unwrap()
+        .tray_label()
+        .unwrap();
+    let agents = root.join("Library/LaunchAgents");
+    std::fs::create_dir_all(&agents).unwrap();
+    let plist = agents.join(format!("{label}.plist"));
+    std::fs::write(&plist, "<plist/>").unwrap();
+    let stub = root.join("bin");
+    std::fs::create_dir(&stub).unwrap();
+    let calls = root.join("calls");
+    let loaded = root.join("loaded");
+    std::fs::write(&loaded, "").unwrap();
+    let launchctl = stub.join("launchctl");
+    std::fs::write(
+        &launchctl,
+        format!(
+            "#!/bin/sh\necho \"$1\" >> '{calls}'\ncase \"$1\" in\n  print) test -f '{loaded}' || exit 113 ;;\n  bootout) rm -f '{loaded}' ;;\n  *) exit 99 ;;\nesac\n",
+            calls = calls.display(),
+            loaded = loaded.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&launchctl, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_open-pact-tray"))
+        .env("HOME", root)
+        .env("PATH", format!("{}:/usr/bin:/bin", stub.display()))
+        .env("XPC_SERVICE_NAME", &label)
+        .arg("--home")
+        .arg(&home)
+        .arg("--client")
+        .arg(&client)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!plist.exists(), "the agent file is removed");
+    let log = std::fs::read_to_string(&calls).unwrap();
+    assert!(log.lines().any(|call| call == "bootout"), "{log}");
 }

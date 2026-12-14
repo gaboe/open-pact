@@ -148,6 +148,7 @@ impl Items {
         self.check_now.setEnabled(menu.check_enabled);
         title(&self.open_app, menu.open_app);
         title(&self.hide, hide_text.unwrap_or(menu.hide));
+        self.hide.setEnabled(menu.hide_enabled);
     }
 }
 
@@ -185,7 +186,7 @@ struct Ivars {
     home: PathBuf,
     client: PathBuf,
     exe: PathBuf,
-    exe_at_start: Option<FileId>,
+    exe_at_start: FileId,
     items: Items,
     icons: Vec<(Icon, Retained<NSImage>)>,
     item: RefCell<Option<Retained<NSStatusItem>>>,
@@ -243,7 +244,13 @@ thread_local! {
 }
 
 impl Tray {
-    fn new(mtm: MainThreadMarker, args: &Args, client: PathBuf, exe: PathBuf) -> Retained<Self> {
+    fn new(
+        mtm: MainThreadMarker,
+        args: &Args,
+        client: PathBuf,
+        exe: PathBuf,
+        exe_at_start: FileId,
+    ) -> Retained<Self> {
         let icons = [Icon::Ok, Icon::Off, Icon::Stale, Icon::Blocked]
             .into_iter()
             .filter_map(|icon| icon_image(icon).map(|image| (icon, image)))
@@ -251,7 +258,7 @@ impl Tray {
         let this = mtm.alloc::<Self>().set_ivars(Ivars {
             home: args.home.clone(),
             client,
-            exe_at_start: run::file_id(&exe),
+            exe_at_start,
             exe,
             items: Items::new(mtm),
             icons,
@@ -304,11 +311,17 @@ impl Tray {
         self.refresh();
     }
 
-    /// Leaves when the home or the program is gone or changed; otherwise reads the state again and
-    /// shows it.
+    /// Leaves when the home or the program is gone or changed, but not while a check runs: the
+    /// end of the check refreshes again. Otherwise reads the state again and shows it.
     fn refresh(&self) {
         let iv = self.ivars();
-        let leave = run::leave(iv.home.is_dir(), iv.exe_at_start, run::file_id(&iv.exe));
+        let running = iv.live.borrow().check == Check::Running;
+        let leave = run::leave(
+            iv.home.is_dir(),
+            iv.exe_at_start,
+            run::file_id(&iv.exe),
+            running,
+        );
         match leave {
             Some(Leave::HomeGone) => {
                 // The agent file goes first and the bootout ends this process, so nothing starts it
@@ -422,16 +435,21 @@ impl Tray {
     }
 }
 
-/// The entry point of the item.
+/// The application object, as an accessory: no Dock icon and no menu bar of its own.
+fn application(mtm: MainThreadMarker) -> Retained<NSApplication> {
+    let app = NSApplication::sharedApplication(mtm);
+    app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
+    app
+}
+
+/// The entry point of the item. A start that shows nothing leaves before AppKit starts.
 pub fn main(args: Args) -> ExitCode {
     let Some(mtm) = MainThreadMarker::new() else {
         eprintln!("open-pact-tray: not on the main thread");
         return ExitCode::from(1);
     };
-    let app = NSApplication::sharedApplication(mtm);
-    app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
     if args.dump_menu {
-        return dump_menu(mtm, &args, &app);
+        return dump_menu(mtm, &args, &application(mtm));
     }
     let Some(client) = args.client.clone() else {
         return ExitCode::from(2);
@@ -474,7 +492,14 @@ pub fn main(args: Args) -> ExitCode {
                 eprintln!("open-pact-tray: cannot find its own program");
                 return ExitCode::from(1);
             };
-            let tray = Tray::new(mtm, &args, client, exe);
+            // A program that is gone at the start is a program that changed: leave, and launchd
+            // does not start it again.
+            let Some(exe_at_start) = run::file_id(&exe) else {
+                eprintln!("open-pact-tray: its program is gone");
+                return ExitCode::SUCCESS;
+            };
+            let app = application(mtm);
+            let tray = Tray::new(mtm, &args, client, exe, exe_at_start);
             tray.install(mtm);
             TRAY.set(Some(tray));
             app.run();
@@ -519,7 +544,7 @@ fn dump_menu(mtm: MainThreadMarker, args: &Args, app: &NSApplication) -> ExitCod
     };
     let dump = serde_json::json!({
         "activation_policy": policy,
-        "state": reading.state,
+        "state": state,
         "icon": icon_name(model::look(state)),
         "items": rows,
     });

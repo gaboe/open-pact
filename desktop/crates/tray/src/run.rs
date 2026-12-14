@@ -119,11 +119,19 @@ pub enum Leave {
     ProgramChanged,
 }
 
-/// Whether the item must leave. A program that is gone counts as a change.
-pub fn leave(home_exists: bool, at_start: Option<FileId>, now: Option<FileId>) -> Option<Leave> {
-    if !home_exists {
+/// Whether the item must leave. A program that is gone counts as a change. While a check runs it
+/// stays, because the exit ends the check; the end of the check asks again.
+pub fn leave(
+    home_exists: bool,
+    at_start: FileId,
+    now: Option<FileId>,
+    check_running: bool,
+) -> Option<Leave> {
+    if check_running {
+        None
+    } else if !home_exists {
         Some(Leave::HomeGone)
-    } else if at_start != now {
+    } else if Some(at_start) != now {
         Some(Leave::ProgramChanged)
     } else {
         None
@@ -181,14 +189,28 @@ mod tests {
 
     #[test]
     fn the_item_leaves_for_a_gone_home_and_a_changed_or_gone_program() {
-        let before = Some((1, 10));
-        assert_eq!(leave(true, before, before), None);
-        assert_eq!(leave(false, before, before), Some(Leave::HomeGone));
+        let before = (1, 10);
+        assert_eq!(leave(true, before, Some(before), false), None);
         assert_eq!(
-            leave(true, before, Some((1, 11))),
+            leave(false, before, Some(before), false),
+            Some(Leave::HomeGone)
+        );
+        assert_eq!(
+            leave(true, before, Some((1, 11)), false),
             Some(Leave::ProgramChanged)
         );
-        assert_eq!(leave(true, before, None), Some(Leave::ProgramChanged));
+        assert_eq!(
+            leave(true, before, None, false),
+            Some(Leave::ProgramChanged)
+        );
+    }
+
+    #[test]
+    fn a_running_check_keeps_the_item_until_it_ends() {
+        let before = (1, 10);
+        assert_eq!(leave(false, before, Some(before), true), None);
+        assert_eq!(leave(true, before, Some((1, 11)), true), None);
+        assert_eq!(leave(true, before, None, true), None);
     }
 
     #[test]

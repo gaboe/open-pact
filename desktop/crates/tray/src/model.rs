@@ -38,6 +38,8 @@ pub struct Menu {
     pub last_check: String,
     pub check_now: &'static str,
     pub check_enabled: bool,
+    /// Hide ends the process, and with it a running check, so it waits for the check.
+    pub hide_enabled: bool,
     pub open_app: &'static str,
     pub hide: &'static str,
 }
@@ -60,6 +62,7 @@ pub fn menu(
             Check::Running => tray.checking,
         },
         check_enabled: check == Check::Idle,
+        hide_enabled: check == Check::Idle,
         open_app: tray.open_app,
         hide: tray.hide,
     }
@@ -125,6 +128,8 @@ mod tests {
         assert!(idle.check_enabled);
         assert_eq!(idle.check_now, "Check now");
         assert!(!running.check_enabled);
+        assert!(idle.hide_enabled);
+        assert!(!running.hide_enabled);
         assert_eq!(running.check_now, "Checking…");
     }
 
