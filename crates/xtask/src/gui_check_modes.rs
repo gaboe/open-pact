@@ -143,6 +143,11 @@ const CASES: &[Case] = &[
         sample: None,
         langs: &["cs"],
     },
+    Case {
+        script: "menu-bar-switch",
+        sample: None,
+        langs: &["en", "cs"],
+    },
 ];
 
 /// The variables that select the mode of a run. They leave the inherited environment first, so a
@@ -285,13 +290,13 @@ mod tests {
     }
 
     #[test]
-    fn test_full_matrix_has_84_distinct_runs() {
+    fn test_full_matrix_has_92_distinct_runs() {
         let runs = matrix(Path::new("/d"), Path::new("/o"), None);
-        assert_eq!(runs.len(), 84);
+        assert_eq!(runs.len(), 92);
         let mut unique = names(&runs);
         unique.sort_unstable();
         unique.dedup();
-        assert_eq!(unique.len(), 84);
+        assert_eq!(unique.len(), 92);
     }
 
     #[test]
