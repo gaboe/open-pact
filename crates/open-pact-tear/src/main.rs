@@ -964,6 +964,10 @@ impl Sys {
         if join.code != 0 {
             return Err(format!("client join failed: {}", join.all()));
         }
+        // The client reads every answer of the join with its own rule: a repeated key or a field
+        // of another type in one of them is a finding, whatever the client then did.
+        strict_answers(&sys.proxy.seen.since(0), |_| false)
+            .map_err(|e| format!("client join: {e}"))?;
         let pem =
             std::fs::read_to_string(sys.home.join("device-dev.pem")).map_err(|e| e.to_string())?;
         sys.key = dev_key::from_pem(&pem).map_err(|e| e.to_string())?;
@@ -1063,18 +1067,15 @@ impl Sys {
             }
             Err(_) => return Ok(false),
         };
-        Ok({
-            // The answer is ours when its manifest is the enforced one and the key that signed
-            // it is the company key of this trial's invitation.
-            let manifest = answer["toml"]
-                .as_str()
-                .and_then(|toml| manifest_hash(toml.as_bytes()).ok());
-            let key = serde_json::from_value::<PublicKey>(answer["company"]["key"].clone())
-                .ok()
-                .map(|key| key.fingerprint());
-            manifest.as_deref() == Some(self.enforced.as_str())
-                && key.is_some_and(|key| key == self.company_fingerprint)
-        })
+        // A JSON answer whose fields the client cannot read is an error, never a retry: a later
+        // valid answer must not hide it.
+        let (toml, key) =
+            manifest_fields(&answer).map_err(|e| format!("GET /v1/manifest at start: {e}"))?;
+        // The answer is ours when its manifest is the enforced one and the key that signed it is
+        // the company key of this trial's invitation.
+        let manifest = manifest_hash(toml.as_bytes()).ok();
+        Ok(manifest.as_deref() == Some(self.enforced.as_str())
+            && key.fingerprint() == self.company_fingerprint)
     }
 
     fn gateway_log_tail(&self) -> String {
@@ -1440,6 +1441,11 @@ impl Sys {
             .err()
             .map(|e| format!("the client cannot read the answer: {e}"));
         reply.unreadable = client_cannot_read(&answer);
+        // A repeated key is the finding of this answer: the last value of a repeated
+        // `certificate_pem` is not the one the client reads, so it is not parsed.
+        if reply.repeats.is_some() {
+            return Ok(());
+        }
         let strings = |v: &Value| -> Vec<String> {
             v.as_array()
                 .map(|a| {
@@ -1641,6 +1647,17 @@ fn claim_sent(exchange: &Exchange) -> Result<ClaimSent, String> {
     })
 }
 
+/// What the client needs from the answer of `GET /v1/manifest`: the `toml` text and the company
+/// key. A missing field, a field of another type and an explicit null are each an error.
+fn manifest_fields(answer: &Value) -> Result<(&str, PublicKey), String> {
+    let toml = answer["toml"]
+        .as_str()
+        .ok_or("toml is missing or not a text")?;
+    let key = serde_json::from_value::<PublicKey>(answer["company"]["key"].clone())
+        .map_err(|_| "company.key is missing or no key".to_owned())?;
+    Ok((toml, key))
+}
+
 /// Reads every answer of the gateway in `seen` (but those `skip` names) the way the client does.
 /// A repeated key is an error at any depth. An answer that the client reads as JSON (the nonce,
 /// the manifest, the claim, the accept, any other answer with a 2xx status that is not a log text)
@@ -1677,14 +1694,7 @@ fn strict_answers(seen: &[Exchange], skip: impl Fn(&Exchange) -> bool) -> Result
                     return Err(format!("{what}: nonce is missing or not a text"));
                 }
                 "/v1/manifest" => {
-                    if !answer["toml"].is_string() {
-                        return Err(format!("{what}: toml is missing or not a text"));
-                    }
-                    if serde_json::from_value::<PublicKey>(answer["company"]["key"].clone())
-                        .is_err()
-                    {
-                        return Err(format!("{what}: company.key is missing or no key"));
-                    }
+                    manifest_fields(&answer).map_err(|e| format!("{what}: {e}"))?;
                 }
                 _ => {}
             }
@@ -2563,7 +2573,6 @@ fn judge_consent_warning(r: &Reply, left: i64) -> Result<(), Failure> {
 /// record of it.
 fn judge_claim(o: &mut Oracle, r: &Reply) -> Result<(), Failure> {
     let consent_pending = o.changed && !o.accepted;
-    judge_client_output(r, consent_pending)?;
     if !r.sent {
         // A claim action posts the claim itself. A check that ends with no POST /v1/claim decided
         // nothing, whatever the reason (an answer the client cannot read, a refusal, a crash): it
@@ -2579,6 +2588,7 @@ fn judge_claim(o: &mut Oracle, r: &Reply) -> Result<(), Failure> {
             None => Ok(()),
         };
     }
+    judge_client_output(r, consent_pending)?;
     if let Some(why) = &r.repeats {
         return Err(failure(
             "claim-answer-is-readable-by-the-client",
@@ -4322,6 +4332,26 @@ mod tests {
     }
 
     #[test]
+    fn the_manifest_answer_needs_its_fields_at_start_too() {
+        let key = serde_json::to_value(PublicKey::from(
+            &SigningKey::from_bytes((&[7u8; 32]).into()).expect("signing key"),
+        ))
+        .expect("key");
+        assert!(manifest_fields(&json!({"toml": "x", "company": {"key": key}})).is_ok());
+        for bad in [
+            json!({"toml": null, "company": {"key": key}}),
+            json!({"toml": 5, "company": {"key": key}}),
+            json!({"company": {"key": key}}),
+            json!({"toml": "x", "company": {"key": 5}}),
+            json!({"toml": "x", "company": {"key": null}}),
+            json!({"toml": "x", "company": {}}),
+            json!({"toml": "x"}),
+        ] {
+            assert!(manifest_fields(&bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
     fn a_check_that_sends_no_claim_is_found() {
         let mut r = Reply {
             exit: Some(1),
@@ -4334,6 +4364,17 @@ mod tests {
         );
         r.exit = None;
         assert_eq!(name(judge_claim(&mut Oracle::default(), &r)), None);
+        // A client output that shows ACCEPTED does not hide a check that sent no claim.
+        let r = Reply {
+            exit: Some(0),
+            client_shows_accepted: Some(true),
+            note: "stopped".into(),
+            ..Reply::default()
+        };
+        assert_eq!(
+            name(judge_claim(&mut Oracle::default(), &r)).as_deref(),
+            Some("check-sends-a-claim")
+        );
         let mut r = clean();
         r.repeats = Some("duplicate field `status`".into());
         r.status = String::new();
