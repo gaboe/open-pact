@@ -196,7 +196,7 @@ fn plist(label: &str, home: &Path, tray: &Path, client: &Path) -> Result<String>
     ))
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::*;
 
