@@ -10,7 +10,19 @@ use open_pact_core::{
 use serde::Serialize;
 use serde_json::Value;
 
+use crate::device_key::DeviceKey;
+use crate::{
+    Enrolment, Home, Nonce, Pins, alarm, base, check_scheme, commitment, current_os, http_client,
+    policy_query, preview_controls, read_limited, report_log, retry_delay, sync_checkpoint_quiet,
+    verify_checkpoint_unstored,
+};
 use crate::{ManifestChange, PreviewControl, manifest_change_list, requirement_text};
+use anyhow::Context;
+use open_pact_core::{DeviceAuthPurpose, LogPolicy, MyEntriesRequest, device_auth_statement};
+#[cfg(test)]
+use serde_json::json;
+use std::process::ExitCode;
+use std::time::Duration;
 
 /// What the Company rules screen and `manifest history` show.
 #[derive(Debug, Serialize)]
@@ -507,10 +519,200 @@ pub(crate) fn not_checked_lines(split_views_allowed: bool) -> Vec<String> {
     }
 }
 
+/// `manifest history`: the signed manifest and the company's stored versions, each checked against
+/// the log. Writes no file.
+pub(crate) async fn company_rules(home: &Home, insecure_dev: bool) -> Result<CompanyRules> {
+    let enrolment = home.enrolment()?;
+    check_scheme(&enrolment.gateway, insecure_dev)?;
+    let local = Manifest::parse(&home.read_file("manifest.toml")?)?;
+    if local.hash() != &enrolment.manifest {
+        bail!("manifest.toml no longer matches the hash you signed");
+    }
+    let os = current_os()?;
+    let current = preview_controls(local.body(), os);
+    let terms = rules::terms_of(local.body(), &enrolment.gateway, os);
+    let history = match fetch_history(home, &enrolment, &local).await {
+        Ok(history) => history,
+        Err(error) => History::NotChecked {
+            reason: format!("{error:#}"),
+        },
+    };
+    Ok(CompanyRules {
+        signed_hash: enrolment.manifest.clone(),
+        current,
+        terms,
+        history,
+        split_views_allowed: rules::split_views_allowed(local.body().log.as_ref()),
+    })
+}
+
+/// The network part of `company_rules`: one checkpoint, one history fetch, and the grading. A
+/// failed check of the log is an alarm; any other failure returns as an error. The route is
+/// probed by the fetch itself, after the checkpoint: an older gateway that cannot give a
+/// checkpoint (503) ends as `NotChecked` before its 404 is seen.
+async fn fetch_history(home: &Home, enrolment: &Enrolment, local: &Manifest) -> Result<History> {
+    let http = http_client()?;
+    let policy = local.body().log.as_ref();
+    let verified =
+        match sync_checkpoint_quiet(&http, home, &enrolment.gateway, policy, false).await? {
+            Ok(checkpoint) => checkpoint,
+            Err(changed) => return Ok(History::Alarm { reason: changed }),
+        };
+    let body = match history_once(&http, home, enrolment, policy).await? {
+        HistoryReply::Body(body) => body,
+        HistoryReply::Missing => return Ok(History::Unavailable),
+        HistoryReply::Busy(delay) => {
+            tokio::time::sleep(delay).await;
+            match history_once(&http, home, enrolment, policy).await? {
+                HistoryReply::Body(body) => body,
+                HistoryReply::Missing => return Ok(History::Unavailable),
+                HistoryReply::Busy(_) => bail!(
+                    "The gateway could not give a checkpoint your policy accepts (503). Try again shortly."
+                ),
+            }
+        }
+    };
+    let response: ManifestHistory =
+        serde_json::from_slice(&body).context("the history is not readable JSON")?;
+    let pins = Pins::load(home)?;
+    let checkpoint = match verify_checkpoint_unstored(
+        &http,
+        &enrolment.gateway,
+        &pins.log,
+        policy,
+        Some(&verified),
+        &response.checkpoint,
+    )
+    .await?
+    {
+        Ok(checkpoint) => checkpoint,
+        Err(error) => {
+            return Ok(History::Alarm {
+                reason: error.alarm_text(),
+            });
+        }
+    };
+    let commitment_text = commitment(enrolment)?;
+    Ok(rules::verify_history(
+        &response,
+        local,
+        &commitment_text,
+        &checkpoint,
+    ))
+}
+
+/// The largest `/v1/manifest/history` body the client reads.
+const MAX_HISTORY_BYTES: usize = 8 * 1024 * 1024;
+
+/// What one POST to `/v1/manifest/history` answered.
+enum HistoryReply {
+    Body(Vec<u8>),
+    /// 404: a gateway that has no history route.
+    Missing,
+    /// 503: the wait to use before one more try.
+    Busy(Duration),
+}
+
+/// One fetch with a new nonce, as `fetch_my_entries_once` makes it.
+async fn history_once(
+    http: &reqwest::Client,
+    home: &Home,
+    enrolment: &Enrolment,
+    policy: Option<&LogPolicy>,
+) -> Result<HistoryReply> {
+    let device = DeviceKey::load(&home.0)?;
+    let gateway = base(&enrolment.gateway);
+    let nonce: Nonce = http
+        .post(format!("{gateway}/v1/nonce"))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let statement = device_auth_statement(
+        DeviceAuthPurpose::ManifestHistory,
+        &enrolment.device,
+        &nonce.nonce,
+    );
+    let request = MyEntriesRequest {
+        pseudonym: enrolment.device.clone(),
+        nonce: nonce.nonce,
+        device_key: device.public_key(),
+        signature: device.sign(&statement)?,
+    };
+    let response = http
+        .post(format!(
+            "{gateway}/v1/manifest/history{}",
+            policy_query(policy)
+        ))
+        .json(&request)
+        .send()
+        .await?;
+    match response.status() {
+        reqwest::StatusCode::NOT_FOUND => Ok(HistoryReply::Missing),
+        reqwest::StatusCode::SERVICE_UNAVAILABLE => Ok(HistoryReply::Busy(retry_delay(&response))),
+        _ => {
+            let body = read_limited(response.error_for_status()?, MAX_HISTORY_BYTES).await?;
+            Ok(HistoryReply::Body(body))
+        }
+    }
+}
+
+/// Runs `manifest history --json` and prints its document, or its error.
+pub(crate) async fn company_rules_json(
+    home: &Home,
+    insecure_dev: bool,
+    json: std::sync::Arc<json_out::Json>,
+) -> ExitCode {
+    json_out::scope(json, async {
+        match company_rules(home, insecure_dev).await {
+            Ok(rules) => {
+                json_out::document(&rules);
+                json_out::settle(ExitCode::SUCCESS)
+            }
+            Err(error) => json_out::settle(json_out::failed(&format!("{error:#}"))),
+        }
+    })
+    .await
+}
+
+/// Runs `manifest history` and prints its text. An alarm is reported as the log check reports
+/// one, and exits 2; a history that could not be checked is an error.
+pub(crate) async fn company_rules_text(home: &Home, insecure_dev: bool) -> Result<ExitCode> {
+    let rules = company_rules(home, insecure_dev).await?;
+    match &rules.history {
+        History::Unavailable => {
+            for line in rules::unavailable_lines(rules.split_views_allowed) {
+                println!("{line}");
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        History::Alarm { reason } => {
+            report_log(alarm(reason), home);
+            Ok(ExitCode::from(2))
+        }
+        History::NotChecked { reason } => {
+            for line in rules::not_checked_lines(rules.split_views_allowed) {
+                println!("{line}");
+            }
+            bail!("{reason}")
+        }
+        History::Checked { .. } => {
+            for line in rules::history_lines(&rules) {
+                println!("{line}");
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::fake_gateway::checkpoint_of;
+    use crate::fake_gateway::{Company, FakeGateway, Witness, not_found};
+    use crate::test_support::{enrolled_home_with, home_files, witnessed_manifest};
+    use crate::{Command, ManifestCommand, prints_json};
     use open_pact_core::{Entry, EntryWithProof, LogHash, inclusion_proof};
     use serde_json::json;
 
@@ -1179,5 +1381,88 @@ mod tests {
         let disk = &terms.systems[0].controls[0];
         assert_eq!(disk.id, "disk_encryption");
         assert_eq!(disk.description, None);
+    }
+
+    /// The rules that `company_rules` returns when the gateway answers `/v1/manifest/history` with
+    /// `status` and `body`, after a good checkpoint. The call writes no file.
+    async fn rules_from_history_answer(status: u16, body: String) -> (CompanyRules, ManifestHash) {
+        let company = Company::new();
+        let witness = Witness::new();
+        let toml = witnessed_manifest(&witness);
+        let manifest = Manifest::parse(toml.as_bytes()).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let home = enrolled_home_with(dir.path(), "", &company, &toml);
+        let cp = checkpoint_of(
+            company.log.origin(),
+            &[Entry {
+                index: 0,
+                kind: EntryKind::ManifestPublished,
+                data: json!({"manifest": manifest.hash()}),
+            }],
+            1,
+        );
+        let mut note = company.sign(&cp);
+        witness.cosign(
+            &mut note,
+            u64::try_from(time::OffsetDateTime::now_utc().unix_timestamp()).unwrap(),
+        );
+        let published = Company::published(&toml, &company.key);
+        let log = company.log.vkey();
+        let note = note.to_string();
+        let gateway = FakeGateway::start(move |line, _| match line {
+            "GET /v1/manifest" => (200, published.clone()),
+            "GET /v1/log/key" => (200, log.clone()),
+            "GET /v1/log/checkpoint" => (200, note.clone()),
+            "POST /v1/nonce" => (200, json!({"nonce": "history-nonce"}).to_string()),
+            "POST /v1/manifest/history" => (status, body.clone()),
+            _ => not_found(),
+        })
+        .await;
+        let mut enrolment = home.enrolment().unwrap();
+        enrolment.gateway = gateway.url.clone();
+        home.write("enrolment.json", &serde_json::to_vec(&enrolment).unwrap())
+            .unwrap();
+        let before = home_files(&home);
+
+        let rules = company_rules(&home, true).await.unwrap();
+
+        assert_eq!(home_files(&home), before, "the history writes no file");
+        assert_eq!(rules.signed_hash, enrolment.manifest);
+        (rules, enrolment.manifest)
+    }
+
+    #[tokio::test]
+    async fn manifest_history_is_unavailable_on_an_older_gateway_and_writes_nothing() {
+        let (rules, _) = rules_from_history_answer(404, String::new()).await;
+
+        assert!(
+            matches!(rules.history, History::Unavailable),
+            "{:?}",
+            rules.history
+        );
+        // The witnessed manifest of the test needs a cosignature, so it allows no split view.
+        assert!(!rules.split_views_allowed);
+    }
+
+    #[tokio::test]
+    async fn a_history_larger_than_the_limit_is_not_checked() {
+        let body = "x".repeat(MAX_HISTORY_BYTES + 1);
+
+        let (rules, _) = rules_from_history_answer(200, body).await;
+
+        let History::NotChecked { reason } = rules.history else {
+            panic!("expected an unchecked history, got {:?}", rules.history);
+        };
+        assert!(reason.contains("larger than 8 MiB"), "{reason}");
+    }
+
+    #[test]
+    fn manifest_history_json_prints_json_and_the_text_form_does_not() {
+        assert!(prints_json(&Command::Manifest {
+            command: ManifestCommand::History { json: true }
+        }));
+        assert!(!prints_json(&Command::Manifest {
+            command: ManifestCommand::History { json: false }
+        }));
     }
 }
