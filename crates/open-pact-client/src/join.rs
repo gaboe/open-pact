@@ -6,7 +6,12 @@ pub(crate) mod run;
 pub(crate) mod setup;
 pub(crate) mod wizard;
 
-use crate::device_key::{DeviceKey, KeyStore, NeedsElevation};
+use crate::bail;
+use crate::claim;
+use crate::device_config;
+use crate::device_key::{DeviceKey, KeyStore};
+use crate::json_out;
+use crate::uninstall;
 use crate::{
     Enrolment, Home, LEGACY_LOG_HEAD, ManifestChanged, OwnEntries, Pins, PlanInputs,
     PublishedManifest, ReadingCopy, alarm, base, check_scheme, client_command, confirm, current_os,
@@ -15,6 +20,7 @@ use crate::{
     wait_after_join, wizard_enabled, wizard_step,
 };
 use anyhow::Context;
+use anyhow::Result;
 use open_pact_core::{
     DeviceStatus, Endorsement, EnrolRequest, Invitation, Manifest, Os, Pseudonym, SignedManifest,
     dev_key,

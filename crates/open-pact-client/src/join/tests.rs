@@ -1,20 +1,25 @@
 use super::*;
 use crate::approval::{ApprovalWait, approval_confirmation, approval_exit, approved_next_hint};
+use crate::device_config;
 use crate::device_config::DeviceConfig;
+use crate::device_key;
 use crate::fake_gateway::{
     Company, DEMO_MANIFEST, FakeGateway, Reply, Witness, not_found, serve_log,
 };
+use crate::host;
 use crate::host::Host;
 use crate::join::setup::setup_device;
+use crate::json_out;
 use crate::json_out::{JoinStep, StepState};
+use crate::schedule;
 use crate::session::JoinChoices;
 #[cfg(unix)]
 use crate::test_support::action_names;
 use crate::test_support::{
     answering_host, approval_fixture, claim_fixture_replying, counting_host, demo_manifest,
-    enrolled_home, enrolled_home_with, executable, grown_checkpoint, json_capture,
-    my_entries_response, plan_inputs, put_gateway_in_enrolment, save_approval, session_of,
-    step_log, valid_pair, witnessed_join_fixture, witnessed_manifest,
+    enrolled_home, enrolled_home_with, grown_checkpoint, json_capture, my_entries_response,
+    plan_inputs, put_gateway_in_enrolment, save_approval, session_of, step_log, valid_pair,
+    witnessed_join_fixture, witnessed_manifest,
 };
 use crate::{
     APPROVAL_NEEDED_CODE, APPROVAL_POLL_INTERVAL, ApprovalNeeded, COMPANY_KEY, JOIN_ANSWERS,

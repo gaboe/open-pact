@@ -1,14 +1,16 @@
 //! The join preview: what a join would do, without doing it.
 
+use crate::bail;
+use crate::device_config;
 use crate::device_key::{DeviceKey, KeyStore};
+use crate::json_out;
 use crate::{
     Home, JoinAction, Pins, PlanInputs, PublishedManifest, base, check_scheme, current_os,
     get_json, get_text, http_client, join_plan, stop_for_join,
 };
+use anyhow::Result;
 use open_pact_core::{Invitation, Manifest, ManifestHash, Os};
 use serde::Serialize;
-#[cfg(test)]
-use serde_json::json;
 use std::process::ExitCode;
 
 #[derive(Debug, Serialize)]

@@ -1,11 +1,13 @@
 //! Join for apps and JSON: the stages and the result.
 
+use crate::host;
 use crate::it_text::{ItText, invitation_refusal};
-use crate::uninstall::Enrolled;
+use crate::json_out;
 use crate::{
-    Enrolment, Home, INVITATION_REFUSED, JoinOptions, Toggle, WizardResume, join, resume_join, run,
+    Enrolment, Home, INVITATION_REFUSED, JoinOptions, Toggle, WizardResume, join, resume_join,
     run_wizard, wizard_resume,
 };
+use anyhow::Result;
 use open_pact_core::{DeviceStatus, ManifestHash, Pseudonym};
 use serde::Serialize;
 #[cfg(test)]
@@ -45,9 +47,9 @@ fn join_stage(home: &Home, enrolment: &Enrolment) -> JoinStage {
 
 /// What one join run came to: the exit code of the CLI, and either the result or the last thing
 /// the run said about why it did not finish.
-struct JoinRun {
-    code: ExitCode,
-    finished: Result<JoinResult, anyhow::Error>,
+pub(crate) struct JoinRun {
+    pub(crate) code: ExitCode,
+    pub(crate) finished: Result<JoinResult, anyhow::Error>,
 }
 
 /// The wizard with its questions answered by the caller. It runs under [`json_out::scope`] and

@@ -97,7 +97,6 @@ use std::future::Future;
 use std::io::Write;
 use std::path::Path;
 use std::process::ExitCode;
-use std::time::Duration;
 
 use anyhow::{Result, bail};
 #[cfg(target_os = "macos")]
@@ -112,12 +111,11 @@ pub use device_key::{KeyStore, NEEDS_ELEVATION_CODE, NeedsElevation};
 pub fn device_key_file(home: &std::path::Path) -> Option<std::path::PathBuf> {
     DeviceKey::key_file(home)
 }
-use open_pact_core::{Manifest, ManifestHash};
+use open_pact_core::ManifestHash;
 pub use rules::{
     CheckedVersion, CompanyRules, Comparison, FailReason, History, RulesTerms, SystemControl,
     SystemRules, VersionCheck,
 };
-use serde_json::Value;
 #[cfg(test)]
 use serde_json::json;
 
@@ -187,8 +185,7 @@ pub(crate) use join::wizard::{
     WIZARD_APPROVAL_WAIT, run_wizard, set_wizard_step, stopped_message, wizard_enabled, wizard_step,
 };
 pub(crate) use join::{
-    JoinOptions, device_code, invitation_refused, join, keys_stay_line, owner_flag_says_off,
-    refused_as_revoked, resume_join, save_join_approval,
+    JoinOptions, device_code, join, owner_flag_says_off, resume_join, save_join_approval,
 };
 pub use json_out::{ClaimReport, ControlReport, JoinStep, StepState, WAITING_FOR_JOB};
 pub(crate) use log_command::{commitment, log_head, log_prove, log_show, log_show_json};
@@ -503,20 +500,12 @@ pub async fn catch_panic(future: impl Future<Output = Result<ExitCode>>) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::approval::ApprovalWait;
-    use crate::approval::approval_confirmation;
-    use crate::approval::approval_exit;
-    use crate::approval::approved_next_hint;
-    use crate::device_config::DeviceConfig;
-    use crate::join::setup::setup_device;
     use crate::test_support::{
-        approval_fixture, enrolled_home_with, executable, json_capture, my_entries_response,
-        preview_gateway, put_gateway_in_enrolment, witnessed_join_fixture, witnessed_manifest,
+        approval_fixture, enrolled_home_with, json_capture, my_entries_response, preview_gateway,
+        put_gateway_in_enrolment, witnessed_join_fixture, witnessed_manifest,
     };
-    use open_pact_core::Checkpoint;
-    use open_pact_core::LogHash;
-    use open_pact_core::Note;
-    use std::path::PathBuf;
+    use serde_json::Value;
+    use std::time::Duration;
 
     #[cfg(windows)]
     #[test]
@@ -551,9 +540,7 @@ mod tests {
         );
     }
 
-    use fake_gateway::{
-        Company, DEMO_MANIFEST, FakeGateway, Reply, Witness, not_found, serve_log, snapshot,
-    };
+    use fake_gateway::{Company, DEMO_MANIFEST, FakeGateway, Witness, not_found, serve_log};
 
     #[tokio::test]
     async fn approved_resume_checks_status_when_wizard_is_disabled() {

@@ -3,11 +3,13 @@ use crate::device_config::DeviceConfig;
 use crate::device_key::{NEEDS_ELEVATION_CODE, NeedsElevation};
 use crate::fake_gateway::{Company, FakeGateway, Witness, not_found};
 use crate::it_text::failure_of;
+use crate::join::{invitation_refused, keys_stay_line, refused_as_revoked};
+use crate::json_out;
 use crate::test_support::{
     claim_fixture_replying, grown_checkpoint, json_capture, valid_pair, witnessed_join_fixture,
     witnessed_manifest,
 };
-use crate::{after_approval, device_code, invitation_refused, keys_stay_line, refused_as_revoked};
+use crate::{after_approval, device_code};
 use open_pact_core::{Checkpoint, Invitation, LogHash, PublicKey};
 use serde_json::Value;
 use std::time::Duration;

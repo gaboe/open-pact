@@ -455,6 +455,7 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::claim;
     use crate::fake_gateway::{Company, FakeGateway, Witness, not_found};
     use crate::json_out::StepState;
     use crate::test_support::{
@@ -462,8 +463,9 @@ mod tests {
         join_fixture, session_of, step_log, valid_pair, with_password_rule, witnessed_join_fixture,
         witnessed_manifest,
     };
-    use crate::{JoinStage, PRETEND_JOB_ON, device_code, join, run};
+    use crate::{JoinStage, PRETEND_JOB_ON, device_code};
     use open_pact_core::{Checkpoint, Invitation, LogHash, Manifest, ManifestHash, PublicKey};
+    use serde_json::json;
     use std::time::Duration;
 
     #[test]
