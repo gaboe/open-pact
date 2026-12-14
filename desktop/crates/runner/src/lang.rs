@@ -2,10 +2,12 @@
 //! the system language, and a choice made in the app is saved and wins over the system from then on.
 
 use crate::file_lock;
-use crate::theme::{self, ThemeChoice};
+use crate::theme::ThemeChoice;
 use crate::words::{self, Words};
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::de::{DeserializeOwned, IgnoredAny};
+use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
+use std::collections::BTreeMap;
 use std::io::ErrorKind;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -55,49 +57,27 @@ impl Lang {
 }
 
 /// What the app keeps between starts. Only an explicit choice is stored.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct Settings {
     pub language: Option<Lang>,
     /// Light, Dark or System. A missing or unknown value is System.
-    #[serde(default, deserialize_with = "theme::lenient")]
     pub theme: ThemeChoice,
     /// The version that the app started with last. A first start has none, so a fresh install
-    /// shows no "What's new" notice. A file that was written before this field has none too, and a
-    /// value that is not a string is none, so a damaged version never costs the language or the theme.
-    #[serde(
-        default,
-        deserialize_with = "lenient_version",
-        skip_serializing_if = "Option::is_none"
-    )]
+    /// shows no "What's new" notice. A value that is not a string is none, so a damaged version
+    /// never costs the language or the theme.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub last_seen_version: Option<String>,
     /// Whether the menu bar item shows. A missing or unknown value shows it.
-    #[serde(default, deserialize_with = "lenient_menu_bar")]
     pub menu_bar: MenuBar,
 }
 
 /// Whether the menu bar item of the client shows. Shown is the default.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum MenuBar {
     #[default]
     Shown,
     Hidden,
-}
-
-/// Reads the saved menu bar choice. Only "hidden" hides the item; any other value shows it.
-fn lenient_menu_bar<'de, D: Deserializer<'de>>(deserializer: D) -> Result<MenuBar, D::Error> {
-    Ok(match serde_json::Value::deserialize(deserializer)? {
-        serde_json::Value::String(text) if text == "hidden" => MenuBar::Hidden,
-        _ => MenuBar::Shown,
-    })
-}
-
-/// Reads the saved version. Anything but a string gives none.
-fn lenient_version<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D::Error> {
-    Ok(match serde_json::Value::deserialize(deserializer)? {
-        serde_json::Value::String(text) => Some(text),
-        _ => None,
-    })
 }
 
 /// `open-pact-app/settings.json` in the OS config folder, such as `~/Library/Application Support`.
@@ -110,7 +90,13 @@ pub fn settings_path() -> Option<PathBuf> {
 /// is `Failure::Read`.
 pub fn load(path: &Path) -> Result<Settings, Failure> {
     match retry_busy(&[ERROR_SHARING_VIOLATION], || std::fs::read_to_string(path)) {
-        Ok(text) => serde_json::from_str::<Settings>(&text).map_err(|_| Failure::Damaged),
+        Ok(text) => {
+            let fields = fields_in(&text).ok_or(Failure::Damaged)?;
+            if !language_is_known(&fields) {
+                return Err(Failure::Damaged);
+            }
+            Ok(settings_from(&fields))
+        }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Settings::default()),
         Err(error) if error.kind() == std::io::ErrorKind::InvalidData => Err(Failure::Damaged),
         Err(error) => Err(Failure::Read(error.to_string())),
@@ -225,34 +211,44 @@ impl Failure {
     }
 }
 
-/// The fields of a settings file, each still as its raw text. A save and the menu bar start read
-/// each field on its own, so a value that does not parse (an unknown language, a number too large
-/// for its field) falls back alone and never costs the other fields.
-#[derive(Deserialize)]
-struct SavedFields {
-    language: Option<Box<RawValue>>,
-    theme: Option<Box<RawValue>>,
-    last_seen_version: Option<Box<RawValue>>,
-    menu_bar: Option<Box<RawValue>>,
+/// The fields of a settings file, each still as its raw JSON text. None when the text is not one
+/// JSON object. A key that appears twice keeps its last value.
+fn fields_in(text: &str) -> Option<BTreeMap<String, &RawValue>> {
+    serde_json::from_str(text).ok()
 }
 
-impl SavedFields {
-    /// The settings in `text`, each field read on its own. None when `text` is not a JSON object.
-    fn settings_in(text: &str) -> Option<Settings> {
-        let fields: SavedFields = serde_json::from_str(text).ok()?;
-        Some(Settings {
-            language: field(&fields.language),
-            theme: field(&fields.theme).unwrap_or_default(),
-            last_seen_version: field(&fields.last_seen_version),
-            menu_bar: field(&fields.menu_bar).unwrap_or_default(),
-        })
+/// The settings in the fields of a file. Each field falls back alone, so a value that does not
+/// parse never costs the other fields: an unknown language gives none, a theme that is not a
+/// string is System, and only the string "hidden" hides the menu bar item.
+fn settings_from(fields: &BTreeMap<String, &RawValue>) -> Settings {
+    Settings {
+        language: field(fields, "language"),
+        theme: field::<String>(fields, "theme")
+            .map_or(ThemeChoice::System, |text| ThemeChoice::parse(&text)),
+        last_seen_version: field(fields, "last_seen_version"),
+        menu_bar: match field::<String>(fields, "menu_bar") {
+            Some(text) if text == "hidden" => MenuBar::Hidden,
+            _ => MenuBar::Shown,
+        },
     }
 }
 
-/// The value of one field, or None when the field is missing or does not parse as `T`.
-fn field<T: serde::de::DeserializeOwned>(raw: &Option<Box<RawValue>>) -> Option<T> {
-    raw.as_deref()
-        .and_then(|raw| serde_json::from_str(raw.get()).ok())
+/// The settings in the text of a file, or None when the text is not one JSON object.
+fn settings_in(text: &str) -> Option<Settings> {
+    fields_in(text).map(|fields| settings_from(&fields))
+}
+
+/// One field read as `T`, or None when the field is missing or does not parse as `T`.
+fn field<T: DeserializeOwned>(fields: &BTreeMap<String, &RawValue>, key: &str) -> Option<T> {
+    serde_json::from_str(fields.get(key)?.get()).ok()
+}
+
+/// False only when the language field is present and is not a language this version knows. A
+/// missing or null language is fine.
+fn language_is_known(fields: &BTreeMap<String, &RawValue>) -> bool {
+    fields
+        .get("language")
+        .is_none_or(|raw| serde_json::from_str::<Option<Lang>>(raw.get()).is_ok())
 }
 
 /// The settings that a save keeps. A missing or damaged file keeps the defaults. A file that exists
@@ -260,7 +256,7 @@ fn field<T: serde::de::DeserializeOwned>(raw: &Option<Box<RawValue>>) -> Option<
 /// so that the other choice in the file is not lost.
 fn kept_settings(path: &Path) -> Result<Settings, Failure> {
     match retry_busy(&[ERROR_SHARING_VIOLATION], || std::fs::read_to_string(path)) {
-        Ok(text) => Ok(SavedFields::settings_in(&text).unwrap_or_default()),
+        Ok(text) => Ok(settings_in(&text).unwrap_or_default()),
         Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::InvalidData) => {
             Ok(Settings::default())
         }
@@ -365,10 +361,10 @@ pub fn start_menu_bar(path: Option<&Path>) -> MenuBar {
 /// The menu bar choice in the text of a settings file. A text that is not JSON hides the item. The
 /// other fields do not count, so a value that no other field can read cannot hide the item either.
 fn menu_bar_in(text: &str) -> MenuBar {
-    if serde_json::from_str::<serde::de::IgnoredAny>(text).is_err() {
+    if serde_json::from_str::<IgnoredAny>(text).is_err() {
         return MenuBar::Hidden;
     }
-    SavedFields::settings_in(text).map_or(MenuBar::Shown, |settings| settings.menu_bar)
+    settings_in(text).map_or(MenuBar::Shown, |settings| settings.menu_bar)
 }
 
 /// The version that the app started with last, or None when nothing is saved or the file cannot
@@ -631,8 +627,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("settings.json");
         std::fs::write(&path, r#"{"theme":"dark","other":1e400}"#).unwrap();
-        assert_eq!(save_theme(Some(&path), ThemeChoice::Light), None);
-        assert_eq!(saved_fields(&path)["theme"], "light");
+        assert_eq!(save_choice(Some(&path), Lang::Cs), None);
+        let saved = saved_fields(&path);
+        assert_eq!(saved["theme"], "dark");
+        assert_eq!(saved["language"], "cs");
     }
 
     #[test]
@@ -653,6 +651,79 @@ mod tests {
             std::fs::write(&path, text).unwrap();
             assert_eq!(start_menu_bar(Some(&path)), expected, "{text}");
         }
+    }
+
+    #[test]
+    fn a_menu_bar_object_does_not_hide_the_item() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        std::fs::write(&path, r#"{"language":"cs","menu_bar":{"hidden":null}}"#).unwrap();
+        assert_eq!(start_menu_bar(Some(&path)), MenuBar::Shown);
+        assert_eq!(load(&path).unwrap().menu_bar, MenuBar::Shown);
+        assert_eq!(save_choice(Some(&path), Lang::En), None);
+        assert_eq!(saved_fields(&path)["menu_bar"], "shown");
+    }
+
+    #[test]
+    fn a_json_array_does_not_hide_the_item() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        std::fs::write(&path, r#"["cs","dark","v","hidden"]"#).unwrap();
+        assert_eq!(start_menu_bar(Some(&path)), MenuBar::Shown);
+    }
+
+    #[test]
+    fn a_duplicate_key_keeps_its_last_value_for_the_menu_bar() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        for (text, expected) in [
+            (
+                r#"{"theme":"dark","theme":"light","menu_bar":"hidden"}"#,
+                MenuBar::Hidden,
+            ),
+            (
+                r#"{"menu_bar":"shown","menu_bar":"hidden"}"#,
+                MenuBar::Hidden,
+            ),
+            (
+                r#"{"menu_bar":"hidden","menu_bar":"shown"}"#,
+                MenuBar::Shown,
+            ),
+        ] {
+            std::fs::write(&path, text).unwrap();
+            assert_eq!(start_menu_bar(Some(&path)), expected, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_theme_object_is_saved_as_system() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        std::fs::write(&path, r#"{"language":"cs","theme":{"dark":null}}"#).unwrap();
+        assert_eq!(load(&path).unwrap().theme, ThemeChoice::System);
+        assert_eq!(save_choice(Some(&path), Lang::En), None);
+        assert_eq!(saved_fields(&path)["theme"], "system");
+    }
+
+    #[test]
+    fn a_number_in_the_menu_bar_does_not_stop_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        std::fs::write(
+            &path,
+            r#"{"language":"cs","theme":"dark","menu_bar":1e400}"#,
+        )
+        .unwrap();
+        assert_eq!(start_menu_bar(Some(&path)), MenuBar::Shown);
+        assert_eq!(
+            load(&path),
+            Ok(Settings {
+                language: Some(Lang::Cs),
+                theme: ThemeChoice::Dark,
+                last_seen_version: None,
+                menu_bar: MenuBar::Shown,
+            })
+        );
     }
 
     fn saved_fields(path: &Path) -> serde_json::Value {
