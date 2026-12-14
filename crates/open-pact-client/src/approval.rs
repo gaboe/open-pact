@@ -1,13 +1,20 @@
 //! Waiting for the approval of a device and reading its status.
 
+use crate::device_config;
 use crate::device_key::DeviceKey;
+use crate::home_lock;
+use crate::host;
 use crate::host::Interrupted;
+use crate::json_out;
+use crate::ui;
 use crate::{
     CheckpointVerifyError, Enrolment, Home, JoinOptions, LOG_CHECKPOINT, Nonce, Pins,
-    WIZARD_APPROVAL_WAIT, after_approval, alarm, base, client_command, commitment, device_code,
+    WIZARD_APPROVAL_WAIT, after_approval, base, client_command, commitment, device_code,
     fetch_my_entries_for_wait, is_retryable_http_error, print_claim_log_status, stopped_message,
     verify_checkpoint_unstored, verify_my_entries, wizard_step,
 };
+use anyhow::Result;
+use anyhow::bail;
 use open_pact_core::{
     DeviceAuthPurpose, DeviceStatus, EntryKind, Manifest, MyEntriesRequest, device_auth_statement,
 };
@@ -59,7 +66,7 @@ pub(crate) enum WaitError {
 }
 
 impl WaitError {
-    fn from_error(error: anyhow::Error) -> Self {
+    pub(crate) fn from_error(error: anyhow::Error) -> Self {
         if error.chain().any(|cause| {
             cause
                 .downcast_ref::<reqwest::Error>()
@@ -71,7 +78,7 @@ impl WaitError {
         }
     }
 
-    fn body_error(_error: reqwest::Error) -> Self {
+    pub(crate) fn body_error(_error: reqwest::Error) -> Self {
         Self::Network
     }
 }

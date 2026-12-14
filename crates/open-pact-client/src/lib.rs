@@ -111,13 +111,12 @@ pub fn device_key_file(home: &std::path::Path) -> Option<std::path::PathBuf> {
 #[cfg(test)]
 use open_pact_core::PublicKey;
 use open_pact_core::{
-    AcceptRequest, DeviceAuthPurpose, DeviceStatus, ManifestHistory, MyEntries, MyEntriesRequest,
+    AcceptRequest, DeviceAuthPurpose, DeviceStatus, ManifestHistory, MyEntriesRequest,
     device_auth_statement,
 };
 use open_pact_core::{
-    Checkpoint, Endorsement, EnrolRequest, Entry, EntryKind, Invitation, LogHash, LogPolicy,
-    Manifest, ManifestHash, Note, Os, Pseudonym, SignedManifest, dev_key, schedule_widened,
-    verify_claim,
+    Endorsement, EnrolRequest, Invitation, LogPolicy, Manifest, ManifestHash, Os, Pseudonym,
+    SignedManifest, dev_key, schedule_widened,
 };
 pub use rules::{
     CheckedVersion, CompanyRules, Comparison, FailReason, History, RulesTerms, SystemControl,
@@ -131,8 +130,7 @@ use serde_json::json;
 #[cfg(test)]
 pub(crate) use approval::wait_for_approval;
 pub(crate) use approval::{
-    APPROVAL_POLL_INTERVAL, Approval, ApprovalWait, WaitError, approval_confirmation,
-    approval_exit, approved_next_hint, print_approved_next_step, setup_pending, wait_after_join,
+    APPROVAL_POLL_INTERVAL, WaitError, print_approved_next_step, setup_pending, wait_after_join,
 };
 pub use checks::fix_hint_for_rule_requiring;
 pub(crate) use claim::{
@@ -159,7 +157,7 @@ pub use it_text::{
 pub use json_out::{ClaimReport, ControlReport, JoinStep, StepState, WAITING_FOR_JOB};
 pub(crate) use log_command::{commitment, log_head, log_prove, log_show, log_show_json};
 pub(crate) use log_sync::{
-    CheckpointVerifyError, Consent, LogSync, OwnEntries, Pins, Proof, alarm, b64, device_answer,
+    CheckpointVerifyError, Consent, LogSync, OwnEntries, Pins, alarm, b64, device_answer,
     fetch_my_entries, fetch_my_entries_for_wait, get_checkpoint, policy_query, print_log_upgrade,
     report_log, retry_delay, status_after_log_denial, sync_checkpoint, sync_checkpoint_quiet,
     sync_checkpoint_with, sync_log, sync_log_with, verify_checkpoint, verify_checkpoint_unstored,
@@ -3978,6 +3976,10 @@ pub async fn catch_panic(future: impl Future<Output = Result<ExitCode>>) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::approval::ApprovalWait;
+    use crate::approval::approval_confirmation;
+    use crate::approval::approval_exit;
+    use crate::approval::approved_next_hint;
     use crate::device_config::DeviceConfig;
     use crate::test_support::{
         AGREED, ClaimFixture, EARLIER_PAIR, PASSWORD_RULE, VpnPair, accept_home, action_names,
@@ -3992,6 +3994,13 @@ mod tests {
         vpn_table, with_password_rule, with_schedule, without_schedule, witnessed_join_fixture,
         witnessed_manifest,
     };
+    use open_pact_core::Checkpoint;
+    use open_pact_core::Entry;
+    use open_pact_core::EntryKind;
+    use open_pact_core::LogHash;
+    use open_pact_core::MyEntries;
+    use open_pact_core::Note;
+    use open_pact_core::verify_claim;
 
     #[cfg(unix)]
     #[test]

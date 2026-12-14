@@ -1,4 +1,5 @@
 use super::*;
+use crate::locallog;
 
 /// The list that step 5 would show now, as an app shows it: its lines and what it is bound to.
 #[test]

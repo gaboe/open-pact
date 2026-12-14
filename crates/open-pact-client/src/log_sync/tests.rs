@@ -1,4 +1,5 @@
 use super::*;
+use crate::fake_gateway;
 use crate::fake_gateway::{Company, FakeGateway, Witness, checkpoint_of, not_found};
 use crate::test_support::{enrolled_home_with, witnessed_manifest};
 use crate::{check, http_client};

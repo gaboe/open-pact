@@ -1,10 +1,15 @@
 //! The log commands: head, prove, and show.
 
+use crate::json_out;
+use crate::locallog;
+use crate::sent_data;
 use crate::{
     Enrolment, Home, LOG_CHECKPOINT, LogSync, Pins, alarm, b64, check_scheme, fetch_my_entries,
     http_client, print_log_upgrade, report_log, sync_log, verify_checkpoint, verify_my_entries,
 };
 use anyhow::Context;
+use anyhow::Result;
+use anyhow::bail;
 use open_pact_core::{Manifest, verify_claim};
 use serde_json::Value;
 use sha2::{Digest, Sha256};

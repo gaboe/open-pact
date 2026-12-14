@@ -1,12 +1,15 @@
 //! The transparency log: pins, checkpoint checks, the device entries, and log alarms.
 
 use crate::device_key::DeviceKey;
+use crate::rules;
 use crate::{
     COMPANY_KEY, Enrolment, Home, LEGACY_LOG_HEAD, LOG_CHECKPOINT, LOG_KEY, Nonce,
     PublishedManifest, WaitError, base, client_command, commitment, get_json, get_text,
     is_retryable_http_error, manifest_change_notice,
 };
 use anyhow::Context;
+use anyhow::Result;
+use anyhow::bail;
 use open_pact_core::{
     Checkpoint, DeviceAuthPurpose, DeviceStatus, Entry, EntryKind, LogHash, LogKey, LogPolicy,
     Manifest, ManifestHash, MyEntries, MyEntriesRequest, Note, device_auth_statement,
@@ -35,7 +38,7 @@ pub(crate) enum CheckpointVerifyError {
 }
 
 impl CheckpointVerifyError {
-    fn alarm_text(self) -> String {
+    pub(crate) fn alarm_text(self) -> String {
         match self {
             Self::Network(error) => {
                 format!("no consistency proof from the gateway: {error:#}")
@@ -63,7 +66,7 @@ pub(crate) struct Pins {
 }
 
 impl Pins {
-    fn load(home: &Home) -> Result<Pins> {
+    pub(crate) fn load(home: &Home) -> Result<Pins> {
         let (Some(company), Some(log)) = (home.read_text(COMPANY_KEY)?, home.read_text(LOG_KEY)?)
         else {
             bail!(
@@ -76,14 +79,14 @@ impl Pins {
         })
     }
 
-    fn save(&self, home: &Home) -> Result<()> {
+    pub(crate) fn save(&self, home: &Home) -> Result<()> {
         home.write(COMPANY_KEY, format!("{}\n", self.company).as_bytes())?;
         home.write(LOG_KEY, format!("{}\n", self.log.vkey()).as_bytes())?;
         Ok(())
     }
 
     /// What differs between the pinned keys and the ones a gateway serves, if anything.
-    fn differs(&self, company: &str, log: &str) -> Option<String> {
+    pub(crate) fn differs(&self, company: &str, log: &str) -> Option<String> {
         if company != self.company {
             return Some(format!(
                 "the company key changed: pinned {}, gateway now shows {company}",
@@ -595,7 +598,7 @@ pub(crate) fn verify_my_entries(
 
 /// Why this device's own log entries did not verify.
 #[derive(Debug)]
-enum OwnEntriesError {
+pub(crate) enum OwnEntriesError {
     /// A fault the owner must see as a transparency log alarm.
     Alarm(String),
     /// The log holds an owner's acceptance of the manifest the gateway enforces, and this device has
