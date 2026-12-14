@@ -7035,17 +7035,18 @@ mod tests {
     use super::*;
     use crate::device_config::DeviceConfig;
     use crate::test_support::{
-        AGREED, ClaimFixture, EARLIER_PAIR, VpnPair, accept_home, action_names, always_schedule,
-        answering_host, approval_fixture, ca_pem, check_under, check_under_previewed,
-        check_with_response_checkpoint, claim_fixture, claim_fixture_replying, claim_fixture_slow,
-        claim_posts, cosigned_empty_checkpoint, counting_host, demo_manifest, earlier_pair,
-        enrolled_home, enrolled_home_with, every_55_minutes, executable, first_send_pending,
-        grown_checkpoint, home_files, issue_to, issue_with, job_log_text, join_fixture,
-        json_capture, listing, my_entries_response, open_probe, plan_inputs, preview_gateway,
-        previewed_claim, put_gateway_in_enrolment, save_approval, schedule_state, sent_claim,
-        session_of, step_5_with, step_log, test_ca, test_ca_with, tick_once, tick_under, unchanged,
-        valid_pair, vpn_schedule, vpn_table, with_password_rule, with_schedule, without_schedule,
-        witnessed_join_fixture, witnessed_manifest,
+        AGREED, ClaimFixture, EARLIER_PAIR, PASSWORD_RULE, VpnPair, accept_home, action_names,
+        always_schedule, answering_host, approval_fixture, ca_pem, check_under,
+        check_under_previewed, check_with_response_checkpoint, claim_fixture,
+        claim_fixture_replying, claim_fixture_slow, claim_posts, cosigned_empty_checkpoint,
+        counting_host, demo_manifest, earlier_pair, enrolled_home, enrolled_home_with,
+        every_55_minutes, executable, first_send_pending, grown_checkpoint, home_files, issue_to,
+        issue_with, job_log_text, join_fixture, json_capture, listing, my_entries_response,
+        open_probe, plan_inputs, preview_gateway, previewed_claim, put_gateway_in_enrolment,
+        save_approval, schedule_state, sent_claim, session_of, step_5_with, step_log, test_ca,
+        test_ca_with, tick_once, tick_under, unchanged, valid_pair, vpn_schedule, vpn_table,
+        with_password_rule, with_schedule, without_schedule, witnessed_join_fixture,
+        witnessed_manifest,
     };
 
     #[cfg(unix)]
@@ -9904,15 +9905,6 @@ mod tests {
         assert_eq!(state["reconnect_pending"], true);
         assert!(job_log_text(&fixture).contains("error:"));
     }
-
-    const PASSWORD_RULE: &str = r#"[[control]]
-id = "password_min_length"
-source = "company_policy"
-check = "builtin:password_min_length@1"
-output = { integer = { min = 0, max = 2147483647 }, values = ["none"] }
-required = { macos = { min = 10 }, windows = { min = 10 }, linux = { min = 10 } }
-grace = "1d"
-"#;
 
     #[tokio::test]
     async fn check_sends_the_signed_manifest_and_names_accept_when_the_gateway_enforces_another() {

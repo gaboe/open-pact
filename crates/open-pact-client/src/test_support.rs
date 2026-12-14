@@ -1,5 +1,7 @@
 //! Fixtures shared by the unit tests of this crate.
 
+#[cfg(windows)]
+use crate::VPN_DIR;
 use crate::device_config::DeviceConfig;
 use crate::device_key::DeviceKey;
 use crate::fake_gateway::{
@@ -10,9 +12,11 @@ use crate::host::Host;
 use crate::json_out::JoinStep;
 use crate::session::Session;
 use crate::{
-    Enrolment, Home, JoinAction, LOG_CHECKPOINT, Pins, PlanInputs, VPN_DIR, check, check_preview,
+    Enrolment, Home, JoinAction, LOG_CHECKPOINT, Pins, PlanInputs, check, check_preview,
     commitment, setup_device,
 };
+use crate::{checks, claim, device_config, json_out, schedule};
+use anyhow::Result;
 use open_pact_core::{
     Checkpoint, Entry, EntryKind, Invitation, LogHash, Manifest, ManifestHash, MyEntries, Note, Os,
     Pseudonym, PublicKey, dev_key, verify_claim,
@@ -537,6 +541,15 @@ pub(crate) fn job_log_text(fixture: &ClaimFixture) -> String {
 pub(crate) fn unchanged(signed: &str) -> String {
     signed.to_string()
 }
+
+pub(crate) const PASSWORD_RULE: &str = r#"[[control]]
+id = "password_min_length"
+source = "company_policy"
+check = "builtin:password_min_length@1"
+output = { integer = { min = 0, max = 2147483647 }, values = ["none"] }
+required = { macos = { min = 10 }, windows = { min = 10 }, linux = { min = 10 } }
+grace = "1d"
+"#;
 
 /// `toml` with the password rule added before its log section.
 pub(crate) fn with_password_rule(toml: &str) -> String {
