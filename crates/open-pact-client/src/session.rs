@@ -455,6 +455,16 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fake_gateway::{Company, FakeGateway, Witness, not_found};
+    use crate::json_out::StepState;
+    use crate::test_support::{
+        accept_home, claim_fixture_replying, cosigned_empty_checkpoint, grown_checkpoint,
+        join_fixture, session_of, step_log, valid_pair, with_password_rule, witnessed_join_fixture,
+        witnessed_manifest,
+    };
+    use crate::{JoinStage, PRETEND_JOB_ON, device_code, join, run};
+    use open_pact_core::{Checkpoint, Invitation, LogHash, Manifest, ManifestHash, PublicKey};
+    use std::time::Duration;
 
     #[test]
     fn the_job_executable_is_the_one_the_applied_record_names() {
@@ -474,5 +484,474 @@ mod tests {
             session.job_executable().unwrap(),
             Some(PathBuf::from("/fictional/brew/bin/open-pact-client"))
         );
+    }
+
+    fn assert_send<T: Send>(_: &T) {}
+
+    #[tokio::test]
+    async fn a_session_joins_without_a_terminal_and_reports_each_step() {
+        let (gateway, invitation) = witnessed_join_fixture().await;
+        let dir = tempfile::tempdir().unwrap();
+        let session = session_of(&Home(dir.path().to_path_buf()));
+        let (steps, on_step) = step_log();
+
+        let call = session.join(
+            &invitation,
+            JoinChoices {
+                software_key: true,
+                no_wait: true,
+                ..JoinChoices::default()
+            },
+            std::future::pending(),
+            on_step,
+        );
+        assert_send(&call);
+        let result = call.await.unwrap();
+
+        assert_eq!(result.result, JoinStage::Enrolled);
+        let enrolment = Home(dir.path().to_path_buf()).enrolment().unwrap();
+        assert_eq!(result.device, enrolment.device);
+        assert_eq!(result.manifest_hash, enrolment.manifest);
+        assert_eq!(gateway.posts(), vec!["POST /v1/enroll"]);
+        let steps = steps.lock().unwrap();
+        let states: Vec<(u8, StepState)> = steps.iter().map(|s| (s.step, s.state)).collect();
+        assert_eq!(
+            states,
+            [
+                (1, StepState::Started),
+                (1, StepState::Done),
+                (2, StepState::Started),
+                (2, StepState::Done),
+                (3, StepState::Started),
+                (3, StepState::Done),
+                (4, StepState::Started),
+                (4, StepState::Waiting),
+            ],
+            "the open step waits for IT, so the run does not finish it: {steps:?}"
+        );
+        assert_eq!(steps[0].title, "Check the invitation");
+        assert_eq!(
+            steps[7].detail.as_ref().unwrap()["device_code"],
+            device_code(&enrolment.device)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_session_resumes_an_enrolled_join_without_an_invitation() {
+        let (gateway, invitation) = witnessed_join_fixture().await;
+        let dir = tempfile::tempdir().unwrap();
+        let session = session_of(&Home(dir.path().to_path_buf()));
+        let choices = || JoinChoices {
+            software_key: true,
+            no_wait: true,
+            ..JoinChoices::default()
+        };
+        session
+            .join(&invitation, choices(), std::future::pending(), |_| {})
+            .await
+            .unwrap();
+
+        let (steps, on_step) = step_log();
+        let call = session.resume_join(choices(), std::future::pending(), on_step);
+        assert_send(&call);
+        let result = call.await.unwrap();
+
+        assert_eq!(result.result, JoinStage::Enrolled);
+        assert_eq!(
+            gateway.posts(),
+            vec!["POST /v1/enroll"],
+            "the resume enrols nothing again"
+        );
+        let steps = steps.lock().unwrap();
+        assert!(
+            steps
+                .iter()
+                .any(|s| s.step == 4 && s.state == StepState::Waiting),
+            "the resume waits for IT again: {steps:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_session_join_ends_with_cancelled_when_its_cancel_future_completes() {
+        let witness = Witness::new();
+        let toml = witnessed_manifest(&witness);
+        let company = Company::new();
+        let published = Company::published(&toml, &company.key);
+        let log = company.log.vkey();
+        let mut checkpoint = company.sign(&Checkpoint {
+            origin: company.log.origin().into(),
+            size: 1,
+            root: LogHash([3; 32]),
+        });
+        witness.cosign(
+            &mut checkpoint,
+            u64::try_from(time::OffsetDateTime::now_utc().unix_timestamp()).unwrap(),
+        );
+        let checkpoint = checkpoint.to_string();
+        let status_requested = std::sync::Arc::new(tokio::sync::Notify::new());
+        let requested = status_requested.clone();
+        let gateway = FakeGateway::start(move |line, nth| match line {
+            "GET /v1/manifest" => (200, published.clone()),
+            "GET /v1/log/key" => (200, format!("{log}\n")),
+            "GET /v1/log/checkpoint" => (200, checkpoint.clone()),
+            "POST /v1/enroll" => (
+                200,
+                json!({"salt":"11".repeat(32),"state":"pending"}).to_string(),
+            ),
+            "POST /v1/nonce" => (200, json!({"nonce":format!("wait-{nth}")}).to_string()),
+            "POST /v1/device/status" => {
+                // The first status is read before the join shows step 4 as waiting. The second
+                // request comes after that status, so the cancel arrives while the join waits.
+                if nth >= 1 {
+                    requested.notify_one();
+                }
+                (200, r#"{"state":"pending"}"#.into())
+            }
+            _ => not_found(),
+        })
+        .await;
+        let invitation = Invitation::new(
+            &gateway.url,
+            &PublicKey::from(&company.key),
+            &company.log,
+            open_pact_core::InvitationCode::from_bytes([7; 32]),
+        )
+        .encode();
+        let dir = tempfile::tempdir().unwrap();
+        let session = session_of(&Home(dir.path().to_path_buf()));
+        let (steps, on_step) = step_log();
+
+        // Cancels at the second status request. The join logs step 4 Waiting before it sends it.
+        let error = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            session.join(
+                &invitation,
+                JoinChoices {
+                    software_key: true,
+                    ..JoinChoices::default()
+                },
+                async move { status_requested.notified().await },
+                on_step,
+            ),
+        )
+        .await
+        .expect("the join did not end within 30 seconds after its cancel future completed")
+        .unwrap_err();
+
+        assert!(error.is::<Cancelled>(), "{error:#}");
+        assert!(
+            gateway
+                .requests()
+                .contains(&"POST /v1/device/status".to_string()),
+            "the join was waiting for IT when it was cancelled"
+        );
+        let steps = steps.lock().unwrap();
+        assert!(
+            steps
+                .iter()
+                .any(|step| step.step == 4 && step.state == StepState::Waiting),
+            "{steps:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_session_join_is_cancelled_at_once_when_its_cancel_future_is_ready_without_a_terminal()
+     {
+        let (gateway, invitation) = witnessed_join_fixture().await;
+        let dir = tempfile::tempdir().unwrap();
+        let session = session_of(&Home(dir.path().to_path_buf()));
+
+        let error = session
+            .join(
+                &invitation,
+                JoinChoices {
+                    software_key: true,
+                    no_wait: true,
+                    ..JoinChoices::default()
+                },
+                std::future::ready(()),
+                |_| {},
+            )
+            .await
+            .unwrap_err();
+
+        assert!(error.is::<Cancelled>(), "{error:#}");
+        assert!(gateway.posts().is_empty(), "{:?}", gateway.posts());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_session_join_is_cancelled_while_its_manifest_request_is_pending() {
+        let company = Company::new();
+        let toml = witnessed_manifest(&Witness::new());
+        let published = Company::published(&toml, &company.key);
+        let started = std::sync::Arc::new(tokio::sync::Notify::new());
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let held = std::sync::Mutex::new(held);
+        let seen = started.clone();
+        let gateway = FakeGateway::start(move |line, _| match line {
+            "GET /v1/manifest" => {
+                seen.notify_one();
+                // The reply waits for the test, or gives up after ten seconds.
+                let _ = held.lock().unwrap().recv_timeout(Duration::from_secs(10));
+                (200, published.clone())
+            }
+            _ => not_found(),
+        })
+        .await;
+        let invitation = Invitation::new(
+            &gateway.url,
+            &PublicKey::from(&company.key),
+            &company.log,
+            open_pact_core::InvitationCode::from_bytes([7; 32]),
+        )
+        .encode();
+        let dir = tempfile::tempdir().unwrap();
+        let session = session_of(&Home(dir.path().to_path_buf()));
+        let cancel_after = started.clone();
+
+        let call = session.join(
+            &invitation,
+            JoinChoices {
+                software_key: true,
+                no_wait: true,
+                ..JoinChoices::default()
+            },
+            async move { cancel_after.notified().await },
+            |_| {},
+        );
+        let outcome = tokio::time::timeout(Duration::from_secs(5), call).await;
+        // Release the gateway whatever the outcome, so that no thread waits on it after this test.
+        let _ = release.send(());
+
+        let error = outcome
+            .expect("the cancelled join returns while the manifest reply is still held")
+            .unwrap_err();
+        assert!(error.is::<Cancelled>(), "{error:#}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_session_works_while_a_join_waits_for_it() {
+        let (gateway, invitation) = join_fixture(true).await;
+        let dir = tempfile::tempdir().unwrap();
+        let session = session_of(&Home(dir.path().join("client")));
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let join = session.join(
+            &invitation,
+            JoinChoices {
+                software_key: true,
+                ..JoinChoices::default()
+            },
+            async move {
+                let _ = stopped.await;
+            },
+            |_| {},
+        );
+        tokio::pin!(join);
+        // Once the join polled for the approval, it waits ten seconds before the next poll. The
+        // lock is down for that wait: the other calls of the app do not wait for IT.
+        let other = async {
+            loop {
+                if gateway
+                    .posts()
+                    .iter()
+                    .any(|post| post == "POST /v1/device/status")
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            let started = std::time::Instant::now();
+            // The uninstall does not wait for the join. (On Windows it asks
+            // the task scheduler, which takes longer than the wait of the join between two polls:
+            // the join then polls without the lock, and its write waits for the uninstall.)
+            let plan = session.uninstall_plan().unwrap();
+            let run = session.uninstall(&plan).await.map(|run| run.done.len());
+            (run, started.elapsed())
+        };
+        // The task scheduler of Windows is slow: its time limit is longer.
+        let limit = Duration::from_secs(if cfg!(windows) { 120 } else { 9 });
+        // The join runs on while the other calls work; the stop reaches it when they are done. A
+        // slow uninstall can outlast the 10 seconds between two polls: the poll that finds the
+        // home removed ends the join with its clear message, which is no failure of the test.
+        let calls = async {
+            let done = tokio::time::timeout(limit, other).await;
+            let _ = stop.send(());
+            done
+        };
+        let (done, joined) = tokio::join!(calls, &mut join);
+        let (run, took) = done.expect("the calls of the app do not wait for the join");
+        assert!(took < limit, "{took:?}");
+        // The uninstall is not refused because of the lock. (It removes the home of the join.)
+        assert!(run.is_ok(), "{run:?}");
+        // It did remove it, and the join did not make it again: no enrolment, no home.
+        let client = dir.path().join("client");
+        assert!(
+            !client.join("enrolment.json").exists(),
+            "enrolment.json is left"
+        );
+        assert!(!client.exists(), "the home is left");
+        let error = joined.unwrap_err();
+        assert!(
+            error.is::<Cancelled>() || format!("{error:#}").contains("enrol"),
+            "{error:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_session_check_and_accept_say_when_they_wait_for_the_home_lock() {
+        let fixture = claim_fixture_replying(
+            None,
+            |signed| signed.to_string(),
+            grown_checkpoint,
+            valid_pair,
+            None,
+            None,
+        )
+        .await;
+        let session = session_of(&fixture.home);
+        home_lock::set_wait_for_tests(Duration::from_secs(10));
+        // Another command holds the home lock.
+        let held = home_lock::exclusive(&fixture.home.0).unwrap();
+        let says_waiting = |notify: std::sync::Arc<tokio::sync::Notify>| {
+            move |step: JoinStep| {
+                if step.title == json_out::WAITING_FOR_JOB {
+                    notify.notify_one();
+                }
+            }
+        };
+        let waiting = std::sync::Arc::new(tokio::sync::Notify::new());
+        {
+            let call = session.check_with(says_waiting(waiting.clone()));
+            tokio::pin!(call);
+            tokio::select! {
+                _ = &mut call => panic!("check waits for the home lock"),
+                waited = tokio::time::timeout(Duration::from_secs(5), waiting.notified()) => {
+                    waited.expect("check tells the app that it waits");
+                }
+            }
+        }
+        {
+            let call = session.accept_with(None, says_waiting(waiting.clone()));
+            tokio::pin!(call);
+            tokio::select! {
+                _ = &mut call => panic!("accept waits for the home lock"),
+                waited = tokio::time::timeout(Duration::from_secs(5), waiting.notified()) => {
+                    waited.expect("accept tells the app that it waits");
+                }
+            }
+        }
+        drop(held);
+        assert!(
+            !fixture
+                .gateway
+                .posts()
+                .contains(&"POST /v1/claim".to_string()),
+            "nothing ran while the lock was held"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_session_check_sends_the_claim_and_says_when_it_waits_for_the_job() {
+        let fixture = claim_fixture_replying(
+            None,
+            |signed| signed.to_string(),
+            grown_checkpoint,
+            valid_pair,
+            None,
+            None,
+        )
+        .await;
+        let session = session_of(&fixture.home);
+        let (steps, mut on_step) = step_log();
+        let job = claim::try_lock(&fixture.home).unwrap().unwrap();
+        let waiting = std::sync::Arc::new(tokio::sync::Notify::new());
+        let says_waiting = waiting.clone();
+
+        let call = session.check_with(move |step| {
+            if step.title == json_out::WAITING_FOR_JOB {
+                says_waiting.notify_one();
+            }
+            on_step(step);
+        });
+        assert_send(&call);
+        tokio::pin!(call);
+        tokio::select! {
+            _ = &mut call => panic!("check must wait while the job holds the lock"),
+            waited = tokio::time::timeout(Duration::from_secs(10), waiting.notified()) => {
+                waited.expect("check says when it waits for the job");
+            }
+        }
+        tokio::select! {
+            _ = &mut call => panic!("check must wait while the job holds the lock"),
+            () = tokio::time::sleep(Duration::from_millis(600)) => {}
+        }
+        assert!(steps.lock().unwrap().iter().any(
+            |step| step.title == json_out::WAITING_FOR_JOB && step.state == StepState::Waiting
+        ));
+        assert!(
+            !fixture
+                .gateway
+                .posts()
+                .contains(&"POST /v1/claim".to_string())
+        );
+        drop(job);
+
+        let report = call.await.unwrap();
+
+        assert!(report.accepted);
+        assert!(report.sent_at.ends_with('Z'));
+        assert_eq!(report.controls[0].id, "os_supported");
+        assert!(
+            fixture
+                .gateway
+                .posts()
+                .contains(&"POST /v1/claim".to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn a_session_previews_and_accepts_the_manifest_the_gateway_enforces() {
+        // The job step stands in for the OS: no test installs a real LaunchAgent.
+        PRETEND_JOB_ON.set(true);
+        let company = Company::new();
+        let witness = Witness::new();
+        let old = witnessed_manifest(&witness);
+        let new_toml = with_password_rule(&old);
+        let published = Company::published(&new_toml, &company.key);
+        let new = Manifest::parse(new_toml.as_bytes()).unwrap();
+        let log = company.log.vkey();
+        let checkpoint = cosigned_empty_checkpoint(&company, &witness);
+        let reply =
+            json!({"status":"accepted","state":"approved","manifest": new.hash()}).to_string();
+        let gateway = FakeGateway::start(move |line, _| match line {
+            "GET /v1/manifest" => (200, published.clone()),
+            "GET /v1/log/key" => (200, format!("{log}\n")),
+            "GET /v1/log/checkpoint" => (200, checkpoint.clone()),
+            "POST /v1/nonce" => (200, json!({"nonce":"accept-nonce"}).to_string()),
+            "POST /v1/device/accept" => (200, reply.clone()),
+            _ => not_found(),
+        })
+        .await;
+        let (dir, _) = accept_home(&gateway.url, &company, &old);
+        let home = Home(dir.path().to_path_buf());
+        let session = session_of(&home);
+
+        let preview = session.accept_preview().await.unwrap();
+        assert_eq!(preview.signed_hash, ManifestHash::of(old.as_bytes()));
+        assert_eq!(&preview.published_hash, new.hash());
+        assert!(!preview.changes.is_empty());
+        assert!(gateway.posts().is_empty(), "a preview sends nothing");
+
+        let call = session.accept(Some(new.hash().clone()));
+        assert_send(&call);
+        call.await.unwrap();
+
+        assert_eq!(
+            gateway.posts(),
+            ["POST /v1/nonce", "POST /v1/device/accept"]
+        );
+        assert_eq!(&home.enrolment().unwrap().manifest, new.hash());
+        session.accept(None).await.unwrap();
+        assert_eq!(gateway.posts().len(), 2, "nothing is left to accept");
     }
 }
