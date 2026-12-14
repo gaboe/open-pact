@@ -8,7 +8,11 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use sha2::{Digest, Sha256};
 
+use crate::Home;
 use crate::schedule::{self, text, xml};
+
+/// The exit code of `launchctl print` for a service that launchd does not hold.
+const NO_SUCH_SERVICE: i32 = 113;
 
 /// The folder of the LaunchAgents of the user, the `launchctl` program and the launchd domain.
 /// A test points all three at a temporary folder and a stub, so it never reaches the real launchd.
@@ -47,32 +51,80 @@ impl Launchd {
         format!("{}/{label}", self.domain)
     }
 
-    fn launchctl(&self, args: &[&str]) -> Result<bool> {
-        Ok(std::process::Command::new(&self.launchctl)
+    fn launchctl(&self, args: &[&str]) -> Result<std::process::Output> {
+        std::process::Command::new(&self.launchctl)
             .args(args)
             .stdin(std::process::Stdio::null())
             .output()
-            .with_context(|| format!("start {}", self.launchctl.display()))?
-            .status
-            .success())
+            .with_context(|| format!("start {}", self.launchctl.display()))
     }
 
+    /// Whether launchd holds the agent. Only the answer "no such service" (exit 113) is "not
+    /// loaded": any other failure is an error that keeps what `launchctl` said, because treating
+    /// it as "not loaded" would skip a bootout and report a running agent as removed.
     fn loaded(&self, target: &str) -> Result<bool> {
-        self.launchctl(&["print", target])
+        let output = self.launchctl(&["print", target])?;
+        match output.status.code() {
+            Some(0) => Ok(true),
+            Some(NO_SUCH_SERVICE) => Ok(false),
+            _ => bail!(
+                "launchctl print {target} failed ({}): {}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr).trim()
+            ),
+        }
     }
 
     /// Boots the agent out. A failure is fine when the agent is gone after it: launchd ends the
     /// caller too when the agent is the caller itself.
     fn bootout(&self, target: &str) -> Result<()> {
-        if !self.launchctl(&["bootout", target])? && self.loaded(target)? {
-            bail!("launchctl bootout {target} failed");
+        let output = self.launchctl(&["bootout", target])?;
+        if !output.status.success() && self.loaded(target)? {
+            bail!(
+                "launchctl bootout {target} failed ({}): {}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr).trim()
+            );
         }
         Ok(())
     }
 
-    /// Installs or refreshes the agent of `home`. It writes the file only when the text differs
-    /// and boots the agent only when the text changed or the agent is not loaded. `true` when it
-    /// changed something. A path inside App Translocation is refused: it is gone after the next
+    /// Writes `text` to `path` through a temporary file and a rename, so a failed write leaves the
+    /// file that was there.
+    fn write_file(&self, path: &Path, text: &str) -> Result<()> {
+        std::fs::create_dir_all(&self.agents)
+            .with_context(|| format!("create {}", self.agents.display()))?;
+        let mut temp = path.as_os_str().to_owned();
+        temp.push(".tmp");
+        let temp = PathBuf::from(temp);
+        let written = std::fs::write(&temp, text)
+            .and_then(|()| std::fs::rename(&temp, path))
+            .with_context(|| format!("write {}", path.display()));
+        if written.is_err() {
+            // Best effort: the error above is the one to report.
+            std::fs::remove_file(&temp).ok();
+        }
+        written
+    }
+
+    /// `ensure` for a joined device, under the home lock that the uninstall holds: when the home
+    /// is gone or not joined when the lock is taken, nothing is installed. `false` then.
+    pub(crate) async fn ensure_joined(
+        &self,
+        home: &Home,
+        tray: &Path,
+        client: &Path,
+    ) -> Result<bool> {
+        let _lock = crate::home_lock::writer(&home.0).await?;
+        if home.read_text("enrolment.json")?.is_none() {
+            return Ok(false);
+        }
+        self.ensure(&home.0, tray, client)
+    }
+
+    /// Installs or refreshes the agent of `home`. It writes the file (before it boots out the old
+    /// agent) only when the text differs, and boots the agent only when the text changed or the
+    /// agent is not loaded. `true` when it changed something. A path inside App Translocation is refused: it is gone after the next
     /// reboot, and the agent would then stop with no message.
     pub(crate) fn ensure(&self, home: &Path, tray: &Path, client: &Path) -> Result<bool> {
         if tray
@@ -90,17 +142,24 @@ impl Launchd {
         let wanted = plist(&label, home, tray, client)?;
         let target = self.target(&label);
         let loaded = self.loaded(&target)?;
-        if loaded && std::fs::read_to_string(&path).ok().as_deref() == Some(wanted.as_str()) {
-            return Ok(false);
+        if std::fs::read_to_string(&path).ok().as_deref() == Some(wanted.as_str()) {
+            if loaded {
+                return Ok(false);
+            }
+        } else {
+            self.write_file(&path, &wanted)?;
+            if loaded {
+                self.bootout(&target)?;
+            }
         }
-        if loaded {
-            self.bootout(&target)?;
-        }
-        std::fs::create_dir_all(&self.agents)
-            .with_context(|| format!("create {}", self.agents.display()))?;
-        std::fs::write(&path, wanted).with_context(|| format!("write {}", path.display()))?;
-        if !self.launchctl(&["bootstrap", &self.domain, text(&path)?])? {
-            bail!("launchctl bootstrap {} failed", path.display());
+        let output = self.launchctl(&["bootstrap", &self.domain, text(&path)?])?;
+        if !output.status.success() {
+            bail!(
+                "launchctl bootstrap {} failed ({}): {}",
+                path.display(),
+                output.status,
+                String::from_utf8_lossy(&output.stderr).trim()
+            );
         }
         Ok(true)
     }
@@ -125,18 +184,43 @@ impl Launchd {
         Ok(had_file || loaded)
     }
 
-    /// Where the agent file of `home` is and how it is written (the hash of its text), when it is
-    /// there. The uninstall list names it, and its run removes only an agent written the same way.
+    /// What the agent of `home` is and how it is written, when it is there. The uninstall list
+    /// names it, and its run removes only an agent written the same way. The second part is the
+    /// hash of the file text, or one of three words for a state with no readable file: `loaded`
+    /// (launchd holds the agent of this home, whose id carries the hash of the home, and its file
+    /// is gone: a bootout that failed after the file was removed), `unconfirmed` (no file, and
+    /// `launchctl` cannot say whether the agent is loaded) and `unreadable` (the path holds
+    /// something that is not a readable file). The last two make a step whose run reports its
+    /// error, so the owner sees what is left, and they never stop the whole list.
     pub(crate) fn observe(&self, home: &Path) -> Result<Option<(String, String)>> {
-        let path = self.plist_path(&label(home)?);
-        match std::fs::read(&path) {
-            Ok(bytes) => Ok(Some((
+        let label = label(home)?;
+        let path = self.plist_path(&label);
+        Ok(match std::fs::read(&path) {
+            Ok(bytes) => Some((
                 format!("menu bar item ({})", path.display()),
                 hex::encode(Sha256::digest(bytes)),
-            ))),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(error) => Err(error).with_context(|| format!("read {}", path.display())),
-        }
+            )),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                match self.loaded(&self.target(&label)) {
+                    Ok(false) => None,
+                    Ok(true) => Some((
+                        format!("menu bar item ({label}, loaded; its file is gone)"),
+                        "loaded".into(),
+                    )),
+                    Err(error) => Some((
+                        format!("menu bar item ({label}; {error:#})"),
+                        "unconfirmed".into(),
+                    )),
+                }
+            }
+            Err(error) => Some((
+                format!(
+                    "menu bar item ({}; cannot be read: {error})",
+                    path.display()
+                ),
+                "unreadable".into(),
+            )),
+        })
     }
 
     /// Refuses an agent that is written differently from the list the owner approved. A gone agent
@@ -203,7 +287,8 @@ mod tests {
     /// A launchd of a temporary folder with a `launchctl` stub. The stub logs each call in
     /// `calls`, keeps "loaded" as a file, and writes into `bootout-saw` whether the agent file
     /// was still there at each bootout. A file `fail-bootout` makes it exit 1 at a bootout, as if
-    /// launchd had ended the caller.
+    /// launchd had ended the caller. A file `stuck-bootout` makes a bootout fail and leave the
+    /// agent loaded. A file `print-error` makes a print fail with an error, not "no such service".
     struct Fixture {
         dir: tempfile::TempDir,
         launchd: Launchd,
@@ -231,10 +316,13 @@ mod tests {
 S='{state_text}'
 echo "$1" >> "$S/calls"
 case "$1" in
-  print) test -f "$S/loaded" ;;
+  print)
+    if test -f "$S/print-error"; then echo 'Operation not permitted' >&2; exit 1; fi
+    test -f "$S/loaded" || exit 113 ;;
   bootstrap) touch "$S/loaded" ;;
   bootout)
     if test -f '{plist}'; then echo present >> "$S/bootout-saw"; else echo gone >> "$S/bootout-saw"; fi
+    if test -f "$S/stuck-bootout"; then exit 1; fi
     rm -f "$S/loaded"
     ! test -f "$S/fail-bootout" ;;
   *) exit 99 ;;
@@ -417,5 +505,138 @@ esac
         assert_ne!(one, two);
         assert!(one.starts_with("org.open-pact.tray."), "{one}");
         assert_eq!(one.len(), "org.open-pact.tray.".len() + 16);
+    }
+
+    #[test]
+    fn a_stuck_bootout_leaves_the_loaded_agent_in_the_next_uninstall_list() {
+        let fixture = Fixture::new();
+        fixture.ensure(TRAY).unwrap();
+        let (_, identity) = fixture.launchd.observe(&fixture.home).unwrap().unwrap();
+        std::fs::write(fixture.dir.path().join("state/stuck-bootout"), "").unwrap();
+        assert!(
+            fixture
+                .launchd
+                .remove_approved(&fixture.home, &identity)
+                .is_err()
+        );
+        assert!(!fixture.plist_file().exists());
+        let (location, loaded) = fixture.launchd.observe(&fixture.home).unwrap().unwrap();
+        assert_eq!(loaded, "loaded", "{location}");
+        std::fs::remove_file(fixture.dir.path().join("state/stuck-bootout")).unwrap();
+        assert!(
+            fixture
+                .launchd
+                .remove_approved(&fixture.home, &loaded)
+                .unwrap()
+        );
+        assert_eq!(fixture.launchd.observe(&fixture.home).unwrap(), None);
+    }
+
+    #[test]
+    fn a_print_error_is_not_a_missing_service() {
+        let fixture = Fixture::new();
+        fixture.ensure(TRAY).unwrap();
+        std::fs::write(fixture.dir.path().join("state/print-error"), "").unwrap();
+        let error = fixture.launchd.remove(&fixture.home).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("Operation not permitted"),
+            "{error:#}"
+        );
+        assert!(!fixture.calls().contains(&"bootout".to_owned()));
+        assert!(fixture.ensure(TRAY).is_err());
+        let (location, state) = fixture.launchd.observe(&fixture.home).unwrap().unwrap();
+        assert_eq!(state, "unconfirmed", "{location}");
+        assert!(location.contains("Operation not permitted"), "{location}");
+    }
+
+    #[test]
+    fn an_equal_file_is_not_written_again_when_the_agent_is_not_loaded() {
+        let fixture = Fixture::new();
+        fixture.ensure(TRAY).unwrap();
+        let old = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000);
+        std::fs::File::options()
+            .write(true)
+            .open(fixture.plist_file())
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        std::fs::remove_file(fixture.dir.path().join("state/loaded")).unwrap();
+        assert!(fixture.ensure(TRAY).unwrap());
+        assert_eq!(
+            fixture.calls().last().map(String::as_str),
+            Some("bootstrap")
+        );
+        assert_eq!(
+            std::fs::metadata(fixture.plist_file())
+                .unwrap()
+                .modified()
+                .unwrap(),
+            old
+        );
+    }
+
+    #[test]
+    fn a_failed_write_keeps_the_agent_that_works() {
+        let fixture = Fixture::new();
+        fixture.ensure(TRAY).unwrap();
+        let before = std::fs::read_to_string(fixture.plist_file()).unwrap();
+        let mut temp = fixture.plist_file().into_os_string();
+        temp.push(".tmp");
+        std::fs::create_dir(&temp).unwrap();
+        let moved = "/Applications/Other.app/Contents/Helpers/open-pact-tray";
+        assert!(fixture.ensure(moved).is_err());
+        assert_eq!(fixture.calls(), ["print", "bootstrap", "print"]);
+        assert!(fixture.dir.path().join("state/loaded").exists());
+        assert_eq!(
+            std::fs::read_to_string(fixture.plist_file()).unwrap(),
+            before
+        );
+    }
+
+    #[test]
+    fn a_path_that_is_not_a_file_is_a_step_for_the_owner_not_a_failed_list() {
+        let fixture = Fixture::new();
+        std::fs::create_dir_all(fixture.plist_file()).unwrap();
+        let (location, identity) = fixture.launchd.observe(&fixture.home).unwrap().unwrap();
+        assert_eq!(identity, "unreadable", "{location}");
+        assert!(
+            fixture
+                .launchd
+                .remove_approved(&fixture.home, &identity)
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn an_ensure_waits_for_the_uninstall_and_finds_the_home_gone() {
+        let fixture = Fixture::new();
+        let home = Home(fixture.home.clone());
+        let client = Path::new("/Applications/Example.app/Contents/MacOS/open-pact-client");
+        // Not joined: nothing is installed.
+        assert!(
+            !fixture
+                .launchd
+                .ensure_joined(&home, Path::new(TRAY), client)
+                .await
+                .unwrap()
+        );
+        assert!(fixture.calls().is_empty());
+        std::fs::write(fixture.home.join("enrolment.json"), "{}").unwrap();
+        let lock = crate::home_lock::exclusive(&fixture.home).unwrap();
+        let ensure = fixture
+            .launchd
+            .ensure_joined(&home, Path::new(TRAY), client);
+        tokio::pin!(ensure);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(300), &mut ensure)
+                .await
+                .is_err(),
+            "the ensure did not wait for the lock"
+        );
+        std::fs::remove_dir_all(&fixture.home).unwrap();
+        drop(lock);
+        assert!(!ensure.await.unwrap());
+        assert!(fixture.calls().is_empty());
+        assert!(!fixture.plist_file().exists());
     }
 }

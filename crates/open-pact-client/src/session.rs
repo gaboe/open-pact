@@ -101,11 +101,12 @@ impl Session {
 
     /// Installs or refreshes the menu bar item agent that starts `tray` for this home. It passes
     /// this session's installed client to the item for its Check now. `true` when it changed
-    /// something; `false` also on a system with no menu bar item. It runs `launchctl`, so an async
-    /// caller runs it on a blocking thread.
-    pub fn ensure_tray(&self, tray: &Path) -> Result<bool> {
+    /// something; `false` also on a system with no menu bar item, and when the home is gone or
+    /// holds no enrolment. It takes the home lock like every writer, so it never runs beside the
+    /// uninstall, and it checks the enrolment under that lock.
+    pub async fn ensure_tray(&self, tray: &Path) -> Result<bool> {
         match crate::tray::Launchd::real()? {
-            Some(launchd) => launchd.ensure(&self.home.0, tray, &self.cli),
+            Some(launchd) => launchd.ensure_joined(&self.home, tray, &self.cli).await,
             None => Ok(false),
         }
     }

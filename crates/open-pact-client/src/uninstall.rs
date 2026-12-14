@@ -126,7 +126,9 @@ fn classify(names: &[&str], directory: bool) -> Owner {
 #[serde(tag = "action", rename_all = "snake_case")]
 pub enum Step {
     /// Removes the LaunchAgent of the menu bar item (macOS). It comes before `StopJob`. `identity`
-    /// is the hash of the agent file: the run removes only an agent written the same way.
+    /// is the hash of the agent file, or `loaded`, `unconfirmed` or `unreadable` when there is no
+    /// readable file (see `tray::Launchd::observe`): the run removes only an agent written the
+    /// same way, and a state it cannot remove ends as a failed step, not as a stopped list.
     StopTray {
         location: String,
         #[serde(skip)]
