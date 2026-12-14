@@ -1,0 +1,20 @@
+[package]
+name = "open-pact-tray"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+open-pact-client.workspace = true
+# The words and the language need the client feature: runner's `check_name` uses `rejection`, which
+# only that feature builds.
+runner = { workspace = true, features = ["client"] }
+time = "0.3"
+
+[build-dependencies]
+resvg = "0.49"
+
+[lints]
+workspace = true

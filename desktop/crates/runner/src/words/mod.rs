@@ -45,6 +45,25 @@ pub enum LockFix {
     Password,
 }
 
+/// The menu bar item: the state lines, the last check and the three menu items.
+pub struct TrayWords {
+    pub state_ok: &'static str,
+    pub state_not_responding: &'static str,
+    pub state_turned_off: &'static str,
+    pub state_not_set_up: &'static str,
+    pub state_blocked: &'static str,
+    /// The line of the last check, with its time.
+    pub last_check: fn(&str) -> String,
+    /// The line of the last check when its time cannot be shown.
+    pub last_check_unknown: &'static str,
+    pub no_check_yet: &'static str,
+    pub check_now: &'static str,
+    /// The check now item while a check runs.
+    pub checking: &'static str,
+    pub open_app: &'static str,
+    pub hide: &'static str,
+}
+
 pub struct Words {
     /// The language that these words speak.
     pub lang: Lang,
@@ -67,6 +86,7 @@ pub struct Words {
     pub schedule: ScheduleWords,
     pub entra: EntraWords,
     pub sent: SentWords,
+    pub tray: TrayWords,
 }
 
 /// The Sent data page: what this device sent to the company, and the answers.
@@ -1682,6 +1702,17 @@ pub(crate) mod wording_checks {
             (EN.screen.loading_title, CS.screen.loading_title),
             (EN.chrome.busy, CS.chrome.busy),
             (EN.chrome.background_stopped, CS.chrome.background_stopped),
+            (EN.tray.state_ok, CS.tray.state_ok),
+            (EN.tray.state_not_responding, CS.tray.state_not_responding),
+            (EN.tray.state_turned_off, CS.tray.state_turned_off),
+            (EN.tray.state_not_set_up, CS.tray.state_not_set_up),
+            (EN.tray.state_blocked, CS.tray.state_blocked),
+            (EN.tray.last_check_unknown, CS.tray.last_check_unknown),
+            (EN.tray.no_check_yet, CS.tray.no_check_yet),
+            (EN.tray.check_now, CS.tray.check_now),
+            (EN.tray.checking, CS.tray.checking),
+            (EN.tray.open_app, CS.tray.open_app),
+            (EN.tray.hide, CS.tray.hide),
             (EN.update.no_usable_version, CS.update.no_usable_version),
             (EN.update.no_installer, CS.update.no_installer),
             (EN.update.uac_cancelled, CS.update.uac_cancelled),

@@ -5183,6 +5183,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "open-pact-tray"
+version = "0.13.0"
+dependencies = [
+ "open-pact-client",
+ "resvg",
+ "runner",
+ "time",
+]
+
+[[package]]
 name = "openssl-probe"
 version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"

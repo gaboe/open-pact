@@ -4,13 +4,27 @@ use super::{CONNECT_WAIT_MINUTES, Clause, Policy, Probe};
 use super::{
     CheckWords, ChromeWords, EngineWords, EntraWords, FailingWords, FleetWords, IssueWords,
     LinkWords, MenuWords, NoteWords, OpenStep, RemoveWords, ScheduleWords, ScreenWords, SentWords,
-    SetupWords, StatusWords, ThemeWords, TimeWords, UpdateWords, Words,
+    SetupWords, StatusWords, ThemeWords, TimeWords, TrayWords, UpdateWords, Words,
 };
 use crate::lang::Lang;
 use time::macros::format_description;
 
 pub const WORDS: Words = Words {
     lang: Lang::Cs,
+    tray: TrayWords {
+        state_ok: "Automatické kontroly běží",
+        state_not_responding: "Automatické kontroly neběží",
+        state_turned_off: "Automatické kontroly jsou vypnuté",
+        state_not_set_up: "Nenastaveno",
+        state_blocked: "Brána toto zařízení odmítla",
+        last_check: |when: &str| format!("Poslední kontrola: {when}"),
+        last_check_unknown: "Poslední kontrola: neznámý čas",
+        no_check_yet: "Zatím žádná kontrola",
+        check_now: "Zkontrolovat teď",
+        checking: "Kontroluji…",
+        open_app: "Otevřít OpenPact",
+        hide: "Skrýt ikonu v liště",
+    },
     entra: EntraWords {
         on: |tenant: &str, auto_approve: bool| {
             let approval = if auto_approve {

@@ -68,6 +68,26 @@ pub struct Settings {
         skip_serializing_if = "Option::is_none"
     )]
     pub last_seen_version: Option<String>,
+    /// Whether the menu bar item shows. A missing or unknown value shows it.
+    #[serde(default, deserialize_with = "lenient_menu_bar")]
+    pub menu_bar: MenuBar,
+}
+
+/// Whether the menu bar item of the client shows. Shown is the default.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MenuBar {
+    #[default]
+    Shown,
+    Hidden,
+}
+
+/// Reads the saved menu bar choice. Only "hidden" hides the item; any other value shows it.
+fn lenient_menu_bar<'de, D: Deserializer<'de>>(deserializer: D) -> Result<MenuBar, D::Error> {
+    Ok(match serde_json::Value::deserialize(deserializer)? {
+        serde_json::Value::String(text) if text == "hidden" => MenuBar::Hidden,
+        _ => MenuBar::Shown,
+    })
 }
 
 /// Reads the saved version. Anything but a string gives none.
@@ -234,6 +254,7 @@ pub fn save_choice(path: Option<&Path>, lang: Lang) -> Option<Failure> {
             language: Some(lang),
             theme: kept.theme,
             last_seen_version: kept.last_seen_version,
+            menu_bar: kept.menu_bar,
         },
     )
     .err()
@@ -260,10 +281,61 @@ pub fn save_theme(path: Option<&Path>, choice: ThemeChoice) -> Option<Failure> {
             language: kept.language,
             theme: choice,
             last_seen_version: kept.last_seen_version,
+            menu_bar: kept.menu_bar,
         },
     )
     .err()
     .map(Failure::Write)
+}
+
+/// Saves `choice` as the menu bar choice at `path` and keeps the other settings. `None` means that
+/// the save worked.
+pub fn save_menu_bar(path: Option<&Path>, choice: MenuBar) -> Option<Failure> {
+    let Some(path) = path else {
+        return Some(Failure::FolderUnknown);
+    };
+    let _lock = match file_lock::lock(path) {
+        Ok(lock) => lock,
+        Err(error) => return Some(Failure::Write(error)),
+    };
+    let kept = match kept_settings(path) {
+        Ok(kept) => kept,
+        Err(failure) => return Some(failure),
+    };
+    save(
+        path,
+        &Settings {
+            menu_bar: choice,
+            ..kept
+        },
+    )
+    .err()
+    .map(Failure::Write)
+}
+
+/// The menu bar choice at start. It reads the file without the language check, so a file that
+/// `load` refuses still says whether the item hides. A missing file or no settings folder shows the
+/// item. A file that cannot be read, or is not JSON, hides it: the owner's choice cannot be proven.
+pub fn start_menu_bar(path: Option<&Path>) -> MenuBar {
+    let Some(path) = path else {
+        return MenuBar::Shown;
+    };
+    match retry_busy(&[ERROR_SHARING_VIOLATION], || std::fs::read_to_string(path)) {
+        Ok(text) => menu_bar_in(&text),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => MenuBar::Shown,
+        Err(_) => MenuBar::Hidden,
+    }
+}
+
+/// The menu bar choice in the text of a settings file. A text that is not JSON hides the item.
+fn menu_bar_in(text: &str) -> MenuBar {
+    match serde_json::from_str::<serde_json::Value>(text) {
+        Err(_) => MenuBar::Hidden,
+        Ok(value) => match value.get("menu_bar").and_then(serde_json::Value::as_str) {
+            Some("hidden") => MenuBar::Hidden,
+            _ => MenuBar::Shown,
+        },
+    }
 }
 
 /// The version that the app started with last, or None when nothing is saved or the file cannot
@@ -294,6 +366,7 @@ pub fn save_last_seen(path: Option<&Path>, version: &str) -> Option<Failure> {
             language: kept.language,
             theme: kept.theme,
             last_seen_version: Some(version.to_owned()),
+            menu_bar: kept.menu_bar,
         },
     )
     .err()
@@ -365,6 +438,7 @@ mod tests {
                 language: Some(Lang::Cs),
                 theme: ThemeChoice::Dark,
                 last_seen_version: None,
+                menu_bar: MenuBar::Shown,
             })
         );
         assert_eq!(save_theme(Some(&path), ThemeChoice::Light), None);
@@ -389,6 +463,7 @@ mod tests {
             assert_eq!(
                 load(&path),
                 Ok(Settings {
+                    menu_bar: MenuBar::Shown,
                     language: Some(Lang::Cs),
                     theme: ThemeChoice::System,
                     last_seen_version: None,
@@ -501,6 +576,7 @@ mod tests {
         let folder = dir.path().join("open-pact-app");
         let path = folder.join("settings.json");
         let settings = Settings {
+            menu_bar: MenuBar::Shown,
             language: Some(Lang::En),
             theme: ThemeChoice::System,
             last_seen_version: None,
@@ -521,6 +597,7 @@ mod tests {
         save(
             &path,
             &Settings {
+                menu_bar: MenuBar::Shown,
                 language: Some(Lang::En),
                 theme: ThemeChoice::System,
                 last_seen_version: None,
@@ -530,6 +607,7 @@ mod tests {
         save(
             &path,
             &Settings {
+                menu_bar: MenuBar::Shown,
                 language: Some(Lang::Cs),
                 theme: ThemeChoice::System,
                 last_seen_version: None,
@@ -556,6 +634,7 @@ mod tests {
                         save(
                             &path,
                             &Settings {
+                                menu_bar: MenuBar::Shown,
                                 language: Some(language),
                                 theme: ThemeChoice::System,
                                 last_seen_version: None,
@@ -580,6 +659,7 @@ mod tests {
         let path = folder.join("settings.json");
         std::fs::create_dir_all(&path).unwrap();
         let settings = Settings {
+            menu_bar: MenuBar::Shown,
             language: Some(Lang::Cs),
             theme: ThemeChoice::System,
             last_seen_version: None,
@@ -697,5 +777,56 @@ mod last_seen_tests {
         assert_eq!(start_last_seen(Some(&path)), None);
         assert!(save_last_seen(Some(&path), "0.12.0").is_some());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "not json");
+    }
+
+    #[test]
+    fn the_menu_bar_choice_survives_every_other_save_and_is_saved_beside_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("open-pact-app").join("settings.json");
+        assert_eq!(save_choice(Some(&path), Lang::Cs), None);
+        assert_eq!(save_theme(Some(&path), ThemeChoice::Dark), None);
+        assert_eq!(save_menu_bar(Some(&path), MenuBar::Hidden), None);
+        assert_eq!(save_last_seen(Some(&path), "0.13.0"), None);
+        assert_eq!(save_choice(Some(&path), Lang::En), None);
+        assert_eq!(save_theme(Some(&path), ThemeChoice::Light), None);
+        assert_eq!(save_last_seen(Some(&path), "0.13.1"), None);
+        assert_eq!(
+            load(&path),
+            Ok(Settings {
+                language: Some(Lang::En),
+                theme: ThemeChoice::Light,
+                last_seen_version: Some("0.13.1".to_owned()),
+                menu_bar: MenuBar::Hidden,
+            })
+        );
+        assert_eq!(start_menu_bar(Some(&path)), MenuBar::Hidden);
+        assert_eq!(save_menu_bar(Some(&path), MenuBar::Shown), None);
+        assert_eq!(start_menu_bar(Some(&path)), MenuBar::Shown);
+        assert_eq!(start_language(Some(&path)).0, Lang::En);
+        assert_eq!(
+            save_menu_bar(None, MenuBar::Hidden),
+            Some(Failure::FolderUnknown)
+        );
+    }
+
+    #[test]
+    fn the_menu_bar_is_shown_unless_the_file_hides_it_or_cannot_be_read_as_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        assert_eq!(start_menu_bar(None), MenuBar::Shown);
+        assert_eq!(start_menu_bar(Some(&path)), MenuBar::Shown);
+        std::fs::write(&path, r#"{"language":"cs","menu_bar":"sometimes"}"#).unwrap();
+        assert_eq!(start_menu_bar(Some(&path)), MenuBar::Shown);
+        assert_eq!(
+            load(&path),
+            Ok(Settings {
+                language: Some(Lang::Cs),
+                ..Settings::default()
+            })
+        );
+        std::fs::write(&path, r#"{"menu_bar":"hidden"}"#).unwrap();
+        assert_eq!(start_menu_bar(Some(&path)), MenuBar::Hidden);
+        std::fs::write(&path, "not json").unwrap();
+        assert_eq!(start_menu_bar(Some(&path)), MenuBar::Hidden);
     }
 }

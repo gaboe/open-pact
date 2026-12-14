@@ -4,13 +4,27 @@ use super::{CONNECT_WAIT_MINUTES, Clause, Policy, Probe};
 use super::{
     CheckWords, ChromeWords, EngineWords, EntraWords, FailingWords, FleetWords, IssueWords,
     LinkWords, MenuWords, NoteWords, OpenStep, RemoveWords, ScheduleWords, ScreenWords, SentWords,
-    SetupWords, StatusWords, ThemeWords, TimeWords, UpdateWords, Words,
+    SetupWords, StatusWords, ThemeWords, TimeWords, TrayWords, UpdateWords, Words,
 };
 use crate::lang::Lang;
 use time::macros::format_description;
 
 pub const WORDS: Words = Words {
     lang: Lang::En,
+    tray: TrayWords {
+        state_ok: "Automatic checks run",
+        state_not_responding: "Automatic checks do not run",
+        state_turned_off: "Automatic checks are off",
+        state_not_set_up: "Not set up",
+        state_blocked: "The gateway refused this device",
+        last_check: |when: &str| format!("Last check: {when}"),
+        last_check_unknown: "Last check: unknown time",
+        no_check_yet: "No check yet",
+        check_now: "Check now",
+        checking: "Checking…",
+        open_app: "Open OpenPact",
+        hide: "Hide menu bar icon",
+    },
     entra: EntraWords {
         on: |tenant: &str, auto_approve: bool| {
             let approval = if auto_approve {
