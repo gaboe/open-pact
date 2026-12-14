@@ -89,6 +89,10 @@ installer_identity=$(security find-identity -v -p basic "$keychain" \
 # Sign inside out, never with --deep: the command line tool first, then the bundle that holds it.
 for app in open-pact open-pact-admin; do
   bundle="$apps/$app.app"
+  if [ "$app" = open-pact ]; then
+    codesign --force --options runtime --timestamp --keychain "$keychain" --sign "$app_identity" \
+      "$bundle/Contents/Helpers/open-pact-tray"
+  fi
   codesign --force --options runtime --timestamp --keychain "$keychain" --sign "$app_identity" \
     "$bundle/Contents/Helpers/open-pact-client"
   codesign --force --options runtime --timestamp --keychain "$keychain" --sign "$app_identity" "$bundle"
