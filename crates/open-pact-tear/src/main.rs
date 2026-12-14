@@ -178,8 +178,6 @@ struct RecControl {
     /// What the manifest requires on this system (`required` of `claims show`); null when the
     /// gateway evaluated nothing.
     required: Option<String>,
-    /// The gateway knew the manifest of the claim and evaluated this control against it.
-    evaluated: bool,
     /// pass, fail, unknown or not_required.
     status: String,
     /// The start and the deadline the gateway holds, on the virtual clock.
@@ -723,6 +721,66 @@ fn rfc3339(text: &str) -> Option<i64> {
         .map(time::OffsetDateTime::unix_timestamp)
 }
 
+/// A field the gateway always writes. A missing field is a finding of the gateway, never a default.
+fn field<'a>(obj: &'a Value, key: &str, what: &str) -> Result<&'a Value, String> {
+    obj.get(key)
+        .ok_or_else(|| format!("{what}: {key} is missing"))
+}
+
+/// A field that holds text. Null, a number or a missing field is a finding.
+fn text_of(obj: &Value, key: &str, what: &str) -> Result<String, String> {
+    field(obj, key, what)?
+        .as_str()
+        .map(str::to_owned)
+        .ok_or_else(|| format!("{what}: {key} is not text: {}", obj[key]))
+}
+
+/// A field that holds text or null. A number or a missing field is a finding.
+fn opt_text_of(obj: &Value, key: &str, what: &str) -> Result<Option<String>, String> {
+    match field(obj, key, what)? {
+        Value::Null => Ok(None),
+        Value::String(s) => Ok(Some(s.clone())),
+        other => Err(format!("{what}: {key} is not text or null: {other}")),
+    }
+}
+
+/// A field that holds a whole number.
+fn int_of(obj: &Value, key: &str, what: &str) -> Result<i64, String> {
+    field(obj, key, what)?
+        .as_i64()
+        .ok_or_else(|| format!("{what}: {key} is not a whole number: {}", obj[key]))
+}
+
+fn time_text(text: &str, key: &str, what: &str) -> Result<i64, String> {
+    rfc3339(text).ok_or_else(|| format!("{what}: {key} is not an RFC 3339 time: {text:?}"))
+}
+
+/// A field that holds a valid RFC 3339 time (unix seconds, the real clock). Null, another type, an
+/// invalid time or a missing field is a finding.
+fn time_of(obj: &Value, key: &str, what: &str) -> Result<i64, String> {
+    time_text(&text_of(obj, key, what)?, key, what)
+}
+
+/// A field that holds a valid RFC 3339 time or null. An invalid time, another type or a missing
+/// field is a finding.
+fn opt_time_of(obj: &Value, key: &str, what: &str) -> Result<Option<i64>, String> {
+    opt_text_of(obj, key, what)?
+        .map(|text| time_text(&text, key, what))
+        .transpose()
+}
+
+/// A field that holds a list of text.
+fn texts_of(obj: &Value, key: &str, what: &str) -> Result<Vec<String>, String> {
+    field(obj, key, what)?
+        .as_array()
+        .and_then(|a| {
+            a.iter()
+                .map(|s| s.as_str().map(str::to_owned))
+                .collect::<Option<Vec<String>>>()
+        })
+        .ok_or_else(|| format!("{what}: {key} is missing or is not a list of text"))
+}
+
 fn current_os() -> Os {
     if cfg!(target_os = "macos") {
         Os::Macos
@@ -971,64 +1029,33 @@ impl Sys {
         let list: Vec<Value> =
             serde_json::from_str(&ran.stdout[start..]).map_err(|e| e.to_string())?;
         let item = list.first().ok_or("no device")?;
-        let mut failing: Vec<(String, i64)> = item["failing"]
+        let what = "devices list";
+        let rows = field(item, "failing", what)?
             .as_array()
-            .map(|a| {
-                a.iter()
-                    .filter_map(|f| {
-                        Some((
-                            f["control"].as_str()?.to_owned(),
-                            self.virtual_of(rfc3339(f["first_failed_at"].as_str()?)?),
-                        ))
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
+            .ok_or("devices list: failing is not a list")?;
+        // Every row is read whole: a row without its start, with an invalid time or with a
+        // deadline that is neither a time nor null is a finding, never a row that is left out.
+        let mut failing: Vec<(String, i64)> = Vec::new();
+        let mut deadlines = BTreeMap::new();
+        for row in rows {
+            let what = "devices list failing row";
+            let control = text_of(row, "control", what)?;
+            let start = self.virtual_of(time_of(row, "first_failed_at", what)?);
+            let deadline = opt_time_of(row, "deadline", what)?.map(|real| self.virtual_of(real));
+            deadlines.insert(control.clone(), deadline);
+            failing.push((control, start));
+        }
         failing.sort();
-        let deadlines = item["failing"]
-            .as_array()
-            .map(|a| {
-                a.iter()
-                    .filter_map(|f| {
-                        Some((
-                            f["control"].as_str()?.to_owned(),
-                            f["deadline"]
-                                .as_str()
-                                .and_then(rfc3339)
-                                .map(|real| self.virtual_of(real)),
-                        ))
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        // A row without `last_reasons` (or with one that is no list of text) is a finding of the
-        // gateway, not an empty list.
-        let last_reasons = item["last_reasons"]
-            .as_array()
-            .and_then(|a| {
-                a.iter()
-                    .map(|s| s.as_str().map(str::to_owned))
-                    .collect::<Option<Vec<String>>>()
-            })
-            .ok_or("devices list: last_reasons is missing or is not a list of text")?;
+        let virtual_time = |t: Option<i64>| t.map(|real| self.virtual_of(real));
         Ok(Device {
-            state: item["state"].as_str().unwrap_or_default().to_owned(),
-            last_reasons,
-            standing: item["standing"].as_str().unwrap_or_default().to_owned(),
+            state: text_of(item, "state", what)?,
+            last_reasons: texts_of(item, "last_reasons", what)?,
+            standing: text_of(item, "standing", what)?,
             deadlines,
-            access_until: item["access_until"]
-                .as_str()
-                .and_then(rfc3339)
-                .map(|real| self.virtual_of(real)),
-            manifest_hash: item["manifest_hash"]
-                .as_str()
-                .unwrap_or_default()
-                .to_owned(),
-            last_result: item["last_result"].as_str().map(str::to_owned),
-            last_claim_at: item["last_claim_at"]
-                .as_str()
-                .and_then(rfc3339)
-                .map(|real| self.virtual_of(real)),
+            access_until: virtual_time(opt_time_of(item, "access_until", what)?),
+            manifest_hash: text_of(item, "manifest_hash", what)?,
+            last_result: opt_text_of(item, "last_result", what)?,
+            last_claim_at: virtual_time(opt_time_of(item, "last_claim_at", what)?),
             failing,
         })
     }
@@ -1053,14 +1080,28 @@ impl Sys {
             .map_err(|e| format!("{}: {e}: {}", args.join(" "), ran.all()))
     }
 
+    /// The rows of `claims list --json`. A list that is not there is a finding, and so is a row
+    /// without an id.
+    fn listed_claims(&self) -> Result<Vec<Value>, String> {
+        let list = self.gateway_json(&["claims", "list", "--json", "--limit", "1000"])?;
+        let rows = field(&list, "claims", "claims list")?
+            .as_array()
+            .ok_or("claims list: claims is not a list")?
+            .clone();
+        for row in &rows {
+            int_of(row, "id", "claims list")?;
+        }
+        Ok(rows)
+    }
+
     /// The highest id of the claims the gateway stored, 0 when it has none. The list is ordered by
     /// time, not by id, so the host takes the highest id of the list itself.
     fn newest_claim_id(&self) -> Result<i64, String> {
-        let list = self.gateway_json(&["claims", "list", "--json", "--limit", "1000"])?;
-        Ok(list["claims"]
-            .as_array()
-            .and_then(|claims| claims.iter().filter_map(|c| c["id"].as_i64()).max())
-            .unwrap_or(0))
+        let mut newest = 0;
+        for row in self.listed_claims()? {
+            newest = newest.max(int_of(&row, "id", "claims list")?);
+        }
+        Ok(newest)
     }
 
     /// The `manifest_accepted` entries of the transparency log, oldest first, and the commitments of
@@ -1075,41 +1116,47 @@ impl Sys {
         if ran.code != 0 {
             return Err(format!("log entries: {}", ran.all()));
         }
-        let entries: Vec<Value> = ran
+        // Every line of JSON is an entry. An entry of the two kinds holds the manifest and the
+        // commitment as text: a missing one is a finding, not an empty text.
+        let mut entries: Vec<Value> = Vec::new();
+        for line in ran
             .stdout
             .lines()
-            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-            .collect();
-        let text = |v: &Value| v.as_str().unwrap_or_default().to_owned();
-        Ok(LogView {
-            accepted: entries
-                .iter()
-                .filter(|entry| entry["kind"] == "manifest_accepted")
-                .map(|entry| Logged {
-                    manifest: text(&entry["data"]["manifest"]),
-                    commitment: text(&entry["data"]["commitment"]),
-                })
-                .collect(),
-            enrolled: entries
-                .iter()
-                .filter(|entry| entry["kind"] == "device_enrolled")
-                .map(|entry| text(&entry["data"]["commitment"]))
-                .collect(),
-        })
+            .filter(|l| l.trim_start().starts_with('{'))
+        {
+            entries
+                .push(serde_json::from_str(line).map_err(|e| format!("log entries: {e}: {line}"))?);
+        }
+        let data_text = |entry: &Value, key: &str| -> Result<String, String> {
+            let what = "log entries: data of an entry";
+            let text = text_of(field(entry, "data", what)?, key, what)?;
+            if text.is_empty() {
+                return Err(format!("{what}: {key} is empty"));
+            }
+            Ok(text)
+        };
+        let mut accepted = Vec::new();
+        let mut enrolled = Vec::new();
+        for entry in &entries {
+            match entry["kind"].as_str() {
+                Some("manifest_accepted") => accepted.push(Logged {
+                    manifest: data_text(entry, "manifest")?,
+                    commitment: data_text(entry, "commitment")?,
+                }),
+                Some("device_enrolled") => enrolled.push(data_text(entry, "commitment")?),
+                _ => {}
+            }
+        }
+        Ok(LogView { accepted, enrolled })
     }
 
     /// The gateway's own records of the claims it stored after claim `after`, oldest first.
     fn records_since(&self, after: i64) -> Result<Vec<Rec>, String> {
-        let list = self.gateway_json(&["claims", "list", "--json", "--limit", "1000"])?;
-        let mut rows: Vec<(i64, &Value)> = list["claims"]
-            .as_array()
-            .map(|claims| {
-                claims
-                    .iter()
-                    .filter_map(|c| Some((c["id"].as_i64()?, c)))
-                    .collect()
-            })
-            .unwrap_or_default();
+        let list = self.listed_claims()?;
+        let mut rows: Vec<(i64, &Value)> = Vec::new();
+        for row in &list {
+            rows.push((int_of(row, "id", "claims list")?, row));
+        }
         rows.retain(|(id, _)| *id > after);
         rows.sort_unstable_by_key(|(id, _)| *id);
         rows.into_iter()
@@ -1120,55 +1167,50 @@ impl Sys {
             .collect()
     }
 
+    /// Reads the list row and the detail of one claim whole: a missing field, a wrong type and an
+    /// invalid time are findings of the gateway, never defaults.
     fn read_rec(&self, shown: &Value, asked: i64, row: &Value) -> Result<Rec, String> {
-        let time = |v: &Value| {
-            v.as_str()
-                .and_then(rfc3339)
-                .map(|real| self.virtual_of(real))
-        };
+        let time = |v: Option<i64>| v.map(|real| self.virtual_of(real));
+        let list = "claims list";
+        let show = "claims show";
         let listed = ListRow {
-            id: row["id"].as_i64().ok_or("claims list: no id")?,
-            at: time(&row["received_at"]).ok_or("claims list: no received_at")?,
-            manifest_hash: row["manifest_hash"].as_str().unwrap_or_default().to_owned(),
-            result: row["result"].as_str().map(str::to_owned),
-            access_until: time(&row["access_until"]),
-            standing: row["standing"].as_str().unwrap_or_default().to_owned(),
+            id: int_of(row, "id", list)?,
+            at: self.virtual_of(time_of(row, "received_at", list)?),
+            manifest_hash: text_of(row, "manifest_hash", list)?,
+            result: opt_text_of(row, "result", list)?,
+            access_until: time(opt_time_of(row, "access_until", list)?),
+            standing: text_of(row, "standing", list)?,
         };
-        let text = |v: &Value| match v {
-            Value::Null => None,
-            Value::String(s) => Some(s.clone()),
-            other => Some(other.to_string()),
-        };
-        let controls = shown["controls"]
+        let mut controls = Vec::new();
+        for c in field(shown, "controls", show)?
             .as_array()
-            .map(|controls| {
-                controls
-                    .iter()
-                    .map(|c| RecControl {
-                        id: c["id"].as_str().unwrap_or_default().to_owned(),
-                        value: text(&c["value"]),
-                        number: c["value"].is_number(),
-                        required: c["required"].as_str().map(str::to_owned),
-                        evaluated: !c["required"].is_null(),
-                        status: c["status"].as_str().unwrap_or_default().to_owned(),
-                        first_failed_at: time(&c["first_failed_at"]),
-                        deadline: time(&c["deadline"]),
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
+            .ok_or("claims show: controls is not a list")?
+        {
+            let what = "claims show control";
+            let value = field(c, "value", what)?;
+            controls.push(RecControl {
+                id: text_of(c, "id", what)?,
+                value: match value {
+                    Value::Null => None,
+                    Value::String(s) => Some(s.clone()),
+                    other => Some(other.to_string()),
+                },
+                number: value.is_number(),
+                required: opt_text_of(c, "required", what)?,
+                status: text_of(c, "status", what)?,
+                first_failed_at: time(opt_time_of(c, "first_failed_at", what)?),
+                deadline: time(opt_time_of(c, "deadline", what)?),
+            });
+        }
         Ok(Rec {
             asked,
             listed,
-            id: shown["id"].as_i64().ok_or("claims show: no id")?,
-            at: time(&shown["received_at"]).ok_or("claims show: no received_at")?,
-            manifest_hash: shown["manifest_hash"]
-                .as_str()
-                .unwrap_or_default()
-                .to_owned(),
-            result: shown["result"].as_str().map(str::to_owned),
-            access_until: time(&shown["access_until"]),
-            standing: shown["standing"].as_str().unwrap_or_default().to_owned(),
+            id: int_of(shown, "id", show)?,
+            at: self.virtual_of(time_of(shown, "received_at", show)?),
+            manifest_hash: text_of(shown, "manifest_hash", show)?,
+            result: opt_text_of(shown, "result", show)?,
+            access_until: time(opt_time_of(shown, "access_until", show)?),
+            standing: text_of(shown, "standing", show)?,
             controls,
         })
     }
@@ -1511,7 +1553,8 @@ fn claim_sent(exchange: &Exchange) -> Result<ClaimSent, String> {
 
 /// What the real client (`Response` of open-pact-client) needs from the answer of a claim: an
 /// accepted answer has a `warnings` list and a `ca_pem` text, and its certificate and checkpoint are
-/// text or absent; a denied answer has a `reasons` list, and `warnings` is a list or absent. None when
+/// text or absent; a denied answer has a `reasons` list, and `warnings` is a list or missing (never
+/// null: the client's default covers a missing field only). None when
 /// the client can read it.
 fn client_cannot_read(answer: &Value) -> Option<String> {
     let texts = |v: &Value| {
@@ -1527,8 +1570,8 @@ fn client_cannot_read(answer: &Value) -> Option<String> {
                 && optional_text(&answer["log_checkpoint"])
         }
         Some("denied") => {
-            texts(&answer["reasons"])
-                && (answer["warnings"].is_null() || texts(&answer["warnings"]))
+            // `warnings` has a default for a missing field only: an explicit null is no list.
+            texts(&answer["reasons"]) && answer.get("warnings").is_none_or(texts)
         }
         _ => false,
     };
@@ -2070,12 +2113,30 @@ fn judge_device_row(r: &Reply, record: &Rec, consent_pending: bool) -> Result<()
     // answer said them.
     let said = if denied { &r.reasons } else { &r.warnings };
     // A denial states its reason in readable text, and no text of the answer is blank.
-    if (denied && said.is_empty()) || said.iter().any(|s| s.trim().is_empty()) {
+    if (denied && said.is_empty())
+        || r.reasons
+            .iter()
+            .chain(&r.warnings)
+            .any(|s| s.trim().is_empty())
+    {
         return Err(failure(
             "I6-denial-has-a-readable-reason",
             format!(
-                "the answer to record {} said {said:?}: a denial needs a reason and no text may be blank",
-                record.id
+                "the answer to record {} said the reasons {:?} and the warnings {:?}: a denial needs a reason and no text may be blank",
+                record.id, r.reasons, r.warnings
+            ),
+        ));
+    }
+    // An accepted claim that the device row marks with warnings keeps the warning: the user needs
+    // it to know what to repair.
+    if want == Some("accepted_with_warnings")
+        && (said.is_empty() || r.device.last_reasons.is_empty())
+    {
+        return Err(failure(
+            "I6-accepted-with-warnings-keeps-the-warning",
+            format!(
+                "record {} is accepted with warnings, the answer said {said:?} and the device row holds {:?}",
+                record.id, r.device.last_reasons
             ),
         ));
     }
@@ -2160,36 +2221,48 @@ fn judge_record_controls(
     results: &BTreeMap<String, String>,
     consent_pending: bool,
     starts: bool,
+    held: &[(String, i64)],
 ) -> Result<(), Failure> {
     for control in &record.controls {
         let Some(value) = results.get(&control.id) else {
             continue;
         };
-        if !control.evaluated {
-            // A claim under the manifest that the owner has not accepted names a manifest that
-            // the gateway does not enforce: it cannot evaluate the rows against it.
-            if consent_pending {
-                // docs/gateway.md: with no manifest to evaluate against, the status is unknown.
-                if control.status != "unknown" {
-                    return Err(failure(
-                        "I2-record-status-of-control",
-                        format!(
-                            "the record {} holds {} as {:?} with no manifest to evaluate, not unknown",
-                            record.id, control.id, control.status
-                        ),
-                    ));
-                }
-                if control.first_failed_at.is_some() || control.deadline.is_some() {
-                    return Err(failure(
-                        "I3-record-without-manifest-has-no-times",
-                        format!(
-                            "the record {} holds a start {:?} or a deadline {:?} for {} with no manifest to evaluate",
-                            record.id, control.first_failed_at, control.deadline, control.id
-                        ),
-                    ));
-                }
-                continue;
+        // A claim under the manifest that the owner has not accepted names a manifest that the
+        // gateway does not enforce: it cannot evaluate any row against it, and every other claim
+        // is evaluated whole. The model knows this from its own state, not from the row.
+        if consent_pending {
+            // docs/gateway.md: with no manifest to evaluate against, the requirement is null, the
+            // status is unknown, and the row has no start and no deadline.
+            if control.required.is_some() {
+                return Err(failure(
+                    "I2-record-requirement-of-control",
+                    format!(
+                        "the record {} holds the requirement {:?} for {} with no manifest to evaluate, not null",
+                        record.id, control.required, control.id
+                    ),
+                ));
             }
+            if control.status != "unknown" {
+                return Err(failure(
+                    "I2-record-status-of-control",
+                    format!(
+                        "the record {} holds {} as {:?} with no manifest to evaluate, not unknown",
+                        record.id, control.id, control.status
+                    ),
+                ));
+            }
+            if control.first_failed_at.is_some() || control.deadline.is_some() {
+                return Err(failure(
+                    "I3-record-without-manifest-has-no-times",
+                    format!(
+                        "the record {} holds a start {:?} or a deadline {:?} for {} with no manifest to evaluate",
+                        record.id, control.first_failed_at, control.deadline, control.id
+                    ),
+                ));
+            }
+            continue;
+        }
+        if control.required.is_none() {
             return Err(failure(
                 "I2-record-evaluates-control",
                 format!(
@@ -2237,6 +2310,23 @@ fn judge_record_controls(
             continue;
         }
         if !starts {
+            // A claim that the gateway denied before the evaluation touches no start. Its record
+            // shows the start the gateway holds for the control now (the device row's), or none.
+            let start = held.iter().find(|(c, _)| *c == control.id).map(|(_, s)| *s);
+            let fits = match (control.first_failed_at, start) {
+                (None, None) => control.deadline.is_none(),
+                (Some(shown), Some(held)) => (shown - held).abs() <= SLACK,
+                _ => false,
+            };
+            if !fits {
+                return Err(failure(
+                    "I5-future-claim-record-shows-the-held-start",
+                    format!(
+                        "the record {} holds the start {:?} and the deadline {:?} for {}, the gateway holds the start {start:?}",
+                        record.id, control.first_failed_at, control.deadline, control.id
+                    ),
+                ));
+            }
             continue;
         }
         let (Some(start), Some(deadline), Some(fail)) = (
@@ -2383,7 +2473,14 @@ fn judge_claim(o: &mut Oracle, r: &Reply) -> Result<(), Failure> {
     if r.future {
         // I5: a claim from a clock too far ahead is evaluated, denied, and touches no start. Its
         // record still holds the status of every control.
-        judge_record_controls(o, record, &r.results, consent_pending, false)?;
+        judge_record_controls(
+            o,
+            record,
+            &r.results,
+            consent_pending,
+            false,
+            &r.device.failing,
+        )?;
         if allowed || record.access_until.is_some() {
             return Err(failure(
                 "I5-future-claim-refused",
@@ -2460,7 +2557,7 @@ fn judge_claim(o: &mut Oracle, r: &Reply) -> Result<(), Failure> {
             cause: Cause::Consent,
         });
     }
-    judge_record_controls(o, record, &r.results, consent_pending, true)?;
+    judge_record_controls(o, record, &r.results, consent_pending, true, &[])?;
     if consent_pending
         && allowed
         && let Some(fail) = o.failing.get(CONSENT)
@@ -2621,10 +2718,13 @@ fn judge_claim(o: &mut Oracle, r: &Reply) -> Result<(), Failure> {
         }
     }
     for (control, _) in &r.device.failing {
-        if r.results.contains_key(control) && !o.failing.contains_key(control) {
+        if !o.failing.contains_key(control) {
             return Err(failure(
                 "I3-passing-value-clears",
-                format!("{control} is still listed after a passing value"),
+                format!(
+                    "{control} is listed as failing ({:?}) and the model holds no failure for it after {:?}",
+                    r.device.failing, r.results
+                ),
             ));
         }
     }
@@ -2699,15 +2799,17 @@ fn judge_accept(o: &mut Oracle, r: &Reply) -> Result<(), Failure> {
             return Err(failure(
                 "I4-accept-keeps-state-and-last-decision",
                 format!(
-                    "accept number {number}: state {:?}, result {:?}, decided {:?}, reasons {:?} became {:?}, {:?}, {:?}, {:?}",
+                    "accept number {number}: state {:?}, result {:?}, decided {:?}, reasons {:?}, standing {:?} became {:?}, {:?}, {:?}, {:?}, {:?}",
                     before.state,
                     before.last_result,
                     before.last_claim_at,
                     before.last_reasons,
+                    before.standing,
                     r.device.state,
                     r.device.last_result,
                     r.device.last_claim_at,
-                    r.device.last_reasons
+                    r.device.last_reasons,
+                    r.device.standing
                 ),
             ));
         }
@@ -2849,7 +2951,6 @@ mod tests {
             value: Some(value.to_owned()),
             number: id == CONSENT,
             required: Some(required_of(id).to_owned()),
-            evaluated: true,
             status: match class {
                 Class::Pass => "pass",
                 Class::Fail => "fail",
@@ -3169,6 +3270,8 @@ mod tests {
         r.records[0].standing = "in_grace".into();
         r.device.failing = vec![("firewall".into(), 100)];
         r.device.deadlines = BTreeMap::from([("firewall".into(), Some(100 + FIREWALL_GRACE))]);
+        r.warnings = vec!["firewall = off, on required, access ends in 6h".into()];
+        r.device.last_reasons.clone_from(&r.warnings);
         (Oracle::default(), r)
     }
 
@@ -3220,6 +3323,8 @@ mod tests {
         r.device.last_result = Some("accepted_with_warnings".into());
         r.device.standing = "in_grace".into();
         r.records[0].standing = "in_grace".into();
+        r.warnings = vec!["a warning".into()];
+        r.device.last_reasons.clone_from(&r.warnings);
         assert_eq!(name(judge_device_row(&r, &r.records[0], true)), None);
         assert_eq!(
             name(judge_device_row(&r, &r.records[0], false)).as_deref(),
@@ -3240,12 +3345,38 @@ mod tests {
             name(judged(&mut o, &r)).as_deref(),
             Some("I6-device-row-access-until-is-the-certificate-end")
         );
-        // Lost warning text on the row.
+        // Another warning text on the row.
         let (mut o, mut r) = firewall_off();
-        r.warnings = vec!["firewall = off, on required, access ends in 6h".into()];
+        r.device.last_reasons = vec!["another text".into()];
         assert_eq!(
             name(judged(&mut o, &r)).as_deref(),
             Some("I6-device-row-reasons-are-the-answer")
+        );
+        // The warning is gone from the answer and from the row, and the row still says warnings.
+        let (mut o, mut r) = firewall_off();
+        r.warnings = vec![];
+        r.device.last_reasons = vec![];
+        assert_eq!(
+            name(judged(&mut o, &r)).as_deref(),
+            Some("I6-accepted-with-warnings-keeps-the-warning")
+        );
+        // A blank warning of a denial.
+        let mut r = clean();
+        r.http = Some(403);
+        r.status = "denied".into();
+        r.reasons = vec!["firewall must be on".into()];
+        r.warnings = vec![String::new()];
+        r.cert_end = None;
+        r.records[0].result = Some("denied".into());
+        r.records[0].access_until = None;
+        r.records[0].standing = "non_compliant".into();
+        r.device.last_result = Some("denied".into());
+        r.device.access_until = None;
+        r.device.standing = "non_compliant".into();
+        r.device.last_reasons.clone_from(&r.reasons);
+        assert_eq!(
+            name(judged(&mut Oracle::default(), &r)).as_deref(),
+            Some("I6-denial-has-a-readable-reason")
         );
         // A standing the last decision does not give.
         let (mut o, mut r) = firewall_off();
@@ -3314,6 +3445,11 @@ mod tests {
         let mut r = clean();
         r.status = "accepted".into();
         r.records[0].standing = "in_grace".into();
+        // The owner has not accepted the manifest the claim names: the gateway evaluates no row.
+        for c in &mut r.records[0].controls {
+            c.required = None;
+            c.status = "unknown".into();
+        }
         let warning = format!(
             "{CONSENT} is required by a new manifest that waits for your acceptance; run `open-pact-client accept`, access ends in {left_text}"
         );
@@ -3344,10 +3480,13 @@ mod tests {
             let (mut o, mut r) = waiting("24h");
             r.warnings = text.map(str::to_owned).into_iter().collect();
             r.device.last_reasons.clone_from(&r.warnings);
-            assert_eq!(
-                name(judged(&mut o, &r)).as_deref(),
-                Some("I2-consent-grace-warns-with-the-control-and-time-left")
-            );
+            // A lost warning is found at the device row, a wrong one by the consent text.
+            let found = if text.is_none() {
+                "I6-accepted-with-warnings-keeps-the-warning"
+            } else {
+                "I2-consent-grace-warns-with-the-control-and-time-left"
+            };
+            assert_eq!(name(judged(&mut o, &r)).as_deref(), Some(found));
         }
         let (mut o, r) = waiting("5h");
         assert_eq!(
@@ -3381,7 +3520,7 @@ mod tests {
         let mut o = oracle_after_change();
         let mut r = clean();
         for c in &mut r.records[0].controls {
-            c.evaluated = false;
+            c.required = None;
             c.status = "unknown".into();
         }
         r.warnings = vec![format!(
@@ -3418,7 +3557,7 @@ mod tests {
     #[test]
     fn a_record_row_without_its_evaluation_or_value_is_found() {
         let (mut o, mut r) = firewall_off();
-        r.records[0].controls[0].evaluated = false;
+        r.records[0].controls[0].required = None;
         assert_eq!(
             name(judged(&mut o, &r)).as_deref(),
             Some("I2-record-evaluates-control")
@@ -3676,7 +3815,6 @@ mod tests {
         let mut o = oracle_after_change();
         let mut r = clean();
         for c in &mut r.records[0].controls {
-            c.evaluated = false;
             c.required = None;
             c.status = "unknown".into();
         }
@@ -3713,11 +3851,81 @@ mod tests {
         r.device.access_until = None;
         r.device.standing = "non_compliant".into();
         r.device.last_reasons.clone_from(&r.reasons);
+        r.device.failing = vec![("firewall".into(), 100)];
         assert_eq!(name(judged(&mut Oracle::default(), &r)), None);
+        // The record shows a start the gateway does not hold, or another one.
+        r.device.failing = vec![];
+        assert_eq!(
+            name(judged(&mut Oracle::default(), &r)).as_deref(),
+            Some("I5-future-claim-record-shows-the-held-start")
+        );
+        r.device.failing = vec![("firewall".into(), 100)];
+        r.records[0].controls[0].first_failed_at = Some(500);
+        assert_eq!(
+            name(judged(&mut Oracle::default(), &r)).as_deref(),
+            Some("I5-future-claim-record-shows-the-held-start")
+        );
+        r.records[0].controls[0].first_failed_at = Some(100);
         r.records[0].controls[0].status = "pass".into();
         assert_eq!(
             name(judged(&mut Oracle::default(), &r)).as_deref(),
             Some("I2-record-status-of-control")
+        );
+    }
+
+    #[test]
+    fn a_denial_with_null_warnings_is_not_readable_by_the_client() {
+        let denied = |warnings: Value| {
+            let mut answer = json!({ "status": "denied", "reasons": ["firewall must be on"] });
+            if !warnings.is_null() {
+                answer["warnings"] = warnings;
+            }
+            client_cannot_read(&answer)
+        };
+        assert!(denied(Value::Null).is_none());
+        assert!(denied(json!(["a"])).is_none());
+        let null = json!({ "status": "denied", "reasons": ["x"], "warnings": null });
+        assert!(client_cannot_read(&null).is_some());
+    }
+
+    #[test]
+    fn a_field_that_is_missing_null_or_of_another_type_is_a_finding() {
+        let row = json!({ "at": "2026-01-01T00:00:00Z", "bad": "invalid", "n": 1, "none": null });
+        assert!(time_of(&row, "at", "t").is_ok());
+        for key in ["bad", "n", "none", "absent"] {
+            assert!(time_of(&row, key, "t").is_err(), "{key}");
+        }
+        assert_eq!(opt_time_of(&row, "none", "t"), Ok(None));
+        for key in ["bad", "n", "absent"] {
+            assert!(opt_time_of(&row, key, "t").is_err(), "{key}");
+        }
+        assert!(text_of(&row, "none", "t").is_err());
+        assert!(opt_text_of(&row, "n", "t").is_err());
+        assert!(texts_of(&json!({ "a": null }), "a", "t").is_err());
+        assert!(texts_of(&json!({ "a": [1] }), "a", "t").is_err());
+    }
+
+    #[test]
+    fn a_row_of_a_claim_that_waits_for_the_owner_is_not_evaluated() {
+        let mut o = oracle_after_change();
+        let (_, mut r) = waiting("24h");
+        assert_eq!(name(judged(&mut o.clone(), &r)), None);
+        // One row pretends an evaluation of a manifest the gateway does not know.
+        r.records[0].controls[0].required = Some("on".into());
+        r.records[0].controls[0].status = "pass".into();
+        assert_eq!(
+            name(judged(&mut o, &r)).as_deref(),
+            Some("I2-record-requirement-of-control")
+        );
+    }
+
+    #[test]
+    fn a_failing_row_the_model_does_not_hold_is_found() {
+        let mut r = clean();
+        r.device.failing = vec![(CONSENT.into(), 100)];
+        assert_eq!(
+            name(judged(&mut Oracle::default(), &r)).as_deref(),
+            Some("I3-passing-value-clears")
         );
     }
 
