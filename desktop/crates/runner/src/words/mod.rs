@@ -2464,7 +2464,7 @@ mod tests {
         include_str!("../../../../../crates/open-pact-client/src/status.rs");
     const HINTS_SOURCE: &str =
         include_str!("../../../../../crates/open-pact-client/src/checks/hints.rs");
-    const SOURCES: [&str; 29] = [
+    const SOURCES: [&str; 33] = [
         STATUS_SOURCE,
         HINTS_SOURCE,
         include_str!("../../../../../crates/open-pact-client/src/uninstall.rs"),
@@ -2474,8 +2474,12 @@ mod tests {
         include_str!("../../../../../crates/open-pact-client/src/check.rs"),
         include_str!("../../../../../crates/open-pact-client/src/claim.rs"),
         include_str!("../../../../../crates/open-pact-client/src/command.rs"),
+        include_str!("../../../../../crates/open-pact-client/src/errors.rs"),
         include_str!("../../../../../crates/open-pact-client/src/gateway.rs"),
         include_str!("../../../../../crates/open-pact-client/src/home.rs"),
+        include_str!("../../../../../crates/open-pact-client/src/join/plan.rs"),
+        include_str!("../../../../../crates/open-pact-client/src/join/setup.rs"),
+        include_str!("../../../../../crates/open-pact-client/src/join/wizard.rs"),
         include_str!("../../../../../crates/open-pact-client/src/log_command.rs"),
         include_str!("../../../../../crates/open-pact-client/src/log_sync.rs"),
         include_str!("../../../../../crates/open-pact-client/src/manifest.rs"),
