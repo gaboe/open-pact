@@ -159,6 +159,12 @@ pub use schedule::JobStatus;
 pub use schedule::Retarget;
 pub use sent_data::{ClaimOrigin, SendResult, Sent, SentData};
 pub use session::{Cancelled, JoinChoices, Session};
+
+/// Keeps the launchd of the user out of the rest of this process. A test of an app that calls the
+/// library calls it, because the `cfg(test)` of the library is off there.
+pub fn stub_out_launchd() {
+    tray::stub_out_launchd();
+}
 pub use status::{EnrolmentChanged, Options as StatusOptions};
 pub use system_check::SystemCheck;
 use uninstall::uninstall_command;

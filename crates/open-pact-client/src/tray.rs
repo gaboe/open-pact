@@ -14,6 +14,15 @@ use crate::schedule::{self, text, xml};
 /// The exit code of `launchctl print` for a service that launchd does not hold.
 const NO_SUCH_SERVICE: i32 = 113;
 
+/// Set by a test of another crate: `Launchd::real` then gives none, so the test never reaches the
+/// real launchd. A test of this crate has `cfg!(test)` for that.
+static NO_LAUNCHD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Keeps the launchd of this user out of the rest of this process. Only a test calls it.
+pub(crate) fn stub_out_launchd() {
+    NO_LAUNCHD.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
 /// The counter of the temporary file names of `write_file`.
 static NEXT_TEMP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -37,7 +46,10 @@ impl Launchd {
     /// The launchd of this user. `None` off macOS: the other systems have no menu bar item yet.
     pub(crate) fn real() -> Result<Option<Self>> {
         // A test never reaches the real launchd: it builds a `Launchd::at` with a stub.
-        if cfg!(test) || crate::claim::current_os()? != open_pact_core::Os::Macos {
+        if cfg!(test)
+            || NO_LAUNCHD.load(std::sync::atomic::Ordering::SeqCst)
+            || crate::claim::current_os()? != open_pact_core::Os::Macos
+        {
             return Ok(None);
         }
         Ok(Some(Self::at(
@@ -185,10 +197,18 @@ impl Launchd {
         Ok(true)
     }
 
+    /// `remove_held` under the home lock, like every writer: it waits for a running check, which
+    /// holds that lock, because the bootout ends the check that the agent started. The uninstall
+    /// holds the lock itself and calls `remove_held`.
+    pub(crate) async fn remove(&self, home: &Path) -> Result<bool> {
+        let _lock = crate::home_lock::writer(home).await?;
+        self.remove_held(home)
+    }
+
     /// Removes the agent of `home`: the file first, the bootout last. When the item removes
     /// itself, the bootout ends its process, and with the file gone nothing starts it again at the
-    /// next login. `true` when a file or a loaded agent was there.
-    pub(crate) fn remove(&self, home: &Path) -> Result<bool> {
+    /// next login. `true` when a file or a loaded agent was there. The caller holds the home lock.
+    pub(crate) fn remove_held(&self, home: &Path) -> Result<bool> {
         let label = label(home)?;
         let path = self.plist_path(&label);
         schedule::refuse_real_launch_agent(&path);
@@ -256,7 +276,7 @@ impl Launchd {
     /// `remove` for the uninstall step: after `verify`.
     pub(crate) fn remove_approved(&self, home: &Path, approved: &str) -> Result<bool> {
         self.verify(home, Some(approved))?;
-        self.remove(home)
+        self.remove_held(home)
     }
 }
 
@@ -473,10 +493,10 @@ esac
     fn the_file_is_gone_before_the_bootout() {
         let fixture = Fixture::new();
         fixture.ensure(TRAY).unwrap();
-        assert!(fixture.launchd.remove(&fixture.home).unwrap());
+        assert!(fixture.launchd.remove_held(&fixture.home).unwrap());
         assert_eq!(fixture.state("bootout-saw"), "gone\n");
         assert!(!fixture.plist_file().exists());
-        assert!(!fixture.launchd.remove(&fixture.home).unwrap());
+        assert!(!fixture.launchd.remove_held(&fixture.home).unwrap());
     }
 
     /// The item removes itself: launchd ends it at the bootout, so the bootout never reports.
@@ -486,7 +506,7 @@ esac
         let fixture = Fixture::new();
         fixture.ensure(TRAY).unwrap();
         std::fs::write(fixture.dir.path().join("state/fail-bootout"), "").unwrap();
-        assert!(fixture.launchd.remove(&fixture.home).unwrap());
+        assert!(fixture.launchd.remove_held(&fixture.home).unwrap());
         assert_eq!(fixture.state("bootout-saw"), "gone\n");
         assert!(!fixture.plist_file().exists());
     }
@@ -549,7 +569,7 @@ esac
             text.contains(&format!("<string>{}</string>", fixture.home.display())),
             "{text}"
         );
-        assert!(fixture.launchd.remove(&fixture.home).unwrap());
+        assert!(fixture.launchd.remove_held(&fixture.home).unwrap());
         assert!(!fixture.plist_file().exists());
         assert_eq!(fixture.launchd.observe(&fixture.home).unwrap(), None);
     }
@@ -609,7 +629,7 @@ esac
         let fixture = Fixture::new();
         fixture.ensure(TRAY).unwrap();
         std::fs::write(fixture.dir.path().join("state/print-error"), "").unwrap();
-        let error = fixture.launchd.remove(&fixture.home).unwrap_err();
+        let error = fixture.launchd.remove_held(&fixture.home).unwrap_err();
         assert!(
             format!("{error:#}").contains("Operation not permitted"),
             "{error:#}"
@@ -783,6 +803,29 @@ esac
                 .remove_approved(&fixture.home, &identity)
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn a_removal_waits_while_another_holder_has_the_home_lock() {
+        crate::home_lock::set_wait_for_tests(std::time::Duration::from_secs(10));
+        let fixture = Fixture::new();
+        fixture.ensure(TRAY).unwrap();
+        // A running check holds this lock, and the bootout would end it.
+        let lock = crate::home_lock::writer(&fixture.home).await.unwrap();
+        let removal = fixture.launchd.remove(&fixture.home);
+        tokio::pin!(removal);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(300), &mut removal)
+                .await
+                .is_err(),
+            "the removal waits"
+        );
+        assert!(fixture.plist_file().exists());
+        assert_eq!(fixture.calls(), ["print", "bootstrap"]);
+        drop(lock);
+        assert!(removal.await.unwrap());
+        assert!(!fixture.plist_file().exists());
+        assert_eq!(fixture.calls().last().map(String::as_str), Some("bootout"));
     }
 
     #[tokio::test]

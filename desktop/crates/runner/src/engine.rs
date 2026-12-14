@@ -804,13 +804,15 @@ pub fn real_menu_bar_agent(installed: &Path, tray: &Path, choice: MenuBar) -> Re
         MenuBar::Shown => tokio::runtime::Handle::current()
             .block_on(session.ensure_tray(tray))
             .map(drop),
-        MenuBar::Hidden => session.remove_tray().map(drop),
+        MenuBar::Hidden => tokio::runtime::Handle::current()
+            .block_on(session.remove_tray())
+            .map(drop),
     }
     .map_err(|error| format!("{error:#}"))
 }
 
 /// What the switch of the menu bar item did.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Default, PartialEq, Eq)]
 pub struct MenuBarChange {
     /// The choice is in the settings file. When it is not, nothing else ran.
     pub saved: bool,
@@ -820,7 +822,9 @@ pub struct MenuBarChange {
 
 /// Saves `choice`, and only then puts the agent in place or removes it, so an agent never outlives
 /// a hide that was not saved. A failed agent leaves the saved choice: the item reads it at its next
-/// start, and hides itself when the choice is Hidden.
+/// start, and hides itself when the choice is Hidden. The file is the one source: after the agent
+/// call it reads the file again, and when another switch or the item changed it meanwhile, the
+/// agent follows the file, so the two end equal.
 pub fn change_menu_bar(
     settings: Option<&Path>,
     installed: &Path,
@@ -835,10 +839,12 @@ pub fn change_menu_bar(
             error: Some(failure.text(words)),
         };
     }
-    MenuBarChange {
-        saved: true,
-        error: agent(installed, tray, choice).err(),
+    let mut error = agent(installed, tray, choice).err();
+    let now = lang::start_menu_bar(settings);
+    if now != choice {
+        error = agent(installed, tray, now).err();
     }
+    MenuBarChange { saved: true, error }
 }
 
 /// What the app does at start: the installed copy matches the bundled one, then `inspect`.
@@ -1205,6 +1211,49 @@ mod tests {
     }
 
     static AGENT_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    /// The settings file that `stub_agent_races` changes, and the choices it was asked for.
+    static RACE: std::sync::Mutex<(Option<PathBuf>, Vec<MenuBar>)> =
+        std::sync::Mutex::new((None, Vec::new()));
+
+    /// An agent during which another window saves Shown, as a second switch does.
+    fn stub_agent_races(_: &Path, _: &Path, choice: MenuBar) -> Result<(), String> {
+        let mut race = RACE.lock().unwrap();
+        race.1.push(choice);
+        if race.1.len() == 1 {
+            let path = race.0.clone();
+            assert_eq!(lang::save_menu_bar(path.as_deref(), MenuBar::Shown), None);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn the_agent_follows_the_file_when_a_second_switch_saved_during_the_call() {
+        let temp = tempfile::tempdir().unwrap();
+        let settings = temp.path().join("settings.json");
+        RACE.lock().unwrap().0 = Some(settings.clone());
+        let change = change_menu_bar(
+            Some(&settings),
+            &temp.path().join("open-pact-client"),
+            &temp.path().join("open-pact-tray"),
+            MenuBar::Hidden,
+            stub_agent_races,
+            &crate::words::EN,
+        );
+        assert_eq!(
+            change,
+            MenuBarChange {
+                saved: true,
+                error: None
+            }
+        );
+        assert_eq!(lang::start_menu_bar(Some(&settings)), MenuBar::Shown);
+        assert_eq!(
+            RACE.lock().unwrap().1,
+            [MenuBar::Hidden, MenuBar::Shown],
+            "the agent ends where the file is"
+        );
+    }
 
     #[test]
     fn the_switch_saves_the_choice_before_it_runs_the_agent() {

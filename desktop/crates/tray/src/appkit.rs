@@ -326,7 +326,7 @@ impl Tray {
             Some(Leave::HomeGone) => {
                 // The agent file goes first and the bootout ends this process, so nothing starts it
                 // again. An error leaves the agent for the next start to remove.
-                let _ = self.session().and_then(|session| session.remove_tray());
+                let _ = self.session().and_then(|session| remove_tray(&session));
                 std::process::exit(0);
             }
             Some(Leave::ProgramChanged) => std::process::exit(0),
@@ -420,7 +420,7 @@ impl Tray {
             Some(failure.text(words))
         } else {
             self.session()
-                .and_then(|session| session.remove_tray())
+                .and_then(|session| remove_tray(&session))
                 .err()
                 .map(|error| error.to_string())
         };
@@ -433,6 +433,15 @@ impl Tray {
             None => std::process::exit(0),
         }
     }
+}
+
+/// `Session::remove_tray` on a runtime of its own: the item has none. The removal waits for a
+/// running check, so the hide never ends it.
+fn remove_tray(session: &Session) -> anyhow::Result<bool> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()?
+        .block_on(session.remove_tray())
 }
 
 /// The application object, as an accessory: no Dock icon and no menu bar of its own.
@@ -480,7 +489,7 @@ pub fn main(args: Args) -> ExitCode {
             );
             ExitCode::from(2)
         }
-        Start::Hidden => match session.remove_tray() {
+        Start::Hidden => match remove_tray(&session) {
             Ok(_) => ExitCode::SUCCESS,
             Err(error) => {
                 eprintln!("open-pact-tray: {error:#}");

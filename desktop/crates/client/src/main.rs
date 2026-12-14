@@ -478,8 +478,9 @@ enum Outcome {
     /// The status is there when it could be read. The window keeps the state of a running install
     /// (`UpdateState::StillRunning`), so no second attempt starts and the poll shows how it ended.
     ComputerInstallRunning(Option<Report>, update::Attempt),
-    /// The status, the first claim, and why the device key is a file when the join said so.
-    Joined(Report, Option<ClaimReport>, Option<String>),
+    /// The status, the first claim, why the device key is a file when the join said so, and why the
+    /// menu bar item did not come up.
+    Joined(Report, Option<ClaimReport>, Option<String>, Option<String>),
     /// The join stopped before it sent anything: it needs an elevated process.
     NeedsElevation,
     /// The administrator copy of the app started.
@@ -809,7 +810,7 @@ impl Outcome {
             | Self::Scheduled(status, _)
             | Self::ComputerInstalled(status, _) => verdict_text(w, status.verdict),
             // The registration shows its own result: the verdict is the one of the rules.
-            Self::Joined(status, _, _) => (e.joined)(status.approval.state),
+            Self::Joined(status, ..) => (e.joined)(status.approval.state),
             Self::NeedsElevation => e.needs_admin.into(),
             Self::Restarted => e.restarted.into(),
             Self::ProgramRemoving => e.removing_program.into(),
@@ -1140,6 +1141,8 @@ struct AppView {
     /// The order of the background saves of the language and of the theme.
     language_saves: runner::file_lock::Latest,
     theme_saves: runner::file_lock::Latest,
+    /// The switch of the menu bar item runs through it, so a quit waits for a write that runs.
+    menu_bar_saves: runner::file_lock::Latest,
     /// The menu bar item that this app ships (`Contents/Helpers/open-pact-tray`), or none: the
     /// status card shows its switch only for an app that has one.
     tray: Option<PathBuf>,
@@ -1297,6 +1300,7 @@ impl AppView {
             notes_fetch: whats_new::fetch_notes,
             language_saves: Default::default(),
             theme_saves: Default::default(),
+            menu_bar_saves: Default::default(),
             tray: None,
             menu_bar: lang::MenuBar::Shown,
             menu_bar_busy: false,
@@ -1433,6 +1437,8 @@ impl AppView {
             self.menu_bar_agent,
         );
         let words = self.lang.words();
+        let saves = self.menu_bar_saves.clone();
+        let number = saves.next();
         let reply = self.engine.call(
             "Menu bar item",
             |change: &engine::MenuBarChange, _| match &change.error {
@@ -1441,14 +1447,18 @@ impl AppView {
             },
             async move {
                 engine::blocking(move || {
-                    Ok(engine::change_menu_bar(
-                        settings.as_deref(),
-                        &installed,
-                        &tray,
-                        choice,
-                        agent,
-                        words,
-                    ))
+                    Ok(saves
+                        .run(number, || {
+                            engine::change_menu_bar(
+                                settings.as_deref(),
+                                &installed,
+                                &tray,
+                                choice,
+                                agent,
+                                words,
+                            )
+                        })
+                        .unwrap_or_default())
                 })
                 .await
             },
@@ -1458,14 +1468,11 @@ impl AppView {
             this.update(cx, |view, cx| {
                 view.menu_bar_busy = false;
                 match change {
-                    Ok(change) => {
-                        if change.saved {
-                            view.menu_bar = choice;
-                        }
-                        view.menu_bar_error = change.error;
-                    }
+                    Ok(change) => view.menu_bar_error = change.error,
                     Err(error) => view.menu_bar_error = Some(error),
                 }
+                // The file is the one source: it says what the switch shows after any write.
+                view.menu_bar = lang::start_menu_bar(view.menu_bar_settings.as_deref());
                 cx.notify();
             })
             .ok();
@@ -1629,13 +1636,18 @@ impl AppView {
                             let reason = crate::key_reason_of(
                                 &steps_after.lock().unwrap_or_else(|e| e.into_inner()),
                             );
-                            Ok(Outcome::Joined(status, joined.claim, reason))
+                            Ok(Outcome::Joined(status, joined.claim, reason, None))
                         }
                         .await;
                         // The menu bar item comes up in the session of the join, whatever the join
-                        // gave. A failure here shows at the next open, under the switch.
-                        let _ = engine::keep_tray(&kept).await;
-                        ended
+                        // gave. A failure of a joined device shows under the switch at once.
+                        let tray_error = engine::keep_tray(&kept).await.err();
+                        match ended {
+                            Ok(Outcome::Joined(status, claim, reason, _)) => {
+                                Ok(Outcome::Joined(status, claim, reason, tray_error))
+                            }
+                            other => other,
+                        }
                     },
                 ),
             Operation::Restart(link) => {
@@ -2376,7 +2388,7 @@ impl AppView {
                 }
                 self.error = Some(Notice::Text(why));
             }
-            Ok(Outcome::Joined(status, claim, reason)) => {
+            Ok(Outcome::Joined(status, claim, reason, tray_error)) => {
                 // The status screen names the key file for as long as the device key is one. The
                 // join knows why, so the reason shows until the app closes.
                 // A resume skips step 3 and says `existing_file`: it keeps the reason the card has.
@@ -2389,6 +2401,7 @@ impl AppView {
                     self.last_check = Some(claim);
                 }
                 self.show_status(status);
+                self.menu_bar_error = tray_error;
             }
             Ok(Outcome::NeedsElevation) => self.screen = Screen::NeedsAdmin,
             // The administrator copy runs now: this instance has nothing left to do.
@@ -2892,6 +2905,8 @@ impl AppView {
             self.version_key = key;
         }
         self.version_wanted = true;
+        // The item can hide itself from its own menu, in another process: the file says what shows.
+        self.menu_bar = lang::start_menu_bar(self.menu_bar_settings.as_deref());
         self.key_file = key_file_of(&self.installed, names_key_file());
         if self.key_file.is_none() {
             self.key_reason = None;
@@ -5582,7 +5597,7 @@ mod tests {
         // The registration log line shows the approval, not the verdict of the rules.
         let mut approved = samples::report(open_pact_client::status::Verdict::ActionNeeded, 1);
         approved.approval.state = Some(open_pact_core::DeviceStatus::Approved);
-        let joined = Outcome::Joined(approved, None, None);
+        let joined = Outcome::Joined(approved, None, None, None);
         assert_eq!(joined.summary(&EN), "registered, approved");
         assert_eq!(joined.summary(&CS), "zaregistrováno, schváleno");
         let failed = Outcome::UninstallLost(
@@ -7879,6 +7894,7 @@ mod tests {
 
     #[test]
     fn the_result_of_a_removal_names_the_lock_file_that_stays_and_the_device_of_the_list() {
+        open_pact_client::stub_out_launchd();
         // A folder of its own, so that the lock file next to the home is removed with it.
         let base = std::env::temp_dir().join(format!(
             "open-pact-app-test-{}-{}",
@@ -7973,6 +7989,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_failed_removal_step_names_the_full_client_path_and_keeps_the_retry() {
+        open_pact_client::stub_out_launchd();
         use std::os::unix::fs::PermissionsExt;
         let base = std::env::temp_dir().join(format!(
             "open-pact-app-fail-{}-{}",
@@ -8480,6 +8497,25 @@ mod tests {
                 app.show_status(report(open_pact_client::JobStatus::Current));
                 assert!(app.machine_msi, "a current task can move to the computer");
             });
+        }
+
+        /// The item hides itself from its own menu, in another process: every status refresh reads
+        /// the file again, so the switch follows it.
+        #[gpui::test]
+        fn a_status_refresh_reads_the_menu_bar_choice_from_the_file(cx: &mut TestAppContext) {
+            let (view, cx, _runner) = window(cx);
+            let folder =
+                std::env::temp_dir().join(format!("open-pact-menu-bar-{}", std::process::id()));
+            std::fs::create_dir_all(&folder).unwrap();
+            let settings = folder.join("settings.json");
+            view.update(cx, |app, _| {
+                app.menu_bar_settings = Some(settings.clone());
+                app.menu_bar = runner::lang::MenuBar::Shown;
+                std::fs::write(&settings, r#"{"menu_bar":"hidden"}"#).unwrap();
+                app.show_status(missing_client_report());
+                assert_eq!(app.menu_bar, runner::lang::MenuBar::Hidden);
+            });
+            std::fs::remove_dir_all(&folder).ok();
         }
 
         /// The second administrator prompt was cancelled after the MSI went in: the status of the

@@ -121,10 +121,11 @@ impl Session {
     }
 
     /// Removes the menu bar item agent of this home: the file first, then the bootout. `true` when
-    /// there was one.
-    pub fn remove_tray(&self) -> Result<bool> {
+    /// there was one. It takes the home lock like `ensure_tray`, so it waits for a running check
+    /// instead of ending it.
+    pub async fn remove_tray(&self) -> Result<bool> {
         match crate::tray::Launchd::real()? {
-            Some(launchd) => launchd.remove(&self.home.0),
+            Some(launchd) => launchd.remove(&self.home.0).await,
             None => Ok(false),
         }
     }
