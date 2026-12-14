@@ -271,7 +271,10 @@ fn absolute_home(home: &Path) -> Result<PathBuf> {
 /// folder that moves behind a link does not change the id of an agent that is registered.
 pub(crate) fn label(home: &Path) -> Result<String> {
     let home = absolute_home(home)?;
-    Ok(format!("org.open-pact.tray.{}", schedule::home_hash(&home)?))
+    Ok(format!(
+        "org.open-pact.tray.{}",
+        schedule::home_hash(&home)?
+    ))
 }
 
 fn plist(label: &str, home: &Path, tray: &Path, client: &Path) -> Result<String> {
