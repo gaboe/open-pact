@@ -240,6 +240,9 @@ struct Reply {
     status: String,
     /// Why the real client cannot read the answer (its `Response` type), when it cannot.
     unreadable: Option<String>,
+    /// The answer repeats a key, which the client's types refuse (the lenient read keeps the last
+    /// value, so the status word of such an answer may look like a decision).
+    repeats: Option<String>,
     reasons: Vec<String>,
     /// The `warnings` of the answer.
     warnings: Vec<String>,
@@ -1029,7 +1032,7 @@ impl Sys {
                 "",
                 Duration::from_secs(2)
                     .min(Duration::from_secs(30).saturating_sub(started.elapsed())),
-            ) && self.serves_enforced(&body)
+            ) && self.serves_enforced(&body)?
             {
                 // The process that answered must be ours: it still runs after it answered.
                 if let Some(child) = self.child.as_mut()
@@ -1050,8 +1053,17 @@ impl Sys {
         ))
     }
 
-    fn serves_enforced(&self, body: &str) -> bool {
-        strict_json(body).ok().is_some_and(|answer| {
+    /// Whether the answer is ours. An answer that is JSON but that the client cannot read (a
+    /// repeated key) is an error, never a retry: a later answer must not hide it.
+    fn serves_enforced(&self, body: &str) -> Result<bool, String> {
+        let answer = match strict_json(body) {
+            Ok(answer) => answer,
+            Err(e) if serde_json::from_str::<Value>(body).is_ok() => {
+                return Err(format!("GET /v1/manifest at start: {e}"));
+            }
+            Err(_) => return Ok(false),
+        };
+        Ok({
             // The answer is ours when its manifest is the enforced one and the key that signed
             // it is the company key of this trial's invitation.
             let manifest = answer["toml"]
@@ -1370,10 +1382,11 @@ impl Sys {
     /// What the proxy forwarded since `mark`, the answer of the gateway, and the records the gateway
     /// stored since claim `newest`. None of it comes from the client.
     fn read_claims(&self, reply: &mut Reply, mark: usize, newest: i64) -> Result<(), String> {
-        let claims: Vec<Exchange> = self
-            .proxy
-            .seen
-            .since(mark)
+        let seen = self.proxy.seen.since(mark);
+        // The answer to the claim keeps its own finding (`read_answer`); every other answer that
+        // the client or the host read is parsed here with the client's rule.
+        strict_answers(&seen, |e| e.method == "POST" && e.path == "/v1/claim")?;
+        let claims: Vec<Exchange> = seen
             .into_iter()
             .filter(|e| e.method == "POST" && e.path == "/v1/claim")
             .collect();
@@ -1423,10 +1436,10 @@ impl Sys {
         reply.status = answer["status"].as_str().unwrap_or_default().to_owned();
         // The client reads the raw bytes into its own types and refuses a repeated key; the lenient
         // read above keeps the last value, so the repeat is its own finding.
-        reply.unreadable = strict_json(body)
+        reply.repeats = strict_json(body)
             .err()
-            .map(|e| format!("the client cannot read the answer: {e}"))
-            .or_else(|| client_cannot_read(&answer));
+            .map(|e| format!("the client cannot read the answer: {e}"));
+        reply.unreadable = client_cannot_read(&answer);
         let strings = |v: &Value| -> Vec<String> {
             v.as_array()
                 .map(|a| {
@@ -1560,10 +1573,9 @@ impl Sys {
             &[],
             None,
         )?;
-        let posts: Vec<Exchange> = self
-            .proxy
-            .seen
-            .since(mark)
+        let seen = self.proxy.seen.since(mark);
+        strict_answers(&seen, |_| false)?;
+        let posts: Vec<Exchange> = seen
             .into_iter()
             .filter(|e| e.method == "POST" && e.path == "/v1/device/accept")
             .collect();
@@ -1627,6 +1639,58 @@ fn claim_sent(exchange: &Exchange) -> Result<ClaimSent, String> {
         results,
         numeric,
     })
+}
+
+/// Reads every answer of the gateway in `seen` (but those `skip` names) the way the client does.
+/// A repeated key is an error at any depth. An answer that the client reads as JSON (the nonce,
+/// the manifest, the claim, the accept, any other answer with a 2xx status that is not a log text)
+/// and that is no JSON is an error too, and so is a field the client needs that is missing or of
+/// another type: the nonce text, the manifest text and the company key.
+fn strict_answers(seen: &[Exchange], skip: impl Fn(&Exchange) -> bool) -> Result<(), String> {
+    for exchange in seen.iter().filter(|e| !skip(e)) {
+        let Some(bytes) = &exchange.response else {
+            continue;
+        };
+        let text = String::from_utf8_lossy(bytes);
+        let what = format!("{} {}", exchange.method, exchange.path);
+        let path = exchange.path.split('?').next().unwrap_or_default();
+        let ok = exchange.status.is_some_and(|s| (200..300).contains(&s));
+        let answer = match strict_json(&text) {
+            Ok(answer) => answer,
+            Err(e) => {
+                // A text answer (the log key, a checkpoint note) is no JSON and no finding; a
+                // JSON text that repeats a key is, and so is a 2xx answer of a JSON route.
+                let json = serde_json::from_str::<Value>(&text).is_ok();
+                let json_route = matches!(
+                    path,
+                    "/v1/nonce" | "/v1/manifest" | "/v1/claim" | "/v1/device/accept"
+                );
+                if json || (ok && json_route) {
+                    return Err(format!("{what}: the client cannot read the answer: {e}"));
+                }
+                continue;
+            }
+        };
+        if ok {
+            match path {
+                "/v1/nonce" if !answer["nonce"].is_string() => {
+                    return Err(format!("{what}: nonce is missing or not a text"));
+                }
+                "/v1/manifest" => {
+                    if !answer["toml"].is_string() {
+                        return Err(format!("{what}: toml is missing or not a text"));
+                    }
+                    if serde_json::from_value::<PublicKey>(answer["company"]["key"].clone())
+                        .is_err()
+                    {
+                        return Err(format!("{what}: company.key is missing or no key"));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(())
 }
 
 /// What the real client (`Response` of open-pact-client) needs from the answer of a claim: an
@@ -2402,8 +2466,9 @@ fn judge_record_controls(
                             let span = o.deadline_for(&control.id, class).map(|d| d - fail.since);
                             span.is_some_and(|span| deadline == held + span)
                         }
-                        (Some(_), None) => true,
-                        (None, _) => false,
+                        // The model holds no failure for this control: the gateway holds a start
+                        // that nothing explains, whatever deadline the record shows.
+                        (Some(_), None) | (None, _) => false,
                     }
                 }
                 _ => false,
@@ -2500,7 +2565,25 @@ fn judge_claim(o: &mut Oracle, r: &Reply) -> Result<(), Failure> {
     let consent_pending = o.changed && !o.accepted;
     judge_client_output(r, consent_pending)?;
     if !r.sent {
-        return Ok(());
+        // A claim action posts the claim itself. A check that ends with no POST /v1/claim decided
+        // nothing, whatever the reason (an answer the client cannot read, a refusal, a crash): it
+        // never passes silently.
+        return match r.exit {
+            Some(exit) => Err(failure(
+                "check-sends-a-claim",
+                format!(
+                    "the client exited {exit} and sent no POST /v1/claim: {}",
+                    r.note
+                ),
+            )),
+            None => Ok(()),
+        };
+    }
+    if let Some(why) = &r.repeats {
+        return Err(failure(
+            "claim-answer-is-readable-by-the-client",
+            why.clone(),
+        ));
     }
     if !is_decision(r) {
         return Err(failure(
@@ -2841,7 +2924,12 @@ fn judge_accept(o: &mut Oracle, r: &Reply) -> Result<(), Failure> {
             ),
         ));
     }
-    let body: Value = strict_json(&r.answer).unwrap_or(Value::Null);
+    let body: Value = strict_json(&r.answer).map_err(|e| {
+        failure(
+            "I4-accept-answer",
+            format!("accept number {number}: the answer is not readable: {e}"),
+        )
+    })?;
     if r.accept_status != Some(200)
         || body["status"] != "accepted"
         || body["manifest"].as_str() != Some(o.enforced.as_str())
@@ -4017,7 +4105,11 @@ mod tests {
         r.device.standing = "non_compliant".into();
         r.device.last_reasons.clone_from(&r.reasons);
         r.device.failing = vec![("firewall".into(), 100)];
-        assert_eq!(name(judged(&mut Oracle::default(), &r)), None);
+        // The gateway holds a start for the control and the model holds no failure for it.
+        assert_eq!(
+            name(judged(&mut Oracle::default(), &r)).as_deref(),
+            Some("I5-future-claim-record-shows-the-held-start")
+        );
         // The record shows a start the gateway does not hold, or another one.
         r.device.failing = vec![];
         assert_eq!(
@@ -4167,5 +4259,87 @@ mod tests {
         assert_eq!(frames.len(), 2);
         assert_eq!(frames[0].body, b"abcde");
         assert_eq!(frames[1].body, b"x");
+    }
+
+    fn answered(method: &str, path: &str, status: u16, body: &str) -> Exchange {
+        Exchange {
+            method: method.into(),
+            path: path.into(),
+            request: Vec::new(),
+            status: Some(status),
+            response: Some(body.as_bytes().to_vec()),
+        }
+    }
+
+    #[test]
+    fn every_answer_the_client_reads_is_read_whole() {
+        let key = serde_json::to_value(PublicKey::from(
+            &SigningKey::from_bytes((&[7u8; 32]).into()).expect("signing key"),
+        ))
+        .expect("key");
+        let manifest = json!({"toml": "x", "company": {"key": key}}).to_string();
+        let none = |_: &Exchange| false;
+        let one = |e: Exchange| strict_answers(&[e], none);
+        assert!(one(answered("POST", "/v1/nonce", 200, r#"{"nonce":"n"}"#)).is_ok());
+        assert!(one(answered("GET", "/v1/manifest", 200, &manifest)).is_ok());
+        assert!(one(answered("GET", "/v1/log/key", 200, "-----text-----")).is_ok());
+        assert!(one(answered("POST", "/v1/enroll", 409, "gone")).is_ok());
+        for (method, path, status, body) in [
+            ("POST", "/v1/nonce", 200, r#"{"nonce":"n","nonce":"n"}"#),
+            ("POST", "/v1/nonce", 200, r#"{"nonce":null}"#),
+            ("POST", "/v1/nonce", 200, r#"{"nonce":5}"#),
+            ("POST", "/v1/nonce", 200, "nonce"),
+            (
+                "POST",
+                "/v1/device/accept",
+                200,
+                r#"{"state":"a","state":"a"}"#,
+            ),
+            ("GET", "/v1/manifest", 200, r#"{"toml":"x","toml":"x"}"#),
+            ("GET", "/v1/manifest", 200, r#"{"toml":null,"company":{}}"#),
+            (
+                "GET",
+                "/v1/manifest",
+                200,
+                r#"{"toml":"x","company":{"key":5}}"#,
+            ),
+            ("POST", "/v1/enroll", 400, r#"{"a":1,"a":2}"#),
+            (
+                "GET",
+                "/v1/log/checkpoint?x=1",
+                200,
+                r#"{"a":[{"b":1,"b":2}]}"#,
+            ),
+        ] {
+            assert!(
+                one(answered(method, path, status, body)).is_err(),
+                "{method} {path} {body}"
+            );
+        }
+        // The answer of the claim has its own finding.
+        let claim = answered("POST", "/v1/claim", 200, r#"{"status":"a","status":"a"}"#);
+        assert!(strict_answers(&[claim], |e| e.path == "/v1/claim").is_ok());
+    }
+
+    #[test]
+    fn a_check_that_sends_no_claim_is_found() {
+        let mut r = Reply {
+            exit: Some(1),
+            note: "stopped".into(),
+            ..Reply::default()
+        };
+        assert_eq!(
+            name(judge_claim(&mut Oracle::default(), &r)).as_deref(),
+            Some("check-sends-a-claim")
+        );
+        r.exit = None;
+        assert_eq!(name(judge_claim(&mut Oracle::default(), &r)), None);
+        let mut r = clean();
+        r.repeats = Some("duplicate field `status`".into());
+        r.status = String::new();
+        assert_eq!(
+            name(judge_claim(&mut Oracle::default(), &r)).as_deref(),
+            Some("claim-answer-is-readable-by-the-client")
+        );
     }
 }
