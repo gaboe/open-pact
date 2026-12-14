@@ -247,6 +247,24 @@ pub fn read_newest_numbered(
     path: &Path,
     limit: Option<usize>,
 ) -> io::Result<(Vec<(usize, Record)>, usize)> {
+    read_newest_where(path, limit, |_| true)
+}
+
+/// `read_newest_numbered` without the `unverified` twins of a send: the twin is the same send, so
+/// it must not use up a place of the limit.
+pub fn read_newest_sends(
+    path: &Path,
+    limit: Option<usize>,
+) -> io::Result<(Vec<(usize, Record)>, usize)> {
+    read_newest_where(path, limit, |record| !record.unverified)
+}
+
+/// The records that `keep` accepts count against `limit`; the others are skipped, not damaged.
+fn read_newest_where(
+    path: &Path,
+    limit: Option<usize>,
+    keep: impl Fn(&Record) -> bool,
+) -> io::Result<(Vec<(usize, Record)>, usize)> {
     use std::collections::VecDeque;
     let file = match crate::home_fs::open_read(path) {
         Ok(file) => file,
@@ -275,6 +293,9 @@ pub fn read_newest_numbered(
             damaged += 1;
             continue;
         };
+        if !keep(&record) {
+            continue;
+        }
         if limit.is_some_and(|limit| records.len() >= limit) {
             records.pop_front();
         }

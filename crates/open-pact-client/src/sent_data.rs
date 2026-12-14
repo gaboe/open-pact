@@ -99,13 +99,12 @@ thread_local! {
 /// Reads the sends of `home`, newest first. `limit` keeps the newest ones only: the log is read one
 /// line at a time, and only the sends that are kept are decoded and verified.
 pub(crate) fn read(home: &Home, limit: Option<usize>) -> Result<SentData> {
-    let (records, damaged) = locallog::read_newest_numbered(&home.file("claims.jsonl"), limit)?;
+    let (records, damaged) = locallog::read_newest_sends(&home.file("claims.jsonl"), limit)?;
     // The identity this device enrolled with now. It decides for a record that has no pseudonym.
     let identity = home.enrolment().ok().map(|enrolment| enrolment.device);
     let sends = records
         .iter()
         .rev()
-        .filter(|(_, record)| !record.unverified)
         .map(|(id, record)| send_of(*id, record, identity.as_ref()))
         .collect::<Result<Vec<_>>>()?;
     Ok(SentData {
@@ -424,6 +423,27 @@ mod tests {
         let document = serde_json::to_string(&data).unwrap();
         assert!(!document.contains("password"), "{document}");
         assert!(!document.contains("not a url"), "{document}");
+    }
+
+    #[test]
+    fn the_limit_counts_sends_and_not_their_unverified_twins() {
+        let (_dir, home) = home();
+        let key = dev_key::generate();
+        enrol(&home, &key, "https://pact.example.com");
+        let first = signed_send_by(&key, 1);
+        let second = signed_send_by(&key, 2);
+        append(&home, &first, &accepted(), None);
+        append(&home, &second, &accepted(), None);
+        // The newest send has its unverified twin: the same record, marked.
+        let mut twin = locallog::read(&home.file("claims.jsonl"))
+            .unwrap()
+            .remove(1);
+        twin.unverified = true;
+        locallog::append_record(&home.file("claims.jsonl"), &twin).unwrap();
+
+        let data = read(&home, Some(2)).unwrap();
+
+        assert_eq!(data.sends.len(), 2, "{data:?}");
     }
 
     #[test]

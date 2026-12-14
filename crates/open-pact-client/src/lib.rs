@@ -6662,21 +6662,31 @@ async fn log_show_json(home: &Home, limit: Option<usize>) -> ExitCode {
 }
 
 fn log_show(path: &Path) -> Result<()> {
+    print!("{}", log_show_text(path)?);
+    Ok(())
+}
+
+/// One block per send. The `unverified` twin of a send is the same send, so it has no block.
+fn log_show_text(path: &Path) -> Result<String> {
     let records = locallog::read(path)?;
+    let mut text = String::new();
     if records.is_empty() {
-        println!("No claims sent yet.");
+        text.push_str("No claims sent yet.\n");
     }
-    for r in records {
-        println!("== {}  sent sha256:{}", r.time, r.sent_sha256);
+    for r in records.iter().filter(|record| !record.unverified) {
+        text.push_str(&format!("== {}  sent sha256:{}\n", r.time, r.sent_sha256));
         let sent: Value = serde_json::from_slice(&r.sent()?)?;
         match sent["jws"].as_str().map(verify_claim) {
-            Some(Ok(verified)) => println!("{}", serde_json::to_string_pretty(verified.claim())?),
-            _ => println!("{sent}"),
+            Some(Ok(verified)) => {
+                text.push_str(&serde_json::to_string_pretty(verified.claim())?);
+                text.push('\n');
+            }
+            _ => text.push_str(&format!("{sent}\n")),
         }
-        println!("-- response");
-        println!("{}\n", String::from_utf8_lossy(&r.response()?));
+        text.push_str("-- response\n");
+        text.push_str(&format!("{}\n\n", String::from_utf8_lossy(&r.response()?)));
     }
-    Ok(())
+    Ok(text)
 }
 
 /// What a command does to the client home, and so which home lock it takes (see `home_lock`).
@@ -14510,6 +14520,25 @@ grace = "1d"
     }
 
     /// The list that step 5 would show now, as an app shows it: its lines and what it is bound to.
+    #[test]
+    fn log_show_prints_a_send_with_an_unverified_twin_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("claims.jsonl");
+        locallog::append(
+            &path,
+            br#"{"fictional":"send"}"#,
+            br#"{"status":"accepted"}"#,
+        )
+        .unwrap();
+        let mut twin = locallog::read(&path).unwrap().remove(0);
+        twin.unverified = true;
+        locallog::append_record(&path, &twin).unwrap();
+
+        let text = log_show_text(&path).unwrap();
+
+        assert_eq!(text.matches("== ").count(), 1, "{text}");
+    }
+
     fn shown_list(home: &Home, auto_send: bool) -> ApprovedSetup {
         let context = super::setup_context(home).unwrap();
         let now = setup_answers(

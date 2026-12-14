@@ -588,16 +588,25 @@ impl Prepared {
                         Err(error) => Err(error),
                     },
                 };
-                if !matches!(checked, Ok(Ok(_))) {
-                    // The same bytes again, marked unverified: the send happened, and the answer
-                    // is not proven. The reader of the log counts the pair as no successful send.
+                // The same bytes again, marked unverified: the send happened, and the answer
+                // is not proven. The reader of the log counts the pair as no successful send.
+                // A failed write is an error, but only after the alarm below is reported.
+                let kept = if matches!(checked, Ok(Ok(_))) {
+                    Ok(())
+                } else {
                     let mut unverified = record;
                     unverified.unverified = true;
-                    if let Err(error) = crate::locallog::append_record(&claims_path, &unverified) {
-                        eprintln!("warning: could not keep that the answer is unverified: {error}");
+                    crate::locallog::append_record(&claims_path, &unverified)
+                        .context("could not keep that the answer is unverified")
+                };
+                let checked = match checked {
+                    Err(error) => {
+                        kept?;
+                        return Err(error);
                     }
-                }
-                match checked? {
+                    Ok(checked) => checked,
+                };
+                match checked {
                     Ok(cp) => verified = cp,
                     Err(e) => {
                         println!("ACCEPTED, but the response failed log verification");
@@ -615,6 +624,7 @@ impl Prepared {
                             )),
                             None,
                         );
+                        kept?;
                         return Ok(Outcome::Alarm(text));
                     }
                 }
