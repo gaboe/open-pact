@@ -197,17 +197,10 @@ impl Launchd {
         Ok(true)
     }
 
-    /// `remove_held` under the home lock, like every writer: it waits for a running check, which
-    /// holds that lock, because the bootout ends the check that the agent started. The uninstall
-    /// holds the lock itself and calls `remove_held`.
-    pub(crate) async fn remove(&self, home: &Path) -> Result<bool> {
-        let _lock = crate::home_lock::writer(home).await?;
-        self.remove_held(home)
-    }
-
     /// Removes the agent of `home`: the file first, the bootout last. When the item removes
     /// itself, the bootout ends its process, and with the file gone nothing starts it again at the
-    /// next login. `true` when a file or a loaded agent was there. The caller holds the home lock.
+    /// next login. `true` when a file or a loaded agent was there. It takes no home lock: a check that the
+    /// item started lives in a process group of its own, which the bootout does not end.
     pub(crate) fn remove_held(&self, home: &Path) -> Result<bool> {
         let label = label(home)?;
         let path = self.plist_path(&label);
@@ -803,29 +796,6 @@ esac
                 .remove_approved(&fixture.home, &identity)
                 .is_err()
         );
-    }
-
-    #[tokio::test]
-    async fn a_removal_waits_while_another_holder_has_the_home_lock() {
-        crate::home_lock::set_wait_for_tests(std::time::Duration::from_secs(10));
-        let fixture = Fixture::new();
-        fixture.ensure(TRAY).unwrap();
-        // A running check holds this lock, and the bootout would end it.
-        let lock = crate::home_lock::writer(&fixture.home).await.unwrap();
-        let removal = fixture.launchd.remove(&fixture.home);
-        tokio::pin!(removal);
-        assert!(
-            tokio::time::timeout(std::time::Duration::from_millis(300), &mut removal)
-                .await
-                .is_err(),
-            "the removal waits"
-        );
-        assert!(fixture.plist_file().exists());
-        assert_eq!(fixture.calls(), ["print", "bootstrap"]);
-        drop(lock);
-        assert!(removal.await.unwrap());
-        assert!(!fixture.plist_file().exists());
-        assert_eq!(fixture.calls().last().map(String::as_str), Some("bootout"));
     }
 
     #[tokio::test]
