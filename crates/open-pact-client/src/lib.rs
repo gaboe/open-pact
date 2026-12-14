@@ -73,6 +73,7 @@ mod session;
 pub mod status;
 mod system_check;
 mod timings;
+mod tray;
 mod ui;
 mod uninstall;
 mod update;

@@ -892,7 +892,7 @@ fn save<T: Serialize>(home: &Home, name: &str, value: &T) -> Result<()> {
     Ok(())
 }
 
-fn text(path: &Path) -> Result<&str> {
+pub(crate) fn text(path: &Path) -> Result<&str> {
     let text = path.to_str().context("scheduler paths must be UTF-8")?;
     if text.chars().any(char::is_control) {
         bail!("scheduler path contains a control character");
@@ -900,7 +900,7 @@ fn text(path: &Path) -> Result<&str> {
     Ok(text)
 }
 
-fn xml(raw: &str) -> String {
+pub(crate) fn xml(raw: &str) -> String {
     raw.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
@@ -1024,12 +1024,15 @@ fn associated_bundle(_program: &Path) -> Option<String> {
     None
 }
 
-/// The id of the OS job of `home`: the first 16 hex digits of the SHA-256 of the home path.
+/// The first 16 hex digits of the SHA-256 of the home path: what ties an OS registration to one
+/// home. The job and the menu bar item of a home carry it in their ids.
+pub(crate) fn home_hash(home: &Path) -> Result<String> {
+    Ok(hex::encode(Sha256::digest(text(home)?.as_bytes()))[..16].to_owned())
+}
+
+/// The id of the OS job of `home`.
 fn task_id(home: &Path) -> Result<String> {
-    Ok(format!(
-        "org.open-pact.report.{}",
-        &hex::encode(Sha256::digest(text(home)?.as_bytes()))[..16]
-    ))
+    Ok(format!("org.open-pact.report.{}", home_hash(home)?))
 }
 
 impl Job {
@@ -1222,7 +1225,7 @@ fn command_result(program: &str, output: std::process::Output) -> Result<()> {
     Ok(())
 }
 
-fn user_home() -> Result<PathBuf> {
+pub(crate) fn user_home() -> Result<PathBuf> {
     std::env::var_os("HOME")
         .map(PathBuf::from)
         .context("HOME is not set")
@@ -1332,7 +1335,7 @@ fn systemd_status_with(program: &str, timer: &str, query: &str) -> Result<bool> 
     }
 }
 
-fn launch_domain() -> Result<String> {
+pub(crate) fn launch_domain() -> Result<String> {
     let output = std::process::Command::new("id").arg("-u").output()?;
     let uid = String::from_utf8(output.stdout)?
         .trim()
@@ -1392,7 +1395,7 @@ fn remove_system_state_directory(path: &Path) -> std::io::Result<()> {
 /// background-item notification for each one. A test that reaches the job install points
 /// `HOME` at a temporary folder, or sets `PRETEND_JOB_ON` and never gets here.
 #[cfg(test)]
-fn refuse_real_launch_agent(path: &Path) {
+pub(crate) fn refuse_real_launch_agent(path: &Path) {
     let temp = std::env::temp_dir();
     let inside = |root: &Path| path.starts_with(root);
     let canonical = temp.canonicalize().unwrap_or_else(|_| temp.clone());
@@ -1404,7 +1407,7 @@ fn refuse_real_launch_agent(path: &Path) {
 }
 
 #[cfg(not(test))]
-fn refuse_real_launch_agent(_: &Path) {}
+pub(crate) fn refuse_real_launch_agent(_: &Path) {}
 
 /// Whether launchd has the job loaded (`launchctl print`). A test never reads the real launchd:
 /// the callers skip this read in a test, and it panics if one reaches it.

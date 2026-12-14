@@ -27,7 +27,7 @@ use serde::{Serialize, Serializer};
 
 use crate::device_config;
 use crate::device_key::{DeviceKey, KeyStore, MarkerIdentity};
-use crate::{Enrolment, Home, foreground_value, home_fs, home_lock, schedule, vpn_names};
+use crate::{Enrolment, Home, foreground_value, home_fs, home_lock, schedule, tray, vpn_names};
 
 /// The files of the client home that open-pact wrote, besides the device key. Nothing else in the
 /// home is removed: the owner may keep their own files there.
@@ -125,6 +125,13 @@ fn classify(names: &[&str], directory: bool) -> Owner {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
 pub enum Step {
+    /// Removes the LaunchAgent of the menu bar item (macOS). It comes before `StopJob`. `identity`
+    /// is the hash of the agent file: the run removes only an agent written the same way.
+    StopTray {
+        location: String,
+        #[serde(skip)]
+        identity: String,
+    },
     /// Removes the job that runs as this user. A SYSTEM job is never a step. `identity` is how
     /// the OS registers it now (the plist or unit hash and the command, or the task XML hash and
     /// the account): the run removes only a job that is registered the same way.
@@ -184,6 +191,9 @@ fn optional_path_as_text<S: Serializer>(
 impl fmt::Display for Step {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::StopTray { location, .. } => {
+                write!(f, "Remove the {location}.")
+            }
             Self::StopJob { location, .. } => {
                 write!(f, "Turn off automatic sending: remove the {location}.")
             }
@@ -348,6 +358,8 @@ pub(crate) struct Facts {
     pub(crate) job: Option<(String, String)>,
     /// How the OS registers that job.
     pub(crate) job_identity: Option<String>,
+    /// The agent of the menu bar item: where it is and how it is written.
+    pub(crate) tray: Option<(String, String)>,
     /// The note about a SYSTEM job, when one is seen.
     pub(crate) system_job: Option<String>,
     /// The name of the TPM key that the marker holds.
@@ -389,6 +401,7 @@ pub(crate) fn plan_from(facts: Facts) -> Plan {
         entries,
         job,
         job_identity,
+        tray,
         system_job,
         tpm_key,
         tpm_deletable,
@@ -479,6 +492,9 @@ pub(crate) fn plan_from(facts: Facts) -> Plan {
             .any(|path| path.file_name().is_some_and(|name| store.marker() == name))
     });
     let identity = job_identity;
+    if let Some((location, identity)) = tray {
+        steps.push(Step::StopTray { location, identity });
+    }
     if let Some((job, location)) = job.clone() {
         steps.push(Step::StopJob {
             job,
@@ -677,6 +693,10 @@ pub(crate) fn plan(home: &Home, executable: &Path) -> Result<Plan> {
             device: enrolment.device.to_string(),
         });
     let jobs = schedule::installed_jobs(home, executable)?;
+    let tray = match tray::Launchd::real()? {
+        Some(launchd) => launchd.observe(&home.0)?,
+        None => None,
+    };
     // Who the home and its folders are, read through the protected home.
     let home_id = if entries.is_some() {
         Some(
@@ -712,6 +732,7 @@ pub(crate) fn plan(home: &Home, executable: &Path) -> Result<Plan> {
         entries,
         job: jobs.user,
         job_identity: jobs.user_identity,
+        tray,
         system_job: jobs.system,
         tpm_key,
         tpm_deletable,
@@ -786,6 +807,13 @@ pub(crate) fn check(home: &Home, plan: &Plan, executable: &Path) -> Result<()> {
 /// registered differently, or a key marker that is another file or holds other content than when
 /// the list was made, is not either. A target that is gone already is fine: the step does nothing.
 fn unchanged(home: &Home, plan: &Plan, executable: &Path) -> Result<()> {
+    if let Some(launchd) = tray::Launchd::real()? {
+        let approved_tray = plan.steps.iter().find_map(|step| match step {
+            Step::StopTray { identity, .. } => Some(identity.as_str()),
+            _ => None,
+        });
+        launchd.verify(&home.0, approved_tray)?;
+    }
     let approved_job = plan.steps.iter().find_map(|step| match step {
         Step::StopJob { job, identity, .. } => Some((job, identity)),
         _ => None,
@@ -993,6 +1021,13 @@ async fn execute(home: &Home, step: &Step, executable: &Path, swapped: &[String]
     };
     let changed = |did: bool| did.then(|| step.clone());
     match step {
+        Step::StopTray { identity, .. } => whole(
+            tray::Launchd::real()
+                .and_then(|launchd| {
+                    launchd.map_or(Ok(false), |l| l.remove_approved(&home.0, identity))
+                })
+                .map(changed),
+        ),
         Step::StopJob { job, identity, .. } => whole(
             schedule::remove_user_job(home, job, identity.as_deref(), executable).map(changed),
         ),
@@ -1344,6 +1379,7 @@ mod tests {
                 found("device-dev.pem", false),
             ]),
             job: Some(("org.open-pact.report.0123456789abcdef".into(), "job".into())),
+            tray: None,
             system_job: None,
             tpm_key: None,
             enrolled: None,
@@ -1423,6 +1459,36 @@ mod tests {
         assert!(
             text.contains("This device can no longer sign claims."),
             "{text}"
+        );
+    }
+
+    #[test]
+    fn the_menu_bar_item_goes_before_the_job() {
+        let mut facts = facts();
+        facts.tray = Some(("menu bar item (agent.plist)".into(), "hash".into()));
+        let plan = plan_from(facts);
+        assert!(matches!(
+            plan.steps.as_slice(),
+            [Step::StopTray { .. }, Step::StopJob { .. }, ..]
+        ));
+        let text = plan.text();
+        assert!(
+            text.contains("1. Remove the menu bar item (agent.plist)."),
+            "{text}"
+        );
+        let json = serde_json::to_string(&plan).unwrap();
+        assert!(
+            json.contains("stop_tray") && !json.contains("hash"),
+            "{json}"
+        );
+        let none = plan_from(self::facts());
+        assert!(
+            !none
+                .steps
+                .iter()
+                .any(|step| matches!(step, Step::StopTray { .. })),
+            "{:?}",
+            none.steps
         );
     }
 
@@ -1818,6 +1884,7 @@ mod tests {
             enrolled: None,
             package: None,
             job_identity: None,
+            tray: None,
             tpm_deletable: true,
             identities: Vec::new(),
             lock_file: None,
@@ -1890,6 +1957,7 @@ mod tests {
             enrolled: None,
             package: None,
             job_identity: None,
+            tray: None,
             tpm_deletable: true,
             identities: Vec::new(),
             lock_file: None,
@@ -2162,6 +2230,7 @@ mod tests {
             enrolled: None,
             package: None,
             job_identity: None,
+            tray: None,
             tpm_deletable: true,
             identities: Vec::new(),
             lock_file: None,
@@ -2225,6 +2294,7 @@ mod tests {
             enrolled: None,
             package: None,
             job_identity: None,
+            tray: None,
             tpm_deletable: true,
             identities,
             lock_file: None,
@@ -2320,6 +2390,7 @@ mod tests {
             enrolled: None,
             package: None,
             job_identity: None,
+            tray: None,
             tpm_deletable: false,
             identities,
             lock_file: None,

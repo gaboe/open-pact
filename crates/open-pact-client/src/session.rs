@@ -99,6 +99,26 @@ impl Session {
         &self.home.0
     }
 
+    /// Installs or refreshes the menu bar item agent that starts `tray` for this home. It passes
+    /// this session's installed client to the item for its Check now. `true` when it changed
+    /// something; `false` also on a system with no menu bar item. It runs `launchctl`, so an async
+    /// caller runs it on a blocking thread.
+    pub fn ensure_tray(&self, tray: &Path) -> Result<bool> {
+        match crate::tray::Launchd::real()? {
+            Some(launchd) => launchd.ensure(&self.home.0, tray, &self.cli),
+            None => Ok(false),
+        }
+    }
+
+    /// Removes the menu bar item agent of this home: the file first, then the bootout. `true` when
+    /// there was one.
+    pub fn remove_tray(&self) -> Result<bool> {
+        match crate::tray::Launchd::real()? {
+            Some(launchd) => launchd.remove(&self.home.0),
+            None => Ok(false),
+        }
+    }
+
     /// The device status. With `online` it also asks the gateway, the VPN probe and the OS.
     pub async fn status(&self, online: bool) -> Result<status::Report> {
         status::report(&self.home, online, self.insecure_dev, &self.cli).await
