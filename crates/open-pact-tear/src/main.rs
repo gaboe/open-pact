@@ -127,11 +127,28 @@ struct Device {
     last_claim_at: Option<i64>,
     /// (control, first_failed_at) with times on the virtual clock of the trial.
     failing: Vec<(String, i64)>,
-    /// The stored end of the grace of each failing control that has one (`deadline` of
-    /// `devices list --json`), on the virtual clock.
-    deadlines: BTreeMap<String, i64>,
+    /// The stored end of the grace of each failing control (`deadline` of `devices list --json`),
+    /// on the virtual clock. `None` is a null: the gateway stores no end.
+    deadlines: BTreeMap<String, Option<i64>>,
+    /// The end of the last certificate of the enrolment (`access_until` of `devices list --json`),
+    /// on the virtual clock.
+    access_until: Option<i64>,
     /// The approval state of the enrolment: approved, pending or revoked.
     state: String,
+}
+
+/// A `manifest_accepted` entry of the transparency log: the manifest the device moved to and the
+/// salted commitment of the device.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct Logged {
+    manifest: String,
+    commitment: String,
+}
+
+/// What `log entries` holds that I4 reads.
+struct LogView {
+    accepted: Vec<Logged>,
+    enrolled: Vec<String>,
 }
 
 /// One claim as the proxy saw it on its way to the gateway.
@@ -211,9 +228,11 @@ struct Reply {
     manifest: String,
     /// The controls of the manifest that the claim names: every one needs a row in its record.
     claim_controls: Vec<String>,
-    /// `manifest_accepted` entries of the transparency log before and after an accept.
-    entries_before: Option<u64>,
-    entries_after: Option<u64>,
+    /// `manifest_accepted` entries of the transparency log before and after an accept, and the
+    /// commitments of the `device_enrolled` entries (one per device of the trial).
+    entries_before: Option<Vec<Logged>>,
+    entries_after: Option<Vec<Logged>>,
+    enrolled: Vec<String>,
     device: Device,
     /// The device before the action: for a claim that must change nothing, and for an accept.
     device_before: Option<Device>,
@@ -484,6 +503,8 @@ struct Sys {
     key: SigningKey,
     csr_pem: String,
     csr_hash: CsrHash,
+    /// The fingerprint of the company key that the invitation of this trial carries.
+    company_fingerprint: String,
     epoch0: i64,
     shift: i64,
     changed: bool,
@@ -727,6 +748,7 @@ impl Sys {
             key: dev_key::from_pem(&make_placeholder_key()?).map_err(|e| e.to_string())?,
             csr_pem,
             csr_hash,
+            company_fingerprint: String::new(),
             epoch0,
             shift: 0,
             changed: false,
@@ -742,10 +764,15 @@ impl Sys {
             return Err(format!("gateway invite failed: {}", invite.all()));
         }
         let json_start = invite.stdout.find('{').ok_or("no JSON from invite")?;
-        let invitation = serde_json::from_str::<Value>(&invite.stdout[json_start..])
-            .map_err(|e| e.to_string())?["invitation"]
+        let document = serde_json::from_str::<Value>(&invite.stdout[json_start..])
+            .map_err(|e| e.to_string())?;
+        let invitation = document["invitation"]
             .as_str()
             .ok_or("no invitation")?
+            .to_owned();
+        sys.company_fingerprint = document["company_key_fingerprint"]
+            .as_str()
+            .ok_or("no company_key_fingerprint")?
             .to_owned();
         sys.start_gateway()?;
         let home = sys.home.to_string_lossy().into_owned();
@@ -860,9 +887,18 @@ impl Sys {
     fn serves_enforced(&self, body: &str) -> bool {
         serde_json::from_str::<Value>(body)
             .ok()
-            .and_then(|answer| answer["toml"].as_str().map(str::to_owned))
-            .and_then(|toml| manifest_hash(toml.as_bytes()).ok())
-            .is_some_and(|hash| hash == self.enforced)
+            .is_some_and(|answer| {
+                // The answer is ours when its manifest is the enforced one and the key that signed
+                // it is the company key of this trial's invitation.
+                let manifest = answer["toml"]
+                    .as_str()
+                    .and_then(|toml| manifest_hash(toml.as_bytes()).ok());
+                let key = serde_json::from_value::<PublicKey>(answer["company"]["key"].clone())
+                    .ok()
+                    .map(|key| key.fingerprint());
+                manifest.as_deref() == Some(self.enforced.as_str())
+                    && key.is_some_and(|key| key == self.company_fingerprint)
+            })
     }
 
     fn gateway_log_tail(&self) -> String {
@@ -921,7 +957,10 @@ impl Sys {
                     .filter_map(|f| {
                         Some((
                             f["control"].as_str()?.to_owned(),
-                            self.virtual_of(rfc3339(f["deadline"].as_str()?)?),
+                            f["deadline"]
+                                .as_str()
+                                .and_then(rfc3339)
+                                .map(|real| self.virtual_of(real)),
                         ))
                     })
                     .collect()
@@ -930,6 +969,10 @@ impl Sys {
         Ok(Device {
             state: item["state"].as_str().unwrap_or_default().to_owned(),
             deadlines,
+            access_until: item["access_until"]
+                .as_str()
+                .and_then(rfc3339)
+                .map(|real| self.virtual_of(real)),
             manifest_hash: item["manifest_hash"]
                 .as_str()
                 .unwrap_or_default()
@@ -973,8 +1016,9 @@ impl Sys {
             .unwrap_or(0))
     }
 
-    /// How many `manifest_accepted` entries the transparency log holds, read through the gateway.
-    fn accepted_entries(&self) -> Result<u64, String> {
+    /// The `manifest_accepted` entries of the transparency log, oldest first, and the commitments of
+    /// its `device_enrolled` entries, read through the gateway.
+    fn log_view(&self) -> Result<LogView, String> {
         let ran = run(
             &self.gateway_bin,
             &["log", "entries", "--from", "0", "--limit", "1000000"],
@@ -984,12 +1028,27 @@ impl Sys {
         if ran.code != 0 {
             return Err(format!("log entries: {}", ran.all()));
         }
-        Ok(ran
+        let entries: Vec<Value> = ran
             .stdout
             .lines()
             .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-            .filter(|entry| entry["kind"] == "manifest_accepted")
-            .count() as u64)
+            .collect();
+        let text = |v: &Value| v.as_str().unwrap_or_default().to_owned();
+        Ok(LogView {
+            accepted: entries
+                .iter()
+                .filter(|entry| entry["kind"] == "manifest_accepted")
+                .map(|entry| Logged {
+                    manifest: text(&entry["data"]["manifest"]),
+                    commitment: text(&entry["data"]["commitment"]),
+                })
+                .collect(),
+            enrolled: entries
+                .iter()
+                .filter(|entry| entry["kind"] == "device_enrolled")
+                .map(|entry| text(&entry["data"]["commitment"]))
+                .collect(),
+        })
     }
 
     /// The gateway's own records of the claims it stored after claim `after`, oldest first.
@@ -1303,7 +1362,7 @@ impl Sys {
             }
         }
         let before = self.device()?;
-        let entries_before = self.accepted_entries()?;
+        let log_before = self.log_view()?;
         let mark = self.proxy.seen.mark();
         let ran = run(
             &self.client_bin,
@@ -1330,8 +1389,9 @@ impl Sys {
                 .unwrap_or_default(),
             note: tail(&ran.all()),
             device_before: Some(before),
-            entries_before: Some(entries_before),
-            entries_after: Some(self.accepted_entries()?),
+            entries_before: Some(log_before.accepted),
+            entries_after: Some(self.log_view()?.accepted),
+            enrolled: log_before.enrolled,
             device: self.device()?,
             ..Reply::default()
         })
@@ -1738,14 +1798,14 @@ fn record_of_claim(r: &Reply) -> Result<&Rec, (&'static str, String)> {
         ));
     }
     for control in &record.controls {
-        if let (Some(stored), Some(sent_value)) = (&control.value, sent.results.get(&control.id))
-            && stored != sent_value
+        if let Some(sent_value) = sent.results.get(&control.id)
+            && control.value.as_ref() != Some(sent_value)
         {
             return Err((
                 "claim-record-is-another-claim",
                 format!(
-                    "the record {} holds {stored} for {}, the claim sent {sent_value}",
-                    record.id, control.id
+                    "the record {} holds {:?} for {}, the claim sent {sent_value}",
+                    record.id, control.value, control.id
                 ),
             ));
         }
@@ -1755,19 +1815,20 @@ fn record_of_claim(r: &Reply) -> Result<&Rec, (&'static str, String)> {
 
 /// The device row (`devices list --json`) holds the decision of the claim that this action sent: its
 /// result, and the time the gateway decided it.
-fn judge_device_row(r: &Reply, record: &Rec) -> Result<(), Failure> {
+fn judge_device_row(r: &Reply, record: &Rec, consent_pending: bool) -> Result<(), Failure> {
     const NAME: &str = "I6-device-row-is-the-last-decision";
-    // The two views name an accepted claim differently (`claims show`: accepted or warnings;
-    // `devices list`: accepted or accepted_with_warnings), and the gateway marks a claim that waits
-    // for the owner's acceptance with warnings in the device row only. The decision is the same
-    // when both are accepted or both are denied.
-    let same = r
-        .device
-        .last_result
-        .as_deref()
-        .zip(record.result.as_deref())
-        .is_some_and(|(row, stored)| (row == "denied") == (stored == "denied"));
-    if !same {
+    // The two views name a decision with different words (`claims show`: accepted, warnings or
+    // denied; `devices list`: accepted, accepted_with_warnings or denied). The device row holds
+    // exactly the word of the record, with one exception: a claim that waits for the owner's
+    // acceptance is accepted_with_warnings in the device row and accepted in the record (a gateway
+    // inconsistency, backlog item 4 in README.md).
+    let want = match (record.result.as_deref(), consent_pending) {
+        (Some("denied"), _) => Some("denied"),
+        (Some("warnings"), _) | (Some("accepted"), true) => Some("accepted_with_warnings"),
+        (Some("accepted"), false) => Some("accepted"),
+        _ => None,
+    };
+    if want.is_none() || r.device.last_result.as_deref() != want {
         return Err(failure(
             NAME,
             format!(
@@ -1778,7 +1839,7 @@ fn judge_device_row(r: &Reply, record: &Rec) -> Result<(), Failure> {
     }
     match r.device.last_claim_at {
         // Both times are cut to whole seconds from the same moment.
-        Some(at) if (at - record.at).abs() <= 1 => Ok(()),
+        Some(at) if at == record.at => Ok(()),
         other => Err(failure(
             NAME,
             format!(
@@ -1791,7 +1852,7 @@ fn judge_device_row(r: &Reply, record: &Rec) -> Result<(), Failure> {
 
 /// I6: the client prints ACCEPTED only for an acceptance that the gateway recorded for the claim
 /// that this check sent.
-fn judge_client_output(r: &Reply) -> Result<(), Failure> {
+fn judge_client_output(r: &Reply, consent_pending: bool) -> Result<(), Failure> {
     const NAME: &str = "I6-client-shows-accepted-only-if-gateway-accepted";
     if r.client_shows_accepted == Some(true) {
         let record = record_of_claim(r).map_err(|(why, detail)| {
@@ -1813,7 +1874,7 @@ fn judge_client_output(r: &Reply) -> Result<(), Failure> {
                 ),
             ));
         }
-        judge_device_row(r, record)?;
+        judge_device_row(r, record, consent_pending)?;
     }
     if r.client_shows_accepted == Some(false) && r.cert_changed == Some(true) {
         return Err(failure(
@@ -1830,13 +1891,25 @@ fn judge_record_controls(
     o: &Oracle,
     record: &Rec,
     results: &BTreeMap<String, String>,
+    consent_pending: bool,
 ) -> Result<(), Failure> {
     for control in &record.controls {
         let Some(value) = results.get(&control.id) else {
             continue;
         };
         if !control.evaluated {
-            continue;
+            // A claim under the manifest that the owner has not accepted names a manifest that
+            // the gateway does not enforce: it cannot evaluate the rows against it.
+            if consent_pending {
+                continue;
+            }
+            return Err(failure(
+                "I2-record-evaluates-control",
+                format!(
+                    "the record {} holds no evaluation of {} (value {value})",
+                    record.id, control.id
+                ),
+            ));
         }
         let want = match classify(&control.id, value) {
             Class::Pass => "pass",
@@ -1906,7 +1979,8 @@ fn judge_record_controls(
 /// I6, and the whole evaluation of one claim: I1 to I5. Every claim is judged on the gateway's own
 /// record of it.
 fn judge_claim(o: &mut Oracle, r: &Reply) -> Result<(), Failure> {
-    judge_client_output(r)?;
+    let consent_pending = o.changed && !o.accepted;
+    judge_client_output(r, consent_pending)?;
     if !r.sent {
         return Ok(());
     }
@@ -1938,7 +2012,7 @@ fn judge_claim(o: &mut Oracle, r: &Reply) -> Result<(), Failure> {
             ),
         ));
     }
-    judge_device_row(r, record)?;
+    judge_device_row(r, record, consent_pending)?;
     if r.cert_end != record.access_until {
         return Err(failure(
             "I1-answer-certificate-is-the-recorded-one",
@@ -1969,7 +2043,6 @@ fn judge_claim(o: &mut Oracle, r: &Reply) -> Result<(), Failure> {
         return Ok(());
     }
     let t = record.at;
-    let consent_pending = o.changed && !o.accepted;
     let consent_deadline = o
         .failing
         .get(CONSENT)
@@ -2027,18 +2100,28 @@ fn judge_claim(o: &mut Oracle, r: &Reply) -> Result<(), Failure> {
             cause: Cause::Consent,
         });
     }
-    judge_record_controls(o, record, &r.results)?;
+    judge_record_controls(o, record, &r.results, consent_pending)?;
     // The stored end of a grace is the one of the model, not only the one that `claims show`
     // computes from the manifest.
-    for (control, listed) in &r.device.deadlines {
-        if o.failing.contains_key(control)
-            && let Some(expected) = o.deadline(control)
-            && (listed - expected).abs() > SLACK
-        {
+    // A denied claim leaves no grace to count: the gateway stores no end for any control. Every
+    // other decision stores the end of each failing control.
+    let denied = decision == "denied";
+    for control in o.failing.keys() {
+        let (Some(expected), Some(listed)) = (o.deadline(control), r.device.deadlines.get(control))
+        else {
+            continue;
+        };
+        let bad = match (listed, denied) {
+            (None, false) => Some("no end".to_owned()),
+            (Some(end), true) => Some(format!("{end} after a denial")),
+            (Some(end), false) if (end - expected).abs() > SLACK => Some(end.to_string()),
+            _ => None,
+        };
+        if let Some(stored) = bad {
             return Err(failure(
                 "I2-stored-deadline-of-control",
                 format!(
-                    "{control} has its grace end at {expected} in the model but the gateway stores {listed}"
+                    "{control} has its grace end at {expected} in the model but the gateway stores {stored} (decision {decision:?})"
                 ),
             ));
         }
@@ -2075,6 +2158,15 @@ fn judge_claim(o: &mut Oracle, r: &Reply) -> Result<(), Failure> {
                     format!(
                         "certificate ends at {end}, the limit is {} (t={t}, failing {:?})",
                         end_by + SLACK,
+                        o.failing
+                    ),
+                ));
+            }
+            Some(end) if end < end_by - SLACK => {
+                return Err(failure(
+                    "I1-certificate-ends-at-earliest-limit",
+                    format!(
+                        "certificate ends at {end}, the earliest limit is {end_by} (t={t}, failing {:?})",
                         o.failing
                     ),
                 ));
@@ -2232,13 +2324,51 @@ fn judge_accept(o: &mut Oracle, r: &Reply) -> Result<(), Failure> {
                 ),
             ));
         }
-        if let (Some(logged_before), Some(logged_after)) = (r.entries_before, r.entries_after) {
+        if before.access_until != r.device.access_until {
+            return Err(failure(
+                "I4-accept-keeps-access-end",
+                format!(
+                    "accept number {number}: the last certificate ended at {:?} and ends at {:?}",
+                    before.access_until, r.device.access_until
+                ),
+            ));
+        }
+        for (control, _) in &kept {
+            if before.deadlines.get(control) != r.device.deadlines.get(control) {
+                return Err(failure(
+                    "I4-accept-keeps-stored-deadlines",
+                    format!(
+                        "accept number {number}: {control} had its grace end at {:?} and has {:?}",
+                        before.deadlines.get(control),
+                        r.device.deadlines.get(control)
+                    ),
+                ));
+            }
+        }
+        if let (Some(logged_before), Some(logged_after)) = (&r.entries_before, &r.entries_after) {
             let moved = before.manifest_hash != o.enforced;
-            if logged_after != logged_before + u64::from(moved) {
+            let grew = logged_after.len() == logged_before.len() + usize::from(moved);
+            if !grew || logged_after.get(..logged_before.len()) != Some(logged_before.as_slice()) {
                 return Err(failure(
                     "I4-accept-is-logged",
                     format!(
-                        "accept number {number}: the log held {logged_before} manifest_accepted entries and holds {logged_after} (the device moved: {moved})"
+                        "accept number {number}: the log held {} manifest_accepted entries and holds {} (the device moved: {moved})",
+                        logged_before.len(),
+                        logged_after.len()
+                    ),
+                ));
+            }
+            // The new entry names this device and the manifest that the gateway enforces.
+            if moved
+                && let Some(entry) = logged_after.last()
+                && (entry.manifest != o.enforced
+                    || r.enrolled.as_slice() != [entry.commitment.clone()])
+            {
+                return Err(failure(
+                    "I4-accept-log-entry-names-device-and-manifest",
+                    format!(
+                        "accept number {number}: the manifest_accepted entry holds manifest {} and commitment {}, expected {} and one of {:?}",
+                        entry.manifest, entry.commitment, o.enforced, r.enrolled
                     ),
                 ));
             }
@@ -2494,7 +2624,7 @@ mod tests {
         let mut o = oracle_after_change();
         assert_eq!(name(judge_accept(&mut o, &accept_reply(NEW, NEW))), None);
         let mut repeat = accept_reply(NEW, NEW);
-        repeat.device.deadlines.insert("firewall".into(), 5);
+        repeat.device.deadlines.insert("firewall".into(), Some(5));
         assert_eq!(
             name(judge_accept(&mut o, &repeat)).as_deref(),
             Some("I4-repeated-accept-same-state")
@@ -2529,13 +2659,160 @@ mod tests {
         // The device moved and the log got no entry.
         let mut r = accept_reply(NEW, NEW);
         r.device_before.as_mut().unwrap().manifest_hash = OLD.into();
-        (r.entries_before, r.entries_after) = (Some(3), Some(3));
+        let entry = |manifest: &str| Logged {
+            manifest: manifest.into(),
+            commitment: "c".into(),
+        };
+        r.enrolled = vec!["c".into()];
+        r.entries_before = Some(vec![entry(OLD)]);
+        r.entries_after = Some(vec![entry(OLD)]);
         assert_eq!(
             name(judge_accept(&mut oracle_after_change(), &r)).as_deref(),
             Some("I4-accept-is-logged")
         );
-        (r.entries_before, r.entries_after) = (Some(3), Some(4));
+        r.entries_after = Some(vec![entry(OLD), entry(NEW)]);
         assert_eq!(name(judge_accept(&mut oracle_after_change(), &r)), None);
+        // The new entry names the wrong manifest, or another device.
+        r.entries_after = Some(vec![entry(OLD), entry(OLD)]);
+        assert_eq!(
+            name(judge_accept(&mut oracle_after_change(), &r)).as_deref(),
+            Some("I4-accept-log-entry-names-device-and-manifest")
+        );
+        r.entries_after = Some(vec![
+            entry(OLD),
+            Logged {
+                manifest: NEW.into(),
+                commitment: "other".into(),
+            },
+        ]);
+        assert_eq!(
+            name(judge_accept(&mut oracle_after_change(), &r)).as_deref(),
+            Some("I4-accept-log-entry-names-device-and-manifest")
+        );
+    }
+
+    #[test]
+    fn an_accept_that_shifts_a_stored_deadline_or_the_certificate_end_is_found() {
+        let mut r = accept_reply(NEW, NEW);
+        r.device_before.as_mut().unwrap().failing = listed("firewall");
+        r.device.failing = listed("firewall");
+        r.device_before.as_mut().unwrap().deadlines =
+            BTreeMap::from([("firewall".into(), Some(90))]);
+        r.device.deadlines = BTreeMap::from([("firewall".into(), Some(90))]);
+        assert_eq!(name(judge_accept(&mut oracle_after_change(), &r)), None);
+        r.device.deadlines = BTreeMap::from([("firewall".into(), Some(3_690))]);
+        assert_eq!(
+            name(judge_accept(&mut oracle_after_change(), &r)).as_deref(),
+            Some("I4-accept-keeps-stored-deadlines")
+        );
+        r.device.deadlines = BTreeMap::from([("firewall".into(), None)]);
+        assert_eq!(
+            name(judge_accept(&mut oracle_after_change(), &r)).as_deref(),
+            Some("I4-accept-keeps-stored-deadlines")
+        );
+        let mut r = accept_reply(NEW, NEW);
+        r.device_before.as_mut().unwrap().access_until = Some(500);
+        assert_eq!(
+            name(judge_accept(&mut oracle_after_change(), &r)).as_deref(),
+            Some("I4-accept-keeps-access-end")
+        );
+    }
+
+    fn firewall_off() -> (Oracle, Reply) {
+        let mut r = clean();
+        r.results = results("off", "yes");
+        r.forwarded[0].results = r.results.clone();
+        r.status = "accepted_with_warnings".into();
+        r.records[0].result = Some("warnings".into());
+        r.records[0].controls[0] = control("firewall", "off", Some(100));
+        let end = 100 + FIREWALL_GRACE.min(CLAIM_MAX_AGE);
+        r.cert_end = Some(end);
+        r.records[0].access_until = Some(end);
+        r.device.last_result = Some("accepted_with_warnings".into());
+        r.device.failing = vec![("firewall".into(), 100)];
+        r.device.deadlines = BTreeMap::from([("firewall".into(), Some(100 + FIREWALL_GRACE))]);
+        (Oracle::default(), r)
+    }
+
+    #[test]
+    fn a_failing_control_in_its_grace_needs_its_stored_end() {
+        let (mut o, r) = firewall_off();
+        assert_eq!(name(judge_claim(&mut o, &r)), None);
+        let (mut o, mut r) = firewall_off();
+        r.device.deadlines.insert("firewall".into(), None);
+        assert_eq!(
+            name(judge_claim(&mut o, &r)).as_deref(),
+            Some("I2-stored-deadline-of-control")
+        );
+        let (mut o, mut r) = firewall_off();
+        r.device
+            .deadlines
+            .insert("firewall".into(), Some(100 + 3_600));
+        assert_eq!(
+            name(judge_claim(&mut o, &r)).as_deref(),
+            Some("I2-stored-deadline-of-control")
+        );
+    }
+
+    #[test]
+    fn the_device_row_holds_the_exact_word_of_the_record() {
+        // accepted_with_warnings written as accepted.
+        let (mut o, mut r) = firewall_off();
+        r.device.last_result = Some("accepted".into());
+        assert_eq!(
+            name(judge_claim(&mut o, &r)).as_deref(),
+            Some("I6-device-row-is-the-last-decision")
+        );
+        // A word that is no decision.
+        let mut r = clean();
+        r.device.last_result = Some("allowed".into());
+        assert_eq!(
+            name(judge_claim(&mut Oracle::default(), &r)).as_deref(),
+            Some("I6-device-row-is-the-last-decision")
+        );
+        // The previous second.
+        let mut r = clean();
+        r.device.last_claim_at = Some(99);
+        assert_eq!(
+            name(judge_claim(&mut Oracle::default(), &r)).as_deref(),
+            Some("I6-device-row-is-the-last-decision")
+        );
+        // The one exception: a clean claim that waits for the owner's acceptance.
+        let mut r = clean();
+        r.device.last_result = Some("accepted_with_warnings".into());
+        assert_eq!(name(judge_device_row(&r, &r.records[0], true)), None);
+        assert_eq!(
+            name(judge_device_row(&r, &r.records[0], false)).as_deref(),
+            Some("I6-device-row-is-the-last-decision")
+        );
+    }
+
+    #[test]
+    fn a_certificate_that_ends_before_the_earliest_limit_is_found() {
+        let mut r = clean();
+        let early = 100 + 3_600;
+        r.cert_end = Some(early);
+        r.records[0].access_until = Some(early);
+        assert_eq!(
+            name(judge_claim(&mut Oracle::default(), &r)).as_deref(),
+            Some("I1-certificate-ends-at-earliest-limit")
+        );
+    }
+
+    #[test]
+    fn a_record_row_without_its_evaluation_or_value_is_found() {
+        let (mut o, mut r) = firewall_off();
+        r.records[0].controls[0].evaluated = false;
+        assert_eq!(
+            name(judge_claim(&mut o, &r)).as_deref(),
+            Some("I2-record-evaluates-control")
+        );
+        let (mut o, mut r) = firewall_off();
+        r.records[0].controls[0].value = None;
+        assert_eq!(
+            name(judge_claim(&mut o, &r)).as_deref(),
+            Some("claim-record-is-another-claim")
+        );
     }
 
     #[test]
@@ -2610,17 +2887,17 @@ mod tests {
     fn the_client_shows_accepted_only_for_a_recorded_acceptance() {
         let mut r = clean();
         r.client_shows_accepted = Some(true);
-        assert_eq!(name(judge_client_output(&r)), None);
+        assert_eq!(name(judge_client_output(&r, false)), None);
         // The gateway recorded a denial of the claim that this check forwarded.
         r.records[0].result = Some("denied".into());
         assert_eq!(
-            name(judge_client_output(&r)).as_deref(),
+            name(judge_client_output(&r, false)).as_deref(),
             Some("I6-client-shows-accepted-only-if-gateway-accepted")
         );
         // The gateway stored no record for it (the old record of another claim is not used).
         r.records.clear();
         assert_eq!(
-            name(judge_client_output(&r)).as_deref(),
+            name(judge_client_output(&r, false)).as_deref(),
             Some("I6-client-shows-accepted-only-if-gateway-accepted")
         );
         // The check forwarded no claim.
@@ -2629,7 +2906,7 @@ mod tests {
         none.forwarded.clear();
         none.records.clear();
         assert_eq!(
-            name(judge_client_output(&none)).as_deref(),
+            name(judge_client_output(&none, false)).as_deref(),
             Some("I6-client-shows-accepted-only-if-gateway-accepted")
         );
     }
