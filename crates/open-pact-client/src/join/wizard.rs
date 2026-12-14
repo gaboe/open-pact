@@ -1,10 +1,11 @@
 //! Wizard steps of the join and their stop messages.
 
+use crate::command::{client_command, shell_quote_arg};
+use crate::home::{Enrolment, Home};
 use crate::host;
 use crate::host::Interrupted;
 use crate::json_out;
 use crate::ui;
-use crate::{Enrolment, Home, client_command, shell_quote_arg};
 use anyhow::Result;
 use std::cell::Cell;
 use std::future::Future;

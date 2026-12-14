@@ -1,8 +1,9 @@
 use super::*;
+use crate::check::check;
 use crate::fake_gateway;
 use crate::fake_gateway::{Company, FakeGateway, Witness, checkpoint_of, not_found};
+use crate::gateway::http_client;
 use crate::test_support::{enrolled_home_with, witnessed_manifest};
-use crate::{check, http_client};
 use open_pact_core::{PublicKey, dev_key};
 use std::fs;
 use std::process::ExitCode;

@@ -8,8 +8,11 @@ use crate::fake_gateway::{
     Company, DEMO_MANIFEST, FakeGateway, Witness, checkpoint_of, not_found, snapshot,
 };
 use crate::foreground_value;
+use crate::home::Enrolment;
 use crate::json_out;
 use crate::locallog;
+use crate::log_command::commitment;
+use crate::manifest::manifest_change_notice;
 use crate::notify;
 use crate::schedule;
 use crate::sent_data;
@@ -21,7 +24,6 @@ use crate::test_support::{
     schedule_state, sent_claim, tick_once, tick_under, unchanged, valid_pair, vpn_schedule,
     vpn_table, with_password_rule, with_schedule, witnessed_manifest,
 };
-use crate::{Enrolment, commitment, manifest_change_notice};
 use open_pact_core::{
     DeviceStatus, Entry, EntryKind, Manifest, ManifestHash, MyEntries, Note, dev_key, verify_claim,
 };

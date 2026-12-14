@@ -1,20 +1,28 @@
 //! Step 5 and the first claim of a join: setup, the job, and the first send.
 
+use crate::approval::{print_approved_next_step, setup_pending};
 use crate::bail;
+use crate::check::{check_impl, check_run};
 use crate::claim;
+use crate::claim::current_os;
+use crate::command::client_command;
 use crate::device_config;
 use crate::device_key::DeviceKey;
+use crate::errors::{JobChanged, setup_identity};
+use crate::gateway::Response;
+use crate::home::{Home, read_optional_file};
 use crate::it_text::ItText;
+use crate::join::plan::{
+    SetupChoices, SetupContext, after_approval_actions, approval_choices, failure_parts,
+    install_failure, setup_answers, setup_failed,
+};
+use crate::join::wizard::{set_wizard_step, wizard_step};
+use crate::join::{owner_flag_says_off, save_join_approval};
 use crate::json_out;
 use crate::locallog;
 use crate::schedule;
-use crate::{
-    ApprovalNeeded, Home, JobChanged, JoinAction, PlanChanged, Response, SetupChoices,
-    SetupContext, SetupFailed, SetupIdentity, after_approval_actions, approval_choices, check_impl,
-    check_run, client_command, confirm, current_os, failure_parts, install_failure,
-    owner_flag_says_off, print_approved_next_step, read_optional_file, save_join_approval,
-    set_wizard_step, setup_answers, setup_failed, setup_identity, setup_pending, wizard_step,
-};
+use crate::ui::confirm;
+use crate::{ApprovalNeeded, JoinAction, PlanChanged, SetupFailed, SetupIdentity};
 use anyhow::Result;
 use open_pact_core::{Manifest, Os};
 use std::path::{Path, PathBuf};

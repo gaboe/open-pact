@@ -1,4 +1,4 @@
-use crate::Home;
+use crate::home::Home;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 

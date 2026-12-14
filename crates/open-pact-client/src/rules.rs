@@ -14,13 +14,19 @@ use open_pact_core::{
 use serde::Serialize;
 use serde_json::Value;
 
+use crate::claim::current_os;
 use crate::device_key::DeviceKey;
-use crate::{
-    Enrolment, Home, Nonce, Pins, alarm, base, check_scheme, commitment, current_os, http_client,
-    policy_query, preview_controls, read_limited, report_log, retry_delay, sync_checkpoint_quiet,
+use crate::gateway::{Nonce, base, check_scheme, http_client, read_limited};
+use crate::home::{Enrolment, Home};
+use crate::join::preview::preview_controls;
+use crate::join::preview::requirement_text;
+use crate::log_command::commitment;
+use crate::log_sync::{
+    Pins, alarm, policy_query, report_log, retry_delay, sync_checkpoint_quiet,
     verify_checkpoint_unstored,
 };
-use crate::{ManifestChange, PreviewControl, manifest_change_list, requirement_text};
+use crate::manifest::manifest_change_list;
+use crate::{ManifestChange, PreviewControl};
 use anyhow::Context;
 use open_pact_core::{DeviceAuthPurpose, LogPolicy, MyEntriesRequest, device_auth_statement};
 use std::process::ExitCode;
@@ -135,7 +141,7 @@ pub(crate) fn terms_of(
                     .iter()
                     .map(|control| SystemControl {
                         id: control.id.clone(),
-                        title: crate::control_title(&control.id),
+                        title: crate::join::preview::control_title(&control.id),
                         requirement: requirement_text(control, os),
                         grace: control.grace.to_string(),
                         description: non_blank(control.description.as_deref()).map(str::to_owned),

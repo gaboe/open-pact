@@ -10,11 +10,14 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Result, anyhow, bail};
 
+use crate::approval::APPROVAL_POLL_INTERVAL;
 use crate::device_key::DeviceKey;
+use crate::home::Home;
+use crate::join::JoinOptions;
+use crate::join::preview::PreviewChoices;
 use crate::json_out::{self, Answers, Json};
 use crate::{
-    APPROVAL_POLL_INTERVAL, AcceptPreview, ClaimReport, Home, Host, JoinOptions, JoinPreview,
-    JoinResult, JoinStep, PreviewChoices, home_lock, host, status,
+    AcceptPreview, ClaimReport, Host, JoinPreview, JoinResult, JoinStep, home_lock, host, status,
 };
 
 /// The owner's answers to the questions of `join`, which the CLI asks on a terminal.
@@ -161,7 +164,7 @@ impl Session {
         };
         let (preview, _) = json_out::scope(
             Json::observed(Answers::default(), |_| {}),
-            crate::join_preview(&self.home, invitation, self.insecure_dev, &preview),
+            crate::join::preview::join_preview(&self.home, invitation, self.insecure_dev, &preview),
         )
         .await?;
         Ok(preview)
@@ -240,7 +243,7 @@ impl Session {
             let lease = home_lock::Lease::new(&self.home.0, home_lock::writer(&self.home.0).await?);
             home_lock::scoped(
                 lease,
-                crate::join_run(&self.home, invitation, software_key, options),
+                crate::join::run::join_run(&self.home, invitation, software_key, options),
             )
             .await
         }));
@@ -261,7 +264,7 @@ impl Session {
         // The lock is taken inside the scope, so that a wait for the scheduled job reaches `on_step`.
         let run = json_out::scope(Json::observed(Answers::default(), on_step), async {
             let _lock = home_lock::writer(&self.home.0).await?;
-            crate::check_report(&self.home, self.insecure_dev, &self.cli).await
+            crate::check::check_report(&self.home, self.insecure_dev, &self.cli).await
         })
         .await?;
         run.report.map_err(|text| anyhow!(text))
@@ -281,7 +284,7 @@ impl Session {
     pub async fn accept_preview(&self) -> Result<AcceptPreview> {
         json_out::scope(
             Json::observed(Answers::default(), |_| {}),
-            crate::accept_preview(&self.home, self.insecure_dev),
+            crate::accept::accept_preview(&self.home, self.insecure_dev),
         )
         .await
     }
@@ -290,7 +293,7 @@ impl Session {
     pub async fn company_rules(&self) -> Result<crate::CompanyRules> {
         json_out::scope(
             Json::observed(Answers::default(), |_| {}),
-            crate::company_rules(&self.home, self.insecure_dev),
+            crate::rules::company_rules(&self.home, self.insecure_dev),
         )
         .await
     }
@@ -304,7 +307,7 @@ impl Session {
     /// Whether agreeing to this manifest turns automatic sending on, as `accept` decides it: the
     /// manifest has a schedule, sending is off, and the owner did not choose off.
     pub fn agreeing_turns_sending_on(&self, preview: &AcceptPreview) -> bool {
-        crate::agreeing_turns_sending_on(&self.home, preview)
+        crate::accept::agreeing_turns_sending_on(&self.home, preview)
     }
 
     /// Signs the manifest the gateway enforces and moves this device to it. With `expected`, it
@@ -339,10 +342,11 @@ impl Session {
         json_out::scope(Json::observed(Answers::default(), on_step), async {
             let _lock = home_lock::writer(&self.home.0).await?;
             let warning = self.accept_locked(expected).await?;
-            let check = match crate::check_report(&self.home, self.insecure_dev, &self.cli).await {
-                Ok(run) => run.report,
-                Err(error) => Err(format!("{error:#}")),
-            };
+            let check =
+                match crate::check::check_report(&self.home, self.insecure_dev, &self.cli).await {
+                    Ok(run) => run.report,
+                    Err(error) => Err(format!("{error:#}")),
+                };
             Ok((warning, check))
         })
         .await
@@ -353,7 +357,7 @@ impl Session {
         &self,
         expected: Option<open_pact_core::ManifestHash>,
     ) -> Result<Option<String>> {
-        let code = crate::accept_expecting(
+        let code = crate::accept::accept_expecting(
             &self.home,
             true,
             self.insecure_dev,
@@ -455,15 +459,17 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::JoinStage;
     use crate::claim;
     use crate::fake_gateway::{Company, FakeGateway, Witness, not_found};
+    use crate::join::device_code;
+    use crate::join::setup::PRETEND_JOB_ON;
     use crate::json_out::StepState;
     use crate::test_support::{
         accept_home, claim_fixture_replying, cosigned_empty_checkpoint, grown_checkpoint,
         join_fixture, session_of, step_log, valid_pair, with_password_rule, witnessed_join_fixture,
         witnessed_manifest,
     };
-    use crate::{JoinStage, PRETEND_JOB_ON, device_code};
     use open_pact_core::{Checkpoint, Invitation, LogHash, Manifest, ManifestHash, PublicKey};
     use serde_json::json;
     use std::time::Duration;

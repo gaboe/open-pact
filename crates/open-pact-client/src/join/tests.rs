@@ -1,4 +1,5 @@
 use super::*;
+use crate::approval::{APPROVAL_POLL_INTERVAL, wait_for_approval};
 use crate::approval::{ApprovalWait, approval_confirmation, approval_exit, approved_next_hint};
 use crate::device_config;
 use crate::device_config::DeviceConfig;
@@ -6,11 +7,14 @@ use crate::device_key;
 use crate::fake_gateway::{
     Company, DEMO_MANIFEST, FakeGateway, Reply, Witness, not_found, serve_log,
 };
+use crate::home::{COMPANY_KEY, LOG_CHECKPOINT};
 use crate::host;
 use crate::host::Host;
 use crate::join::setup::setup_device;
+use crate::join::setup::{JOIN_ANSWERS, after_approval};
 use crate::json_out;
 use crate::json_out::{JoinStep, StepState};
+use crate::log_sync::verify_checkpoint;
 use crate::schedule;
 use crate::session::JoinChoices;
 #[cfg(unix)]
@@ -21,10 +25,7 @@ use crate::test_support::{
     plan_inputs, put_gateway_in_enrolment, save_approval, session_of, step_log, valid_pair,
     witnessed_join_fixture, witnessed_manifest,
 };
-use crate::{
-    APPROVAL_NEEDED_CODE, APPROVAL_POLL_INTERVAL, ApprovalNeeded, COMPANY_KEY, JOIN_ANSWERS,
-    JoinAction, LOG_CHECKPOINT, after_approval, verify_checkpoint, wait_for_approval,
-};
+use crate::{APPROVAL_NEEDED_CODE, ApprovalNeeded, JoinAction};
 use open_pact_core::{Checkpoint, LogHash, ManifestHash, Note, PublicKey};
 use serde_json::json;
 use std::path::PathBuf;

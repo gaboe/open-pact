@@ -1,18 +1,24 @@
 //! Waiting for the approval of a device and reading its status.
 
+use crate::claim::print_claim_log_status;
+use crate::command::client_command;
 use crate::device_config;
 use crate::device_key::DeviceKey;
+use crate::gateway::{Nonce, base, is_retryable_http_error};
+use crate::home::{Enrolment, Home, LOG_CHECKPOINT};
 use crate::home_lock;
 use crate::host;
 use crate::host::Interrupted;
+use crate::join::setup::after_approval;
+use crate::join::wizard::{WIZARD_APPROVAL_WAIT, stopped_message, wizard_step};
+use crate::join::{JoinOptions, device_code};
 use crate::json_out;
-use crate::ui;
-use crate::{
-    CheckpointVerifyError, Enrolment, Home, JoinOptions, LOG_CHECKPOINT, Nonce, Pins,
-    WIZARD_APPROVAL_WAIT, after_approval, base, client_command, commitment, device_code,
-    fetch_my_entries_for_wait, is_retryable_http_error, print_claim_log_status, stopped_message,
-    verify_checkpoint_unstored, verify_my_entries, wizard_step,
+use crate::log_command::commitment;
+use crate::log_sync::{
+    CheckpointVerifyError, Pins, fetch_my_entries_for_wait, verify_checkpoint_unstored,
+    verify_my_entries,
 };
+use crate::ui;
 use anyhow::Result;
 use anyhow::bail;
 use open_pact_core::{

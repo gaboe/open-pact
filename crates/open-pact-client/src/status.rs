@@ -9,9 +9,12 @@ use time::OffsetDateTime;
 
 use crate::ItText;
 use crate::device_config::{DeviceConfig, RunAs};
+use crate::gateway::{PublishedManifest, Response};
+use crate::home::{Enrolment, Home};
+use crate::locallog;
+use crate::log_sync::Pins;
 use crate::machine::MachineState;
 use crate::schedule::{JobInspection, JobStatus};
-use crate::{Enrolment, Home, Pins, PublishedManifest, Response, locallog};
 
 /// The options of `status`, without the parser.
 #[derive(Clone, Debug)]
@@ -361,7 +364,7 @@ async fn collect_with_pending(
         limitations: vec![CERTIFICATE_LIMITATION.into()],
         update: None,
     };
-    let command = crate::client_command(&home.0);
+    let command = crate::command::client_command(&home.0);
     for (file, error) in damaged {
         report.damaged(file, &error, &command);
     }
@@ -462,7 +465,7 @@ async fn collect_with_pending(
     });
     if let Some(manifest) = &manifest {
         report.schedule.policy_defined = manifest.body().schedule.is_some();
-        report.schedule.policy = crate::schedule_policy(manifest.body())
+        report.schedule.policy = crate::accept::schedule_policy(manifest.body())
             .unwrap_or_else(|| "none; the signed manifest defines no automatic sending".into());
         if manifest
             .body()
@@ -633,7 +636,7 @@ async fn collect_with_pending(
                         }
                         Err(LogFailure::Damaged(error)) => {
                             report.log = "unknown; saved checkpoint is damaged".into();
-                            report.damaged(crate::LOG_CHECKPOINT, &error, &command);
+                            report.damaged(crate::home::LOG_CHECKPOINT, &error, &command);
                         }
                     }
                     if let Some(vpn) = live.vpn {
@@ -758,7 +761,7 @@ impl std::error::Error for EnrolmentChanged {}
 
 struct Live {
     approval: Option<DeviceStatus>,
-    consent: Option<crate::Consent>,
+    consent: Option<crate::log_sync::Consent>,
     enforced: Option<ManifestHash>,
     log: std::result::Result<(), LogFailure>,
     vpn: Option<bool>,
@@ -842,16 +845,16 @@ async fn refresh(
     insecure_dev: bool,
     executable: &Path,
 ) -> Result<Live> {
-    crate::check_scheme(&enrolment.gateway, insecure_dev)?;
+    crate::gateway::check_scheme(&enrolment.gateway, insecure_dev)?;
     let device = crate::DeviceKey::load(&home.0)?;
     if open_pact_core::Pseudonym::of(&device.public_key()) != enrolment.device {
         bail!("device key does not match enrolment");
     }
-    let http = crate::http_client_with(Duration::from_secs(2), Duration::from_secs(3))?;
-    let gateway = crate::base(&enrolment.gateway);
+    let http = crate::gateway::http_client_with(Duration::from_secs(2), Duration::from_secs(3))?;
+    let gateway = crate::gateway::base(&enrolment.gateway);
     let pins = Pins::load(home)?;
     let published: PublishedManifest =
-        crate::get_json(&http, format!("{gateway}/v1/manifest")).await?;
+        crate::gateway::get_json(&http, format!("{gateway}/v1/manifest")).await?;
     let enforced = ManifestHash::of(published.toml.as_bytes());
     let mut log = if published.company.key.fingerprint() != pins.company {
         Err(LogFailure::Alarm(
@@ -862,18 +865,22 @@ async fn refresh(
             "The gateway manifest signature did not verify.".into(),
         ))
     } else {
-        let log_key = crate::get_text(&http, format!("{gateway}/v1/log/key")).await?;
+        let log_key = crate::gateway::get_text(&http, format!("{gateway}/v1/log/key")).await?;
         pins.differs(&published.company.key.fingerprint(), &log_key)
             .map_or(Ok(()), |text| Err(LogFailure::Alarm(text)))
     };
     if log.is_ok() {
         let checkpoint_http =
-            crate::http_client_with(Duration::from_secs(2), STATUS_CHECKPOINT_TIMEOUT)?;
-        let checkpoint =
-            crate::get_checkpoint(&checkpoint_http, gateway, manifest.body().log.as_ref()).await?;
+            crate::gateway::http_client_with(Duration::from_secs(2), STATUS_CHECKPOINT_TIMEOUT)?;
+        let checkpoint = crate::log_sync::get_checkpoint(
+            &checkpoint_http,
+            gateway,
+            manifest.body().log.as_ref(),
+        )
+        .await?;
         log = match home.checkpoint() {
             Err(error) => Err(LogFailure::Damaged(error)),
-            Ok(previous) => crate::verify_checkpoint_unstored(
+            Ok(previous) => crate::log_sync::verify_checkpoint_unstored(
                 &http,
                 gateway,
                 &pins.log,
@@ -893,7 +900,7 @@ async fn refresh(
     }
     // Do not authenticate to a gateway whose pinned keys or signature changed.
     let answer = if log.is_ok() {
-        Some(crate::device_answer(&http, home, enrolment).await?)
+        Some(crate::log_sync::device_answer(&http, home, enrolment).await?)
     } else {
         None
     };

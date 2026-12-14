@@ -6,19 +6,24 @@ pub(crate) mod run;
 pub(crate) mod setup;
 pub(crate) mod wizard;
 
+use crate::ManifestChanged;
+use crate::approval::wait_after_join;
 use crate::bail;
 use crate::claim;
+use crate::claim::{current_os, print_claim_log_status};
+use crate::command::client_command;
 use crate::device_config;
 use crate::device_key::{DeviceKey, KeyStore};
+use crate::gateway::{PublishedManifest, base, check_scheme, get_json, get_text, http_client};
+use crate::home::{Enrolment, Home, LEGACY_LOG_HEAD, ReadingCopy};
+use crate::join::plan::{PlanInputs, join_approval, join_plan};
+use crate::join::setup::{interactive_answers, stop_for_join};
+use crate::join::wizard::{wizard_enabled, wizard_step};
 use crate::json_out;
+use crate::log_sync::{OwnEntries, Pins, alarm, report_log, sync_checkpoint};
+use crate::manifest::print_summary;
+use crate::ui::confirm;
 use crate::uninstall;
-use crate::{
-    Enrolment, Home, LEGACY_LOG_HEAD, ManifestChanged, OwnEntries, Pins, PlanInputs,
-    PublishedManifest, ReadingCopy, alarm, base, check_scheme, client_command, confirm, current_os,
-    get_json, get_text, http_client, interactive_answers, join_approval, join_plan,
-    print_claim_log_status, print_summary, report_log, stop_for_join, sync_checkpoint,
-    wait_after_join, wizard_enabled, wizard_step,
-};
 use anyhow::Context;
 use anyhow::Result;
 use open_pact_core::{

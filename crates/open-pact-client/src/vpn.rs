@@ -1,8 +1,8 @@
 //! The VPN certificate pair in the home: install, switch, removal, recovery, and the certificate request.
 
-use crate::Home;
+use crate::home::Home;
+use crate::home::remove_file_if_exists;
 use crate::home_fs;
-use crate::remove_file_if_exists;
 use crate::vpn_names;
 use anyhow::Context;
 use anyhow::Result;

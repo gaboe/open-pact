@@ -1,6 +1,6 @@
 //! The command line: commands, their home access, and how the client names itself in hints.
 
-use crate::Home;
+use crate::home::Home;
 use crate::{schedule, status};
 use std::path::{Path, PathBuf};
 

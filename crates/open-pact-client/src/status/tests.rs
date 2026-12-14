@@ -202,7 +202,7 @@ impl Fixture {
             home.write("enrolment.json", &serde_json::to_vec(&enrolment).unwrap())
                 .unwrap();
             home.write("manifest.toml", toml.as_bytes()).unwrap();
-            home.write(crate::LOG_CHECKPOINT, stored_checkpoint.as_bytes())
+            home.write(crate::home::LOG_CHECKPOINT, stored_checkpoint.as_bytes())
                 .unwrap();
             Pins {
                 company: company.fingerprint(),
@@ -1090,7 +1090,7 @@ async fn damaged_checkpoint_is_a_local_problem_not_a_network_fix() {
     let fixture = Fixture::new("approved_ok").await;
     fixture
         .home
-        .write(crate::LOG_CHECKPOINT, b"not a checkpoint")
+        .write(crate::home::LOG_CHECKPOINT, b"not a checkpoint")
         .unwrap();
     let report = fixture.report(true).await;
     assert_eq!(report.exit_code, 1);
@@ -1149,7 +1149,7 @@ async fn accept_restores_missing_or_damaged_signed_manifest() {
         }
         let enrolment = std::fs::read(fixture.home.file("enrolment.json")).unwrap();
         assert_eq!(
-            crate::accept(
+            crate::accept::accept(
                 &fixture.home,
                 true,
                 false,
@@ -1184,7 +1184,7 @@ async fn accept_refuses_a_manifest_the_company_did_not_sign() {
     std::fs::remove_file(fixture.home.file("manifest.toml")).unwrap();
     let enrolment = std::fs::read(fixture.home.file("enrolment.json")).unwrap();
     assert!(
-        crate::accept(
+        crate::accept::accept(
             &fixture.home,
             true,
             false,

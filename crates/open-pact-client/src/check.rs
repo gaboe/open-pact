@@ -1,12 +1,13 @@
 //! The check command: dry run, report, JSON, and the run itself.
 
 use crate::claim;
+use crate::command::client_command;
 use crate::device_config;
+use crate::home::Home;
+use crate::join::setup::{WizardResume, last_claim_denied, wizard_resume};
 use crate::json_out;
+use crate::log_sync::print_log_upgrade;
 use crate::schedule;
-use crate::{
-    Home, WizardResume, client_command, last_claim_denied, print_log_upgrade, wizard_resume,
-};
 use anyhow::Result;
 #[cfg(test)]
 use serde_json::json;

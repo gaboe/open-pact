@@ -9,10 +9,11 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::ItText;
+use crate::checks;
 use crate::claim::{self, NotSent, Outcome};
 use crate::device_config::{self, DeviceConfig, RunAs};
+use crate::home::Home;
 use crate::machine::{MachineClient, MachineState, same_windows_path};
-use crate::{Home, checks};
 
 const STATE: &str = "report-state.json";
 /// What the job tells the owner: manifest changes, denials, log alarms and errors. The OS also
@@ -575,7 +576,7 @@ fn job_state_home(home: &Home, run_as: RunAs, _executable: &Path) -> Result<Home
     let absolute = Home(schedule_home(&home.0, true)?);
     match run_as {
         RunAs::User => Ok(absolute),
-        RunAs::System if crate::current_os()? == open_pact_core::Os::Windows => Ok(Home(
+        RunAs::System if crate::claim::current_os()? == open_pact_core::Os::Windows => Ok(Home(
             windows_protected_state_path(&absolute, &crate::machine::machine_path())?,
         )),
         RunAs::System => bail!("a SYSTEM job exists only on Windows"),
@@ -724,7 +725,7 @@ async fn named_up(
     name: &str,
     roots: Vec<rustls::pki_types::CertificateDer<'static>>,
 ) -> bool {
-    let Ok(builder) = crate::client_builder(&roots) else {
+    let Ok(builder) = crate::gateway::client_builder(&roots) else {
         return false;
     };
     let Ok(client) = builder
@@ -1426,7 +1427,7 @@ fn launchctl_loaded(target: &str) -> Result<bool> {
 }
 
 fn register(job: &Job, action: RegistrationAction) -> Result<()> {
-    match crate::current_os()? {
+    match crate::claim::current_os()? {
         open_pact_core::Os::Macos => {
             let path = user_home()?
                 .join("Library/LaunchAgents")
@@ -2631,7 +2632,7 @@ pub(crate) async fn tick(
         // The first send of a join that was approved is spent when a claim is accepted, whichever
         // command sent it. The claim lock of this run is held.
         if matches!(outcome, Outcome::Accepted { .. })
-            && let Err(error) = crate::record_verified_send(home)
+            && let Err(error) = crate::check::record_verified_send(home)
         {
             job_log(
                 home,
@@ -2777,9 +2778,10 @@ fn retire_certificate(
 /// Tells the owner what only the owner can fix: a changed manifest, a denial, an alarm. Each piece
 /// of news is written once, when it changes, and not on every run.
 fn note_outcome(home: &Home, state: &mut State, trigger: Trigger, outcome: &Outcome) {
-    let command = crate::client_command(&home.0);
-    let changed =
-        |hash: &open_pact_core::ManifestHash| crate::manifest_change_notice(hash, &command);
+    let command = crate::command::client_command(&home.0);
+    let changed = |hash: &open_pact_core::ManifestHash| {
+        crate::manifest::manifest_change_notice(hash, &command)
+    };
     let (key, lines) = match outcome {
         Outcome::Accepted { changed: None } => {
             state.last_note = None;
@@ -3311,7 +3313,7 @@ fn observe(
         home,
         desired,
         current_executable,
-        crate::current_os()?,
+        crate::claim::current_os()?,
         Path::is_file,
     )?;
     observe_with_job(home, desired, inspect_protected, &job)
@@ -3329,7 +3331,7 @@ fn observe_with_job(
     // The program the task should run: the machine client, the job program or the console client.
     let program = job.argv[0].clone();
     let leftovers = home_schedule_has_leftovers(home);
-    Ok(match crate::current_os()? {
+    Ok(match crate::claim::current_os()? {
         open_pact_core::Os::Macos => {
             let path = user_home()?
                 .join("Library/LaunchAgents")
@@ -3754,10 +3756,10 @@ fn verify_approved_stop(
     // A job without the registration that the owner approved is not one this client can tell
     // apart from another: nothing removes it.
     let Some(identity) = approved.identity.as_deref() else {
-        return Err(crate::JobChanged.into());
+        return Err(crate::errors::JobChanged.into());
     };
-    match job_identity(home, crate::current_os()?, executable)? {
-        Some(now) if now != identity => Err(crate::JobChanged.into()),
+    match job_identity(home, crate::claim::current_os()?, executable)? {
+        Some(now) if now != identity => Err(crate::errors::JobChanged.into()),
         _ => Ok(()),
     }
 }
@@ -3794,7 +3796,7 @@ async fn change_job_approved(
                 .into_error(),
         );
     }
-    let elevated = crate::current_os()? == open_pact_core::Os::Windows
+    let elevated = crate::claim::current_os()? == open_pact_core::Os::Windows
         && crate::DeviceKey::process_is_elevated();
     if elevated {
         // Resolving the home replaced the path that was given with the link target, so the link
@@ -3835,7 +3837,7 @@ async fn change_job_approved(
         }),
     )?;
     let observed = observe(&home, provisional.as_ref(), elevated, executable).map_err(|error| {
-        let Ok(os) = crate::current_os() else {
+        let Ok(os) = crate::claim::current_os() else {
             return error;
         };
         // Only a SYSTEM install reads the package, so a user job or a removal starts no probe.
@@ -3972,9 +3974,12 @@ async fn change_job_approved(
             }
             // A task of an older client has the definition that this one writes, so it gets here
             // without an install. Its right to be started by the account of the job is set now.
-            if let Some(profile) =
-                task_security_profile(change, desired.as_ref(), crate::current_os()?, elevated)
-            {
+            if let Some(profile) = task_security_profile(
+                change,
+                desired.as_ref(),
+                crate::claim::current_os()?,
+                elevated,
+            ) {
                 apply_task_security(&home, &machine, profile)?;
             }
         }
@@ -3994,12 +3999,12 @@ pub(crate) async fn turn_on(
     let Some(schedule) = &manifest.body().schedule else {
         bail!(
             "The company did not define automatic sending in the manifest you signed, so the job cannot be turned on. Run `{} check` to send a claim by hand.",
-            crate::client_command(&home.0)
+            crate::command::client_command(&home.0)
         );
     };
     let mut config = DeviceConfig::load_or_migrate(home, false)?;
     let run_as = run_as.unwrap_or(config.run_as);
-    validate_system_install(run_as == RunAs::System, crate::current_os()?)?;
+    validate_system_install(run_as == RunAs::System, crate::claim::current_os()?)?;
     println!("{schedule}");
     change_job(home, Wanted::On(run_as), dry_run, executable, user_home).await?;
     if !dry_run {
@@ -4250,7 +4255,7 @@ pub(crate) fn installed_jobs(home: &Home, executable: &Path) -> Result<Installed
 #[cfg(not(test))]
 fn installed_jobs_from_os(home: &Home, executable: &Path) -> Result<InstalledJobs> {
     let home = Home(schedule_home(&home.0, true)?);
-    let os = crate::current_os()?;
+    let os = crate::claim::current_os()?;
     let elevated = os == open_pact_core::Os::Windows && crate::DeviceKey::process_is_elevated();
     let observed = observe(&home, None, elevated, executable);
     let configured_system = DeviceConfig::load(&home)
@@ -4441,7 +4446,7 @@ pub(crate) fn remove_user_job(
     executable: &Path,
 ) -> Result<bool> {
     let absolute = Home(schedule_home(&home.0, true)?);
-    let os = crate::current_os()?;
+    let os = crate::claim::current_os()?;
     let elevated = os == open_pact_core::Os::Windows && crate::DeviceKey::process_is_elevated();
     let _lock = if absolute.0.try_exists()? {
         Some(lock(&absolute)?)
@@ -4706,7 +4711,7 @@ impl JobInspection {
             return (self.job == JobStatus::Outdated).then(|| {
                 ItText::say(format!(
                     "The scheduled job is out of date. Run `{} schedule on`.",
-                    crate::client_command(home)
+                    crate::command::client_command(home)
                 ))
             });
         };
@@ -4816,7 +4821,7 @@ pub(crate) fn inspect_job(
 /// The SYSTEM job: the machine client and the task, each on its own. A standard user cannot read
 /// the task, so the answer stays unconfirmed; an elevated process reads it.
 pub(crate) fn inspect_system_job(home: &Home) -> Result<JobInspection> {
-    if crate::current_os()? != open_pact_core::Os::Windows {
+    if crate::claim::current_os()? != open_pact_core::Os::Windows {
         return Ok(JobStatus::SystemUnconfirmed.into());
     }
     let machine_client = crate::machine::read_machine_client();
@@ -4979,7 +4984,7 @@ fn clear_check_request(home: &Home) {
 pub(crate) fn request_system_run(home: &Home) -> Result<()> {
     request_system_run_with(
         home,
-        crate::current_os()?,
+        crate::claim::current_os()?,
         time::OffsetDateTime::now_utc().unix_timestamp(),
         run_schtasks,
     )
@@ -5404,7 +5409,7 @@ async fn status(home: &Home, executable: &Path) -> Result<()> {
     let schedule_home = Home(schedule_home(&home.0, true)?);
     let observed = observe(&schedule_home, desired.as_ref(), false, executable)?;
     let applied = read_applied(&schedule_home)?;
-    let command = crate::client_command(&home.0);
+    let command = crate::command::client_command(&home.0);
     println!(
         "{}",
         match reconcile(desired.as_ref(), applied.as_ref(), &observed) {
@@ -5493,7 +5498,7 @@ async fn run_tick(home: &Home, state_home: &Home, executable: &Path) -> Result<(
             return Ok(());
         };
         let config = DeviceConfig::load_or_migrate(home, true)?;
-        let command = crate::client_command(&home.0);
+        let command = crate::command::client_command(&home.0);
         if let Some(notice) =
             device_config::legacy_notice(home, device_config::Surface::Job, &command, &config)
         {
@@ -5554,7 +5559,7 @@ fn refresh_job(home: &Home, executable: &Path) -> Result<bool> {
     refresh_job_with(
         home,
         executable,
-        crate::current_os()?,
+        crate::claim::current_os()?,
         Path::is_file,
         |desired, job| observe_with_job(home, Some(desired), false, job),
         rewrite_job,
@@ -5685,7 +5690,7 @@ pub enum Retarget {
 pub(crate) fn retarget_user_job(home: &Home) -> Result<Retarget> {
     retarget_user_job_with(
         home,
-        crate::current_os()?,
+        crate::claim::current_os()?,
         Path::is_file,
         |job| observe_with_job(home, None, false, job),
         rewrite_job,
@@ -5807,13 +5812,13 @@ fn refresh_system_job_with(
 }
 
 fn rewrite_job(job: &Job) -> Result<()> {
-    if crate::current_os()? == open_pact_core::Os::Windows {
+    if crate::claim::current_os()? == open_pact_core::Os::Windows {
         // `/Change /TR` replaces the action and nothing else: the triggers, the arguments of the
         // home and the enabled state stay as they are, which `/Create /F` would not keep.
         windows_powershell_write(&windows_register_user_script(job, &job.schtasks_change()))?;
         return Ok(());
     }
-    if crate::current_os()? != open_pact_core::Os::Macos {
+    if crate::claim::current_os()? != open_pact_core::Os::Macos {
         return register(job, RegistrationAction::Install(TaskRunAs::CurrentUser));
     }
     let path = user_home()?
@@ -5871,7 +5876,7 @@ async fn operate(
     executable: &Path,
     machine: &Path,
 ) -> Result<()> {
-    let os = crate::current_os()?;
+    let os = crate::claim::current_os()?;
     if let Operation::Install { system, .. } = &command
         && *system
     {
@@ -6299,7 +6304,7 @@ mod tests {
         std::fs::create_dir_all(&path).unwrap();
         std::fs::create_dir(&mock).unwrap();
         let home = enrolled_home(&path);
-        let mut enrollment: crate::Enrolment = home.enrolment().unwrap();
+        let mut enrollment: crate::home::Enrolment = home.enrolment().unwrap();
         enrollment.gateway = "http://127.0.0.1:1".into();
         home.write("enrolment.json", &serde_json::to_vec(&enrollment).unwrap())
             .unwrap();
@@ -6472,7 +6477,7 @@ esac
         std::fs::copy(&binary, &copy_a).unwrap();
         std::fs::set_permissions(&copy_a, std::fs::Permissions::from_mode(0o700)).unwrap();
         let home = enrolled_home(&path);
-        let mut enrollment: crate::Enrolment = home.enrolment().unwrap();
+        let mut enrollment: crate::home::Enrolment = home.enrolment().unwrap();
         enrollment.gateway = "http://127.0.0.1:1".into();
         home.write("enrolment.json", &serde_json::to_vec(&enrollment).unwrap())
             .unwrap();
@@ -6656,11 +6661,11 @@ esac
                 last_observed_compliance: Some(BTreeMap::from([("firewall".to_owned(), false)])),
                 ..state(false, Some(10 * MIN), Some(10 * MIN), false)
             };
-            crate::INTERRUPT_AFTER.with(|left| left.set(Some(step)));
+            crate::vpn::INTERRUPT_AFTER.with(|left| left.set(Some(step)));
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 retire_certificate(&home, &state_home, &mut state, &["firewall".to_owned()])
             }));
-            crate::INTERRUPT_AFTER.with(|left| left.set(None));
+            crate::vpn::INTERRUPT_AFTER.with(|left| left.set(None));
             // Only the saved state survives the crash. Recovery then finishes the deletion.
             let saved: State = state_home
                 .read_json(STATE)
@@ -7292,7 +7297,7 @@ esac
                 .0,
             schedule_home(&home.0, true).unwrap()
         );
-        if crate::current_os().unwrap() != open_pact_core::Os::Windows {
+        if crate::claim::current_os().unwrap() != open_pact_core::Os::Windows {
             let vpn = places(Some(("10m", "5m")), None);
             let lines = next_due_text(
                 &home,
@@ -11208,7 +11213,7 @@ Write-Output 'refused'
         home.write("manifest.toml", manifest.as_bytes()).unwrap();
         home.write(
             "enrolment.json",
-            &serde_json::to_vec(&crate::Enrolment {
+            &serde_json::to_vec(&crate::home::Enrolment {
                 gateway: "https://gateway.example.org".into(),
                 manifest: parsed.hash().clone(),
                 device: open_pact_core::Pseudonym::of(&key.public_key()),
@@ -12148,7 +12153,7 @@ Write-Output 'refused'
             with_extra.len(),
             crate::gateway::root_store(&[]).unwrap().len() + 1
         );
-        crate::http_client().expect("the client builds");
+        crate::gateway::http_client().expect("the client builds");
     }
 
     #[tokio::test]
@@ -12252,7 +12257,7 @@ Write-Output 'refused'
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let refused = tokio::net::TcpSocket::new_v4().unwrap();
         refused.bind("127.0.0.1:0".parse().unwrap()).unwrap();
-        let mut enrolment: crate::Enrolment = home.enrolment().unwrap();
+        let mut enrolment: crate::home::Enrolment = home.enrolment().unwrap();
         enrolment.gateway = format!("http://{}", refused.local_addr().unwrap());
         home.write("enrolment.json", &serde_json::to_vec(&enrolment).unwrap())
             .unwrap();
@@ -12345,7 +12350,7 @@ Write-Output 'refused'
     fn unreachable_gateway(home: &Home) -> tokio::net::TcpSocket {
         let socket = tokio::net::TcpSocket::new_v4().unwrap();
         socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
-        let mut enrolment: crate::Enrolment = home.enrolment().unwrap();
+        let mut enrolment: crate::home::Enrolment = home.enrolment().unwrap();
         enrolment.gateway = format!("http://{}", socket.local_addr().unwrap());
         home.write("enrolment.json", &serde_json::to_vec(&enrolment).unwrap())
             .unwrap();
@@ -13256,10 +13261,10 @@ Write-Output 'refused'
         // Registered another way now: another process replaced it since the owner approved.
         let error =
             verify_approved_stop(&home, executable, &approved(Some("registration-b"))).unwrap_err();
-        assert!(error.is::<crate::JobChanged>(), "{error:#}");
+        assert!(error.is::<crate::errors::JobChanged>(), "{error:#}");
         // A job without a recorded registration cannot be checked: it is refused.
         let error = verify_approved_stop(&home, executable, &approved(None)).unwrap_err();
-        assert!(error.is::<crate::JobChanged>(), "{error:#}");
+        assert!(error.is::<crate::errors::JobChanged>(), "{error:#}");
         // A job that is gone already is no change.
         drop(_now);
         let _gone = FakeIdentity::now(None);
@@ -13283,7 +13288,7 @@ Write-Output 'refused'
         let error = turn_off_approved(&home, &executable, &approved)
             .await
             .unwrap_err();
-        assert!(error.is::<crate::JobChanged>(), "{error:#}");
+        assert!(error.is::<crate::errors::JobChanged>(), "{error:#}");
         // The job that was approved is the one that is there: the step goes on.
         drop(_now);
         let _same = FakeIdentity::now(Some("registration-a"));

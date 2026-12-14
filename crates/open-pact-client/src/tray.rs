@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use sha2::{Digest, Sha256};
 
-use crate::Home;
+use crate::home::Home;
 use crate::schedule::{self, text, xml};
 
 /// The exit code of `launchctl print` for a service that launchd does not hold.
@@ -37,7 +37,7 @@ impl Launchd {
     /// The launchd of this user. `None` off macOS: the other systems have no menu bar item yet.
     pub(crate) fn real() -> Result<Option<Self>> {
         // A test never reaches the real launchd: it builds a `Launchd::at` with a stub.
-        if cfg!(test) || crate::current_os()? != open_pact_core::Os::Macos {
+        if cfg!(test) || crate::claim::current_os()? != open_pact_core::Os::Macos {
             return Ok(None);
         }
         Ok(Some(Self::at(

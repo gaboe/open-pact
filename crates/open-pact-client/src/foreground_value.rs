@@ -8,7 +8,7 @@
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
-use crate::Home;
+use crate::home::Home;
 
 /// The file in the client home.
 pub(crate) const FILE: &str = "web-protection.json";

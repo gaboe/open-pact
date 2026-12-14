@@ -1,12 +1,13 @@
 //! Join for apps and JSON: the stages and the result.
 
+use crate::home::{Enrolment, Home};
 use crate::host;
 use crate::it_text::{ItText, invitation_refusal};
+use crate::join::setup::{WizardResume, wizard_resume};
+use crate::join::wizard::run_wizard;
+use crate::join::{JoinOptions, join, resume_join};
 use crate::json_out;
-use crate::{
-    Enrolment, Home, INVITATION_REFUSED, JoinOptions, Toggle, WizardResume, join, resume_join,
-    run_wizard, wizard_resume,
-};
+use crate::{INVITATION_REFUSED, Toggle};
 use anyhow::Result;
 use open_pact_core::{DeviceStatus, ManifestHash, Pseudonym};
 use serde::Serialize;

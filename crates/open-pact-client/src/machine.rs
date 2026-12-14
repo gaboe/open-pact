@@ -477,7 +477,7 @@ pub(crate) fn is_account_sid(sid: &str) -> bool {
 pub fn default_user_home() -> Option<PathBuf> {
     match registered_profiles() {
         Ok(Some(list)) => list.own_profile(),
-        Ok(None) => crate::user_profile(),
+        Ok(None) => crate::home::user_profile(),
         Err(_) => None,
     }
 }

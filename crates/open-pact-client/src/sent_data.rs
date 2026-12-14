@@ -6,7 +6,9 @@ use anyhow::Result;
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::{Home, locallog, status};
+use crate::home::Home;
+
+use crate::{locallog, status};
 
 /// What the gateway decided about a send, as the log shows it.
 ///

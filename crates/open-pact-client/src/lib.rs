@@ -120,43 +120,22 @@ pub use rules::{
 use serde_json::json;
 
 #[cfg(test)]
-pub(crate) use accept::accept;
+use accept::accept;
 pub use accept::{AcceptPreview, MANIFEST_CHANGED};
-pub(crate) use accept::{
-    accept_expecting, accept_preview, accept_preview_json, agreeing_turns_sending_on,
-    schedule_policy,
-};
-#[cfg(test)]
-pub(crate) use approval::wait_for_approval;
-pub(crate) use approval::{
-    APPROVAL_POLL_INTERVAL, WaitError, print_approved_next_step, setup_pending, wait_after_join,
-};
-pub(crate) use check::{
-    check, check_dry_run, check_impl, check_json, check_report, check_run, record_verified_send,
-};
+use accept::{accept_expecting, accept_preview_json};
+use approval::APPROVAL_POLL_INTERVAL;
+use check::{check, check_dry_run, check_json};
 pub use checks::fix_hint_for_rule_requiring;
-pub(crate) use claim::{
-    collect_results, current_os, disclosable_checkpoint, disclosable_virtualized,
-    print_claim_log_status, print_hints, virtualized,
-};
 pub use command::{
     Command, Invocation, LogCommand, ManifestCommand, Toggle, prints_json, recovers_vpn_first,
 };
-pub(crate) use command::{HomeAccess, client_command, home_access, shell_quote_arg};
+use command::{HomeAccess, home_access};
 pub use errors::{
     APPROVAL_NEEDED_CODE, ApprovalNeeded, ApprovedSetup, MANIFEST_CHANGED_CODE, ManifestChanged,
     PLAN_CHANGED_CODE, PlanChanged, SETUP_FAILED_CODE, SetupFailed, SetupIdentity,
     SystemJobRefused,
 };
-pub(crate) use errors::{JobChanged, setup_identity};
-pub(crate) use gateway::{
-    Nonce, PublishedManifest, Response, base, check_scheme, client_builder, get_json, get_text,
-    http_client, http_client_with, is_retryable_http_error, read_limited,
-};
-pub(crate) use home::{
-    COMPANY_KEY, Enrolment, Home, LEGACY_LOG_HEAD, LOG_CHECKPOINT, LOG_KEY, ReadingCopy,
-    read_optional_file, remove_file_if_exists, user_profile,
-};
+use home::Home;
 pub use host::{Host, InputSource, InterruptFuture, Interrupted, with_host};
 pub use it_text::{
     AdministratorNeeded, Failure, InvitationRefused, ItError, ItText, failure_of,
@@ -164,44 +143,18 @@ pub use it_text::{
 };
 pub use join::INVITATION_REFUSED;
 pub use join::plan::JoinAction;
-pub(crate) use join::plan::{
-    PlanInputs, SetupChoices, SetupContext, after_approval_actions, approval_choices,
-    failure_parts, install_failure, join_approval, join_plan, setup_answers, setup_failed,
-};
 pub use join::preview::{JoinPreview, PreviewCompany, PreviewControl};
-pub(crate) use join::preview::{
-    PreviewChoices, control_title, join_preview, join_preview_json, preview_controls,
-    requirement_text,
-};
+use join::preview::{PreviewChoices, join_preview_json};
 pub use join::run::{JoinResult, JoinStage};
-pub(crate) use join::run::{join_json, join_json_answers, join_run};
-#[cfg(test)]
-pub(crate) use join::setup::{FAIL_JOB_STEP, PRETEND_JOB_ON};
-pub(crate) use join::setup::{
-    JOIN_ANSWERS, WizardResume, after_approval, interactive_answers, is_acceptance, is_denial,
-    last_claim_denied, stop_for_join, turn_job_on, wizard_resume,
-};
-pub(crate) use join::wizard::{
-    WIZARD_APPROVAL_WAIT, run_wizard, set_wizard_step, stopped_message, wizard_enabled, wizard_step,
-};
-pub(crate) use join::{
-    JoinOptions, device_code, join, owner_flag_says_off, resume_join, save_join_approval,
-};
+use join::run::{join_json, join_json_answers};
+use join::setup::JOIN_ANSWERS;
+use join::wizard::run_wizard;
+use join::{JoinOptions, join, resume_join};
 pub use json_out::{ClaimReport, ControlReport, JoinStep, StepState, WAITING_FOR_JOB};
-pub(crate) use log_command::{commitment, log_head, log_prove, log_show, log_show_json};
-pub(crate) use log_sync::{
-    CheckpointVerifyError, Consent, LogSync, OwnEntries, Pins, alarm, b64, device_answer,
-    fetch_my_entries, fetch_my_entries_for_wait, get_checkpoint, policy_query, print_log_upgrade,
-    report_log, retry_delay, status_after_log_denial, sync_checkpoint, sync_checkpoint_quiet,
-    sync_checkpoint_with, sync_log, sync_log_with, verify_checkpoint, verify_checkpoint_unstored,
-    verify_my_entries,
-};
+use log_command::{log_head, log_prove, log_show, log_show_json};
 pub use manifest::ManifestChange;
-pub(crate) use manifest::{
-    enforced_manifest, manifest_builtins, manifest_change_list, manifest_change_notice,
-    manifest_changes, manifest_show, print_summary, stored_manifest_mismatch,
-};
-pub(crate) use rules::{company_rules, company_rules_json, company_rules_text};
+use manifest::{manifest_builtins, manifest_show};
+use rules::{company_rules_json, company_rules_text};
 pub use schedule::CONNECT_REUSE_SECS;
 pub use schedule::Command as ScheduleCommand;
 pub use schedule::JobStatus;
@@ -210,16 +163,12 @@ pub use sent_data::{ClaimOrigin, SendResult, Sent, SentData};
 pub use session::{Cancelled, JoinChoices, Session};
 pub use status::{EnrolmentChanged, Options as StatusOptions};
 pub use system_check::SystemCheck;
-pub(crate) use ui::confirm;
-pub(crate) use uninstall::uninstall_command;
+use uninstall::uninstall_command;
 pub use uninstall::{
     Enrolled, Failure as UninstallFailure, Plan as UninstallPlan, Run as UninstallRun,
     Step as UninstallStep,
 };
 pub use update::Notice;
-#[cfg(test)]
-pub(crate) use vpn::INTERRUPT_AFTER;
-pub(crate) use vpn::{check_vpn_pair, vpn_csr};
 
 /// Runs one command of the CLI. A caller that wants Ctrl-C and the standard input wraps this in
 /// [`with_host`]. An interrupt ends the command with an [`Interrupted`] error.
@@ -498,321 +447,4 @@ pub async fn catch_panic(future: impl Future<Output = Result<ExitCode>>) -> Resu
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::test_support::{
-        approval_fixture, enrolled_home_with, json_capture, my_entries_response, preview_gateway,
-        put_gateway_in_enrolment, witnessed_join_fixture, witnessed_manifest,
-    };
-    use serde_json::Value;
-    use std::time::Duration;
-
-    #[cfg(windows)]
-    #[test]
-    fn default_home_uses_userprofile_when_home_is_unset() {
-        const CHILD: &str = "OPEN_PACT_TEST_DEFAULT_HOME_CHILD";
-        if std::env::var_os(CHILD).is_some() {
-            assert!(std::env::var_os("HOME").is_none());
-            assert_eq!(
-                Home::new(None).unwrap().0,
-                PathBuf::from(r"C:\Users\example")
-                    .join(".config")
-                    .join("open-pact")
-            );
-            return;
-        }
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "tests::default_home_uses_userprofile_when_home_is_unset",
-                "--nocapture",
-            ])
-            .env_remove("HOME")
-            .env("USERPROFILE", r"C:\Users\example")
-            .env(CHILD, "1")
-            .output()
-            .unwrap();
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        assert!(
-            output.status.success() && stdout.contains("1 passed"),
-            "{stdout}{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-    }
-
-    use fake_gateway::{Company, DEMO_MANIFEST, FakeGateway, Witness, not_found, serve_log};
-
-    #[tokio::test]
-    async fn approved_resume_checks_status_when_wizard_is_disabled() {
-        const CHILD: &str = "OPEN_PACT_APPROVED_RESUME_TEST_CHILD";
-
-        if std::env::var_os(CHILD).is_none() {
-            let output = std::process::Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "tests::approved_resume_checks_status_when_wizard_is_disabled",
-                    "--nocapture",
-                ])
-                .env(CHILD, "1")
-                .output()
-                .unwrap();
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            assert!(output.status.success(), "{stdout}\n{stderr}");
-            assert!(
-                stdout.contains("This device is already approved."),
-                "{stdout}\n{stderr}"
-            );
-            assert!(
-                !stdout.contains("Read this code to IT"),
-                "{stdout}\n{stderr}"
-            );
-            assert!(
-                stdout.contains("Next: open-pact-client --home "),
-                "{stdout}\n{stderr}"
-            );
-            assert!(stdout.contains("Local claim log:"), "{stdout}\n{stderr}");
-            return;
-        }
-
-        let company = Company::new();
-        let witness = Witness::new();
-        let toml = witnessed_manifest(&witness);
-        let dir = tempfile::tempdir().unwrap();
-        let home = enrolled_home_with(dir.path(), "", &company, &toml);
-        let (manifest, mut enrolment, entries, _, approved_checkpoint) =
-            approval_fixture(&home, &company, &witness);
-        let response = my_entries_response(&approved_checkpoint, &entries, 3);
-        let entries_for_log = entries.clone();
-        let log_key = company.log.vkey();
-        let gateway = FakeGateway::start(move |line, _| match line {
-            "GET /v1/log/key" => (200, format!("{log_key}\n")),
-            "GET /v1/log/checkpoint" => (200, approved_checkpoint.clone()),
-            "POST /v1/nonce" => (200, json!({"nonce":"resume"}).to_string()),
-            "POST /v1/device/status" => (200, json!({"state":"approved"}).to_string()),
-            "POST /v1/log/mine" => (200, response.clone()),
-            _ => serve_log(&entries_for_log, line).unwrap_or_else(not_found),
-        })
-        .await;
-        put_gateway_in_enrolment(&home, &mut enrolment, &gateway.url);
-        home.write(device_config::FILE, br#"{"setup_answered": true}"#)
-            .unwrap();
-        let accepted_claim = serde_json::to_vec(&json!({
-            "status": "accepted",
-            "warnings": [],
-            "certificate_pem": "earlier certificate",
-            "ca_pem": "earlier CA",
-            "log_checkpoint": "fictional verified checkpoint"
-        }))
-        .unwrap();
-        locallog::append_with_status(
-            &home.file("claims.jsonl"),
-            b"completed setup",
-            &accepted_claim,
-            Some(200),
-        )
-        .unwrap();
-        assert_eq!(wizard_resume(&home).unwrap(), WizardResume::Complete);
-
-        let code = wait_after_join(
-            &http_client().unwrap(),
-            &home,
-            &enrolment,
-            &manifest,
-            JoinOptions {
-                insecure_dev: true,
-                executable: &std::env::current_exe().unwrap(),
-                no_wait: false,
-                poll_interval: APPROVAL_POLL_INTERVAL,
-            },
-            false,
-        )
-        .await
-        .unwrap();
-
-        assert_eq!(code, ExitCode::SUCCESS);
-        let requests = gateway.requests();
-        let status = requests
-            .iter()
-            .position(|request| request == "POST /v1/device/status")
-            .unwrap();
-        let proof = requests
-            .iter()
-            .position(|request| request == "POST /v1/log/mine")
-            .unwrap();
-        assert!(status < proof, "status is checked before its signed proof");
-        assert_eq!(
-            requests
-                .iter()
-                .filter(|request| request.as_str() == "POST /v1/device/status")
-                .count(),
-            1
-        );
-    }
-
-    // ----- JSON output stays clean on the real stdout and stderr -----
-
-    const CHILD: &str = "OPEN_PACT_JSON_TEST_CHILD";
-    const BEGIN: &str = "BEGIN-JSON-OUTPUT";
-    const END: &str = "END-JSON-OUTPUT";
-
-    /// True in the child process that `run_child` starts for the test `name`.
-    fn in_child(name: &str) -> bool {
-        std::env::var(CHILD).as_deref() == Ok(name)
-    }
-
-    /// Runs the test `name` again in a child of this test binary, so the test sees the real stdout
-    /// and stderr of a process. The parent test judges the child's output.
-    fn run_child(name: &str, stderr: std::process::Stdio) -> std::process::Output {
-        std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", &format!("tests::{name}"), "--nocapture"])
-            .args(["--test-threads=1"])
-            .env(CHILD, name)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::piped())
-            .stderr(stderr)
-            .output()
-            .unwrap()
-    }
-
-    /// The lines the child wrote to its stdout between its markers.
-    fn marked_lines(stdout: &str) -> Vec<&str> {
-        stdout
-            .lines()
-            .skip_while(|line| *line != BEGIN)
-            .skip(1)
-            .take_while(|line| *line != END)
-            .collect()
-    }
-
-    #[tokio::test]
-    async fn child_join_json_on_the_real_stdout() {
-        if !in_child("child_join_json_on_the_real_stdout") {
-            return;
-        }
-        let (_gateway, invitation) = witnessed_join_fixture().await;
-        let dir = tempfile::tempdir().unwrap();
-        let home = Home(dir.path().to_path_buf());
-        println!("\n{BEGIN}");
-        let code = join_json(
-            &home,
-            Some(&invitation),
-            true,
-            JoinOptions {
-                insecure_dev: false,
-                executable: &std::env::current_exe().unwrap(),
-                no_wait: true,
-                poll_interval: Duration::from_millis(1),
-            },
-            json_out::Json::new(std::io::stdout(), json_out::Answers::default()),
-        )
-        .await;
-        println!("{END}");
-        assert_eq!(code, ExitCode::SUCCESS);
-    }
-
-    #[test]
-    fn a_new_join_with_json_writes_only_json_to_the_real_stdout() {
-        let output = run_child(
-            "child_join_json_on_the_real_stdout",
-            std::process::Stdio::null(),
-        );
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        assert!(output.status.success(), "{stdout}");
-        let lines = marked_lines(&stdout);
-        assert!(lines.len() > 8, "{stdout}");
-        for line in &lines {
-            let value: Value = serde_json::from_str(line)
-                .unwrap_or_else(|error| panic!("stdout holds {line:?}: {error}"));
-            assert!(value.is_object(), "{line}");
-        }
-        assert!(
-            lines.last().unwrap().contains("\"result\":\"enrolled\""),
-            "{lines:?}"
-        );
-    }
-
-    #[tokio::test]
-    async fn child_warning_on_a_broken_stderr() {
-        if !in_child("child_warning_on_a_broken_stderr") {
-            return;
-        }
-        let (capture, json) = json_capture();
-        let code = json_out::scope(json, async {
-            eprintln!("warning: fictional split view");
-            json_out::failed("fictional failure")
-        })
-        .await;
-        println!("\n{BEGIN}\nSURVIVED\n{END}");
-        assert_eq!(code, ExitCode::FAILURE);
-        assert_eq!(capture.lines(), [json!({"error": "fictional failure"})]);
-    }
-
-    #[test]
-    fn a_warning_on_a_broken_stderr_does_not_panic() {
-        let (reader, writer) = std::io::pipe().unwrap();
-        drop(reader);
-        let output = run_child(
-            "child_warning_on_a_broken_stderr",
-            std::process::Stdio::from(writer),
-        );
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        assert!(output.status.success(), "{stdout}");
-        assert_eq!(marked_lines(&stdout), ["SURVIVED"]);
-    }
-
-    #[tokio::test]
-    async fn a_panic_in_a_command_comes_back_as_an_error() {
-        let result = catch_panic(async { panic!("fictional panic") }).await;
-        let text = format!("{:#}", result.expect_err("a panic is an error"));
-        assert!(text.contains("fictional panic"), "{text}");
-        let result = catch_panic(async { Ok(ExitCode::SUCCESS) }).await;
-        assert!(matches!(result, Ok(code) if code == ExitCode::SUCCESS));
-    }
-
-    struct Broken;
-
-    impl Write for Broken {
-        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
-            Err(std::io::Error::other("fictional full disk"))
-        }
-
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
-    #[tokio::test]
-    async fn a_document_that_cannot_be_written_fails_the_command() {
-        let company = Company::new();
-        let toml = DEMO_MANIFEST.to_string();
-        let (_gateway, invitation) = preview_gateway(&company, &toml).await;
-        let dir = tempfile::tempdir().unwrap();
-        let home = Home(dir.path().to_path_buf());
-        let json = json_out::Json::new(Broken, json_out::Answers::default());
-
-        let code = join_preview_json(
-            &home,
-            &invitation.encode(),
-            false,
-            &PreviewChoices::default(),
-            json,
-        )
-        .await;
-
-        assert_eq!(code, ExitCode::FAILURE);
-    }
-
-    #[tokio::test]
-    async fn a_failed_write_is_remembered_until_the_command_ends() {
-        let json = json_out::Json::new(Broken, json_out::Answers::default());
-        let (before, after) = json_out::scope(json, async {
-            let before = json_out::write_failure();
-            json_out::document(&json!({"fictional": true}));
-            (before, json_out::write_failure())
-        })
-        .await;
-        assert_eq!(before, None);
-        assert!(after.is_some_and(|error| error.contains("fictional full disk")));
-    }
-}
+mod tests;

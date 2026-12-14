@@ -2053,7 +2053,7 @@ mod tests {
     #[test]
     fn a_system_job_neither_installs_nor_deletes_the_vpn_pair_through_a_link() {
         let planted = planted();
-        let home = crate::Home(planted.home.clone());
+        let home = crate::home::Home(planted.home.clone());
         junction(&planted.home.join("vpn"), &planted.outside);
         let error = home
             .install_vpn_pair(b"fictional CA", b"fictional certificate")
@@ -2062,7 +2062,7 @@ mod tests {
         assert_untouched(&planted);
 
         let planted = self::planted();
-        let home = crate::Home(planted.home.clone());
+        let home = crate::home::Home(planted.home.clone());
         std::fs::hard_link(
             planted.outside.join("secret.txt"),
             planted.home.join("vpn-cert.pem"),
@@ -2178,7 +2178,7 @@ mod tests {
     #[test]
     fn the_vpn_sweep_of_a_system_job_stops_at_a_junction_instead_of_listing_through_it() {
         let planted = planted();
-        let home = crate::Home(planted.home.clone());
+        let home = crate::home::Home(planted.home.clone());
         let vpn = planted.home.join("vpn");
         junction(&vpn, &planted.outside);
         let error = home.remove_vpn_leftovers(&vpn).unwrap_err();

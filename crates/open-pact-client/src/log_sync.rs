@@ -1,12 +1,13 @@
 //! The transparency log: pins, checkpoint checks, the device entries, and log alarms.
 
+use crate::approval::WaitError;
+use crate::command::client_command;
 use crate::device_key::DeviceKey;
+use crate::gateway::{Nonce, PublishedManifest, base, get_json, get_text, is_retryable_http_error};
+use crate::home::{COMPANY_KEY, Enrolment, Home, LEGACY_LOG_HEAD, LOG_CHECKPOINT, LOG_KEY};
+use crate::log_command::commitment;
+use crate::manifest::manifest_change_notice;
 use crate::rules;
-use crate::{
-    COMPANY_KEY, Enrolment, Home, LEGACY_LOG_HEAD, LOG_CHECKPOINT, LOG_KEY, Nonce,
-    PublishedManifest, WaitError, base, client_command, commitment, get_json, get_text,
-    is_retryable_http_error, manifest_change_notice,
-};
 use anyhow::Context;
 use anyhow::Result;
 use anyhow::bail;

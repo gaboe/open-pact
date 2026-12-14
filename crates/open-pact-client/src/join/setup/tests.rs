@@ -1,10 +1,14 @@
 use super::*;
+use crate::accept::accept;
 use crate::background;
 use crate::claim;
 use crate::device_config;
 use crate::device_config::DeviceConfig;
 use crate::fake_gateway::{Company, FakeGateway, Witness, not_found};
+use crate::home::user_profile;
 use crate::host;
+use crate::join::plan::join_approval;
+use crate::join::run::join_json_answers;
 use crate::json_out;
 use crate::locallog;
 use crate::schedule;
@@ -14,10 +18,7 @@ use crate::test_support::{
     enrolled_home_with, executable, first_send_pending, grown_checkpoint, json_capture,
     save_approval, step_5_with, valid_pair, with_password_rule, witnessed_manifest,
 };
-use crate::{
-    APPROVAL_NEEDED_CODE, ApprovedSetup, SETUP_FAILED_CODE, Toggle, accept, join_approval,
-    join_json_answers, user_profile,
-};
+use crate::{APPROVAL_NEEDED_CODE, ApprovedSetup, SETUP_FAILED_CODE, Toggle};
 use anyhow::Result;
 use open_pact_core::{ManifestHash, dev_key};
 use serde_json::{Value, json};

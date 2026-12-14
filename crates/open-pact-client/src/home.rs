@@ -1,6 +1,10 @@
 //! The client home folder: its files, the enrolment record, and atomic writes.
 
-use crate::{OwnEntries, home_fs, stored_manifest_mismatch};
+use crate::log_sync::OwnEntries;
+
+use crate::home_fs;
+
+use crate::manifest::stored_manifest_mismatch;
 use anyhow::{Context, Result};
 use open_pact_core::{Checkpoint, DeviceStatus, Manifest, ManifestHash, Note, Pseudonym};
 use serde::{Deserialize, Serialize};

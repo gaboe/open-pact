@@ -1,8 +1,8 @@
 use super::*;
-use crate::Home;
-use crate::LOG_CHECKPOINT;
 use crate::checks;
 use crate::fake_gateway::{Company, Witness, checkpoint_of};
+use crate::home::Home;
+use crate::home::LOG_CHECKPOINT;
 use crate::schedule;
 use crate::test_support::{
     AGREED, EARLIER_PAIR, VpnPair, ca_pem, check_with_response_checkpoint, claim_fixture_replying,

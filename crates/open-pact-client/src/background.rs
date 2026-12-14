@@ -18,7 +18,8 @@ use std::time::Duration;
 use serde::Serialize;
 
 use crate::device_config::{DeviceConfig, RunAs};
-use crate::{Home, locallog, schedule};
+use crate::home::Home;
+use crate::{locallog, schedule};
 
 /// The job counts as working only when its last wake is younger than this: ten wakes of its minute.
 pub const WAKE_STALE_SECS: i64 = 10 * 60;
@@ -221,7 +222,7 @@ struct Answers {
 /// neither blocks nor clears. An acceptance whose log did not verify is one that a later record of
 /// the same bytes, marked `unverified`, takes back. Only the end of the log is read, as far back as `ANSWERS_BYTES`, so
 /// the cost does not grow with the log. A log that does not read says nothing.
-fn read_answers(home: &Home, enrolment: &crate::Enrolment) -> Answers {
+fn read_answers(home: &Home, enrolment: &crate::home::Enrolment) -> Answers {
     let path = home.file("claims.jsonl");
     let origin = crate::sent_data::origin_of(&enrolment.gateway);
     let own = |record: &locallog::Record| {
@@ -246,11 +247,13 @@ fn read_answers(home: &Home, enrolment: &crate::Enrolment) -> Answers {
         .flatten()
     };
     Answers {
-        last_send: newest(crate::is_acceptance)
+        last_send: newest(crate::join::setup::is_acceptance)
             .and_then(|record| open_pact_core::timestamp::parse_rfc3339(&record.time))
             .map(|time| time.unix_timestamp()),
-        denied: newest(|record| crate::is_acceptance(record) || crate::is_denial(record))
-            .is_some_and(|record| crate::is_denial(&record)),
+        denied: newest(|record| {
+            crate::join::setup::is_acceptance(record) || crate::join::setup::is_denial(record)
+        })
+        .is_some_and(|record| crate::join::setup::is_denial(&record)),
     }
 }
 
@@ -667,7 +670,7 @@ mod tests {
     ) {
         home.write(
             "enrolment.json",
-            &serde_json::to_vec(&crate::Enrolment {
+            &serde_json::to_vec(&crate::home::Enrolment {
                 gateway: "https://gateway.example.org".into(),
                 manifest,
                 device: open_pact_core::Pseudonym::of(&key.public_key()),

@@ -1,7 +1,9 @@
 //! Fixtures shared by the unit tests of this crate.
 
+use crate::JoinAction;
 #[cfg(windows)]
 use crate::VPN_DIR;
+use crate::check::check;
 use crate::check::check_preview;
 use crate::device_config::DeviceConfig;
 use crate::device_key::DeviceKey;
@@ -9,11 +11,14 @@ use crate::fake_gateway::{
     Company, DEMO_MANIFEST, FakeGateway, Reply, Witness, checkpoint_of, not_found, serve_log,
     snapshot,
 };
+use crate::home::{Enrolment, Home, LOG_CHECKPOINT};
 use crate::host::Host;
+use crate::join::plan::PlanInputs;
 use crate::join::setup::setup_device;
 use crate::json_out::JoinStep;
+use crate::log_command::commitment;
+use crate::log_sync::Pins;
 use crate::session::Session;
-use crate::{Enrolment, Home, JoinAction, LOG_CHECKPOINT, Pins, PlanInputs, check, commitment};
 use crate::{checks, claim, device_config, json_out, schedule};
 use anyhow::Result;
 use open_pact_core::{

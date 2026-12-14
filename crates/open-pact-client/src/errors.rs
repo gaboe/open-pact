@@ -1,7 +1,7 @@
 //! Typed errors that apps and the JSON output match on.
 
 use crate::device_config;
-use crate::{SetupChoices, SetupContext};
+use crate::join::plan::{SetupChoices, SetupContext};
 
 /// The job that step 5 was to stop is not registered the way the approved list says: another
 /// process registered, replaced or removed it since. Step 5 left it alone.

@@ -25,10 +25,13 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use serde::{Serialize, Serializer};
 
+use crate::command::client_command;
 use crate::device_config;
 use crate::device_key::{DeviceKey, KeyStore, MarkerIdentity};
-use crate::{Enrolment, Home, foreground_value, home_fs, home_lock, schedule, tray, vpn_names};
-use crate::{client_command, confirm, host, json_out, uninstall};
+use crate::home::{Enrolment, Home};
+use crate::ui::confirm;
+use crate::{foreground_value, home_fs, home_lock, schedule, tray, vpn_names};
+use crate::{host, json_out, uninstall};
 use serde_json::Value;
 use std::process::ExitCode;
 
@@ -464,7 +467,7 @@ pub(crate) fn plan_from(facts: Facts) -> Plan {
                         tpm_owner
                             .as_deref()
                             .unwrap_or("the account that made the key, or SYSTEM"),
-                        crate::client_command(&home)
+                        crate::command::client_command(&home)
                     ));
                 }
                 Owner::Key => markers.push(home.join(&entry.path)),
@@ -837,7 +840,7 @@ fn unchanged(home: &Home, plan: &Plan, executable: &Path) -> Result<()> {
             }
             schedule::verify_job_identity(
                 home,
-                crate::current_os()?,
+                crate::claim::current_os()?,
                 executable,
                 identity.as_deref(),
             )?
@@ -1515,7 +1518,7 @@ mod tests {
         let before = tree(&home.0);
         let error = crate::host::with_host(
             crate::Host::closed(),
-            crate::uninstall_command(&home, false, false, false, &executable()),
+            crate::uninstall::uninstall_command(&home, false, false, false, &executable()),
         )
         .await
         .unwrap_err();
@@ -1524,7 +1527,7 @@ mod tests {
             "{error:#}"
         );
         assert_eq!(tree(&home.0), before);
-        let _ = crate::uninstall_command(&home, true, false, false, &executable())
+        let _ = crate::uninstall::uninstall_command(&home, true, false, false, &executable())
             .await
             .unwrap();
         assert_eq!(tree(&home.0), before, "--dry-run changes nothing");
@@ -1539,7 +1542,7 @@ mod tests {
         let host = crate::Host::new(move || input(), true, || Box::pin(std::future::pending()));
         let code = crate::host::with_host(
             host,
-            crate::uninstall_command(&home, false, false, false, &executable()),
+            crate::uninstall::uninstall_command(&home, false, false, false, &executable()),
         )
         .await
         .unwrap();

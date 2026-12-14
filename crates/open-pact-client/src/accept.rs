@@ -1,17 +1,22 @@
 //! The accept command and its preview.
 
+use crate::ManifestChange;
 use crate::claim;
+use crate::claim::current_os;
+use crate::command::client_command;
 use crate::device_config;
 use crate::device_key::DeviceKey;
-use crate::home_fs;
-use crate::json_out;
-use crate::schedule;
-use crate::{
-    Home, ManifestChange, Nonce, Pins, PublishedManifest, ReadingCopy, alarm, base, check_scheme,
-    client_command, confirm, current_os, get_json, get_text, http_client, manifest_change_list,
-    manifest_changes, print_summary, report_log, sync_checkpoint, sync_checkpoint_with,
-    turn_job_on,
+use crate::gateway::{
+    Nonce, PublishedManifest, base, check_scheme, get_json, get_text, http_client,
 };
+use crate::home::{Home, ReadingCopy};
+use crate::home_fs;
+use crate::join::setup::turn_job_on;
+use crate::json_out;
+use crate::log_sync::{Pins, alarm, report_log, sync_checkpoint, sync_checkpoint_with};
+use crate::manifest::{manifest_change_list, manifest_changes, print_summary};
+use crate::schedule;
+use crate::ui::confirm;
 use anyhow::Result;
 use anyhow::bail;
 use open_pact_core::{AcceptRequest, Manifest, ManifestHash, dev_key, schedule_widened};

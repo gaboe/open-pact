@@ -1,12 +1,14 @@
 //! The join plan: the actions a join does and their approval.
 
+use crate::SetupFailed;
+use crate::command::client_command;
 use crate::device_config;
 use crate::device_config::RunAs;
 use crate::device_key::{DeviceKey, KeyStore};
+use crate::home::Home;
 use crate::it_text::{ItText, failure_of};
 use crate::json_out;
 use crate::schedule;
-use crate::{Home, SetupFailed, client_command};
 use anyhow::Result;
 use open_pact_core::{Manifest, ManifestHash, Os};
 use serde::Serialize;

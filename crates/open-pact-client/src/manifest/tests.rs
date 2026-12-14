@@ -1,6 +1,6 @@
 use super::*;
-use crate::OwnEntries;
 use crate::fake_gateway::{Company, DEMO_MANIFEST, Witness};
+use crate::log_sync::OwnEntries;
 use crate::test_support::{
     PASSWORD_RULE, always_schedule, demo_manifest, enrolled_home, home_files, with_password_rule,
     without_schedule, witnessed_manifest,

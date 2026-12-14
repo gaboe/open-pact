@@ -1,10 +1,11 @@
 //! Manifest output and comparison: the review summary, the builtins list, and the list of changes.
 
+use crate::accept::schedule_policy;
+use crate::claim::current_os;
+use crate::command::client_command;
+use crate::gateway::{PublishedManifest, base, get_json};
+use crate::home::{COMPANY_KEY, Home};
 use crate::ui;
-use crate::{
-    COMPANY_KEY, Home, PublishedManifest, base, client_command, current_os, get_json,
-    schedule_policy,
-};
 use anyhow::Context;
 use anyhow::Result;
 use open_pact_core::{Manifest, ManifestHash, Os};

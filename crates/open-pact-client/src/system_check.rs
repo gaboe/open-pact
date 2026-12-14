@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 
-use crate::Home;
+use crate::home::Home;
 
 /// How the request ended.
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -133,7 +133,7 @@ async fn check(
 }
 
 async fn fetch_latest_redirect(url: &str, limit: Duration, current: &str) -> Option<String> {
-    let http = crate::http_client_with(limit, limit).ok()?;
+    let http = crate::gateway::http_client_with(limit, limit).ok()?;
     let response = http
         .get(url)
         .header(

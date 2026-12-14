@@ -1,16 +1,19 @@
 use super::*;
+use crate::accept::accept;
 use crate::device_config::DeviceConfig;
 use crate::fake_gateway::{
     Company, FakeGateway, Reply, Witness, checkpoint_of, not_found, serve_log,
 };
+use crate::gateway::http_client;
 use crate::home_lock;
+use crate::join::setup::PRETEND_JOB_ON;
 use crate::join::setup::setup_device;
 use crate::json_out;
 use crate::test_support::{
     approval_fixture, enrolled_home_with, listing, my_entries_response, put_gateway_in_enrolment,
     save_approval, with_password_rule, witnessed_manifest,
 };
-use crate::{ApprovalNeeded, PRETEND_JOB_ON, PlanChanged, accept, http_client};
+use crate::{ApprovalNeeded, PlanChanged};
 use open_pact_core::{Entry, Pseudonym, PublicKey, dev_key};
 use serde_json::json;
 

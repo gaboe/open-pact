@@ -12,12 +12,12 @@ use open_pact_core::{
 use rcgen::KeyPair;
 use serde_json::{Value, json};
 
-use crate::client_command;
+use crate::DeviceKey;
+use crate::command::client_command;
 use crate::device_config::{self, DeviceConfig};
-use crate::{
-    CheckpointVerifyError, DeviceKey, Enrolment, Home, LogSync, Nonce, OwnEntries, Pins, Response,
-    base,
-};
+use crate::gateway::{Nonce, Response, base};
+use crate::home::{Enrolment, Home};
+use crate::log_sync::{CheckpointVerifyError, LogSync, OwnEntries, Pins};
 use open_pact_core::Metadata;
 
 const LOCK: &str = "claim.lock";
@@ -155,7 +155,7 @@ pub(crate) async fn prepare(
         }
     };
     let enrolment = home.enrolment()?;
-    crate::check_scheme(&enrolment.gateway, insecure_dev)?;
+    crate::gateway::check_scheme(&enrolment.gateway, insecure_dev)?;
     if home.has_legacy_log_head() {
         return Err(LegacyLogHead.into());
     }
@@ -163,7 +163,7 @@ pub(crate) async fn prepare(
         .context("manifest.toml is not UTF-8")?;
     let manifest = Manifest::parse(manifest_toml.as_bytes())?;
     if manifest.hash() != &enrolment.manifest {
-        return Err(crate::stored_manifest_mismatch(
+        return Err(crate::manifest::stored_manifest_mismatch(
             home,
             manifest.hash(),
             &enrolment.manifest,
@@ -175,7 +175,7 @@ pub(crate) async fn prepare(
     if enrolment.device != Pseudonym::of(&device.public_key()) {
         bail!("device key does not match enrolment");
     }
-    let os = crate::current_os()?;
+    let os = crate::claim::current_os()?;
     let remembered = remembered_for_job(
         home,
         surface,
@@ -193,8 +193,9 @@ pub(crate) async fn prepare(
                     web_protection: remembered.as_deref(),
                 },
             };
-            let results = crate::collect_results(&manifest, os, config.as_ref(), run);
-            let virtualized = crate::disclosable_virtualized(&manifest, crate::virtualized);
+            let results = crate::claim::collect_results(&manifest, os, config.as_ref(), run);
+            let virtualized =
+                crate::claim::disclosable_virtualized(&manifest, crate::claim::virtualized);
             (results, virtualized)
         })
         .await
@@ -389,11 +390,11 @@ impl Prepared {
     /// returned with the request, never used to hide it. Own-entry admission needs a signed
     /// request, so the dry run reports that result as unknown.
     pub(crate) async fn dry_run(self, home: &Home) -> Result<Preview> {
-        let http = crate::http_client()?;
+        let http = crate::gateway::http_client()?;
         let enrolment = self.enrolment.clone();
-        let enforced = crate::enforced_manifest(&http, &enrolment.gateway).await?;
+        let enforced = crate::manifest::enforced_manifest(&http, &enrolment.gateway).await?;
         let changed = (enforced != enrolment.manifest).then(|| enforced.clone());
-        let verified = match crate::sync_checkpoint_with(
+        let verified = match crate::log_sync::sync_checkpoint_with(
             &http,
             home,
             &enrolment.gateway,
@@ -404,13 +405,16 @@ impl Prepared {
         {
             Ok(checkpoint) => checkpoint,
             Err(text) => {
-                crate::report_log(LogSync::Alarm(text.clone()), home);
+                crate::log_sync::report_log(LogSync::Alarm(text.clone()), home);
                 return Ok(Preview::NotSent(Outcome::Alarm(text)));
             }
         };
         if let Some(changed) = &changed {
-            let command = crate::client_command(&home.0);
-            println!("{}", crate::manifest_change_notice(changed, &command));
+            let command = crate::command::client_command(&home.0);
+            println!(
+                "{}",
+                crate::manifest::manifest_change_notice(changed, &command)
+            );
         }
         let last_status = match enrolment.last_status {
             Some(DeviceStatus::Pending) => Some("pending"),
@@ -420,7 +424,7 @@ impl Prepared {
         println!(
             "check also asks the gateway whether this device may send; the dry run skips that signed request."
         );
-        let log_checkpoint = crate::disclosable_checkpoint(&self.manifest, Some(verified));
+        let log_checkpoint = crate::claim::disclosable_checkpoint(&self.manifest, Some(verified));
         let claim = self.claim(
             String::new(),
             time::OffsetDateTime::UNIX_EPOCH,
@@ -475,11 +479,11 @@ impl Prepared {
                 ),
             );
         }
-        let command = crate::client_command(&home.0);
-        let http = crate::http_client()?;
-        let enforced = crate::enforced_manifest(&http, &enrolment.gateway).await?;
+        let command = crate::command::client_command(&home.0);
+        let http = crate::gateway::http_client()?;
+        let enforced = crate::manifest::enforced_manifest(&http, &enrolment.gateway).await?;
         let changed = (enforced != enrolment.manifest).then(|| enforced.clone());
-        let notice = || crate::manifest_change_notice(&enforced, &command);
+        let notice = || crate::manifest::manifest_change_notice(&enforced, &command);
         let (mut verified, own) = match admit(
             &http,
             home,
@@ -495,7 +499,7 @@ impl Prepared {
             Err(outcome) => return Ok(outcome),
         };
         let gateway = base(&enrolment.gateway);
-        let log_checkpoint = crate::disclosable_checkpoint(manifest, home.checkpoint()?);
+        let log_checkpoint = crate::claim::disclosable_checkpoint(manifest, home.checkpoint()?);
         if !probe().await {
             println!("The VPN probe failed before the claim was sent. Nothing was sent.");
             return Ok(Outcome::NotSent(NotSent::OffVpn));
@@ -507,7 +511,7 @@ impl Prepared {
             .error_for_status()?
             .json()
             .await?;
-        let (csr_pem, csr_der) = crate::vpn_csr(home)?;
+        let (csr_pem, csr_der) = crate::vpn::vpn_csr(home)?;
         // The claim keeps whole seconds. The report keeps the fraction, so that a reader of the
         // device can order a check against another reading made in the same second.
         let claimed_at = time::OffsetDateTime::now_utc();
@@ -577,7 +581,7 @@ impl Prepared {
                     Some(text) => match Pins::load(home) {
                         Ok(pins) => {
                             let policy = manifest.body().log.as_ref();
-                            crate::verify_checkpoint(
+                            crate::log_sync::verify_checkpoint(
                                 &http,
                                 home,
                                 gateway,
@@ -617,8 +621,8 @@ impl Prepared {
                             "the checkpoint in the accepted claim response: {}; no certificate was installed",
                             e.alarm_text()
                         );
-                        crate::report_log(crate::alarm(text.clone()), home);
-                        crate::print_claim_log_status(
+                        crate::log_sync::report_log(crate::log_sync::alarm(text.clone()), home);
+                        crate::claim::print_claim_log_status(
                             home,
                             Some((
                                 sent_at,
@@ -639,14 +643,14 @@ impl Prepared {
                 for w in &warnings {
                     println!("  warning: {w}");
                 }
-                crate::print_hints(manifest, &claim.results, os);
+                crate::claim::print_hints(manifest, &claim.results, os);
                 let vpn_key = KeyPair::from_pem(std::str::from_utf8(&crate::home_fs::read(
                     &home.file("vpn-key.pem"),
                 )?)?)?;
                 let certificate_pem = certificate_pem.context(
                     "the accepted response carries no VPN certificate for the request this check sent; the installed ones are kept",
                 )?;
-                let described = crate::check_vpn_pair(&ca_pem, &certificate_pem, &vpn_key)
+                let described = crate::vpn::check_vpn_pair(&ca_pem, &certificate_pem, &vpn_key)
                     .context("the accepted response carries an unusable VPN certificate or CA; the installed ones are kept")?;
                 home.install_vpn_pair(ca_pem.as_bytes(), certificate_pem.as_bytes())?;
                 println!(
@@ -673,11 +677,11 @@ impl Prepared {
                 for w in &warnings {
                     println!("  warning: {w}");
                 }
-                crate::print_hints(manifest, &claim.results, os);
+                crate::claim::print_hints(manifest, &claim.results, os);
                 (ClaimResult::Denied, reasons, warnings)
             }
         };
-        crate::report_log(LogSync::Verified(verified, own), home);
+        crate::log_sync::report_log(LogSync::Verified(verified, own), home);
         let accepted = matches!(result, ClaimResult::Accepted);
         if crate::json_out::active() {
             crate::json_out::set_claim(crate::json_out::ClaimReport::new(
@@ -689,7 +693,11 @@ impl Prepared {
                 &self.compliance,
             ));
         }
-        crate::print_claim_log_status(home, Some((sent_at, result, claim.results.len())), None);
+        crate::claim::print_claim_log_status(
+            home,
+            Some((sent_at, result, claim.results.len())),
+            None,
+        );
         if changed.is_some() {
             println!("\n{}", notice());
         }
@@ -716,9 +724,13 @@ async fn admit(
     changed: Option<&ManifestHash>,
     store: bool,
 ) -> Result<std::result::Result<(Checkpoint, OwnEntries), Outcome>> {
-    let command = crate::client_command(&home.0);
-    let notice = || crate::manifest_change_notice(enforced, &command);
-    let sync = match crate::sync_log_with(http, home, manifest, enforced, enrolment, store).await {
+    let command = crate::command::client_command(&home.0);
+    let notice = || crate::manifest::manifest_change_notice(enforced, &command);
+    let sync = match crate::log_sync::sync_log_with(
+        http, home, manifest, enforced, enrolment, store,
+    )
+    .await
+    {
         Err(error)
             if error.downcast_ref::<reqwest::Error>().is_some_and(|error| {
                 error.status() == Some(reqwest::StatusCode::FORBIDDEN)
@@ -728,13 +740,13 @@ async fn admit(
             }) =>
         {
             let state = match (
-                crate::status_after_log_denial(http, home, enrolment).await,
+                crate::log_sync::status_after_log_denial(http, home, enrolment).await,
                 changed,
             ) {
                 (Ok(state), _) => state,
                 (Err(_), Some(_)) => {
                     println!("{}", notice());
-                    crate::print_claim_log_status(home, None, Some("the manifest changed"));
+                    crate::claim::print_claim_log_status(home, None, Some("the manifest changed"));
                     return Ok(Err(Outcome::NotSent(NotSent::AcceptPending(
                         enforced.clone(),
                     ))));
@@ -752,7 +764,7 @@ async fn admit(
                         "Wizard step [4/6] is unfinished. Continue with: {} join",
                         command
                     );
-                    crate::print_claim_log_status(
+                    crate::claim::print_claim_log_status(
                         home,
                         None,
                         Some("the device is waiting for IT approval"),
@@ -764,11 +776,15 @@ async fn admit(
                 }
                 DeviceStatus::Revoked => {
                     println!("IT revoked this device.");
-                    crate::print_claim_log_status(home, None, Some("IT revoked this device"));
+                    crate::claim::print_claim_log_status(
+                        home,
+                        None,
+                        Some("IT revoked this device"),
+                    );
                     Ok(Err(Outcome::NotSent(NotSent::Revoked)))
                 }
                 DeviceStatus::Approved => {
-                    crate::print_claim_log_status(
+                    crate::claim::print_claim_log_status(
                         home,
                         None,
                         Some("the gateway denied log access after approval"),
@@ -789,13 +805,17 @@ async fn admit(
     Ok(match sync {
         LogSync::Verified(cp, own) => Ok((cp, own)),
         LogSync::AcceptPending(pending) => {
-            crate::report_log(LogSync::AcceptPending(pending.clone()), home);
-            crate::print_claim_log_status(home, None, Some("the manifest changed"));
+            crate::log_sync::report_log(LogSync::AcceptPending(pending.clone()), home);
+            crate::claim::print_claim_log_status(home, None, Some("the manifest changed"));
             Err(Outcome::NotSent(NotSent::AcceptPending(pending)))
         }
         LogSync::Alarm(text) => {
-            crate::report_log(LogSync::Alarm(text.clone()), home);
-            crate::print_claim_log_status(home, None, Some("log verification did not complete"));
+            crate::log_sync::report_log(LogSync::Alarm(text.clone()), home);
+            crate::claim::print_claim_log_status(
+                home,
+                None,
+                Some("log verification did not complete"),
+            );
             Err(Outcome::Alarm(text))
         }
     })
