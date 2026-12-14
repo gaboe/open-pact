@@ -124,6 +124,7 @@ pub const WORDS: Words = Words {
             ("Schedule off", "Turn off automatic checks"),
             ("Update the command line tool", "Update the helper program"),
             ("Remove preview", "List what to remove"),
+            ("Menu bar item", "Menu bar icon"),
             (
                 "Replace the installed command line tool",
                 "Replace the helper program",
@@ -408,6 +409,8 @@ pub const WORDS: Words = Words {
         none_saved_yet: "None yet",
         approval: "IT approval",
         scheduled_job: "Background task",
+        menu_bar: "Show in menu bar",
+        menu_bar_failed: |error: &str| format!("The menu bar item could not be changed: {error}"),
         install_job_administrator: "Install (needs administrator)",
         what_is_checked: "Company rules",
         signed_by_you: "You agreed to version",
@@ -1585,6 +1588,10 @@ const LIBRARY: &[(&str, &str)] = &[
     (
         "Turn off automatic sending: remove the {}.",
         "Turn off automatic checks: remove the {}.",
+    ),
+    (
+        "Remove the menu bar item ({}).",
+        "Remove the icon in the menu bar ({}).",
     ),
     (
         "Delete the device key ({}). This device can no longer sign claims.",

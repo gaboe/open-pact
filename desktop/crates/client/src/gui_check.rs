@@ -108,6 +108,8 @@ fn gui_check() {
             stem.clone()
         } else if stem.starts_with("rules_") {
             "rules".to_owned()
+        } else if stem.starts_with("menu-bar") {
+            "menu-bar".to_owned()
         } else {
             String::new()
         }
@@ -123,9 +125,16 @@ fn gui_check() {
     let saved =
         std::env::temp_dir().join(format!("open-pact-gui-check-{}.json", std::process::id()));
     let _ = std::fs::remove_file(&saved);
+    let menu_bar_file = std::env::temp_dir().join(format!(
+        "open-pact-gui-check-menu-bar-{}.json",
+        std::process::id()
+    ));
+    remove_saved(&menu_bar_file);
+    STUB_AGENT_CALLS.lock().expect("the stub log").clear();
     let lock_sample = sample == "lock";
     let fix_sample = sample == "fix";
     let rules_sample = sample == "rules";
+    let menu_bar_sample = sample == "menu-bar";
     let theme = match choice("OPEN_PACT_GUI_CHECK_THEME", &["light", "dark"]).as_deref() {
         Some("dark") => ThemeChoice::Dark,
         _ => ThemeChoice::Light,
@@ -187,6 +196,15 @@ fn gui_check() {
                 if fix_sample {
                     app.manifest = Some(runner::samples::manifest());
                     app.policy_length = Some(4);
+                }
+                if menu_bar_sample {
+                    // An app with a menu bar item: the choice goes to a temp file and the agent is a
+                    // stub, so the check never reaches the settings or the launchd of its runner.
+                    app.tray =
+                        Some("/Fictional/open-pact.app/Contents/Helpers/open-pact-tray".into());
+                    app.menu_bar = runner::lang::MenuBar::Shown;
+                    app.menu_bar_settings = Some(menu_bar_file.clone());
+                    app.menu_bar_agent = stub_menu_bar_agent;
                 }
                 match sample.as_str() {
                     s if s.starts_with("update_available") => {
@@ -318,6 +336,29 @@ fn gui_check() {
     } else {
         remove_saved(&saved);
     }
+    if menu_bar_sample {
+        let stored = std::fs::read_to_string(&menu_bar_file).unwrap_or_default();
+        let last = runner::lang::start_menu_bar(Some(&menu_bar_file));
+        remove_saved(&menu_bar_file);
+        // The script turns the item off, then on again: each change saved first and ran the agent.
+        assert_eq!(
+            STUB_AGENT_CALLS.lock().expect("the stub log").as_slice(),
+            [runner::lang::MenuBar::Hidden, runner::lang::MenuBar::Shown],
+            "the agent did not run once for each change"
+        );
+        assert_eq!(
+            last,
+            runner::lang::MenuBar::Shown,
+            "the last choice is not saved as shown: {stored:?}"
+        );
+        let off = tree_named(&out, "off");
+        assert!(
+            off.contains("menu-bar"),
+            "the switch is not on the status card"
+        );
+    } else {
+        remove_saved(&menu_bar_file);
+    }
     if rules_sample {
         let listed = tree_named(&out, "listed");
         // The sample's one control that does not apply to this Mac is not listed, and the rules
@@ -360,6 +401,19 @@ fn gui_check() {
             "a dialog opened, where the release page should have opened"
         );
     }
+}
+
+/// The choices that the stub agent of the menu bar check was asked for, in order.
+static STUB_AGENT_CALLS: std::sync::Mutex<Vec<runner::lang::MenuBar>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Stands for the launchd of the menu bar item: it only records the choice.
+fn stub_menu_bar_agent(_: &Path, _: &Path, choice: runner::lang::MenuBar) -> Result<(), String> {
+    STUB_AGENT_CALLS
+        .lock()
+        .map_err(|e| e.to_string())?
+        .push(choice);
+    Ok(())
 }
 
 /// The temp file of the saved version, and the lock file that the save leaves beside it.

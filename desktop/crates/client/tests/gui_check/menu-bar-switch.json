@@ -1,0 +1,41 @@
+{
+  "size": [
+    520,
+    1100
+  ],
+  "steps": [
+    {
+      "wait_for": "id:menu-bar"
+    },
+    {
+      "tree": "on"
+    },
+    {
+      "png": "on"
+    },
+    {
+      "press": "id:menu-bar"
+    },
+    {
+      "wait_for": "id:menu-bar"
+    },
+    {
+      "tree": "off"
+    },
+    {
+      "png": "off"
+    },
+    {
+      "press": "id:menu-bar"
+    },
+    {
+      "wait_for": "id:menu-bar"
+    },
+    {
+      "tree": "on-again"
+    },
+    {
+      "png": "on-again"
+    }
+  ]
+}

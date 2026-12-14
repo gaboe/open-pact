@@ -669,6 +669,16 @@ The block deletes the task. It then checks that the machine client exists and ru
 
 Run the first command again. It must print nothing. Then uninstall the package. A SYSTEM task that runs another program can come from an older open-pact client. The client does not change it. To remove it without the package, follow [Remove a task without the package](windows-machine-install.md#remove-a-task-without-the-package). That block uses Windows tools only. It deletes the task name that you give it and does not check the program.
 
+## Show the status in the macOS menu bar
+
+The macOS app shows the background state as a small icon in the menu bar: green when the checks work, grey when they are off or not set up, amber when the background task has not answered for too long, red when the company blocked the device. Its menu shows the state and the last check, and it has Check now, Open open-pact and Hide. The icon makes no network call of its own. Only Check now sends, through the same `check` that you run in the app.
+
+- The app turns the icon on at its start and after a join, for a device that has joined. An app that carries no icon program, and every other system, shows nothing.
+- To hide the icon, choose Hide in its menu, or turn off "Show in menu bar" on the status screen of the app. Both save the choice in `settings.json` of the app and remove the LaunchAgent `org.open-pact.tray.<hash>`. To show it again, turn the switch on.
+- A message under the switch says why the icon could not be turned on or off. An app that runs from a temporary copy (a disk image that was not moved to Applications) refuses: move it to the Applications folder and open it there.
+- `open-pact-client uninstall` lists the icon first and removes it before the job.
+- When you drag the app to the Trash, the icon program is gone, so launchd stops restarting it. The LaunchAgent file and its entry in System Settings > General > Login Items stay, as the job's file does. Turn the switch off before you remove the app, or run `uninstall`.
+
 ## Read the output as JSON
 
 A desktop app can drive the client through these flags. Each prints JSON on stdout and nothing else; warnings stay on stderr. A failure prints `{"error": "<text>"}` on stdout and exits non-zero. This includes a command line that does not parse, which exits 2, and a panic. A command that cannot write its JSON, because stdout is closed or full, exits non-zero instead of reporting success. `status --json` follows the same rule. Without the flag the output is the text you read in the other sections.

@@ -484,6 +484,10 @@ pub struct StatusWords {
     pub none_saved_yet: &'static str,
     pub approval: &'static str,
     pub scheduled_job: &'static str,
+    /// The switch of the menu bar item on the status card.
+    pub menu_bar: &'static str,
+    /// The line under the switch when the item could not be turned on or off.
+    pub menu_bar_failed: fn(&str) -> String,
     pub install_job_administrator: &'static str,
     pub what_is_checked: &'static str,
     pub signed_by_you: &'static str,
@@ -1232,6 +1236,7 @@ pub(crate) mod wording_checks {
             EN.status.none_saved_yet,
             EN.status.approval,
             EN.status.scheduled_job,
+            EN.status.menu_bar,
             EN.status.install_job_administrator,
             EN.status.what_is_checked,
             EN.status.signed_by_you,
@@ -1485,6 +1490,7 @@ pub(crate) mod wording_checks {
             (EN.status.none_saved_yet, CS.status.none_saved_yet),
             (EN.status.approval, CS.status.approval),
             (EN.status.scheduled_job, CS.status.scheduled_job),
+            (EN.status.menu_bar, CS.status.menu_bar),
             (
                 EN.status.install_job_administrator,
                 CS.status.install_job_administrator,
@@ -2899,26 +2905,30 @@ mod tests {
             .collect();
         assert_eq!(
             steps[0],
-            "Vypnout automatické kontroly: odebrat LaunchAgent /Users/example/Library/LaunchAgents/org.open-pact.report.0123456789abcdef.plist."
+            "Odebrat ikonu v řádku nabídek (/Users/example/Library/LaunchAgents/org.open-pact.tray.0123456789abcdef.plist)."
         );
         assert_eq!(
             steps[1],
+            "Vypnout automatické kontroly: odebrat LaunchAgent /Users/example/Library/LaunchAgents/org.open-pact.report.0123456789abcdef.plist."
+        );
+        assert_eq!(
+            steps[2],
             "Smazat klíč počítače (Secure Enclave, /Users/example/.config/open-pact/device-se.key). Počítač pak nemůže odesílat výsledky."
         );
         assert!(
-            steps[2].starts_with(
+            steps[3].starts_with(
                 "Smazat soubory open-pact v /Users/example/.config/open-pact: claim.lock, "
             ),
             "{}",
-            steps[2]
+            steps[3]
         );
         assert!(
-            steps[2].ends_with(". Potom smazat prázdné složky vpn/1700000000-4242, vpn."),
+            steps[3].ends_with(". Potom smazat prázdné složky vpn/1700000000-4242, vpn."),
             "{}",
-            steps[2]
+            steps[3]
         );
         assert_eq!(
-            steps[3],
+            steps[4],
             "Smazat prázdnou složku /Users/example/.config/open-pact."
         );
         let notes: Vec<String> = plan
@@ -2938,6 +2948,7 @@ mod tests {
         for text in steps.iter().chain(&notes) {
             for english in [
                 "Delete",
+                "Remove the",
                 "Turn off",
                 "stays",
                 "Keep ",

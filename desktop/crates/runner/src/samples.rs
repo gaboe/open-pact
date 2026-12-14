@@ -942,8 +942,15 @@ pub fn uninstall_plan() -> (UninstallPlan, Vec<crate::client::RemovalNote>) {
     use crate::client::{AppInstall, InstallKind, removal_notes};
     let home = "/Users/example/.config/open-pact";
     let job = "org.open-pact.report.0123456789abcdef";
+    let tray = "org.open-pact.tray.0123456789abcdef";
     let plan = UninstallPlan {
         steps: vec![
+            UninstallStep::StopTray {
+                location: format!(
+                    "menu bar item (/Users/example/Library/LaunchAgents/{tray}.plist)"
+                ),
+                identity: String::new(),
+            },
             UninstallStep::StopJob {
                 job: job.into(),
                 location: format!("LaunchAgent /Users/example/Library/LaunchAgents/{job}.plist"),
@@ -1507,7 +1514,7 @@ mod tests {
         assert!(preview().schedule.is_some());
         assert_eq!(preview().plan.len(), 5);
         let (plan, notes) = uninstall_plan();
-        assert_eq!(plan.steps.len(), 4);
+        assert_eq!(plan.steps.len(), 5);
         assert_eq!(notes.len(), 3);
     }
 }

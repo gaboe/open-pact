@@ -668,12 +668,37 @@ impl AppView {
                 )
                 .into_any_element()
         }));
+        // The menu bar item: only an app that ships one has the switch. It shows the saved choice.
+        if self.tray.is_some() {
+            let shown = self.menu_bar == runner::lang::MenuBar::Shown;
+            rows.push((
+                w.status.menu_bar.into_any_element(),
+                Switch::new("menu-bar")
+                    .checked(shown)
+                    .disabled(self.menu_bar_busy)
+                    .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                        let choice = if *checked {
+                            runner::lang::MenuBar::Shown
+                        } else {
+                            runner::lang::MenuBar::Hidden
+                        };
+                        this.set_menu_bar(choice, cx);
+                    }))
+                    .probe("menu-bar")
+                    .role("switch")
+                    .into_any_element(),
+            ));
+        }
         for (label, text) in schedule_fix_rows(w, &status.schedule, &status.issues) {
             rows.push((
                 label.into_any_element(),
                 library_text(w, text).into_any_element(),
             ));
         }
+        let menu_bar_error = self
+            .menu_bar_error
+            .as_ref()
+            .map(|error| (w.status.menu_bar_failed)(error));
         let count = rows.len();
         // The device key is a file: the card says where, in plain info style, not as an error.
         let key_line = self.key_file.as_ref().map(|path| {
@@ -684,11 +709,23 @@ impl AppView {
                 card_row(
                     key,
                     value,
-                    index + 1 == count && key_line.is_none(),
+                    index + 1 == count && key_line.is_none() && menu_bar_error.is_none(),
                     self.narrow,
                 )
             }),
         ));
+        if let Some(text) = menu_bar_error {
+            result = result.child(
+                div()
+                    .id("menu-bar-error")
+                    .debug_selector(|| "menu-bar-error".to_owned())
+                    .px(px(18.))
+                    .py(px(10.))
+                    .text_size(px(12.))
+                    .text_color(rgb(pal().bad))
+                    .child(text),
+            );
+        }
         if let Some(text) = key_line {
             result = result.child(
                 div()
