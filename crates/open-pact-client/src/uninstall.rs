@@ -28,6 +28,11 @@ use serde::{Serialize, Serializer};
 use crate::device_config;
 use crate::device_key::{DeviceKey, KeyStore, MarkerIdentity};
 use crate::{Enrolment, Home, foreground_value, home_fs, home_lock, schedule, tray, vpn_names};
+use crate::{client_command, confirm};
+use serde_json::Value;
+#[cfg(test)]
+use serde_json::json;
+use std::process::ExitCode;
 
 /// The files of the client home that open-pact wrote, besides the device key. Nothing else in the
 /// home is removed: the owner may keep their own files there.
@@ -1152,6 +1157,185 @@ fn removed_or_gone(path: &Path, result: std::io::Result<()>) -> Result<bool> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(error) => Err(anyhow::Error::new(error).context(format!("remove {}", path.display()))),
     }
+}
+
+/// The JSON result of an uninstall, the same object for an empty list and for a list that ran.
+/// `removed` holds what was really removed. `kept` is what is in the home now, as a new read of
+/// the disk says it. `verified` is false when that read failed: `kept` is then the list from
+/// before the run, and the result is not confirmed.
+fn uninstall_report(
+    removed: &[uninstall::Step],
+    plan: &uninstall::Plan,
+    kept: &[PathBuf],
+    verified: bool,
+    after: Option<&uninstall::Plan>,
+) -> Value {
+    // What is still to do comes from the read after the run. The gateway note comes from the list
+    // before it: the run deletes the enrolment, and that list names the device IT removes.
+    let after = after.unwrap_or(plan);
+    serde_json::json!({
+        "removed": removed,
+        "remaining": after.steps,
+        "verified": verified,
+        "kept": kept.iter().map(|path| uninstall::shown(path)).collect::<Vec<_>>(),
+        "gateway": plan.gateway,
+        "system_job": after.system_job.clone().or_else(|| plan.system_job.clone()),
+        // The lock file stays next to the home: the final list names it, the first one backs it up.
+        "lock_file": after
+            .lock_file
+            .as_ref()
+            .or(plan.lock_file.as_ref())
+            .map(|path| uninstall::shown(path)),
+        "key_note": after.key_note,
+        "package": plan.package,
+    })
+}
+
+/// `uninstall`: the list of what removes this device from open-pact, and the removal after one
+/// approval of the whole list. It removes only what this user's client owns, and never elevates.
+pub(crate) async fn uninstall_command(
+    home: &Home,
+    dry_run: bool,
+    yes: bool,
+    json: bool,
+    executable: &Path,
+) -> Result<ExitCode> {
+    if json && !dry_run && !yes {
+        bail!("uninstall --json asks nothing, so it needs --dry-run or --yes");
+    }
+    let plan = uninstall::plan(home, executable)?;
+    if json && dry_run {
+        println!("{}", serde_json::to_string_pretty(&plan)?);
+        return Ok(ExitCode::SUCCESS);
+    }
+    if plan.steps.is_empty() {
+        if json {
+            let mut report = uninstall_report(&[], &plan, &plan.kept, true, None);
+            report["failed"] = serde_json::json!([]);
+            println!("{report}");
+        } else {
+            println!("Nothing of open-pact is left in {}.", home.0.display());
+            for note in plan.notes() {
+                println!("  - {note}");
+            }
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
+    if !json {
+        println!("Uninstall does all of this:");
+        print!("{}", plan.text());
+    }
+    if dry_run {
+        return Ok(ExitCode::SUCCESS);
+    }
+    if !yes {
+        if !host::interactive() {
+            bail!(
+                "uninstall asks before it removes anything. Read the list with --dry-run, then run it with --yes."
+            );
+        }
+        if !confirm("Remove all of this?").await? {
+            println!("Nothing was removed.");
+            return Ok(ExitCode::FAILURE);
+        }
+    }
+    let run = if json {
+        // The job removal prints text. Under --json that text is kept, so stdout holds one document.
+        json_out::scope(
+            json_out::Json::observed(json_out::Answers::default(), |_| {}),
+            uninstall::run(home, &plan, executable),
+        )
+        .await?
+    } else {
+        uninstall::run(home, &plan, executable).await?
+    };
+    let removed = run.done;
+    let failed = run.failed;
+    // What is in the home now comes from a new read, not from the list before the run. A folder
+    // that the run left because it was swapped stays where it is, and the report says so.
+    let after = uninstall::plan(home, executable);
+    let (kept, verified) = match &after {
+        Ok(after) => {
+            let mut kept = after.kept.clone();
+            for path in &run.kept {
+                if !kept.contains(path) {
+                    kept.push(path.clone());
+                }
+            }
+            (kept, true)
+        }
+        Err(_) => (plan.kept.clone(), false),
+    };
+    if json {
+        let mut report = uninstall_report(&removed, &plan, &kept, verified, after.as_ref().ok());
+        report["failed"] = failed_report(&failed, &client_command(&home.0));
+        println!("{report}");
+    } else {
+        for step in &removed {
+            println!("Done. {step}");
+        }
+        if removed.is_empty() {
+            println!("Nothing was removed: what the list names was gone already.");
+        }
+        match &after {
+            Ok(after) => {
+                for path in &run.kept {
+                    println!(
+                        "  - Kept {}: it is not the folder of the list you approved anymore.",
+                        uninstall::shown(path)
+                    );
+                }
+                // The gateway note is the one of the list before the run, as in the JSON result: the
+                // run deleted the enrolment, and a device that another process enrolled meanwhile
+                // is not the one that was uninstalled.
+                for note in after.notes_for(plan.gateway_note()) {
+                    println!("  - {note}");
+                }
+            }
+            Err(error) => {
+                println!(
+                    "  - The home could not be read again, so the result is not confirmed: {error:#}"
+                );
+                for note in plan.notes() {
+                    println!("  - {note}");
+                }
+            }
+        }
+        if !failed.is_empty() {
+            println!("Not everything was removed. What is left:");
+            let client = client_command(&home.0);
+            for failure in &failed {
+                println!("  - {}", failure.left);
+                println!("    Why: {}", failure.error);
+                if let Some(next) = failure.next_step(&client) {
+                    println!("    Next: {next}");
+                }
+            }
+        }
+    }
+    // Something is left: the exit code says so, also under --json.
+    Ok(if failed.is_empty() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    })
+}
+
+/// The `failed` array of the JSON result of an uninstall: each step that stopped on an error,
+/// what is left of it, why, and the next step of the owner. Empty when every step finished.
+fn failed_report(failed: &[uninstall::Failure], client: &str) -> Value {
+    Value::Array(
+        failed
+            .iter()
+            .map(|failure| {
+                serde_json::json!({
+                    "left": failure.left,
+                    "error": failure.error,
+                    "next": failure.next_step(client),
+                })
+            })
+            .collect(),
+    )
 }
 
 #[cfg(test)]
@@ -2635,5 +2819,121 @@ mod tests {
             format!("{error:#}").contains("is not in the list you approved"),
             "{error:#}"
         );
+    }
+
+    #[test]
+    fn the_uninstall_report_has_one_shape_for_an_empty_and_a_full_removal() {
+        let plan = uninstall::Plan {
+            identity: Default::default(),
+            steps: Vec::new(),
+            kept: vec![PathBuf::from("/home/example/.config/open-pact/notes.txt")],
+            gateway: None,
+            system_job: None,
+            key_note: None,
+            package: Some("brew uninstall open-pact".into()),
+            lock_file: None,
+        };
+        let empty = uninstall_report(&[], &plan, &plan.kept, true, None);
+        let step = uninstall::Step::RemoveHome {
+            home: PathBuf::from("/home/example/.config/open-pact"),
+        };
+        let full = uninstall_report(&[step], &plan, &plan.kept, true, None);
+        let keys =
+            |value: &Value| -> Vec<String> { value.as_object().unwrap().keys().cloned().collect() };
+        assert_eq!(keys(&empty), keys(&full));
+        assert_eq!(
+            keys(&empty),
+            [
+                "gateway",
+                "kept",
+                "key_note",
+                "lock_file",
+                "package",
+                "remaining",
+                "removed",
+                "system_job",
+                "verified"
+            ]
+        );
+        assert_eq!(empty["removed"], serde_json::json!([]));
+        assert_eq!(full["removed"][0]["action"], "remove_home");
+        assert_eq!(full["package"], "brew uninstall open-pact");
+        assert!(empty["lock_file"].is_null(), "no lock file, no name");
+    }
+
+    #[test]
+    fn the_uninstall_report_names_the_lock_file_from_the_final_list_or_the_earlier_one() {
+        let lock = |name: &str| PathBuf::from(format!("/home/example/.config/{name}"));
+        let with = |name: Option<&str>| uninstall::Plan {
+            lock_file: name.map(lock),
+            ..uninstall::Plan::default()
+        };
+        // The list after the run is the one that counts.
+        let report = uninstall_report(
+            &[],
+            &with(Some(".open-pact-home-before.lock")),
+            &[],
+            true,
+            Some(&with(Some(".open-pact-home-after.lock"))),
+        );
+        assert_eq!(
+            report["lock_file"],
+            uninstall::shown(&lock(".open-pact-home-after.lock"))
+        );
+        // The run took the home, and the read after it names no lock file: the earlier list does.
+        let report = uninstall_report(
+            &[],
+            &with(Some(".open-pact-home-before.lock")),
+            &[],
+            true,
+            Some(&with(None)),
+        );
+        assert_eq!(
+            report["lock_file"],
+            uninstall::shown(&lock(".open-pact-home-before.lock"))
+        );
+        // A read after the run that failed leaves the earlier list.
+        let report = uninstall_report(
+            &[],
+            &with(Some(".open-pact-home-before.lock")),
+            &[],
+            false,
+            None,
+        );
+        assert_eq!(
+            report["lock_file"],
+            uninstall::shown(&lock(".open-pact-home-before.lock"))
+        );
+    }
+
+    #[test]
+    fn the_uninstall_report_after_a_run_keeps_the_gateway_the_key_note_and_what_remains() {
+        let before = uninstall::Plan {
+            gateway: Some(uninstall::Enrolled {
+                gateway: "https://pact.example.com".into(),
+                device: "pseudonym:7bfd0e4453f4".into(),
+            }),
+            ..uninstall::Plan::default()
+        };
+        // The run deleted the enrolment, so the list after it names no device. It still holds a
+        // TPM key that this account cannot delete, and a folder to remove.
+        let after = uninstall::Plan {
+            steps: vec![uninstall::Step::RemoveHome {
+                home: PathBuf::from("/home/example/.config/open-pact"),
+            }],
+            key_note: Some("The TPM key stays.".into()),
+            ..uninstall::Plan::default()
+        };
+        let report = uninstall_report(&[], &before, &[], true, Some(&after));
+        assert_eq!(report["gateway"]["device"], "pseudonym:7bfd0e4453f4");
+        assert_eq!(report["key_note"], "The TPM key stays.");
+        assert_eq!(report["remaining"][0]["action"], "remove_home");
+        assert!(
+            before
+                .gateway_note()
+                .unwrap()
+                .contains("pseudonym:7bfd0e4453f4")
+        );
+        assert!(after.gateway_note().is_none());
     }
 }

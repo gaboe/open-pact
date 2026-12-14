@@ -2464,11 +2464,15 @@ mod tests {
         include_str!("../../../../../crates/open-pact-client/src/status.rs");
     const HINTS_SOURCE: &str =
         include_str!("../../../../../crates/open-pact-client/src/checks/hints.rs");
-    const SOURCES: [&str; 16] = [
+    const SOURCES: [&str; 20] = [
         STATUS_SOURCE,
         HINTS_SOURCE,
         include_str!("../../../../../crates/open-pact-client/src/uninstall.rs"),
         include_str!("../../../../../crates/open-pact-client/src/lib.rs"),
+        include_str!("../../../../../crates/open-pact-client/src/command.rs"),
+        include_str!("../../../../../crates/open-pact-client/src/gateway.rs"),
+        include_str!("../../../../../crates/open-pact-client/src/home.rs"),
+        include_str!("../../../../../crates/open-pact-client/src/ui.rs"),
         include_str!("../../../../../crates/open-pact-client/src/schedule.rs"),
         include_str!("../../../../../crates/open-pact-client/src/machine.rs"),
         include_str!("../../../../../crates/open-pact-client/src/windows_key.rs"),

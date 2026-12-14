@@ -49,11 +49,14 @@ pub mod background;
 mod checks;
 mod child_window;
 mod claim;
+mod command;
 mod device_config;
 mod device_key;
 #[cfg(test)]
 mod fake_gateway;
 mod foreground_value;
+mod gateway;
+mod home;
 mod home_fs;
 mod home_lock;
 mod host;
@@ -126,6 +129,18 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 
 pub use checks::fix_hint_for_rule_requiring;
+pub use command::{
+    Command, Invocation, LogCommand, ManifestCommand, Toggle, prints_json, recovers_vpn_first,
+};
+pub(crate) use command::{HomeAccess, client_command, home_access, shell_quote_arg};
+pub(crate) use gateway::{
+    Nonce, PublishedManifest, Response, base, check_scheme, client_builder, get_json, get_text,
+    http_client, http_client_with, is_retryable_http_error, read_limited, root_store, tls_config,
+};
+pub(crate) use home::{
+    COMPANY_KEY, Enrolment, Home, LEGACY_LOG_HEAD, LOG_CHECKPOINT, LOG_KEY, ReadingCopy,
+    read_optional_file, remove_file_if_exists, user_profile,
+};
 pub use host::{Host, InputSource, InterruptFuture, Interrupted, with_host};
 pub use it_text::{
     AdministratorNeeded, Failure, InvitationRefused, ItError, ItText, failure_of,
@@ -140,144 +155,18 @@ pub use sent_data::{ClaimOrigin, SendResult, Sent, SentData};
 pub use session::{Cancelled, JoinChoices, Session};
 pub use status::{EnrolmentChanged, Options as StatusOptions};
 pub use system_check::SystemCheck;
+pub(crate) use ui::confirm;
+pub(crate) use uninstall::uninstall_command;
 pub use uninstall::{
     Enrolled, Failure as UninstallFailure, Plan as UninstallPlan, Run as UninstallRun,
     Step as UninstallStep,
 };
 pub use update::Notice;
 
-/// What a command line asks for, after a parser read it. The CLI maps its arguments to this and
-/// calls [`run`]; the library has no parser of its own.
-#[derive(Clone, Debug)]
-pub struct Invocation {
-    /// Directory for keys, the signed manifest and logs [default: ~/.config/open-pact]
-    pub home: Option<PathBuf>,
-    /// Allow a plain http:// gateway other than localhost. For development only
-    pub insecure_dev: bool,
-    pub command: Command,
-}
-
-/// The command prints JSON, so a failure before it starts is JSON too.
-pub fn prints_json(command: &Command) -> bool {
-    match command {
-        Command::Status(options) => options.json,
-        command => matches!(
-            command,
-            Command::Join { preview: true, .. }
-                | Command::Join { json: true, .. }
-                | Command::Check { json: true, .. }
-                | Command::Accept { preview: true, .. }
-                | Command::Manifest {
-                    command: ManifestCommand::History { json: true }
-                }
-                | Command::Manifest {
-                    command: ManifestCommand::Check { json: true }
-                }
-                | Command::Uninstall { json: true, .. }
-                | Command::Log {
-                    command: LogCommand::Show { json: true, .. }
-                }
-        ),
-    }
-}
-
-#[derive(Clone, Debug)]
-pub enum Command {
-    Status(status::Options),
-    Join {
-        invitation: Option<String>,
-        yes: bool,
-        software_key: bool,
-        no_wait: bool,
-        preview: bool,
-        json: bool,
-        auto_send: Option<Toggle>,
-        /// `--json` only: the manifest hash that the owner confirms the first send for, after
-        /// `approval_needed` named it. A hash that is not the signed manifest confirms nothing.
-        confirm_first_send: Option<open_pact_core::ManifestHash>,
-    },
-    Check {
-        dry_run: bool,
-        timings: bool,
-        json: bool,
-    },
-    Accept {
-        yes: bool,
-        preview: bool,
-        /// Sign only the manifest with this hash.
-        hash: Option<String>,
-    },
-    Manifest {
-        command: ManifestCommand,
-    },
-    Schedule {
-        command: schedule::Command,
-    },
-    Log {
-        command: LogCommand,
-    },
-    /// Remove this device from open-pact. `dry_run` shows the list and changes nothing; `yes`
-    /// removes without asking.
-    Uninstall {
-        dry_run: bool,
-        yes: bool,
-        json: bool,
-    },
-    DeleteDeviceKey,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Toggle {
-    On,
-    Off,
-}
-
-#[derive(Clone, Debug)]
-pub enum ManifestCommand {
-    Show,
-    Check { json: bool },
-    Builtins { json: bool },
-    History { json: bool },
-}
-
-#[derive(Clone, Debug)]
-pub enum LogCommand {
-    Head,
-    Prove {
-        index: Option<u64>,
-    },
-    /// `json`: print the sends as one document ([`SentData`]), newest first; `limit` keeps the
-    /// newest ones only (`--json` only).
-    Show {
-        json: bool,
-        limit: Option<usize>,
-    },
-}
-
-#[derive(Clone, Serialize, Deserialize)]
-struct Enrolment {
-    gateway: String,
-    manifest: ManifestHash,
-    device: Pseudonym,
-    salt: String,
-    /// Where the log holds this enrolment's entries. A hint only: every check verifies them.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    log_entries: Option<OwnEntries>,
-    /// The last device status this client learned from a signed gateway request.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    last_status: Option<DeviceStatus>,
-}
-
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 struct OwnEntries {
     manifest: u64,
     enrolment: u64,
-}
-
-#[derive(Deserialize)]
-struct PublishedManifest {
-    toml: String,
-    company: Endorsement,
 }
 
 #[derive(Deserialize)]
@@ -379,67 +268,6 @@ impl WaitError {
 }
 
 const APPROVAL_POLL_INTERVAL: Duration = Duration::from_secs(10);
-
-fn is_retryable_http_error(error: &reqwest::Error) -> bool {
-    !error.is_decode()
-        && (error.is_connect()
-            || error.is_timeout()
-            || error.is_request()
-            || error.is_body()
-            || error
-                .status()
-                .is_some_and(|status| status.is_server_error()))
-}
-
-const LOG_KEY: &str = "log-key.txt";
-const COMPANY_KEY: &str = "company-key.txt";
-const LOG_CHECKPOINT: &str = "log-checkpoint.txt";
-/// The manifest the owner reads before signing: the one `join` shows, or the one `accept` shows.
-const PENDING_MANIFEST: &str = "manifest-to-sign.toml";
-
-/// A copy of a manifest in the home, so the owner can open and read all of it while the client
-/// waits for a yes. It is removed when the question is answered.
-struct ReadingCopy(PathBuf);
-
-impl ReadingCopy {
-    fn write(home: &Home, toml: &str) -> Result<Self> {
-        Ok(Self(std::path::absolute(
-            home.write(PENDING_MANIFEST, toml.as_bytes())?,
-        )?))
-    }
-}
-
-impl Drop for ReadingCopy {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-    }
-}
-const LEGACY_LOG_HEAD: &str = "log-head.json";
-
-#[derive(Deserialize)]
-struct Nonce {
-    nonce: String,
-}
-
-#[derive(Deserialize)]
-#[serde(tag = "status", rename_all = "lowercase")]
-enum Response {
-    Accepted {
-        warnings: Vec<String>,
-        certificate_pem: Option<String>,
-        ca_pem: String,
-        log_checkpoint: Option<String>,
-    },
-    Denied {
-        reasons: Vec<String>,
-        /// Failures that still have a grace; an older gateway sends none.
-        #[serde(default)]
-        warnings: Vec<String>,
-    },
-}
-
-#[derive(Clone, Debug)]
-struct Home(PathBuf);
 
 tokio::task_local! {
     static WIZARD_STEP: Cell<u8>;
@@ -574,50 +402,7 @@ impl Drop for VpnLock {
     }
 }
 
-/// Removes a file or a link. Returns whether there was one.
-fn remove_file_if_exists(path: &Path) -> Result<bool> {
-    match home_fs::remove_file(path) {
-        Ok(()) => Ok(true),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(e) => Err(e).with_context(|| path.display().to_string()),
-    }
-}
-
 impl Home {
-    fn new(dir: Option<PathBuf>) -> Result<Home> {
-        match dir {
-            Some(dir) => Ok(Home(dir)),
-            None => Ok(Home(default_home_dir(user_profile())?)),
-        }
-    }
-
-    fn file(&self, name: &str) -> PathBuf {
-        self.0.join(name)
-    }
-
-    fn read_json<T: for<'de> Deserialize<'de>>(&self, name: &str) -> Result<Option<T>> {
-        let path = self.file(name);
-        match home_fs::read(&path) {
-            Ok(bytes) => Ok(Some(
-                serde_json::from_slice(&bytes).with_context(|| format!("{}", path.display()))?,
-            )),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(e).with_context(|| format!("{}", path.display())),
-        }
-    }
-
-    /// Replaces `name` in one step: the bytes go to a synced temporary file beside it, which is
-    /// renamed over it. A crash leaves the old file or the new one, never a part of either.
-    fn write(&self, name: &str, bytes: &[u8]) -> Result<PathBuf> {
-        let path = self.file(name);
-        let temp = write_temporary(&path, bytes, None)?;
-        if let Err(error) = home_fs::rename(&temp, &path) {
-            let _ = home_fs::remove_file(&temp);
-            return Err(error).with_context(|| format!("{}", path.display()));
-        }
-        Ok(path)
-    }
-
     /// Installs a VPN CA and certificate as one generation (R7-L2).
     /// Unix selects it through a symlink, with flat paths linked into that generation.
     /// Windows selects it through a pointer file, then copies the flat files one at a time.
@@ -1114,64 +899,6 @@ impl Home {
     fn recover_vpn(&self) -> Result<()> {
         Ok(())
     }
-
-    /// A file that must be there: a missing one names its path in the error.
-    fn read_file(&self, name: &str) -> Result<Vec<u8>> {
-        let path = self.file(name);
-        home_fs::read(&path).with_context(|| format!("{}", path.display()))
-    }
-
-    fn read_text(&self, name: &str) -> Result<Option<String>> {
-        let path = self.file(name);
-        let text = home_fs::read(&path).and_then(|bytes| {
-            String::from_utf8(bytes)
-                .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))
-        });
-        match text {
-            Ok(text) => Ok(Some(text)),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(e).with_context(|| format!("{}", path.display())),
-        }
-    }
-
-    /// The last checkpoint this device verified. It was verified when stored, so it is trusted as is.
-    fn checkpoint(&self) -> Result<Option<Checkpoint>> {
-        self.read_text(LOG_CHECKPOINT)?
-            .map(|text| -> Result<Checkpoint> {
-                let note = Note::parse(&text)?;
-                Ok(Checkpoint::parse(&note.text)?)
-            })
-            .transpose()
-            .with_context(|| format!("{}", self.file(LOG_CHECKPOINT).display()))
-    }
-
-    /// A v0.1.0 hash-chain head with no Merkle checkpoint next to it.
-    fn has_legacy_log_head(&self) -> bool {
-        self.file(LEGACY_LOG_HEAD).exists() && !self.file(LOG_CHECKPOINT).exists()
-    }
-
-    /// The manifest this owner signed: the stored text, checked against the signed hash.
-    fn signed_manifest(&self) -> Result<Manifest> {
-        self.manifest_signed_in(&self.enrolment()?)
-    }
-
-    /// `signed_manifest` for a caller that holds the enrolment already.
-    fn manifest_signed_in(&self, enrolment: &Enrolment) -> Result<Manifest> {
-        let manifest = Manifest::parse(&self.read_file("manifest.toml")?)?;
-        if manifest.hash() != &enrolment.manifest {
-            return Err(stored_manifest_mismatch(
-                self,
-                manifest.hash(),
-                &enrolment.manifest,
-            ));
-        }
-        Ok(manifest)
-    }
-
-    fn enrolment(&self) -> Result<Enrolment> {
-        self.read_json("enrolment.json")?
-            .context("not enrolled; run `open-pact-client join <invitation from IT>` first")
-    }
 }
 
 /// Puts the marker file in a folder that the VPN writer made, so that uninstall can tell it from a
@@ -1264,103 +991,6 @@ fn disclosable_checkpoint(manifest: &Manifest, cp: Option<Checkpoint>) -> Option
             size: cp.size,
             root: cp.root,
         })
-}
-
-fn base(gateway: &str) -> &str {
-    gateway.trim_end_matches('/')
-}
-
-fn check_scheme(gateway: &str, insecure_dev: bool) -> Result<()> {
-    let url = reqwest::Url::parse(gateway).with_context(|| format!("gateway URL {gateway:?}"))?;
-    let host = url.host_str().unwrap_or_default().trim_matches(['[', ']']);
-    let local = host == "localhost"
-        || host
-            .parse::<std::net::IpAddr>()
-            .is_ok_and(|ip| ip.is_loopback());
-    match url.scheme() {
-        "https" => Ok(()),
-        "http" if local || insecure_dev => Ok(()),
-        "http" => bail!(
-            "refusing plain http:// to {gateway}: the invitation code and claims would travel unencrypted. \
-             Use https://, or --insecure-dev for a development gateway"
-        ),
-        other => bail!("unsupported gateway URL scheme {other:?}"),
-    }
-}
-
-/// The TLS settings of every HTTPS client of this crate. The provider is aws-lc-rs, whose default
-/// group list starts with the hybrid X25519MLKEM768 key exchange. The roots are the Mozilla set of
-/// the webpki-roots crate plus `extra_roots`, the same trust as reqwest 0.12. The operating system
-/// store plays no part: it is a different trust policy, and it can be empty.
-fn tls_config(
-    extra_roots: &[rustls::pki_types::CertificateDer<'static>],
-) -> Result<rustls::ClientConfig> {
-    let mut config = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
-        rustls::crypto::aws_lc_rs::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()?
-    .with_root_certificates(root_store(extra_roots)?)
-    .with_no_client_auth();
-    config.alpn_protocols = vec![b"http/1.1".to_vec()];
-    Ok(config)
-}
-
-fn root_store(
-    extra_roots: &[rustls::pki_types::CertificateDer<'static>],
-) -> Result<rustls::RootCertStore> {
-    let mut roots = rustls::RootCertStore::empty();
-    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    for root in extra_roots {
-        roots.add(root.clone())?;
-    }
-    Ok(roots)
-}
-
-/// A reqwest builder that uses [`tls_config`]. reqwest ignores roots added to a client with
-/// preconfigured TLS, so a root goes in `extra_roots`.
-pub(crate) fn client_builder(
-    extra_roots: &[rustls::pki_types::CertificateDer<'static>],
-) -> Result<reqwest::ClientBuilder> {
-    Ok(reqwest::Client::builder().use_preconfigured_tls(tls_config(extra_roots)?))
-}
-
-const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-const HTTP_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
-
-/// The API never redirects, so a redirect cannot move the client from https to http. A stalled
-/// gateway ends the request, so a scheduled run cannot hang for ever.
-fn http_client() -> Result<reqwest::Client> {
-    http_client_with(HTTP_CONNECT_TIMEOUT, HTTP_REQUEST_TIMEOUT)
-}
-
-fn http_client_with(connect: Duration, request: Duration) -> Result<reqwest::Client> {
-    Ok(client_builder(&[])?
-        .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(connect)
-        .timeout(request)
-        .build()?)
-}
-
-async fn get_text(http: &reqwest::Client, url: String) -> Result<String> {
-    http.get(&url)
-        .send()
-        .await
-        .with_context(|| format!("GET {url}"))?
-        .error_for_status()?
-        .text()
-        .await
-        .with_context(|| format!("GET {url}"))
-}
-
-async fn get_json<T: for<'de> Deserialize<'de>>(http: &reqwest::Client, url: String) -> Result<T> {
-    http.get(&url)
-        .send()
-        .await
-        .with_context(|| format!("GET {url}"))?
-        .error_for_status()?
-        .json()
-        .await
-        .with_context(|| format!("GET {url}"))
 }
 
 fn write_summary(
@@ -1542,38 +1172,6 @@ fn manifest_show(home: &Home) -> Result<String> {
     Ok(String::from_utf8(output)?)
 }
 
-async fn confirm(question: &str) -> Result<bool> {
-    let question = question.to_string();
-    let input = host::input();
-    let (send, receive) = tokio::sync::oneshot::channel();
-    std::thread::spawn(move || {
-        let mut output = std::io::stdout();
-        let result = confirm_from(question, &mut input(), &mut output);
-        let _ = send.send(result);
-    });
-    Ok(receive.await.context("confirmation input stopped")??)
-}
-
-fn confirm_from(
-    question: String,
-    input: &mut impl std::io::BufRead,
-    output: &mut impl Write,
-) -> std::io::Result<bool> {
-    loop {
-        write!(output, "{question} [y/N] ")?;
-        output.flush()?;
-        let mut answer = String::new();
-        if input.read_line(&mut answer)? == 0 {
-            return Ok(false);
-        }
-        match answer.trim().to_ascii_lowercase().as_str() {
-            "" | "n" | "no" => return Ok(false),
-            "y" | "yes" => return Ok(true),
-            _ => writeln!(output, "Answer y or n.")?,
-        }
-    }
-}
-
 enum LogSync {
     Verified(Checkpoint, OwnEntries),
     /// The gateway holds the acceptance of the manifest it enforces, which this device has not
@@ -1584,43 +1182,6 @@ enum LogSync {
 
 fn alarm(e: impl std::fmt::Display) -> LogSync {
     LogSync::Alarm(e.to_string())
-}
-
-fn read_optional_file(path: &Path) -> Result<Option<Vec<u8>>> {
-    match home_fs::read(path) {
-        Ok(bytes) => Ok(Some(bytes)),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error).with_context(|| format!("read {}", path.display())),
-    }
-}
-
-fn write_temporary(
-    path: &Path,
-    bytes: &[u8],
-    permissions: Option<std::fs::Permissions>,
-) -> Result<PathBuf> {
-    let parent = path.parent().context("file has no parent directory")?;
-    home_fs::create_dir_all(parent)?;
-    let name = path
-        .file_name()
-        .context("file has no name")?
-        .to_string_lossy();
-    let temporary = parent.join(format!("{name}.{}.tmp", uuid::Uuid::new_v4()));
-    let result = (|| -> Result<PathBuf> {
-        let mut file = home_fs::open(&temporary, home_fs::Open::CreateNew)
-            .with_context(|| format!("create {}", temporary.display()))?;
-        if let Some(permissions) = permissions {
-            file.set_permissions(permissions)?;
-        }
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        drop(file);
-        Ok(temporary.clone())
-    })();
-    if result.is_err() {
-        let _ = home_fs::remove_file(&temporary);
-    }
-    result
 }
 
 /// What the gateway says for an unknown, an expired, a used and someone else's invitation.
@@ -1637,21 +1198,6 @@ fn invitation_refused(status: reqwest::StatusCode, body: &Value) -> bool {
                 .iter()
                 .any(|reason| reason == INVALID_INVITATION_REASON)
         })
-}
-
-/// The client's folder inside the user's profile: `.config/open-pact`.
-fn default_home_dir(profile: Option<PathBuf>) -> Result<PathBuf> {
-    let profile = profile.context(if cfg!(windows) {
-        "USERPROFILE is not set"
-    } else {
-        "HOME is not set"
-    })?;
-    Ok(profile.join(".config/open-pact"))
-}
-
-/// The folder of the user's own profile, where `~` points.
-fn user_profile() -> Option<PathBuf> {
-    std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from)
 }
 
 /// What the owner chose in wizard step 5.
@@ -4820,206 +4366,6 @@ fn keys_stay_line(home: &Path) -> String {
     )
 }
 
-/// The JSON result of an uninstall, the same object for an empty list and for a list that ran.
-/// `removed` holds what was really removed. `kept` is what is in the home now, as a new read of
-/// the disk says it. `verified` is false when that read failed: `kept` is then the list from
-/// before the run, and the result is not confirmed.
-fn uninstall_report(
-    removed: &[uninstall::Step],
-    plan: &uninstall::Plan,
-    kept: &[PathBuf],
-    verified: bool,
-    after: Option<&uninstall::Plan>,
-) -> Value {
-    // What is still to do comes from the read after the run. The gateway note comes from the list
-    // before it: the run deletes the enrolment, and that list names the device IT removes.
-    let after = after.unwrap_or(plan);
-    serde_json::json!({
-        "removed": removed,
-        "remaining": after.steps,
-        "verified": verified,
-        "kept": kept.iter().map(|path| uninstall::shown(path)).collect::<Vec<_>>(),
-        "gateway": plan.gateway,
-        "system_job": after.system_job.clone().or_else(|| plan.system_job.clone()),
-        // The lock file stays next to the home: the final list names it, the first one backs it up.
-        "lock_file": after
-            .lock_file
-            .as_ref()
-            .or(plan.lock_file.as_ref())
-            .map(|path| uninstall::shown(path)),
-        "key_note": after.key_note,
-        "package": plan.package,
-    })
-}
-
-/// `uninstall`: the list of what removes this device from open-pact, and the removal after one
-/// approval of the whole list. It removes only what this user's client owns, and never elevates.
-async fn uninstall_command(
-    home: &Home,
-    dry_run: bool,
-    yes: bool,
-    json: bool,
-    executable: &Path,
-) -> Result<ExitCode> {
-    if json && !dry_run && !yes {
-        bail!("uninstall --json asks nothing, so it needs --dry-run or --yes");
-    }
-    let plan = uninstall::plan(home, executable)?;
-    if json && dry_run {
-        println!("{}", serde_json::to_string_pretty(&plan)?);
-        return Ok(ExitCode::SUCCESS);
-    }
-    if plan.steps.is_empty() {
-        if json {
-            let mut report = uninstall_report(&[], &plan, &plan.kept, true, None);
-            report["failed"] = serde_json::json!([]);
-            println!("{report}");
-        } else {
-            println!("Nothing of open-pact is left in {}.", home.0.display());
-            for note in plan.notes() {
-                println!("  - {note}");
-            }
-        }
-        return Ok(ExitCode::SUCCESS);
-    }
-    if !json {
-        println!("Uninstall does all of this:");
-        print!("{}", plan.text());
-    }
-    if dry_run {
-        return Ok(ExitCode::SUCCESS);
-    }
-    if !yes {
-        if !host::interactive() {
-            bail!(
-                "uninstall asks before it removes anything. Read the list with --dry-run, then run it with --yes."
-            );
-        }
-        if !confirm("Remove all of this?").await? {
-            println!("Nothing was removed.");
-            return Ok(ExitCode::FAILURE);
-        }
-    }
-    let run = if json {
-        // The job removal prints text. Under --json that text is kept, so stdout holds one document.
-        json_out::scope(
-            json_out::Json::observed(json_out::Answers::default(), |_| {}),
-            uninstall::run(home, &plan, executable),
-        )
-        .await?
-    } else {
-        uninstall::run(home, &plan, executable).await?
-    };
-    let removed = run.done;
-    let failed = run.failed;
-    // What is in the home now comes from a new read, not from the list before the run. A folder
-    // that the run left because it was swapped stays where it is, and the report says so.
-    let after = uninstall::plan(home, executable);
-    let (kept, verified) = match &after {
-        Ok(after) => {
-            let mut kept = after.kept.clone();
-            for path in &run.kept {
-                if !kept.contains(path) {
-                    kept.push(path.clone());
-                }
-            }
-            (kept, true)
-        }
-        Err(_) => (plan.kept.clone(), false),
-    };
-    if json {
-        let mut report = uninstall_report(&removed, &plan, &kept, verified, after.as_ref().ok());
-        report["failed"] = failed_report(&failed, &client_command(&home.0));
-        println!("{report}");
-    } else {
-        for step in &removed {
-            println!("Done. {step}");
-        }
-        if removed.is_empty() {
-            println!("Nothing was removed: what the list names was gone already.");
-        }
-        match &after {
-            Ok(after) => {
-                for path in &run.kept {
-                    println!(
-                        "  - Kept {}: it is not the folder of the list you approved anymore.",
-                        uninstall::shown(path)
-                    );
-                }
-                // The gateway note is the one of the list before the run, as in the JSON result: the
-                // run deleted the enrolment, and a device that another process enrolled meanwhile
-                // is not the one that was uninstalled.
-                for note in after.notes_for(plan.gateway_note()) {
-                    println!("  - {note}");
-                }
-            }
-            Err(error) => {
-                println!(
-                    "  - The home could not be read again, so the result is not confirmed: {error:#}"
-                );
-                for note in plan.notes() {
-                    println!("  - {note}");
-                }
-            }
-        }
-        if !failed.is_empty() {
-            println!("Not everything was removed. What is left:");
-            let client = client_command(&home.0);
-            for failure in &failed {
-                println!("  - {}", failure.left);
-                println!("    Why: {}", failure.error);
-                if let Some(next) = failure.next_step(&client) {
-                    println!("    Next: {next}");
-                }
-            }
-        }
-    }
-    // Something is left: the exit code says so, also under --json.
-    Ok(if failed.is_empty() {
-        ExitCode::SUCCESS
-    } else {
-        ExitCode::FAILURE
-    })
-}
-
-/// The `failed` array of the JSON result of an uninstall: each step that stopped on an error,
-/// what is left of it, why, and the next step of the owner. Empty when every step finished.
-fn failed_report(failed: &[uninstall::Failure], client: &str) -> Value {
-    Value::Array(
-        failed
-            .iter()
-            .map(|failure| {
-                serde_json::json!({
-                    "left": failure.left,
-                    "error": failure.error,
-                    "next": failure.next_step(client),
-                })
-            })
-            .collect(),
-    )
-}
-
-/// The command prefix the owner types next: with `--home` only when join used another home.
-fn client_command(home: &Path) -> String {
-    match Home::new(None) {
-        Ok(default) if default.0 == home => "open-pact-client".to_string(),
-        _ => format!(
-            "open-pact-client --home {}",
-            shell_quote_arg(&home.display().to_string())
-        ),
-    }
-}
-
-#[cfg(windows)]
-fn shell_quote_arg(argument: &str) -> String {
-    format!("'{}'", argument.replace('\'', "''"))
-}
-
-#[cfg(not(windows))]
-fn shell_quote_arg(argument: &str) -> String {
-    format!("'{}'", argument.replace('\'', "'\\''"))
-}
-
 /// A certificate request for the VPN key with an empty subject and no attributes: it carries the
 /// public key and nothing else. Returns the PEM and the DER.
 fn vpn_csr(home: &Home) -> Result<(String, Vec<u8>)> {
@@ -6099,26 +5445,6 @@ async fn history_once(
     }
 }
 
-/// The body of `response`, read chunk by chunk. It stops with an error at the first chunk that
-/// takes the body over `limit`, so a gateway that sends more never fills this device's memory.
-async fn read_limited(mut response: reqwest::Response, limit: usize) -> Result<Vec<u8>> {
-    let too_large = || anyhow::anyhow!("the history is larger than {} MiB", limit >> 20);
-    if response
-        .content_length()
-        .is_some_and(|length| length > limit as u64)
-    {
-        return Err(too_large());
-    }
-    let mut body = Vec::new();
-    while let Some(chunk) = response.chunk().await? {
-        if body.len() + chunk.len() > limit {
-            return Err(too_large());
-        }
-        body.extend_from_slice(&chunk);
-    }
-    Ok(body)
-}
-
 /// Runs `manifest history --json` and prints its document, or its error.
 async fn company_rules_json(
     home: &Home,
@@ -6692,59 +6018,6 @@ fn log_show_text(path: &Path) -> Result<String> {
     Ok(text)
 }
 
-/// What a command does to the client home, and so which home lock it takes (see `home_lock`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum HomeAccess {
-    /// Reads only, or writes nothing because of `--dry-run` or `--preview`: no lock, and no lock
-    /// file is created.
-    Reads,
-    /// Writes the home: the dispatch takes the lock for the whole command and waits for it.
-    Writes,
-    /// A tick of the user job: the dispatch takes the lock, and skips the run when it is held.
-    Tick,
-    /// Takes its own lock, or has no home to protect: the uninstall holds the lock itself once it
-    /// has verified its list, and a SYSTEM tick keeps its state under the machine folders.
-    Own,
-}
-
-/// The one table of what each command does to the home. It matches every command with no
-/// wildcard, so a new command or flag does not compile until it chooses a row here.
-pub(crate) fn home_access(command: &Command) -> HomeAccess {
-    match command {
-        Command::Status(_) => HomeAccess::Reads,
-        Command::Join { preview: true, .. } => HomeAccess::Reads,
-        Command::Join { preview: false, .. } => HomeAccess::Writes,
-        // `check --json` always sends a claim.
-        Command::Check { json: true, .. } => HomeAccess::Writes,
-        Command::Check { dry_run: true, .. } => HomeAccess::Reads,
-        Command::Check { dry_run: false, .. } => HomeAccess::Writes,
-        Command::Accept { preview: true, .. } => HomeAccess::Reads,
-        Command::Accept { preview: false, .. } => HomeAccess::Writes,
-        Command::Manifest { command } => match command {
-            ManifestCommand::Show
-            | ManifestCommand::Check { .. }
-            | ManifestCommand::Builtins { .. }
-            | ManifestCommand::History { .. } => HomeAccess::Reads,
-        },
-        Command::Schedule { command } => match command {
-            schedule::Command::On { dry_run: true, .. }
-            | schedule::Command::Off { dry_run: true, .. } => HomeAccess::Reads,
-            schedule::Command::On { dry_run: false, .. }
-            | schedule::Command::Off { dry_run: false, .. } => HomeAccess::Writes,
-            schedule::Command::Status | schedule::Command::Probe { .. } => HomeAccess::Reads,
-            schedule::Command::Run { system: true, .. } => HomeAccess::Own,
-            schedule::Command::Run { system: false, .. } => HomeAccess::Tick,
-        },
-        Command::Log { command } => match command {
-            LogCommand::Head | LogCommand::Show { .. } => HomeAccess::Reads,
-            LogCommand::Prove { .. } => HomeAccess::Writes,
-        },
-        Command::Uninstall { dry_run: true, .. } => HomeAccess::Reads,
-        Command::Uninstall { dry_run: false, .. } => HomeAccess::Own,
-        Command::DeleteDeviceKey => HomeAccess::Writes,
-    }
-}
-
 /// Runs one command of the CLI. A caller that wants Ctrl-C and the standard input wraps this in
 /// [`with_host`]. An interrupt ends the command with an [`Interrupted`] error.
 pub async fn run(cli: Invocation, executable: &Path) -> Result<ExitCode> {
@@ -7000,15 +6273,6 @@ async fn dispatch(
     }
 }
 
-/// Whether the command repairs an interrupted VPN installation before it runs. The repair writes the
-/// VPN files and takes the VPN lock, so only a command that holds the home lock does it
-/// (`HomeAccess::Writes` and `Tick`): the same table that takes the lock decides, so a command that
-/// reads, a `--dry-run` or `--preview`, the uninstall and the SYSTEM job never create a VPN lock, a
-/// marker or a file, and the repair never runs beside an uninstall.
-pub fn recovers_vpn_first(command: &Command) -> bool {
-    matches!(home_access(command), HomeAccess::Writes | HomeAccess::Tick)
-}
-
 /// Polls `future` so that a panic in it comes back as an error.
 pub async fn catch_panic(future: impl Future<Output = Result<ExitCode>>) -> Result<ExitCode> {
     let mut future = std::pin::pin!(future);
@@ -7119,132 +6383,6 @@ mod tests {
         assert!(v2.contains("add up"), "{v2}");
     }
 
-    #[test]
-    fn the_uninstall_report_has_one_shape_for_an_empty_and_a_full_removal() {
-        let plan = uninstall::Plan {
-            identity: Default::default(),
-            steps: Vec::new(),
-            kept: vec![PathBuf::from("/home/example/.config/open-pact/notes.txt")],
-            gateway: None,
-            system_job: None,
-            key_note: None,
-            package: Some("brew uninstall open-pact".into()),
-            lock_file: None,
-        };
-        let empty = uninstall_report(&[], &plan, &plan.kept, true, None);
-        let step = uninstall::Step::RemoveHome {
-            home: PathBuf::from("/home/example/.config/open-pact"),
-        };
-        let full = uninstall_report(&[step], &plan, &plan.kept, true, None);
-        let keys =
-            |value: &Value| -> Vec<String> { value.as_object().unwrap().keys().cloned().collect() };
-        assert_eq!(keys(&empty), keys(&full));
-        assert_eq!(
-            keys(&empty),
-            [
-                "gateway",
-                "kept",
-                "key_note",
-                "lock_file",
-                "package",
-                "remaining",
-                "removed",
-                "system_job",
-                "verified"
-            ]
-        );
-        assert_eq!(empty["removed"], serde_json::json!([]));
-        assert_eq!(full["removed"][0]["action"], "remove_home");
-        assert_eq!(full["package"], "brew uninstall open-pact");
-        assert!(empty["lock_file"].is_null(), "no lock file, no name");
-    }
-
-    #[test]
-    fn the_uninstall_report_names_the_lock_file_from_the_final_list_or_the_earlier_one() {
-        let lock = |name: &str| PathBuf::from(format!("/home/example/.config/{name}"));
-        let with = |name: Option<&str>| uninstall::Plan {
-            lock_file: name.map(lock),
-            ..uninstall::Plan::default()
-        };
-        // The list after the run is the one that counts.
-        let report = uninstall_report(
-            &[],
-            &with(Some(".open-pact-home-before.lock")),
-            &[],
-            true,
-            Some(&with(Some(".open-pact-home-after.lock"))),
-        );
-        assert_eq!(
-            report["lock_file"],
-            uninstall::shown(&lock(".open-pact-home-after.lock"))
-        );
-        // The run took the home, and the read after it names no lock file: the earlier list does.
-        let report = uninstall_report(
-            &[],
-            &with(Some(".open-pact-home-before.lock")),
-            &[],
-            true,
-            Some(&with(None)),
-        );
-        assert_eq!(
-            report["lock_file"],
-            uninstall::shown(&lock(".open-pact-home-before.lock"))
-        );
-        // A read after the run that failed leaves the earlier list.
-        let report = uninstall_report(
-            &[],
-            &with(Some(".open-pact-home-before.lock")),
-            &[],
-            false,
-            None,
-        );
-        assert_eq!(
-            report["lock_file"],
-            uninstall::shown(&lock(".open-pact-home-before.lock"))
-        );
-    }
-
-    #[test]
-    fn the_uninstall_report_after_a_run_keeps_the_gateway_the_key_note_and_what_remains() {
-        let before = uninstall::Plan {
-            gateway: Some(uninstall::Enrolled {
-                gateway: "https://pact.example.com".into(),
-                device: "pseudonym:7bfd0e4453f4".into(),
-            }),
-            ..uninstall::Plan::default()
-        };
-        // The run deleted the enrolment, so the list after it names no device. It still holds a
-        // TPM key that this account cannot delete, and a folder to remove.
-        let after = uninstall::Plan {
-            steps: vec![uninstall::Step::RemoveHome {
-                home: PathBuf::from("/home/example/.config/open-pact"),
-            }],
-            key_note: Some("The TPM key stays.".into()),
-            ..uninstall::Plan::default()
-        };
-        let report = uninstall_report(&[], &before, &[], true, Some(&after));
-        assert_eq!(report["gateway"]["device"], "pseudonym:7bfd0e4453f4");
-        assert_eq!(report["key_note"], "The TPM key stays.");
-        assert_eq!(report["remaining"][0]["action"], "remove_home");
-        assert!(
-            before
-                .gateway_note()
-                .unwrap()
-                .contains("pseudonym:7bfd0e4453f4")
-        );
-        assert!(after.gateway_note().is_none());
-    }
-
-    #[test]
-    fn default_home_is_the_config_folder_of_the_profile() {
-        let profile = PathBuf::from(r"C:\Users\example");
-        assert_eq!(
-            default_home_dir(Some(profile.clone())).unwrap(),
-            profile.join(".config").join("open-pact")
-        );
-        assert!(default_home_dir(None).is_err());
-    }
-
     #[cfg(windows)]
     #[test]
     fn default_home_uses_userprofile_when_home_is_unset() {
@@ -7276,35 +6414,6 @@ mod tests {
             "{stdout}{}",
             String::from_utf8_lossy(&output.stderr)
         );
-    }
-
-    #[test]
-    fn confirmation_reprompts_until_it_gets_a_valid_yes_or_no() {
-        let mut input = std::io::Cursor::new(b"  asi y  \n YES \n".as_slice());
-        let mut output = Vec::new();
-
-        assert!(confirm_from("Write open-pact.toml?".into(), &mut input, &mut output).unwrap());
-        let output = String::from_utf8(output).unwrap();
-        assert_eq!(output.matches("Write open-pact.toml? [y/N] ").count(), 2);
-        assert_eq!(output.matches("Answer y or n.\n").count(), 1);
-    }
-
-    #[test]
-    fn confirmation_accepts_no_and_keeps_empty_input_as_the_default() {
-        for (answer, expected) in [(" N \n", false), ("No\n", false), ("\n", false)] {
-            let mut input = std::io::Cursor::new(answer.as_bytes());
-            let mut output = Vec::new();
-            assert_eq!(
-                confirm_from("Write open-pact.toml?".into(), &mut input, &mut output).unwrap(),
-                expected,
-                "{answer:?}"
-            );
-            assert!(
-                !String::from_utf8(output)
-                    .unwrap()
-                    .contains("Answer y or n.")
-            );
-        }
     }
 
     #[test]
@@ -7580,47 +6689,7 @@ mod tests {
         assert_eq!(fs::read(home.file("claims.jsonl")).unwrap(), history);
     }
 
-    #[cfg(unix)]
-    #[test]
-    fn printed_home_argument_survives_posix_shell_parsing() {
-        let path = Path::new("/tmp/client home's;$(fictional)");
-        let quoted = shell_quote_arg(&path.display().to_string());
-        let output = std::process::Command::new("sh")
-            .args(["-c", &format!("printf %s {quoted}")])
-            .output()
-            .unwrap();
-        assert!(output.status.success());
-        let expected = path.to_string_lossy();
-        assert_eq!(output.stdout, expected.as_bytes());
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn printed_home_argument_uses_powershell_quoting() {
-        assert_eq!(shell_quote_arg("C:\\client home's"), "'C:\\client home''s'");
-    }
     use std::fs;
-
-    #[test]
-    fn plain_http_only_to_this_machine_unless_insecure_dev() {
-        for ok in [
-            "https://pact.example.com",
-            "http://localhost:8080",
-            "http://127.0.0.1:8080/",
-            "http://[::1]:8080",
-        ] {
-            assert!(check_scheme(ok, false).is_ok(), "{ok}");
-        }
-        for bad in [
-            "http://pact.example.com",
-            "http://localhost.pact.example.com",
-            "http://10.0.0.1",
-        ] {
-            assert!(check_scheme(bad, false).is_err(), "{bad}");
-            assert!(check_scheme(bad, true).is_ok(), "{bad}");
-        }
-        assert!(check_scheme("ftp://pact.example.com", true).is_err());
-    }
 
     #[test]
     fn a_changed_company_key_or_log_key_is_reported() {
@@ -7849,32 +6918,6 @@ mod tests {
     };
 
     #[test]
-    fn a_missing_home_file_names_its_path_in_the_error() {
-        let dir = tempfile::tempdir().unwrap();
-        let home = Home(dir.path().to_path_buf());
-        let error = home.read_file("manifest.toml").unwrap_err();
-        let shown = format!("{error:#}");
-        assert!(
-            shown.contains(&home.file("manifest.toml").display().to_string()),
-            "{shown}"
-        );
-    }
-
-    #[test]
-    fn home_reader_returns_file_bytes_and_missing_errors() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("data");
-        std::fs::write(&path, b"fixture").unwrap();
-        assert_eq!(home_fs::read(&path).unwrap(), b"fixture");
-        assert_eq!(
-            home_fs::read(&dir.path().join("missing"))
-                .unwrap_err()
-                .kind(),
-            std::io::ErrorKind::NotFound
-        );
-    }
-
-    #[test]
     fn manifest_show_prints_the_signed_summary_and_does_not_change_the_home() {
         let company = Company::new();
         let dir = tempfile::tempdir().unwrap();
@@ -7981,69 +7024,6 @@ mod tests {
         assert!(reason.contains("larger than 8 MiB"), "{reason}");
     }
 
-    /// A gateway that answers one request with a chunked body, `chunks` of 64 KiB, or with no end
-    /// at all when `chunks` is None. Returns its URL and the count of bytes it wrote.
-    async fn chunked_body(
-        chunks: Option<usize>,
-    ) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}", listener.local_addr().unwrap());
-        let written = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let sent = written.clone();
-        tokio::spawn(async move {
-            let (mut stream, _) = listener.accept().await.unwrap();
-            let mut request = [0; 1024];
-            let _ = stream.read(&mut request).await;
-            if stream
-                .write_all(b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n")
-                .await
-                .is_err()
-            {
-                return;
-            }
-            let mut chunk = b"10000\r\n".to_vec();
-            chunk.extend(std::iter::repeat_n(b'x', 0x10000));
-            chunk.extend_from_slice(b"\r\n");
-            for _ in 0..chunks.unwrap_or(usize::MAX) {
-                if stream.write_all(&chunk).await.is_err() {
-                    return;
-                }
-                sent.fetch_add(0x10000, std::sync::atomic::Ordering::SeqCst);
-            }
-            let _ = stream.write_all(b"0\r\n\r\n").await;
-        });
-        (url, written)
-    }
-
-    #[tokio::test]
-    async fn a_body_with_no_length_is_read_in_chunks_and_stops_at_the_limit() {
-        let (url, _) = chunked_body(None).await;
-        let response = http_client().unwrap().get(&url).send().await.unwrap();
-
-        // A reader that buffers the whole body never returns from a body that has no end.
-        let error = tokio::time::timeout(Duration::from_secs(20), read_limited(response, 1 << 20))
-            .await
-            .expect("the read stops at the limit")
-            .unwrap_err();
-
-        assert!(error.to_string().contains("larger than 1 MiB"), "{error}");
-    }
-
-    #[tokio::test]
-    async fn a_body_within_the_limit_is_read_whole() {
-        let (url, written) = chunked_body(Some(3)).await;
-        let response = http_client().unwrap().get(&url).send().await.unwrap();
-
-        let body = read_limited(response, 1 << 20).await.unwrap();
-
-        assert_eq!(body.len(), 3 * 0x10000);
-        assert_eq!(
-            written.load(std::sync::atomic::Ordering::SeqCst),
-            body.len()
-        );
-    }
-
     #[test]
     fn manifest_history_json_prints_json_and_the_text_form_does_not() {
         assert!(prints_json(&Command::Manifest {
@@ -8083,17 +7063,6 @@ mod tests {
         let error = manifest_show(&home).unwrap_err();
 
         assert!(error.to_string().contains("run `open-pact-client join"));
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn an_unprotected_home_reader_follows_a_symbolic_link_like_std_fs() {
-        let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("file");
-        let link = dir.path().join("link");
-        std::fs::write(&file, b"fixture").unwrap();
-        std::os::windows::fs::symlink_file(&file, &link).unwrap();
-        assert_eq!(home_fs::read(&link).unwrap(), b"fixture");
     }
 
     #[tokio::test]
@@ -9196,23 +8165,6 @@ mod tests {
             "The gateway does not support this client version. Ask IT to update the gateway to 0.4.0 or later."
         );
         assert_eq!(gateway.requests(), ["POST /v1/nonce", "POST /v1/log/mine"]);
-    }
-
-    #[tokio::test]
-    async fn http_client_gives_up_on_a_gateway_that_never_answers() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}/v1/manifest", listener.local_addr().unwrap());
-        let _silent = tokio::spawn(async move {
-            let mut held = Vec::new();
-            while let Ok((stream, _)) = listener.accept().await {
-                held.push(stream);
-            }
-        });
-        let http = http_client_with(Duration::from_secs(5), Duration::from_millis(300)).unwrap();
-        let started = std::time::Instant::now();
-        let error = http.get(&url).send().await.unwrap_err();
-        assert!(error.is_timeout(), "{error}");
-        assert!(started.elapsed() < Duration::from_secs(5));
     }
 
     #[tokio::test]
@@ -11105,23 +10057,6 @@ mod tests {
     }
 
     #[test]
-    fn home_write_replaces_a_file_and_leaves_no_temporary_file() {
-        let dir = tempfile::tempdir().unwrap();
-        let home = Home(dir.path().to_path_buf());
-        home.write("enrolment.json", b"first").unwrap();
-        home.write("enrolment.json", b"second").unwrap();
-        assert_eq!(
-            std::fs::read(home.file("enrolment.json")).unwrap(),
-            b"second"
-        );
-        let names: Vec<_> = std::fs::read_dir(dir.path())
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name())
-            .collect();
-        assert_eq!(names, ["enrolment.json"]);
-    }
-
-    #[test]
     fn manifest_changes_list_the_minimum_client_version() {
         let old = Manifest::parse(DEMO_MANIFEST.as_bytes()).unwrap();
         let new_toml = DEMO_MANIFEST.replace(
@@ -12561,21 +11496,6 @@ grace = "1d"
         );
     }
 
-    #[test]
-    fn the_reading_copy_is_in_the_home_until_the_question_is_answered() {
-        let dir = tempfile::tempdir().unwrap();
-        let home = Home(dir.path().to_path_buf());
-        let copy = ReadingCopy::write(&home, "manifest_version = 1\n").unwrap();
-        assert!(copy.0.is_absolute());
-        assert_eq!(
-            fs::read_to_string(&copy.0).unwrap(),
-            "manifest_version = 1\n"
-        );
-        let path = copy.0.clone();
-        drop(copy);
-        assert!(!path.exists());
-    }
-
     #[tokio::test]
     async fn a_scheduled_run_follows_the_signed_manifest_while_an_accept_is_pending() {
         let (_probe, open) = open_probe();
@@ -13268,257 +12188,6 @@ grace = "1d"
             changed.steps
         );
         assert!(!DeviceConfig::load(&fixture.home).unwrap().setup_answered);
-    }
-
-    #[test]
-    fn every_command_chooses_what_it_does_to_the_home() {
-        let join = |preview, json| Command::Join {
-            invitation: Some("opi1:x".into()),
-            yes: true,
-            software_key: false,
-            no_wait: false,
-            preview,
-            json,
-            auto_send: None,
-            confirm_first_send: None,
-        };
-        let check = |dry_run, json| Command::Check {
-            dry_run,
-            timings: false,
-            json,
-        };
-        let on = |dry_run| Command::Schedule {
-            command: schedule::Command::On {
-                system: false,
-                user: true,
-                dry_run,
-                user_home: None,
-            },
-        };
-        let off = |dry_run| Command::Schedule {
-            command: schedule::Command::Off {
-                dry_run,
-                system: false,
-            },
-        };
-        let run_tick = |system| Command::Schedule {
-            command: schedule::Command::Run {
-                system,
-                user_home: None,
-            },
-        };
-        let log = |command| Command::Log { command };
-        let table = [
-            (join(false, false), HomeAccess::Writes),
-            (join(false, true), HomeAccess::Writes),
-            (join(true, false), HomeAccess::Reads),
-            (check(false, false), HomeAccess::Writes),
-            (check(false, true), HomeAccess::Writes),
-            (check(true, false), HomeAccess::Reads),
-            (
-                Command::Accept {
-                    yes: true,
-                    preview: false,
-                    hash: None,
-                },
-                HomeAccess::Writes,
-            ),
-            (
-                Command::Accept {
-                    yes: false,
-                    preview: true,
-                    hash: None,
-                },
-                HomeAccess::Reads,
-            ),
-            (on(false), HomeAccess::Writes),
-            (on(true), HomeAccess::Reads),
-            (off(false), HomeAccess::Writes),
-            (off(true), HomeAccess::Reads),
-            (run_tick(false), HomeAccess::Tick),
-            (run_tick(true), HomeAccess::Own),
-            (log(LogCommand::Head), HomeAccess::Reads),
-            (
-                log(LogCommand::Show {
-                    json: false,
-                    limit: None,
-                }),
-                HomeAccess::Reads,
-            ),
-            (
-                log(LogCommand::Show {
-                    json: true,
-                    limit: Some(5),
-                }),
-                HomeAccess::Reads,
-            ),
-            (log(LogCommand::Prove { index: None }), HomeAccess::Writes),
-            (Command::DeleteDeviceKey, HomeAccess::Writes),
-            (
-                Command::Uninstall {
-                    dry_run: true,
-                    yes: false,
-                    json: false,
-                },
-                HomeAccess::Reads,
-            ),
-            (
-                Command::Uninstall {
-                    dry_run: false,
-                    yes: true,
-                    json: false,
-                },
-                HomeAccess::Own,
-            ),
-        ];
-        for (command, access) in table {
-            assert_eq!(home_access(&command), access, "{command:?}");
-        }
-    }
-
-    #[tokio::test]
-    async fn a_writing_command_fails_while_another_holds_the_home_and_a_dry_run_takes_no_lock() {
-        home_lock::set_wait_for_tests(Duration::from_millis(150));
-        let dir = tempfile::tempdir().unwrap();
-        let home = dir.path().join("client");
-        let invoke = |command| Invocation {
-            home: Some(home.clone()),
-            insecure_dev: false,
-            command,
-        };
-        let writing = [
-            Command::Join {
-                invitation: Some("opi1:x".into()),
-                yes: true,
-                software_key: false,
-                no_wait: false,
-                preview: false,
-                json: false,
-                auto_send: None,
-                confirm_first_send: None,
-            },
-            Command::Join {
-                invitation: Some("opi1:x".into()),
-                yes: true,
-                software_key: false,
-                no_wait: true,
-                preview: false,
-                json: true,
-                auto_send: None,
-                confirm_first_send: None,
-            },
-            Command::Check {
-                dry_run: false,
-                timings: false,
-                json: false,
-            },
-            Command::Check {
-                dry_run: false,
-                timings: false,
-                json: true,
-            },
-            Command::Accept {
-                yes: true,
-                preview: false,
-                hash: None,
-            },
-            Command::Schedule {
-                command: schedule::Command::On {
-                    system: false,
-                    user: true,
-                    dry_run: false,
-                    user_home: None,
-                },
-            },
-            Command::Schedule {
-                command: schedule::Command::Off {
-                    dry_run: false,
-                    system: false,
-                },
-            },
-            Command::Log {
-                command: LogCommand::Prove { index: None },
-            },
-            Command::DeleteDeviceKey,
-        ];
-        let held = home_lock::exclusive(&home).unwrap();
-        for command in writing {
-            assert_eq!(home_access(&command), HomeAccess::Writes, "{command:?}");
-            let error = run(invoke(command.clone()), &executable())
-                .await
-                .expect_err(&format!("{command:?} waits and then fails"));
-            assert!(
-                format!("{error:#}").contains("Nothing was changed"),
-                "{command:?}: {error:#}"
-            );
-        }
-        // A tick of the user job skips its run.
-        let tick = Command::Schedule {
-            command: schedule::Command::Run {
-                system: false,
-                user_home: None,
-            },
-        };
-        assert_eq!(
-            run(invoke(tick), &executable()).await.unwrap(),
-            ExitCode::SUCCESS
-        );
-        assert!(!home.exists(), "nothing wrote the home");
-        // An app reaches the same lock through its session.
-        let session = Session::open(Some(home.clone()), executable()).unwrap();
-        for error in [
-            session.schedule(true).await.unwrap_err(),
-            session.schedule(false).await.unwrap_err(),
-            session.check().await.map(|_| ()).unwrap_err(),
-            session.accept(None).await.unwrap_err(),
-            session
-                .join(
-                    "opi1:x",
-                    JoinChoices::default(),
-                    std::future::pending(),
-                    |_| {},
-                )
-                .await
-                .map(|_| ())
-                .unwrap_err(),
-        ] {
-            assert!(
-                format!("{error:#}").contains("Nothing was changed"),
-                "{error:#}"
-            );
-        }
-        drop(held);
-    }
-
-    #[tokio::test]
-    async fn a_dry_run_makes_no_lock_file() {
-        let dir = tempfile::tempdir().unwrap();
-        let home = dir.path().join("client");
-        let lock_file = home_lock::lock_path(&home);
-        for command in [
-            Command::Schedule {
-                command: schedule::Command::Off {
-                    dry_run: true,
-                    system: false,
-                },
-            },
-            Command::Uninstall {
-                dry_run: true,
-                yes: false,
-                json: false,
-            },
-        ] {
-            let _ = run(
-                Invocation {
-                    home: Some(home.clone()),
-                    insecure_dev: false,
-                    command: command.clone(),
-                },
-                &executable(),
-            )
-            .await;
-            assert!(!lock_file.exists(), "{command:?} made a lock file");
-        }
     }
 
     #[tokio::test]
@@ -15363,86 +14032,6 @@ grace = "1d"
             "{error:#}"
         );
         assert!(!home.file("enrolment.json").exists(), "written again");
-    }
-
-    #[tokio::test]
-    async fn a_command_that_reads_writes_nothing_where_the_vpn_files_are() {
-        let dir = tempfile::tempdir().unwrap();
-        let home = Home(dir.path().join("client"));
-        // A home that an interrupted VPN install left: a removal that is marked and not finished, a
-        // flat copy and a generation. A command that holds the home lock repairs it; no other one
-        // does, whatever its flags say.
-        std::fs::create_dir_all(home.file("vpn/111-22")).unwrap();
-        std::fs::write(home.file("vpn/111-22/ca.pem"), "ca").unwrap();
-        std::fs::write(home.file("vpn/111-22/vpn-cert.pem"), "certificate").unwrap();
-        std::fs::write(home.file("vpn/current"), "111-22").unwrap();
-        std::fs::write(home.file(VPN_REMOVAL_MARKER), "removing\n").unwrap();
-        std::fs::write(home.file(VPN_FILES[0]), "interrupted flat copy").unwrap();
-        let before = listing(dir.path());
-        let commands = [
-            Command::Check {
-                dry_run: true,
-                timings: false,
-                json: false,
-            },
-            Command::Schedule {
-                command: schedule::Command::Status,
-            },
-            Command::Schedule {
-                command: schedule::Command::On {
-                    system: false,
-                    user: true,
-                    dry_run: true,
-                    user_home: None,
-                },
-            },
-            Command::Schedule {
-                command: schedule::Command::Off {
-                    dry_run: true,
-                    system: false,
-                },
-            },
-            Command::Log {
-                command: LogCommand::Head,
-            },
-            Command::Log {
-                command: LogCommand::Show {
-                    json: true,
-                    limit: None,
-                },
-            },
-            Command::Log {
-                command: LogCommand::Show {
-                    json: false,
-                    limit: None,
-                },
-            },
-            Command::Uninstall {
-                dry_run: true,
-                yes: false,
-                json: true,
-            },
-        ];
-        for command in commands {
-            assert!(
-                !recovers_vpn_first(&command),
-                "{command:?} must not repair the VPN files"
-            );
-            let _ = run(
-                Invocation {
-                    home: Some(home.0.clone()),
-                    insecure_dev: false,
-                    command: command.clone(),
-                },
-                &executable(),
-            )
-            .await;
-            assert_eq!(
-                listing(dir.path()),
-                before,
-                "{command:?} wrote a file, a marker or a lock file"
-            );
-        }
     }
 
     #[test]
