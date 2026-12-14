@@ -3,7 +3,7 @@
 //! thread, so a claim lock that a call holds never blocks the window.
 
 use crate::client::JobProgram;
-use crate::lang::Lang;
+use crate::lang::{self, Lang, MenuBar};
 use crate::ownership::{self, Consent, JobScope, OtherCopy};
 use crate::update;
 use crate::words::{OpenStep, Words};
@@ -301,6 +301,9 @@ pub struct Opened {
     pub warning: Option<String>,
     /// The client uninstall has a step to do on this computer.
     pub removable: bool,
+    /// Why the menu bar item could not be turned on at this open. The switch on the status card
+    /// shows it.
+    pub tray_error: Option<String>,
 }
 
 impl Opened {
@@ -739,6 +742,7 @@ pub async fn inspect(
     let removable = session
         .uninstall_plan()
         .map_or(true, |plan| plan.has_work());
+    let tray_error = keep_tray(&installed).await.err();
     progress(OpenStep::Copies);
     let others =
         tokio::task::spawn_blocking(move || find_other_copies(&runner, &installed, &bundled))
@@ -750,7 +754,91 @@ pub async fn inspect(
         active: job.filter(|_| !moved),
         warning,
         removable,
+        tray_error,
     })
+}
+
+/// The menu bar item of the app that holds `exe`: `Contents/Helpers/open-pact-tray` of its bundle.
+/// `None` off macOS, and for a program that no bundle holds, such as a test binary.
+pub fn tray_path(exe: &Path) -> Option<PathBuf> {
+    if !cfg!(target_os = "macos") {
+        return None;
+    }
+    let tray = exe
+        .parent()?
+        .parent()?
+        .join("Helpers")
+        .join("open-pact-tray");
+    tray.is_file().then_some(tray)
+}
+
+/// The menu bar item of this app, when it has one.
+pub fn own_tray() -> Option<PathBuf> {
+    std::env::current_exe().ok().and_then(|exe| tray_path(&exe))
+}
+
+/// Turns the menu bar item of this device on, as the owner saved it: nothing happens for an app
+/// with no item, a device that has not joined (the library checks the enrolment under its lock),
+/// or an owner who hid the item. The calls that run `launchctl` go through `blocking`, as the
+/// rest of the open does.
+pub async fn keep_tray(installed: &Path) -> Result<(), String> {
+    let Some(tray) = own_tray() else {
+        return Ok(());
+    };
+    if lang::start_menu_bar(lang::settings_path().as_deref()) == MenuBar::Hidden {
+        return Ok(());
+    }
+    let installed = installed.to_path_buf();
+    blocking(move || real_menu_bar_agent(&installed, &tray, MenuBar::Shown)).await
+}
+
+/// What puts the menu bar item agent in place (`Shown`) or takes it away (`Hidden`), given the
+/// installed command line tool and the item. A GUI check gives another one, so it never reaches the
+/// launchd of the person who runs it. It runs on a thread of `blocking`.
+pub type MenuBarAgent = fn(&Path, &Path, MenuBar) -> Result<(), String>;
+
+/// The agent of the user's launchd.
+pub fn real_menu_bar_agent(installed: &Path, tray: &Path, choice: MenuBar) -> Result<(), String> {
+    let session = session(installed)?;
+    match choice {
+        MenuBar::Shown => tokio::runtime::Handle::current()
+            .block_on(session.ensure_tray(tray))
+            .map(drop),
+        MenuBar::Hidden => session.remove_tray().map(drop),
+    }
+    .map_err(|error| format!("{error:#}"))
+}
+
+/// What the switch of the menu bar item did.
+#[derive(Debug, PartialEq, Eq)]
+pub struct MenuBarChange {
+    /// The choice is in the settings file. When it is not, nothing else ran.
+    pub saved: bool,
+    /// Why the save or the agent failed, in the words that the window shows.
+    pub error: Option<String>,
+}
+
+/// Saves `choice`, and only then puts the agent in place or removes it, so an agent never outlives
+/// a hide that was not saved. A failed agent leaves the saved choice: the item reads it at its next
+/// start, and hides itself when the choice is Hidden.
+pub fn change_menu_bar(
+    settings: Option<&Path>,
+    installed: &Path,
+    tray: &Path,
+    choice: MenuBar,
+    agent: MenuBarAgent,
+    words: &Words,
+) -> MenuBarChange {
+    if let Some(failure) = lang::save_menu_bar(settings, choice) {
+        return MenuBarChange {
+            saved: false,
+            error: Some(failure.text(words)),
+        };
+    }
+    MenuBarChange {
+        saved: true,
+        error: agent(installed, tray, choice).err(),
+    }
 }
 
 /// What the app does at start: the installed copy matches the bundled one, then `inspect`.
@@ -1078,6 +1166,7 @@ mod tests {
             active: None,
             warning: None,
             removable: false,
+            tray_error: None,
         };
         assert_eq!(opened.resume_join(), Some(()));
         let settled = Opened {
@@ -1086,8 +1175,87 @@ mod tests {
             active: None,
             warning: None,
             removable: false,
+            tray_error: None,
         };
         assert_eq!(settled.resume_join(), None);
+    }
+
+    #[test]
+    fn the_menu_bar_item_is_the_helper_of_the_bundle_that_holds_the_app() {
+        let temp = tempfile::tempdir().unwrap();
+        let app = temp.path().join("Example.app/Contents/MacOS/example");
+        assert_eq!(tray_path(&app), None);
+        let helpers = temp.path().join("Example.app/Contents/Helpers");
+        std::fs::create_dir_all(&helpers).unwrap();
+        std::fs::write(helpers.join("open-pact-tray"), "").unwrap();
+        assert_eq!(
+            tray_path(&app),
+            cfg!(target_os = "macos").then(|| helpers.join("open-pact-tray"))
+        );
+    }
+
+    fn stub_agent_ok(_: &Path, _: &Path, _: MenuBar) -> Result<(), String> {
+        AGENT_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn stub_agent_fails(_: &Path, _: &Path, _: MenuBar) -> Result<(), String> {
+        AGENT_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Err("launchd said no".into())
+    }
+
+    static AGENT_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    #[test]
+    fn the_switch_saves_the_choice_before_it_runs_the_agent() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let temp = tempfile::tempdir().unwrap();
+        let settings = temp.path().join("settings.json");
+        let tool = temp.path().join("open-pact-client");
+        let tray = temp.path().join("open-pact-tray");
+        let words = &crate::words::EN;
+        let calls = || AGENT_CALLS.load(SeqCst);
+        let before = calls();
+        let hidden = change_menu_bar(
+            Some(&settings),
+            &tool,
+            &tray,
+            MenuBar::Hidden,
+            stub_agent_ok,
+            words,
+        );
+        assert_eq!(
+            hidden,
+            MenuBarChange {
+                saved: true,
+                error: None
+            }
+        );
+        assert_eq!(calls(), before + 1);
+        assert_eq!(lang::start_menu_bar(Some(&settings)), MenuBar::Hidden);
+        // The agent fails after the save: the choice stays, and the reason is shown.
+        let failed = change_menu_bar(
+            Some(&settings),
+            &tool,
+            &tray,
+            MenuBar::Shown,
+            stub_agent_fails,
+            words,
+        );
+        assert_eq!(
+            failed,
+            MenuBarChange {
+                saved: true,
+                error: Some("launchd said no".into())
+            }
+        );
+        assert_eq!(lang::start_menu_bar(Some(&settings)), MenuBar::Shown);
+        // A save that fails stops before the agent: a hide that is not saved removes nothing.
+        let before = calls();
+        let unsaved = change_menu_bar(None, &tool, &tray, MenuBar::Hidden, stub_agent_ok, words);
+        assert!(!unsaved.saved);
+        assert!(unsaved.error.is_some());
+        assert_eq!(calls(), before);
     }
 
     #[test]

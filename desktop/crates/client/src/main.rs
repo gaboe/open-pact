@@ -6,6 +6,7 @@ use gpui_component::{
     button::{Button, ButtonVariants},
     checkbox::Checkbox,
     input::{Input, InputState},
+    switch::Switch,
 };
 use gpui_kit_assets::IconName;
 use open_pact_client::{
@@ -1139,6 +1140,20 @@ struct AppView {
     /// The order of the background saves of the language and of the theme.
     language_saves: runner::file_lock::Latest,
     theme_saves: runner::file_lock::Latest,
+    /// The menu bar item that this app ships (`Contents/Helpers/open-pact-tray`), or none: the
+    /// status card shows its switch only for an app that has one.
+    tray: Option<PathBuf>,
+    /// The saved choice that the switch shows. Only the settings file decides it.
+    menu_bar: lang::MenuBar,
+    /// A change of the switch runs: the switch waits for it, so two changes never overlap.
+    menu_bar_busy: bool,
+    /// Why the item could not be turned on or off. It is worded when shown.
+    menu_bar_error: Option<String>,
+    /// The settings file of the switch, and what puts the item in place. A GUI check points them at
+    /// a temp file and a stub, so it never reaches the settings or the launchd of the person who
+    /// runs it.
+    menu_bar_settings: Option<PathBuf>,
+    menu_bar_agent: engine::MenuBarAgent,
     /// The zip copy of this app that an earlier install left behind, when this one is the package.
     old_copy: Option<PathBuf>,
     /// The client uninstall has a step to do here. The invitation screen offers the removal then.
@@ -1282,6 +1297,12 @@ impl AppView {
             notes_fetch: whats_new::fetch_notes,
             language_saves: Default::default(),
             theme_saves: Default::default(),
+            tray: None,
+            menu_bar: lang::MenuBar::Shown,
+            menu_bar_busy: false,
+            menu_bar_error: None,
+            menu_bar_settings: lang::settings_path(),
+            menu_bar_agent: engine::real_menu_bar_agent,
             old_copy: None,
             removable: false,
             package: false,
@@ -1393,6 +1414,66 @@ impl AppView {
         cx.notify();
     }
 
+    /// The "Show in menu bar" switch: saves the choice, then puts the item in place or takes it
+    /// away. The engine runs both off the window thread. A save that fails changes nothing, and the
+    /// switch keeps what the file says. An item that cannot be turned on or off keeps the saved
+    /// choice and shows the reason under the switch.
+    fn set_menu_bar(&mut self, choice: lang::MenuBar, cx: &mut Context<Self>) {
+        let Some(tray) = self.tray.clone() else {
+            return;
+        };
+        if self.menu_bar_busy {
+            return;
+        }
+        self.menu_bar_busy = true;
+        self.menu_bar_error = None;
+        let (settings, installed, agent) = (
+            self.menu_bar_settings.clone(),
+            self.installed.clone(),
+            self.menu_bar_agent,
+        );
+        let words = self.lang.words();
+        let reply = self.engine.call(
+            "Menu bar item",
+            |change: &engine::MenuBarChange, _| match &change.error {
+                Some(error) => error.clone(),
+                None => "Done".to_owned(),
+            },
+            async move {
+                engine::blocking(move || {
+                    Ok(engine::change_menu_bar(
+                        settings.as_deref(),
+                        &installed,
+                        &tray,
+                        choice,
+                        agent,
+                        words,
+                    ))
+                })
+                .await
+            },
+        );
+        cx.spawn(async move |this, cx| {
+            let change = reply.await;
+            this.update(cx, |view, cx| {
+                view.menu_bar_busy = false;
+                match change {
+                    Ok(change) => {
+                        if change.saved {
+                            view.menu_bar = choice;
+                        }
+                        view.menu_bar_error = change.error;
+                    }
+                    Err(error) => view.menu_bar_error = Some(error),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
     /// Shows the window in `theme` and saves the choice on the background. A save that fails keeps
     /// `theme` for this run, and the banner says why.
     fn set_theme(&mut self, theme: ThemeChoice, cx: &mut Context<Self>) {
@@ -1493,60 +1574,68 @@ impl AppView {
                     },
                     Outcome::summary,
                     async move {
-                        let session = session_of(&installed)?;
-                        let choices = JoinChoices {
-                            software_key: false,
-                            no_wait: false,
-                            // The owner approved the list, with its job, when they signed. A list that
-                            // was approved on the Approve screen carries its own choice.
-                            // The app has no checkbox here: the raw choice is on. The approved list carries its own
-                            // sending line, and the client never reads `false` out of a manifest without [schedule].
-                            auto_send: true,
-                            // The join signs the manifest the owner read, or nothing.
-                            manifest_hash,
-                            // A join that holds no saved list asks for approval first. The command does
-                            // the list that was shown only while it is still that list.
-                            approved,
-                            // The store of the list the owner approved: the join keeps to it.
-                            key_store,
-                            key_reuse,
-                        };
-                        let cancel = std::future::pending::<()>();
-                        let joined = if invitation.is_empty() {
-                            session.resume_join(choices, cancel, on_step()).await
-                        } else {
-                            session.join(&invitation, choices, cancel, on_step()).await
-                        };
-                        let joined = match joined {
-                            Ok(joined) => joined,
-                            Err(error) => {
-                                let failure = join_failure(&error, &invitation);
-                                // The step 3 reason, when the join got that far, stays on the card.
-                                let reason = crate::key_reason_of(
-                                    &steps_after.lock().unwrap_or_else(|e| e.into_inner()),
-                                );
-                                match failure {
-                                    Ok(Outcome::ApprovalNeeded(approved, _)) => {
-                                        return Ok(Outcome::ApprovalNeeded(approved, reason));
+                        let kept = installed.clone();
+                        let ended: Result<Outcome, String> = async move {
+                            let session = session_of(&installed)?;
+                            let choices = JoinChoices {
+                                software_key: false,
+                                no_wait: false,
+                                // The owner approved the list, with its job, when they signed. A list that
+                                // was approved on the Approve screen carries its own choice.
+                                // The app has no checkbox here: the raw choice is on. The approved list carries its own
+                                // sending line, and the client never reads `false` out of a manifest without [schedule].
+                                auto_send: true,
+                                // The join signs the manifest the owner read, or nothing.
+                                manifest_hash,
+                                // A join that holds no saved list asks for approval first. The command does
+                                // the list that was shown only while it is still that list.
+                                approved,
+                                // The store of the list the owner approved: the join keeps to it.
+                                key_store,
+                                key_reuse,
+                            };
+                            let cancel = std::future::pending::<()>();
+                            let joined = if invitation.is_empty() {
+                                session.resume_join(choices, cancel, on_step()).await
+                            } else {
+                                session.join(&invitation, choices, cancel, on_step()).await
+                            };
+                            let joined = match joined {
+                                Ok(joined) => joined,
+                                Err(error) => {
+                                    let failure = join_failure(&error, &invitation);
+                                    // The step 3 reason, when the join got that far, stays on the card.
+                                    let reason = crate::key_reason_of(
+                                        &steps_after.lock().unwrap_or_else(|e| e.into_inner()),
+                                    );
+                                    match failure {
+                                        Ok(Outcome::ApprovalNeeded(approved, _)) => {
+                                            return Ok(Outcome::ApprovalNeeded(approved, reason));
+                                        }
+                                        Ok(_) => return failure,
+                                        Err(_) => {}
                                     }
-                                    Ok(_) => return failure,
-                                    Err(_) => {}
+                                    // The screen shows the saved state, not what the join hoped for. It
+                                    // comes from one read, which also gives the reason when it is unknown.
+                                    return failed_join_of(
+                                        &error,
+                                        failure,
+                                        read_status(&session).await,
+                                        reason,
+                                    );
                                 }
-                                // The screen shows the saved state, not what the join hoped for. It
-                                // comes from one read, which also gives the reason when it is unknown.
-                                return failed_join_of(
-                                    &error,
-                                    failure,
-                                    read_status(&session).await,
-                                    reason,
-                                );
-                            }
-                        };
-                        let status = status_of(&session).await?;
-                        let reason = crate::key_reason_of(
-                            &steps_after.lock().unwrap_or_else(|e| e.into_inner()),
-                        );
-                        Ok(Outcome::Joined(status, joined.claim, reason))
+                            };
+                            let status = status_of(&session).await?;
+                            let reason = crate::key_reason_of(
+                                &steps_after.lock().unwrap_or_else(|e| e.into_inner()),
+                            );
+                            Ok(Outcome::Joined(status, joined.claim, reason))
+                        }
+                        .await;
+                        // The menu bar item comes up in the session of the join, whatever the join
+                        // gave. A failure here shows at the next open, under the switch.
+                        let _ = engine::keep_tray(&kept).await;
+                        ended
                     },
                 ),
             Operation::Restart(link) => {
@@ -2713,6 +2802,7 @@ impl AppView {
         self.others = opened.others;
         self.active = opened.active;
         self.error = opened.warning.map(Notice::Text);
+        self.menu_bar_error = opened.tray_error;
         self.show_status(opened.status);
     }
 
@@ -4540,6 +4630,8 @@ fn main() {
                 app.just_updated = just_updated;
                 app.old_copy = old_copy;
                 app.package = package;
+                app.tray = engine::own_tray();
+                app.menu_bar = lang::start_menu_bar(app.menu_bar_settings.as_deref());
                 app.status_clock = Some(AppView::status_clock(cx));
                 let exe = std::env::current_exe().unwrap_or_default();
                 app.windows = cfg!(windows);

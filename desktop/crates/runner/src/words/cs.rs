@@ -137,6 +137,7 @@ pub const WORDS: Words = Words {
                 "Aktualizace pomocného programu",
             ),
             ("Remove preview", "Seznam k odebrání"),
+            ("Menu bar item", "Ikona v řádku nabídek"),
             (
                 "Move the scheduled task to the job program",
                 "Přesun úlohy na pozadí",
@@ -450,6 +451,10 @@ pub const WORDS: Words = Words {
         none_saved_yet: "Zatím žádný",
         approval: "Schválení od IT",
         scheduled_job: "Úloha na pozadí",
+        menu_bar: "Zobrazit v řádku nabídek",
+        menu_bar_failed: |error: &str| {
+            format!("Ikonu v řádku nabídek se nepodařilo změnit: {error}")
+        },
         install_job_administrator: "Nastavit (jako správce)",
         what_is_checked: "Pravidla firmy",
         signed_by_you: "Odsouhlasili jste verzi",
@@ -1908,6 +1913,10 @@ const LIBRARY: &[(&str, &str)] = &[
     (
         "Turn off automatic sending: remove the {}.",
         "Vypnout automatické kontroly: odebrat {}.",
+    ),
+    (
+        "Remove the menu bar item ({}).",
+        "Odebrat ikonu v řádku nabídek ({}).",
     ),
     (
         "Delete the device key ({}). This device can no longer sign claims.",
