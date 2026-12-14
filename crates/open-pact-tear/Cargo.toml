@@ -1,0 +1,37 @@
+[package]
+name = "open-pact-tear"
+version = "0.0.0"
+description = "Tear model test of claim, gateway and certificate (test only, never released)"
+edition = "2024"
+rust-version = "1.89"
+license = "MIT"
+publish = false
+
+# Its own workspace: the root workspace, its lock file, `cargo deny` and the PR checks never see
+# tear-host. The root Cargo.toml lists this folder in `exclude`.
+[workspace]
+
+[dependencies]
+open-pact-core = { path = "../open-pact-core" }
+# Pinned to one revision. README.md names the same revision for the tear CLI.
+tear-host = { git = "https://github.com/anomalyco/tear", rev = "d1cb093381c114b1cdd38c99385efd85478fdabc" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+time = { version = "0.3", features = ["parsing", "formatting"] }
+postgres = "0.19"
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "aws_lc_rs", "pem"] }
+x509-parser = "0.18"
+tempfile = "3"
+base64 = "0.23"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+dbg_macro = "deny"
+todo = "deny"
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+print_stdout = "deny"
+print_stderr = "deny"

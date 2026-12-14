@@ -1,7 +1,7 @@
 [workspace]
 resolver = "3"
 members = ["crates/*"]
-exclude = ["desktop"]
+exclude = ["desktop", "crates/open-pact-tear"]
 
 [workspace.package]
 version = "0.13.0"

@@ -1,0 +1,50 @@
+name: tear
+
+# A model test of claim, gateway and certificate (crates/open-pact-tear). It runs only by hand:
+# it needs tear and a database, and it takes minutes, so it is not a check of a pull request.
+on:
+  workflow_dispatch:
+    inputs:
+      runs:
+        description: How many seeded action sequences to run
+        required: false
+        default: "200"
+
+permissions:
+  contents: read
+
+jobs:
+  model:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17-alpine
+        # Throwaway database with fictional development credentials.
+        env:
+          POSTGRES_USER: pact
+          POSTGRES_PASSWORD: pact
+          POSTGRES_DB: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U pact"
+          --health-interval 2s
+          --health-timeout 3s
+          --health-retries 30
+    steps:
+      - uses: actions/checkout@v6
+      - name: Install the Rust toolchain
+        run: rustup toolchain install --no-self-update
+      # The same revision as tear-host in crates/open-pact-tear/Cargo.toml.
+      - name: Install tear
+        run: cargo install --locked --git https://github.com/anomalyco/tear --rev d1cb093381c114b1cdd38c99385efd85478fdabc tear-cli
+      - name: Build the real gateway and client
+        run: cargo build -p open-pact-gateway -p open-pact-client
+      - name: Model test
+        working-directory: crates/open-pact-tear
+        env:
+          TEAR_MODEL_PG: 127.0.0.1:5432
+          OPEN_PACT_GATEWAY_BIN: ${{ github.workspace }}/target/debug/open-pact-gateway
+          OPEN_PACT_CLIENT_BIN: ${{ github.workspace }}/target/debug/open-pact-client
+          RUNS: ${{ inputs.runs }}
+        run: tear test Cargo.toml --runs "$RUNS"
