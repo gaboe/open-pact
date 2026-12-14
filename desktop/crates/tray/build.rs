@@ -1,4 +1,4 @@
-//! Rasterizes the menu bar icons into `OUT_DIR` at 18 and 36 pixels, so the item can load them
+//! Rasterizes the menu bar icons into `OUT_DIR` at 36 pixels, so the item can load them
 //! without a runtime SVG parser. The SVG files stay the source.
 
 use resvg::{tiny_skia, usvg};
@@ -16,8 +16,9 @@ const ICONS: [&str; 8] = [
     "menubar-blocked-dark",
 ];
 
-/// The pixel sizes of a menu bar icon: one point and its Retina twin.
-const SIZES: [u32; 2] = [18, 36];
+/// The pixel size of a menu bar icon: the Retina size of an 18 point icon. The item shows it at 18
+/// points, and a screen with one pixel per point scales it down.
+const SIZES: [u32; 1] = [36];
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let manifest = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR")?);

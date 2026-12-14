@@ -1,4 +1,5 @@
-//! The model of the macOS menu bar item of the client app: what it shows for a state. It holds no
-//! AppKit code, so it runs and tests on every OS.
+//! The macOS menu bar item of the client app. The model and the start rules hold no AppKit code, so
+//! they run and test on every OS; the AppKit layer is in the binary.
 
 pub mod model;
+pub mod run;

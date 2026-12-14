@@ -1695,6 +1695,7 @@ checksum = "1e0e367e4e7da84520dedcac1901e4da967309406d1e51017ae1abfb97adbd38"
 dependencies = [
  "bitflags 2.13.2",
  "block2 0.6.2",
+ "libc",
  "objc2 0.6.5",
 ]
 
@@ -5186,9 +5187,17 @@ dependencies = [
 name = "open-pact-tray"
 version = "0.13.0"
 dependencies = [
+ "anyhow",
+ "block2 0.6.2",
+ "dispatch2",
+ "objc2 0.6.5",
+ "objc2-app-kit 0.3.2",
+ "objc2-foundation 0.3.2",
  "open-pact-client",
  "resvg",
  "runner",
+ "serde_json",
+ "tempfile",
  "time",
 ]
 

@@ -111,6 +111,12 @@ impl Session {
         }
     }
 
+    /// The id of the menu bar item agent of this home. launchd gives it to the item it starts as
+    /// `XPC_SERVICE_NAME`, so the item can tell that launchd started it.
+    pub fn tray_label(&self) -> Result<String> {
+        crate::tray::label(&self.home.0)
+    }
+
     /// Removes the menu bar item agent of this home: the file first, then the bootout. `true` when
     /// there was one.
     pub fn remove_tray(&self) -> Result<bool> {

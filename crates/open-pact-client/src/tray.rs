@@ -260,7 +260,7 @@ impl Launchd {
 }
 
 /// The id of the agent of `home`.
-fn label(home: &Path) -> Result<String> {
+pub(crate) fn label(home: &Path) -> Result<String> {
     let home = schedule::schedule_home(home, true)?;
     Ok(format!(
         "org.open-pact.tray.{}",
