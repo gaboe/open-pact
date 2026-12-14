@@ -1,8 +1,7 @@
 //! Fixtures shared by the unit tests of this crate.
 
+#[cfg(unix)]
 use crate::JoinAction;
-#[cfg(windows)]
-use crate::VPN_DIR;
 use crate::check::check;
 use crate::check::check_preview;
 use crate::device_config::DeviceConfig;
@@ -19,6 +18,8 @@ use crate::json_out::JoinStep;
 use crate::log_command::commitment;
 use crate::log_sync::Pins;
 use crate::session::Session;
+#[cfg(windows)]
+use crate::vpn::VPN_DIR;
 use crate::{checks, claim, device_config, json_out, schedule};
 use anyhow::Result;
 use open_pact_core::{

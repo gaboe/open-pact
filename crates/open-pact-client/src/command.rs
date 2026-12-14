@@ -5,7 +5,7 @@ use crate::{schedule, status};
 use std::path::{Path, PathBuf};
 
 /// What a command line asks for, after a parser read it. The CLI maps its arguments to this and
-/// calls [`run`]; the library has no parser of its own.
+/// calls [`run`](crate::run); the library has no parser of its own.
 #[derive(Clone, Debug)]
 pub struct Invocation {
     /// Directory for keys, the signed manifest and logs [default: ~/.config/open-pact]
@@ -104,7 +104,7 @@ pub enum LogCommand {
     Prove {
         index: Option<u64>,
     },
-    /// `json`: print the sends as one document ([`SentData`]), newest first; `limit` keeps the
+    /// `json`: print the sends as one document ([`SentData`](crate::SentData)), newest first; `limit` keeps the
     /// newest ones only (`--json` only).
     Show {
         json: bool,

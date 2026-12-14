@@ -1,4 +1,6 @@
 use super::*;
+#[cfg(unix)]
+use crate::JoinAction;
 use crate::approval::{APPROVAL_POLL_INTERVAL, wait_for_approval};
 use crate::approval::{ApprovalWait, approval_confirmation, approval_exit, approved_next_hint};
 use crate::device_config;
@@ -20,14 +22,17 @@ use crate::session::JoinChoices;
 #[cfg(unix)]
 use crate::test_support::action_names;
 use crate::test_support::{
-    answering_host, approval_fixture, claim_fixture_replying, counting_host, demo_manifest,
-    enrolled_home, enrolled_home_with, grown_checkpoint, json_capture, my_entries_response,
-    plan_inputs, put_gateway_in_enrolment, save_approval, session_of, step_log, valid_pair,
+    answering_host, approval_fixture, claim_fixture_replying, counting_host, enrolled_home,
+    enrolled_home_with, grown_checkpoint, json_capture, my_entries_response,
+    put_gateway_in_enrolment, save_approval, session_of, step_log, valid_pair,
     witnessed_join_fixture, witnessed_manifest,
 };
-use crate::{APPROVAL_NEEDED_CODE, ApprovalNeeded, JoinAction};
+#[cfg(unix)]
+use crate::test_support::{demo_manifest, plan_inputs};
+use crate::{APPROVAL_NEEDED_CODE, ApprovalNeeded};
 use open_pact_core::{Checkpoint, LogHash, ManifestHash, Note, PublicKey};
 use serde_json::json;
+#[cfg(unix)]
 use std::path::PathBuf;
 
 #[cfg(unix)]

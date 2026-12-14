@@ -7,6 +7,8 @@ use crate::test_support::{
     put_gateway_in_enrolment, witnessed_join_fixture, witnessed_manifest,
 };
 use serde_json::Value;
+#[cfg(windows)]
+use std::path::PathBuf;
 use std::time::Duration;
 
 #[cfg(windows)]

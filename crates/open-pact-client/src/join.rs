@@ -7,6 +7,8 @@ pub(crate) mod setup;
 pub(crate) mod wizard;
 
 use crate::ManifestChanged;
+#[cfg(windows)]
+use crate::NeedsElevation;
 use crate::approval::wait_after_join;
 use crate::bail;
 use crate::claim;

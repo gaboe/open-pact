@@ -2,7 +2,9 @@ use super::*;
 use crate::device_config::DeviceConfig;
 #[cfg(unix)]
 use crate::test_support::action_names;
-use crate::test_support::{demo_manifest, plan_inputs, without_schedule};
+#[cfg(unix)]
+use crate::test_support::without_schedule;
+use crate::test_support::{demo_manifest, plan_inputs};
 
 #[cfg(unix)]
 #[test]

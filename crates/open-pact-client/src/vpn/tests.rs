@@ -10,6 +10,8 @@ use crate::test_support::{
     schedule_state, test_ca, test_ca_with, tick_once, unchanged, valid_pair, vpn_table,
 };
 use crate::vpn_names;
+#[cfg(windows)]
+use crate::{Command, Invocation, home_lock, run};
 use open_pact_core::{Checkpoint, Entry, LogHash, Note};
 use serde_json::json;
 use std::process::ExitCode;

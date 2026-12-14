@@ -9,7 +9,9 @@ use anyhow::Result;
 use anyhow::bail;
 use rcgen::{CertificateParams, DistinguishedName, KeyPair};
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(any(unix, all(test, windows)))]
+use std::path::PathBuf;
 
 /// The directory of VPN credential generations, the selected generation, and its files,
 /// CA first.
@@ -561,7 +563,7 @@ impl Home {
     }
 
     #[cfg(windows)]
-    fn recover_vpn(&self) -> Result<()> {
+    pub(crate) fn recover_vpn(&self) -> Result<()> {
         // A command such as uninstall must not recreate a missing home.
         if !home_fs::exists(&self.file(VPN_DIR)) && !self.vpn_removal_pending() {
             return Ok(());
@@ -673,7 +675,7 @@ impl Home {
     }
 
     #[cfg(not(any(unix, windows)))]
-    fn recover_vpn(&self) -> Result<()> {
+    pub(crate) fn recover_vpn(&self) -> Result<()> {
         Ok(())
     }
 }
