@@ -5,6 +5,8 @@ use crate::file_lock;
 use crate::theme::{self, ThemeChoice};
 use crate::words::{self, Words};
 use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::value::RawValue;
+use std::io::ErrorKind;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -74,7 +76,7 @@ pub struct Settings {
 }
 
 /// Whether the menu bar item of the client shows. Shown is the default.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum MenuBar {
     #[default]
@@ -223,13 +225,46 @@ impl Failure {
     }
 }
 
+/// The fields of a settings file, each still as its raw text. A save and the menu bar start read
+/// each field on its own, so a value that does not parse (an unknown language, a number too large
+/// for its field) falls back alone and never costs the other fields.
+#[derive(Deserialize)]
+struct SavedFields {
+    language: Option<Box<RawValue>>,
+    theme: Option<Box<RawValue>>,
+    last_seen_version: Option<Box<RawValue>>,
+    menu_bar: Option<Box<RawValue>>,
+}
+
+impl SavedFields {
+    /// The settings in `text`, each field read on its own. None when `text` is not a JSON object.
+    fn settings_in(text: &str) -> Option<Settings> {
+        let fields: SavedFields = serde_json::from_str(text).ok()?;
+        Some(Settings {
+            language: field(&fields.language),
+            theme: field(&fields.theme).unwrap_or_default(),
+            last_seen_version: field(&fields.last_seen_version),
+            menu_bar: field(&fields.menu_bar).unwrap_or_default(),
+        })
+    }
+}
+
+/// The value of one field, or None when the field is missing or does not parse as `T`.
+fn field<T: serde::de::DeserializeOwned>(raw: &Option<Box<RawValue>>) -> Option<T> {
+    raw.as_deref()
+        .and_then(|raw| serde_json::from_str(raw.get()).ok())
+}
+
 /// The settings that a save keeps. A missing or damaged file keeps the defaults. A file that exists
 /// but cannot be read is no reason to replace it: the save refuses, as the administrator app does,
 /// so that the other choice in the file is not lost.
 fn kept_settings(path: &Path) -> Result<Settings, Failure> {
-    match load(path) {
-        Err(failure @ Failure::Read(_)) => Err(failure),
-        other => Ok(other.unwrap_or_default()),
+    match retry_busy(&[ERROR_SHARING_VIOLATION], || std::fs::read_to_string(path)) {
+        Ok(text) => Ok(SavedFields::settings_in(&text).unwrap_or_default()),
+        Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::InvalidData) => {
+            Ok(Settings::default())
+        }
+        Err(error) => Err(Failure::Read(error.to_string())),
     }
 }
 
@@ -327,15 +362,13 @@ pub fn start_menu_bar(path: Option<&Path>) -> MenuBar {
     }
 }
 
-/// The menu bar choice in the text of a settings file. A text that is not JSON hides the item.
+/// The menu bar choice in the text of a settings file. A text that is not JSON hides the item. The
+/// other fields do not count, so a value that no other field can read cannot hide the item either.
 fn menu_bar_in(text: &str) -> MenuBar {
-    match serde_json::from_str::<serde_json::Value>(text) {
-        Err(_) => MenuBar::Hidden,
-        Ok(value) => match value.get("menu_bar").and_then(serde_json::Value::as_str) {
-            Some("hidden") => MenuBar::Hidden,
-            _ => MenuBar::Shown,
-        },
+    if serde_json::from_str::<serde::de::IgnoredAny>(text).is_err() {
+        return MenuBar::Hidden;
     }
+    SavedFields::settings_in(text).map_or(MenuBar::Shown, |settings| settings.menu_bar)
 }
 
 /// The version that the app started with last, or None when nothing is saved or the file cannot
@@ -561,6 +594,69 @@ mod tests {
         let read = Failure::Read("permission denied".to_owned());
         assert_eq!(read.text(&words::CS), "permission denied");
         assert_eq!(read.text(&words::EN), "permission denied");
+    }
+
+    #[test]
+    fn a_save_keeps_the_other_fields_when_the_language_is_unknown() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let damaged =
+            r#"{"language":"xx","theme":"dark","last_seen_version":"0.13.0","menu_bar":"hidden"}"#;
+        std::fs::write(&path, damaged).unwrap();
+        assert_eq!(start_menu_bar(Some(&path)), MenuBar::Hidden);
+        assert_eq!(save_theme(Some(&path), ThemeChoice::Light), None);
+        let saved = saved_fields(&path);
+        assert_eq!(saved["theme"], "light");
+        assert_eq!(saved["last_seen_version"], "0.13.0");
+        assert_eq!(saved["menu_bar"], "hidden");
+
+        std::fs::write(&path, damaged).unwrap();
+        assert_eq!(save_choice(Some(&path), Lang::Cs), None);
+        let saved = saved_fields(&path);
+        assert_eq!(saved["language"], "cs");
+        assert_eq!(saved["theme"], "dark");
+        assert_eq!(saved["last_seen_version"], "0.13.0");
+        assert_eq!(saved["menu_bar"], "hidden");
+
+        std::fs::write(&path, damaged).unwrap();
+        assert_eq!(save_menu_bar(Some(&path), MenuBar::Shown), None);
+        let saved = saved_fields(&path);
+        assert_eq!(saved["theme"], "dark");
+        assert_eq!(saved["last_seen_version"], "0.13.0");
+        assert_eq!(saved["menu_bar"], "shown");
+    }
+
+    #[test]
+    fn a_foreign_field_does_not_stop_a_save_from_keeping_the_theme() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        std::fs::write(&path, r#"{"theme":"dark","other":1e400}"#).unwrap();
+        assert_eq!(save_theme(Some(&path), ThemeChoice::Light), None);
+        assert_eq!(saved_fields(&path)["theme"], "light");
+    }
+
+    #[test]
+    fn a_foreign_field_or_unknown_value_never_hides_the_menu_bar() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        for (text, expected) in [
+            (
+                r#"{"language":"cs","menu_bar":"shown","other":1e400}"#,
+                MenuBar::Shown,
+            ),
+            (r#"{"menu_bar":"hidden","other":1e400}"#, MenuBar::Hidden),
+            (r#"{"menu_bar":1e400}"#, MenuBar::Shown),
+            (r#"{"menu_bar":"sepia"}"#, MenuBar::Shown),
+            (r#"{"language":"xx","menu_bar":"hidden"}"#, MenuBar::Hidden),
+            ("{not json", MenuBar::Hidden),
+        ] {
+            std::fs::write(&path, text).unwrap();
+            assert_eq!(start_menu_bar(Some(&path)), expected, "{text}");
+        }
+    }
+
+    fn saved_fields(path: &Path) -> serde_json::Value {
+        serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
     }
 
     fn names_in(folder: &Path) -> Vec<std::ffi::OsString> {

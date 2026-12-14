@@ -83,7 +83,7 @@ fn last_check_line(words: &Words, last_check: Option<i64>, offset: UtcOffset) ->
     };
     let when = OffsetDateTime::from_unix_timestamp(seconds)
         .ok()
-        .map(|instant| instant.to_offset(offset))
+        .and_then(|instant| instant.checked_to_offset(offset))
         .and_then(words.time.short_date_time);
     match when {
         Some(text) => (tray.last_check)(&text),
@@ -132,6 +132,13 @@ mod tests {
     fn a_device_without_a_check_says_so() {
         let menu = menu(en(), State::Ok, None, UtcOffset::UTC, Check::Idle);
         assert_eq!(menu.last_check, "No check yet");
+    }
+
+    #[test]
+    fn a_time_the_zone_cannot_show_is_unknown_and_does_not_panic() {
+        let one = UtcOffset::from_hms(1, 0, 0).unwrap();
+        let menu = menu(en(), State::Ok, Some(253_402_300_799), one, Check::Idle);
+        assert_eq!(menu.last_check, "Last check: unknown time");
     }
 
     #[test]
