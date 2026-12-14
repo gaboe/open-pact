@@ -36,10 +36,14 @@ fn fake_app(folder: &Path, name: &str) {
         ),
     )
     .unwrap();
-    for executable in [
+    let mut executables = vec![
         app.join("MacOS").join(name),
         app.join("Helpers/open-pact-client"),
-    ] {
+    ];
+    if name == "open-pact" {
+        executables.push(app.join("Helpers/open-pact-tray"));
+    }
+    for executable in executables {
         fs::write(&executable, "#!/bin/sh\n").unwrap();
         fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
     }
@@ -161,6 +165,8 @@ fn the_client_package_installs_the_app_and_the_path_entry_under_the_known_receip
     let payload = built.client.join("open-pact.pkg/Payload");
     let cli = payload.join(Package::Client.cli().trim_start_matches('/'));
     assert!(fs::metadata(&cli).unwrap().permissions().mode() & 0o111 != 0);
+    let tray = payload.join("Applications/open-pact.app/Contents/Helpers/open-pact-tray");
+    assert!(fs::metadata(&tray).unwrap().permissions().mode() & 0o111 != 0);
     // /etc is a symbolic link on macOS, so the payload holds the path under private.
     let paths = payload
         .join("private")
@@ -205,6 +211,11 @@ fn the_admin_package_installs_the_admin_app_and_nothing_else() {
         payload
             .join(Package::Admin.cli().trim_start_matches('/'))
             .is_file()
+    );
+    assert!(
+        !payload
+            .join("Applications/open-pact-admin.app/Contents/Helpers/open-pact-tray")
+            .exists()
     );
     let top: Vec<String> = fs::read_dir(&payload)
         .unwrap()

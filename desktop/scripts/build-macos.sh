@@ -43,6 +43,11 @@ EOF
   plutil -lint "$bundle/Contents/Info.plist" > /dev/null
   cp -f "$cli" "$bundle/Contents/Helpers/open-pact-client"
   codesign --force --sign - "$bundle/Contents/Helpers/open-pact-client"
+  if [ "$binary" = open-pact ]; then
+    # The menu bar item is a helper of the client app, next to the command line tool.
+    cp "$built/open-pact-tray" "$bundle/Contents/Helpers/open-pact-tray"
+    codesign --force --sign - "$bundle/Contents/Helpers/open-pact-tray"
+  fi
   codesign --force --sign - "$bundle"
   codesign --verify --deep --strict "$bundle"
 done
