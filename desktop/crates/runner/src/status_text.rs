@@ -5595,7 +5595,16 @@ mod tests {
         let check = samples::why_log_check();
         // The oldest record of the shorter log is from 2026-11-04T14:30Z: it is 30 days old at
         // 2026-12-04, whatever day the card opens.
-        let day = "2026-12-04";
+        // The day of 30 days after the oldest record, in the zone of this computer, as the card reads it.
+        let passes = OffsetDateTime::from_unix_timestamp(1793802600 + 30 * 86_400).unwrap();
+        let local = passes.to_offset(UtcOffset::local_offset_at(passes).unwrap_or(UtcOffset::UTC));
+        let day = format!(
+            "{:04}-{:02}-{:02}",
+            local.year(),
+            u8::from(local.month()),
+            local.day()
+        );
+        let day = day.as_str();
         let english = why_view(&EN, &report, Some(&check));
         assert_eq!(
             english.why,

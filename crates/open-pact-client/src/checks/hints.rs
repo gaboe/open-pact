@@ -535,14 +535,14 @@ fn browser_steps(browser: &str, policy: bool, profile: Option<&str>) -> Cow<'sta
 
 /// The day of `at` in the time zone of this computer, as the owner reads it. A computer whose zone
 /// the system does not give reads the day in UTC.
-fn local_day(at: time::OffsetDateTime) -> time::Date {
+fn local_day(at: time::OffsetDateTime) -> Option<time::Date> {
     let offset = time::UtcOffset::local_offset_at(at).unwrap_or(time::UtcOffset::UTC);
     day_in(at, offset)
 }
 
 /// The day of `at` in `offset`.
-fn day_in(at: time::OffsetDateTime, offset: time::UtcOffset) -> time::Date {
-    at.to_offset(offset).date()
+fn day_in(at: time::OffsetDateTime, offset: time::UtcOffset) -> Option<time::Date> {
+    at.checked_to_offset(offset).map(|at| at.date())
 }
 
 /// The steps for a log that keeps too few days: the sizes to raise, and the day when the check
@@ -562,7 +562,7 @@ fn log_days_fix(
             .filter(|needed| *needed > have)
             .and_then(|needed| oldest.checked_add(i64::from(needed) * 86_400))
             .and_then(|at| time::OffsetDateTime::from_unix_timestamp(at).ok())
-            .map(local_day),
+            .and_then(local_day),
         _ => None,
     };
     Some(Fix {
@@ -953,6 +953,16 @@ mod tests {
         required: Option<&Accepted>,
     ) -> Option<Cow<'static, str>> {
         fix_hint_version(check, value, os, 1, required)
+    }
+
+    #[test]
+    fn a_log_date_too_far_for_the_calendar_gives_the_steps_without_a_day() {
+        let min = Accepted::Min(open_pact_core::Minimum {
+            min: 2_912_107,
+            values: Default::default(),
+        });
+        let fix = log_days_fix(Some(&min), 31, 12, Some(1_796_255_940)).expect("a fix");
+        assert_eq!(fix.steps, LOG_STEPS);
     }
 
     #[test]
@@ -2032,11 +2042,13 @@ mod windows_steps_tests {
         let prague = time::UtcOffset::from_hms(1, 0, 0).unwrap();
         assert_eq!(
             day_in(at, prague),
-            time::Date::from_calendar_date(2027, time::Month::January, 2).unwrap()
+            Some(time::Date::from_calendar_date(2027, time::Month::January, 2).unwrap())
         );
         assert!(
-            fix.steps
-                .contains(&format!("passes on {}.", iso_date(local_day(at)))),
+            fix.steps.contains(&format!(
+                "passes on {}.",
+                iso_date(local_day(at).expect("a day"))
+            )),
             "{}",
             fix.steps
         );
