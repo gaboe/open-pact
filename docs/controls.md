@@ -111,13 +111,13 @@ A failing macOS control card shows the fact that the check read (its cause) and 
 
 | Control | Causes on the card | What the card sets |
 | --- | --- | --- |
-| `disk_encryption`, `preboot_auth` | FileVault is off | Turn on FileVault. Opens Privacy & Security, FileVault. |
+| `disk_encryption`, `preboot_auth` | FileVault is off. The card does not say the disk is unencrypted: an Apple silicon Mac keeps its internal volume encrypted, and FileVault changes who holds the key | Turn on FileVault. Opens Privacy & Security, FileVault. |
 | `firewall` | The firewall is turned off | Turn on the firewall. Opens Network, Firewall. |
-| `sip_enabled` | System Integrity Protection is off, or one of its protections is off while it is on | Start in Recovery and run `csrutil enable`. No settings page. |
-| `gatekeeper` | Gatekeeper is turned off | Run `sudo spctl --global-enable` in Terminal. |
-| `os_auto_updates` | One of the three automatic update switches is off | Turn on all three switches. Opens Software Update. |
+| `sip_enabled` | System Integrity Protection is off, or one of its protections is off while it is on | Start in Recovery and run `csrutil enable`. The card has a button that copies the command. No settings page. |
+| `gatekeeper` | Gatekeeper is turned off | Run `sudo spctl --global-enable` in Terminal. The card has a button that copies the command. |
+| `os_auto_updates` | The switch `Check for updates` is off; or the switch `Install Security Responses and system files` is off (the check reads two keys of it, `ConfigDataInstall` and `CriticalUpdateInstall`). Each off switch is a cause | Turn on that switch. Opens Software Update. The check does not read the switches for downloading and for installing macOS updates. |
 | `os_supported` | This Mac runs macOS 13 or older | Install macOS 14 or newer. Opens Software Update. |
-| `os_patch_age_days` | The last macOS update and its date; or no macOS update in the install history | Install the latest macOS update. Opens Software Update. |
+| `os_patch_age_days` | The last macOS update and its date; or no macOS update in the install history. A `plutil` that fails to read the history gives `unknown` with no cause, never "no update" | Install the latest macOS update. Opens Software Update. |
 | `auto_login` | Automatic login is on for an account | Turn off automatic login. Opens Users & Groups. |
 | `work_account` | The account is an administrator | Make the account a standard user. Opens Users & Groups. |
 | `antimalware_active`, `antimalware_realtime` | XProtect files are missing; XProtect is turned off (tell IT); the scan service is not registered or its last run failed | Install the macOS updates. Opens Software Update. |
@@ -125,9 +125,10 @@ A failing macOS control card shows the fact that the check read (its cause) and 
 | `antimalware_full_scan_age_days` | The last finished XProtect scan and its date; no finished scan in 7 days | Nothing to set: macOS runs this scan on its own. |
 | `log_oldest_record_days` | The date of the oldest unified log record | macOS keeps its log by size. Tell IT. |
 | `uptime_days` | The day of the last restart | Restart the Mac. |
-| `web_protection` | Safe Browsing is off in a browser; a browser cannot be read; the scheduled run has no value of its own | Steps for the first browser that is off (Chrome, Edge, Brave or Firefox); open the browser once; press Check now. |
+| `web_protection` | Safe Browsing is off in a browser by its settings; a company policy turns it off (tell IT); a browser cannot be read; the scheduled run does not read the profile of a browser, so it names none and the app names it | Steps for the first browser that is off (Chrome, Edge, Brave or Firefox); tell IT for a policy; open the browser once; press Check now. A browser that is off comes before one that cannot be read. |
 | `screen_lock` | The screen lock breakdown of the app, as before | The lock steps. Opens Lock Screen. |
 | `remote_wipe` | Find My Mac is turned off | Turn on Find My Mac. No settings page. |
+| `secure_boot`, `antimalware_active_threats` | None: this client never measures them on a Mac | The result stays `unknown`. The card says to tell IT and does not ask for a new check. |
 
 Limits of this table:
 

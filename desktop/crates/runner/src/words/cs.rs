@@ -1792,10 +1792,7 @@ const LIBRARY: &[(&str, &str)] = &[
         "Make this account a standard user: System Settings > Users & Groups > the account > Account type > Standard. Keep a second administrator first.",
         "Převeďte tento účet na standardního uživatele: Nastavení systému > Uživatelé a skupiny > účet > Typ účtu > Standardní. Nejdřív nechte jiného správce.",
     ),
-    (
-        "FileVault is off, so this disk is not encrypted.",
-        "FileVault je vypnutý, takže tento disk není zašifrovaný.",
-    ),
+    ("FileVault is off.", "FileVault je vypnutý."),
     ("The firewall is turned off.", "Brána firewall je vypnutá."),
     (
         "System Integrity Protection is turned off.",
@@ -1806,8 +1803,12 @@ const LIBRARY: &[(&str, &str)] = &[
         "Gatekeeper je vypnutý, takže se aplikace před otevřením nekontrolují.",
     ),
     (
-        "An automatic update setting is off.",
-        "Jedno z automatických nastavení aktualizací je vypnuté.",
+        "The automatic update switch 'Check for updates' is turned off.",
+        "Přepínač automatických aktualizací 'Zkontrolovat aktualizace' je vypnutý.",
+    ),
+    (
+        "The automatic update switch 'Install Security Responses and system files' is turned off.",
+        "Přepínač automatických aktualizací 'Instalovat odpovědi zabezpečení a systémové soubory' je vypnutý.",
     ),
     (
         "This Mac runs macOS {}. That version is no longer supported.",
@@ -1870,12 +1871,24 @@ const LIBRARY: &[(&str, &str)] = &[
         "Bezpečné procházení je v prohlížeči {} vypnuté.",
     ),
     (
+        "A company policy turns Safe Browsing off in {}. The settings of the browser do not change it.",
+        "Zásada firmy vypíná Bezpečné procházení v prohlížeči {}. Nastavení prohlížeče ji nezmění.",
+    ),
+    (
         "The settings of {} cannot be read.",
         "Nastavení prohlížeče {} nejde přečíst.",
     ),
     (
-        "The scheduled check cannot read this browser, so it reuses the last result from this app.",
-        "Plánovaná kontrola tento prohlížeč nepřečte, proto použije poslední výsledek z této aplikace.",
+        "The scheduled check does not read the browser settings of your profile. Only a check that you start in this app names the browser.",
+        "Plánovaná kontrola nečte nastavení prohlížečů ve vašem profilu. Prohlížeč pojmenuje jen kontrola, kterou spustíte v této aplikaci.",
+    ),
+    (
+        "Tell IT: a company policy turns this protection off, so the settings of the browser do not change it.",
+        "Zeptejte se IT: ochranu vypíná zásada firmy, takže ji nastavení prohlížeče nezmění.",
+    ),
+    (
+        "This client cannot measure this on a Mac. Tell IT; running the check again does not change the result.",
+        "Tento klient to na Macu změřit nedokáže. Zeptejte se IT; opakovaná kontrola výsledek nezmění.",
     ),
     (
         "Install the macOS updates: System Settings > General > Software Update. Then run the check again. If it stays unknown, tell IT.",
@@ -1942,8 +1955,12 @@ const LIBRARY: &[(&str, &str)] = &[
         "Znovu zapněte Gatekeeper: v Terminálu spusťte 'sudo spctl --global-enable'.",
     ),
     (
-        "Turn on automatic updates: System Settings > General > Software Update > Automatic Updates (i). Turn on all three switches.",
-        "Zapněte automatické aktualizace: Nastavení systému > Obecné > Aktualizace softwaru > Automatické aktualizace (i). Zapněte všechny tři přepínače.",
+        "Turn on 'Check for updates': System Settings > General > Software Update > Automatic Updates (i).",
+        "Zapněte 'Zkontrolovat aktualizace': Nastavení systému > Obecné > Aktualizace softwaru > Automatické aktualizace (i).",
+    ),
+    (
+        "Turn on 'Install Security Responses and system files': System Settings > General > Software Update > Automatic Updates (i).",
+        "Zapněte 'Instalovat odpovědi zabezpečení a systémové soubory': Nastavení systému > Obecné > Aktualizace softwaru > Automatické aktualizace (i).",
     ),
     (
         "Turn on automatic updates: System Settings > General > Software Update > Automatic Updates (i).",

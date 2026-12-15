@@ -27,7 +27,8 @@ pub enum Cause {
     SaverWait { secs: u64 },
     /// Windows screen lock: the screen saver program is not on the disk.
     SaverFileMissing,
-    /// macOS disk encryption: FileVault is off, so the disk is not encrypted.
+    /// macOS disk encryption: FileVault is off. It does not say that the disk is unencrypted: an
+    /// Apple silicon Mac keeps its internal volume encrypted, and FileVault changes who holds the key.
     FileVaultOff,
     /// macOS: the application firewall is turned off.
     FirewallOff,
@@ -35,8 +36,11 @@ pub enum Cause {
     SipOff,
     /// macOS: Gatekeeper assessments are turned off, so apps open without a check.
     GatekeeperOff,
-    /// macOS: one of the three automatic update switches is off.
-    MacUpdateFlagOff,
+    /// macOS: the automatic update switch "Check for updates" is off.
+    MacUpdateCheckOff,
+    /// macOS: the automatic update switch "Install Security Responses and system files" is off.
+    /// The check reads two keys of it, and both belong to this one switch.
+    MacUpdateSystemFilesOff,
     /// macOS: this Mac runs a release that is no longer supported. `version` is what it reports.
     MacVersion { version: String },
     /// macOS: automatic login is on for the account `user`.
@@ -69,11 +73,15 @@ pub enum Cause {
     ScanAt { date: String },
     /// macOS: the unified log holds no XProtect scan that ran to its end in the last 7 days.
     NoScanInLog,
-    /// macOS: Safe Browsing is turned off in the browser `browser`.
+    /// macOS: Safe Browsing is turned off in the browser `browser`, by the settings of the user.
     BrowserOff { browser: String },
+    /// macOS: a company policy that the user cannot change turns Safe Browsing off in `browser`.
+    BrowserPolicyOff { browser: String },
     /// macOS: the settings of the browser `browser` cannot be read.
     BrowserUnreadable { browser: String },
-    /// macOS: a browser that only its profile decides is read by the scheduled run, which keeps no value of its own.
+    /// macOS: the scheduled run does not read the profile of a browser that no policy decides. The
+    /// value is the last one that the app measured, or unknown, and only a check that the owner
+    /// starts in the app names the browser.
     NeedsForegroundCheck,
     /// A kind that a newer client wrote. The card shows no line for it.
     #[serde(other)]
@@ -116,13 +124,18 @@ impl fmt::Display for Cause {
             Cause::SaverFileMissing => f.write_str(
                 "The screen saver program is missing, so no screen saver starts.",
             ),
-            Cause::FileVaultOff => f.write_str("FileVault is off, so this disk is not encrypted."),
+            Cause::FileVaultOff => f.write_str("FileVault is off."),
             Cause::FirewallOff => f.write_str("The firewall is turned off."),
             Cause::SipOff => f.write_str("System Integrity Protection is turned off."),
             Cause::GatekeeperOff => {
                 f.write_str("Gatekeeper is turned off, so apps are not checked before they open.")
             }
-            Cause::MacUpdateFlagOff => f.write_str("An automatic update setting is off."),
+            Cause::MacUpdateCheckOff => {
+                f.write_str("The automatic update switch 'Check for updates' is turned off.")
+            }
+            Cause::MacUpdateSystemFilesOff => f.write_str(
+                "The automatic update switch 'Install Security Responses and system files' is turned off.",
+            ),
             Cause::MacVersion { version } => write!(
                 f,
                 "This Mac runs macOS {version}. That version is no longer supported."
@@ -167,11 +180,15 @@ impl fmt::Display for Cause {
             Cause::BrowserOff { browser } => {
                 write!(f, "Safe Browsing is turned off in {browser}.")
             }
+            Cause::BrowserPolicyOff { browser } => write!(
+                f,
+                "A company policy turns Safe Browsing off in {browser}. The settings of the browser do not change it."
+            ),
             Cause::BrowserUnreadable { browser } => {
                 write!(f, "The settings of {browser} cannot be read.")
             }
             Cause::NeedsForegroundCheck => f.write_str(
-                "The scheduled check cannot read this browser, so it reuses the last result from this app.",
+                "The scheduled check does not read the browser settings of your profile. Only a check that you start in this app names the browser.",
             ),
             Cause::Other => Ok(()),
         }
@@ -195,7 +212,8 @@ impl Cause {
             Cause::FirewallOff,
             Cause::SipOff,
             Cause::GatekeeperOff,
-            Cause::MacUpdateFlagOff,
+            Cause::MacUpdateCheckOff,
+            Cause::MacUpdateSystemFilesOff,
             Cause::MacVersion {
                 version: "13.7".to_owned(),
             },
@@ -235,6 +253,9 @@ impl Cause {
             Cause::BrowserOff {
                 browser: "Google Chrome".to_owned(),
             },
+            Cause::BrowserPolicyOff {
+                browser: "Firefox".to_owned(),
+            },
             Cause::BrowserUnreadable {
                 browser: "Firefox".to_owned(),
             },
@@ -251,6 +272,12 @@ pub(crate) fn lock_policy_command(secs: u64) -> String {
         r#"reg add "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System" /v InactivityTimeoutSecs /t REG_DWORD /d {secs} /f"#
     )
 }
+
+/// The command that turns Gatekeeper back on, for a terminal. The app shows and copies it; it never runs it.
+pub(crate) const GATEKEEPER_COMMAND: &str = "sudo spctl --global-enable";
+
+/// The command that turns System Integrity Protection back on, for the Terminal of Recovery.
+pub(crate) const SIP_COMMAND: &str = "csrutil enable";
 
 /// A page of the system settings that an app can open for the owner. The list is closed: an app
 /// maps each page to a launch command of its own, and runs nothing that a result or a file names.
@@ -290,27 +317,29 @@ mod tests {
             Cause::FirewallOff => 9,
             Cause::SipOff => 10,
             Cause::GatekeeperOff => 11,
-            Cause::MacUpdateFlagOff => 12,
-            Cause::MacVersion { .. } => 13,
-            Cause::AutoLoginUser { .. } => 14,
-            Cause::XProtectMissing => 15,
-            Cause::XProtectDisabled => 16,
-            Cause::ActivationLockOff => 17,
-            Cause::AdminAccount => 18,
-            Cause::SipPartlyOff { .. } => 19,
-            Cause::XProtectUnhealthy => 20,
-            Cause::LogOldest { .. } => 21,
-            Cause::BootedAt { .. } => 22,
-            Cause::MacUpdateAt { .. } => 23,
-            Cause::NoMacUpdateEntry => 24,
-            Cause::XProtectFrom { .. } => 25,
-            Cause::XProtectPending { .. } => 26,
-            Cause::ScanAt { .. } => 27,
-            Cause::NoScanInLog => 28,
-            Cause::BrowserOff { .. } => 29,
-            Cause::BrowserUnreadable { .. } => 30,
-            Cause::NeedsForegroundCheck => 31,
-            Cause::Other => 32,
+            Cause::MacUpdateCheckOff => 12,
+            Cause::MacUpdateSystemFilesOff => 13,
+            Cause::MacVersion { .. } => 14,
+            Cause::AutoLoginUser { .. } => 15,
+            Cause::XProtectMissing => 16,
+            Cause::XProtectDisabled => 17,
+            Cause::ActivationLockOff => 18,
+            Cause::AdminAccount => 19,
+            Cause::SipPartlyOff { .. } => 20,
+            Cause::XProtectUnhealthy => 21,
+            Cause::LogOldest { .. } => 22,
+            Cause::BootedAt { .. } => 23,
+            Cause::MacUpdateAt { .. } => 24,
+            Cause::NoMacUpdateEntry => 25,
+            Cause::XProtectFrom { .. } => 26,
+            Cause::XProtectPending { .. } => 27,
+            Cause::ScanAt { .. } => 28,
+            Cause::NoScanInLog => 29,
+            Cause::BrowserOff { .. } => 30,
+            Cause::BrowserPolicyOff { .. } => 31,
+            Cause::BrowserUnreadable { .. } => 32,
+            Cause::NeedsForegroundCheck => 33,
+            Cause::Other => 34,
         }
     }
 
@@ -319,7 +348,7 @@ mod tests {
         let places: Vec<usize> = Cause::examples().iter().map(place).collect();
         assert_eq!(places, (0..places.len()).collect::<Vec<_>>());
         // The last place is the highest that `place` names.
-        assert_eq!(places.len(), 33);
+        assert_eq!(places.len(), 35);
     }
 
     #[test]
