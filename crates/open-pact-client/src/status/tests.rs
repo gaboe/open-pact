@@ -2068,7 +2068,6 @@ fn the_status_hint_of_a_macos_screen_lock_follows_the_rule_version() {
         )
         .unwrap();
         let evidence = ClaimEvidence {
-            causes: Default::default(),
             sent_at: None,
             response_at: "2026-11-16T10:00:00Z".into(),
             response: "denied".into(),
@@ -2111,7 +2110,6 @@ fn an_outdated_client_warning_gets_the_update_hint_and_its_countdown() {
         Some(("5d 3h", time::Duration::hours(123)))
     );
     let evidence = ClaimEvidence {
-        causes: Default::default(),
         sent_at: None,
         response_at: "2026-11-18T07:00:00Z".into(),
         response: "allowed".into(),

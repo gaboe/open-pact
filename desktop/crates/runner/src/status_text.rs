@@ -992,8 +992,7 @@ impl<'a> Device<'a> {
                 value: claim.results.get(id)?.clone(),
                 at: parse_rfc3339(claim.sent_at.as_deref()?)?,
                 read_now: false,
-                // What the scheduled job of the user found behind this very value.
-                causes: claim.causes.get(id).cloned().unwrap_or_default(),
+                causes: Vec::new(),
             })
         });
         let from_check = self.last_check.and_then(|check| {
@@ -4682,27 +4681,6 @@ mod tests {
             .collect();
         claim.sent_at = Some("2026-11-16T14:30:00Z".into());
         claim
-    }
-
-    #[test]
-    fn the_causes_of_the_scheduled_job_belong_to_the_value_of_its_claim() {
-        let mut claim = claim_with(&[("web_protection", ControlValue::from("unknown"))]);
-        claim
-            .causes
-            .insert("web_protection".into(), vec![Cause::NeedsForegroundCheck]);
-        let device = Device {
-            last_claim: Some(&claim),
-            ..Device::default()
-        };
-        let value = device.value("web_protection").expect("a value");
-        assert_eq!(value.causes, vec![Cause::NeedsForegroundCheck]);
-        // Another control of the claim has no cause of its own.
-        let claim = claim_with(&[("firewall", ControlValue::from("off"))]);
-        let device = Device {
-            last_claim: Some(&claim),
-            ..Device::default()
-        };
-        assert!(device.value("firewall").expect("a value").causes.is_empty());
     }
 
     fn held(text: &str) -> Manifest {

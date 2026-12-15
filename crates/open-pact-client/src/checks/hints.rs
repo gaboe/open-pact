@@ -403,6 +403,7 @@ fn unknown_text(check: &str, os: Os) -> Option<&'static str> {
             "This client cannot read whether a password is set, so the value stays unknown. Tell IT: a rule that requires it cannot pass.",
         ),
         ("secure_boot" | "antimalware_active_threats", Os::Macos) => Some(MAC_UNMEASURED_TEXT),
+        ("web_protection", Os::Macos) => Some("Press Check now in this app."),
         ("os_patch_age_days", Os::Linux) => fix_hint_text(check, "none", os, 1),
         ("antimalware_full_scan_age_days", Os::Windows) => fix_hint_text(check, "none", os, 1),
         (
@@ -714,6 +715,21 @@ mod tests {
         )
         .unwrap();
         assert_eq!(waiting.steps, "Press Check now in this app.");
+    }
+
+    #[test]
+    fn a_scheduled_unknown_web_protection_on_macos_asks_for_check_now_without_a_cause() {
+        // A scheduled check that found no cause for `unknown` leaves the card to the per-control hint.
+        let fix = fix_for_rule(
+            "builtin:web_protection@2",
+            "web_protection",
+            "unknown",
+            Os::Macos,
+            None,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(fix.steps, "Press Check now in this app.");
     }
 
     #[test]
