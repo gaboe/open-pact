@@ -272,6 +272,14 @@ struct Reply {
     stored_cert_end: Option<i64>,
     /// The proxy cut the connection instead of delivering the answer to the claim.
     dropped: bool,
+    /// The serial number of the certificate in the claim answer.
+    answer_serial: Option<String>,
+    /// The serial number of the certificate the client holds after the action.
+    stored_serial: Option<String>,
+    /// While the proxy holds the answer: the client already printed ACCEPTED or DENIED.
+    early_output: Option<bool>,
+    /// While the proxy holds the answer: the client already replaced its certificate.
+    early_cert: Option<bool>,
     exit: Option<i32>,
     /// How many POST /v1/device/accept the proxy forwarded during an accept.
     accept_posts: Option<u64>,
@@ -639,6 +647,9 @@ struct Sys {
     shift: i64,
     /// A real client whose claim answer the proxy holds.
     held: Option<Held>,
+    /// The enforced manifest has a [schedule]: this host never runs accept for it (it would
+    /// install a job).
+    scheduled: bool,
 }
 
 /// A client that waits for its held answer.
@@ -1049,6 +1060,7 @@ impl Sys {
             epoch0,
             shift: 0,
             held: None,
+            scheduled: false,
         };
         std::fs::write(sys.manifest_file(), MANIFEST_V1).map_err(|e| e.to_string())?;
         let invite = run(
@@ -1577,6 +1589,7 @@ impl Sys {
         reply.warnings = strings(&answer["warnings"]);
         if let Some(pem) = answer["certificate_pem"].as_str() {
             reply.cert_end = Some(self.virtual_of(cert_not_after(pem)?));
+            reply.answer_serial = Some(cert_serial(pem)?);
         }
         Ok(())
     }
@@ -1634,6 +1647,7 @@ impl Sys {
             .cert_text()
             .and_then(|pem| cert_not_after(&pem).ok())
             .map(|real| self.virtual_of(real));
+        reply.stored_serial = self.cert_text().and_then(|pem| cert_serial(&pem).ok());
     }
 
     /// The real client starts a check, and the proxy holds the answer to its claim once the gateway
@@ -1681,24 +1695,31 @@ impl Sys {
             std::thread::sleep(Duration::from_millis(10));
         };
         self.proxy.seen.arm(Fault::Off);
+        // The host owns the client before any read below can fail: Sys::drop ends it.
+        if ended.is_none() {
+            self.held = Some(Held {
+                child,
+                out: out.clone(),
+                cert_before: cert_before.clone(),
+            });
+        }
         let mut reply = Reply {
             t,
             ..Reply::default()
         };
         self.read_claims(&mut reply, mark, newest)?;
         reply.device = self.device()?;
+        let text = std::fs::read_to_string(&out).unwrap_or_default();
         match ended {
             Some(status) => {
-                // The client ended before it held an answer (it sent no claim): judged as a check.
-                let text = std::fs::read_to_string(&out).unwrap_or_default();
+                // The client ended before it held an answer (it sent no claim): judged as a fault
+                // that did not fire.
                 self.fill_client(&mut reply, &text, status.code().unwrap_or(-1), &cert_before);
             }
             None => {
-                self.held = Some(Held {
-                    child,
-                    out,
-                    cert_before,
-                })
+                // The client waits for its answer: it has shown nothing and kept nothing yet.
+                reply.early_output = Some(shows_accepted(&text) || shows_denied(&text));
+                reply.early_cert = Some(self.cert_text() != cert_before);
             }
         }
         Ok(reply)
@@ -1795,6 +1816,7 @@ impl Sys {
     /// docs/gateway.md (VPN certificate lifetime): the gateway applies the schedule of the manifest
     /// it enforces at once, before the owner accepts. The device never runs accept for it.
     fn set_interval(&mut self, minutes: i64) -> Result<Reply, String> {
+        self.scheduled = true;
         let v2 = MANIFEST_V1.replace(
             "[log]",
             &format!("[schedule.always]\ninterval = \"{minutes}m\"\n\n[log]"),
@@ -1822,6 +1844,11 @@ impl Sys {
     fn accept(&mut self) -> Result<Reply, String> {
         if self.held.is_some() {
             return Err("accept while a reply is held".into());
+        }
+        // Accept of a manifest with a [schedule] installs a job. The model never offers it, and the
+        // host refuses it for any caller.
+        if self.scheduled {
+            return Err("accept refused: the enforced manifest has a [schedule]".into());
         }
         let home = self.home.to_string_lossy().into_owned();
         let t = self.now_virtual();
@@ -2064,6 +2091,12 @@ fn make_placeholder_key() -> Result<String, String> {
     Ok(key.serialize_pem())
 }
 
+fn cert_serial(pem: &str) -> Result<String, String> {
+    let (_, block) = x509_parser::pem::parse_x509_pem(pem.as_bytes()).map_err(|e| e.to_string())?;
+    let cert = block.parse_x509().map_err(|e| e.to_string())?;
+    Ok(cert.raw_serial_as_string())
+}
+
 fn cert_not_after(pem: &str) -> Result<i64, String> {
     let (_, block) = x509_parser::pem::parse_x509_pem(pem.as_bytes()).map_err(|e| e.to_string())?;
     let cert = block.parse_x509().map_err(|e| e.to_string())?;
@@ -2154,6 +2187,10 @@ struct Pending {
     record: i64,
     allowed: bool,
     access_until: Option<i64>,
+    /// The serial number of the certificate in the held answer.
+    serial: Option<String>,
+    /// A claim was decided after this one, so the held answer is older than the last decision.
+    superseded: bool,
 }
 
 /// The decision of the last claim the gateway processed, as the device row holds it (docs/gateway.md:
@@ -2379,9 +2416,15 @@ impl Test for Model {
         let reply: Reply =
             serde_json::from_value(reply).map_err(|e| failure("decode", e.to_string()))?;
         match action {
-            Act::Claim { .. } | Act::Check | Act::DropCheck => judge_claim(&mut *w.state, &reply),
+            Act::Claim { .. } | Act::Check => judge_claim(&mut *w.state, &reply),
+            Act::DropCheck => {
+                judge_fault_fired(Fault::Drop, &reply)?;
+                judge_claim(&mut *w.state, &reply)
+            }
             Act::HoldCheck => {
+                judge_fault_fired(Fault::Hold, &reply)?;
                 judge_claim(&mut *w.state, &reply)?;
+                judge_before_the_answer(&reply)?;
                 if reply.sent
                     && reply.exit.is_none()
                     && let Some(record) = reply.records.last()
@@ -2390,6 +2433,8 @@ impl Test for Model {
                         record: record.id,
                         allowed: accepted(record.result.as_deref().unwrap_or_default()),
                         access_until: record.access_until.map(|t| t - reply.device.shift),
+                        serial: reply.answer_serial.clone(),
+                        superseded: false,
                     });
                 }
                 Ok(())
@@ -2738,10 +2783,61 @@ fn judge_client_output(r: &Reply, wait: Wait) -> Result<(), Failure> {
             ));
         }
     }
+    if r.client_shows_accepted == Some(true)
+        && let Some(serial) = &r.answer_serial
+        && r.stored_serial.as_ref() != Some(serial)
+    {
+        return Err(failure(
+            "I6-client-stores-the-certificate-of-its-answer",
+            format!(
+                "the answer carries the certificate with serial {serial}, the client stores {:?}",
+                r.stored_serial
+            ),
+        ));
+    }
     if r.client_shows_accepted == Some(false) && r.cert_changed == Some(true) {
         return Err(failure(
             "I6-no-certificate-without-acceptance",
             "the client replaced its certificate but did not show ACCEPTED",
+        ));
+    }
+    Ok(())
+}
+
+/// A fault that did not fire is a failure of the run, not a plain check: the proxy confirms that it
+/// cut the answer (`dropped`) or kept it (the client still waits, so it has no exit code).
+fn judge_fault_fired(fault: Fault, r: &Reply) -> Result<(), Failure> {
+    let fired = match fault {
+        Fault::Drop => r.dropped,
+        Fault::Hold => r.exit.is_none(),
+        Fault::Off => true,
+    };
+    if fired {
+        return Ok(());
+    }
+    Err(failure(
+        "fault-did-not-fire",
+        format!(
+            "the proxy did not apply {fault:?} to the answer of the claim (sent {}, exit {:?}, note: {})",
+            r.sent, r.exit, r.note
+        ),
+    ))
+}
+
+/// I6 while the proxy holds the answer: the client has not got it, so it shows neither ACCEPTED nor
+/// DENIED and keeps its certificate (docs/client.md: the certificate is installed when the gateway
+/// accepts the claim; the lines are printed by claim.rs after it read the answer).
+fn judge_before_the_answer(r: &Reply) -> Result<(), Failure> {
+    if r.early_output == Some(true) {
+        return Err(failure(
+            "I6-client-is-silent-before-the-answer",
+            "the client printed ACCEPTED or DENIED while the proxy still held its answer",
+        ));
+    }
+    if r.early_cert == Some(true) {
+        return Err(failure(
+            "I6-no-certificate-before-the-answer",
+            "the client replaced its certificate while the proxy still held its answer",
         ));
     }
     Ok(())
@@ -2798,6 +2894,11 @@ fn judge_release(o: &mut Oracle, r: &Reply) -> Result<(), Failure> {
             ),
         ));
     }
+    if pending.superseded {
+        // A claim was decided after the held one. What the client does with an answer older than
+        // the last decision is not in the docs (README, Unknown): only the device row is judged.
+        return Ok(());
+    }
     let (Some(shown), Some(denied)) = (r.client_shows_accepted, r.client_shows_denied) else {
         return Err(failure(
             "host-act",
@@ -2831,6 +2932,18 @@ fn judge_release(o: &mut Oracle, r: &Reply) -> Result<(), Failure> {
             format!(
                 "the answer to record {} carried a certificate ending at {end}, the client stores {:?}",
                 pending.record, r.stored_cert_end
+            ),
+        ));
+    }
+    if pending.allowed
+        && let Some(serial) = &pending.serial
+        && r.stored_serial.as_ref() != Some(serial)
+    {
+        return Err(failure(
+            "I6-late-answer-client-stores-the-certificate-of-its-answer",
+            format!(
+                "the answer to record {} carried the certificate with serial {serial}, the client stores {:?}",
+                pending.record, r.stored_serial
             ),
         ));
     }
@@ -3044,6 +3157,9 @@ fn judge_consent_warning(r: &Reply, left: i64) -> Result<(), Failure> {
 /// I6, and the whole evaluation of one claim: I1 to I5. Every claim is judged on the gateway's own
 /// record of it.
 fn judge_claim(o: &mut Oracle, r: &Reply) -> Result<(), Failure> {
+    if let Some(held) = o.held.as_mut() {
+        held.superseded = true;
+    }
     let consent_pending = o.changed && !o.accepted;
     // The gateway enforces a manifest other than the signed one (a new control or a new schedule):
     // the claim waits for the owner's acceptance (docs/gateway.md: accepting the new manifest is
@@ -3723,6 +3839,8 @@ mod tests {
                 ..Device::default()
             },
             stored_cert_end: Some(100 + CLAIM_MAX_AGE),
+            answer_serial: Some("s1".into()),
+            stored_serial: Some("s1".into()),
             ..Reply::default()
         }
     }
@@ -4971,6 +5089,8 @@ mod tests {
             record: 1,
             allowed: true,
             access_until: Some(500),
+            serial: Some("a".into()),
+            superseded: false,
         };
         let device = Device {
             last_result: Some("accepted".into()),
@@ -4988,6 +5108,7 @@ mod tests {
             client_shows_denied: Some(false),
             cert_changed: Some(true),
             stored_cert_end: Some(500),
+            stored_serial: Some("a".into()),
             device: device.clone(),
             ..Reply::default()
         };
@@ -5019,5 +5140,158 @@ mod tests {
             ..Reply::default()
         };
         assert!(judge_release(&mut none, &noop).is_ok());
+    }
+
+    #[test]
+    fn a_fault_that_did_not_fire_fails_the_run() {
+        // A plain check where the proxy applied nothing.
+        let plain = clean();
+        assert_eq!(
+            name(judge_fault_fired(Fault::Drop, &plain)),
+            Some("fault-did-not-fire".to_owned())
+        );
+        // The client ended with an exit code: it held no answer.
+        let mut ended = clean();
+        ended.exit = Some(0);
+        assert_eq!(
+            name(judge_fault_fired(Fault::Hold, &ended)),
+            Some("fault-did-not-fire".to_owned())
+        );
+        let mut dropped = clean();
+        dropped.dropped = true;
+        assert_eq!(name(judge_fault_fired(Fault::Drop, &dropped)), None);
+        let mut held = clean();
+        held.exit = None;
+        assert_eq!(name(judge_fault_fired(Fault::Hold, &held)), None);
+    }
+
+    #[test]
+    fn a_certificate_with_the_same_end_but_another_identity_is_caught() {
+        let mut r = clean();
+        r.client_shows_accepted = Some(true);
+        r.client_shows_denied = Some(false);
+        r.cert_changed = Some(false);
+        r.stored_serial = Some("old".into());
+        assert_eq!(
+            name(judged(&mut Oracle::default(), &r)).as_deref(),
+            Some("I6-client-stores-the-certificate-of-its-answer")
+        );
+        // A late answer: the held certificate has serial "a", the client keeps "b".
+        let held = Pending {
+            record: 1,
+            allowed: true,
+            access_until: Some(500),
+            serial: Some("a".into()),
+            superseded: false,
+        };
+        let device = Device {
+            last_result: Some("accepted".into()),
+            access_until: Some(500),
+            ..Device::default()
+        };
+        let mut oracle = Oracle {
+            held: Some(held),
+            last: Some(Decision::of(&device)),
+            ..Oracle::default()
+        };
+        let release = Reply {
+            client_shows_accepted: Some(true),
+            client_shows_denied: Some(false),
+            cert_changed: Some(true),
+            stored_cert_end: Some(500),
+            stored_serial: Some("b".into()),
+            device,
+            ..Reply::default()
+        };
+        assert_eq!(
+            name(judge_release(&mut oracle, &release)).as_deref(),
+            Some("I6-late-answer-client-stores-the-certificate-of-its-answer")
+        );
+    }
+
+    #[test]
+    fn a_client_that_shows_or_keeps_something_before_its_answer_is_caught() {
+        let mut r = Reply {
+            early_output: Some(false),
+            early_cert: Some(false),
+            ..Reply::default()
+        };
+        assert_eq!(name(judge_before_the_answer(&r)), None);
+        r.early_output = Some(true);
+        assert_eq!(
+            name(judge_before_the_answer(&r)).as_deref(),
+            Some("I6-client-is-silent-before-the-answer")
+        );
+        r.early_output = Some(false);
+        r.early_cert = Some(true);
+        assert_eq!(
+            name(judge_before_the_answer(&r)).as_deref(),
+            Some("I6-no-certificate-before-the-answer")
+        );
+    }
+
+    #[test]
+    fn after_a_newer_decision_only_the_device_row_of_a_late_answer_is_judged() {
+        let device = Device {
+            last_result: Some("denied".into()),
+            last_claim_at: Some(100),
+            ..Device::default()
+        };
+        let mut oracle = Oracle {
+            held: Some(Pending {
+                record: 1,
+                allowed: true,
+                access_until: Some(500),
+                serial: Some("a".into()),
+                superseded: false,
+            }),
+            last: Some(Decision::of(&device)),
+            ..Oracle::default()
+        };
+        // A newer claim (denied) is judged while the answer is held.
+        judge_claim(&mut oracle, &Reply::default()).ok();
+        assert!(oracle.held.as_ref().is_some_and(|p| p.superseded));
+        // The client shows DENIED and keeps no certificate: not judged. The device row is.
+        let release = Reply {
+            client_shows_accepted: Some(false),
+            client_shows_denied: Some(true),
+            device: device.clone(),
+            ..Reply::default()
+        };
+        assert_eq!(name(judge_release(&mut oracle.clone(), &release)), None);
+        let mut overwritten = release;
+        overwritten.device.last_result = Some("accepted".into());
+        assert_eq!(
+            name(judge_release(&mut oracle, &overwritten)).as_deref(),
+            Some("I6-late-answer-leaves-the-device-row")
+        );
+    }
+
+    /// The host refuses accept after `set_interval` before it starts any client. Needs the
+    /// throwaway PostgreSQL and the two programs of the gate (TEAR_MODEL_PG, OPEN_PACT_*_BIN).
+    #[test]
+    fn accept_after_set_interval_never_runs_the_client() {
+        let mut sys = Sys::open(7_007).expect("Sys::open needs the env of the gate");
+        let log = sys.dir.path().join("stub-client.log");
+        let stub = sys.dir.path().join("stub-client.sh");
+        std::fs::write(
+            &stub,
+            format!("#!/bin/sh\necho \"$@\" >> {}\n", log.display()),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        sys.client_bin = stub;
+        sys.set_interval(30).unwrap();
+        let err = sys.accept().expect_err("accept must be refused");
+        assert!(err.contains("[schedule]"), "{err}");
+        assert!(
+            !log.exists(),
+            "the stub client ran: {:?}",
+            std::fs::read_to_string(&log)
+        );
     }
 }
