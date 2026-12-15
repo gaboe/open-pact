@@ -91,7 +91,7 @@ for app in open-pact open-pact-admin; do
   bundle="$apps/$app.app"
   if [ "$app" = open-pact ]; then
     codesign --force --options runtime --timestamp --keychain "$keychain" --sign "$app_identity" \
-      "$bundle/Contents/Helpers/open-pact-tray"
+      "$bundle/Contents/Helpers/open-pact-tray.app"
   fi
   codesign --force --options runtime --timestamp --keychain "$keychain" --sign "$app_identity" \
     "$bundle/Contents/Helpers/open-pact-client"

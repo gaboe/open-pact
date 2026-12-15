@@ -114,14 +114,6 @@ fn the_menu_has_the_items_in_order_with_their_actions() {
 }
 
 #[test]
-fn the_item_is_an_accessory_with_no_dock_icon() {
-    assert_eq!(
-        Fixture::new().dump(Some("ok"))["activation_policy"],
-        "accessory"
-    );
-}
-
-#[test]
 fn a_home_with_no_setup_reads_as_not_set_up() {
     let dump = Fixture::new().dump(None);
     assert_eq!(dump["state"], "not_set_up");

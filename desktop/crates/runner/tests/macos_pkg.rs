@@ -16,6 +16,9 @@ use std::{
     process::{Command, Output},
 };
 
+/// The executable of the menu bar helper app, inside the contents of the app.
+const TRAY: &str = "Helpers/open-pact-tray.app/Contents/MacOS/open-pact-tray";
+
 fn scripts() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts")
 }
@@ -41,9 +44,10 @@ fn fake_app(folder: &Path, name: &str) {
         app.join("Helpers/open-pact-client"),
     ];
     if name == "open-pact" {
-        executables.push(app.join("Helpers/open-pact-tray"));
+        executables.push(app.join(TRAY));
     }
     for executable in executables {
+        fs::create_dir_all(executable.parent().unwrap()).unwrap();
         fs::write(&executable, "#!/bin/sh\n").unwrap();
         fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
     }
@@ -165,7 +169,9 @@ fn the_client_package_installs_the_app_and_the_path_entry_under_the_known_receip
     let payload = built.client.join("open-pact.pkg/Payload");
     let cli = payload.join(Package::Client.cli().trim_start_matches('/'));
     assert!(fs::metadata(&cli).unwrap().permissions().mode() & 0o111 != 0);
-    let tray = payload.join("Applications/open-pact.app/Contents/Helpers/open-pact-tray");
+    let tray = payload
+        .join("Applications/open-pact.app/Contents")
+        .join(TRAY);
     assert!(fs::metadata(&tray).unwrap().permissions().mode() & 0o111 != 0);
     // /etc is a symbolic link on macOS, so the payload holds the path under private.
     let paths = payload
@@ -214,7 +220,7 @@ fn the_admin_package_installs_the_admin_app_and_nothing_else() {
     );
     assert!(
         !payload
-            .join("Applications/open-pact-admin.app/Contents/Helpers/open-pact-tray")
+            .join("Applications/open-pact-admin.app/Contents/Helpers/open-pact-tray.app")
             .exists()
     );
     let top: Vec<String> = fs::read_dir(&payload)

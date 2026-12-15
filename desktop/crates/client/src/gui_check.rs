@@ -201,7 +201,7 @@ fn gui_check() {
                     // An app with a menu bar item: the choice goes to a temp file and the agent is a
                     // stub, so the check never reaches the settings or the launchd of its runner.
                     app.tray =
-                        Some("/Fictional/open-pact.app/Contents/Helpers/open-pact-tray".into());
+                        Some("/Fictional/open-pact.app/Contents/Helpers/open-pact-tray.app/Contents/MacOS/open-pact-tray".into());
                     app.menu_bar = runner::lang::MenuBar::Shown;
                     app.menu_bar_settings = Some(menu_bar_file.clone());
                     app.menu_bar_agent = stub_menu_bar_agent;

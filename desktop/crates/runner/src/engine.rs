@@ -758,7 +758,8 @@ pub async fn inspect(
     })
 }
 
-/// The menu bar item of the app that holds `exe`: `Contents/Helpers/open-pact-tray` of its bundle.
+/// The menu bar item of the app that holds `exe`: the executable of its helper app,
+/// `Contents/Helpers/open-pact-tray.app/Contents/MacOS/open-pact-tray`.
 /// `None` off macOS, and for a program that no bundle holds, such as a test binary.
 pub fn tray_path(exe: &Path) -> Option<PathBuf> {
     if !cfg!(target_os = "macos") {
@@ -767,8 +768,7 @@ pub fn tray_path(exe: &Path) -> Option<PathBuf> {
     let tray = exe
         .parent()?
         .parent()?
-        .join("Helpers")
-        .join("open-pact-tray");
+        .join("Helpers/open-pact-tray.app/Contents/MacOS/open-pact-tray");
     tray.is_file().then_some(tray)
 }
 
@@ -1189,12 +1189,14 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let app = temp.path().join("Example.app/Contents/MacOS/example");
         assert_eq!(tray_path(&app), None);
-        let helpers = temp.path().join("Example.app/Contents/Helpers");
-        std::fs::create_dir_all(&helpers).unwrap();
-        std::fs::write(helpers.join("open-pact-tray"), "").unwrap();
+        let helper = temp
+            .path()
+            .join("Example.app/Contents/Helpers/open-pact-tray.app/Contents/MacOS");
+        std::fs::create_dir_all(&helper).unwrap();
+        std::fs::write(helper.join("open-pact-tray"), "").unwrap();
         assert_eq!(
             tray_path(&app),
-            cfg!(target_os = "macos").then(|| helpers.join("open-pact-tray"))
+            cfg!(target_os = "macos").then(|| helper.join("open-pact-tray"))
         );
     }
 

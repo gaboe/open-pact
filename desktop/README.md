@@ -132,7 +132,7 @@ On macOS, make ad hoc signed bundles with the installed CLI.
 scripts/build-macos.sh "$(command -v open-pact-client)"
 ```
 
-The bundles appear in `dist`. Both bundles contain the CLI in `Contents/Helpers`. The admin app checks manifests with that copy first. Each bundle carries its icon from `assets` (`CFBundleIconFile`). On Windows, `build.rs` embeds the `.ico` in each executable. The icon sources and their prompts are in `design/brand`.
+The bundles appear in `dist`. Both bundles contain the CLI in `Contents/Helpers`. The client bundle also holds the menu bar item as a helper app, `Contents/Helpers/open-pact-tray.app`, with its own bundle identifier (`org.open-pact.open-pact-tray`) and `LSUIElement`, because macOS 27 drops the item of a bare executable when a menu bar manager hides items. The admin app checks manifests with that copy first. Each bundle carries its icon from `assets` (`CFBundleIconFile`). On Windows, `build.rs` embeds the `.ico` in each executable. The icon sources and their prompts are in `design/brand`.
 
 ## Set up the admin app
 

@@ -121,7 +121,7 @@ fn run_script(
     for app in ["open-pact", "open-pact-admin"] {
         let mut helpers = vec!["open-pact-client"];
         if app == "open-pact" {
-            helpers.push("open-pact-tray");
+            helpers.push("open-pact-tray.app/Contents/MacOS/open-pact-tray");
         }
         for helper_name in helpers {
             let helper = apps.join(format!("{app}.app/Contents/Helpers/{helper_name}"));
@@ -215,8 +215,9 @@ fn test_a_good_run_signs_inside_out_then_notarizes_then_staples_then_zips() {
         assert!(call.contains("--timestamp"), "{call}");
         assert!(!call.contains("--deep"), "{call}");
     }
-    // The tools inside a bundle are signed before the bundle. Only the client app has the tray.
-    assert!(signing[0].ends_with("open-pact.app/Contents/Helpers/open-pact-tray"));
+    // The tools inside a bundle are signed before the bundle, and the helper app of the tray before
+    // the tools. Only the client app has the tray.
+    assert!(signing[0].ends_with("open-pact.app/Contents/Helpers/open-pact-tray.app"));
     assert!(signing[1].ends_with("open-pact.app/Contents/Helpers/open-pact-client"));
     assert!(signing[2].ends_with("open-pact.app"));
     assert!(signing[3].ends_with("open-pact-admin.app/Contents/Helpers/open-pact-client"));
@@ -224,7 +225,7 @@ fn test_a_good_run_signs_inside_out_then_notarizes_then_staples_then_zips() {
     assert!(
         !signing
             .iter()
-            .any(|c| c.contains("open-pact-admin.app/Contents/Helpers/open-pact-tray"))
+            .any(|c| c.contains("open-pact-admin.app/Contents/Helpers/open-pact-tray.app"))
     );
     // The packages are signed with the Installer identity of this team.
     let product: Vec<&String> = calls

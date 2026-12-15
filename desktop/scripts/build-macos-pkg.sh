@@ -20,7 +20,7 @@ mkdir -p "$out"
 apps=$(cd "$apps" && pwd)
 out=$(cd "$out" && pwd)
 test -x "$apps/open-pact.app/Contents/Helpers/open-pact-client"
-test -x "$apps/open-pact.app/Contents/Helpers/open-pact-tray"
+test -x "$apps/open-pact.app/Contents/Helpers/open-pact-tray.app/Contents/MacOS/open-pact-tray"
 test -d "$apps/open-pact-admin.app"
 case "$version" in
   [0-9]*) ;;

@@ -1143,7 +1143,7 @@ struct AppView {
     theme_saves: runner::file_lock::Latest,
     /// The switch of the menu bar item runs through it, so a quit waits for a write that runs.
     menu_bar_saves: runner::file_lock::Latest,
-    /// The menu bar item that this app ships (`Contents/Helpers/open-pact-tray`), or none: the
+    /// The menu bar item that this app ships (`Contents/Helpers/open-pact-tray.app`), or none: the
     /// status card shows its switch only for an app that has one.
     tray: Option<PathBuf>,
     /// The saved choice that the switch shows. Only the settings file decides it.

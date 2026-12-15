@@ -44,9 +44,16 @@ EOF
   cp -f "$cli" "$bundle/Contents/Helpers/open-pact-client"
   codesign --force --sign - "$bundle/Contents/Helpers/open-pact-client"
   if [ "$binary" = open-pact ]; then
-    # The menu bar item is a helper of the client app, next to the command line tool.
-    cp "$built/open-pact-tray" "$bundle/Contents/Helpers/open-pact-tray"
-    codesign --force --sign - "$bundle/Contents/Helpers/open-pact-tray"
+    # The menu bar item is a helper app of the client app, next to the command line tool. It is a
+    # bundle with its own identifier and LSUIElement, because macOS 27 drops the item of a bare
+    # executable when a menu bar manager hides items.
+    tray="$bundle/Contents/Helpers/open-pact-tray.app"
+    mkdir -p "$tray/Contents/MacOS"
+    cp "$built/open-pact-tray" "$tray/Contents/MacOS/open-pact-tray"
+    # assets/open-pact-tray.Info.plist is the Info.plist of the helper app; a test reads the same file.
+    sed "s/@VERSION@/$version/" assets/open-pact-tray.Info.plist > "$tray/Contents/Info.plist"
+    plutil -lint "$tray/Contents/Info.plist" > /dev/null
+    codesign --force --sign - "$tray"
   fi
   codesign --force --sign - "$bundle"
   codesign --verify --deep --strict "$bundle"

@@ -14,9 +14,9 @@ use objc2::{
     AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel,
 };
 use objc2_app_kit::{
-    NSAppearance, NSAppearanceNameAqua, NSAppearanceNameDarkAqua, NSApplication,
-    NSApplicationActivationPolicy, NSImage, NSMenu, NSMenuDelegate, NSMenuItem, NSStatusBar,
-    NSStatusItem, NSWorkspace, NSWorkspaceDidWakeNotification, NSWorkspaceOpenConfiguration,
+    NSAccessibility, NSAppearance, NSAppearanceNameAqua, NSAppearanceNameDarkAqua, NSApplication,
+    NSImage, NSMenu, NSMenuDelegate, NSMenuItem, NSStatusBar, NSStatusItem, NSWorkspace,
+    NSWorkspaceDidWakeNotification, NSWorkspaceOpenConfiguration,
 };
 use objc2_foundation::{
     NSArray, NSData, NSDate, NSNotification, NSObject, NSObjectProtocol, NSRect, NSSize, NSString,
@@ -33,6 +33,9 @@ use time::{OffsetDateTime, UtcOffset};
 const REFRESH_SECS: f64 = 30.0;
 /// The width that makes the status item as wide as its icon (`NSVariableStatusItemLength`).
 const VARIABLE_LENGTH: f64 = -1.0;
+/// The autosave name and the accessibility identifier of the status item: the bundle identifier of
+/// the helper app, with a suffix.
+const STATUS_ITEM_NAME: &str = "org.open-pact.open-pact-tray.status";
 /// The icon size in points; the PNG has twice the pixels.
 const ICON_POINTS: f64 = 18.0;
 
@@ -286,6 +289,12 @@ impl Tray {
     /// Makes the status item, the timer and the wake observer.
     fn install(&self, mtm: MainThreadMarker) {
         let item = NSStatusBar::systemStatusBar().statusItemWithLength(VARIABLE_LENGTH);
+        // A fixed name keeps the item's saved place and visibility, which a menu bar manager
+        // keys on, the same from one start to the next.
+        item.setAutosaveName(Some(&NSString::from_str(STATUS_ITEM_NAME)));
+        if let Some(button) = item.button(mtm) {
+            button.setAccessibilityIdentifier(Some(&NSString::from_str(STATUS_ITEM_NAME)));
+        }
         item.setMenu(Some(&self.ivars().items.menu));
         *self.ivars().item.borrow_mut() = Some(item);
         // SAFETY: the selectors are methods of this class; the timer lives in the run loop.
@@ -430,13 +439,6 @@ impl Tray {
     }
 }
 
-/// The application object, as an accessory: no Dock icon and no menu bar of its own.
-fn application(mtm: MainThreadMarker) -> Retained<NSApplication> {
-    let app = NSApplication::sharedApplication(mtm);
-    app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
-    app
-}
-
 /// The entry point of the item. A start that shows nothing leaves before AppKit starts.
 pub fn main(args: Args) -> ExitCode {
     let Some(mtm) = MainThreadMarker::new() else {
@@ -444,7 +446,7 @@ pub fn main(args: Args) -> ExitCode {
         return ExitCode::from(1);
     };
     if args.dump_menu {
-        return dump_menu(mtm, &args, &application(mtm));
+        return dump_menu(mtm, &args);
     }
     let Some(client) = args.client.clone() else {
         return ExitCode::from(2);
@@ -493,7 +495,8 @@ pub fn main(args: Args) -> ExitCode {
                 eprintln!("open-pact-tray: its program is gone");
                 return ExitCode::SUCCESS;
             };
-            let app = application(mtm);
+            // No Dock icon and no menu bar: the helper app's Info.plist sets LSUIElement.
+            let app = NSApplication::sharedApplication(mtm);
             let tray = Tray::new(mtm, &args, client, exe, exe_at_start);
             tray.install(mtm);
             TRAY.set(Some(tray));
@@ -505,7 +508,7 @@ pub fn main(args: Args) -> ExitCode {
 
 /// Builds the real menu for the state of the home (or the one that `--state` names), reads each
 /// item back and prints it as JSON. It makes no status item, so nothing shows on a screen.
-fn dump_menu(mtm: MainThreadMarker, args: &Args, app: &NSApplication) -> ExitCode {
+fn dump_menu(mtm: MainThreadMarker, args: &Args) -> ExitCode {
     let at = now();
     let reading = background::background(&args.home, at);
     let state = args.state.unwrap_or(reading.state);
@@ -532,13 +535,7 @@ fn dump_menu(mtm: MainThreadMarker, args: &Args, app: &NSApplication) -> ExitCod
             })
         })
         .collect();
-    let policy = match app.activationPolicy() {
-        NSApplicationActivationPolicy::Regular => "regular",
-        NSApplicationActivationPolicy::Accessory => "accessory",
-        _ => "prohibited",
-    };
     let dump = serde_json::json!({
-        "activation_policy": policy,
         "state": state,
         "icon": icon_name(model::look(state)),
         "items": rows,

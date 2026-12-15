@@ -155,10 +155,12 @@ pub fn leave(
     }
 }
 
-/// The `.app` folder that holds `exe`.
+/// The outermost `.app` folder that holds `exe`: the item is itself a helper app inside the app
+/// that the menu opens.
 pub fn app_bundle(exe: &Path) -> Option<&Path> {
     exe.ancestors()
-        .find(|part| part.extension().is_some_and(|ext| ext == "app"))
+        .filter(|part| part.extension().is_some_and(|ext| ext == "app"))
+        .last()
 }
 
 #[cfg(test)]
@@ -275,10 +277,13 @@ mod tests {
 
     #[test]
     fn the_app_is_the_bundle_that_holds_the_item() {
-        let exe = Path::new("/Applications/Example.app/Contents/Helpers/open-pact-tray");
+        let exe = Path::new(
+            "/Applications/Example.app/Contents/Helpers/open-pact-tray.app/Contents/MacOS/open-pact-tray",
+        );
         assert_eq!(
             app_bundle(exe),
-            Some(Path::new("/Applications/Example.app"))
+            Some(Path::new("/Applications/Example.app")),
+            "the outer app, not the helper app of the item"
         );
         assert_eq!(app_bundle(Path::new("/usr/local/bin/open-pact-tray")), None);
     }
