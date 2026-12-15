@@ -49,7 +49,26 @@ pub fn sip_enabled() -> Reading {
 }
 
 fn sip_from(ran: Option<&Ran>) -> Reading {
-    failing_for(ran.map_or("unknown", sip_result), "off", Cause::SipOff)
+    let value = ran.map_or("unknown", sip_result);
+    let causes = match ran {
+        Some(ran) if value == "off" => vec![sip_cause(&ran.text)],
+        _ => Vec::new(),
+    };
+    Reading {
+        value: value.into(),
+        causes,
+    }
+}
+
+/// The cause of an "off" status: one protection that a custom configuration turns off while the
+/// status says enabled, or else System Integrity Protection itself.
+fn sip_cause(out: &str) -> Cause {
+    match disabled_protection(out) {
+        Some(protection) if sip_status(out) == Some("enabled.") => {
+            Cause::SipPartlyOff { protection }
+        }
+        _ => Cause::SipOff,
+    }
 }
 
 /// A failed `csrutil status` gives unknown, whatever it printed.
@@ -226,13 +245,32 @@ fn os_supported_from(text: Option<&str>) -> Reading {
     }
 }
 
-pub fn os_patch_age_days() -> open_pact_core::ControlValue {
-    run("plutil", &["-p", INSTALL_HISTORY])
-        .and_then(|t| parse_last_macos_update(&t))
-        .map_or_else(
-            || "unknown".into(),
-            |last| buckets::patch_age(last, time::OffsetDateTime::now_utc().date()),
-        )
+pub fn os_patch_age_days() -> Reading {
+    os_patch_age_from(
+        run("plutil", &["-p", INSTALL_HISTORY]).as_deref(),
+        time::OffsetDateTime::now_utc().date(),
+    )
+}
+
+/// `os_patch_age_days` for the output of `plutil -p` on the install history, judged on `today`.
+/// `None` when it did not run.
+fn os_patch_age_from(plist: Option<&str>, today: Date) -> Reading {
+    let Some(plist) = plist else {
+        return unknown_reading();
+    };
+    match parse_last_macos_release(plist) {
+        Some((name, date)) => Reading {
+            value: buckets::patch_age(date, today),
+            causes: vec![Cause::MacUpdateAt {
+                name,
+                date: date.to_string(),
+            }],
+        },
+        None => Reading {
+            value: "unknown".into(),
+            causes: vec![Cause::NoMacUpdateEntry],
+        },
+    }
 }
 
 pub fn auto_login() -> Reading {
@@ -289,26 +327,35 @@ pub fn parse_firewall(out: &str) -> &'static str {
 /// A protection that a custom configuration turns off, shown as `Name: disabled`, makes the
 /// result off even when the status line says enabled.
 pub fn parse_sip_enabled(out: &str) -> &'static str {
-    let mut lines = out.lines().filter(|line| !line.trim().is_empty());
-    let Some(status) = lines
-        .next()
-        .map(str::trim)
-        .and_then(|line| line.strip_prefix("System Integrity Protection status: "))
-    else {
+    let Some(status) = sip_status(out) else {
         return "unknown";
     };
-    // Only the indented lines right after the "Configuration:" heading name protections. The
-    // first unindented line ends that block, so a later diagnostic line does not count.
-    let protection_off = lines
-        .skip_while(|line| line.trim() != "Configuration:")
-        .skip(1)
-        .take_while(|line| line.starts_with([' ', '\t']))
-        .any(|line| line.trim().ends_with(": disabled"));
+    let protection_off = disabled_protection(out).is_some();
     match status {
         "enabled." if !protection_off => "on",
         "enabled." | "disabled." | "unknown (Custom Configuration)." => "off",
         _ => "unknown",
     }
+}
+
+/// The status words of `csrutil status`: the first line after its fixed prefix.
+fn sip_status(out: &str) -> Option<&str> {
+    out.lines()
+        .find(|line| !line.trim().is_empty())
+        .map(str::trim)
+        .and_then(|line| line.strip_prefix("System Integrity Protection status: "))
+}
+
+/// The name of the first protection under the "Configuration:" heading that is turned off. Only the
+/// indented lines right after that heading name protections. The first unindented line ends the
+/// block, so a later diagnostic line does not count.
+fn disabled_protection(out: &str) -> Option<String> {
+    out.lines()
+        .filter(|line| !line.trim().is_empty())
+        .skip_while(|line| line.trim() != "Configuration:")
+        .skip(1)
+        .take_while(|line| line.starts_with([' ', '\t']))
+        .find_map(|line| line.trim().strip_suffix(": disabled").map(str::to_owned))
 }
 
 pub fn parse_gatekeeper(out: &str) -> &'static str {
@@ -487,9 +534,10 @@ pub fn parse_os_supported(version: &str) -> &'static str {
     }
 }
 
-pub fn parse_last_macos_update(plist: &str) -> Option<Date> {
+/// The newest macOS release in the install history, with the name that the history gives it.
+pub fn parse_last_macos_release(plist: &str) -> Option<(String, Date)> {
     let mut date = None;
-    let mut latest = None;
+    let mut latest: Option<(String, Date)> = None;
     for line in plist.lines().map(str::trim) {
         if let Some(rest) = line.strip_prefix("\"date\" => ") {
             date = rest
@@ -498,8 +546,11 @@ pub fn parse_last_macos_update(plist: &str) -> Option<Date> {
                 .and_then(open_pact_core::timestamp::parse_date);
         } else if let Some(name) = line.strip_prefix("\"displayName\" => \"") {
             let is_release = name.starts_with("macOS ") && name.chars().any(|c| c.is_ascii_digit());
-            if is_release {
-                latest = latest.max(date);
+            if is_release
+                && let Some(day) = date
+                && latest.as_ref().is_none_or(|(_, last)| day > *last)
+            {
+                latest = Some((name.trim_end_matches('"').to_owned(), day));
             }
             date = None;
         }
@@ -908,10 +959,10 @@ mod tests {
   }
 ]"#;
         assert_eq!(
-            parse_last_macos_update(plist),
+            parse_last_macos_release(plist).map(|(_, date)| date),
             open_pact_core::timestamp::ymd(2025, 6, 10)
         );
-        assert_eq!(parse_last_macos_update("[]"), None);
+        assert_eq!(parse_last_macos_release("[]").map(|(_, date)| date), None);
     }
 
     #[test]
@@ -987,6 +1038,50 @@ mod cause_tests {
             }]
         );
         assert!(os_supported_from(Some("15.6")).causes.is_empty());
+    }
+
+    #[test]
+    fn a_protection_that_a_configuration_turns_off_is_the_cause_while_the_status_says_enabled() {
+        let partly = "System Integrity Protection status: enabled.\n\nConfiguration:\n    Apple Internal: enabled\n    Kext Signing: disabled\n";
+        let ran = Ran {
+            success: true,
+            text: partly.to_owned(),
+        };
+        assert_eq!(
+            sip_from(Some(&ran)).causes,
+            vec![Cause::SipPartlyOff {
+                protection: "Kext Signing".to_owned()
+            }]
+        );
+        let whole = Ran {
+            success: true,
+            text: "System Integrity Protection status: disabled.\n".to_owned(),
+        };
+        assert_eq!(sip_from(Some(&whole)).causes, vec![Cause::SipOff]);
+        let enabled = Ran {
+            success: true,
+            text: "System Integrity Protection status: enabled.\n".to_owned(),
+        };
+        assert!(sip_from(Some(&enabled)).causes.is_empty());
+    }
+
+    #[test]
+    fn the_last_macos_release_names_its_install_date_as_the_cause() {
+        let plist = "[\n  {\n    \"date\" => 2026-09-14 10:00:00 +0000\n    \"displayName\" => \"macOS Sequoia 15.6\"\n  },\n  {\n    \"date\" => 2026-10-02 10:00:00 +0000\n    \"displayName\" => \"Command Line Tools\"\n  }\n]";
+        let today = Date::from_calendar_date(2026, time::Month::December, 15).unwrap();
+        let reading = os_patch_age_from(Some(plist), today);
+        assert_eq!(reading.value, ControlValue::from(92));
+        assert_eq!(
+            reading.causes,
+            vec![Cause::MacUpdateAt {
+                name: "macOS Sequoia 15.6".to_owned(),
+                date: "2026-09-14".to_owned(),
+            }]
+        );
+        let none = os_patch_age_from(Some("[]"), today);
+        assert_eq!(none.value, ControlValue::from("unknown"));
+        assert_eq!(none.causes, vec![Cause::NoMacUpdateEntry]);
+        assert!(os_patch_age_from(None, today).causes.is_empty());
     }
 
     #[test]

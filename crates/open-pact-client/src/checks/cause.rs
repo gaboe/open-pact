@@ -53,6 +53,32 @@ pub enum Cause {
     ActivationLockOff,
     /// The account that the check reads is an administrator account.
     AdminAccount,
+    /// macOS: System Integrity Protection is on, but the protection `protection` of its configuration is off.
+    SipPartlyOff { protection: String },
+    /// macOS: the XProtect scan service is not registered, or its last run did not succeed.
+    XProtectUnhealthy,
+    /// macOS: the oldest unified log record is from `date`.
+    LogOldest { date: String },
+    /// macOS: the Mac has not restarted since `date`.
+    BootedAt { date: String },
+    /// macOS: the newest macOS release in the install history is `name`, installed on `date`.
+    MacUpdateAt { name: String, date: String },
+    /// macOS: the install history holds no macOS release.
+    NoMacUpdateEntry,
+    /// macOS: the XProtect data that is installed is `version`, installed on `date`.
+    XProtectFrom { version: String, date: String },
+    /// macOS: Software Update offers the XProtect update `label`, and it is not installed.
+    XProtectPending { label: String },
+    /// macOS: the last XProtect scan that ran to its end ran on `date`.
+    ScanAt { date: String },
+    /// macOS: the unified log holds no XProtect scan that ran to its end in the last 7 days.
+    NoScanInLog,
+    /// macOS: Safe Browsing is turned off in the browser `browser`.
+    BrowserOff { browser: String },
+    /// macOS: the settings of the browser `browser` cannot be read.
+    BrowserUnreadable { browser: String },
+    /// macOS: a browser that only its profile decides is read by the scheduled run, which keeps no value of its own.
+    NeedsForegroundCheck,
     /// A kind that a newer client wrote. The card shows no line for it.
     #[serde(other)]
     Other,
@@ -119,6 +145,41 @@ impl fmt::Display for Cause {
                 f.write_str("Find My Mac is turned off, so Activation Lock does not hold.")
             }
             Cause::AdminAccount => f.write_str("This account is an administrator."),
+            Cause::SipPartlyOff { protection } => write!(
+                f,
+                "System Integrity Protection is on, but the protection {protection} is turned off."
+            ),
+            Cause::XProtectUnhealthy => f.write_str(
+                "The XProtect scan service is not registered or did not run normally.",
+            ),
+            Cause::LogOldest { date } => write!(f, "The oldest unified log record is from {date}."),
+            Cause::BootedAt { date } => write!(f, "This Mac has not restarted since {date}."),
+            Cause::MacUpdateAt { name, date } => write!(
+                f,
+                "The last macOS update in the install history is {name}, from {date}."
+            ),
+            Cause::NoMacUpdateEntry => f.write_str("The install history holds no macOS update."),
+            Cause::XProtectFrom { version, date } => write!(
+                f,
+                "The installed XProtect data is version {version}, from {date}."
+            ),
+            Cause::XProtectPending { label } => write!(
+                f,
+                "Software Update has an XProtect update that is not installed: {label}."
+            ),
+            Cause::ScanAt { date } => write!(f, "The last XProtect scan ran on {date}."),
+            Cause::NoScanInLog => f.write_str(
+                "The unified log holds no XProtect scan that ran to its end in the last 7 days.",
+            ),
+            Cause::BrowserOff { browser } => {
+                write!(f, "Safe Browsing is turned off in {browser}.")
+            }
+            Cause::BrowserUnreadable { browser } => {
+                write!(f, "The settings of {browser} cannot be read.")
+            }
+            Cause::NeedsForegroundCheck => f.write_str(
+                "The scheduled check cannot read this browser, so it reuses the last result from this app.",
+            ),
             Cause::Other => Ok(()),
         }
     }
@@ -153,6 +214,39 @@ impl Cause {
             Cause::XProtectDisabled,
             Cause::ActivationLockOff,
             Cause::AdminAccount,
+            Cause::SipPartlyOff {
+                protection: "Kext Signing".to_owned(),
+            },
+            Cause::XProtectUnhealthy,
+            Cause::LogOldest {
+                date: "2026-01-05".to_owned(),
+            },
+            Cause::BootedAt {
+                date: "2026-12-01".to_owned(),
+            },
+            Cause::MacUpdateAt {
+                name: "macOS Sequoia 15.6".to_owned(),
+                date: "2026-09-14".to_owned(),
+            },
+            Cause::NoMacUpdateEntry,
+            Cause::XProtectFrom {
+                version: "5378".to_owned(),
+                date: "2026-10-02".to_owned(),
+            },
+            Cause::XProtectPending {
+                label: "XProtectPlistConfigData_10_15-5400".to_owned(),
+            },
+            Cause::ScanAt {
+                date: "2026-12-10".to_owned(),
+            },
+            Cause::NoScanInLog,
+            Cause::BrowserOff {
+                browser: "Google Chrome".to_owned(),
+            },
+            Cause::BrowserUnreadable {
+                browser: "Firefox".to_owned(),
+            },
+            Cause::NeedsForegroundCheck,
             Cause::Other,
         ]
     }
@@ -180,6 +274,8 @@ pub enum Pane {
     MacSoftwareUpdate,
     /// The macOS login options page, where automatic login is set.
     MacUsers,
+    /// The macOS Lock Screen page, where the password delay and the display sleep are set.
+    MacLockScreen,
 }
 
 #[cfg(test)]
@@ -210,7 +306,20 @@ mod tests {
             Cause::XProtectDisabled => 17,
             Cause::ActivationLockOff => 18,
             Cause::AdminAccount => 19,
-            Cause::Other => 20,
+            Cause::SipPartlyOff { .. } => 20,
+            Cause::XProtectUnhealthy => 21,
+            Cause::LogOldest { .. } => 22,
+            Cause::BootedAt { .. } => 23,
+            Cause::MacUpdateAt { .. } => 24,
+            Cause::NoMacUpdateEntry => 25,
+            Cause::XProtectFrom { .. } => 26,
+            Cause::XProtectPending { .. } => 27,
+            Cause::ScanAt { .. } => 28,
+            Cause::NoScanInLog => 29,
+            Cause::BrowserOff { .. } => 30,
+            Cause::BrowserUnreadable { .. } => 31,
+            Cause::NeedsForegroundCheck => 32,
+            Cause::Other => 33,
         }
     }
 
@@ -219,7 +328,7 @@ mod tests {
         let places: Vec<usize> = Cause::examples().iter().map(place).collect();
         assert_eq!(places, (0..places.len()).collect::<Vec<_>>());
         // The last place is the highest that `place` names.
-        assert_eq!(places.len(), 21);
+        assert_eq!(places.len(), 34);
     }
 
     #[test]

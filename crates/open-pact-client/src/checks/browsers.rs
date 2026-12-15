@@ -13,6 +13,8 @@ use serde_json::{Map, Value};
 
 #[cfg(any(target_os = "macos", test))]
 use super::Run;
+#[cfg(any(target_os = "macos", test))]
+use super::cause::Cause;
 #[cfg(any(target_os = "macos", target_os = "linux", test))]
 use super::exec::run_status;
 
@@ -766,9 +768,9 @@ fn background_state(
 /// when a job reads the data folder of another app. Where the policy does not decide, the job
 /// reports the value that the app measured last (`Run::Background`), or unknown.
 #[cfg(any(target_os = "macos", test))]
-pub fn macos(run: Run<'_>) -> &'static str {
+pub fn macos(run: Run<'_>) -> (&'static str, Vec<Cause>) {
     let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
-        return "unknown";
+        return ("unknown", Vec::new());
     };
     let user = std::env::var_os("USER");
     let machine = Machine {
@@ -779,11 +781,13 @@ pub fn macos(run: Run<'_>) -> &'static str {
     macos_at(machine, run)
 }
 
-/// `macos` for the folders and the user name of `machine`.
+/// `macos` for the folders and the user name of `machine`. The causes name each browser that is
+/// off, each one that cannot be read, and the scheduled run that has no value of its own to reuse.
 #[cfg(any(target_os = "macos", test))]
-fn macos_at(machine: Machine<'_>, run: Run<'_>) -> &'static str {
+fn macos_at(machine: Machine<'_>, run: Run<'_>) -> (&'static str, Vec<Cause>) {
     let Machine { home, root, .. } = machine;
     let mut states = vec![];
+    let mut causes = vec![];
     // Browsers that only their profile can decide, in the background job.
     let mut left_to_profile = vec![];
     for (name, data, domain, edge) in [
@@ -812,6 +816,9 @@ fn macos_at(machine: Machine<'_>, run: Run<'_>) -> &'static str {
                 Err(e) if e.kind() == ErrorKind::NotFound => continue,
                 Err(_) => {
                     states.push(Protection::Unknown);
+                    causes.push(Cause::BrowserUnreadable {
+                        browser: name.to_owned(),
+                    });
                     continue;
                 }
                 Ok(_) => (),
@@ -823,8 +830,19 @@ fn macos_at(machine: Machine<'_>, run: Run<'_>) -> &'static str {
             };
             match state {
                 Some(state) => {
-                    if state == Protection::Unknown {
-                        eprintln!("web_protection: {name} settings are unreadable or unsupported");
+                    match state {
+                        Protection::Off => causes.push(Cause::BrowserOff {
+                            browser: name.to_owned(),
+                        }),
+                        Protection::Unknown => {
+                            eprintln!(
+                                "web_protection: {name} settings are unreadable or unsupported"
+                            );
+                            causes.push(Cause::BrowserUnreadable {
+                                browser: name.to_owned(),
+                            });
+                        }
+                        Protection::On => {}
                     }
                     states.push(state);
                 }
@@ -838,16 +856,27 @@ fn macos_at(machine: Machine<'_>, run: Run<'_>) -> &'static str {
             Run::Foreground => None,
         };
         let state = remembered.map_or(Protection::Unknown, remembered_state);
-        if state == Protection::Unknown {
-            for name in left_to_profile {
-                eprintln!(
-                    "web_protection: {name} settings are not read in the background, and the app has no recent value"
-                );
+        match state {
+            Protection::Unknown => {
+                for name in left_to_profile {
+                    eprintln!(
+                        "web_protection: {name} settings are not read in the background, and the app has no recent value"
+                    );
+                }
+                causes.push(Cause::NeedsForegroundCheck);
             }
+            Protection::Off => {
+                for name in left_to_profile {
+                    causes.push(Cause::BrowserOff {
+                        browser: name.to_owned(),
+                    });
+                }
+            }
+            Protection::On => {}
         }
         states.push(state);
     }
-    web_protection(&states)
+    (web_protection(&states), causes)
 }
 
 #[cfg(any(target_os = "windows", test))]
@@ -1966,7 +1995,7 @@ mod background_tests {
                 root: self.root.path(),
                 user: Some(std::ffi::OsStr::new("fictional")),
             };
-            macos_at(machine, run)
+            macos_at(machine, run).0
         }
 
         fn install(&self, name: &str) -> PathBuf {
@@ -2018,6 +2047,53 @@ mod background_tests {
     }
 
     use serde_json::json;
+
+    impl Mac {
+        fn causes(&self, run: Run<'_>) -> Vec<Cause> {
+            let home = self.home();
+            let machine = Machine {
+                home: &home,
+                root: self.root.path(),
+                user: Some(std::ffi::OsStr::new("fictional")),
+            };
+            macos_at(machine, run).1
+        }
+    }
+
+    #[test]
+    fn a_browser_that_is_off_or_unreadable_or_waits_for_the_foreground_is_its_cause() {
+        let chrome = |name: &str| {
+            vec![Cause::BrowserOff {
+                browser: name.to_owned(),
+            }]
+        };
+        let mac = Mac::new();
+        mac.install("Google Chrome");
+        mac.chrome_profile_off();
+        assert_eq!(mac.causes(Run::Foreground), chrome("Google Chrome"));
+        // The scheduled run reads no profile, so a browser that only its profile decides has no value.
+        let waiting = Mac::new();
+        waiting.install("Google Chrome");
+        assert_eq!(
+            waiting.causes(NOTHING_REMEMBERED),
+            vec![Cause::NeedsForegroundCheck]
+        );
+        assert!(waiting.causes(REMEMBERED_ON).is_empty());
+        // A profile that is not JSON cannot be read.
+        let broken = Mac::new();
+        broken.install("Google Chrome");
+        let preferences = broken
+            .home()
+            .join("Library/Application Support/Google/Chrome/Default/Preferences");
+        fs::create_dir_all(preferences.parent().unwrap()).unwrap();
+        fs::write(preferences, "not json").unwrap();
+        assert_eq!(
+            broken.causes(Run::Foreground),
+            vec![Cause::BrowserUnreadable {
+                browser: "Google Chrome".to_owned()
+            }]
+        );
+    }
 
     #[test]
     fn the_foreground_reads_the_profiles() {

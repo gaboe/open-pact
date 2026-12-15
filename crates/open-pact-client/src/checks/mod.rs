@@ -230,7 +230,7 @@ const MACOS: Registry = &[
         })
     }),
     ("work_account", reading!(macos_v3::work_account)),
-    ("uptime_days", ignore_input!(macos_v3::uptime_days)),
+    ("uptime_days", reading!(macos_v3::uptime_days)),
     ("disk_encryption", reading!(macos::disk_encryption)),
     ("firewall", reading!(macos::firewall)),
     ("sip_enabled", reading!(macos::sip_enabled)),
@@ -242,36 +242,34 @@ const MACOS: Registry = &[
         })
     }),
     ("os_supported", reading!(macos::os_supported)),
-    ("os_patch_age_days", ignore_input!(macos::os_patch_age_days)),
+    ("os_patch_age_days", reading!(macos::os_patch_age_days)),
     ("password_set", ignore_input!(common::unknown)),
     ("auto_login", reading!(macos::auto_login)),
     ("secure_boot", ignore_input!(common::unknown)),
     ("antimalware_active", reading!(macos::antimalware_active)),
     ("preboot_auth", reading!(macos_v3::preboot_auth)),
-    ("antimalware_signature_age_days", |input| {
-        plain(
-            match check_version(input, "antimalware_signature_age_days") {
-                2 => macos_v3::antimalware_signature_age_days_v2(),
-                _ => macos_v3::antimalware_signature_age_days(),
-            },
-        )
-    }),
-    ("antimalware_full_scan_age_days", |input| {
-        plain(
-            match check_version(input, "antimalware_full_scan_age_days") {
-                2 => macos_v3::antimalware_full_scan_age_days(),
-                _ => common::not_applicable(),
-            },
-        )
-    }),
+    (
+        "antimalware_signature_age_days",
+        |input| match check_version(input, "antimalware_signature_age_days") {
+            2 => macos_v3::antimalware_signature_age_days_v2(),
+            _ => macos_v3::antimalware_signature_age_days(),
+        },
+    ),
+    (
+        "antimalware_full_scan_age_days",
+        |input| match check_version(input, "antimalware_full_scan_age_days") {
+            2 => macos_v3::antimalware_full_scan_age_days(),
+            _ => plain(common::not_applicable()),
+        },
+    ),
     ("web_protection", |input| {
-        plain(macos_v3::web_protection(input.run))
+        macos_v3::web_protection(input.run)
     }),
     ("log_oldest_record_days", |input| {
-        plain(match check_version(input, "log_oldest_record_days") {
+        match check_version(input, "log_oldest_record_days") {
             2 | 3 => macos_v3::log_oldest_record_days(),
-            _ => common::not_applicable(),
-        })
+            _ => plain(common::not_applicable()),
+        }
     }),
     ("process_audit", ignore_input!(common::not_applicable)),
     ("remote_wipe", reading!(macos_v3::remote_wipe)),
@@ -457,26 +455,25 @@ fn legacy_registry(os: Os) -> LegacyRegistry {
         }),
         ("antimalware_active_threats", common::not_applicable),
         ("work_account", || macos_v3::work_account().value),
-        ("uptime_days", macos_v3::uptime_days),
+        ("uptime_days", || macos_v3::uptime_days().value),
         ("disk_encryption", || macos::disk_encryption().value),
         ("firewall", || macos::firewall().value),
         ("sip_enabled", || macos::sip_enabled().value),
         ("gatekeeper", || macos::gatekeeper().value),
         ("screen_lock", || macos::screen_lock().into()),
         ("os_supported", || macos::os_supported().value),
-        ("os_patch_age_days", macos::os_patch_age_days),
+        ("os_patch_age_days", || macos::os_patch_age_days().value),
         ("password_set", common::unknown),
         ("auto_login", || macos::auto_login().value),
         ("secure_boot", common::unknown),
         ("antimalware_active", || macos::antimalware_active().value),
         ("preboot_auth", || macos_v3::preboot_auth().value),
-        (
-            "antimalware_signature_age_days",
-            macos_v3::antimalware_signature_age_days,
-        ),
+        ("antimalware_signature_age_days", || {
+            macos_v3::antimalware_signature_age_days().value
+        }),
         ("antimalware_full_scan_age_days", common::not_applicable),
         ("web_protection", || {
-            macos_v3::web_protection(Run::Foreground)
+            macos_v3::web_protection(Run::Foreground).value
         }),
         ("log_oldest_record_days", common::not_applicable),
         ("process_audit", common::not_applicable),

@@ -3362,6 +3362,46 @@ mod cause_words_tests {
             )
             .map(String::from),
         );
+        // The macOS checks of each cause, with the value that fails them.
+        let mac_failing = [
+            ("antimalware_active", "no"),
+            ("antimalware_realtime", "unknown"),
+            ("os_patch_age_days", "unknown"),
+            ("antimalware_signature_age_days", "7"),
+            ("antimalware_full_scan_age_days", "unknown"),
+            ("uptime_days", "300"),
+            ("log_oldest_record_days", "900"),
+            ("web_protection", "off"),
+            ("sip_enabled", "off"),
+        ];
+        for (check, value) in mac_failing {
+            let rule = format!("builtin:{check}@2");
+            for cause in Cause::examples() {
+                let fix =
+                    open_pact_client::fix_for_rule(&rule, check, value, Os::Macos, None, &[cause]);
+                texts.extend(fix.map(|fix| fix.steps.into_owned()));
+            }
+        }
+        // Each browser that a cause names has its own steps.
+        for browser in [
+            "Google Chrome",
+            "Microsoft Edge",
+            "Brave Browser",
+            "Firefox",
+        ] {
+            let cause = Cause::BrowserOff {
+                browser: browser.to_owned(),
+            };
+            let fix = open_pact_client::fix_for_rule(
+                "builtin:web_protection@2",
+                "web_protection",
+                "off",
+                Os::Macos,
+                None,
+                &[cause],
+            );
+            texts.extend(fix.map(|fix| fix.steps.into_owned()));
+        }
         texts
     }
 

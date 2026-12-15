@@ -3,6 +3,7 @@
     allow(large_file, reason = "split pending; tracked by the 800-line cap")
 )]
 use std::fs;
+use std::path::Path;
 use std::time::Duration;
 
 use open_pact_core::ControlValue;
@@ -13,7 +14,7 @@ use time::OffsetDateTime;
 use super::cause::Cause;
 use super::common::{bounded_age, parse_groups};
 use super::exec::run_status;
-use super::{Reading, failing_for};
+use super::{Reading, failing_for, unknown_reading};
 
 const XPROTECT: &str =
     "/Library/Apple/System/Library/CoreServices/XProtect.bundle/Contents/Info.plist";
@@ -175,22 +176,32 @@ fn work_account_value() -> ControlValue {
     command("/usr/bin/id", &["-G"]).map_or_else(|| "unknown".into(), |s| parse_groups(&s, &[gid]))
 }
 
-pub fn uptime_days() -> ControlValue {
-    command("/usr/sbin/sysctl", &["-n", "kern.boottime"]).map_or_else(
-        || "unknown".into(),
-        |s| parse_boot_time(&s, OffsetDateTime::now_utc().unix_timestamp()),
-    )
+pub fn uptime_days() -> Reading {
+    command("/usr/sbin/sysctl", &["-n", "kern.boottime"]).map_or_else(unknown_reading, |s| {
+        boot_time_reading(&s, OffsetDateTime::now_utc().unix_timestamp())
+    })
 }
-fn parse_boot_time(text: &str, now: i64) -> ControlValue {
-    text.trim()
+
+/// `uptime_days` for the output of `sysctl -n kern.boottime`. The cause is the day of the last boot.
+fn boot_time_reading(text: &str, now: i64) -> Reading {
+    let boot = text
+        .trim()
         .strip_prefix("{ sec = ")
         .and_then(|s| s.split_once(','))
         .and_then(|(s, _)| s.trim().parse::<i64>().ok())
-        .filter(|boot| *boot > 0 && *boot <= now)
-        .map_or_else(
-            || "unknown".into(),
-            |boot| bounded_age((now - boot) / 86400, i32::MAX),
-        )
+        .filter(|boot| *boot > 0 && *boot <= now);
+    match boot {
+        Some(boot) => Reading {
+            value: bounded_age((now - boot) / 86400, i32::MAX),
+            causes: OffsetDateTime::from_unix_timestamp(boot)
+                .map(|time| Cause::BootedAt {
+                    date: time.date().to_string(),
+                })
+                .into_iter()
+                .collect(),
+        },
+        None => unknown_reading(),
+    }
 }
 
 pub fn password_min_length() -> ControlValue {
@@ -237,8 +248,13 @@ pub fn antimalware_active() -> Reading {
 
 /// The XProtect state, and the cause when XProtect is off.
 fn xprotect() -> (&'static str, Option<Cause>) {
-    let bundle = fs::metadata(XPROTECT);
-    let remediator = fs::metadata(REMEDIATOR);
+    xprotect_at(Path::new(XPROTECT), Path::new(REMEDIATOR))
+}
+
+/// `xprotect` for the XProtect bundle and the remediator at these paths.
+fn xprotect_at(bundle_path: &Path, remediator_path: &Path) -> (&'static str, Option<Cause>) {
+    let bundle = fs::metadata(bundle_path);
+    let remediator = fs::metadata(remediator_path);
     if [&bundle, &remediator].iter().any(|m| {
         m.as_ref()
             .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
@@ -256,18 +272,25 @@ fn xprotect() -> (&'static str, Option<Cause>) {
     xprotect_from(disabled.as_deref(), service.as_deref())
 }
 
-/// The XProtect state for the output of `launchctl print-disabled` and of the scan service.
+/// The XProtect state for the output of `launchctl print-disabled` and of the scan service. The
+/// cause is the service that is off, or else the scan service that is not registered or failed.
 fn xprotect_from(disabled: Option<&str>, service: Option<&str>) -> (&'static str, Option<Cause>) {
     let Some(disabled) = disabled else {
         return ("unknown", None);
     };
-    let value = parse_xprotect(disabled, service);
-    (value, (value == "no").then_some(Cause::XProtectDisabled))
+    let cause = match xprotect_disabled(disabled) {
+        Some(true) => Some(Cause::XProtectDisabled),
+        Some(false) if !scan_service_running(service) => Some(Cause::XProtectUnhealthy),
+        _ => None,
+    };
+    (parse_xprotect(disabled, service), cause)
 }
 
-fn parse_xprotect(disabled: &str, service: Option<&str>) -> &'static str {
+/// Whether an XProtect service is off in the output of `launchctl print-disabled`. `None` when the
+/// list is not in the expected shape, or an XProtect service has a value that this parser does not know.
+fn xprotect_disabled(disabled: &str) -> Option<bool> {
     if !disabled.contains("disabled services = {") || !disabled.trim_end().ends_with('}') {
-        return "unknown";
+        return None;
     }
     for line in disabled.lines().map(str::trim) {
         if let Some((name, value)) = line.split_once(" => ")
@@ -277,31 +300,42 @@ fn parse_xprotect(disabled: &str, service: Option<&str>) -> &'static str {
                 .starts_with("com.apple.xprotect")
         {
             match value {
-                "true" | "disabled" => return "no",
+                "true" | "disabled" => return Some(true),
                 "false" | "enabled" => (),
-                _ => return "unknown",
+                _ => return None,
             }
         }
     }
+    Some(false)
+}
+
+fn parse_xprotect(disabled: &str, service: Option<&str>) -> &'static str {
+    match xprotect_disabled(disabled) {
+        Some(true) => "no",
+        Some(false) if scan_service_running(service) => "yes",
+        _ => "unknown",
+    }
+}
+
+/// Whether the scan service is registered and its last run did not fail.
+fn scan_service_running(service: Option<&str>) -> bool {
     match service {
         // An on-demand daemon can be idle between scans. It must still be registered.
-        Some(text)
-            if text.contains(SCAN_SERVICE)
+        Some(text) => {
+            text.contains(SCAN_SERVICE)
                 && text.contains("program = ")
                 && !text.lines().map(str::trim).any(|line| {
                     // A daemon that is running has not exited yet, so it has no exit code to fail.
                     line.strip_prefix("last exit code = ").is_some_and(|code| {
                         code != "(never exited)" && code.parse::<i32>() != Ok(0)
                     }) || line == "state = spawn scheduled"
-                }) =>
-        {
-            "yes"
+                })
         }
-        _ => "unknown",
+        None => false,
     }
 }
 
-pub fn antimalware_signature_age_days() -> ControlValue {
+pub fn antimalware_signature_age_days() -> Reading {
     let Some(version) = command(
         "/usr/bin/plutil",
         &[
@@ -313,12 +347,12 @@ pub fn antimalware_signature_age_days() -> ControlValue {
             XPROTECT,
         ],
     ) else {
-        return "unknown".into();
+        return unknown_reading();
     };
     let Some(history) = command("/usr/bin/plutil", &["-p", HISTORY]) else {
-        return "unknown".into();
+        return unknown_reading();
     };
-    parse_signature_age(&history, version.trim(), OffsetDateTime::now_utc())
+    parse_signature_reading(&history, version.trim(), OffsetDateTime::now_utc())
 }
 
 const SOFTWAREUPDATE: &str = "/usr/sbin/softwareupdate";
@@ -329,19 +363,38 @@ const NO_NEW_SOFTWARE: &str = "No new software available.";
 /// XProtect update is pending. With an XProtect update pending it is the version 1 value, the age of
 /// the install. An unclear or failed query, or output still open after the short grace, gives the
 /// version 1 value too. It is unknown when version 1 is unknown.
-pub fn antimalware_signature_age_days_v2() -> ControlValue {
+pub fn antimalware_signature_age_days_v2() -> Reading {
     let installed = antimalware_signature_age_days();
     let listing = super::exec::run_status_strict(
         SOFTWAREUPDATE,
         &["--list", "--include-config-data"],
         SOFTWAREUPDATE_TIMEOUT,
     );
-    behind_apple(
-        listing
-            .as_ref()
-            .map(|ran| (ran.stdout.as_str(), ran.stderr.as_str())),
-        installed,
-    )
+    let streams = listing
+        .as_ref()
+        .map(|ran| (ran.stdout.as_str(), ran.stderr.as_str()));
+    let value = behind_apple(streams, installed.value.clone());
+    // A pending XProtect update is the reason that the value is the install age, so it is the cause.
+    let pending = streams
+        .and_then(|(stdout, _)| pending_xprotect(stdout))
+        .filter(|_| matches!(value, ControlValue::Integer(_)));
+    Reading {
+        value,
+        causes: installed
+            .causes
+            .into_iter()
+            .chain(pending.map(|label| Cause::XProtectPending { label }))
+            .collect(),
+    }
+}
+
+/// The XProtect update that the `softwareupdate` listing names, when there is one.
+fn pending_xprotect(stdout: &str) -> Option<String> {
+    stdout
+        .lines()
+        .filter_map(|line| line.trim_end().strip_prefix("* Label: "))
+        .find(|label| label.to_ascii_lowercase().starts_with("xprotect"))
+        .map(str::to_owned)
 }
 
 const FOUND_UPDATES: &str = "Software Update found the following new or updated software:";
@@ -391,13 +444,10 @@ fn behind_apple(streams: Option<(&str, &str)>, installed: ControlValue) -> Contr
     }
 }
 
-fn parse_signature_age(
-    history: &str,
-    installed_version: &str,
-    now: OffsetDateTime,
-) -> ControlValue {
+/// The install age of the installed XProtect data, with its version and install day as the cause.
+fn parse_signature_reading(history: &str, installed_version: &str, now: OffsetDateTime) -> Reading {
     if !history.trim_start().starts_with('[') || !history.trim_end().ends_with(']') {
-        return "unknown".into();
+        return unknown_reading();
     }
     let mut date = None;
     let mut name = "";
@@ -418,16 +468,16 @@ fn parse_signature_age(
             last = last.max(date);
         }
     }
-    last.map_or_else(
-        || "unknown".into(),
-        |date| {
-            if date > now {
-                "unknown".into()
-            } else {
-                bounded_age((now - date).whole_days(), 3650)
-            }
+    match last {
+        Some(date) if date <= now => Reading {
+            value: bounded_age((now - date).whole_days(), 3650),
+            causes: vec![Cause::XProtectFrom {
+                version: installed_version.to_owned(),
+                date: date.date().to_string(),
+            }],
         },
-    )
+        _ => unknown_reading(),
+    }
 }
 
 /// The unified log keeps XProtect Remediator events for a few days, fewer on a busy Mac. Each
@@ -623,7 +673,7 @@ fn parse_log_time(text: &str) -> Option<OffsetDateTime> {
 
 /// Whole days since the newest Remediator run that was not canceled. A status that is not known
 /// to be a finished run, a future time, or no such run reads unknown.
-fn scan_age_value(events: &[RemediatorEvent], now: OffsetDateTime) -> ControlValue {
+fn scan_age_reading(events: &[RemediatorEvent], now: OffsetDateTime) -> Reading {
     let mut newest = None;
     for event in events {
         match event.status.as_str() {
@@ -631,12 +681,21 @@ fn scan_age_value(events: &[RemediatorEvent], now: OffsetDateTime) -> ControlVal
             "Success" | "NoThreatDetected" | "ThreatDetected" => {
                 newest = newest.max(Some(event.time));
             }
-            _ => return "unknown".into(),
+            _ => return unknown_reading(),
         }
     }
     match newest {
-        Some(time) if time <= now => bounded_age((now - time).whole_days(), 3650),
-        _ => "unknown".into(),
+        Some(time) if time <= now => Reading {
+            value: bounded_age((now - time).whole_days(), 3650),
+            causes: vec![Cause::ScanAt {
+                date: time.date().to_string(),
+            }],
+        },
+        Some(_) => unknown_reading(),
+        None => Reading {
+            value: "unknown".into(),
+            causes: vec![Cause::NoScanInLog],
+        },
     }
 }
 
@@ -713,37 +772,73 @@ fn log_end_after(time: OffsetDateTime) -> String {
 /// log that holds the time, so the second read can still hold records after the candidate. A failed
 /// or warning read, a cut confirming read, or any record that cannot be trusted in either read,
 /// reads unknown.
-fn oldest_record_age(
+fn oldest_record_reading(
     mut read: impl FnMut(Option<&str>) -> Option<LogRead>,
     now: OffsetDateTime,
-) -> ControlValue {
+) -> Reading {
     let Some(Some(candidate)) = read(None).and_then(|first| oldest_log_event(&first, now)) else {
-        return "unknown".into();
+        return unknown_reading();
     };
     let confirmed = read(Some(&log_end_after(candidate)))
         .filter(|second| !second.cut)
         .and_then(|second| oldest_log_event(&second, now))
         == Some(Some(candidate));
     if confirmed {
-        bounded_age((now - candidate).whole_days(), i32::MAX)
+        Reading {
+            value: bounded_age((now - candidate).whole_days(), i32::MAX),
+            causes: vec![Cause::LogOldest {
+                date: candidate.date().to_string(),
+            }],
+        }
     } else {
-        "unknown".into()
+        unknown_reading()
     }
 }
 
-pub fn log_oldest_record_days() -> ControlValue {
-    oldest_record_age(read_oldest_log, OffsetDateTime::now_utc())
+/// The test readings of the value alone, for the fixtures that compare values.
+#[cfg(test)]
+fn parse_boot_time(text: &str, now: i64) -> ControlValue {
+    boot_time_reading(text, now).value
 }
 
-pub fn antimalware_full_scan_age_days() -> ControlValue {
-    remediator_events().map_or_else(
-        || "unknown".into(),
-        |events| scan_age_value(&events, OffsetDateTime::now_utc()),
-    )
+#[cfg(test)]
+fn parse_signature_age(
+    history: &str,
+    installed_version: &str,
+    now: OffsetDateTime,
+) -> ControlValue {
+    parse_signature_reading(history, installed_version, now).value
 }
 
-pub(super) fn web_protection(run: super::Run<'_>) -> ControlValue {
-    super::browsers::macos(run).into()
+#[cfg(test)]
+fn scan_age_value(events: &[RemediatorEvent], now: OffsetDateTime) -> ControlValue {
+    scan_age_reading(events, now).value
+}
+
+#[cfg(test)]
+fn oldest_record_age(
+    read: impl FnMut(Option<&str>) -> Option<LogRead>,
+    now: OffsetDateTime,
+) -> ControlValue {
+    oldest_record_reading(read, now).value
+}
+
+pub fn log_oldest_record_days() -> Reading {
+    oldest_record_reading(read_oldest_log, OffsetDateTime::now_utc())
+}
+
+pub fn antimalware_full_scan_age_days() -> Reading {
+    remediator_events().map_or_else(unknown_reading, |events| {
+        scan_age_reading(&events, OffsetDateTime::now_utc())
+    })
+}
+
+pub(super) fn web_protection(run: super::Run<'_>) -> Reading {
+    let (value, causes) = super::browsers::macos(run);
+    Reading {
+        value: value.into(),
+        causes,
+    }
 }
 
 #[cfg(test)]
@@ -1618,7 +1713,10 @@ mod xprotect_log {
             read_oldest_log(Some(&log_end_after(candidate)))
         });
         let started = std::time::Instant::now();
-        println!("log_oldest_record_days = {:?}", log_oldest_record_days());
+        println!(
+            "log_oldest_record_days = {:?}",
+            log_oldest_record_days().value
+        );
         println!("elapsed {:?}", started.elapsed());
     }
 
@@ -1686,5 +1784,160 @@ mod cause_tests {
             vec![Cause::AdminAccount]
         );
         assert!(work_account_reading("standard".into()).causes.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod cause_fixture_tests {
+    use super::*;
+    use time::{Date, Month, Time};
+
+    fn at(year: i32, month: Month, day: u8) -> OffsetDateTime {
+        Date::from_calendar_date(year, month, day)
+            .unwrap()
+            .with_time(Time::from_hms(12, 0, 0).unwrap())
+            .assume_utc()
+    }
+
+    #[test]
+    fn a_missing_xprotect_file_is_its_cause_on_a_temp_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let bundle = dir.path().join("XProtect.bundle/Contents/Info.plist");
+        let remediator = dir.path().join("XProtect.app/Contents/MacOS/XProtect");
+        assert_eq!(
+            xprotect_at(&bundle, &remediator),
+            ("no", Some(Cause::XProtectMissing))
+        );
+        // The remediator alone is not enough: the bundle must be there too.
+        fs::create_dir_all(remediator.parent().unwrap()).unwrap();
+        fs::write(&remediator, "").unwrap();
+        assert_eq!(
+            xprotect_at(&bundle, &remediator),
+            ("no", Some(Cause::XProtectMissing))
+        );
+    }
+
+    #[test]
+    fn a_disabled_or_unregistered_scan_service_is_its_cause() {
+        let disabled = "disabled services = {\n \"com.apple.XProtect.daemon.scan\" => true\n}";
+        assert_eq!(
+            xprotect_from(Some(disabled), None),
+            ("no", Some(Cause::XProtectDisabled))
+        );
+        let idle = "disabled services = {\n}\n";
+        assert_eq!(
+            xprotect_from(Some(idle), None),
+            ("unknown", Some(Cause::XProtectUnhealthy))
+        );
+        let failed = "system/com.apple.XProtect.daemon.scan = {\n program = /x\n state = spawn scheduled\n last exit code = 78\n}";
+        assert_eq!(
+            xprotect_from(Some(idle), Some(failed)),
+            ("unknown", Some(Cause::XProtectUnhealthy))
+        );
+        let running = "system/com.apple.XProtect.daemon.scan = {\n program = /x\n last exit code = (never exited)\n}";
+        assert_eq!(xprotect_from(Some(idle), Some(running)), ("yes", None));
+        assert_eq!(
+            xprotect_from(Some("Operation not permitted"), None),
+            ("unknown", None)
+        );
+    }
+
+    #[test]
+    fn the_installed_xprotect_data_and_its_day_are_the_cause_of_its_age() {
+        let history = r#"[
+  0 => {
+    "date" => 2026-10-14 17:16:24 +0000
+    "displayName" => "XProtectPlistConfigData"
+    "displayVersion" => "5367"
+  }
+]"#;
+        let now = at(2026, Month::December, 15);
+        let reading = parse_signature_reading(history, "5367", now);
+        assert!(matches!(reading.value, ControlValue::Integer(_)));
+        assert_eq!(
+            reading.causes,
+            vec![Cause::XProtectFrom {
+                version: "5367".to_owned(),
+                date: "2026-10-14".to_owned(),
+            }]
+        );
+        let other = parse_signature_reading(history, "5366", now);
+        assert_eq!(other.value, ControlValue::from("unknown"));
+        assert!(other.causes.is_empty());
+    }
+
+    #[test]
+    fn a_listed_xprotect_update_is_the_pending_cause() {
+        let listing = "Software Update Tool\n\nFinding available software\nSoftware Update found the following new or updated software:\n* Label: XProtectPlistConfigData_10_15-5400\n\tTitle: XProtectPlistConfigData, Version: 5400, Size: 1234KiB, Recommended: YES, \n";
+        assert_eq!(
+            pending_xprotect(listing),
+            Some("XProtectPlistConfigData_10_15-5400".to_owned())
+        );
+        assert_eq!(pending_xprotect("* Label: macOSSonomaUpdate-14.6\n"), None);
+    }
+
+    #[test]
+    fn the_last_finished_scan_and_a_log_without_one_are_the_causes() {
+        let now = at(2026, Month::December, 15);
+        let run = |time: OffsetDateTime, status: &str| RemediatorEvent {
+            time,
+            status: status.to_owned(),
+        };
+        let done = scan_age_reading(
+            &[run(at(2026, Month::December, 10), "NoThreatDetected")],
+            now,
+        );
+        assert_eq!(
+            done.causes,
+            vec![Cause::ScanAt {
+                date: "2026-12-10".to_owned()
+            }]
+        );
+        let canceled =
+            scan_age_reading(&[run(at(2026, Month::December, 10), "PluginCanceled")], now);
+        assert_eq!(canceled.value, ControlValue::from("unknown"));
+        assert_eq!(canceled.causes, vec![Cause::NoScanInLog]);
+        let unknown = scan_age_reading(&[run(at(2026, Month::December, 10), "Surprise")], now);
+        assert!(unknown.causes.is_empty());
+    }
+
+    #[test]
+    fn the_day_of_the_last_boot_is_the_cause_of_its_uptime() {
+        let now = at(2026, Month::December, 15).unix_timestamp();
+        let boot = at(2026, Month::December, 1).unix_timestamp();
+        let reading = boot_time_reading(&format!("{{ sec = {boot}, usec = 0 }} Tue"), now);
+        assert_eq!(reading.value, ControlValue::Integer(14));
+        assert_eq!(
+            reading.causes,
+            vec![Cause::BootedAt {
+                date: "2026-12-01".to_owned()
+            }]
+        );
+    }
+
+    #[test]
+    fn the_oldest_log_record_is_the_cause_of_its_age() {
+        let now = at(2026, Month::December, 15);
+        let record = r#"{"eventType":"logEvent","timestamp":"2026-01-05 10:00:00.000000+0000"}"#;
+        let reading = oldest_record_reading(
+            |end| {
+                let text = if end.is_none() {
+                    format!("{record}\n")
+                } else {
+                    format!("{record}\n{{\"count\":1,\"finished\":1}}\n")
+                };
+                Some(LogRead {
+                    text,
+                    cut: end.is_none(),
+                })
+            },
+            now,
+        );
+        assert_eq!(
+            reading.causes,
+            vec![Cause::LogOldest {
+                date: "2026-01-05".to_owned()
+            }]
+        );
     }
 }

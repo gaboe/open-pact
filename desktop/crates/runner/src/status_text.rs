@@ -1421,7 +1421,11 @@ pub fn issue_view_on_device(
             .as_ref()
             .and_then(|fix| fix.command.as_deref())
             .map(str::to_owned),
-        pane: cause_fix.as_ref().and_then(|fix| fix.pane),
+        // The Mac screen lock has no cause of its own, but its page opens from a failing item.
+        pane: cause_fix.as_ref().and_then(|fix| fix.pane).or_else(|| {
+            (!fixed && subject.id == "screen_lock" && device.os() == Some(Os::Macos))
+                .then_some(Pane::MacLockScreen)
+        }),
         needs_admin,
         // The access deadline of a warning stays under the rows. A fixed item no longer ends access
         // "unless fixed".

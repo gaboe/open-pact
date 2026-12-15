@@ -1768,8 +1768,8 @@ const LIBRARY: &[(&str, &str)] = &[
         "Ask IT to keep more system log history.",
     ),
     (
-        "Review the antivirus scan history. XProtect has no user-requested full scan.",
-        "macOS checks files on its own. If this stays red, tell IT.",
+        "macOS runs this scan on its own. Leave the Mac on and connected to power. Nothing to set.",
+        "macOS runs this scan itself. Keep the Mac on and plugged in. Nothing to set.",
     ),
     (
         "Review Windows audit and PowerShell logging policy and event history.",

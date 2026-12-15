@@ -1850,6 +1850,106 @@ const LIBRARY: &[(&str, &str)] = &[
         "Vestavěná antivirová ochrana XProtect je vypnutá.",
     ),
     (
+        "System Integrity Protection is on, but the protection {} is turned off.",
+        "Ochrana integrity systému je zapnutá, ale ochrana {} je vypnutá.",
+    ),
+    (
+        "The XProtect scan service is not registered or did not run normally.",
+        "Skenovací služba XProtect není zaregistrovaná nebo neběží normálně.",
+    ),
+    (
+        "The oldest unified log record is from {}.",
+        "Nejstarší záznam unified logu je z {}.",
+    ),
+    (
+        "This Mac has not restarted since {}.",
+        "Tento Mac se od {} nerestartoval.",
+    ),
+    (
+        "The last macOS update in the install history is {}, from {}.",
+        "Poslední aktualizace macOS v historii instalací je {}, z {}.",
+    ),
+    (
+        "The install history holds no macOS update.",
+        "Historie instalací neobsahuje žádnou aktualizaci macOS.",
+    ),
+    (
+        "The installed XProtect data is version {}, from {}.",
+        "Nainstalovaná data XProtect jsou verze {}, z {}.",
+    ),
+    (
+        "Software Update has an XProtect update that is not installed: {}.",
+        "Softwarová aktualizace nabízí aktualizaci XProtect, která není nainstalovaná: {}.",
+    ),
+    (
+        "The last XProtect scan ran on {}.",
+        "Poslední sken XProtect proběhl {}.",
+    ),
+    (
+        "The unified log holds no XProtect scan that ran to its end in the last 7 days.",
+        "Unified log neobsahuje žádný dokončený sken XProtect za posledních 7 dní.",
+    ),
+    (
+        "Safe Browsing is turned off in {}.",
+        "Bezpečné procházení je v prohlížeči {} vypnuté.",
+    ),
+    (
+        "The settings of {} cannot be read.",
+        "Nastavení prohlížeče {} nejde přečíst.",
+    ),
+    (
+        "The scheduled check cannot read this browser, so it reuses the last result from this app.",
+        "Plánovaná kontrola tento prohlížeč nepřečte, proto použije poslední výsledek z této aplikace.",
+    ),
+    (
+        "Install the macOS updates: System Settings > General > Software Update. Then run the check again. If it stays unknown, tell IT.",
+        "Nainstalujte aktualizace macOS: Nastavení systému > Obecné > Aktualizace softwaru. Potom spusťte kontrolu znovu. Pokud zůstane neznámá, informujte IT.",
+    ),
+    (
+        "Install the latest macOS update: System Settings > General > Software Update. Then run the check again.",
+        "Nainstalujte nejnovější aktualizaci macOS: Nastavení systému > Obecné > Aktualizace softwaru. Potom spusťte kontrolu znovu.",
+    ),
+    (
+        "Install the pending XProtect update: System Settings > General > Software Update.",
+        "Nainstalujte čekající aktualizaci XProtect: Nastavení systému > Obecné > Aktualizace softwaru.",
+    ),
+    (
+        "Restart this Mac: Apple menu > Restart.",
+        "Restartujte tento Mac: nabídka Apple > Restartovat.",
+    ),
+    (
+        "Restart this computer, then run the check again.",
+        "Restartujte tento počítač a potom spusťte kontrolu znovu.",
+    ),
+    (
+        "macOS runs this scan on its own. Leave the Mac on and connected to power. Nothing to set.",
+        "macOS tento sken spouští sám. Nechte Mac zapnutý a připojený k napájení. Nic nastavovat nemusíte.",
+    ),
+    (
+        "Turn on Safe Browsing in Google Chrome: Settings > Privacy and security > Security > Standard protection or Enhanced protection.",
+        "Zapněte Bezpečné procházení v Google Chrome: Nastavení > Ochrana osobních údajů a zabezpečení > Zabezpečení > Standardní ochrana nebo Rozšířená ochrana.",
+    ),
+    (
+        "Turn on SmartScreen in Microsoft Edge: Settings > Privacy, search, and services > Microsoft Defender SmartScreen.",
+        "Zapněte SmartScreen v Microsoft Edge: Nastavení > Ochrana osobních údajů, vyhledávání a služby > Microsoft Defender SmartScreen.",
+    ),
+    (
+        "Turn on Safe Browsing in Brave: Settings > Privacy and security > Security.",
+        "Zapněte Bezpečné procházení v Brave: Nastavení > Soukromí a zabezpečení > Zabezpečení.",
+    ),
+    (
+        "Turn on the warnings against deceptive content in Firefox: Settings > Privacy & Security > Deceptive Content and Dangerous Software Protection.",
+        "Zapněte varování před klamavým obsahem ve Firefoxu: Nastavení > Ochrana soukromí a zabezpečení > Ochrana před klamavým obsahem a nebezpečným softwarem.",
+    ),
+    (
+        "Open the browser once, then press Check now in this app.",
+        "Otevřete prohlížeč jednou a potom v této aplikaci stiskněte Zkontrolovat teď.",
+    ),
+    (
+        "Press Check now in this app.",
+        "V této aplikaci stiskněte Zkontrolovat teď.",
+    ),
+    (
         "Turn on FileVault: System Settings > Privacy & Security > FileVault > Turn On.",
         "Zapněte FileVault: Nastavení systému > Ochrana soukromí a zabezpečení > FileVault > Zapnout.",
     ),
@@ -2056,10 +2156,6 @@ const LIBRARY: &[(&str, &str)] = &[
     (
         "Review journald storage limits and access to the system journal.",
         "Požádejte IT o delší historii systémového protokolu.",
-    ),
-    (
-        "Review the antivirus scan history. XProtect has no user-requested full scan.",
-        "macOS kontroluje soubory sám. Pokud to zůstane červené, informujte IT.",
     ),
     (
         "Review Windows audit and PowerShell logging policy and event history.",

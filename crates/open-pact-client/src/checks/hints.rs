@@ -15,6 +15,7 @@ const COMPLIANT: &[(&str, &[&str])] = &[
     ("screen_lock", &["le_5min"]),
     ("os_supported", &["yes"]),
     ("os_patch_age_days", &[]),
+    ("uptime_days", &[]),
     ("password_set", &["yes"]),
     ("auto_login", &["off"]),
     ("secure_boot", &["on"]),
@@ -198,12 +199,79 @@ fn cause_fix(check: &str, os: Os, required: Option<&Accepted>, cause: &Cause) ->
                 command: None,
             })
         }
+        (
+            "antimalware_active" | "antimalware_realtime",
+            Os::Macos,
+            Cause::XProtectUnhealthy,
+        ) => Some(Fix {
+            steps: Cow::Borrowed(
+                "Install the macOS updates: System Settings > General > Software Update. Then run the check again. If it stays unknown, tell IT.",
+            ),
+            pane: Some(Pane::MacSoftwareUpdate),
+            command: None,
+        }),
+        ("os_patch_age_days", Os::Macos, Cause::NoMacUpdateEntry) => Some(Fix {
+            steps: Cow::Borrowed(
+                "Install the latest macOS update: System Settings > General > Software Update. Then run the check again.",
+            ),
+            pane: Some(Pane::MacSoftwareUpdate),
+            command: None,
+        }),
+        ("antimalware_signature_age_days", Os::Macos, Cause::XProtectPending { .. }) => Some(Fix {
+            steps: Cow::Borrowed(
+                "Install the pending XProtect update: System Settings > General > Software Update.",
+            ),
+            pane: Some(Pane::MacSoftwareUpdate),
+            command: None,
+        }),
+        ("uptime_days", Os::Macos, Cause::BootedAt { .. }) => {
+            Some(Cow::Borrowed("Restart this Mac: Apple menu > Restart.").into())
+        }
+        (
+            "antimalware_full_scan_age_days",
+            Os::Macos,
+            Cause::ScanAt { .. } | Cause::NoScanInLog,
+        ) => Some(
+            Cow::Borrowed(
+                "macOS runs this scan on its own. Leave the Mac on and connected to power. Nothing to set.",
+            )
+            .into(),
+        ),
+        ("web_protection", Os::Macos, Cause::BrowserOff { browser }) => {
+            browser_steps(browser).map(|steps| Cow::Borrowed(steps).into())
+        }
+        ("web_protection", Os::Macos, Cause::BrowserUnreadable { .. }) => {
+            Some(Cow::Borrowed("Open the browser once, then press Check now in this app.").into())
+        }
+        ("web_protection", Os::Macos, Cause::NeedsForegroundCheck) => {
+            Some(Cow::Borrowed("Press Check now in this app.").into())
+        }
         ("antimalware_active" | "antimalware_realtime", Os::Macos, Cause::XProtectDisabled) => {
             Some(Cow::Borrowed(
                 "Tell IT: macOS turns XProtect off only by a change of an administrator.",
             )
             .into())
         }
+        _ => None,
+    }
+}
+
+/// The steps that turn Safe Browsing on in one browser of a Mac. The page names are not yet checked on
+/// every macOS release, so each one names the menu path only.
+fn browser_steps(browser: &str) -> Option<&'static str> {
+    match browser {
+        "Google Chrome" => Some(
+            "Turn on Safe Browsing in Google Chrome: Settings > Privacy and security > Security > Standard protection or Enhanced protection.",
+        ),
+        "Microsoft Edge" => Some(
+            "Turn on SmartScreen in Microsoft Edge: Settings > Privacy, search, and services > Microsoft Defender SmartScreen.",
+        ),
+        "Brave Browser" => {
+            Some("Turn on Safe Browsing in Brave: Settings > Privacy and security > Security.")
+        }
+        "Firefox" => Some(
+            "Turn on the warnings against deceptive content in Firefox: Settings > Privacy & Security > Deceptive Content and Dangerous Software Protection.",
+        ),
         _ => None,
     }
 }
@@ -470,15 +538,16 @@ fn fix_hint_text(check: &str, value: &str, os: Os, version: u32) -> Option<&'sta
         ("log_oldest_record_days", Os::Linux) => {
             Some("Review journald storage limits and access to the system journal.")
         }
-        ("antimalware_full_scan_age_days", _) => {
-            Some("Review the antivirus scan history. XProtect has no user-requested full scan.")
-        }
+        ("antimalware_full_scan_age_days", _) => Some(
+            "macOS runs this scan on its own. Leave the Mac on and connected to power. Nothing to set.",
+        ),
         ("process_audit" | "powershell_logging" | "log_cleared", _) => {
             Some("Review Windows audit and PowerShell logging policy and event history.")
         }
         ("log_oldest_record_days", _) => {
             Some("macOS keeps its log by size. No setting changes it. Tell IT.")
         }
+        ("uptime_days", _) => Some("Restart this computer, then run the check again."),
         _ => None,
     }
 }
@@ -575,6 +644,63 @@ mod tests {
         );
         assert!(v2.contains("add up"), "{v2}");
         assert_eq!(fix_hint("screen_lock", "none", Os::Macos), Some(v1));
+    }
+
+    #[test]
+    fn a_browser_cause_names_the_browser_that_is_off() {
+        let fix = fix_for_rule(
+            "builtin:web_protection@2",
+            "web_protection",
+            "off",
+            Os::Macos,
+            None,
+            &[Cause::BrowserOff {
+                browser: "Firefox".to_owned(),
+            }],
+        )
+        .unwrap();
+        assert!(fix.steps.contains("Firefox"), "{}", fix.steps);
+        let waiting = fix_for_rule(
+            "builtin:web_protection@2",
+            "web_protection",
+            "unknown",
+            Os::Macos,
+            None,
+            &[Cause::NeedsForegroundCheck],
+        )
+        .unwrap();
+        assert_eq!(waiting.steps, "Press Check now in this app.");
+    }
+
+    #[test]
+    fn a_booted_mac_gives_its_restart_step_and_the_mac_update_gives_no_cause_step() {
+        let restart = fix_for_rule(
+            "builtin:uptime_days@1",
+            "uptime_days",
+            "40",
+            Os::Macos,
+            None,
+            &[Cause::BootedAt {
+                date: "2026-11-05".to_owned(),
+            }],
+        )
+        .unwrap();
+        assert_eq!(restart.steps, "Restart this Mac: Apple menu > Restart.");
+        let no_entry = fix_for_rule(
+            "builtin:os_patch_age_days@1",
+            "os_patch_age_days",
+            "unknown",
+            Os::Macos,
+            None,
+            &[Cause::NoMacUpdateEntry],
+        )
+        .unwrap();
+        assert!(
+            no_entry
+                .steps
+                .starts_with("Install the latest macOS update")
+        );
+        assert_eq!(no_entry.pane, Some(Pane::MacSoftwareUpdate));
     }
 
     #[test]
