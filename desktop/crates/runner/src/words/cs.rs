@@ -2079,6 +2079,18 @@ const LIBRARY: &[(&str, &str)] = &[
         "Nastavte 'minlen' v /etc/security/pwquality.conf a ujistěte se, že PAM používá pam_pwquality.",
     ),
     (
+        "Set a login password: System Settings > Users & Groups > Change Password.",
+        "Nastavte přihlašovací heslo: Nastavení systému > Uživatelé a skupiny > Změnit heslo.",
+    ),
+    (
+        "Set a sign-in password: Settings > Accounts > Sign-in options > Password.",
+        "Nastavte přihlašovací heslo: Nastavení > Účty > Možnosti přihlášení > Heslo.",
+    ),
+    (
+        "Set a login password: run 'passwd'.",
+        "Nastavte přihlašovací heslo: spusťte 'passwd'.",
+    ),
+    (
         "Turn off automatic login: System Settings > Users & Groups > Automatically log in as > Off.",
         "Vypněte automatické přihlášení: Nastavení systému > Uživatelé a skupiny > Automaticky se přihlásit jako > Vypnuto.",
     ),

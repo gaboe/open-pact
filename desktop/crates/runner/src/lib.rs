@@ -195,19 +195,43 @@ pub fn open_folder(folder: &Path) -> Result<(), String> {
 }
 
 /// The program and the arguments that open `pane`, with `system_folder` as the folder of the
-/// system programs. The program is a full path: a bare name would start the first file of that name
-/// on `PATH`. This table is the only place that maps a page to a command: the app starts nothing
-/// that a result, a file or a cause carries.
+/// Windows system programs. The program is a full path: a bare name would start the first file of
+/// that name on `PATH`. This table is the only place that maps a page to a command: the app starts
+/// nothing that a result, a file or a cause carries.
 #[cfg(feature = "client")]
 pub fn pane_launch_in(
     pane: open_pact_client::Pane,
     system_folder: &Path,
 ) -> (PathBuf, &'static [&'static str]) {
+    use open_pact_client::Pane;
+    // System Settings opens each macOS page by its address. The addresses are not yet proven on
+    // every macOS release (see the proof list of the change).
+    let open = || PathBuf::from("/usr/bin/open");
     match pane {
         // The classic screen saver dialog. It reads the same keys as the check.
-        open_pact_client::Pane::WindowsScreenSaver => (
+        Pane::WindowsScreenSaver => (
             system_folder.join("control.exe"),
             &["desk.cpl,,@screensaver"],
+        ),
+        Pane::MacFileVault => (
+            open(),
+            &["x-apple.systempreferences:com.apple.preference.security?FDE"],
+        ),
+        Pane::MacFirewall => (
+            open(),
+            &["x-apple.systempreferences:com.apple.preference.security?Firewall"],
+        ),
+        Pane::MacSoftwareUpdate => (
+            open(),
+            &["x-apple.systempreferences:com.apple.Software-Update-Settings.extension"],
+        ),
+        Pane::MacUsers => (
+            open(),
+            &["x-apple.systempreferences:com.apple.Users-Groups-Settings.extension"],
+        ),
+        Pane::MacLockScreen => (
+            open(),
+            &["x-apple.systempreferences:com.apple.Lock-Screen-Settings.extension"],
         ),
     }
 }
@@ -216,41 +240,16 @@ pub fn pane_launch_in(
 /// such page.
 #[cfg(feature = "client")]
 pub fn pane_launch(pane: open_pact_client::Pane) -> Option<(PathBuf, &'static [&'static str])> {
-    match pane {
-        open_pact_client::Pane::WindowsScreenSaver if cfg!(windows) => Some(pane_launch_in(
-            pane,
-            &open_pact_client::machine::system_folder(),
-        )),
-        open_pact_client::Pane::WindowsScreenSaver => None,
-        // System Settings opens each macOS page by its address. The addresses are not yet proven
-        // on every macOS release (see the proof list of the change).
-        open_pact_client::Pane::MacFileVault if cfg!(target_os = "macos") => Some((
-            "open",
-            &["x-apple.systempreferences:com.apple.preference.security?FDE"],
-        )),
-        open_pact_client::Pane::MacFirewall if cfg!(target_os = "macos") => Some((
-            "open",
-            &["x-apple.systempreferences:com.apple.preference.security?Firewall"],
-        )),
-        open_pact_client::Pane::MacSoftwareUpdate if cfg!(target_os = "macos") => Some((
-            "open",
-            &["x-apple.systempreferences:com.apple.Software-Update-Settings.extension"],
-        )),
-        open_pact_client::Pane::MacUsers if cfg!(target_os = "macos") => Some((
-            "open",
-            &["x-apple.systempreferences:com.apple.Users-Groups-Settings.extension"],
-        )),
-        // The address is not yet proven on every macOS release, as the other macOS pages.
-        open_pact_client::Pane::MacLockScreen if cfg!(target_os = "macos") => Some((
-            "open",
-            &["x-apple.systempreferences:com.apple.Lock-Screen-Settings.extension"],
-        )),
-        open_pact_client::Pane::MacFileVault
-        | open_pact_client::Pane::MacFirewall
-        | open_pact_client::Pane::MacSoftwareUpdate
-        | open_pact_client::Pane::MacUsers
-        | open_pact_client::Pane::MacLockScreen => None,
-    }
+    use open_pact_client::Pane;
+    let on_this_system = match pane {
+        Pane::WindowsScreenSaver => cfg!(windows),
+        Pane::MacFileVault
+        | Pane::MacFirewall
+        | Pane::MacSoftwareUpdate
+        | Pane::MacUsers
+        | Pane::MacLockScreen => cfg!(target_os = "macos"),
+    };
+    on_this_system.then(|| pane_launch_in(pane, &open_pact_client::machine::system_folder()))
 }
 
 /// Opens a page of the system settings and does not wait for it.

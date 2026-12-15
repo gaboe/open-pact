@@ -507,6 +507,13 @@ fn fix_hint_text(check: &str, value: &str, os: Os, version: u32) -> Option<&'sta
         ("password_min_length", Os::Linux) => Some(
             "Set 'minlen' in /etc/security/pwquality.conf and make sure PAM uses pam_pwquality.",
         ),
+        ("password_set", Os::Macos) => {
+            Some("Set a login password: System Settings > Users & Groups > Change Password.")
+        }
+        ("password_set", Os::Windows) => {
+            Some("Set a sign-in password: Settings > Accounts > Sign-in options > Password.")
+        }
+        ("password_set", Os::Linux) => Some("Set a login password: run 'passwd'."),
         ("auto_login", Os::Macos) => Some(
             "Turn off automatic login: System Settings > Users & Groups > Automatically log in as > Off.",
         ),

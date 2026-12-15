@@ -315,13 +315,13 @@ mod tests {
     }
 
     #[test]
-    fn test_full_matrix_has_124_distinct_runs() {
+    fn test_full_matrix_has_132_distinct_runs() {
         let runs = matrix(Path::new("/d"), Path::new("/o"), None);
-        assert_eq!(runs.len(), 124);
+        assert_eq!(runs.len(), 132);
         let mut unique = names(&runs);
         unique.sort_unstable();
         unique.dedup();
-        assert_eq!(unique.len(), 124);
+        assert_eq!(unique.len(), 132);
     }
 
     #[test]
@@ -381,8 +381,8 @@ mod tests {
             .iter()
             .filter(|run| value(run, "OPEN_PACT_GUI_CHECK_SAMPLE").is_some())
             .collect();
-        // lock_hint (cs: 4), fix_buttons (en, cs: 8), and the four why_ scripts (en, cs: 32).
-        assert_eq!(with_sample.len(), 4 + 8 + 32);
+        // lock_hint (cs: 4), fix_buttons (en, cs: 8), and the five why_ scripts (en, cs: 40).
+        assert_eq!(with_sample.len(), 4 + 8 + 40);
         assert!(with_sample.iter().all(|run| {
             run.name.starts_with("lock_hint/")
                 || run.name.starts_with("fix_buttons/")
