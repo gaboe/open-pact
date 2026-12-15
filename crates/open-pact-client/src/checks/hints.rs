@@ -961,12 +961,23 @@ mod tests {
 
     #[test]
     fn a_log_date_too_far_for_the_calendar_gives_the_steps_without_a_day() {
+        // 2_912_107 days after the oldest record is 9999-12-31T23:59Z, a valid date in UTC. 2_912_200
+        // days is past the calendar in every zone, the earliest offset (UTC-12) included.
         let min = Accepted::Min(open_pact_core::Minimum {
-            min: 2_912_107,
+            min: 2_912_200,
             values: Default::default(),
         });
         let fix = log_days_fix(Some(&min), 31, 12, Some(1_796_255_940)).expect("a fix");
         assert_eq!(fix.steps, LOG_STEPS);
+    }
+
+    #[test]
+    fn a_day_past_the_calendar_in_an_offset_is_none() {
+        let at = time::OffsetDateTime::from_unix_timestamp(253_402_300_740).unwrap();
+        assert_eq!(
+            day_in(at, time::UtcOffset::from_hms(1, 0, 0).unwrap()),
+            None
+        );
     }
 
     #[test]
