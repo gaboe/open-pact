@@ -6,6 +6,10 @@
 //! Labels come from bounded sets only: the router's route template (or `unmatched`), four
 //! method names, five status classes. No path, address, pseudonym, nonce or hash reaches a label or
 //! the slow-request log.
+#![cfg_attr(
+    dylint_lib = "gmac_lints",
+    allow(large_file, reason = "split pending; tracked by the 800-line cap")
+)]
 
 use crate::locks;
 use std::net::SocketAddr;

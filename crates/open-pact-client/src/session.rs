@@ -4,6 +4,10 @@
 //!
 //! The caller owns the runtime. The CLI builds its runtime on a thread with an 8 MiB stack, because
 //! the debug futures overflow the 1 MiB main stack of Windows: an app should do the same.
+#![cfg_attr(
+    dylint_lib = "gmac_lints",
+    allow(large_file, reason = "split pending; tracked by the 800-line cap")
+)]
 
 use std::future::Future;
 use std::path::{Path, PathBuf};

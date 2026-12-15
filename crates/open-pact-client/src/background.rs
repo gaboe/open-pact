@@ -11,6 +11,10 @@
 //! `decide` is the pure part. `background` reads the facts and calls it. `with_wake_grace` is the
 //! one thing a long-lived reader adds: it keeps the last colour for `WAKE_GRACE` after the computer
 //! woke from sleep.
+#![cfg_attr(
+    dylint_lib = "gmac_lints",
+    allow(large_file, reason = "split pending; tracked by the 800-line cap")
+)]
 
 use std::path::Path;
 use std::time::Duration;

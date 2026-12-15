@@ -1,5 +1,9 @@
 //! Smoke test of a running gateway: the whole enrolment flow through the real client, then the
 //! attacks the gateway, the witness and the client must refuse. The helpers are shared with demo.
+#![cfg_attr(
+    dylint_lib = "gmac_lints",
+    allow(large_file, reason = "split pending; tracked by the 800-line cap")
+)]
 
 use crate::{proc, repo};
 use anyhow::{Context, Result, bail, ensure};

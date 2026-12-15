@@ -5,6 +5,10 @@
 //!
 //! The ID token is verified here, on aws-lc-rs, with no JWT or OIDC crate: Entra signs ID tokens with
 //! RS256 only, and the crates that would do it need the rsa crate (RUSTSEC-2023-0071).
+#![cfg_attr(
+    dylint_lib = "gmac_lints",
+    allow(large_file, reason = "split pending; tracked by the 800-line cap")
+)]
 
 use std::collections::HashMap;
 use std::net::SocketAddr;

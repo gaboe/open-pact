@@ -30,6 +30,9 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
+      # The custom lints of ohmyrust (`[workspace.metadata.dylint]`); dylint installs its own nightly toolchain.
+      - run: cargo install --locked cargo-dylint@6.6.0 dylint-link@6.6.0
+      - run: cargo dylint --all
       # The workspace tests include the workflow path filters, the permissions policy and the rerun rule.
       - run: cargo test --workspace
 

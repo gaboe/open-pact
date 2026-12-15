@@ -15,7 +15,10 @@
 //!
 //! Without a protection, each operation is the one of `std::fs`: a user run follows a link as
 //! `std::fs` does.
-
+#![cfg_attr(
+    dylint_lib = "gmac_lints",
+    allow(large_file, reason = "split pending; tracked by the 800-line cap")
+)]
 #![allow(
     unsafe_code,
     reason = "FFI for handle-relative POSIX calls (openat, fstatat, unlinkat, directory streams) and for Windows path and handle calls, which std does not offer"

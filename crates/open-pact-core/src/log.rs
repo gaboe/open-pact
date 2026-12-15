@@ -1,6 +1,10 @@
 //! Transparency log as an RFC 9162 (Certificate Transparency 2.0) Merkle tree, section 2.1.
 //!
 //! A leaf is `JCS({"kind", "data"})`. The index is not part of the leaf: the tree position fixes it.
+#![cfg_attr(
+    dylint_lib = "gmac_lints",
+    allow(large_file, reason = "split pending; tracked by the 800-line cap")
+)]
 
 use std::fmt;
 

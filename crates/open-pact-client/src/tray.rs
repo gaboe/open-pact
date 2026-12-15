@@ -2,6 +2,10 @@
 //! itself remove it. One agent belongs to one home: its id carries the hash of the home path as
 //! given, as the id of the job does. The agent holds no association with the app bundle: the job
 //! has one, and one entry in System Settings must not switch both.
+#![cfg_attr(
+    dylint_lib = "gmac_lints",
+    allow(large_file, reason = "split pending; tracked by the 800-line cap")
+)]
 
 use std::path::{Path, PathBuf};
 

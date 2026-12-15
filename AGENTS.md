@@ -1,5 +1,9 @@
 # Agent instructions
 
+## Check the code
+
+Before a commit, run what `linux-checks.yml` runs: `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, and `cargo dylint --all`. The last one loads the lint library of `[workspace.metadata.dylint]` (install: `cargo install --locked cargo-dylint dylint-link`) and denies a production `.rs` file over 800 lines. Split such a file into modules by what belongs together. A file that is still too long carries `#![cfg_attr(dylint_lib = "gmac_lints", allow(large_file, reason = "..."))]` at its top, with the reason. `cargo dylint` covers the root workspace; `desktop/` and `crates/open-pact-tear` are separate workspaces.
+
 ## Release the client and the desktop apps
 
 One annotated tag publishes the CLI, the gateway image, and both desktop apps from this repository.

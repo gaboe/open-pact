@@ -1,5 +1,9 @@
 //! The company rules and their history: the signed manifest, and each version the gateway stored,
 //! checked against the transparency log. The checks here are pure; the network part is in lib.rs.
+#![cfg_attr(
+    dylint_lib = "gmac_lints",
+    allow(large_file, reason = "split pending; tracked by the 800-line cap")
+)]
 
 use crate::json_out;
 use crate::rules;

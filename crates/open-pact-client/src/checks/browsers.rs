@@ -1,3 +1,7 @@
+#![cfg_attr(
+    dylint_lib = "gmac_lints",
+    allow(large_file, reason = "split pending; tracked by the 800-line cap")
+)]
 #[cfg(any(target_os = "macos", target_os = "linux", test))]
 use std::fs;
 #[cfg(any(target_os = "macos", target_os = "linux", test))]

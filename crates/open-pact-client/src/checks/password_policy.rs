@@ -3,6 +3,10 @@
 //! data and the hash of the policy that the app read: root writes it only while the policy still has
 //! that hash, and runs no program but Apple system tools by absolute path. No file that a user can
 //! write and no program of the user is ever run as root.
+#![cfg_attr(
+    dylint_lib = "gmac_lints",
+    allow(large_file, reason = "split pending; tracked by the 800-line cap")
+)]
 #![cfg_attr(not(target_os = "macos"), allow(dead_code))]
 
 use std::io::Write;

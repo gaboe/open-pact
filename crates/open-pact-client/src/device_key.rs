@@ -1,4 +1,8 @@
 //! The device key that signs claims. Its backing sets the claim's trust level.
+#![cfg_attr(
+    dylint_lib = "gmac_lints",
+    allow(large_file, reason = "split pending; tracked by the 800-line cap")
+)]
 
 #[cfg(any(windows, test))]
 use std::io::Write;

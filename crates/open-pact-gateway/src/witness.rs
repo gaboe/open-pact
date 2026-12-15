@@ -2,6 +2,10 @@
 //! add-checkpoint call. One owner task per witness does every push to it: enrolment, claim, reader
 //! demand and renewal. So the sizes this process sends to one witness never go down, and a slow
 //! witness holds up only its own owner.
+#![cfg_attr(
+    dylint_lib = "gmac_lints",
+    allow(large_file, reason = "split pending; tracked by the 800-line cap")
+)]
 
 use crate::locks;
 use std::collections::{BTreeMap, HashSet};

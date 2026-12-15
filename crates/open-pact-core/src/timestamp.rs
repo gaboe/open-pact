@@ -3,6 +3,10 @@
 //! The text here is signed (claims), stored (log lines, database rows), printed (JSON, status
 //! reports) or shown in errors. Each function reproduces the chrono output byte for byte, and
 //! the pins in the evaluate, manifest and client and gateway modules hold these rules.
+#![cfg_attr(
+    dylint_lib = "gmac_lints",
+    allow(large_file, reason = "split pending; tracked by the 800-line cap")
+)]
 
 use std::fmt;
 

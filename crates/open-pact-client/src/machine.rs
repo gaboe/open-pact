@@ -4,6 +4,10 @@
 //! The protection boundary is the administrator-only path, not the package. A protected file at
 //! that path counts, whoever installed it, and every text calls it "the machine client at <path>".
 //! A client never copies itself there: the release MSI installs it.
+#![cfg_attr(
+    dylint_lib = "gmac_lints",
+    allow(large_file, reason = "split pending; tracked by the 800-line cap")
+)]
 
 use std::path::{Path, PathBuf};
 

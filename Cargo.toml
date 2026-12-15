@@ -43,6 +43,8 @@ opt-level = 3
 # 38 unsafe_code hits (root 36, desktop 2), all FFI. Owners: S3 to S7 add a module
 # `#![allow(unsafe_code, reason = "<OS> FFI")]`. Final level: warn (plan section 3).
 unsafe_code = "allow"
+# The dylint library of ohmyrust gates files on `#![cfg_attr(dylint_lib = "gmac_lints", allow(large_file))]`.
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(dylint_lib, values(any()))'] }
 # 36 hits (root 2, desktop 34). Owners: S4 (2), S5 (13), S7 (21). Final level: deny (S7).
 missing_debug_implementations = "allow"
 
@@ -80,3 +82,8 @@ print_stderr = "allow"
 # xtask declares its dependencies before each port uses them, so some are unused until then. The
 # lint is a cargo warning that `-D warnings` does not promote; the other crates have no unused dependency.
 unused_dependencies = "allow"
+
+# Custom lints of the gmac fork of ohmyrust: `large_file` denies a production file over 800 lines.
+# Run `cargo dylint --all` (install: `cargo install cargo-dylint dylint-link`).
+[workspace.metadata.dylint]
+libraries = [{ git = "https://github.com/gaboe/ohmyrust", branch = "gmac", pattern = "lints/gmac_lints" }]

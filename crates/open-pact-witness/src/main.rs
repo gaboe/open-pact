@@ -4,7 +4,10 @@
 //!
 //! Run it under a different operator than the gateway: a witness the gateway operator controls
 //! detects nothing.
-
+#![cfg_attr(
+    dylint_lib = "gmac_lints",
+    allow(large_file, reason = "split pending; tracked by the 800-line cap")
+)]
 #![cfg_attr(
     not(test),
     deny(

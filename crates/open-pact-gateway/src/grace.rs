@@ -1,3 +1,7 @@
+#![cfg_attr(
+    dylint_lib = "gmac_lints",
+    allow(large_file, reason = "split pending; tracked by the 800-line cap")
+)]
 use std::collections::BTreeSet;
 
 use open_pact_core::{FirstFailures, GraceEnds, NotCollected, Pseudonym, ValueSeen};

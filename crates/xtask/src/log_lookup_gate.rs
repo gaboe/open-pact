@@ -7,6 +7,10 @@
 //!   new-bin-dir: the same three built from this checkout (target/release)
 //! Needs docker. It starts a postgres:17-alpine container, and it stops every process and removes
 //! the container it started. Exit 0 when every check and budget passes.
+#![cfg_attr(
+    dylint_lib = "gmac_lints",
+    allow(large_file, reason = "split pending; tracked by the 800-line cap")
+)]
 
 use crate::checkpoint_proxy::request;
 use crate::repo;

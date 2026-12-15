@@ -1,3 +1,7 @@
+#![cfg_attr(
+    dylint_lib = "gmac_lints",
+    allow(large_file, reason = "split pending; tracked by the 800-line cap")
+)]
 // These lints stay at zero in this crate while the workspace table still allows some of them.
 #![deny(clippy::allow_attributes_without_reason)]
 #![deny(clippy::cast_lossless)]

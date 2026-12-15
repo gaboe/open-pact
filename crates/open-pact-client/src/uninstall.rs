@@ -18,6 +18,10 @@
 //! `home_fs`, so a link at the home refuses the whole run, and it never follows a link out of the
 //! folder. The empty home goes last, through the handle that was opened when the run began, and
 //! only while the path still names that folder.
+#![cfg_attr(
+    dylint_lib = "gmac_lints",
+    allow(large_file, reason = "split pending; tracked by the 800-line cap")
+)]
 
 use std::fmt;
 use std::path::{Path, PathBuf};
