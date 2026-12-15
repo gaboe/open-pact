@@ -2,7 +2,7 @@ Action needed. See the items below.
 Observed: 2026-11-16T10:00:00Z (online).
 
 1. Gateway at 2026-11-16T09:50:00Z: firewall = off, on required, grace 1d ended
-   Fix: Turn on the firewall: System Settings > Network > Firewall.
+   Fix: Turn on the Firewall switch: System Settings > Network > Firewall.
    Run: open-pact-client --home '/home/example/pact' check
    Deadline: The gateway denied that claim at the recorded time.
 

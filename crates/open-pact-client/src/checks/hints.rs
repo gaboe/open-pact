@@ -369,7 +369,7 @@ fn cause_fix(check: &str, os: Os, required: Option<&Accepted>, cause: &Cause) ->
         (_, Os::Windows, Cause::BootedAt { .. }) => fix(UPTIME_STEPS, None, None),
         ("disk_encryption" | "preboot_auth", Os::Macos, Cause::FileVaultOff) => Some(Fix {
             steps: Cow::Borrowed(
-                "Turn on FileVault: System Settings > Privacy & Security > FileVault > Turn On….",
+                "Turn on FileVault: System Settings > Privacy & Security > FileVault > Turn On…",
             ),
             pane: Some(Pane::MacFileVault),
             command: None,
@@ -976,7 +976,7 @@ fn fix_hint_text(check: &str, value: &str, os: Os, version: u32) -> Option<&'sta
         ("disk_encryption", Os::Windows) => Some(BL_OFF_STEPS),
         ("disk_encryption", Os::Linux) => Some(LUKS_ASK_IT_STEPS),
         ("firewall", Os::Macos) => {
-            Some("Turn on the firewall: System Settings > Network > Firewall.")
+            Some("Turn on the Firewall switch: System Settings > Network > Firewall.")
         }
         ("sip_enabled", Os::Macos) => Some(
             "Turn System Integrity Protection back on: start in Recovery, open Terminal and run 'csrutil enable', then restart.",
@@ -1023,7 +1023,7 @@ fn fix_hint_text(check: &str, value: &str, os: Os, version: u32) -> Option<&'sta
             "Set 'minlen' in /etc/security/pwquality.conf and make sure PAM uses pam_pwquality.",
         ),
         ("password_set", Os::Macos) => {
-            Some("Set a login password: System Settings > Users & Groups > Change Password.")
+            Some("Set a login password: System Settings > Users & Groups.")
         }
         ("password_set", Os::Windows) => {
             Some("Set a sign-in password: Settings > Accounts > Sign-in options > Password.")

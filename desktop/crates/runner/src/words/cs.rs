@@ -1723,10 +1723,6 @@ const LIBRARY: &[(&str, &str)] = &[
         "Zeptejte se IT, nebo se řiďte dokumentací své distribuce k šifrování disku pomocí LUKS a odemykání při startu.",
     ),
     (
-        "Turn on the firewall: System Settings > Network > Firewall.",
-        "Zapněte firewall: Nastavení systému > Síť > Firewall.",
-    ),
-    (
         "Turn System Integrity Protection back on: start in Recovery, open Terminal and run 'csrutil enable', then restart.",
         "Znovu zapněte System Integrity Protection: spusťte Mac v režimu zotavení, otevřete Terminál, spusťte 'csrutil enable' a restartujte.",
     ),
@@ -1977,7 +1973,7 @@ const LIBRARY: &[(&str, &str)] = &[
     ),
     (
         "Find My Mac is turned off, so Activation Lock does not hold.",
-        "Funkce Najít je vypnutá, takže aktivační zámek neplatí.",
+        "Najít můj Mac je vypnutý, takže aktivační zámek neplatí.",
     ),
     (
         "This account is an administrator.",
@@ -1999,7 +1995,7 @@ const LIBRARY: &[(&str, &str)] = &[
     ),
     (
         "The automatic update switch 'Check for updates' is turned off.",
-        "Přepínač automatických aktualizací 'Zkontrolovat aktualizace' je vypnutý.",
+        "Přepínač automatických aktualizací 'Vyhledat aktualizaci' je vypnutý.",
     ),
     (
         "The automatic update switch 'Install system data files and security updates' is turned off.",
@@ -2130,8 +2126,8 @@ const LIBRARY: &[(&str, &str)] = &[
         "V této aplikaci stiskněte Zkontrolovat teď.",
     ),
     (
-        "Turn on FileVault: System Settings > Privacy & Security > FileVault > Turn On….",
-        "Zapněte FileVault: Nastavení systému > Ochrana soukromí a zabezpečení > FileVault > Zapnout.",
+        "Turn on FileVault: System Settings > Privacy & Security > FileVault > Turn On…",
+        "Zapněte FileVault: Nastavení systému > Soukromí a zabezpečení > FileVault > Zapnout…",
     ),
     (
         "Turn on the Firewall switch: System Settings > Network > Firewall.",
@@ -2602,7 +2598,7 @@ const LIBRARY: &[(&str, &str)] = &[
         "Nastavte 'minlen' v /etc/security/pwquality.conf a ujistěte se, že PAM používá pam_pwquality.",
     ),
     (
-        "Set a login password: System Settings > Users & Groups > Change Password.",
+        "Set a login password: System Settings > Users & Groups.",
         "Nastavte přihlašovací heslo v Nastavení systému > Uživatelé a skupiny.",
     ),
     (
