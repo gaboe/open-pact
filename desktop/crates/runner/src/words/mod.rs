@@ -3330,25 +3330,74 @@ mod cause_words_tests {
     use open_pact_core::{Accepted, Maximum, Os};
 
     /// Every sentence that the library writes for a cause, and the steps it builds from them, in
-    /// English as the client writes them.
+    /// English as the client writes them: every cause on every Windows control, with and without a
+    /// requirement, and the steps of a value that carries no cause.
     fn sentences() -> Vec<String> {
         let mut texts: Vec<String> = Cause::examples()
             .iter()
             .map(ToString::to_string)
             .filter(|text| !text.is_empty())
             .collect();
-        let limit = Accepted::Max(Maximum { max: 5 });
-        for required in [Some(&limit), None] {
-            for cause in Cause::examples() {
-                let fix = open_pact_client::fix_for_rule(
-                    "builtin:screen_lock@2",
-                    "screen_lock",
-                    "none",
-                    Os::Windows,
-                    required,
-                    &[cause],
-                );
-                texts.extend(fix.map(|fix| fix.steps.into_owned()));
+        let checks = [
+            "os_auto_updates",
+            "antimalware_realtime",
+            "antimalware_active_threats",
+            "work_account",
+            "uptime_days",
+            "disk_encryption",
+            "firewall",
+            "screen_lock",
+            "os_supported",
+            "os_patch_age_days",
+            "auto_login",
+            "secure_boot",
+            "antimalware_active",
+            "preboot_auth",
+            "antimalware_signature_age_days",
+            "antimalware_full_scan_age_days",
+            "web_protection",
+            "log_oldest_record_days",
+            "process_audit",
+            "powershell_logging",
+            "log_cleared",
+            "password_min_length",
+        ];
+        let values = [
+            "none",
+            "off",
+            "on",
+            "no",
+            "31",
+            "unknown",
+            "partial",
+            "hardware_only",
+            "admin",
+        ];
+        let max = Accepted::Max(Maximum { max: 5 });
+        let min = Accepted::Min(open_pact_core::Minimum {
+            min: 30,
+            values: Default::default(),
+        });
+        for required in [Some(&max), Some(&min), None] {
+            for check in checks {
+                for value in values {
+                    let mut tries: Vec<Vec<Cause>> = Cause::examples()
+                        .into_iter()
+                        .map(|cause| vec![cause])
+                        .collect();
+                    tries.push(Vec::new());
+                    for causes in tries {
+                        let fix = open_pact_client::fix_for_rule(
+                            &format!("builtin:{check}@2"),
+                            check,
+                            value,
+                            Os::Windows,
+                            required,
+                            &causes,
+                        );
+                        texts.extend(fix.map(|fix| fix.steps.into_owned()));
+                    }
+                }
             }
         }
         texts.push(open_pact_client::NEEDS_ADMIN_ASK_IT_STEPS.to_owned());
@@ -3414,6 +3463,8 @@ mod cause_words_tests {
             );
             texts.extend(fix.map(|fix| fix.steps.into_owned()));
         }
+        texts.sort();
+        texts.dedup();
         texts
     }
 

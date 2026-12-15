@@ -1748,8 +1748,8 @@ const LIBRARY: &[(&str, &str)] = &[
         "Install macOS updates: System Settings > General > Software Update. If this stays red, tell IT.",
     ),
     (
-        "Increase the Security and System event log sizes in Event Viewer. Keep enough history for the required number of days.",
-        "Ask IT to keep more event log history.",
+        "Raise the maximum size of the Security and System event logs in Event Viewer > Windows Logs > Security (then System) > Properties > Maximum log size. History that is gone does not come back.",
+        "Make the Security and System event logs bigger in Event Viewer: Windows Logs > Security (then System) > Properties > Maximum log size. History that is gone does not come back.",
     ),
     (
         "Enable successful Audit Process Creation and Include command line in process creation events in Group Policy.",

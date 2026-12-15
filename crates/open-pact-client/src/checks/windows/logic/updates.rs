@@ -27,11 +27,30 @@ pub(crate) struct Sources<'a> {
 }
 
 /// `os_auto_updates`: `off`, `on` or `unknown`. Any value that is not understood is `unknown`.
+#[cfg(test)]
 pub(crate) fn auto_updates(sources: &Sources) -> &'static str {
-    auto_updates_checked(sources).unwrap_or("unknown")
+    auto_updates_with_why(sources).0
 }
 
-fn auto_updates_checked(sources: &Sources) -> Option<&'static str> {
+/// `os_auto_updates` and `os_auto_updates_why`: why the value is `off`. `policy` when a policy
+/// turns the updates off, `paused` or `paused|<day>` when they are paused, `agent` when the
+/// agent has them off. Empty for any other value.
+pub(crate) fn auto_updates_with_why(sources: &Sources) -> (&'static str, String) {
+    auto_updates_checked(sources).unwrap_or(("unknown", String::new()))
+}
+
+/// The day of a time in Unix seconds, as `YYYY-MM-DD` in UTC.
+fn day(unix: i64) -> Option<String> {
+    let date = time::OffsetDateTime::from_unix_timestamp(unix).ok()?.date();
+    Some(format!(
+        "{:04}-{:02}-{:02}",
+        date.year(),
+        u8::from(date.month()),
+        date.day()
+    ))
+}
+
+fn auto_updates_checked(sources: &Sources) -> Option<(&'static str, String)> {
     let policy = sources.policy;
     let time = |text: &str| parse_time(text, sources.local_to_utc);
     let disabled = policy(AU_POLICY, "NoAutoUpdate");
@@ -39,6 +58,8 @@ fn auto_updates_checked(sources: &Sources) -> Option<&'static str> {
         return None;
     }
     let mut paused = false;
+    // The latest end of a pause that the settings name.
+    let mut until: Option<i64> = None;
     let expiry = policy(UX_SETTINGS, "PauseUpdatesExpiryTime");
     if expiry == "!" {
         return None;
@@ -77,6 +98,12 @@ fn auto_updates_checked(sources: &Sources) -> Option<&'static str> {
         if end == "!" {
             return None;
         }
+        for text in [&expiry, &end] {
+            if let Some(at) = time(text.as_str()).filter(|at| !text.is_empty() && *at > sources.now)
+            {
+                until = until.max(Some(at));
+            }
+        }
         if status == "1" {
             paused = true;
         } else if status.is_empty() {
@@ -93,13 +120,19 @@ fn auto_updates_checked(sources: &Sources) -> Option<&'static str> {
             }
         }
     }
-    if disabled == "1" || paused {
-        return Some("off");
+    if disabled == "1" {
+        return Some(("off", "policy".to_owned()));
+    }
+    if paused {
+        let why = until
+            .and_then(day)
+            .map_or_else(|| "paused".to_owned(), |day| format!("paused|{day}"));
+        return Some(("off", why));
     }
     match (sources.notification_level)()? {
-        1 => Some("off"),
-        2..=4 => Some("on"),
-        _ => Some("unknown"),
+        1 => Some(("off", "agent".to_owned())),
+        2..=4 => Some(("on", String::new())),
+        _ => Some(("unknown", String::new())),
     }
 }
 
@@ -691,5 +724,97 @@ mod tests {
         ] {
             assert!(!is_rollup(name), "{name}");
         }
+    }
+}
+
+#[cfg(test)]
+mod why_tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    const NOW: i64 = 1_796_884_222;
+    const UX: &str = r"SOFTWARE\Microsoft\WindowsUpdate\UX\Settings";
+    const EFFECTIVE: &str = r"SOFTWARE\Microsoft\WindowsUpdate\UpdatePolicy\Settings";
+
+    fn why(values: &[(&str, &str, &str)], level: i32) -> (&'static str, String) {
+        let table: HashMap<(String, String), String> = values
+            .iter()
+            .map(|(key, name, value)| ((key.to_string(), name.to_string()), value.to_string()))
+            .collect();
+        let lookup = |key: &str, name: &str| {
+            table
+                .get(&(key.to_owned(), name.to_owned()))
+                .cloned()
+                .unwrap_or_default()
+        };
+        auto_updates_with_why(&Sources {
+            policy: &lookup,
+            notification_level: &|| Some(level),
+            now: NOW,
+            local_to_utc: &|naive| Some(naive),
+        })
+    }
+
+    #[test]
+    fn a_policy_that_turns_updates_off_is_named_before_a_pause() {
+        let off = r"SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU";
+        assert_eq!(
+            why(
+                &[
+                    (off, "NoAutoUpdate", "1"),
+                    (EFFECTIVE, "PausedQualityStatus", "1")
+                ],
+                4
+            ),
+            ("off", "policy".to_owned())
+        );
+    }
+
+    #[test]
+    fn a_pause_names_its_end_day_when_the_settings_have_one() {
+        let end = iso_day(NOW + 5 * 86_400);
+        let until = format!("{end}T00:00:00Z");
+        let dated = why(
+            &[
+                (EFFECTIVE, "PausedQualityStatus", "1"),
+                (UX, "PauseUpdatesExpiryTime", &until),
+            ],
+            4,
+        );
+        assert_eq!(dated, ("off", format!("paused|{end}")));
+        // A pause with no end in the settings is still a pause.
+        assert_eq!(
+            why(&[(EFFECTIVE, "PausedFeatureStatus", "1")], 4),
+            ("off", "paused".to_owned())
+        );
+        // An end in the past is no pause.
+        let past = iso_day(NOW - 5 * 86_400);
+        assert_eq!(
+            why(
+                &[(UX, "PauseUpdatesExpiryTime", &format!("{past}T00:00:00Z"))],
+                4
+            ),
+            ("on", String::new())
+        );
+    }
+
+    #[test]
+    fn the_agent_that_has_updates_off_is_named_last_and_a_working_one_has_no_reason() {
+        assert_eq!(why(&[], 1), ("off", "agent".to_owned()));
+        assert_eq!(why(&[], 4), ("on", String::new()));
+        assert_eq!(why(&[], 0), ("unknown", String::new()));
+        assert_eq!(
+            auto_updates(&Sources {
+                policy: &|_, _| String::new(),
+                notification_level: &|| Some(4),
+                now: NOW,
+                local_to_utc: &|naive| Some(naive),
+            }),
+            "on"
+        );
+    }
+
+    fn iso_day(unix: i64) -> String {
+        day(unix).expect("a day")
     }
 }

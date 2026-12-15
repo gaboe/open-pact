@@ -1,0 +1,29 @@
+{
+  "size": [
+    520,
+    1500
+  ],
+  "steps": [
+    {
+      "wait_for": "id:item-why-0"
+    },
+    {
+      "wait_for": "id:item-steps-0"
+    },
+    {
+      "wait_for": "id:item-command-0"
+    },
+    {
+      "wait_for": "id:copy-command-0"
+    },
+    {
+      "wait_for": "id:open-pane-0"
+    },
+    {
+      "tree": "why-log"
+    },
+    {
+      "png": "why-log"
+    }
+  ]
+}

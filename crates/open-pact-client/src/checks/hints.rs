@@ -1,8 +1,15 @@
 use std::borrow::Cow;
 
 use open_pact_core::{Accepted, Os};
+use time::Date;
 
-use super::cause::{Cause, GATEKEEPER_COMMAND, Pane, SIP_COMMAND, lock_policy_command};
+use super::cause::{
+    AUDIT_COMMAND, AUDIT_LINE_COMMAND, AUTOLOGIN_COMMANDS, BL_ON_COMMAND, BL_RESUME_COMMAND,
+    BL_STATUS_COMMAND, Cause, FIREWALL_COMMAND, GATEKEEPER_COMMAND, LOG_COMMANDS, PIN_COMMANDS,
+    POLICY_UPDATES_COMMAND, PSLOG_COMMAND, Pane, SECURE_BOOT_COMMAND, SIGNATURES_COMMAND,
+    SIP_COMMAND, TPM_DELETE_COMMAND, browser_name, iso_date, lock_policy_command,
+    net_accounts_command,
+};
 
 const COMPLIANT: &[(&str, &[&str])] = &[
     ("os_auto_updates", &["on"]),
@@ -30,6 +37,8 @@ const COMPLIANT: &[(&str, &[&str])] = &[
     ("powershell_logging", &["on", "n/a"]),
     ("log_cleared", &["null", "n/a"]),
     ("password_min_length", &[]),
+    ("work_account", &["standard"]),
+    ("uptime_days", &[]),
 ];
 
 /// The one text for a macOS control that this client never measures: the result stays unknown.
@@ -81,6 +90,27 @@ pub fn fix_for_rule(
     required: Option<&Accepted>,
     causes: &[Cause],
 ) -> Option<Fix> {
+    fix_for_rule_on(
+        rule,
+        check,
+        value,
+        os,
+        required,
+        causes,
+        time::OffsetDateTime::now_utc().date(),
+    )
+}
+
+/// `fix_for_rule` as of `today`, which a step that names a date needs.
+fn fix_for_rule_on(
+    rule: &str,
+    check: &str,
+    value: &str,
+    os: Os,
+    required: Option<&Accepted>,
+    causes: &[Cause],
+    today: Date,
+) -> Option<Fix> {
     let version = if rule == format!("builtin:{check}@2") {
         2
     } else {
@@ -89,14 +119,121 @@ pub fn fix_for_rule(
     if !failing_on(check, value, os) {
         return None;
     }
-    causes
-        .iter()
-        .find_map(|cause| cause_fix(check, os, required, cause))
+    let by_cause = |causes: &[Cause]| {
+        if MERGED.contains(&check) {
+            // Several causes of these controls are one job: the steps and commands add up.
+            merge(
+                causes
+                    .iter()
+                    .filter_map(|cause| cause_fix(check, os, required, cause, today))
+                    .collect(),
+            )
+        } else {
+            causes
+                .iter()
+                .find_map(|cause| cause_fix(check, os, required, cause, today))
+        }
+    };
+    by_cause(causes)
+        .or_else(|| by_cause(&implied_causes(check, value, os)))
+        .or_else(|| windows_length_command(check, value, os, required))
         .or_else(|| fix_hint_version(check, value, os, version, required).map(Fix::from))
 }
 
+/// The controls whose causes are one fix: the steps and the commands of all of them are shown.
+const MERGED: &[&str] = &["process_audit", "web_protection"];
+
+/// One fix from several: each step once, each command once, the first page.
+fn merge(fixes: Vec<Fix>) -> Option<Fix> {
+    let mut steps: Vec<Cow<'static, str>> = Vec::new();
+    let mut commands: Vec<Cow<'static, str>> = Vec::new();
+    let mut pane = None;
+    for fix in &fixes {
+        if !steps.contains(&fix.steps) {
+            steps.push(fix.steps.clone());
+        }
+        if let Some(command) = &fix.command
+            && !commands.contains(command)
+        {
+            commands.push(command.clone());
+        }
+        pane = pane.or(fix.pane);
+    }
+    let steps = match steps.len() {
+        0 => return None,
+        1 => steps.remove(0),
+        _ => Cow::Owned(steps.join(" ")),
+    };
+    Some(Fix {
+        steps,
+        pane,
+        command: (!commands.is_empty()).then(|| Cow::Owned(commands.join("\n"))),
+    })
+}
+
+/// The causes that a value alone shows, for a result that carries none: a job state or a check of an
+/// older client. They pick the same steps as the causes that a check finds.
+fn implied_causes(check: &str, value: &str, os: Os) -> Vec<Cause> {
+    if os != Os::Windows {
+        return Vec::new();
+    }
+    match (check, value) {
+        ("disk_encryption", "none") | ("preboot_auth", "none") => vec![Cause::BitLockerOff],
+        ("disk_encryption", "partial") => vec![Cause::BitLockerConverting { encrypting: true }],
+        ("preboot_auth", "hardware_only") => vec![Cause::TpmOnlyProtector { has_pin: false }],
+        ("auto_login", "on") => vec![Cause::AutoAdminLogon],
+        ("secure_boot", "off") => vec![Cause::SecureBootOff],
+        ("work_account", "admin") => vec![Cause::AdminAccount],
+        ("process_audit", "off") => {
+            vec![Cause::AuditProcessCreationOff, Cause::AuditCommandLineOff]
+        }
+        ("powershell_logging", "off") => vec![Cause::ScriptBlockLoggingNotSet],
+        // The profile is not known, and every profile has the same steps.
+        ("firewall", "off") => vec![Cause::FirewallPublicOff],
+        _ => Vec::new(),
+    }
+}
+
+/// The command for a Windows password minimum that `net accounts` takes (at most 14).
+fn windows_length_command(
+    check: &str,
+    value: &str,
+    os: Os,
+    required: Option<&Accepted>,
+) -> Option<Fix> {
+    match required {
+        Some(Accepted::Min(limit))
+            if check == "password_min_length"
+                && os == Os::Windows
+                && value != "unknown"
+                && limit.min <= 14 =>
+        {
+            Some(Fix {
+                steps: windows_length_hint(required),
+                pane: None,
+                command: Some(Cow::Owned(net_accounts_command(limit.min))),
+            })
+        }
+        _ => None,
+    }
+}
+
+fn fix(steps: &'static str, pane: Option<Pane>, command: Option<&'static str>) -> Option<Fix> {
+    Some(Fix {
+        steps: Cow::Borrowed(steps),
+        pane,
+        command: command.map(Cow::Borrowed),
+    })
+}
+
 /// The steps of a cause, when the cause has steps of its own.
-fn cause_fix(check: &str, os: Os, required: Option<&Accepted>, cause: &Cause) -> Option<Fix> {
+fn cause_fix(
+    check: &str,
+    os: Os,
+    required: Option<&Accepted>,
+    cause: &Cause,
+    today: Date,
+) -> Option<Fix> {
     match (check, os, cause) {
         (_, Os::Windows, Cause::NeedsAdmin) => Some(Cow::Borrowed(NEEDS_ADMIN_STEPS).into()),
         ("screen_lock", Os::Windows, Cause::LockPolicy { .. }) => {
@@ -141,6 +278,87 @@ fn cause_fix(check: &str, os: Os, required: Option<&Accepted>, cause: &Cause) ->
             pane: Some(Pane::WindowsScreenSaver),
             command: None,
         }),
+        (_, Os::Windows, Cause::LogDays { security, system }) => {
+            log_days_fix(required, *security, *system, today)
+        }
+        (_, Os::Windows, Cause::LogCleared { .. }) => fix(LOG_CLEARED_STEPS, None, None),
+        (_, Os::Windows, Cause::AuditProcessCreationOff) => fix(AUDIT_STEPS, None, Some(AUDIT_COMMAND)),
+        (_, Os::Windows, Cause::AuditCommandLineOff) => fix(AUDIT_STEPS, None, Some(AUDIT_LINE_COMMAND)),
+        (_, Os::Windows, Cause::ScriptBlockLoggingNotSet | Cause::ScriptBlockLoggingOff { .. }) => {
+            fix(PSLOG_STEPS, None, Some(PSLOG_COMMAND))
+        }
+        (_, Os::Windows, Cause::CumulativeUpdate { .. } | Cause::NoCumulativeUpdate) => {
+            fix(PATCH_STEPS, Some(Pane::WindowsUpdate), None)
+        }
+        (_, Os::Windows, Cause::UpdatesPaused { .. }) => fix(PAUSED_STEPS, Some(Pane::WindowsUpdate), None),
+        (_, Os::Windows, Cause::UpdatesOffByPolicy) => {
+            fix(POLICY_UPDATES_STEPS, None, Some(POLICY_UPDATES_COMMAND))
+        }
+        (_, Os::Windows, Cause::UpdateAgentOff) => fix(AGENT_OFF_STEPS, Some(Pane::WindowsUpdate), None),
+        (_, Os::Windows, Cause::ReleaseEnded { .. }) => fix(ENDED_STEPS, Some(Pane::WindowsUpdate), None),
+        (_, Os::Windows, Cause::ReleaseNotListed { .. }) => fix(NOT_LISTED_STEPS, None, None),
+        ("preboot_auth", Os::Windows, Cause::BitLockerOff) => fix(PREBOOT_OFF_STEPS, None, None),
+        (_, Os::Windows, Cause::BitLockerOff) => fix(BL_OFF_STEPS, Some(Pane::BitLocker), Some(BL_ON_COMMAND)),
+        (_, Os::Windows, Cause::BitLockerSuspended) => fix(
+            BL_SUSPENDED_STEPS,
+            Some(Pane::BitLocker),
+            Some(BL_RESUME_COMMAND),
+        ),
+        (_, Os::Windows, Cause::BitLockerConverting { encrypting: true }) => {
+            fix(BL_ENCRYPTING_STEPS, None, Some(BL_STATUS_COMMAND))
+        }
+        (_, Os::Windows, Cause::BitLockerConverting { encrypting: false }) => {
+            fix(BL_DECRYPTING_STEPS, None, Some(BL_STATUS_COMMAND))
+        }
+        (_, Os::Windows, Cause::TpmOnlyProtector { has_pin: false }) => {
+            fix(PREBOOT_TPM_STEPS, None, Some(PIN_COMMANDS))
+        }
+        (_, Os::Windows, Cause::TpmOnlyProtector { has_pin: true }) => {
+            fix(PREBOOT_PIN_STEPS, None, Some(TPM_DELETE_COMMAND))
+        }
+        (_, Os::Windows, Cause::FirewallDomainOff | Cause::FirewallPrivateOff | Cause::FirewallPublicOff) => {
+            fix(
+                FIREWALL_STEPS,
+                Some(Pane::WindowsFirewall),
+                Some(FIREWALL_COMMAND),
+            )
+        }
+        (_, Os::Windows, Cause::RealtimeOff) => fix(REALTIME_STEPS, Some(Pane::WindowsSecurityVirus), None),
+        (_, Os::Windows, Cause::DefenderNotPrimary { .. }) => fix(NOT_PRIMARY_STEPS, None, None),
+        (_, Os::Windows, Cause::AntivirusOff { .. }) => {
+            fix(AV_OFF_STEPS, Some(Pane::WindowsSecurityVirus), None)
+        }
+        (_, Os::Windows, Cause::ActiveThreats { .. }) => {
+            fix(THREATS_STEPS, Some(Pane::WindowsSecurityVirus), None)
+        }
+        (_, Os::Windows, Cause::SignaturesFrom { .. }) => fix(
+            SIGNATURES_STEPS,
+            Some(Pane::WindowsSecurityVirus),
+            Some(SIGNATURES_COMMAND),
+        ),
+        (_, Os::Windows, Cause::FullScanAt { .. } | Cause::NoFullScan) => {
+            fix(SCAN_STEPS, Some(Pane::WindowsSecurityVirus), None)
+        }
+        (_, Os::Windows, Cause::SmartScreenOff { policy: false }) => {
+            fix(SMARTSCREEN_STEPS, Some(Pane::WindowsAppBrowser), None)
+        }
+        (_, Os::Windows, Cause::SmartScreenOff { policy: true }) => fix(SMARTSCREEN_POLICY_STEPS, None, None),
+        (_, Os::Windows, Cause::BrowserOff { browser, policy }) => {
+            Some(Fix::from(browser_steps(browser, *policy)))
+        }
+        (_, Os::Windows, Cause::BrowserUnreadable { browser }) => Some(Fix::from(Cow::Owned(format!(
+            "The client could not read the settings of {}. Check by hand that protection against dangerous websites is on, or tell IT.",
+            browser_name(browser)
+        )))),
+        (_, Os::Windows, Cause::AutoAdminLogon) => fix(AUTOLOGIN_STEPS, None, Some(AUTOLOGIN_COMMANDS)),
+        (_, Os::Windows, Cause::SecureBootOff) => fix(
+            SECURE_BOOT_STEPS,
+            Some(Pane::WindowsRecovery),
+            Some(SECURE_BOOT_COMMAND),
+        ),
+        (_, Os::Windows, Cause::LegacyBoot) => fix(LEGACY_BOOT_STEPS, None, None),
+        (_, Os::Windows, Cause::AdminAccount) => fix(ADMIN_ACCOUNT_STEPS, Some(Pane::WindowsOtherUsers), None),
+        (_, Os::Windows, Cause::BootedAt { .. }) => fix(UPTIME_STEPS, None, None),
         ("disk_encryption" | "preboot_auth", Os::Macos, Cause::FileVaultOff) => Some(Fix {
             steps: Cow::Borrowed(
                 "Turn on FileVault: System Settings > Privacy & Security > FileVault > Turn On.",
@@ -258,8 +476,8 @@ fn cause_fix(check: &str, os: Os, required: Option<&Accepted>, cause: &Cause) ->
             )
             .into(),
         ),
-        ("web_protection", Os::Macos, Cause::BrowserOff { browser }) => {
-            browser_steps(browser).map(|steps| Cow::Borrowed(steps).into())
+        ("web_protection", Os::Macos, Cause::MacBrowserOff { browser }) => {
+            mac_browser_steps(browser).map(|steps| Cow::Borrowed(steps).into())
         }
         ("web_protection", Os::Macos, Cause::BrowserPolicyOff { .. }) => Some(
             Cow::Borrowed(
@@ -285,7 +503,7 @@ fn cause_fix(check: &str, os: Os, required: Option<&Accepted>, cause: &Cause) ->
 
 /// The steps that turn Safe Browsing on in one browser of a Mac. The page names are not yet checked on
 /// every macOS release, so each one names the menu path only.
-fn browser_steps(browser: &str) -> Option<&'static str> {
+fn mac_browser_steps(browser: &str) -> Option<&'static str> {
     match browser {
         "Google Chrome" => Some(
             "Turn on Safe Browsing in Google Chrome: Settings > Privacy and security > Security > Standard protection or Enhanced protection.",
@@ -301,6 +519,56 @@ fn browser_steps(browser: &str) -> Option<&'static str> {
         ),
         _ => None,
     }
+}
+
+/// The steps that turn on the protection against dangerous websites of one browser. A policy
+/// decides for the owner, so the steps send the owner to IT.
+fn browser_steps(browser: &str, policy: bool) -> Cow<'static, str> {
+    let name = browser_name(browser);
+    if policy {
+        return Cow::Owned(format!(
+            "A policy turns off the protection against dangerous websites in {name}. Ask IT to remove it."
+        ));
+    }
+    match browser {
+        "chrome" => Cow::Borrowed(CHROME_STEPS),
+        "edge" => Cow::Borrowed(EDGE_STEPS),
+        "brave" => Cow::Borrowed(BRAVE_STEPS),
+        "firefox" => Cow::Borrowed(FIREFOX_STEPS),
+        _ => Cow::Owned(format!(
+            "Turn on protection against dangerous websites in {name}."
+        )),
+    }
+}
+
+/// The steps for a log that keeps too few days: the sizes to raise, and the day when the check
+/// passes if nothing more is overwritten. The history that the logs hold counts from the shorter
+/// log, so the day is `required - shorter` days from `today`.
+fn log_days_fix(
+    required: Option<&Accepted>,
+    security: u32,
+    system: u32,
+    today: Date,
+) -> Option<Fix> {
+    let have = security.min(system);
+    let passes = match required {
+        Some(Accepted::Min(limit)) => u32::try_from(limit.min)
+            .ok()
+            .filter(|needed| *needed > have)
+            .map(|needed| today + time::Duration::days(i64::from(needed - have))),
+        _ => None,
+    };
+    Some(Fix {
+        steps: match passes {
+            Some(day) => Cow::Owned(format!(
+                "Raise the maximum size of the Security and System event logs: run the commands below in an administrator terminal, or open Event Viewer > Windows Logs > Security (then System) > Properties > Maximum log size. History that is gone does not come back. With nothing overwritten, the check passes on {}.",
+                iso_date(day)
+            )),
+            None => Cow::Borrowed(LOG_STEPS),
+        },
+        pane: Some(Pane::EventViewer),
+        command: Some(Cow::Borrowed(LOG_COMMANDS)),
+    })
 }
 
 /// The steps that set the Windows screen saver: the setting that the check reads.
@@ -322,6 +590,50 @@ pub const NEEDS_ADMIN_STEPS: &str = "Run the client as a SYSTEM scheduled task o
 /// The steps for a value that only an administrator can read, where the app has no button that
 /// installs the computer-wide task: the owner asks IT.
 pub const NEEDS_ADMIN_ASK_IT_STEPS: &str = "Only an administrator can read this value, and this app cannot install the computer-wide task here. Ask IT to run the client as a SYSTEM scheduled task or as an administrator.";
+
+/// The steps and the commands of the Windows causes. A command is for an administrator terminal: the app shows it and never runs it.
+const LOG_STEPS: &str = "Raise the maximum size of the Security and System event logs: run the commands below in an administrator terminal, or open Event Viewer > Windows Logs > Security (then System) > Properties > Maximum log size. History that is gone does not come back.";
+const LOG_CLEARED_STEPS: &str = "A log was cleared, and nothing on this computer resets this result. Tell IT why the log was cleared.";
+const AUDIT_STEPS: &str = "The check reads the audit policy for process creation and the registry value ProcessCreationIncludeCmdLine_Enabled. Run the command below in an administrator terminal to set what is missing. It works on Windows Home, which has no Group Policy editor. Windows Pro, Enterprise and Education can use Group Policy instead.";
+const PSLOG_STEPS: &str = "Run the command below in an administrator terminal. It turns on script block logging for this computer, also on Windows Home. On Windows Pro, Enterprise and Education you can use Group Policy instead: Administrative Templates > Windows Components > Windows PowerShell > Turn on PowerShell Script Block Logging.";
+const PATCH_STEPS: &str = "Open Windows Update, select Check for updates, install everything and restart. The check counts the days since the last cumulative update. It does not look for single KB updates.";
+const PAUSED_STEPS: &str = "Open Windows Update and select Resume updates.";
+const POLICY_UPDATES_STEPS: &str = "A policy turns off automatic updates. Ask IT to remove it. On a computer that you manage yourself, run the command below in an administrator terminal.";
+const AGENT_OFF_STEPS: &str = "Open Windows Update, select Resume updates if it is there, and select Check for updates. If the value stays off, a setting of IT turns the updates off. Tell IT.";
+const UPDATES_DEFAULT_STEPS: &str = "Open Windows Update and select Resume updates if updates are paused. A policy of IT can also turn automatic updates off. Ask IT.";
+const ENDED_STEPS: &str = "This version of Windows no longer gets security updates. Open Windows Update and install the feature update (for example 25H2). If none is offered, tell IT.";
+const NOT_LISTED_STEPS: &str = "This client does not know this version of Windows. Tell IT.";
+const BL_OFF_STEPS: &str = "Windows Home: open Settings > Privacy & security > Device encryption and turn it on. Windows Pro, Enterprise and Education: open BitLocker Drive Encryption and select Turn on BitLocker, or run the command below in an administrator terminal.";
+const BL_SUSPENDED_STEPS: &str = "Open BitLocker Drive Encryption and select Resume protection for the system drive, or run the command below in an administrator terminal.";
+const BL_ENCRYPTING_STEPS: &str = "BitLocker is still working. Keep the computer on and on power until it ends. Check the progress with the command below.";
+const BL_DECRYPTING_STEPS: &str = "BitLocker is turning itself off. Wait until it ends, then turn BitLocker on again. Check the progress with the command below.";
+const PREBOOT_OFF_STEPS: &str = "BitLocker is off, so there is no startup PIN. First turn on BitLocker for the system drive, as the Disk encryption control says.";
+const PREBOOT_TPM_STEPS: &str = "This is not the Windows Hello PIN or the account password. It is the PIN that BitLocker asks for before Windows starts. On Windows Pro, Enterprise and Education, as an administrator: turn on the policy 'Require additional authentication at startup' (Group Policy: Computer Configuration > Administrative Templates > Windows Components > BitLocker Drive Encryption > Operating System Drives), then run the commands below one by one and check the result with manage-bde -protectors -get C:. Windows Home cannot set a startup PIN. Tell IT.";
+const PREBOOT_PIN_STEPS: &str = "A startup PIN is set, but Windows still unlocks the drive with the TPM chip alone. Delete the protector with the TPM chip alone: run the command below in an administrator terminal, then check the result with manage-bde -protectors -get C:.";
+const FIREWALL_STEPS: &str = "Open Windows Security > Firewall & network protection, select each network that is off, and turn Microsoft Defender Firewall on. Or run the command below in an administrator terminal. A policy or another firewall product can keep it off.";
+const REALTIME_STEPS: &str = "Open Windows Security > Virus & threat protection > Manage settings and turn Real-time protection on.";
+const NOT_PRIMARY_STEPS: &str = "Another antivirus product is the main one, so Microsoft Defender does not run in normal mode. Turn on real-time protection in that product, or tell IT.";
+const AV_OFF_STEPS: &str = "Open Windows Security > Virus & threat protection and turn real-time protection on. If another antivirus product protects this computer, open that product and turn its protection on.";
+const THREATS_STEPS: &str = "Open Windows Security > Virus & threat protection > Current threats (or Protection history), select the threat and then Actions > Remove. Then run a Quick scan.";
+const SIGNATURES_STEPS: &str = "Open Windows Security > Virus & threat protection > Protection updates and select Check for updates. Or run the command below in a PowerShell terminal.";
+const SCAN_STEPS: &str = "Open Windows Security > Virus & threat protection > Scan options, select Full scan and then Scan now. Keep the computer on and on power until it ends.";
+const SMARTSCREEN_STEPS: &str = "Open Windows Security > App & browser control > Reputation-based protection and turn on Check apps and files.";
+const SMARTSCREEN_POLICY_STEPS: &str =
+    "A policy turns off SmartScreen (Check apps and files). Ask IT to remove it.";
+const CHROME_STEPS: &str =
+    "Chrome: open Settings > Privacy and security > Security and select Standard protection.";
+const EDGE_STEPS: &str = "Edge: open Settings > Privacy, search, and services > Security and turn on Microsoft Defender SmartScreen.";
+const BRAVE_STEPS: &str =
+    "Brave: open Settings > Privacy and security > Security and turn on Safe Browsing.";
+const FIREFOX_STEPS: &str = "Firefox: open Settings > Privacy & Security > Security and turn on Block dangerous and deceptive content.";
+const AUTOLOGIN_STEPS: &str = "Press Win+R, run netplwiz and turn on 'Users must enter a user name and password to use this computer'. Select OK. If that box is missing, first turn off 'For improved security, only allow Windows Hello sign-in' in Settings > Accounts > Sign-in options. As an administrator you can also run the commands below.";
+const SECURE_BOOT_STEPS: &str = "Restart into the firmware settings and turn on Secure Boot. In Windows 11: Settings > System > Recovery > Advanced startup > Restart now > Troubleshoot > Advanced options > UEFI Firmware Settings. Or run the command below in an administrator terminal: it restarts the computer at once, so save your work first.";
+const LEGACY_BOOT_STEPS: &str =
+    "This computer probably starts in legacy BIOS mode, which has no Secure Boot. Tell IT.";
+const ADMIN_ACCOUNT_STEPS: &str = "Make a second administrator account first. Then open Settings > Accounts > Other users, select this account and Change account type > Standard user.";
+const UPTIME_STEPS: &str = "Restart the computer: Start > Power > Restart. Shut down does not reset this value when Fast Startup is on.";
+const WEB_DEFAULT_STEPS: &str = "Turn on Check apps and files in Windows Security > App & browser control > Reputation-based protection. Then turn on protection against dangerous websites in each browser that is off: Chrome, Edge, Brave or Firefox. A policy of IT can keep it off.";
+const LOG_DEFAULT_STEPS: &str = "Raise the maximum size of the Security and System event logs in Event Viewer > Windows Logs > Security (then System) > Properties > Maximum log size. History that is gone does not come back.";
 
 /// The longest screen lock time, in whole minutes, that the requirement accepts: a maximum of
 /// `screen_lock@2`, or the largest bucket of `screen_lock@1`. `None` when it names no time.
@@ -349,7 +661,7 @@ fn windows_length_hint(required: Option<&Accepted>) -> Cow<'static, str> {
             limit.min.max(1)
         )),
         Some(Accepted::Min(limit)) if limit.min <= 128 => Cow::Owned(format!(
-            "This is a rule of this computer, not your password. Open Local Security Policy (on Windows Pro, Enterprise or Education, not Home) > Account Policies > Password Policy > Minimum password length, set it to {}, with 'Relax minimum password length limits' enabled (needs Windows 10 version 2004 or later), or ask whoever manages this computer.",
+            "This is a rule of this computer, not your password. Open Local Security Policy (on Windows Pro, Enterprise or Education, not Home) > Account Policies > Password Policy > Minimum password length, set it to {}, with 'Relax minimum password length limits' enabled (needs Windows 10 version 2004 or later), or ask whoever manages this computer. Windows Home cannot set a minimum above 14.",
             limit.min
         )),
         Some(Accepted::Min(_)) => Cow::Borrowed(
@@ -438,12 +750,18 @@ fn fix_hint_text(check: &str, value: &str, os: Os, version: u32) -> Option<&'sta
         ("os_auto_updates", Os::Macos) => Some(
             "Turn on automatic updates: System Settings > General > Software Update > Automatic Updates (i).",
         ),
+        ("os_auto_updates", Os::Windows) => Some(UPDATES_DEFAULT_STEPS),
         ("os_auto_updates", _) => {
             Some("Enable automatic security updates in the operating system update settings.")
         }
         ("antimalware_realtime", Os::Macos) => Some(
             "This Mac has no antivirus switch. Install the macOS updates: System Settings > General > Software Update.",
         ),
+        ("work_account", Os::Windows) => Some(ADMIN_ACCOUNT_STEPS),
+        ("work_account", _) => Some(
+            "Use a standard account for daily work. Ask IT before you change the type of an account.",
+        ),
+        ("uptime_days", Os::Windows) => Some(UPTIME_STEPS),
         ("antimalware_realtime", _) => Some(
             "Enable real-time or on-access protection in the operating system antivirus settings.",
         ),
@@ -562,9 +880,7 @@ fn fix_hint_text(check: &str, value: &str, os: Os, version: u32) -> Option<&'sta
         ("antimalware_full_scan_age_days", Os::Windows) => Some(
             "Run a Microsoft Defender full scan in Windows Security > Virus & threat protection > Scan options.",
         ),
-        ("log_oldest_record_days", Os::Windows) => Some(
-            "Increase the Security and System event log sizes in Event Viewer. Keep enough history for the required number of days.",
-        ),
+        ("log_oldest_record_days", Os::Windows) => Some(LOG_DEFAULT_STEPS),
         ("process_audit", Os::Windows) => Some(
             "Enable successful Audit Process Creation and Include command line in process creation events in Group Policy.",
         ),
@@ -574,9 +890,7 @@ fn fix_hint_text(check: &str, value: &str, os: Os, version: u32) -> Option<&'sta
         ("log_cleared", Os::Windows) => Some(
             "Review Security event 1102 and System event 104 in Event Viewer. Investigate why the logs were cleared.",
         ),
-        ("web_protection", Os::Windows) => Some(
-            "Turn on Check apps and files in Windows Security > App & browser control. Enable SmartScreen or Safe Browsing in Chrome, Edge, Brave, and Firefox. Check managed browser policies too.",
-        ),
+        ("web_protection", Os::Windows) => Some(WEB_DEFAULT_STEPS),
         ("web_protection", _) => Some(
             "Enable fraudulent website warnings or Safe Browsing in every installed browser. Check managed policies too.",
         ),
@@ -699,7 +1013,7 @@ mod tests {
             "off",
             Os::Macos,
             None,
-            &[Cause::BrowserOff {
+            &[Cause::MacBrowserOff {
                 browser: "Firefox".to_owned(),
             }],
         )
@@ -813,7 +1127,7 @@ mod tests {
     #[test]
     fn a_browser_that_is_off_decides_the_steps_before_one_that_cannot_be_read() {
         let causes = [
-            Cause::BrowserOff {
+            Cause::MacBrowserOff {
                 browser: "Firefox".to_owned(),
             },
             Cause::BrowserUnreadable {
@@ -1218,5 +1532,613 @@ mod tests {
         // Another control keeps the general text.
         assert!(steps("firewall", Os::Linux).contains("could not read the setting"));
         assert!(steps("os_patch_age_days", Os::Macos).contains("could not read the setting"));
+    }
+}
+
+#[cfg(test)]
+mod windows_steps_tests {
+    use super::*;
+
+    const TODAY: Date = match Date::from_calendar_date(2026, time::Month::December, 15) {
+        Ok(day) => day,
+        Err(_) => panic!("a day"),
+    };
+
+    fn minimum(min: i32) -> Accepted {
+        Accepted::Min(open_pact_core::Minimum {
+            min,
+            values: Default::default(),
+        })
+    }
+
+    /// The fix of a Windows control that fails with \`value\` and these \`causes\`.
+    fn fix_of(check: &str, value: &str, required: Option<&Accepted>, causes: &[Cause]) -> Fix {
+        fix_for_rule_on(
+            &format!("builtin:{check}@1"),
+            check,
+            value,
+            Os::Windows,
+            required,
+            causes,
+            TODAY,
+        )
+        .unwrap_or_else(|| panic!("no fix for {check} {value}"))
+    }
+
+    /// Every cause, the control it explains, a value that fails, and what its steps must name.
+    fn rows() -> Vec<(&'static str, &'static str, Cause, &'static str)> {
+        vec![
+            (
+                "log_cleared",
+                "2026-10-14T08:00:00Z",
+                Cause::LogCleared {
+                    at: "2026-10-14".into(),
+                },
+                "Tell IT why",
+            ),
+            (
+                "process_audit",
+                "off",
+                Cause::AuditProcessCreationOff,
+                "ProcessCreationIncludeCmdLine_Enabled",
+            ),
+            (
+                "process_audit",
+                "off",
+                Cause::AuditCommandLineOff,
+                "Windows Home",
+            ),
+            (
+                "powershell_logging",
+                "off",
+                Cause::ScriptBlockLoggingNotSet,
+                "Turn on PowerShell Script Block Logging",
+            ),
+            (
+                "powershell_logging",
+                "off",
+                Cause::ScriptBlockLoggingOff { machine: true },
+                "Windows Home",
+            ),
+            (
+                "os_patch_age_days",
+                "40",
+                Cause::NoCumulativeUpdate,
+                "cumulative update",
+            ),
+            (
+                "os_auto_updates",
+                "off",
+                Cause::UpdatesPaused { until: None },
+                "Resume updates",
+            ),
+            (
+                "os_auto_updates",
+                "off",
+                Cause::UpdatesOffByPolicy,
+                "Ask IT to remove it",
+            ),
+            ("os_auto_updates", "off", Cause::UpdateAgentOff, "Tell IT"),
+            (
+                "os_supported",
+                "no",
+                Cause::ReleaseEnded {
+                    version: "24H2".into(),
+                    edition: "Professional".into(),
+                    ended: "2026-10-13".into(),
+                },
+                "feature update",
+            ),
+            (
+                "os_supported",
+                "unknown",
+                Cause::ReleaseNotListed {
+                    version: "22H2".into(),
+                    build: "19045".into(),
+                    edition: "Professional".into(),
+                },
+                "does not know",
+            ),
+            (
+                "disk_encryption",
+                "none",
+                Cause::BitLockerOff,
+                "Turn on BitLocker",
+            ),
+            (
+                "disk_encryption",
+                "none",
+                Cause::BitLockerSuspended,
+                "Resume protection",
+            ),
+            (
+                "disk_encryption",
+                "partial",
+                Cause::BitLockerConverting { encrypting: true },
+                "still working",
+            ),
+            (
+                "disk_encryption",
+                "partial",
+                Cause::BitLockerConverting { encrypting: false },
+                "turning itself off",
+            ),
+            (
+                "preboot_auth",
+                "none",
+                Cause::BitLockerOff,
+                "turn on BitLocker",
+            ),
+            (
+                "preboot_auth",
+                "hardware_only",
+                Cause::TpmOnlyProtector { has_pin: false },
+                "Require additional authentication at startup",
+            ),
+            (
+                "preboot_auth",
+                "hardware_only",
+                Cause::TpmOnlyProtector { has_pin: true },
+                "Delete the protector",
+            ),
+            (
+                "firewall",
+                "off",
+                Cause::FirewallPrivateOff,
+                "Firewall & network protection",
+            ),
+            (
+                "antimalware_realtime",
+                "off",
+                Cause::RealtimeOff,
+                "Manage settings",
+            ),
+            (
+                "antimalware_realtime",
+                "unknown",
+                Cause::DefenderNotPrimary {
+                    mode: "Passive".into(),
+                },
+                "Another antivirus",
+            ),
+            (
+                "antimalware_active",
+                "no",
+                Cause::AntivirusOff { count: 1 },
+                "Virus & threat protection",
+            ),
+            (
+                "antimalware_active_threats",
+                "2",
+                Cause::ActiveThreats { count: 2 },
+                "Current threats",
+            ),
+            (
+                "antimalware_signature_age_days",
+                "9",
+                Cause::SignaturesFrom {
+                    date: "2026-12-06".into(),
+                },
+                "Protection updates",
+            ),
+            (
+                "antimalware_full_scan_age_days",
+                "40",
+                Cause::FullScanAt {
+                    date: "2026-11-05".into(),
+                },
+                "Full scan",
+            ),
+            (
+                "antimalware_full_scan_age_days",
+                "unknown",
+                Cause::NoFullScan,
+                "Full scan",
+            ),
+            (
+                "web_protection",
+                "off",
+                Cause::SmartScreenOff { policy: false },
+                "Reputation-based protection",
+            ),
+            (
+                "web_protection",
+                "off",
+                Cause::SmartScreenOff { policy: true },
+                "Ask IT",
+            ),
+            (
+                "web_protection",
+                "off",
+                Cause::BrowserOff {
+                    browser: "edge".into(),
+                    policy: false,
+                },
+                "Microsoft Defender SmartScreen",
+            ),
+            (
+                "web_protection",
+                "off",
+                Cause::BrowserOff {
+                    browser: "firefox".into(),
+                    policy: true,
+                },
+                "A policy turns off",
+            ),
+            (
+                "web_protection",
+                "unknown",
+                Cause::BrowserUnreadable {
+                    browser: "brave".into(),
+                },
+                "Check by hand",
+            ),
+            ("auto_login", "on", Cause::AutoAdminLogon, "netplwiz"),
+            (
+                "secure_boot",
+                "off",
+                Cause::SecureBootOff,
+                "UEFI Firmware Settings",
+            ),
+            ("secure_boot", "unknown", Cause::LegacyBoot, "legacy BIOS"),
+            (
+                "work_account",
+                "admin",
+                Cause::AdminAccount,
+                "second administrator",
+            ),
+            (
+                "uptime_days",
+                "40",
+                Cause::BootedAt {
+                    date: "2026-11-05".into(),
+                },
+                "Restart",
+            ),
+        ]
+    }
+
+    #[test]
+    fn each_windows_cause_has_steps_that_name_what_the_check_reads() {
+        for (check, value, cause, names) in rows() {
+            let fix = fix_of(check, value, None, std::slice::from_ref(&cause));
+            assert!(fix.steps.contains(names), "{cause:?}: {}", fix.steps);
+        }
+    }
+
+    #[test]
+    fn the_steps_of_the_causes_with_a_page_or_a_command_carry_them() {
+        let pane = |check, value, cause: Cause| fix_of(check, value, None, &[cause]).pane;
+        assert_eq!(
+            pane("os_patch_age_days", "40", Cause::NoCumulativeUpdate),
+            Some(Pane::WindowsUpdate)
+        );
+        assert_eq!(
+            pane(
+                "os_auto_updates",
+                "off",
+                Cause::UpdatesPaused { until: None }
+            ),
+            Some(Pane::WindowsUpdate)
+        );
+        assert_eq!(
+            pane("disk_encryption", "none", Cause::BitLockerSuspended),
+            Some(Pane::BitLocker)
+        );
+        assert_eq!(
+            pane("firewall", "off", Cause::FirewallDomainOff),
+            Some(Pane::WindowsFirewall)
+        );
+        assert_eq!(
+            pane("antimalware_realtime", "off", Cause::RealtimeOff),
+            Some(Pane::WindowsSecurityVirus)
+        );
+        assert_eq!(
+            pane(
+                "web_protection",
+                "off",
+                Cause::SmartScreenOff { policy: false }
+            ),
+            Some(Pane::WindowsAppBrowser)
+        );
+        assert_eq!(
+            pane("secure_boot", "off", Cause::SecureBootOff),
+            Some(Pane::WindowsRecovery)
+        );
+        assert_eq!(
+            pane("work_account", "admin", Cause::AdminAccount),
+            Some(Pane::WindowsOtherUsers)
+        );
+        let command = |check, value, cause: Cause| fix_of(check, value, None, &[cause]).command;
+        assert_eq!(
+            command(
+                "preboot_auth",
+                "hardware_only",
+                Cause::TpmOnlyProtector { has_pin: true }
+            )
+            .as_deref(),
+            Some("manage-bde -protectors -delete C: -type TPM")
+        );
+        // Without a PIN the steps add one first, then delete the protector with the TPM alone.
+        assert_eq!(
+            command(
+                "preboot_auth",
+                "hardware_only",
+                Cause::TpmOnlyProtector { has_pin: false }
+            )
+            .as_deref(),
+            Some(
+                "manage-bde -protectors -add C: -TPMAndPIN\nmanage-bde -protectors -delete C: -type TPM"
+            )
+        );
+        assert_eq!(
+            command("disk_encryption", "none", Cause::BitLockerSuspended).as_deref(),
+            Some("manage-bde -protectors -enable C:")
+        );
+        assert_eq!(
+            command("firewall", "off", Cause::FirewallPublicOff).as_deref(),
+            Some("netsh advfirewall set allprofiles state on")
+        );
+        // A cause that needs no command and no page has neither.
+        let none = fix_of("auto_login", "on", None, &[Cause::LegacyBoot]);
+        assert_eq!(none.pane, None);
+        assert!(
+            command(
+                "web_protection",
+                "off",
+                Cause::SmartScreenOff { policy: false }
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn the_automatic_sign_in_steps_name_the_winlogon_setting_that_the_check_reads() {
+        let fix = fix_of("auto_login", "on", None, &[Cause::AutoAdminLogon]);
+        assert!(fix.steps.contains("netplwiz"), "{}", fix.steps);
+        assert!(fix.steps.contains("Windows Hello"), "{}", fix.steps);
+        let command = fix.command.unwrap();
+        assert!(command.contains(r"Winlogon"), "{command}");
+        assert!(
+            command.contains("/v AutoAdminLogon /t REG_SZ /d 0"),
+            "{command}"
+        );
+        assert!(command.contains("/v DefaultPassword /f"), "{command}");
+        // The old text sent the owner to a page that has no such switch.
+        assert!(
+            !fix.steps
+                .starts_with("Turn off automatic sign-in: Settings"),
+            "{}",
+            fix.steps
+        );
+    }
+
+    #[test]
+    fn the_event_log_steps_give_the_day_when_the_check_passes() {
+        let required = minimum(30);
+        let fix = fix_of(
+            "log_oldest_record_days",
+            "12",
+            Some(&required),
+            &[Cause::LogDays {
+                security: 31,
+                system: 12,
+            }],
+        );
+        // 30 days are needed and the shorter log keeps 12: 18 days from the 15th of December.
+        assert!(fix.steps.contains("passes on 2027-01-02."), "{}", fix.steps);
+        assert!(
+            fix.steps
+                .contains("History that is gone does not come back."),
+            "{}",
+            fix.steps
+        );
+        assert_eq!(fix.pane, Some(Pane::EventViewer));
+        let commands = fix.command.unwrap();
+        assert!(
+            commands.contains("wevtutil sl Security /ms:1073741824"),
+            "{commands}"
+        );
+        assert!(
+            commands.contains("wevtutil sl System /ms:1073741824"),
+            "{commands}"
+        );
+        // Without a requirement there is no day to name, and a log that is long enough has none.
+        let plain = fix_of(
+            "log_oldest_record_days",
+            "12",
+            None,
+            &[Cause::LogDays {
+                security: 31,
+                system: 12,
+            }],
+        );
+        assert!(!plain.steps.contains("passes on"), "{}", plain.steps);
+        let long = minimum(10);
+        let enough = fix_of(
+            "log_oldest_record_days",
+            "12",
+            Some(&long),
+            &[Cause::LogDays {
+                security: 31,
+                system: 12,
+            }],
+        );
+        assert!(!enough.steps.contains("passes on"), "{}", enough.steps);
+    }
+
+    #[test]
+    fn process_auditing_shows_only_the_command_of_each_missing_part() {
+        let both = fix_of(
+            "process_audit",
+            "off",
+            None,
+            &[Cause::AuditProcessCreationOff, Cause::AuditCommandLineOff],
+        );
+        let commands = both.command.unwrap();
+        assert!(
+            commands.contains("auditpol /set /subcategory:"),
+            "{commands}"
+        );
+        assert!(
+            commands.contains("0CCE922B-69AE-11D9-BED3-505054503030"),
+            "{commands}"
+        );
+        assert!(
+            commands.contains("ProcessCreationIncludeCmdLine_Enabled"),
+            "{commands}"
+        );
+        assert_eq!(commands.lines().count(), 2);
+        // The steps are one text, not one for each part.
+        assert_eq!(both.steps.matches("Run the command below").count(), 1);
+        let one = fix_of("process_audit", "off", None, &[Cause::AuditCommandLineOff]);
+        let command = one.command.unwrap();
+        assert!(!command.contains("auditpol"), "{command}");
+        assert!(
+            command.contains("ProcessCreationIncludeCmdLine_Enabled"),
+            "{command}"
+        );
+    }
+
+    #[test]
+    fn the_steps_for_two_browsers_that_are_off_name_each_one() {
+        let fix = fix_of(
+            "web_protection",
+            "off",
+            None,
+            &[
+                Cause::SmartScreenOff { policy: false },
+                Cause::BrowserOff {
+                    browser: "chrome".into(),
+                    policy: false,
+                },
+                Cause::BrowserOff {
+                    browser: "firefox".into(),
+                    policy: false,
+                },
+            ],
+        );
+        for part in ["Check apps and files", "Chrome:", "Firefox:"] {
+            assert!(fix.steps.contains(part), "{part}: {}", fix.steps);
+        }
+        assert!(!fix.steps.contains("Edge"), "{}", fix.steps);
+        assert_eq!(fix.pane, Some(Pane::WindowsAppBrowser));
+    }
+
+    #[test]
+    fn a_value_with_no_cause_still_names_the_setting_that_the_check_reads() {
+        // A job state of an older client carries no causes. The value picks the same steps.
+        for (check, value, names) in [
+            ("auto_login", "on", "netplwiz"),
+            ("secure_boot", "off", "UEFI Firmware Settings"),
+            ("disk_encryption", "none", "BitLocker Drive Encryption"),
+            ("preboot_auth", "none", "turn on BitLocker"),
+            (
+                "preboot_auth",
+                "hardware_only",
+                "Require additional authentication at startup",
+            ),
+            (
+                "process_audit",
+                "off",
+                "ProcessCreationIncludeCmdLine_Enabled",
+            ),
+            ("powershell_logging", "off", "Script Block Logging"),
+            ("firewall", "off", "Firewall & network protection"),
+            ("work_account", "admin", "second administrator"),
+            ("os_auto_updates", "off", "Resume updates"),
+            ("log_oldest_record_days", "12", "Maximum log size"),
+            ("web_protection", "off", "Reputation-based protection"),
+            ("uptime_days", "40", "Restart"),
+        ] {
+            let fix = fix_of(check, value, None, &[]);
+            assert!(fix.steps.contains(names), "{check}: {}", fix.steps);
+        }
+        let with_cause = fix_of("auto_login", "on", None, &[Cause::AutoAdminLogon]);
+        assert_eq!(fix_of("auto_login", "on", None, &[]), with_cause);
+    }
+
+    #[test]
+    fn the_password_length_gets_a_command_only_where_net_accounts_takes_the_number() {
+        let fix = |min: i32| fix_of("password_min_length", "4", Some(&minimum(min)), &[]);
+        assert_eq!(
+            fix(10).command.as_deref(),
+            Some("net accounts /minpwlen:10")
+        );
+        assert_eq!(fix(0).command.as_deref(), Some("net accounts /minpwlen:1"));
+        assert_eq!(
+            fix(14).command.as_deref(),
+            Some("net accounts /minpwlen:14")
+        );
+        assert_eq!(fix(15).command, None);
+        assert!(
+            fix(15)
+                .steps
+                .contains("Windows Home cannot set a minimum above 14")
+        );
+        // An unknown length is no number to set.
+        let unknown = fix_for_rule(
+            "builtin:password_min_length@1",
+            "password_min_length",
+            "unknown",
+            Os::Windows,
+            Some(&minimum(10)),
+            &[],
+        )
+        .unwrap();
+        assert_eq!(unknown.command, None);
+    }
+
+    #[test]
+    fn a_cause_of_windows_changes_nothing_on_another_system_and_a_passing_value_has_no_fix() {
+        for (check, value, cause, _) in rows() {
+            for os in [Os::Macos, Os::Linux] {
+                let with = fix_for_rule_on(
+                    &format!("builtin:{check}@1"),
+                    check,
+                    value,
+                    os,
+                    None,
+                    std::slice::from_ref(&cause),
+                    TODAY,
+                );
+                let without = fix_for_rule_on(
+                    &format!("builtin:{check}@1"),
+                    check,
+                    value,
+                    os,
+                    None,
+                    &[],
+                    TODAY,
+                );
+                assert_eq!(with, without, "{check} {os:?}");
+            }
+        }
+        assert_eq!(
+            fix_for_rule_on(
+                "builtin:auto_login@1",
+                "auto_login",
+                "off",
+                Os::Windows,
+                None,
+                &[Cause::AutoAdminLogon],
+                TODAY
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn every_cause_that_a_check_gives_has_steps_on_some_windows_control() {
+        let checks: Vec<&str> = COMPLIANT.iter().map(|(check, _)| *check).collect();
+        for cause in Cause::examples() {
+            if cause == Cause::Other || cause.to_string().is_empty() {
+                continue;
+            }
+            let has_steps = checks
+                .iter()
+                .any(|check| cause_fix(check, Os::Windows, None, &cause, TODAY).is_some());
+            assert!(has_steps, "{cause:?}");
+        }
     }
 }

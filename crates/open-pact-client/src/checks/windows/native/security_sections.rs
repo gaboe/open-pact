@@ -85,6 +85,10 @@ pub(super) fn defender_state(ctx: &Ctx) -> Output {
     };
     let realtime = status.and_then(defender::realtime).unwrap_or("unknown");
     out.emit("antimalware_realtime", realtime);
+    out.emit(
+        "defender_state",
+        status.map_or_else(|| "unknown".to_owned(), defender::state),
+    );
     let threats = status.and_then(|status| match reads::threat_states() {
         Ok(states) => defender::active_threats(status, &states),
         Err(error) => {

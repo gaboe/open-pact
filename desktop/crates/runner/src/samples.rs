@@ -518,7 +518,12 @@ pub fn manifest_why() -> open_pact_core::Manifest {
     )
     .replace("screen_lock@1", "screen_lock@2");
     let audit = manifest_control("process_audit", r#"["on", "off", "unknown"]"#, r#""on""#);
-    open_pact_core::Manifest::parse(manifest_text(&format!("{lock}{audit}")).as_bytes())
+    let log = manifest_control(
+        "log_oldest_record_days",
+        "{ integer = { min = 0, max = 3650 } }",
+        "{ min = 30 }",
+    );
+    open_pact_core::Manifest::parse(manifest_text(&format!("{lock}{audit}{log}")).as_bytes())
         .expect("a fictional manifest")
 }
 
@@ -683,6 +688,29 @@ pub fn why_admin_check() -> ClaimReport {
         "process_audit",
         ControlValue::from("unknown"),
         vec![open_pact_client::Cause::NeedsAdmin],
+    )
+}
+
+/// A Windows event log history that is too short: the Security log keeps 31 days and the System log
+/// 12, and 30 are required. The card names both logs and the day when the check passes.
+pub fn report_why_log() -> Report {
+    why_report(
+        "log_oldest_record_days = 12, min 30 required",
+        "Raise the maximum size of the Security and System event logs in Event Viewer > Windows Logs > Security (then System) > Properties > Maximum log size. History that is gone does not come back.",
+        "log_oldest_record_days",
+        ControlValue::Integer(12),
+    )
+}
+
+/// The check of `report_why_log`: both logs, and the shorter one counts.
+pub fn why_log_check() -> ClaimReport {
+    why_check(
+        "log_oldest_record_days",
+        ControlValue::Integer(12),
+        vec![open_pact_client::Cause::LogDays {
+            security: 31,
+            system: 12,
+        }],
     )
 }
 

@@ -4,7 +4,7 @@ use std::sync::OnceLock;
 #[cfg(test)]
 use super::buckets;
 use super::buckets::Lock;
-use super::{Cause, Reading};
+use super::{Cause, Reading, cause};
 use open_pact_core::ControlValue;
 use time::Date;
 #[cfg(any(windows, test))]
@@ -22,17 +22,99 @@ struct Batch {
 
 static VALUES: OnceLock<Batch> = OnceLock::new();
 
-pub fn os_auto_updates() -> ControlValue {
-    metric("os_auto_updates", &["on", "off"])
+/// The text of a value, and nothing for a number or null.
+fn text(value: &ControlValue) -> &str {
+    match value {
+        ControlValue::Text(text) => text,
+        _ => "",
+    }
 }
-pub fn antimalware_realtime() -> ControlValue {
-    metric("antimalware_realtime", &["on", "off"])
+
+/// The day today, which the causes that name a day of the past count back from.
+fn today() -> Date {
+    time::OffsetDateTime::now_utc().date()
 }
-pub fn work_account() -> ControlValue {
-    metric("work_account", &["admin", "standard"])
+
+/// `value` with the `causes` that the read behind it gives.
+fn with(value: impl Into<ControlValue>, causes: Vec<Cause>) -> Reading {
+    Reading {
+        value: value.into(),
+        causes,
+    }
 }
-pub fn uptime_days() -> ControlValue {
-    number("uptime_days", i32::MAX, false)
+
+pub fn os_auto_updates() -> Reading {
+    let result = metric("os_auto_updates", &["on", "off"]);
+    let causes = if result == "off" {
+        auto_updates_causes(value("os_auto_updates_why").unwrap_or_default())
+    } else {
+        Vec::new()
+    };
+    with(result, causes)
+}
+
+/// The cause of an `off` value, from `os_auto_updates_why`: `paused`, `paused|<day>`,
+/// `policy` or `agent`.
+fn auto_updates_causes(why: &str) -> Vec<Cause> {
+    match why.split_once('|').unwrap_or((why, "")) {
+        ("paused", "") => vec![Cause::UpdatesPaused { until: None }],
+        ("paused", until) => vec![Cause::UpdatesPaused {
+            until: Some(until.to_owned()),
+        }],
+        ("policy", _) => vec![Cause::UpdatesOffByPolicy],
+        ("agent", _) => vec![Cause::UpdateAgentOff],
+        _ => Vec::new(),
+    }
+}
+
+/// Microsoft Defender is not the main antivirus: its mode, from `defender_state`.
+fn defender_cause() -> Option<Cause> {
+    value("defender_state")
+        .and_then(|state| state.strip_prefix("mode:"))
+        .filter(|mode| !mode.is_empty())
+        .map(|mode| Cause::DefenderNotPrimary {
+            mode: mode.to_owned(),
+        })
+}
+
+pub fn antimalware_realtime() -> Reading {
+    let result = metric("antimalware_realtime", &["on", "off"]);
+    let causes = match text(&result) {
+        "off" => vec![Cause::RealtimeOff],
+        "unknown" => defender_cause().into_iter().collect(),
+        _ => Vec::new(),
+    };
+    with(result, causes)
+}
+pub fn work_account() -> Reading {
+    let result = metric("work_account", &["admin", "standard"]);
+    let causes = if result == "admin" {
+        vec![Cause::AdminAccount]
+    } else {
+        Vec::new()
+    };
+    with(result, causes)
+}
+pub fn uptime_days() -> Reading {
+    let result = number("uptime_days", i32::MAX, false);
+    let causes = booted_at(&result, today());
+    with(result, causes)
+}
+/// The day of the last start, from the days since it.
+fn booted_at(days: &ControlValue, today: Date) -> Vec<Cause> {
+    days_ago(days, today)
+        .map(|date| Cause::BootedAt { date })
+        .into_iter()
+        .collect()
+}
+/// The day that is `days` before `today`, as a cause writes it.
+fn days_ago(days: &ControlValue, today: Date) -> Option<String> {
+    let ControlValue::Integer(days) = days else {
+        return None;
+    };
+    today
+        .checked_sub(time::Duration::days(i64::from(*days)))
+        .map(cause::iso_date)
 }
 pub fn password_min_length() -> ControlValue {
     parse_min_length(value("password_min_length").unwrap_or_default())
@@ -43,8 +125,16 @@ fn parse_min_length(text: &str) -> ControlValue {
         other => other,
     }
 }
-pub fn antimalware_active_threats() -> ControlValue {
-    number("antimalware_active_threats", i32::MAX, false)
+pub fn antimalware_active_threats() -> Reading {
+    let result = number("antimalware_active_threats", i32::MAX, false);
+    let causes = match &result {
+        ControlValue::Integer(count) if *count > 0 => vec![Cause::ActiveThreats {
+            count: count.unsigned_abs(),
+        }],
+        other if *other == "unknown" => defender_cause().into_iter().collect(),
+        _ => Vec::new(),
+    };
+    with(result, causes)
 }
 fn metric(key: &str, allowed: &[&str]) -> ControlValue {
     parse_metric(value(key).unwrap_or_default(), allowed)
@@ -117,11 +207,48 @@ pub fn disk_encryption() -> Reading {
     let bitlocker = value("bitlocker");
     let value: ControlValue = bitlocker.map_or("unknown", parse_bitlocker).into();
     // A standard-user token reads 0 for every state, so a 0 without the right is no answer.
-    needs_admin(value, bitlocker == Some("0"))
+    let reading = needs_admin(value, bitlocker == Some("0"));
+    if reading.causes.is_empty() {
+        with(
+            reading.value,
+            bitlocker_causes(bitlocker.unwrap_or_default()),
+        )
+    } else {
+        reading
+    }
 }
 
-pub fn firewall() -> ControlValue {
-    value("firewall").map_or("unknown", parse_firewall).into()
+/// What the Shell code of the system drive says about a drive that is not fully encrypted.
+fn bitlocker_causes(code: &str) -> Vec<Cause> {
+    match code.trim() {
+        "2" | "7" => vec![Cause::BitLockerOff],
+        // Encrypted, with the protectors off: the key is stored in the clear.
+        "5" | "8" => vec![Cause::BitLockerSuspended],
+        "3" => vec![Cause::BitLockerConverting { encrypting: true }],
+        "4" => vec![Cause::BitLockerConverting { encrypting: false }],
+        _ => Vec::new(),
+    }
+}
+
+pub fn firewall() -> Reading {
+    let raw = value("firewall").unwrap_or_default();
+    with(parse_firewall(raw), firewall_causes(raw))
+}
+
+/// The networks whose firewall is off: Domain, Private and Public, in the order of the read.
+fn firewall_causes(raw: &str) -> Vec<Cause> {
+    if parse_firewall(raw) != "off" {
+        return Vec::new();
+    }
+    raw.split_whitespace()
+        .zip([
+            Cause::FirewallDomainOff,
+            Cause::FirewallPrivateOff,
+            Cause::FirewallPublicOff,
+        ])
+        .filter(|(state, _)| *state == "False")
+        .map(|(_, cause)| cause)
+        .collect()
 }
 
 /// A lock timeout set by policy wins over the user's secure screen saver.
@@ -180,22 +307,62 @@ fn needs_admin(value: ControlValue, gated: bool) -> Reading {
     Reading { value, causes }
 }
 
-pub fn os_supported() -> ControlValue {
-    value("os")
-        .map_or("unknown", |data| {
-            parse_os_supported(data, time::OffsetDateTime::now_utc().date())
-        })
-        .into()
+pub fn os_supported() -> Reading {
+    let data = value("os").unwrap_or_default();
+    let today = today();
+    let result = parse_os_supported(data, today);
+    with(result, os_causes(data, result, today))
+}
+
+/// Why a Windows version is not supported: the release ended, or this client does not know it.
+fn os_causes(data: &str, result: &str, today: Date) -> Vec<Cause> {
+    let fields: Vec<_> = data.split('|').collect();
+    let [build, version, edition, _] = fields.as_slice() else {
+        return Vec::new();
+    };
+    match (result, os_row(data)) {
+        ("no", Some(end)) if end < today => vec![Cause::ReleaseEnded {
+            version: (*version).to_owned(),
+            edition: (*edition).to_owned(),
+            ended: cause::iso_date(end),
+        }],
+        ("unknown", None) if build.parse::<u32>().is_ok() => vec![Cause::ReleaseNotListed {
+            version: if version.is_empty() {
+                "unknown".to_owned()
+            } else {
+                (*version).to_owned()
+            },
+            build: (*build).to_owned(),
+            edition: (*edition).to_owned(),
+        }],
+        _ => Vec::new(),
+    }
 }
 
 pub fn os_patch_age_days() -> Reading {
-    needs_admin(
-        parse_patch_age(
-            value("patch_date").unwrap_or_default(),
-            time::OffsetDateTime::now_utc().date(),
-        ),
-        true,
-    )
+    let result = parse_patch_age(value("patch_date").unwrap_or_default(), today());
+    let reading = needs_admin(result, true);
+    if !reading.causes.is_empty() {
+        return reading;
+    }
+    let raw = value("patch_date").unwrap_or_default();
+    let installed = parse_last_update(raw).map_or_else(|| raw.trim().to_owned(), cause::iso_date);
+    let causes = match &reading.value {
+        ControlValue::Integer(_) => {
+            let build = value("os")
+                .and_then(|data| data.split('|').next())
+                .unwrap_or_default();
+            vec![Cause::CumulativeUpdate {
+                build: build.to_owned(),
+                installed,
+            }]
+        }
+        other if *other == "unknown" && installed.is_empty() && value("admin") == Some("1") => {
+            vec![Cause::NoCumulativeUpdate]
+        }
+        _ => Vec::new(),
+    };
+    with(reading.value, causes)
 }
 
 fn parse_patch_age(text: &str, today: Date) -> ControlValue {
@@ -218,8 +385,8 @@ pub(super) fn contract_patch_age(
     buckets::elapsed_age_days(last, now, 3650)
 }
 
-pub fn auto_login() -> ControlValue {
-    value("autologin")
+pub fn auto_login() -> Reading {
+    let result: ControlValue = value("autologin")
         .map_or("unknown", |value| {
             if value == "!" {
                 "unknown"
@@ -227,11 +394,17 @@ pub fn auto_login() -> ControlValue {
                 parse_auto_login(value)
             }
         })
-        .into()
+        .into();
+    let causes = if result == "on" {
+        vec![Cause::AutoAdminLogon]
+    } else {
+        Vec::new()
+    };
+    with(result, causes)
 }
 
-pub fn secure_boot() -> ControlValue {
-    value("secure_boot")
+pub fn secure_boot() -> Reading {
+    let result: ControlValue = value("secure_boot")
         .filter(|v| *v != "!")
         .and_then(parse_dword)
         .map_or("unknown", |v| match v {
@@ -239,78 +412,215 @@ pub fn secure_boot() -> ControlValue {
             1 => "on",
             _ => "unknown",
         })
-        .into()
+        .into();
+    let causes = match (text(&result), value("secure_boot")) {
+        ("off", _) => vec![Cause::SecureBootOff],
+        // A computer in legacy BIOS mode has no Secure Boot state key.
+        ("unknown", Some("!")) => vec![Cause::LegacyBoot],
+        _ => Vec::new(),
+    };
+    with(result, causes)
 }
 
-pub fn antimalware_active() -> ControlValue {
-    value("antimalware")
-        .map_or("unknown", parse_antimalware)
-        .into()
+pub fn antimalware_active() -> Reading {
+    let raw = value("antimalware");
+    let result = raw.map_or("unknown", parse_antimalware);
+    let causes = if result == "no" {
+        let count = raw.unwrap_or_default().split_whitespace().count();
+        vec![Cause::AntivirusOff {
+            count: u32::try_from(count).unwrap_or(u32::MAX),
+        }]
+    } else {
+        Vec::new()
+    };
+    with(result, causes)
 }
 
-pub fn web_protection() -> ControlValue {
-    super::browsers::windows(
+pub fn web_protection() -> Reading {
+    let (screen, browsers) = (
         value("smartscreen").unwrap_or_default(),
         value("browsers").unwrap_or_default(),
+    );
+    with(
+        super::browsers::windows(screen, browsers),
+        super::browsers::windows_causes(screen, browsers),
     )
-    .into()
 }
 
 pub fn preboot_auth() -> Reading {
-    needs_admin(
-        parse_preboot(value("preboot").unwrap_or_default()).into(),
-        true,
-    )
+    let raw = value("preboot").unwrap_or_default();
+    let result = parse_preboot(raw);
+    let reading = needs_admin(result.into(), true);
+    if !reading.causes.is_empty() {
+        return reading;
+    }
+    let causes = match result {
+        "none" => vec![Cause::BitLockerOff],
+        "hardware_only" => {
+            // A PIN protector (type 4 or 6) beside the one that holds the TPM alone.
+            let has_pin = raw
+                .split_once('|')
+                .is_some_and(|(_, types)| types.split(',').any(|t| matches!(t, "4" | "6")));
+            vec![Cause::TpmOnlyProtector { has_pin }]
+        }
+        _ => Vec::new(),
+    };
+    with(result, causes)
 }
 
-pub fn antimalware_signature_age_days() -> ControlValue {
-    number("signature_days", 3650, false)
+pub fn antimalware_signature_age_days() -> Reading {
+    let result = number("signature_days", 3650, false);
+    let causes = match &result {
+        ControlValue::Integer(_) => days_ago(&result, today())
+            .map(|date| Cause::SignaturesFrom { date })
+            .into_iter()
+            .collect(),
+        other if *other == "unknown" => defender_cause().into_iter().collect(),
+        _ => Vec::new(),
+    };
+    with(result, causes)
 }
 
-pub fn antimalware_full_scan_age_days() -> ControlValue {
-    number("full_scan_days", 3650, false)
+pub fn antimalware_full_scan_age_days() -> Reading {
+    let result = number("full_scan_days", 3650, false);
+    let causes = match &result {
+        ControlValue::Integer(_) => days_ago(&result, today())
+            .map(|date| Cause::FullScanAt { date })
+            .into_iter()
+            .collect(),
+        // A primary Defender with no age has no finished full scan on record.
+        other if *other == "unknown" => defender_cause().map_or_else(
+            || {
+                (value("defender_state") == Some("primary"))
+                    .then_some(Cause::NoFullScan)
+                    .into_iter()
+                    .collect()
+            },
+            |cause| vec![cause],
+        ),
+        _ => Vec::new(),
+    };
+    with(result, causes)
 }
 
 pub fn log_oldest_record_days() -> Reading {
-    needs_admin(
-        parse_retention(value("log_retention").unwrap_or_default()),
-        true,
-    )
+    let result = parse_retention(value("log_retention").unwrap_or_default());
+    let reading = needs_admin(result, true);
+    if reading.causes.is_empty() {
+        let causes = log_days_cause(value("log_retention").unwrap_or_default());
+        with(reading.value, causes)
+    } else {
+        reading
+    }
+}
+
+/// The days that each log keeps, from `log_retention`: `<Security>|<System>`.
+fn log_days_cause(retention: &str) -> Vec<Cause> {
+    let Some((security, system)) = retention.split_once('|') else {
+        return Vec::new();
+    };
+    match (security.parse::<u32>(), system.parse::<u32>()) {
+        (Ok(security), Ok(system)) => vec![Cause::LogDays { security, system }],
+        _ => Vec::new(),
+    }
 }
 
 /// `log_oldest_record_days@3`: the age of the oldest record, or `since_install` when the logs
 /// reach back to the Windows install and were never cleared. `declared` tells whether the output
 /// of the rule lists `since_install`. The decision uses nothing else from the manifest.
 pub fn log_oldest_record_days_v3(declared: bool) -> Reading {
-    needs_admin(
+    let events = value("log_clear_events").unwrap_or_default();
+    let reading = needs_admin(
         parse_retention_v3(
             value("log_retention").unwrap_or_default(),
             value("log_oldest_epochs").unwrap_or_default(),
             value("os_install_epoch").unwrap_or_default(),
-            value("log_clear_events").unwrap_or_default(),
+            events,
             time::OffsetDateTime::now_utc(),
             declared,
         ),
         true,
-    )
+    );
+    if !reading.causes.is_empty() {
+        return reading;
+    }
+    let mut causes = match reading.value {
+        ControlValue::Integer(_) => log_days_cause(value("log_retention").unwrap_or_default()),
+        _ => Vec::new(),
+    };
+    // A cleared log keeps the number even when the logs reach back to the install.
+    if declared
+        && !causes.is_empty()
+        && let ControlValue::Text(at) = parse_clear_events(events)
+        && at != "unknown"
+    {
+        causes.push(Cause::LogCleared {
+            at: at.chars().take(10).collect(),
+        });
+    }
+    with(reading.value, causes)
 }
 
 pub fn process_audit() -> Reading {
-    needs_admin(
-        parse_process_audit(value("process_audit").unwrap_or_default()).into(),
-        true,
-    )
+    let raw = value("process_audit").unwrap_or_default();
+    let reading = needs_admin(parse_process_audit(raw).into(), true);
+    if reading.causes.is_empty() {
+        with(reading.value, process_audit_causes(raw))
+    } else {
+        reading
+    }
 }
 
-pub fn powershell_logging() -> ControlValue {
-    parse_logging(value("powershell_logging").unwrap_or_default()).into()
+/// The settings that are off, from `<flags>|<command line>`: bit 1 of the flags is the success
+/// audit, and the command line is on when the value is 1.
+fn process_audit_causes(raw: &str) -> Vec<Cause> {
+    if parse_process_audit(raw) != "off" {
+        return Vec::new();
+    }
+    let Some((flags, command_line)) = raw.split_once('|') else {
+        return Vec::new();
+    };
+    let mut causes = Vec::new();
+    if parse_dword(flags).is_some_and(|flags| flags & 1 == 0) {
+        causes.push(Cause::AuditProcessCreationOff);
+    }
+    if command_line != "1" {
+        causes.push(Cause::AuditCommandLineOff);
+    }
+    causes
+}
+
+pub fn powershell_logging() -> Reading {
+    let raw = value("powershell_logging").unwrap_or_default();
+    let result = parse_logging(raw);
+    let causes = if result == "off" {
+        // The machine value decides when it is set. Else a user with no value has none set at all.
+        match raw.split_once('|') {
+            Some(("0", _)) => vec![Cause::ScriptBlockLoggingOff { machine: true }],
+            Some(("", users)) if users.split(';').any(str::is_empty) => {
+                vec![Cause::ScriptBlockLoggingNotSet]
+            }
+            _ => vec![Cause::ScriptBlockLoggingOff { machine: false }],
+        }
+    } else {
+        Vec::new()
+    };
+    with(result, causes)
 }
 
 pub fn log_cleared() -> Reading {
-    needs_admin(
-        parse_log_cleared(value("log_cleared").unwrap_or_default()),
-        true,
-    )
+    let raw = value("log_cleared").unwrap_or_default();
+    let reading = needs_admin(parse_log_cleared(raw), true);
+    if !reading.causes.is_empty() {
+        return reading;
+    }
+    let causes = match &reading.value {
+        ControlValue::Text(at) if at != "unknown" => vec![Cause::LogCleared {
+            at: at.chars().take(10).collect(),
+        }],
+        _ => Vec::new(),
+    };
+    with(reading.value, causes)
 }
 
 #[cfg(target_os = "windows")]
@@ -904,18 +1214,20 @@ const LIFECYCLES: &[Lifecycle] = &[
     },
 ];
 
-pub fn parse_os_supported(data: &str, today: Date) -> &'static str {
+/// The day that the support of this Windows version ends, from the `os` read. `None` when the read is
+/// no record or the table has no row for the version.
+fn os_row(data: &str) -> Option<Date> {
     let fields: Vec<_> = data.split('|').collect();
     let [build, version, edition, install_type] = fields.as_slice() else {
-        return "unknown";
+        return None;
     };
     let Ok(build) = build.parse::<u32>() else {
-        return "unknown";
+        return None;
     };
     let server = match *install_type {
         "Client" => false,
         "Server" | "Server Core" => true,
-        _ => return "unknown",
+        _ => return None,
     };
     LIFECYCLES
         .iter()
@@ -926,7 +1238,10 @@ pub fn parse_os_supported(data: &str, today: Date) -> &'static str {
                 && (server || version.is_empty() || row.version == *version)
         })
         .and_then(|row| open_pact_core::timestamp::ymd(row.end.0, row.end.1, row.end.2))
-        .map_or("unknown", |end| if today <= end { "yes" } else { "no" })
+}
+
+pub fn parse_os_supported(data: &str, today: Date) -> &'static str {
+    os_row(data).map_or("unknown", |end| if today <= end { "yes" } else { "no" })
 }
 
 pub fn parse_auto_login(value: &str) -> &'static str {
@@ -982,6 +1297,8 @@ mod tests {
             "os_auto_updates",
             "antimalware_realtime",
             "antimalware_active_threats",
+            "defender_state",
+            "os_auto_updates_why",
             "work_account",
             "uptime_days",
             "password_min_length",
@@ -1983,7 +2300,13 @@ mod cause_tests {
         for (key, check, nothing) in gated() {
             let reading = with_values(&format!("admin\t1\n{key}\t{nothing}\n"), check);
             assert_eq!(reading.value, "unknown", "{key}");
-            assert!(reading.causes.is_empty(), "{key}");
+            // The right is not to blame. An update read with the right that finds no update says so.
+            let expected = if key == "patch_date" {
+                vec![Cause::NoCumulativeUpdate]
+            } else {
+                Vec::new()
+            };
+            assert_eq!(reading.causes, expected, "{key}");
         }
     }
 
@@ -2065,5 +2388,342 @@ mod timestamp_pins {
             Some("2026-10-01".into())
         );
         assert_eq!(parse_last_update("2026-010-13"), None);
+    }
+}
+
+#[cfg(test)]
+mod why_tests {
+    use super::*;
+    use contract_adapter::with_values;
+
+    fn read(check: fn() -> Reading, batch: &str) -> Reading {
+        with_values(batch, check)
+    }
+
+    fn causes(check: fn() -> Reading, batch: &str) -> Vec<Cause> {
+        read(check, batch).causes
+    }
+
+    #[test]
+    fn automatic_updates_that_are_off_say_which_setting_turned_them_off() {
+        let off = |why: &str| {
+            causes(
+                os_auto_updates,
+                &format!("os_auto_updates\toff\nos_auto_updates_why\t{why}\n"),
+            )
+        };
+        assert_eq!(off("paused"), vec![Cause::UpdatesPaused { until: None }]);
+        assert_eq!(
+            off("paused|2027-01-03"),
+            vec![Cause::UpdatesPaused {
+                until: Some("2027-01-03".into())
+            }]
+        );
+        assert_eq!(off("policy"), vec![Cause::UpdatesOffByPolicy]);
+        assert_eq!(off("agent"), vec![Cause::UpdateAgentOff]);
+        // An older machine client writes no reason, and an \`on\` value has nothing to explain.
+        assert!(off("").is_empty());
+        assert!(
+            causes(
+                os_auto_updates,
+                "os_auto_updates\ton\nos_auto_updates_why\tpaused\n"
+            )
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_release_that_ended_names_its_end_and_an_unlisted_one_says_so() {
+        let os = |data: &str| read(os_supported, &format!("os\t{data}\n"));
+        let ended = os("26100|24H2|Professional|Client");
+        assert_eq!(ended.value, "no");
+        assert_eq!(
+            ended.causes,
+            vec![Cause::ReleaseEnded {
+                version: "24H2".into(),
+                edition: "Professional".into(),
+                ended: "2026-10-13".into(),
+            }]
+        );
+        let unlisted = os("19045|22H2|Professional|Client");
+        assert_eq!(unlisted.value, "unknown");
+        assert_eq!(
+            unlisted.causes,
+            vec![Cause::ReleaseNotListed {
+                version: "22H2".into(),
+                build: "19045".into(),
+                edition: "Professional".into(),
+            }]
+        );
+        // A supported release, and a read that is no record, have nothing to explain.
+        assert!(os("26200|25H2|Professional|Client").causes.is_empty());
+        assert!(os("nonsense").causes.is_empty());
+    }
+
+    #[test]
+    fn a_cumulative_update_names_its_build_and_day_and_a_missing_one_says_so() {
+        let patch = |batch: &str| read(os_patch_age_days, batch);
+        let found = patch("os\t26100|24H2|Professional|Client\npatch_date\t2026-11-20\n");
+        assert!(matches!(found.value, ControlValue::Integer(_)));
+        assert_eq!(
+            found.causes,
+            vec![Cause::CumulativeUpdate {
+                build: "26100".into(),
+                installed: "2026-11-20".into(),
+            }]
+        );
+        // An administrator run that found no update says so. A run with no right says that instead.
+        assert_eq!(
+            causes(os_patch_age_days, "admin\t1\npatch_date\t\n"),
+            vec![Cause::NoCumulativeUpdate]
+        );
+        assert_eq!(
+            causes(os_patch_age_days, "admin\t0\npatch_date\t\n"),
+            vec![Cause::NeedsAdmin]
+        );
+    }
+
+    #[test]
+    fn bitlocker_says_whether_it_is_off_suspended_or_working() {
+        let code = |code: &str| causes(disk_encryption, &format!("bitlocker\t{code}\n"));
+        assert_eq!(code("2"), vec![Cause::BitLockerOff]);
+        assert_eq!(code("5"), vec![Cause::BitLockerSuspended]);
+        assert_eq!(code("8"), vec![Cause::BitLockerSuspended]);
+        assert_eq!(
+            code("3"),
+            vec![Cause::BitLockerConverting { encrypting: true }]
+        );
+        assert_eq!(
+            code("4"),
+            vec![Cause::BitLockerConverting { encrypting: false }]
+        );
+        assert!(code("1").is_empty());
+        // A standard user reads 0 for every state: that is no answer, and the cause is the right.
+        assert_eq!(
+            causes(disk_encryption, "admin\t0\nbitlocker\t0\n"),
+            vec![Cause::NeedsAdmin]
+        );
+    }
+
+    #[test]
+    fn a_startup_pin_that_fails_says_whether_a_pin_exists_beside_the_tpm_protector() {
+        let preboot = |raw: &str| causes(preboot_auth, &format!("admin\t1\npreboot\t{raw}\n"));
+        assert_eq!(preboot("0|"), vec![Cause::BitLockerOff]);
+        assert_eq!(
+            preboot("1|1,3"),
+            vec![Cause::TpmOnlyProtector { has_pin: false }]
+        );
+        assert_eq!(
+            preboot("1|1,4,3"),
+            vec![Cause::TpmOnlyProtector { has_pin: true }]
+        );
+        assert!(preboot("1|4,3").is_empty());
+        assert_eq!(
+            causes(preboot_auth, "admin\t0\npreboot\tunknown\n"),
+            vec![Cause::NeedsAdmin]
+        );
+    }
+
+    #[test]
+    fn the_firewall_names_each_network_that_is_off() {
+        let firewall = |raw: &str| causes(firewall, &format!("firewall\t{raw}\n"));
+        assert_eq!(firewall("True True False"), vec![Cause::FirewallPublicOff]);
+        assert_eq!(
+            firewall("False False True"),
+            vec![Cause::FirewallDomainOff, Cause::FirewallPrivateOff]
+        );
+        assert!(firewall("True True True").is_empty());
+        assert!(firewall("garbage").is_empty());
+    }
+
+    #[test]
+    fn defender_says_why_a_value_fails_or_is_unknown() {
+        let realtime = |value: &str, state: &str| {
+            causes(
+                antimalware_realtime,
+                &format!("antimalware_realtime\t{value}\ndefender_state\t{state}\n"),
+            )
+        };
+        assert_eq!(realtime("off", "primary"), vec![Cause::RealtimeOff]);
+        let passive = Cause::DefenderNotPrimary {
+            mode: "Passive".into(),
+        };
+        assert_eq!(realtime("unknown", "mode:Passive"), vec![passive.clone()]);
+        assert!(realtime("unknown", "unknown").is_empty());
+        let threats = |value: &str, state: &str| {
+            causes(
+                antimalware_active_threats,
+                &format!("antimalware_active_threats\t{value}\ndefender_state\t{state}\n"),
+            )
+        };
+        assert_eq!(
+            threats("2", "primary"),
+            vec![Cause::ActiveThreats { count: 2 }]
+        );
+        assert!(threats("0", "primary").is_empty());
+        assert_eq!(threats("unknown", "mode:Passive"), vec![passive.clone()]);
+        let signature = |value: &str, state: &str| {
+            causes(
+                antimalware_signature_age_days,
+                &format!("signature_days\t{value}\ndefender_state\t{state}\n"),
+            )
+        };
+        assert_eq!(
+            signature("3", "primary"),
+            vec![Cause::SignaturesFrom {
+                date: days_ago(&ControlValue::Integer(3), today()).unwrap()
+            }]
+        );
+        assert_eq!(signature("unknown", "mode:Passive"), vec![passive.clone()]);
+        let scan = |value: &str, state: &str| {
+            causes(
+                antimalware_full_scan_age_days,
+                &format!("full_scan_days\t{value}\ndefender_state\t{state}\n"),
+            )
+        };
+        assert_eq!(
+            scan("9", "primary"),
+            vec![Cause::FullScanAt {
+                date: days_ago(&ControlValue::Integer(9), today()).unwrap()
+            }]
+        );
+        // A primary Defender with no age never finished a full scan. Another one says that.
+        assert_eq!(scan("unknown", "primary"), vec![Cause::NoFullScan]);
+        assert_eq!(scan("unknown", "mode:Passive"), vec![passive]);
+        assert!(scan("unknown", "off").is_empty());
+    }
+
+    #[test]
+    fn an_antivirus_that_is_off_counts_the_products_that_the_security_center_lists() {
+        assert_eq!(
+            causes(antimalware_active, "antimalware\t393472 262144\n"),
+            vec![Cause::AntivirusOff { count: 2 }]
+        );
+        assert!(causes(antimalware_active, "antimalware\tdefender=yes\n").is_empty());
+    }
+
+    #[test]
+    fn automatic_sign_in_and_secure_boot_and_the_account_type_name_their_setting() {
+        assert_eq!(
+            causes(auto_login, "autologin\t1\n"),
+            vec![Cause::AutoAdminLogon]
+        );
+        assert!(causes(auto_login, "autologin\t0\n").is_empty());
+        assert_eq!(
+            causes(secure_boot, "secure_boot\t0\n"),
+            vec![Cause::SecureBootOff]
+        );
+        // The state key does not exist on a computer in legacy BIOS mode.
+        assert_eq!(
+            causes(secure_boot, "secure_boot\t!\n"),
+            vec![Cause::LegacyBoot]
+        );
+        assert!(causes(secure_boot, "secure_boot\t1\n").is_empty());
+        assert_eq!(
+            causes(work_account, "work_account\tadmin\n"),
+            vec![Cause::AdminAccount]
+        );
+        assert!(causes(work_account, "work_account\tstandard\n").is_empty());
+    }
+
+    #[test]
+    fn the_uptime_names_the_day_of_the_last_start() {
+        assert_eq!(
+            causes(uptime_days, "uptime_days\t12\n"),
+            vec![Cause::BootedAt {
+                date: days_ago(&ControlValue::Integer(12), today()).unwrap()
+            }]
+        );
+        assert!(causes(uptime_days, "uptime_days\tunknown\n").is_empty());
+        let day = Date::from_calendar_date(2026, time::Month::December, 15).unwrap();
+        assert_eq!(
+            booted_at(&ControlValue::Integer(15), day),
+            vec![Cause::BootedAt {
+                date: "2026-11-30".into()
+            }]
+        );
+    }
+
+    #[test]
+    fn the_event_logs_name_the_days_that_each_keeps_and_a_clear() {
+        let batch = "admin\t1\nlog_retention\t31|12\nlog_oldest_epochs\t1000|1000\nos_install_epoch\t1000\nlog_clear_events\t1102:1792500000\n";
+        assert_eq!(
+            causes(log_oldest_record_days, batch),
+            vec![Cause::LogDays {
+                security: 31,
+                system: 12
+            }]
+        );
+        // The rule that counts the clear names it too.
+        let v3 = with_values(batch, || log_oldest_record_days_v3(true));
+        assert_eq!(
+            v3.causes,
+            vec![
+                Cause::LogDays {
+                    security: 31,
+                    system: 12
+                },
+                Cause::LogCleared {
+                    at: "2026-10-20".into()
+                }
+            ]
+        );
+        assert_eq!(
+            causes(log_oldest_record_days, "admin\t0\nlog_retention\tunknown\n"),
+            vec![Cause::NeedsAdmin]
+        );
+        assert_eq!(
+            causes(log_cleared, "admin\t1\nlog_cleared\t2026-10-14T08:00:00Z\n"),
+            vec![Cause::LogCleared {
+                at: "2026-10-14".into()
+            }]
+        );
+        assert!(causes(log_cleared, "admin\t1\nlog_cleared\tnull\n").is_empty());
+    }
+
+    #[test]
+    fn process_auditing_names_each_setting_that_is_off() {
+        let audit = |raw: &str| causes(process_audit, &format!("admin\t1\nprocess_audit\t{raw}\n"));
+        assert_eq!(
+            audit("0|"),
+            vec![Cause::AuditProcessCreationOff, Cause::AuditCommandLineOff]
+        );
+        assert_eq!(audit("1|"), vec![Cause::AuditCommandLineOff]);
+        assert_eq!(audit("0|1"), vec![Cause::AuditProcessCreationOff]);
+        assert!(audit("1|1").is_empty());
+        assert_eq!(
+            causes(process_audit, "admin\t0\nprocess_audit\tunknown\n"),
+            vec![Cause::NeedsAdmin]
+        );
+    }
+
+    #[test]
+    fn script_block_logging_says_whether_it_is_unset_or_turned_off() {
+        let logging =
+            |raw: &str| causes(powershell_logging, &format!("powershell_logging\t{raw}\n"));
+        // The default of a computer that nobody set: nothing at all.
+        assert_eq!(logging("|"), vec![Cause::ScriptBlockLoggingNotSet]);
+        assert_eq!(logging("|;"), vec![Cause::ScriptBlockLoggingNotSet]);
+        assert_eq!(
+            logging("0|"),
+            vec![Cause::ScriptBlockLoggingOff { machine: true }]
+        );
+        assert_eq!(
+            logging("|0"),
+            vec![Cause::ScriptBlockLoggingOff { machine: false }]
+        );
+        assert!(logging("1|").is_empty());
+    }
+
+    #[test]
+    fn the_new_reads_change_no_value() {
+        // The causes come from the raw reads of the batch. The values stay the ones of the parsers.
+        assert_eq!(read(firewall, "firewall\tTrue False True\n").value, "off");
+        assert_eq!(read(disk_encryption, "bitlocker\t5\n").value, "none");
+        assert_eq!(read(secure_boot, "secure_boot\t!\n").value, "unknown");
+        assert_eq!(
+            read(uptime_days, "uptime_days\t7\n").value,
+            ControlValue::Integer(7)
+        );
     }
 }

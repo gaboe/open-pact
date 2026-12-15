@@ -1025,6 +1025,17 @@ pub const WORDS: Words = Words {
             ("Active threats", "Aktivní hrozby"),
             ("Pre-boot login", "Heslo při spuštění"),
             ("BitLocker startup PIN", "PIN BitLockeru při spuštění"),
+            ("Cumulative update age", "Stáří kumulativní aktualizace"),
+            ("System update age", "Stáří aktualizace systému"),
+            (
+                "Event log history (Security and System)",
+                "Historie protokolů Security a System",
+            ),
+            (
+                "PowerShell script block logging",
+                "Protokolování bloků skriptů PowerShellu",
+            ),
+            ("Process creation auditing", "Audit vytváření procesů"),
             ("Password policy", "Minimální délka hesla"),
             ("Password set", "Heslo"),
             ("Automatic login", "Automatické přihlášení"),
@@ -2031,6 +2042,343 @@ const LIBRARY: &[(&str, &str)] = &[
         "Počítač zamyká zásada, takže spořič obrazovky se nepočítá. Požádejte IT, aby zkrátilo dobu, kterou zásada povoluje.",
     ),
     (
+        "Use a standard account for daily work. Ask IT before you change the type of an account.",
+        "Pro každodenní práci používejte standardní účet. Než změníte typ účtu, zeptejte se IT.",
+    ),
+    ("Restart the computer.", "Restartujte počítač."),
+    (
+        "The Security log keeps {} d of history and the System log {} d. The shorter one counts.",
+        "Protokol Security uchovává historii {} d a protokol System {} d. Počítá se kratší.",
+    ),
+    (
+        "A log was cleared on {}.",
+        "Protokol událostí byl vymazán {}.",
+    ),
+    (
+        "Auditing of successful process creation is off.",
+        "Audit úspěšného vytvoření procesu je vypnutý.",
+    ),
+    (
+        "Process creation events do not include the command line.",
+        "Události o vytvoření procesu neobsahují příkazový řádek.",
+    ),
+    (
+        "Script block logging is not set. The PowerShell command history (PSReadLine) is a different setting and does not count.",
+        "Protokolování bloků skriptů není nastavené. Historie příkazů PowerShellu (PSReadLine) je jiné nastavení a nepočítá se.",
+    ),
+    (
+        "Script block logging is turned off for this computer.",
+        "Protokolování bloků skriptů je pro tento počítač vypnuté.",
+    ),
+    (
+        "Script block logging is turned off for a user of this computer.",
+        "Protokolování bloků skriptů je vypnuté pro uživatele tohoto počítače.",
+    ),
+    (
+        "The last cumulative update (build {}) was installed on {}.",
+        "Poslední kumulativní aktualizace (sestavení {}) byla nainstalována {}.",
+    ),
+    (
+        "The client found no cumulative update of this Windows build.",
+        "Klient nenašel pro toto sestavení Windows žádnou kumulativní aktualizaci.",
+    ),
+    (
+        "Windows updates are paused until {}.",
+        "Aktualizace Windows jsou pozastavené do {}.",
+    ),
+    (
+        "Windows updates are paused.",
+        "Aktualizace Windows jsou pozastavené.",
+    ),
+    (
+        "A policy turns off automatic updates.",
+        "Automatické aktualizace vypíná zásada.",
+    ),
+    (
+        "The Windows Update agent has automatic updates turned off.",
+        "Služba Windows Update má automatické aktualizace vypnuté.",
+    ),
+    (
+        "Windows version {} ({}) was supported until {}.",
+        "Verze Windows {} (edice {}) byla podporována do {}.",
+    ),
+    (
+        "Windows version {} (build {}, edition {}) is not in the table of this client.",
+        "Verze Windows {} (sestavení {}, edice {}) není v tabulce tohoto klienta.",
+    ),
+    (
+        "BitLocker is not turned on for the system drive.",
+        "BitLocker není pro systémový disk zapnutý.",
+    ),
+    (
+        "BitLocker protection is suspended: the system drive is encrypted, but its key is stored in the clear.",
+        "Ochrana BitLockerem je pozastavená: systémový disk je zašifrovaný, ale jeho klíč je uložený nezašifrovaně.",
+    ),
+    (
+        "BitLocker is still encrypting the system drive.",
+        "BitLocker systémový disk ještě šifruje.",
+    ),
+    (
+        "BitLocker is decrypting the system drive.",
+        "BitLocker systémový disk dešifruje.",
+    ),
+    (
+        "The system drive unlocks with the TPM chip alone, with no PIN before Windows starts.",
+        "Systémový disk se odemyká jen čipem TPM, bez PINu před spuštěním Windows.",
+    ),
+    (
+        "A startup PIN is set, but a protector with the TPM chip alone is still there, so Windows starts without the PIN.",
+        "PIN při spuštění je nastavený, ale zůstal ochránce jen s čipem TPM, takže Windows se spustí bez PINu.",
+    ),
+    (
+        "Windows Firewall is off for the domain network.",
+        "Brána firewall je vypnutá pro doménovou síť.",
+    ),
+    (
+        "Windows Firewall is off for the private network.",
+        "Brána firewall je vypnutá pro soukromou síť.",
+    ),
+    (
+        "Windows Firewall is off for the public network.",
+        "Brána firewall je vypnutá pro veřejnou síť.",
+    ),
+    (
+        "Real-time protection of Microsoft Defender is off.",
+        "Ochrana v reálném čase v programu Microsoft Defender je vypnutá.",
+    ),
+    (
+        "Microsoft Defender is not the main antivirus. Its mode is {}.",
+        "Microsoft Defender není hlavní antivirus. Jeho režim je {}.",
+    ),
+    (
+        "Windows Security lists antivirus products: {}. None of them has protection turned on.",
+        "Zabezpečení Windows eviduje antivirové produkty: {}. Žádný z nich nemá ochranu zapnutou.",
+    ),
+    (
+        "Microsoft Defender reports active threats: {}.",
+        "Microsoft Defender hlásí aktivní hrozby: {}.",
+    ),
+    (
+        "The virus definitions of Microsoft Defender are from {}.",
+        "Virové definice programu Microsoft Defender jsou z {}.",
+    ),
+    (
+        "The last full scan of Microsoft Defender ended on {}.",
+        "Poslední úplná kontrola programu Microsoft Defender skončila {}.",
+    ),
+    (
+        "Microsoft Defender has no finished full scan on record.",
+        "Microsoft Defender nemá zaznamenanou žádnou dokončenou úplnou kontrolu.",
+    ),
+    (
+        "Check apps and files (SmartScreen) is turned off.",
+        "Kontrola aplikací a souborů (SmartScreen) je vypnutá.",
+    ),
+    (
+        "Check apps and files (SmartScreen) is turned off by a policy.",
+        "Kontrola aplikací a souborů (SmartScreen) je vypnutá zásadou.",
+    ),
+    (
+        "Protection against dangerous websites is off in {}.",
+        "Ochrana před nebezpečnými weby je vypnutá v prohlížeči {}.",
+    ),
+    (
+        "Protection against dangerous websites is turned off by a policy in {}.",
+        "Ochrana před nebezpečnými weby je v prohlížeči {} vypnutá zásadou.",
+    ),
+    (
+        "The client could not read the protection of {}.",
+        "Klient nemohl přečíst nastavení ochrany v prohlížeči {}.",
+    ),
+    (
+        "Windows signs in automatically: the setting AutoAdminLogon is on.",
+        "Windows se přihlašuje automaticky: nastavení AutoAdminLogon je zapnuté.",
+    ),
+    (
+        "Secure Boot is turned off in the firmware.",
+        "Bezpečné spouštění (Secure Boot) je ve firmwaru vypnuté.",
+    ),
+    (
+        "The client found no Secure Boot state. This computer probably starts in legacy BIOS mode.",
+        "Klient nenašel stav Secure Boot. Počítač se pravděpodobně spouští v režimu Legacy BIOS.",
+    ),
+    (
+        "This account is an administrator.",
+        "Tento účet je správce.",
+    ),
+    (
+        "The computer last started on {}.",
+        "Počítač byl naposledy spuštěn {}.",
+    ),
+    (
+        "Raise the maximum size of the Security and System event logs: run the commands below in an administrator terminal, or open Event Viewer > Windows Logs > Security (then System) > Properties > Maximum log size. History that is gone does not come back.",
+        "Zvyšte nejvyšší velikost protokolů událostí Security a System: spusťte příkazy níže v terminálu správce, nebo otevřete Prohlížeč událostí > Protokoly systému Windows > Security (potom System) > Vlastnosti > Maximální velikost protokolu. Historie, která zmizela, se nevrátí.",
+    ),
+    (
+        "Raise the maximum size of the Security and System event logs: run the commands below in an administrator terminal, or open Event Viewer > Windows Logs > Security (then System) > Properties > Maximum log size. History that is gone does not come back. With nothing overwritten, the check passes on {}.",
+        "Zvyšte nejvyšší velikost protokolů událostí Security a System: spusťte příkazy níže v terminálu správce, nebo otevřete Prohlížeč událostí > Protokoly systému Windows > Security (potom System) > Vlastnosti > Maximální velikost protokolu. Historie, která zmizela, se nevrátí. Když se už nic nepřepíše, kontrola projde {}.",
+    ),
+    (
+        "A log was cleared, and nothing on this computer resets this result. Tell IT why the log was cleared.",
+        "Protokol byl vymazán a nic v tomto počítači tento výsledek nevrátí. Řekněte IT, proč byl protokol vymazán.",
+    ),
+    (
+        "The check reads the audit policy for process creation and the registry value ProcessCreationIncludeCmdLine_Enabled. Run the command below in an administrator terminal to set what is missing. It works on Windows Home, which has no Group Policy editor. Windows Pro, Enterprise and Education can use Group Policy instead.",
+        "Kontrola čte zásadu auditu vytváření procesů a hodnotu registru ProcessCreationIncludeCmdLine_Enabled. Chybějící nastavení zapnete příkazem níže v terminálu správce. Funguje i ve Windows Home, který nemá Editor zásad skupiny. Windows Pro, Enterprise a Education mohou použít místo toho zásady skupiny.",
+    ),
+    (
+        "Run the command below in an administrator terminal. It turns on script block logging for this computer, also on Windows Home. On Windows Pro, Enterprise and Education you can use Group Policy instead: Administrative Templates > Windows Components > Windows PowerShell > Turn on PowerShell Script Block Logging.",
+        "Spusťte příkaz níže v terminálu správce. Zapne protokolování bloků skriptů pro tento počítač, i ve Windows Home. Ve Windows Pro, Enterprise a Education můžete místo toho použít zásady skupiny: Šablony pro správu > Součásti systému Windows > Windows PowerShell > Zapnout protokolování bloků skriptů PowerShellu.",
+    ),
+    (
+        "Open Windows Update, select Check for updates, install everything and restart. The check counts the days since the last cumulative update. It does not look for single KB updates.",
+        "Otevřete Windows Update, vyberte Vyhledat aktualizace, nainstalujte vše a restartujte počítač. Kontrola počítá dny od poslední kumulativní aktualizace. Jednotlivé aktualizace KB nehledá.",
+    ),
+    (
+        "Open Windows Update and select Resume updates.",
+        "Otevřete Windows Update a vyberte Obnovit aktualizace.",
+    ),
+    (
+        "A policy turns off automatic updates. Ask IT to remove it. On a computer that you manage yourself, run the command below in an administrator terminal.",
+        "Automatické aktualizace vypíná zásada. Požádejte IT, aby ji odstranilo. Na počítači, který spravujete sami, spusťte příkaz níže v terminálu správce.",
+    ),
+    (
+        "Open Windows Update, select Resume updates if it is there, and select Check for updates. If the value stays off, a setting of IT turns the updates off. Tell IT.",
+        "Otevřete Windows Update, vyberte Obnovit aktualizace, pokud je k dispozici, a Vyhledat aktualizace. Pokud hodnota zůstane vypnutá, aktualizace vypíná nastavení od IT. Řekněte to IT.",
+    ),
+    (
+        "Open Windows Update and select Resume updates if updates are paused. A policy of IT can also turn automatic updates off. Ask IT.",
+        "Otevřete Windows Update a vyberte Obnovit aktualizace, pokud jsou aktualizace pozastavené. Automatické aktualizace může vypnout i zásada od IT. Zeptejte se IT.",
+    ),
+    (
+        "This version of Windows no longer gets security updates. Open Windows Update and install the feature update (for example 25H2). If none is offered, tell IT.",
+        "Tato verze Windows už nedostává aktualizace zabezpečení. Otevřete Windows Update a nainstalujte aktualizaci funkcí (například 25H2). Pokud žádná není nabídnutá, řekněte to IT.",
+    ),
+    (
+        "This client does not know this version of Windows. Tell IT.",
+        "Tento klient tuto verzi Windows nezná. Řekněte to IT.",
+    ),
+    (
+        "Windows Home: open Settings > Privacy & security > Device encryption and turn it on. Windows Pro, Enterprise and Education: open BitLocker Drive Encryption and select Turn on BitLocker, or run the command below in an administrator terminal.",
+        "Windows Home: otevřete Nastavení > Ochrana osobních údajů a zabezpečení > Šifrování zařízení a zapněte ho. Windows Pro, Enterprise a Education: otevřete Šifrování jednotky BitLocker a vyberte Zapnout BitLocker, nebo spusťte příkaz níže v terminálu správce.",
+    ),
+    (
+        "Open BitLocker Drive Encryption and select Resume protection for the system drive, or run the command below in an administrator terminal.",
+        "Otevřete Šifrování jednotky BitLocker a u systémového disku vyberte Obnovit ochranu, nebo spusťte příkaz níže v terminálu správce.",
+    ),
+    (
+        "BitLocker is still working. Keep the computer on and on power until it ends. Check the progress with the command below.",
+        "BitLocker ještě pracuje. Nechte počítač zapnutý a připojený k napájení, dokud neskončí. Průběh zkontrolujete příkazem níže.",
+    ),
+    (
+        "BitLocker is turning itself off. Wait until it ends, then turn BitLocker on again. Check the progress with the command below.",
+        "BitLocker se vypíná. Počkejte, až skončí, a potom BitLocker znovu zapněte. Průběh zkontrolujete příkazem níže.",
+    ),
+    (
+        "BitLocker is off, so there is no startup PIN. First turn on BitLocker for the system drive, as the Disk encryption control says.",
+        "BitLocker je vypnutý, takže není co chránit PINem. Nejdřív zapněte BitLocker pro systémový disk, jak říká kontrola Šifrování disku.",
+    ),
+    (
+        "This is not the Windows Hello PIN or the account password. It is the PIN that BitLocker asks for before Windows starts. On Windows Pro, Enterprise and Education, as an administrator: turn on the policy 'Require additional authentication at startup' (Group Policy: Computer Configuration > Administrative Templates > Windows Components > BitLocker Drive Encryption > Operating System Drives), then run the commands below one by one and check the result with manage-bde -protectors -get C:. Windows Home cannot set a startup PIN. Tell IT.",
+        "Toto není PIN Windows Hello ani heslo účtu. Je to PIN, který BitLocker žádá před spuštěním Windows. Ve Windows Pro, Enterprise a Education jako správce: zapněte zásadu „Při spuštění vyžadovat další ověření“ (Zásady skupiny: Konfigurace počítače > Šablony pro správu > Součásti systému Windows > Šifrování jednotky BitLocker > Jednotky operačního systému), potom spusťte příkazy níže jeden po druhém a výsledek zkontrolujte příkazem manage-bde -protectors -get C:. Windows Home nemůže nastavit PIN při spuštění. Řekněte to IT.",
+    ),
+    (
+        "A startup PIN is set, but Windows still unlocks the drive with the TPM chip alone. Delete the protector with the TPM chip alone: run the command below in an administrator terminal, then check the result with manage-bde -protectors -get C:.",
+        "PIN při spuštění je nastavený, ale Windows pořád odemyká disk jen čipem TPM. Smažte ochránce jen s čipem TPM: spusťte příkaz níže v terminálu správce a potom výsledek zkontrolujte příkazem manage-bde -protectors -get C:.",
+    ),
+    (
+        "Open Windows Security > Firewall & network protection, select each network that is off, and turn Microsoft Defender Firewall on. Or run the command below in an administrator terminal. A policy or another firewall product can keep it off.",
+        "Otevřete Zabezpečení Windows > Brána firewall a ochrana sítě, vyberte každou vypnutou síť a zapněte bránu Microsoft Defender Firewall. Nebo spusťte příkaz níže v terminálu správce. Vypnutou ji může držet zásada nebo jiný firewall.",
+    ),
+    (
+        "Open Windows Security > Virus & threat protection > Manage settings and turn Real-time protection on.",
+        "Otevřete Zabezpečení Windows > Ochrana před viry a hrozbami > Spravovat nastavení a zapněte Ochranu v reálném čase.",
+    ),
+    (
+        "Another antivirus product is the main one, so Microsoft Defender does not run in normal mode. Turn on real-time protection in that product, or tell IT.",
+        "Hlavním antivirem je jiný produkt, takže Microsoft Defender neběží v normálním režimu. Zapněte ochranu v reálném čase v tomto produktu, nebo to řekněte IT.",
+    ),
+    (
+        "Open Windows Security > Virus & threat protection and turn real-time protection on. If another antivirus product protects this computer, open that product and turn its protection on.",
+        "Otevřete Zabezpečení Windows > Ochrana před viry a hrozbami a zapněte ochranu v reálném čase. Pokud počítač chrání jiný antivirus, otevřete ten produkt a zapněte jeho ochranu.",
+    ),
+    (
+        "Open Windows Security > Virus & threat protection > Current threats (or Protection history), select the threat and then Actions > Remove. Then run a Quick scan.",
+        "Otevřete Zabezpečení Windows > Ochrana před viry a hrozbami > Aktuální hrozby (nebo Historie ochrany), vyberte hrozbu a potom Akce > Odebrat. Potom spusťte Rychlou kontrolu.",
+    ),
+    (
+        "Open Windows Security > Virus & threat protection > Protection updates and select Check for updates. Or run the command below in a PowerShell terminal.",
+        "Otevřete Zabezpečení Windows > Ochrana před viry a hrozbami > Aktualizace ochrany a vyberte Vyhledat aktualizace. Nebo spusťte příkaz níže v terminálu PowerShell.",
+    ),
+    (
+        "Open Windows Security > Virus & threat protection > Scan options, select Full scan and then Scan now. Keep the computer on and on power until it ends.",
+        "Otevřete Zabezpečení Windows > Ochrana před viry a hrozbami > Možnosti kontroly, vyberte Úplná kontrola a potom Zkontrolovat. Nechte počítač zapnutý a připojený k napájení, dokud neskončí.",
+    ),
+    (
+        "Open Windows Security > App & browser control > Reputation-based protection and turn on Check apps and files.",
+        "Otevřete Zabezpečení Windows > Ovládací prvky aplikací a prohlížeče > Ochrana na základě reputace a zapněte Kontrolu aplikací a souborů.",
+    ),
+    (
+        "A policy turns off SmartScreen (Check apps and files). Ask IT to remove it.",
+        "SmartScreen (Kontrolu aplikací a souborů) vypíná zásada. Požádejte IT, aby ji odstranilo.",
+    ),
+    (
+        "Chrome: open Settings > Privacy and security > Security and select Standard protection.",
+        "Chrome: otevřete Nastavení > Soukromí a zabezpečení > Zabezpečení a vyberte Standardní ochrana.",
+    ),
+    (
+        "Edge: open Settings > Privacy, search, and services > Security and turn on Microsoft Defender SmartScreen.",
+        "Edge: otevřete Nastavení > Ochrana osobních údajů, vyhledávání a služby > Zabezpečení a zapněte Microsoft Defender SmartScreen.",
+    ),
+    (
+        "Brave: open Settings > Privacy and security > Security and turn on Safe Browsing.",
+        "Brave: otevřete Nastavení > Soukromí a zabezpečení > Zabezpečení a zapněte Bezpečné prohlížení.",
+    ),
+    (
+        "Firefox: open Settings > Privacy & Security > Security and turn on Block dangerous and deceptive content.",
+        "Firefox: otevřete Nastavení > Soukromí a zabezpečení > Zabezpečení a zapněte Blokovat nebezpečný a klamavý obsah.",
+    ),
+    (
+        "Press Win+R, run netplwiz and turn on 'Users must enter a user name and password to use this computer'. Select OK. If that box is missing, first turn off 'For improved security, only allow Windows Hello sign-in' in Settings > Accounts > Sign-in options. As an administrator you can also run the commands below.",
+        "Stiskněte Win+R, spusťte netplwiz a zapněte volbu „Pro používání tohoto počítače musí uživatelé zadat jméno a heslo“. Potvrďte tlačítkem OK. Pokud volba chybí, nejdřív vypněte volbu „Pro lepší zabezpečení povolit na tomto zařízení jen přihlášení Windows Hello“ v Nastavení > Účty > Možnosti přihlášení. Jako správce můžete také spustit příkazy níže.",
+    ),
+    (
+        "Restart into the firmware settings and turn on Secure Boot. In Windows 11: Settings > System > Recovery > Advanced startup > Restart now > Troubleshoot > Advanced options > UEFI Firmware Settings. Or run the command below in an administrator terminal: it restarts the computer at once, so save your work first.",
+        "Restartujte do nastavení firmwaru a zapněte Secure Boot. Ve Windows 11: Nastavení > Systém > Obnovení > Upřesněné spuštění > Restartovat teď > Odstranit potíže > Upřesnit možnosti > Nastavení firmwaru UEFI. Nebo spusťte příkaz níže v terminálu správce: počítač se hned restartuje, proto si předtím uložte práci.",
+    ),
+    (
+        "This computer probably starts in legacy BIOS mode, which has no Secure Boot. Tell IT.",
+        "Počítač se pravděpodobně spouští v režimu Legacy BIOS, který Secure Boot nemá. Řekněte to IT.",
+    ),
+    (
+        "Make a second administrator account first. Then open Settings > Accounts > Other users, select this account and Change account type > Standard user.",
+        "Nejdřív vytvořte druhý účet správce. Potom otevřete Nastavení > Účty > Ostatní uživatelé, vyberte tento účet a Změnit typ účtu > Standardní uživatel.",
+    ),
+    (
+        "Restart the computer: Start > Power > Restart. Shut down does not reset this value when Fast Startup is on.",
+        "Restartujte počítač: Start > Napájení > Restartovat. Vypnutí hodnotu neresetuje, když je zapnuté Rychlé spuštění.",
+    ),
+    (
+        "Turn on Check apps and files in Windows Security > App & browser control > Reputation-based protection. Then turn on protection against dangerous websites in each browser that is off: Chrome, Edge, Brave or Firefox. A policy of IT can keep it off.",
+        "Zapněte Kontrolu aplikací a souborů v Zabezpečení Windows > Ovládací prvky aplikací a prohlížeče > Ochrana na základě reputace. Potom zapněte ochranu před nebezpečnými weby v každém vypnutém prohlížeči: Chrome, Edge, Brave nebo Firefox. Vypnutou ji může držet zásada od IT.",
+    ),
+    (
+        "Raise the maximum size of the Security and System event logs in Event Viewer > Windows Logs > Security (then System) > Properties > Maximum log size. History that is gone does not come back.",
+        "Zvyšte nejvyšší velikost protokolů událostí Security a System v Prohlížeči událostí > Protokoly systému Windows > Security (potom System) > Vlastnosti > Maximální velikost protokolu. Historie, která zmizela, se nevrátí.",
+    ),
+    (
+        "A policy turns off the protection against dangerous websites in {}. Ask IT to remove it.",
+        "Ochranu před nebezpečnými weby v prohlížeči {} vypíná zásada. Požádejte IT, aby ji odstranilo.",
+    ),
+    (
+        "Turn on protection against dangerous websites in {}.",
+        "Zapněte ochranu před nebezpečnými weby v prohlížeči {}.",
+    ),
+    (
+        "The client could not read the settings of {}. Check by hand that protection against dangerous websites is on, or tell IT.",
+        "Klient nemohl přečíst nastavení prohlížeče {}. Zkontrolujte ručně, že je ochrana před nebezpečnými weby zapnutá, nebo to řekněte IT.",
+    ),
+    (
         "Shorten the automatic screen lock: Settings > Privacy > Screen Lock (GNOME) or System Settings > Screen Locking (KDE). Ask IT for the longest time it allows.",
         "Zkraťte automatické zamykání obrazovky: Nastavení > Soukromí > Zamykání obrazovky (GNOME) nebo Nastavení systému > Zamykání obrazovky (KDE). Zeptejte se IT, jakou nejdelší dobu povoluje.",
     ),
@@ -2063,8 +2411,8 @@ const LIBRARY: &[(&str, &str)] = &[
         "Toto je pravidlo tohoto počítače, ne vaše heslo. Spusťte v terminálu správce net accounts /minpwlen:{}, nebo požádejte toho, kdo počítač spravuje.",
     ),
     (
-        "This is a rule of this computer, not your password. Open Local Security Policy (on Windows Pro, Enterprise or Education, not Home) > Account Policies > Password Policy > Minimum password length, set it to {}, with 'Relax minimum password length limits' enabled (needs Windows 10 version 2004 or later), or ask whoever manages this computer.",
-        "Toto je pravidlo tohoto počítače, ne vaše heslo. Otevřete Místní zásady zabezpečení (ve Windows Pro, Enterprise nebo Education, ne v Home) > Zásady účtu > Zásady hesla > Minimální délka hesla, nastavte na {} se zapnutou možností „Relax minimum password length limits“ (vyžaduje Windows 10 verze 2004 nebo novější), nebo požádejte toho, kdo počítač spravuje.",
+        "This is a rule of this computer, not your password. Open Local Security Policy (on Windows Pro, Enterprise or Education, not Home) > Account Policies > Password Policy > Minimum password length, set it to {}, with 'Relax minimum password length limits' enabled (needs Windows 10 version 2004 or later), or ask whoever manages this computer. Windows Home cannot set a minimum above 14.",
+        "Toto je pravidlo tohoto počítače, ne vaše heslo. Otevřete Místní zásady zabezpečení (ve Windows Pro, Enterprise nebo Education, ne v Home) > Zásady účtu > Zásady hesla > Minimální délka hesla, nastavte na {} se zapnutou možností „Relax minimum password length limits“ (vyžaduje Windows 10 verze 2004 nebo novější), nebo požádejte toho, kdo počítač spravuje. Windows Home nemůže nastavit minimum nad 14.",
     ),
     (
         "Windows allows at most 128 characters for this rule. Ask the company to lower this requirement.",
@@ -2155,10 +2503,6 @@ const LIBRARY: &[(&str, &str)] = &[
         "Spusťte úplnou kontrolu Microsoft Defenderu: Zabezpečení Windows > Ochrana před viry a hrozbami > Možnosti kontroly.",
     ),
     (
-        "Increase the Security and System event log sizes in Event Viewer. Keep enough history for the required number of days.",
-        "Požádejte IT, aby počítač uchovával delší historii protokolu událostí.",
-    ),
-    (
         "Enable successful Audit Process Creation and Include command line in process creation events in Group Policy.",
         "Požádejte IT, aby ve skupinových zásadách zapnulo audit úspěšného i neúspěšného vytvoření procesu a zaznamenávání příkazového řádku v událostech vytvoření procesu.",
     ),
@@ -2169,10 +2513,6 @@ const LIBRARY: &[(&str, &str)] = &[
     (
         "Review Security event 1102 and System event 104 in Event Viewer. Investigate why the logs were cleared.",
         "Někdo vymazal protokol událostí tohoto počítače. Informujte IT.",
-    ),
-    (
-        "Turn on Check apps and files in Windows Security > App & browser control. Enable SmartScreen or Safe Browsing in Chrome, Edge, Brave, and Firefox. Check managed browser policies too.",
-        "Zapněte Kontrolovat aplikace a soubory v Zabezpečení Windows > Řízení aplikací a prohlížeče. Zapněte SmartScreen nebo Bezpečné procházení v prohlížečích Chrome, Edge, Brave a Firefox. Zkontrolujte i spravované zásady prohlížečů.",
     ),
     (
         "Enable fraudulent website warnings or Safe Browsing in every installed browser. Check managed policies too.",

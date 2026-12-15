@@ -5585,6 +5585,36 @@ mod tests {
     }
 
     #[test]
+    fn a_log_that_keeps_too_few_days_names_both_logs_the_commands_and_the_day_it_passes() {
+        let report = samples::report_why_log();
+        let check = samples::why_log_check();
+        let day = (time::OffsetDateTime::now_utc().date() + time::Duration::days(18)).to_string();
+        let english = why_view(&EN, &report, Some(&check));
+        assert_eq!(
+            english.why,
+            vec![
+                "The Security log keeps 31 d of history and the System log 12 d. The shorter one counts."
+            ]
+        );
+        assert_eq!(english.pane, Some(Pane::EventViewer));
+        let commands = english.command.expect("commands");
+        assert!(commands.contains("wevtutil sl Security"), "{commands}");
+        assert!(commands.contains("wevtutil sl System"), "{commands}");
+        let fix = english.fix.expect("steps");
+        assert!(fix.contains(&format!("passes on {day}.")), "{fix} {day}");
+        let czech = why_view(&CS, &report, Some(&check));
+        assert_eq!(
+            czech.why,
+            vec![
+                "Protokol Security uchovává historii 31 d a protokol System 12 d. Počítá se kratší."
+            ]
+        );
+        let fix = czech.fix.expect("steps");
+        assert!(fix.contains(&format!("kontrola projde {day}.")), "{fix}");
+        assert!(!fix.contains("{}"), "{fix}");
+    }
+
+    #[test]
     fn the_causes_of_a_value_that_is_fixed_or_has_no_check_are_not_shown() {
         let report = samples::report_why_windows();
         // The claim log holds the value, and it holds no causes.

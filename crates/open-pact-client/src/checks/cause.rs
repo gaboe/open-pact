@@ -55,16 +55,12 @@ pub enum Cause {
     XProtectDisabled,
     /// macOS: Find My Mac is off, so Activation Lock does not hold.
     ActivationLockOff,
-    /// The account that the check reads is an administrator account.
-    AdminAccount,
     /// macOS: System Integrity Protection is on, but the protection `protection` of its configuration is off.
     SipPartlyOff { protection: String },
     /// macOS: the XProtect scan service is not registered, or its last run did not succeed.
     XProtectUnhealthy,
     /// macOS: the oldest unified log record is from `date`.
     LogOldest { date: String },
-    /// macOS: the Mac has not restarted since `date`.
-    BootedAt { date: String },
     /// macOS: the newest macOS release in the install history is `name`, installed on `date`.
     MacUpdateAt { name: String, date: String },
     /// macOS: the install history holds no macOS release.
@@ -78,18 +74,105 @@ pub enum Cause {
     /// macOS: the unified log holds no XProtect scan that ran to its end in the last 7 days.
     NoScanInLog,
     /// macOS: Safe Browsing is turned off in the browser `browser`, by the settings of the user.
-    BrowserOff { browser: String },
+    MacBrowserOff { browser: String },
     /// macOS: a company policy that the user cannot change turns Safe Browsing off in `browser`.
     BrowserPolicyOff { browser: String },
-    /// macOS: the settings of the browser `browser` cannot be read.
-    BrowserUnreadable { browser: String },
     /// macOS: the scheduled run does not read the profile of a browser that no policy decides. The
     /// value is the last one that the app measured, or unknown, and only a check that the owner
     /// starts in the app names the browser.
     NeedsForegroundCheck,
+    /// The Security and System event logs keep this many days of history. The shorter one counts.
+    LogDays { security: u32, system: u32 },
+    /// A log was cleared on this day.
+    LogCleared { at: String },
+    /// Process creation auditing: the success audit is off.
+    AuditProcessCreationOff,
+    /// Process creation auditing: the events do not include the command line.
+    AuditCommandLineOff,
+    /// PowerShell: script block logging is not set at all.
+    ScriptBlockLoggingNotSet,
+    /// PowerShell: script block logging is turned off, for the computer or for a user.
+    ScriptBlockLoggingOff { machine: bool },
+    /// System updates: the last cumulative update of this Windows build was installed on this day.
+    CumulativeUpdate { build: String, installed: String },
+    /// System updates: the client found no cumulative update of this Windows build.
+    NoCumulativeUpdate,
+    /// Automatic updates: Windows updates are paused, until this day when it is known.
+    UpdatesPaused { until: Option<String> },
+    /// Automatic updates: a policy turns them off.
+    UpdatesOffByPolicy,
+    /// Automatic updates: the Windows Update agent has them turned off.
+    UpdateAgentOff,
+    /// Supported system: this release of Windows was supported until this day.
+    ReleaseEnded {
+        version: String,
+        edition: String,
+        ended: String,
+    },
+    /// Supported system: the table of this client has no row for this Windows version.
+    ReleaseNotListed {
+        version: String,
+        build: String,
+        edition: String,
+    },
+    /// BitLocker is not turned on for the system drive.
+    BitLockerOff,
+    /// BitLocker protection is suspended: the drive is encrypted and its key is stored in the clear.
+    BitLockerSuspended,
+    /// BitLocker is still encrypting (`encrypting`) or decrypting the system drive.
+    BitLockerConverting { encrypting: bool },
+    /// Startup PIN: a protector with the TPM chip alone unlocks the drive. `has_pin`: a PIN protector
+    /// exists too, and the TPM-only protector was not deleted.
+    TpmOnlyProtector { has_pin: bool },
+    /// Firewall: off for the domain network.
+    FirewallDomainOff,
+    /// Firewall: off for the private network.
+    FirewallPrivateOff,
+    /// Firewall: off for the public network.
+    FirewallPublicOff,
+    /// Microsoft Defender: real-time protection is off.
+    RealtimeOff,
+    /// Microsoft Defender is not the main antivirus, and runs in this mode.
+    DefenderNotPrimary { mode: String },
+    /// Antivirus: Security Center lists this many products, and none has its protection on.
+    AntivirusOff { count: u32 },
+    /// Microsoft Defender reports this many active threats.
+    ActiveThreats { count: u32 },
+    /// The virus definitions of Microsoft Defender are from this day.
+    SignaturesFrom { date: String },
+    /// The last full scan of Microsoft Defender ended on this day.
+    FullScanAt { date: String },
+    /// Microsoft Defender has no finished full scan on record.
+    NoFullScan,
+    /// Web protection: SmartScreen (Check apps and files) is off, by a policy when `policy`.
+    SmartScreenOff { policy: bool },
+    /// Web protection: this browser has its protection off, by a policy when `policy`.
+    BrowserOff { browser: String, policy: bool },
+    /// Web protection: the client could not read the protection of this browser.
+    BrowserUnreadable { browser: String },
+    /// Automatic sign-in: the Windows setting AutoAdminLogon is on.
+    AutoAdminLogon,
+    /// Secure Boot is turned off in the firmware.
+    SecureBootOff,
+    /// Secure Boot: Windows has no Secure Boot state, as on a computer in legacy BIOS mode.
+    LegacyBoot,
+    /// Account type: this account is an administrator.
+    AdminAccount,
+    /// Uptime: the computer last started on this day.
+    BootedAt { date: String },
     /// A kind that a newer client wrote. The card shows no line for it.
     #[serde(other)]
     Other,
+}
+
+/// A day as the sentences of a cause write it: `2026-10-14`. The date is the same in every language.
+pub(crate) fn iso_date(day: time::Date) -> String {
+    format!(
+        "{:04}-{:02}-{:02}",
+        day.year(),
+        u8::from(day.month()),
+        day.day()
+    )
 }
 
 /// A time as the sentences of a cause write it: "5 min", "30 s", "5 min 5 s".
@@ -98,6 +181,17 @@ fn span(secs: u64) -> String {
         (0, rest) => format!("{rest} s"),
         (minutes, 0) => format!("{minutes} min"),
         (minutes, rest) => format!("{minutes} min {rest} s"),
+    }
+}
+
+/// The name of a browser as its owner knows it.
+pub(crate) fn browser_name(kind: &str) -> &str {
+    match kind {
+        "chrome" => "Chrome",
+        "edge" => "Edge",
+        "brave" => "Brave",
+        "firefox" => "Firefox",
+        other => other,
     }
 }
 
@@ -157,7 +251,6 @@ impl fmt::Display for Cause {
             Cause::ActivationLockOff => {
                 f.write_str("Find My Mac is turned off, so Activation Lock does not hold.")
             }
-            Cause::AdminAccount => f.write_str("This account is an administrator."),
             Cause::SipPartlyOff { protection } => write!(
                 f,
                 "System Integrity Protection is on, but the protection {protection} is turned off."
@@ -166,7 +259,6 @@ impl fmt::Display for Cause {
                 "The XProtect scan service is not registered or did not run normally.",
             ),
             Cause::LogOldest { date } => write!(f, "The oldest unified log record is from {date}."),
-            Cause::BootedAt { date } => write!(f, "This Mac has not restarted since {date}."),
             Cause::MacUpdateAt { name, date } => write!(
                 f,
                 "The last macOS update in the install history is {name}, from {date}."
@@ -184,19 +276,57 @@ impl fmt::Display for Cause {
             Cause::NoScanInLog => f.write_str(
                 "The unified log holds no XProtect scan that ran to its end in the last 7 days.",
             ),
-            Cause::BrowserOff { browser } => {
+            Cause::MacBrowserOff { browser } => {
                 write!(f, "Safe Browsing is turned off in {browser}.")
             }
             Cause::BrowserPolicyOff { browser } => write!(
                 f,
                 "A company policy turns Safe Browsing off in {browser}. The settings of the browser do not change it."
             ),
-            Cause::BrowserUnreadable { browser } => {
-                write!(f, "The settings of {browser} cannot be read.")
-            }
             Cause::NeedsForegroundCheck => f.write_str(
                 "The scheduled check does not read the browser settings of your profile. Only a check that you start in this app names the browser.",
             ),
+            Cause::LogDays { security, system } => write!(f, "The Security log keeps {security} d of history and the System log {system} d. The shorter one counts."),
+            Cause::LogCleared { at } => write!(f, "A log was cleared on {at}."),
+            Cause::AuditProcessCreationOff => f.write_str("Auditing of successful process creation is off."),
+            Cause::AuditCommandLineOff => f.write_str("Process creation events do not include the command line."),
+            Cause::ScriptBlockLoggingNotSet => f.write_str("Script block logging is not set. The PowerShell command history (PSReadLine) is a different setting and does not count."),
+            Cause::ScriptBlockLoggingOff { machine: true } => f.write_str("Script block logging is turned off for this computer."),
+            Cause::ScriptBlockLoggingOff { machine: false } => f.write_str("Script block logging is turned off for a user of this computer."),
+            Cause::CumulativeUpdate { build, installed } => write!(f, "The last cumulative update (build {build}) was installed on {installed}."),
+            Cause::NoCumulativeUpdate => f.write_str("The client found no cumulative update of this Windows build."),
+            Cause::UpdatesPaused { until: Some(until) } => write!(f, "Windows updates are paused until {until}."),
+            Cause::UpdatesPaused { until: None } => f.write_str("Windows updates are paused."),
+            Cause::UpdatesOffByPolicy => f.write_str("A policy turns off automatic updates."),
+            Cause::UpdateAgentOff => f.write_str("The Windows Update agent has automatic updates turned off."),
+            Cause::ReleaseEnded { version, edition, ended } => write!(f, "Windows version {version} ({edition}) was supported until {ended}."),
+            Cause::ReleaseNotListed { version, build, edition } => write!(f, "Windows version {version} (build {build}, edition {edition}) is not in the table of this client."),
+            Cause::BitLockerOff => f.write_str("BitLocker is not turned on for the system drive."),
+            Cause::BitLockerSuspended => f.write_str("BitLocker protection is suspended: the system drive is encrypted, but its key is stored in the clear."),
+            Cause::BitLockerConverting { encrypting: true } => f.write_str("BitLocker is still encrypting the system drive."),
+            Cause::BitLockerConverting { encrypting: false } => f.write_str("BitLocker is decrypting the system drive."),
+            Cause::TpmOnlyProtector { has_pin: false } => f.write_str("The system drive unlocks with the TPM chip alone, with no PIN before Windows starts."),
+            Cause::TpmOnlyProtector { has_pin: true } => f.write_str("A startup PIN is set, but a protector with the TPM chip alone is still there, so Windows starts without the PIN."),
+            Cause::FirewallDomainOff => f.write_str("Windows Firewall is off for the domain network."),
+            Cause::FirewallPrivateOff => f.write_str("Windows Firewall is off for the private network."),
+            Cause::FirewallPublicOff => f.write_str("Windows Firewall is off for the public network."),
+            Cause::RealtimeOff => f.write_str("Real-time protection of Microsoft Defender is off."),
+            Cause::DefenderNotPrimary { mode } => write!(f, "Microsoft Defender is not the main antivirus. Its mode is {mode}."),
+            Cause::AntivirusOff { count } => write!(f, "Windows Security lists antivirus products: {count}. None of them has protection turned on."),
+            Cause::ActiveThreats { count } => write!(f, "Microsoft Defender reports active threats: {count}."),
+            Cause::SignaturesFrom { date } => write!(f, "The virus definitions of Microsoft Defender are from {date}."),
+            Cause::FullScanAt { date } => write!(f, "The last full scan of Microsoft Defender ended on {date}."),
+            Cause::NoFullScan => f.write_str("Microsoft Defender has no finished full scan on record."),
+            Cause::SmartScreenOff { policy: false } => f.write_str("Check apps and files (SmartScreen) is turned off."),
+            Cause::SmartScreenOff { policy: true } => f.write_str("Check apps and files (SmartScreen) is turned off by a policy."),
+            Cause::BrowserOff { browser, policy: false } => write!(f, "Protection against dangerous websites is off in {}.", browser_name(browser)),
+            Cause::BrowserOff { browser, policy: true } => write!(f, "Protection against dangerous websites is turned off by a policy in {}.", browser_name(browser)),
+            Cause::BrowserUnreadable { browser } => write!(f, "The client could not read the protection of {}.", browser_name(browser)),
+            Cause::AutoAdminLogon => f.write_str("Windows signs in automatically: the setting AutoAdminLogon is on."),
+            Cause::SecureBootOff => f.write_str("Secure Boot is turned off in the firmware."),
+            Cause::LegacyBoot => f.write_str("The client found no Secure Boot state. This computer probably starts in legacy BIOS mode."),
+            Cause::AdminAccount => f.write_str("This account is an administrator."),
+            Cause::BootedAt { date } => write!(f, "The computer last started on {date}."),
             Cause::Other => Ok(()),
         }
     }
@@ -231,16 +361,12 @@ impl Cause {
             Cause::XProtectMissing,
             Cause::XProtectDisabled,
             Cause::ActivationLockOff,
-            Cause::AdminAccount,
             Cause::SipPartlyOff {
                 protection: "Kext Signing".to_owned(),
             },
             Cause::XProtectUnhealthy,
             Cause::LogOldest {
                 date: "2026-01-05".to_owned(),
-            },
-            Cause::BootedAt {
-                date: "2026-12-01".to_owned(),
             },
             Cause::MacUpdateAt {
                 name: "macOS Sequoia 15.6".to_owned(),
@@ -258,16 +384,88 @@ impl Cause {
                 date: "2026-12-10".to_owned(),
             },
             Cause::NoScanInLog,
-            Cause::BrowserOff {
+            Cause::MacBrowserOff {
                 browser: "Google Chrome".to_owned(),
             },
             Cause::BrowserPolicyOff {
                 browser: "Firefox".to_owned(),
             },
-            Cause::BrowserUnreadable {
-                browser: "Firefox".to_owned(),
-            },
             Cause::NeedsForegroundCheck,
+            Cause::LogDays {
+                security: 31,
+                system: 12,
+            },
+            Cause::LogCleared {
+                at: "2026-10-14".into(),
+            },
+            Cause::AuditProcessCreationOff,
+            Cause::AuditCommandLineOff,
+            Cause::ScriptBlockLoggingNotSet,
+            Cause::ScriptBlockLoggingOff { machine: true },
+            Cause::ScriptBlockLoggingOff { machine: false },
+            Cause::CumulativeUpdate {
+                build: "26100".into(),
+                installed: "2026-11-20".into(),
+            },
+            Cause::NoCumulativeUpdate,
+            Cause::UpdatesPaused {
+                until: Some("2027-01-03".into()),
+            },
+            Cause::UpdatesPaused { until: None },
+            Cause::UpdatesOffByPolicy,
+            Cause::UpdateAgentOff,
+            Cause::ReleaseEnded {
+                version: "24H2".into(),
+                edition: "Professional".into(),
+                ended: "2026-10-13".into(),
+            },
+            Cause::ReleaseNotListed {
+                version: "22H2".into(),
+                build: "19045".into(),
+                edition: "Professional".into(),
+            },
+            Cause::BitLockerOff,
+            Cause::BitLockerSuspended,
+            Cause::BitLockerConverting { encrypting: true },
+            Cause::BitLockerConverting { encrypting: false },
+            Cause::TpmOnlyProtector { has_pin: false },
+            Cause::TpmOnlyProtector { has_pin: true },
+            Cause::FirewallDomainOff,
+            Cause::FirewallPrivateOff,
+            Cause::FirewallPublicOff,
+            Cause::RealtimeOff,
+            Cause::DefenderNotPrimary {
+                mode: "Passive".into(),
+            },
+            Cause::AntivirusOff { count: 1 },
+            Cause::ActiveThreats { count: 2 },
+            Cause::SignaturesFrom {
+                date: "2026-12-01".into(),
+            },
+            Cause::FullScanAt {
+                date: "2026-10-01".into(),
+            },
+            Cause::NoFullScan,
+            Cause::SmartScreenOff { policy: false },
+            Cause::SmartScreenOff { policy: true },
+            Cause::BrowserOff {
+                browser: "chrome".into(),
+                policy: false,
+            },
+            Cause::BrowserOff {
+                browser: "firefox".into(),
+                policy: true,
+            },
+            Cause::BrowserUnreadable {
+                browser: "edge".into(),
+            },
+            Cause::AutoAdminLogon,
+            Cause::SecureBootOff,
+            Cause::LegacyBoot,
+            Cause::AdminAccount,
+            Cause::BootedAt {
+                date: "2026-11-30".into(),
+            },
             Cause::Other,
         ]
     }
@@ -287,6 +485,33 @@ pub(crate) const GATEKEEPER_COMMAND: &str = "sudo spctl --global-enable";
 /// The command that turns System Integrity Protection back on, for the Terminal of Recovery.
 pub(crate) const SIP_COMMAND: &str = "csrutil enable";
 
+/// The commands of the fixes, for an administrator terminal. A fix shows a command and copies it; no
+/// app runs it. They are here and not in `hints.rs`, because a command is no sentence to translate.
+pub(crate) const LOG_COMMANDS: &str =
+    "wevtutil sl Security /ms:1073741824\nwevtutil sl System /ms:1073741824";
+pub(crate) const AUDIT_COMMAND: &str =
+    r#"auditpol /set /subcategory:"{0CCE922B-69AE-11D9-BED3-505054503030}" /success:enable"#;
+pub(crate) const AUDIT_LINE_COMMAND: &str = r#"reg add "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System\Audit" /v ProcessCreationIncludeCmdLine_Enabled /t REG_DWORD /d 1 /f"#;
+pub(crate) const PSLOG_COMMAND: &str = r#"reg add "HKLM\SOFTWARE\Policies\Microsoft\Windows\PowerShell\ScriptBlockLogging" /v EnableScriptBlockLogging /t REG_DWORD /d 1 /f"#;
+pub(crate) const POLICY_UPDATES_COMMAND: &str =
+    r#"reg delete "HKLM\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU" /v NoAutoUpdate /f"#;
+pub(crate) const BL_ON_COMMAND: &str = "manage-bde -on C:";
+pub(crate) const BL_RESUME_COMMAND: &str = "manage-bde -protectors -enable C:";
+pub(crate) const BL_STATUS_COMMAND: &str = "manage-bde -status C:";
+pub(crate) const PIN_COMMANDS: &str =
+    "manage-bde -protectors -add C: -TPMAndPIN\nmanage-bde -protectors -delete C: -type TPM";
+pub(crate) const TPM_DELETE_COMMAND: &str = "manage-bde -protectors -delete C: -type TPM";
+pub(crate) const FIREWALL_COMMAND: &str = "netsh advfirewall set allprofiles state on";
+pub(crate) const SIGNATURES_COMMAND: &str = "Update-MpSignature";
+pub(crate) const AUTOLOGIN_COMMANDS: &str = r#"reg add "HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon" /v AutoAdminLogon /t REG_SZ /d 0 /f
+reg delete "HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon" /v DefaultPassword /f"#;
+pub(crate) const SECURE_BOOT_COMMAND: &str = "shutdown /r /fw /t 0";
+
+/// The command that sets the minimum password length that `net accounts` takes.
+pub(crate) fn net_accounts_command(min: i32) -> String {
+    format!("net accounts /minpwlen:{}", min.max(1))
+}
+
 /// A page of the system settings that an app can open for the owner. The list is closed: an app
 /// maps each page to a launch command of its own, and runs nothing that a result or a file names.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -303,6 +528,22 @@ pub enum Pane {
     MacUsers,
     /// The macOS Lock Screen page, where the password delay and the display sleep are set.
     MacLockScreen,
+    /// Windows Update.
+    WindowsUpdate,
+    /// Windows Security: Virus & threat protection.
+    WindowsSecurityVirus,
+    /// Windows Security: Firewall & network protection.
+    WindowsFirewall,
+    /// Windows Security: App & browser control.
+    WindowsAppBrowser,
+    /// BitLocker Drive Encryption.
+    BitLocker,
+    /// Event Viewer.
+    EventViewer,
+    /// Settings: Recovery, with Advanced startup.
+    WindowsRecovery,
+    /// Settings: Other users.
+    WindowsOtherUsers,
 }
 
 #[cfg(test)]
@@ -333,31 +574,65 @@ mod tests {
             Cause::XProtectMissing => 17,
             Cause::XProtectDisabled => 18,
             Cause::ActivationLockOff => 19,
-            Cause::AdminAccount => 20,
-            Cause::SipPartlyOff { .. } => 21,
-            Cause::XProtectUnhealthy => 22,
-            Cause::LogOldest { .. } => 23,
-            Cause::BootedAt { .. } => 24,
-            Cause::MacUpdateAt { .. } => 25,
-            Cause::NoMacUpdateEntry => 26,
-            Cause::XProtectFrom { .. } => 27,
-            Cause::XProtectPending { .. } => 28,
-            Cause::ScanAt { .. } => 29,
-            Cause::NoScanInLog => 30,
-            Cause::BrowserOff { .. } => 31,
-            Cause::BrowserPolicyOff { .. } => 32,
-            Cause::BrowserUnreadable { .. } => 33,
-            Cause::NeedsForegroundCheck => 34,
-            Cause::Other => 35,
+            Cause::SipPartlyOff { .. } => 20,
+            Cause::XProtectUnhealthy => 21,
+            Cause::LogOldest { .. } => 22,
+            Cause::MacUpdateAt { .. } => 23,
+            Cause::NoMacUpdateEntry => 24,
+            Cause::XProtectFrom { .. } => 25,
+            Cause::XProtectPending { .. } => 26,
+            Cause::ScanAt { .. } => 27,
+            Cause::NoScanInLog => 28,
+            Cause::MacBrowserOff { .. } => 29,
+            Cause::BrowserPolicyOff { .. } => 30,
+            Cause::NeedsForegroundCheck => 31,
+            Cause::LogDays { .. } => 32,
+            Cause::LogCleared { .. } => 33,
+            Cause::AuditProcessCreationOff => 34,
+            Cause::AuditCommandLineOff => 35,
+            Cause::ScriptBlockLoggingNotSet => 36,
+            Cause::ScriptBlockLoggingOff { .. } => 37,
+            Cause::CumulativeUpdate { .. } => 38,
+            Cause::NoCumulativeUpdate => 39,
+            Cause::UpdatesPaused { .. } => 40,
+            Cause::UpdatesOffByPolicy => 41,
+            Cause::UpdateAgentOff => 42,
+            Cause::ReleaseEnded { .. } => 43,
+            Cause::ReleaseNotListed { .. } => 44,
+            Cause::BitLockerOff => 45,
+            Cause::BitLockerSuspended => 46,
+            Cause::BitLockerConverting { .. } => 47,
+            Cause::TpmOnlyProtector { .. } => 48,
+            Cause::FirewallDomainOff => 49,
+            Cause::FirewallPrivateOff => 50,
+            Cause::FirewallPublicOff => 51,
+            Cause::RealtimeOff => 52,
+            Cause::DefenderNotPrimary { .. } => 53,
+            Cause::AntivirusOff { .. } => 54,
+            Cause::ActiveThreats { .. } => 55,
+            Cause::SignaturesFrom { .. } => 56,
+            Cause::FullScanAt { .. } => 57,
+            Cause::NoFullScan => 58,
+            Cause::SmartScreenOff { .. } => 59,
+            Cause::BrowserOff { .. } => 60,
+            Cause::BrowserUnreadable { .. } => 61,
+            Cause::AutoAdminLogon => 62,
+            Cause::SecureBootOff => 63,
+            Cause::LegacyBoot => 64,
+            Cause::AdminAccount => 65,
+            Cause::BootedAt { .. } => 66,
+            Cause::Other => 67,
         }
     }
 
     #[test]
     fn every_cause_has_one_example() {
-        let places: Vec<usize> = Cause::examples().iter().map(place).collect();
+        let mut places: Vec<usize> = Cause::examples().iter().map(place).collect();
+        // A cause with a flag has one example for each state of it.
+        places.dedup();
         assert_eq!(places, (0..places.len()).collect::<Vec<_>>());
         // The last place is the highest that `place` names.
-        assert_eq!(places.len(), 36);
+        assert_eq!(places.len(), 68);
     }
 
     #[test]
@@ -369,6 +644,18 @@ mod tests {
                 cause,
                 "{json}"
             );
+        }
+    }
+
+    #[test]
+    fn every_kind_is_listed_in_the_documents_of_the_client() {
+        let document = include_str!("../../../../docs/client.md");
+        for cause in Cause::examples() {
+            let json = serde_json::to_value(&cause).unwrap();
+            let kind = json["kind"].as_str().unwrap();
+            if cause != Cause::Other {
+                assert!(document.contains(&format!("`{kind}`")), "{kind}");
+            }
         }
     }
 

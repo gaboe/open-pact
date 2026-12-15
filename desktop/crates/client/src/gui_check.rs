@@ -148,6 +148,10 @@ fn gui_check() {
         None => Lang::Cs,
     };
     let why_sample = sample.starts_with("why-");
+    if why_sample {
+        // The samples are Windows computers: the controls carry the names that Windows gives them.
+        runner::rejection::play_os(open_pact_core::Os::Windows);
+    }
     let report = if lock_sample {
         runner::samples::report_screen_lock_default_saver()
     } else if sample == "why-windows" {
@@ -160,6 +164,8 @@ fn gui_check() {
         runner::samples::report_why_nobutton()
     } else if sample == "why-macos" {
         runner::samples::report_why_macos()
+    } else if sample == "why-log" {
+        runner::samples::report_why_log()
     } else if fix_sample {
         runner::samples::report_needs_action()
     } else {
@@ -225,6 +231,7 @@ fn gui_check() {
                         "why-policy" => runner::samples::why_policy_check(),
                         "why-admin" | "why-nobutton" => runner::samples::why_admin_check(),
                         "why-macos" => runner::samples::why_macos_check(),
+                        "why-log" => runner::samples::why_log_check(),
                         _ => runner::samples::why_windows_check(),
                     });
                 }

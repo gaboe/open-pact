@@ -195,9 +195,11 @@ pub fn open_folder(folder: &Path) -> Result<(), String> {
 }
 
 /// The program and the arguments that open `pane`, with `system_folder` as the folder of the
-/// Windows system programs. The program is a full path: a bare name would start the first file of
-/// that name on `PATH`. This table is the only place that maps a page to a command: the app starts
-/// nothing that a result, a file or a cause carries.
+/// Windows system programs (on macOS the program is `/usr/bin/open`). The program is a full path: a
+/// bare name would start the first file of that name on `PATH`. A page of the settings opens through `explorer.exe` (in the
+/// Windows folder, the parent of the system folder) with its `ms-settings:` link, a page of Windows
+/// Security with its `windowsdefender:` link. This table is the only place that maps a page to a
+/// command: the app starts nothing that a result, a file or a cause carries.
 #[cfg(feature = "client")]
 pub fn pane_launch_in(
     pane: open_pact_client::Pane,
@@ -207,6 +209,12 @@ pub fn pane_launch_in(
     // System Settings opens each macOS page by its address. The addresses are not yet proven on
     // every macOS release (see the proof list of the change).
     let open = || PathBuf::from("/usr/bin/open");
+    let explorer = || {
+        system_folder
+            .parent()
+            .unwrap_or(system_folder)
+            .join("explorer.exe")
+    };
     match pane {
         // The classic screen saver dialog. It reads the same keys as the check.
         Pane::WindowsScreenSaver => (
@@ -233,6 +241,17 @@ pub fn pane_launch_in(
             open(),
             &["x-apple.systempreferences:com.apple.Lock-Screen-Settings.extension"],
         ),
+        Pane::WindowsUpdate => (explorer(), &["ms-settings:windowsupdate"]),
+        Pane::WindowsSecurityVirus => (explorer(), &["windowsdefender://threat"]),
+        Pane::WindowsFirewall => (explorer(), &["windowsdefender://network"]),
+        Pane::WindowsAppBrowser => (explorer(), &["windowsdefender://appbrowser"]),
+        Pane::BitLocker => (
+            system_folder.join("control.exe"),
+            &["/name", "Microsoft.BitLockerDriveEncryption"],
+        ),
+        Pane::EventViewer => (system_folder.join("mmc.exe"), &["eventvwr.msc"]),
+        Pane::WindowsRecovery => (explorer(), &["ms-settings:recovery"]),
+        Pane::WindowsOtherUsers => (explorer(), &["ms-settings:otherusers"]),
     }
 }
 
@@ -242,7 +261,15 @@ pub fn pane_launch_in(
 pub fn pane_launch(pane: open_pact_client::Pane) -> Option<(PathBuf, &'static [&'static str])> {
     use open_pact_client::Pane;
     let on_this_system = match pane {
-        Pane::WindowsScreenSaver => cfg!(windows),
+        Pane::WindowsScreenSaver
+        | Pane::WindowsUpdate
+        | Pane::WindowsSecurityVirus
+        | Pane::WindowsFirewall
+        | Pane::WindowsAppBrowser
+        | Pane::BitLocker
+        | Pane::EventViewer
+        | Pane::WindowsRecovery
+        | Pane::WindowsOtherUsers => cfg!(windows),
         Pane::MacFileVault
         | Pane::MacFirewall
         | Pane::MacSoftwareUpdate
@@ -969,6 +996,79 @@ mod pane_tests {
         assert_eq!(program, system.path().join("control.exe"));
         assert_eq!(args, ["desk.cpl,,@screensaver"]);
         assert_eq!(resolve_program(&path, &program), program);
+    }
+
+    /// A new page does not compile until this match names it, and `PANES` lists it.
+    fn place(pane: Pane) -> usize {
+        match pane {
+            Pane::WindowsScreenSaver => 0,
+            Pane::WindowsUpdate => 1,
+            Pane::WindowsSecurityVirus => 2,
+            Pane::WindowsFirewall => 3,
+            Pane::WindowsAppBrowser => 4,
+            Pane::BitLocker => 5,
+            Pane::EventViewer => 6,
+            Pane::WindowsRecovery => 7,
+            Pane::WindowsOtherUsers => 8,
+        }
+    }
+
+    const PANES: [Pane; 9] = [
+        Pane::WindowsScreenSaver,
+        Pane::WindowsUpdate,
+        Pane::WindowsSecurityVirus,
+        Pane::WindowsFirewall,
+        Pane::WindowsAppBrowser,
+        Pane::BitLocker,
+        Pane::EventViewer,
+        Pane::WindowsRecovery,
+        Pane::WindowsOtherUsers,
+    ];
+
+    #[test]
+    fn every_page_is_listed_once() {
+        let places: Vec<usize> = PANES.iter().copied().map(place).collect();
+        assert_eq!(places, (0..PANES.len()).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn every_page_of_windows_starts_one_known_program_by_its_full_path_with_a_fixed_link() {
+        let windows = tempfile::tempdir().unwrap();
+        let system = windows.path().join("System32");
+        for pane in PANES {
+            let (program, args) = pane_launch_in(pane, &system);
+            assert!(program.is_absolute(), "{pane:?}: {program:?}");
+            let name = program.file_name().and_then(|name| name.to_str()).unwrap();
+            assert!(
+                ["control.exe", "explorer.exe", "mmc.exe"].contains(&name),
+                "{pane:?}: {program:?}"
+            );
+            // explorer.exe lives in the Windows folder; the other two in the system folder.
+            let folder = if name == "explorer.exe" {
+                windows.path()
+            } else {
+                system.as_path()
+            };
+            assert_eq!(program, folder.join(name), "{pane:?}");
+            assert!(!args.is_empty(), "{pane:?}");
+            for arg in args {
+                assert!(!arg.contains(['&', '|', ';', '"', '%']), "{pane:?}: {arg}");
+            }
+            if name == "explorer.exe" {
+                assert!(
+                    args[0].starts_with("ms-settings:")
+                        || args[0].starts_with("windowsdefender://"),
+                    "{pane:?}: {args:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_page_of_windows_opens_only_on_windows() {
+        for pane in PANES {
+            assert_eq!(pane_launch(pane).is_some(), cfg!(windows), "{pane:?}");
+        }
     }
 }
 

@@ -94,6 +94,11 @@ const CASES: &[Case] = &[
         langs: &["cs", "en"],
     },
     Case {
+        script: "why_log",
+        sample: Some("why-log"),
+        langs: &["cs", "en"],
+    },
+    Case {
         script: "rules_explain",
         sample: None,
         langs: &["cs", "en"],

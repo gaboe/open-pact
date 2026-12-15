@@ -340,19 +340,19 @@ const LINUX: Registry = &[
 
 #[cfg(any(target_os = "windows", test))]
 const WINDOWS: Registry = &[
-    ("os_auto_updates", ignore_input!(windows::os_auto_updates)),
+    ("os_auto_updates", reading!(windows::os_auto_updates)),
     (
         "antimalware_realtime",
-        ignore_input!(windows::antimalware_realtime),
+        reading!(windows::antimalware_realtime),
     ),
     (
         "antimalware_active_threats",
-        ignore_input!(windows::antimalware_active_threats),
+        reading!(windows::antimalware_active_threats),
     ),
-    ("work_account", ignore_input!(windows::work_account)),
-    ("uptime_days", ignore_input!(windows::uptime_days)),
+    ("work_account", reading!(windows::work_account)),
+    ("uptime_days", reading!(windows::uptime_days)),
     ("disk_encryption", reading!(windows::disk_encryption)),
-    ("firewall", ignore_input!(windows::firewall)),
+    ("firewall", reading!(windows::firewall)),
     ("sip_enabled", ignore_input!(common::not_applicable)),
     ("gatekeeper", ignore_input!(common::not_applicable)),
     ("screen_lock", |input| {
@@ -361,25 +361,22 @@ const WINDOWS: Registry = &[
             _ => windows::screen_lock(),
         }
     }),
-    ("os_supported", ignore_input!(windows::os_supported)),
+    ("os_supported", reading!(windows::os_supported)),
     ("os_patch_age_days", reading!(windows::os_patch_age_days)),
     ("password_set", ignore_input!(common::unknown)),
-    ("auto_login", ignore_input!(windows::auto_login)),
-    ("secure_boot", ignore_input!(windows::secure_boot)),
-    (
-        "antimalware_active",
-        ignore_input!(windows::antimalware_active),
-    ),
+    ("auto_login", reading!(windows::auto_login)),
+    ("secure_boot", reading!(windows::secure_boot)),
+    ("antimalware_active", reading!(windows::antimalware_active)),
     ("preboot_auth", reading!(windows::preboot_auth)),
     (
         "antimalware_signature_age_days",
-        ignore_input!(windows::antimalware_signature_age_days),
+        reading!(windows::antimalware_signature_age_days),
     ),
     (
         "antimalware_full_scan_age_days",
-        ignore_input!(windows::antimalware_full_scan_age_days),
+        reading!(windows::antimalware_full_scan_age_days),
     ),
-    ("web_protection", ignore_input!(windows::web_protection)),
+    ("web_protection", reading!(windows::web_protection)),
     ("log_oldest_record_days", |input| {
         match check_version(input, "log_oldest_record_days") {
             3 => windows::log_oldest_record_days_v3(declares_since_install(input)),
@@ -388,10 +385,7 @@ const WINDOWS: Registry = &[
     }),
     ("process_audit", reading!(windows::process_audit)),
     ("remote_wipe", ignore_input!(common::not_applicable)),
-    (
-        "powershell_logging",
-        ignore_input!(windows::powershell_logging),
-    ),
+    ("powershell_logging", reading!(windows::powershell_logging)),
     ("log_cleared", reading!(windows::log_cleared)),
     (
         "password_min_length",
@@ -514,41 +508,40 @@ fn legacy_registry(os: Os) -> LegacyRegistry {
         ("password_min_length", linux_v3::password_min_length),
     ];
     const WINDOWS: LegacyRegistry = &[
-        ("os_auto_updates", windows::os_auto_updates),
-        ("antimalware_realtime", windows::antimalware_realtime),
-        (
-            "antimalware_active_threats",
-            windows::antimalware_active_threats,
-        ),
-        ("work_account", windows::work_account),
-        ("uptime_days", windows::uptime_days),
+        ("os_auto_updates", || windows::os_auto_updates().value),
+        ("antimalware_realtime", || {
+            windows::antimalware_realtime().value
+        }),
+        ("antimalware_active_threats", || {
+            windows::antimalware_active_threats().value
+        }),
+        ("work_account", || windows::work_account().value),
+        ("uptime_days", || windows::uptime_days().value),
         ("disk_encryption", || windows::disk_encryption().value),
-        ("firewall", windows::firewall),
+        ("firewall", || windows::firewall().value),
         ("sip_enabled", common::not_applicable),
         ("gatekeeper", common::not_applicable),
         ("screen_lock", || windows::screen_lock().value),
-        ("os_supported", windows::os_supported),
+        ("os_supported", || windows::os_supported().value),
         ("os_patch_age_days", || windows::os_patch_age_days().value),
         ("password_set", common::unknown),
-        ("auto_login", windows::auto_login),
-        ("secure_boot", windows::secure_boot),
-        ("antimalware_active", windows::antimalware_active),
+        ("auto_login", || windows::auto_login().value),
+        ("secure_boot", || windows::secure_boot().value),
+        ("antimalware_active", || windows::antimalware_active().value),
         ("preboot_auth", || windows::preboot_auth().value),
-        (
-            "antimalware_signature_age_days",
-            windows::antimalware_signature_age_days,
-        ),
-        (
-            "antimalware_full_scan_age_days",
-            windows::antimalware_full_scan_age_days,
-        ),
-        ("web_protection", windows::web_protection),
+        ("antimalware_signature_age_days", || {
+            windows::antimalware_signature_age_days().value
+        }),
+        ("antimalware_full_scan_age_days", || {
+            windows::antimalware_full_scan_age_days().value
+        }),
+        ("web_protection", || windows::web_protection().value),
         ("log_oldest_record_days", || {
             windows::log_oldest_record_days().value
         }),
         ("process_audit", || windows::process_audit().value),
         ("remote_wipe", common::not_applicable),
-        ("powershell_logging", windows::powershell_logging),
+        ("powershell_logging", || windows::powershell_logging().value),
         ("log_cleared", || windows::log_cleared().value),
         ("password_min_length", windows::password_min_length),
     ];

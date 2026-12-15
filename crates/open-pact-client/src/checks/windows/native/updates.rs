@@ -19,7 +19,7 @@ pub(super) fn auto_updates(ctx: &Ctx) -> Output {
     if let Err(error) = &agent {
         out.note("Windows Update agent", error);
     }
-    let value = updates::auto_updates(&Sources {
+    let (value, why) = updates::auto_updates_with_why(&Sources {
         policy: &|key, name| registry::policy_value(&Root::Machine, key, name),
         notification_level: &|| {
             let settings = agent.as_ref().ok()?;
@@ -32,6 +32,7 @@ pub(super) fn auto_updates(ctx: &Ctx) -> Output {
         local_to_utc: &localtime::local_to_utc,
     });
     out.emit("os_auto_updates", value);
+    out.emit("os_auto_updates_why", why);
     out
 }
 
