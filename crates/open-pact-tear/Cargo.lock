@@ -761,6 +761,7 @@ dependencies = [
  "open-pact-core",
  "postgres",
  "rcgen",
+ "rustix",
  "serde",
  "serde_json",
  "tear-host",

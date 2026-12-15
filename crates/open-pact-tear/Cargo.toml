@@ -23,6 +23,8 @@ rcgen = { version = "0.14", default-features = false, features = ["crypto", "aws
 x509-parser = "0.18"
 tempfile = "3"
 base64 = "0.23"
+# Already in the lock file through tempfile; sets O_NONBLOCK on the pipes of the held client.
+rustix = { version = "1", features = ["fs"] }
 
 [lints.rust]
 unsafe_code = "forbid"
