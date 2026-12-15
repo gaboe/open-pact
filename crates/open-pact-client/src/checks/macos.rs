@@ -990,7 +990,7 @@ mod cause_tests {
     use open_pact_core::ControlValue;
 
     #[test]
-    fn filevault_off_is_the_cause_of_an_unencrypted_disk() {
+    fn filevault_off_gives_the_value_none_and_the_cause_filevault_off() {
         let off = disk_encryption_from(Some("FileVault is Off."));
         assert_eq!(off.value, ControlValue::from("none"));
         assert_eq!(off.causes, vec![Cause::FileVaultOff]);

@@ -42,7 +42,7 @@ pub enum Cause {
     GatekeeperOff,
     /// macOS: the automatic update switch "Check for updates" is off.
     MacUpdateCheckOff,
-    /// macOS: the automatic update switch "Install Security Responses and system files" is off.
+    /// macOS: the automatic update switch "Install system data files and security updates" is off.
     /// The check reads two keys of it, and both belong to this one switch.
     MacUpdateSystemFilesOff,
     /// macOS: this Mac runs a release that is no longer supported. `version` is what it reports.
@@ -141,7 +141,7 @@ impl fmt::Display for Cause {
                 f.write_str("The automatic update switch 'Check for updates' is turned off.")
             }
             Cause::MacUpdateSystemFilesOff => f.write_str(
-                "The automatic update switch 'Install Security Responses and system files' is turned off.",
+                "The automatic update switch 'Install system data files and security updates' is turned off.",
             ),
             Cause::MacVersion { version } => write!(
                 f,

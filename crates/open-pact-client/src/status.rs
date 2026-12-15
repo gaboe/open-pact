@@ -75,6 +75,11 @@ pub struct ClaimEvidence {
     pub manifest: Option<ManifestHash>,
     pub os: Option<open_pact_core::Os>,
     pub results: std::collections::BTreeMap<String, open_pact_core::ControlValue>,
+    /// What the scheduled job of the user found behind the values of `results` that fail, read from
+    /// the state of the job. Only a control whose value there is the value of this claim has causes.
+    /// The claim and its log never hold them.
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub causes: std::collections::BTreeMap<String, Vec<crate::checks::Cause>>,
 }
 
 #[derive(Debug, Serialize)]
@@ -538,6 +543,13 @@ async fn collect_with_pending(
     }
     if let Err(error) = report.read_claim(home, &enrolment, manifest.as_ref(), now, &command) {
         report.damaged("claims.jsonl", &error, &command);
+    }
+    // A SYSTEM job gives its causes through `schedule.system_job_causes`.
+    if !config_damaged
+        && config.run_as == RunAs::User
+        && let Some(claim) = report.last_claim.as_mut()
+    {
+        claim.causes = crate::schedule::user_job_causes(home, &claim.results);
     }
     if online {
         match if config_damaged {
@@ -1130,6 +1142,7 @@ impl Report {
             manifest: claim.map(|claim| claim.manifest.clone()),
             os: claim.map(|claim| claim.os),
             results: claim.map(|claim| claim.results.clone()).unwrap_or_default(),
+            causes: Default::default(),
         };
         // The span counts from the send time; the labels name the response time.
         let counted_from = evidence.sent_at.as_deref().unwrap_or(&record.time);

@@ -115,11 +115,11 @@ A failing macOS control card shows the fact that the check read (its cause) and 
 | `firewall` | The firewall is turned off | Turn on the firewall. Opens Network, Firewall. |
 | `sip_enabled` | System Integrity Protection is off, or one of its protections is off while it is on | Start in Recovery and run `csrutil enable`. The card has a button that copies the command. No settings page. |
 | `gatekeeper` | Gatekeeper is turned off | Run `sudo spctl --global-enable` in Terminal. The card has a button that copies the command. |
-| `os_auto_updates` | The switch `Check for updates` is off; or the switch `Install Security Responses and system files` is off (the check reads two keys of it, `ConfigDataInstall` and `CriticalUpdateInstall`). Each off switch is a cause | Turn on that switch. Opens Software Update. The check does not read the switches for downloading and for installing macOS updates. |
+| `os_auto_updates` | The switch `Check for updates` is off; or the switch `Install system data files and security updates` is off (the check reads two keys of it, `ConfigDataInstall` and `CriticalUpdateInstall`). Each off switch is a cause | Turn on that switch. Opens Software Update. The check does not read the switches for downloading and for installing macOS updates. |
 | `os_supported` | This Mac runs macOS 13 or older | Install macOS 14 or newer. Opens Software Update. |
 | `os_patch_age_days` | The last macOS update and its date; or no macOS update in the install history. A `plutil` that fails to read the history gives `unknown` with no cause, never "no update" | Install the latest macOS update. Opens Software Update. |
 | `auto_login` | Automatic login is on for an account | Turn off automatic login. Opens Users & Groups. |
-| `work_account` | The account is an administrator | Make the account a standard user. Opens Users & Groups. |
+| `work_account` | The account is an administrator | Make the account a standard user: turn off `Allow this user to administer this computer` in the (i) of the account. Opens Users & Groups. |
 | `antimalware_active`, `antimalware_realtime` | XProtect files are missing; XProtect is turned off (tell IT); the scan service is not registered or its last run failed | Install the macOS updates. Opens Software Update. |
 | `antimalware_signature_age_days` | The installed XProtect data (version and date); an XProtect update that is pending | Install the pending XProtect update. Opens Software Update. |
 | `antimalware_full_scan_age_days` | The last finished XProtect scan and its date; no finished scan in 7 days | Nothing to set: macOS runs this scan on its own. |

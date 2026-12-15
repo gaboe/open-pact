@@ -790,6 +790,8 @@ fn macos_at(machine: Machine<'_>, run: Run<'_>) -> (&'static str, Vec<Cause>) {
     let mut causes = vec![];
     // Browsers that only their profile can decide, in the background job.
     let mut left_to_profile = vec![];
+    // The app has a remembered `off` for those browsers.
+    let mut stored_off = false;
     for (name, data, domain, edge) in [
         ("Google Chrome", "Google/Chrome", "com.google.Chrome", false),
         (
@@ -875,18 +877,22 @@ fn macos_at(machine: Machine<'_>, run: Run<'_>) -> (&'static str, Vec<Cause>) {
                 causes.push(Cause::NeedsForegroundCheck);
             }
             // The remembered value covers every browser that the profile decides, so it names none.
-            Protection::Off => causes.push(Cause::NeedsForegroundCheck),
+            // It is the only evidence of the `off`, so a fresh check comes before the steps of
+            // a browser that cannot be read.
+            Protection::Off => {
+                causes.push(Cause::NeedsForegroundCheck);
+                stored_off = true;
+            }
             Protection::On => {}
         }
         states.push(state);
     }
     // The steps of the first cause that has any decide, so a browser that is off comes before one
-    // that cannot be read.
-    causes.sort_by_key(|cause| {
-        !matches!(
-            cause,
-            Cause::BrowserOff { .. } | Cause::BrowserPolicyOff { .. }
-        )
+    // that cannot be read, and a stored `off` that needs a fresh check comes before both.
+    causes.sort_by_key(|cause| match cause {
+        Cause::BrowserOff { .. } | Cause::BrowserPolicyOff { .. } => 0,
+        Cause::NeedsForegroundCheck if stored_off => 1,
+        _ => 2,
     });
     (web_protection(&states), causes)
 }
@@ -2287,6 +2293,38 @@ mod background_tests {
         };
         assert_eq!(mac.at(off), "off");
         assert_eq!(mac.causes(off), vec![Cause::NeedsForegroundCheck]);
+    }
+
+    #[test]
+    fn a_remembered_off_asks_for_a_check_before_an_unreadable_browser_sends_the_user_away() {
+        let mac = Mac::new();
+        mac.install("Google Chrome");
+        let app = mac.install("Firefox");
+        let file = app.join("Contents/Resources/distribution/policies.json");
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, "not json").unwrap();
+        let off = Run::Background {
+            web_protection: Some("off"),
+        };
+        assert_eq!(
+            mac.causes(off),
+            vec![
+                Cause::NeedsForegroundCheck,
+                Cause::BrowserUnreadable {
+                    browser: "Firefox".to_owned()
+                },
+            ]
+        );
+        // With nothing remembered, the unreadable browser keeps its own steps first.
+        assert_eq!(
+            mac.causes(NOTHING_REMEMBERED),
+            vec![
+                Cause::BrowserUnreadable {
+                    browser: "Firefox".to_owned()
+                },
+                Cause::NeedsForegroundCheck,
+            ]
+        );
     }
 
     #[test]

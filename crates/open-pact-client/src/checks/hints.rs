@@ -176,7 +176,7 @@ fn cause_fix(check: &str, os: Os, required: Option<&Accepted>, cause: &Cause) ->
         }),
         ("os_auto_updates", Os::Macos, Cause::MacUpdateSystemFilesOff) => Some(Fix {
             steps: Cow::Borrowed(
-                "Turn on 'Install Security Responses and system files': System Settings > General > Software Update > Automatic Updates (i).",
+                "Turn on 'Install system data files and security updates': System Settings > General > Software Update > Automatic Updates (i).",
             ),
             pane: Some(Pane::MacSoftwareUpdate),
             command: None,
@@ -194,7 +194,7 @@ fn cause_fix(check: &str, os: Os, required: Option<&Accepted>, cause: &Cause) ->
         ),
         ("work_account", Os::Macos, Cause::AdminAccount) => Some(Fix {
             steps: Cow::Borrowed(
-                "Make this account a standard user: System Settings > Users & Groups > the account > Account type > Standard. Keep a second administrator first.",
+                "Make this account a standard user: System Settings > Users & Groups > the (i) next to the account > turn off 'Allow this user to administer this computer'. Keep a second administrator first.",
             ),
             pane: Some(Pane::MacUsers),
             command: None,
@@ -297,7 +297,7 @@ fn browser_steps(browser: &str) -> Option<&'static str> {
             Some("Turn on Safe Browsing in Brave: Settings > Privacy and security > Security.")
         }
         "Firefox" => Some(
-            "Turn on the warnings against deceptive content in Firefox: Settings > Privacy & Security > Deceptive Content and Dangerous Software Protection.",
+            "Turn on the warnings against deceptive content in Firefox: Settings > Privacy & Security > Deceptive Content and Dangerous Software Protection. If it is off again after a restart, delete the 'browser.safebrowsing' lines from the file user.js in the Firefox profile folder. about:support shows where it is.",
         ),
         _ => None,
     }
@@ -428,7 +428,7 @@ fn fix_hint_text(check: &str, value: &str, os: Os, version: u32) -> Option<&'sta
     }
     match (check, os) {
         ("work_account", Os::Macos) => Some(
-            "Make this account a standard user: System Settings > Users & Groups > the account > Account type > Standard. Keep a second administrator first.",
+            "Make this account a standard user: System Settings > Users & Groups > the (i) next to the account > turn off 'Allow this user to administer this computer'. Keep a second administrator first.",
         ),
         ("remote_wipe", Os::Macos) => {
             Some("Turn on Find My Mac: System Settings > Apple Account > iCloud > Find My Mac.")
@@ -820,7 +820,7 @@ mod tests {
         assert!(
             files
                 .steps
-                .contains("'Install Security Responses and system files'"),
+                .contains("'Install system data files and security updates'"),
             "{}",
             files.steps
         );

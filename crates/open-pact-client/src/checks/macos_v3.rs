@@ -79,7 +79,7 @@ pub fn os_auto_updates() -> Reading {
 }
 
 /// The reading of `os_auto_updates`. Each switch that is off is a cause: `ConfigDataInstall` and
-/// `CriticalUpdateInstall` are both the one switch "Install Security Responses and system files".
+/// `CriticalUpdateInstall` are both the one switch "Install system data files and security updates".
 fn update_reading(check: UpdateSetting, data: UpdateSetting, critical: UpdateSetting) -> Reading {
     let value = parse_update_flags(check, data, critical);
     let mut causes = Vec::new();

@@ -5083,7 +5083,7 @@ pub(crate) fn read_system_job_last_check(home: &Home) -> Option<i64> {
 
 /// The facts of the job state that the account of the job may read.
 #[derive(Deserialize)]
-struct SystemJobSeen {
+struct JobSeen {
     last_check: Option<i64>,
     #[serde(default)]
     last_results: Option<BTreeMap<String, open_pact_core::ControlValue>>,
@@ -5091,7 +5091,7 @@ struct SystemJobSeen {
     last_causes: Option<BTreeMap<String, Vec<crate::checks::Cause>>>,
 }
 
-impl SystemJobSeen {
+impl JobSeen {
     /// What the job measured at its last check: the value of each control, and the causes behind
     /// the values that fail. A state of an older client has no causes.
     fn found(self) -> crate::checks::Found {
@@ -5102,9 +5102,31 @@ impl SystemJobSeen {
     }
 }
 
-fn read_system_job_state(home: &Home) -> Option<SystemJobSeen> {
+/// The causes that the job of the user found behind the values of a claim: those of a control whose
+/// value in the saved state is the value of the claim, so a cause never explains another value.
+pub(crate) fn user_job_causes(
+    home: &Home,
+    results: &BTreeMap<String, open_pact_core::ControlValue>,
+) -> BTreeMap<String, Vec<crate::checks::Cause>> {
+    let seen = job_state_home(home, RunAs::User, Path::new(""))
+        .ok()
+        .and_then(|state_home| state_home.read_json::<JobSeen>(STATE).ok().flatten());
+    let found = seen.map(JobSeen::found).unwrap_or_default();
+    found
+        .causes
+        .into_iter()
+        .filter(|(id, _)| {
+            found
+                .results
+                .get(id)
+                .is_some_and(|value| results.get(id) == Some(value))
+        })
+        .collect()
+}
+
+fn read_system_job_state(home: &Home) -> Option<JobSeen> {
     system_job_state_folder(home)?
-        .read_json::<SystemJobSeen>(STATE)
+        .read_json::<JobSeen>(STATE)
         .ok()
         .flatten()
 }
@@ -10949,12 +10971,11 @@ Write-Output 'limited_uninstall_removed_task_without_protected_access'
                 open_pact_core::ControlValue::Integer(12),
             ),
         ]));
-        let seen: SystemJobSeen =
-            serde_json::from_str(&serde_json::to_string(&state).unwrap()).unwrap();
+        let seen: JobSeen = serde_json::from_str(&serde_json::to_string(&state).unwrap()).unwrap();
         assert_eq!(seen.last_check, Some(1_800_000_000));
         assert_eq!(seen.last_results, state.last_results);
         // A state of an older client has no results: the reader sees none, not a failure.
-        let old: SystemJobSeen = serde_json::from_str(r#"{"last_check":5}"#).unwrap();
+        let old: JobSeen = serde_json::from_str(r#"{"last_check":5}"#).unwrap();
         assert_eq!(old.last_results, None);
         assert_eq!(old.last_causes, None);
     }
@@ -10962,7 +10983,7 @@ Write-Output 'limited_uninstall_removed_task_without_protected_access'
     #[test]
     fn the_time_the_values_and_the_causes_come_from_one_state_file() {
         let text = r#"{"last_check":7,"last_results":{"screen_lock":"none"},"last_causes":{"screen_lock":[{"kind":"saver_none"}]}}"#;
-        let seen: SystemJobSeen = serde_json::from_str(text).unwrap();
+        let seen: JobSeen = serde_json::from_str(text).unwrap();
         assert_eq!(seen.last_check, Some(7));
         let found = seen.found();
         assert_eq!(found.results.len(), 1);
@@ -10971,10 +10992,37 @@ Write-Output 'limited_uninstall_removed_task_without_protected_access'
             vec![crate::checks::Cause::SaverNone]
         );
         // A state of an older client has values and no causes.
-        let old: SystemJobSeen =
+        let old: JobSeen =
             serde_json::from_str(r#"{"last_check":5,"last_results":{"screen_lock":"none"}}"#)
                 .unwrap();
         assert!(old.found().causes.is_empty());
+    }
+
+    #[test]
+    fn the_causes_of_the_job_of_the_user_follow_the_value_of_the_claim() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home(dir.path().to_path_buf());
+        let text = r#"{"last_check":7,"last_results":{"web_protection":"unknown","screen_lock":"none"},"last_causes":{"web_protection":[{"kind":"needs_foreground_check"}],"screen_lock":[{"kind":"saver_none"}]}}"#;
+        std::fs::write(dir.path().join(STATE), text).unwrap();
+        let claim = BTreeMap::from([
+            ("web_protection".to_owned(), "unknown".into()),
+            // The claim holds another value than the job measured: the cause is not its own.
+            (
+                "screen_lock".to_owned(),
+                open_pact_core::ControlValue::Integer(5),
+            ),
+        ]);
+        assert_eq!(
+            user_job_causes(&home, &claim),
+            BTreeMap::from([(
+                "web_protection".to_owned(),
+                vec![crate::checks::Cause::NeedsForegroundCheck]
+            )])
+        );
+        // A home without a state gives none.
+        let nothing = tempfile::tempdir().unwrap();
+        let empty = Home(nothing.path().to_path_buf());
+        assert!(user_job_causes(&empty, &claim).is_empty());
     }
 
     #[test]
@@ -10995,14 +11043,14 @@ Write-Output 'limited_uninstall_removed_task_without_protected_access'
             vec![crate::checks::Cause::SaverNone],
         )]));
         let text = serde_json::to_string(&state).unwrap();
-        let seen: SystemJobSeen = serde_json::from_str(&text).unwrap();
+        let seen: JobSeen = serde_json::from_str(&text).unwrap();
         assert_eq!(seen.last_causes, state.last_causes);
         let again: State = serde_json::from_str(&text).unwrap();
         assert_eq!(again.last_causes, state.last_causes);
         // A kind that a newer client wrote reads as `Other`; the state still reads.
         let newer =
             r#"{"last_check":5,"last_causes":{"screen_lock":[{"kind":"saver_on_the_moon"}]}}"#;
-        let seen: SystemJobSeen = serde_json::from_str(newer).unwrap();
+        let seen: JobSeen = serde_json::from_str(newer).unwrap();
         assert_eq!(
             seen.last_causes.unwrap()["screen_lock"],
             vec![crate::checks::Cause::Other]

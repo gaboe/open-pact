@@ -72,6 +72,7 @@ fn base() -> Report {
             source: "saved on this device; not refreshed".into(),
         },
         last_claim: Some(ClaimEvidence {
+            causes: Default::default(),
             sent_at: Some("2026-11-16T10:53:00Z".into()),
             response_at: "2026-11-16T10:53:00Z".into(),
             response: "accepted".into(),
@@ -210,6 +211,7 @@ fn online() -> Report {
         consent_deadline: None,
     });
     report.last_claim = Some(ClaimEvidence {
+        causes: Default::default(),
         sent_at: Some("2026-11-16T14:10:35Z".into()),
         response_at: "2026-11-16T14:10:35Z".into(),
         response: "accepted".into(),
@@ -314,6 +316,7 @@ pub fn report_current_state() -> Report {
     let mut report = online();
     report.limitations = Vec::new();
     report.last_claim = Some(ClaimEvidence {
+        causes: Default::default(),
         sent_at: Some("2026-11-16T10:00:00Z".into()),
         response_at: "2026-11-16T10:00:00Z".into(),
         response: "denied".into(),
@@ -360,6 +363,7 @@ pub fn report_screen_lock() -> Report {
     let mut report = online();
     report.limitations = Vec::new();
     report.last_claim = Some(ClaimEvidence {
+        causes: Default::default(),
         sent_at: Some("2026-11-16T10:00:00Z".into()),
         response_at: "2026-11-16T10:00:00Z".into(),
         response: "denied".into(),
@@ -475,6 +479,7 @@ pub fn report_denied() -> Report {
         response: Some("denied".into()),
     });
     report.last_claim = Some(ClaimEvidence {
+        causes: Default::default(),
         sent_at: Some(check.sent_at.clone()),
         response_at: check.sent_at.clone(),
         response: "denied".into(),
@@ -547,6 +552,7 @@ fn why_report_on(
         consent_deadline: None,
     });
     report.last_claim = Some(ClaimEvidence {
+        causes: Default::default(),
         sent_at: Some("2026-11-16T10:00:00Z".into()),
         response_at: "2026-11-16T10:00:00Z".into(),
         response: "denied".into(),
@@ -805,6 +811,7 @@ pub fn report_card_fix() -> Report {
     sign_card_manifest(&mut report);
     report.limitations = Vec::new();
     report.last_claim = Some(ClaimEvidence {
+        causes: Default::default(),
         sent_at: Some("2026-11-16T10:53:00Z".into()),
         response_at: "2026-11-16T10:53:00Z".into(),
         response: "accepted".into(),
@@ -969,6 +976,7 @@ pub fn report_card_good() -> Report {
     report.exit_code = 0;
     report.issues = Vec::new();
     report.last_claim = Some(ClaimEvidence {
+        causes: Default::default(),
         sent_at: Some("2026-11-16T10:53:00Z".into()),
         response_at: "2026-11-16T10:53:00Z".into(),
         response: "accepted".into(),

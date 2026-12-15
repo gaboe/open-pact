@@ -1813,8 +1813,8 @@ const LIBRARY: &[(&str, &str)] = &[
         "Tento účet je správce.",
     ),
     (
-        "Make this account a standard user: System Settings > Users & Groups > the account > Account type > Standard. Keep a second administrator first.",
-        "Převeďte tento účet na standardního uživatele: Nastavení systému > Uživatelé a skupiny > účet > Typ účtu > Standardní. Nejdřív nechte jiného správce.",
+        "Make this account a standard user: System Settings > Users & Groups > the (i) next to the account > turn off 'Allow this user to administer this computer'. Keep a second administrator first.",
+        "Převeďte tento účet na standardního uživatele: Nastavení systému > Uživatelé a skupiny > (i) u účtu > vypněte 'Povolit tomuto uživateli správu počítače'. Nejdřív nechte jiného správce.",
     ),
     ("FileVault is off.", "FileVault je vypnutý."),
     ("The firewall is turned off.", "Brána firewall je vypnutá."),
@@ -1831,8 +1831,8 @@ const LIBRARY: &[(&str, &str)] = &[
         "Přepínač automatických aktualizací 'Zkontrolovat aktualizace' je vypnutý.",
     ),
     (
-        "The automatic update switch 'Install Security Responses and system files' is turned off.",
-        "Přepínač automatických aktualizací 'Instalovat odpovědi zabezpečení a systémové soubory' je vypnutý.",
+        "The automatic update switch 'Install system data files and security updates' is turned off.",
+        "Přepínač automatických aktualizací 'Instalovat systémové soubory a bezpečnostní aktualizace' je vypnutý.",
     ),
     (
         "This Mac runs macOS {}. That version is no longer supported.",
@@ -1951,8 +1951,8 @@ const LIBRARY: &[(&str, &str)] = &[
         "Zapněte Bezpečné procházení v Brave: Nastavení > Soukromí a zabezpečení > Zabezpečení.",
     ),
     (
-        "Turn on the warnings against deceptive content in Firefox: Settings > Privacy & Security > Deceptive Content and Dangerous Software Protection.",
-        "Zapněte varování před klamavým obsahem ve Firefoxu: Nastavení > Ochrana soukromí a zabezpečení > Ochrana před klamavým obsahem a nebezpečným softwarem.",
+        "Turn on the warnings against deceptive content in Firefox: Settings > Privacy & Security > Deceptive Content and Dangerous Software Protection. If it is off again after a restart, delete the 'browser.safebrowsing' lines from the file user.js in the Firefox profile folder. about:support shows where it is.",
+        "Zapněte varování před klamavým obsahem ve Firefoxu: Nastavení > Ochrana soukromí a zabezpečení > Ochrana před klamavým obsahem a nebezpečným softwarem. Pokud je po restartu zase vypnuté, smažte řádky 'browser.safebrowsing' ze souboru user.js ve složce profilu Firefoxu. Kde je, ukáže about:support.",
     ),
     (
         "Open the browser once, then press Check now in this app.",
@@ -1983,8 +1983,8 @@ const LIBRARY: &[(&str, &str)] = &[
         "Zapněte 'Zkontrolovat aktualizace': Nastavení systému > Obecné > Aktualizace softwaru > Automatické aktualizace (i).",
     ),
     (
-        "Turn on 'Install Security Responses and system files': System Settings > General > Software Update > Automatic Updates (i).",
-        "Zapněte 'Instalovat odpovědi zabezpečení a systémové soubory': Nastavení systému > Obecné > Aktualizace softwaru > Automatické aktualizace (i).",
+        "Turn on 'Install system data files and security updates': System Settings > General > Software Update > Automatic Updates (i).",
+        "Zapněte 'Instalovat systémové soubory a bezpečnostní aktualizace': Nastavení systému > Obecné > Aktualizace softwaru > Automatické aktualizace (i).",
     ),
     (
         "Turn on automatic updates: System Settings > General > Software Update > Automatic Updates (i).",
