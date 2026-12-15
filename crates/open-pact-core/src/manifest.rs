@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
@@ -610,12 +610,9 @@ impl VpnProbes {
                     .into(),
             );
         }
-        for (index, probe) in probes.iter().enumerate() {
-            if probes
-                .iter()
-                .take(index)
-                .any(|earlier| earlier.address == probe.address)
-            {
+        let mut addresses = HashSet::new();
+        for probe in &probes {
+            if !addresses.insert(&probe.address) {
                 return Err(format!(
                     "schedule.vpn.probes lists \"{}\" twice: give each address once",
                     probe.address
@@ -636,7 +633,7 @@ impl VpnProbes {
 }
 
 /// The address that answers only on the company VPN.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Probe {
     pub address: ProbeAddress,
     /// With a name, the probe also needs a TLS certificate that is valid for it.
@@ -1319,7 +1316,7 @@ fn dns_name_ok(raw: &str) -> bool {
 
 /// A `host:port`, checked once. The host is a DNS name, an IPv4 address or a bracketed IPv6
 /// address.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
 pub struct ProbeAddress(String);
 
@@ -1370,7 +1367,7 @@ impl fmt::Display for ProbeAddress {
 }
 
 /// The DNS name that the probe's TLS certificate must carry, checked once.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
 pub struct ProbeName(String);
 

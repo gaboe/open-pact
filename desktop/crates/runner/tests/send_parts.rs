@@ -479,3 +479,75 @@ fn an_indexed_probe_key_names_the_probes_field() {
         Some(manifest::Field::VpnProbes)
     );
 }
+
+const TWO_PROBES: &str = "manifest_version = 1
+
+[schedule.vpn]
+probes = [
+  { address = \"10.0.0.1:443\" }, # first line
+  { address = \"10.0.0.1:53\" },
+] # one answer is enough
+interval = \"1h\"
+";
+
+const OLD_PROBE_KEYS: &str = "manifest_version = 1
+
+[schedule.vpn]
+probe = \"10.0.0.1:443\"
+probe_name = \"vpn.example.org\"
+interval = \"1h\" # hourly
+";
+
+#[test]
+fn editing_one_probe_keeps_the_comments_of_the_other_entries() {
+    let text = manifest::set_probe_text(TWO_PROBES, 1, manifest::ProbeKey::Address, "10.0.0.2:53")
+        .unwrap();
+    assert!(text.contains("# first line"), "{text}");
+    assert!(text.contains("# one answer is enough"), "{text}");
+    let vpn = form(&text).schedule.unwrap().vpn.unwrap();
+    assert_eq!(vpn.probes[1].address, "10.0.0.2:53");
+}
+
+#[test]
+fn adding_a_probe_keeps_the_comments_of_the_other_entries() {
+    let text = manifest::add_probe(TWO_PROBES).unwrap();
+    assert!(text.contains("# first line"), "{text}");
+    assert!(text.contains("# one answer is enough"), "{text}");
+    assert_eq!(form(&text).schedule.unwrap().vpn.unwrap().probes.len(), 3);
+}
+
+#[test]
+fn removing_a_probe_keeps_the_comments_of_the_other_entries() {
+    let text = manifest::remove_probe(TWO_PROBES, 1).unwrap();
+    assert!(text.contains("# first line"), "{text}");
+    assert!(text.contains("# one answer is enough"), "{text}");
+    assert_eq!(form(&text).schedule.unwrap().vpn.unwrap().probes.len(), 1);
+}
+
+#[test]
+fn the_first_edit_of_an_old_probe_table_keeps_the_interval_comment() {
+    let text = manifest::set_send_text(OLD_PROBE_KEYS, SendPart::Vpn, "interval", "2h").unwrap();
+    assert!(text.contains("interval = \"2h\" # hourly"), "{text}");
+    let text = manifest::set_probe_text(
+        OLD_PROBE_KEYS,
+        0,
+        manifest::ProbeKey::Address,
+        "10.0.0.2:443",
+    )
+    .unwrap();
+    assert!(text.contains("# hourly"), "{text}");
+    let vpn = form(&text).schedule.unwrap().vpn.unwrap();
+    assert_eq!(vpn.probes[0].address, "10.0.0.2:443");
+}
+
+#[test]
+fn an_interval_edit_of_an_old_probe_table_is_no_other_edit() {
+    let after = manifest::set_send_text(OLD_PROBE_KEYS, SendPart::Vpn, "interval", "2h").unwrap();
+    let changes = manifest::changes_between(OLD_PROBE_KEYS, &after);
+    assert!(
+        changes
+            .iter()
+            .all(|change| !change.starts_with("Other edits")),
+        "{changes:?}"
+    );
+}

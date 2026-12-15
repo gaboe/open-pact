@@ -12025,13 +12025,17 @@ Write-Output 'refused'
                 .unwrap(),
             name: None,
         };
-        let started = std::time::Instant::now();
-        assert!(any_vpn_up(&[slow, fast], &std::env::current_exe().unwrap()).await);
-        assert!(
-            started.elapsed() < std::time::Duration::from_secs(4),
-            "waited {:?} for the probes",
-            started.elapsed()
-        );
+        // Both orders: a probe run from the end of the list alone passes only one of them.
+        let exe = std::env::current_exe().unwrap();
+        for probes in [[slow.clone(), fast.clone()], [fast.clone(), slow.clone()]] {
+            let started = std::time::Instant::now();
+            assert!(any_vpn_up(&probes, &exe).await);
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(4),
+                "waited {:?} for the probes in the order {probes:?}",
+                started.elapsed()
+            );
+        }
     }
 
     #[tokio::test]

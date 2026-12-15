@@ -646,20 +646,20 @@ fn probe_list(rows: &[ProbeRow]) -> String {
         .join(" or ")
 }
 
-/// The `probes` list as an array of inline tables. A name is written only when it is set.
+/// The `probes` list as an array of inline tables.
 fn probes_item(rows: &[ProbeRow]) -> Item {
-    let array: Array = rows
-        .iter()
-        .map(|row| {
-            let mut inline = InlineTable::new();
-            inline.insert("address", Value::from(row.address.as_str()));
-            if !row.name.is_empty() {
-                inline.insert("name", Value::from(row.name.as_str()));
-            }
-            Value::InlineTable(inline)
-        })
-        .collect();
+    let array: Array = rows.iter().map(probe_value).collect();
     Item::Value(Value::Array(array))
+}
+
+/// One address row as an inline table. A name is written only when it is set.
+fn probe_value(row: &ProbeRow) -> Value {
+    let mut inline = InlineTable::new();
+    inline.insert("address", Value::from(row.address.as_str()));
+    if !row.name.is_empty() {
+        inline.insert("name", Value::from(row.name.as_str()));
+    }
+    Value::InlineTable(inline)
 }
 
 fn or_default(item: Option<&Item>, default: &str) -> String {
@@ -1618,7 +1618,7 @@ fn differing(
 /// The keys that differ between two manifests and that the form does not edit: "log",
 /// "firewall.output" and so on. Both texts must parse.
 pub fn other_edits(before: &str, after: &str) -> Vec<String> {
-    let read = |text: &str| toml_edit::de::from_str::<serde_json::Value>(text).ok();
+    let read = |text: &str| toml_edit::de::from_str::<serde_json::Value>(&listed_text(text)).ok();
     let (Some(old), Some(new)) = (read(before), read(after)) else {
         return Vec::new();
     };
@@ -2078,7 +2078,7 @@ fn array_of(items: &[String]) -> Value {
 
 /// Adds an item behind the last one. In a list with one item per line the new item gets its own
 /// line, and a comment after the last comma stays with the item it follows.
-fn push_item(array: &mut Array, item: &str) {
+fn push_item(array: &mut Array, item: Value) {
     let last_prefix = array
         .iter()
         .last()
@@ -2097,9 +2097,60 @@ fn push_item(array: &mut Array, item: &str) {
     } else {
         format!("\n{indent}")
     };
-    let mut value = Value::from(item);
+    let mut value = item;
     value.decor_mut().set_prefix(carried);
     array.push_formatted(value);
+}
+
+/// The text before a value, as toml_edit keeps it.
+fn prefix_text(value: &Value) -> String {
+    value
+        .decor()
+        .prefix()
+        .and_then(|raw| raw.as_str())
+        .unwrap_or_default()
+        .to_owned()
+}
+
+/// Splits a prefix at the end of its first line: the part on the line of the item before, and the rest.
+fn split_line(text: &str) -> (&str, &str) {
+    text.split_at(text.find('\n').unwrap_or(text.len()))
+}
+
+/// Removes the item at `at`. A comment after the comma of the item before stays on its line, so
+/// it moves to the item that follows, or to the end of the list. A comment on the line of the
+/// removed item goes with it. When the first item goes on a single line, the next one takes its
+/// line start.
+fn remove_at(array: &mut Array, at: usize) {
+    let removed = array.remove(at);
+    let before = prefix_text(&removed);
+    let (line, _) = split_line(&before);
+    let carry = if at > 0 && line.contains('#') {
+        line.to_owned()
+    } else {
+        String::new()
+    };
+    let Some(next_text) = array.get(at).map(prefix_text) else {
+        if !carry.is_empty() {
+            let trailing = format!("{carry}{}", array.trailing().as_str().unwrap_or_default());
+            array.set_trailing(trailing.as_str());
+        }
+        return;
+    };
+    let (next_line, next_rest) = split_line(&next_text);
+    let own = if next_line.contains('#') {
+        next_rest
+    } else {
+        next_text.as_str()
+    };
+    let prefix = if at == 0 && !before.contains('\n') {
+        before.clone()
+    } else {
+        format!("{carry}{own}")
+    };
+    if let Some(next) = array.get_mut(at) {
+        next.decor_mut().set_prefix(prefix);
+    }
 }
 
 /// Changes a list to hold `items`: drops the strings that are no longer listed and adds the new
@@ -2113,17 +2164,7 @@ fn edit_list(array: &mut Array, items: &[String]) {
         if !gone {
             continue;
         }
-        let removed = array.remove(at);
-        let prefix = removed.decor().prefix().cloned();
-        if at == 0 {
-            let single_line = prefix
-                .as_ref()
-                .and_then(|prefix| prefix.as_str())
-                .is_some_and(|prefix| !prefix.contains('\n'));
-            if let (true, Some(prefix), Some(next)) = (single_line, prefix, array.get_mut(0)) {
-                next.decor_mut().set_prefix(prefix);
-            }
-        }
+        remove_at(array, at);
     }
     if array.is_empty() {
         array.set_trailing("");
@@ -2134,7 +2175,7 @@ fn edit_list(array: &mut Array, items: &[String]) {
         .filter_map(|value| value.as_str().map(str::to_owned))
         .collect();
     for item in items.iter().filter(|item| !listed.contains(item)) {
-        push_item(array, item);
+        push_item(array, Value::from(item.as_str()));
     }
 }
 
@@ -2173,22 +2214,43 @@ fn converted(text: &str) -> Result<DocumentMut, String> {
                 put_part(&mut document, SendPart::Always, always_table(always))?;
             }
         }
-    } else if let Some(vpn) = vpn_with_old_keys(&document) {
-        put_part(&mut document, SendPart::Vpn, vpn_table(&vpn))?;
+    } else {
+        listed(&mut document);
     }
     Ok(document)
 }
 
-/// The VPN part of a draft whose table still has the old keys `probe` or `probe_name`.
-fn vpn_with_old_keys(document: &DocumentMut) -> Option<VpnSend> {
-    let table = document
-        .get("schedule")
-        .and_then(Item::as_table_like)
-        .and_then(|schedule| schedule.get(SendPart::Vpn.table()))
-        .and_then(Item::as_table_like)?;
+/// Writes the address rows of the VPN part as its `probes` list.
+fn listed(document: &mut DocumentMut) {
+    if let Ok(table) = send_table_mut(document, SendPart::Vpn) {
+        list_probes(table);
+    }
+}
+
+/// The text with its VPN address rows written as the `probes` list, so that two texts compare by
+/// their rows. A text that does not parse stays as it is.
+fn listed_text(text: &str) -> String {
+    match document(text) {
+        Ok(mut document) => {
+            listed(&mut document);
+            document.to_string()
+        }
+        Err(_) => text.to_owned(),
+    }
+}
+
+/// Makes `probes` an inline array of the rows the table holds. The old keys `probe` and
+/// `probe_name` become its one row. Every other key of the table keeps its comments.
+fn list_probes(table: &mut dyn TableLike) {
     let old = table.get("probe").is_some() || table.get("probe_name").is_some();
-    old.then(|| read_schedule(document).and_then(|schedule| schedule.vpn))
-        .flatten()
+    let inline = matches!(table.get("probes"), Some(Item::Value(Value::Array(_))));
+    if inline && !old {
+        return;
+    }
+    let rows = probe_rows(&*table);
+    table.remove("probe");
+    table.remove("probe_name");
+    table.insert("probes", probes_item(&rows));
 }
 
 fn vpn_table(vpn: &VpnSend) -> Table {
@@ -2268,24 +2330,16 @@ pub fn set_send_text(text: &str, part: SendPart, key: &str, value: &str) -> Resu
     Ok(document.to_string())
 }
 
-/// The address rows of the VPN part, as the draft holds them.
-fn vpn_rows(document: &DocumentMut) -> Result<Vec<ProbeRow>, String> {
-    read_schedule(document)
-        .and_then(|schedule| schedule.vpn)
-        .map(|vpn| vpn.probes)
-        .ok_or_else(|| "This part of sending is off".to_owned())
+/// The `probes` array of the VPN part. `converted` has written it as an inline array.
+fn probes_mut(document: &mut DocumentMut) -> Result<&mut Array, String> {
+    match send_table_mut(document, SendPart::Vpn)?.get_mut("probes") {
+        Some(Item::Value(Value::Array(array))) => Ok(array),
+        _ => Err("This part of sending has no address list".into()),
+    }
 }
 
-/// Writes the address rows of the VPN part. The `probes` list replaces the old keys.
-fn set_vpn_rows(document: &mut DocumentMut, rows: &[ProbeRow]) -> Result<(), String> {
-    let table = send_table_mut(document, SendPart::Vpn)?;
-    table.remove("probe");
-    table.remove("probe_name");
-    table.insert("probes", probes_item(rows));
-    Ok(())
-}
-
-/// Sets the address or the name of one row of the VPN part. An empty name is no name.
+/// Sets the address or the name of one row in place: the other rows and their comments stay.
+/// An empty name is no name.
 pub fn set_probe_text(
     text: &str,
     index: usize,
@@ -2293,41 +2347,43 @@ pub fn set_probe_text(
     value: &str,
 ) -> Result<String, String> {
     let mut document = converted(text)?;
-    let mut rows = vpn_rows(&document)?;
-    let row = rows
+    let row = probes_mut(&mut document)?
         .get_mut(index)
+        .and_then(Value::as_inline_table_mut)
         .ok_or("This address is not in the list")?;
     match key {
-        ProbeKey::Address => row.address = value.to_owned(),
-        ProbeKey::Name => row.name = value.to_owned(),
+        ProbeKey::Address => put(row, "address", Value::from(value)),
+        ProbeKey::Name if value.is_empty() => {
+            row.remove("name");
+        }
+        ProbeKey::Name => put(row, "name", Value::from(value)),
     }
-    set_vpn_rows(&mut document, &rows)?;
     Ok(document.to_string())
 }
 
 /// Appends an empty address row to the VPN part.
 pub fn add_probe(text: &str) -> Result<String, String> {
     let mut document = converted(text)?;
-    let mut rows = vpn_rows(&document)?;
-    rows.push(ProbeRow::default());
-    set_vpn_rows(&mut document, &rows)?;
+    push_item(
+        probes_mut(&mut document)?,
+        probe_value(&ProbeRow::default()),
+    );
     Ok(document.to_string())
 }
 
 /// Removes one address row. The last row stays: the VPN part needs an address, or it is turned off.
 pub fn remove_probe(text: &str, index: usize) -> Result<String, String> {
     let mut document = converted(text)?;
-    let mut rows = vpn_rows(&document)?;
-    if index >= rows.len() {
+    let array = probes_mut(&mut document)?;
+    if index >= array.len() {
         return Err("This address is not in the list".into());
     }
-    if rows.len() == 1 {
+    if array.len() == 1 {
         return Err(
             "On the company VPN needs at least one address; turn the part off instead".into(),
         );
     }
-    rows.remove(index);
-    set_vpn_rows(&mut document, &rows)?;
+    remove_at(array, index);
     Ok(document.to_string())
 }
 

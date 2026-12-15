@@ -1,7 +1,7 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 
 use crate::manifest::Control;
-use crate::{Manifest, Metadata, OnConnect, Os, Output, Place, Schedule};
+use crate::{Manifest, Metadata, OnConnect, Os, Output, Place, Probe, Schedule};
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum Violation {
@@ -75,10 +75,8 @@ pub fn schedule_widened(old: Option<&Schedule>, new: Option<&Schedule>) -> bool 
             let checks_more = at
                 .into_iter()
                 .any(|place| rises(was.check_period(place), now.check_period(place)));
-            let new_probe = now
-                .probes()
-                .iter()
-                .any(|probe| !was.probes().contains(probe));
+            let known: HashSet<&Probe> = was.probes().iter().collect();
+            let new_probe = now.probes().iter().any(|probe| !known.contains(probe));
             let connects_sooner = was.on_connect() == Some(OnConnect::WaitForInterval)
                 && now.on_connect() == Some(OnConnect::Send);
             sends_more || checks_more || new_probe || connects_sooner
