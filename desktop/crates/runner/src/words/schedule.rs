@@ -26,7 +26,8 @@ pub struct Probe<'a> {
 pub enum Clause<'a> {
     /// On the company VPN: how often it checks and how often it sends at the least.
     Vpn {
-        probe: Probe<'a>,
+        /// One or more addresses, joined with " or " in the sentence; any one answering counts.
+        probes: Vec<Probe<'a>>,
         check_minutes: u32,
         send_minutes: u32,
     },
@@ -123,7 +124,7 @@ fn clause(text: &str) -> Option<Clause<'_>> {
             ", sends at once on connect or when a result gets worse or a failing control passes again, and at least every ",
         )?;
         return Some(Clause::Vpn {
-            probe: probe(probe_text),
+            probes: probe_text.split(" or ").map(probe).collect(),
             check_minutes: minutes(check)?,
             send_minutes: minutes(send)?,
         });
@@ -189,15 +190,40 @@ mod tests {
             policy,
             Policy::Clauses(vec![
                 Clause::Vpn {
-                    probe: Probe {
+                    probes: vec![Probe {
                         name: Some("vpn.example.org"),
                         address: "10.0.0.1:443"
-                    },
+                    }],
                     check_minutes: 5,
                     send_minutes: 60
                 },
                 Clause::Always { minutes: 1440 },
             ])
+        );
+    }
+
+    #[test]
+    fn the_place_form_reads_several_probes() {
+        let both = "on the company VPN (vpn.example.org at 10.0.0.1:443 or 10.0.0.1:53) checks every 5 minutes, sends at once on connect or when a result gets worse or a failing control passes again, and at least every hour.";
+        let (policy, _) = parse(both).expect("a place form");
+        let Policy::Clauses(clauses) = policy else {
+            panic!("the place form has clauses")
+        };
+        let Clause::Vpn { probes, .. } = &clauses[0] else {
+            panic!("the first clause is the VPN part")
+        };
+        assert_eq!(
+            probes,
+            &vec![
+                Probe {
+                    name: Some("vpn.example.org"),
+                    address: "10.0.0.1:443"
+                },
+                Probe {
+                    name: None,
+                    address: "10.0.0.1:53"
+                },
+            ]
         );
     }
 

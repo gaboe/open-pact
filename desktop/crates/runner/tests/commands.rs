@@ -249,7 +249,7 @@ fn the_form_reads_every_section() {
     let schedule = form.schedule.as_ref().unwrap();
     let vpn = schedule.vpn.as_ref().unwrap();
     assert_eq!((vpn.interval.as_str(), vpn.check.as_str()), ("55m", "5m"));
-    assert_eq!(vpn.probe, "10.0.0.1:443");
+    assert_eq!(vpn.probes[0].address, "10.0.0.1:443");
     assert!(schedule.always.is_none());
     assert_eq!(form.controls.len(), 19);
     let (all, required, reported) = form.counts();

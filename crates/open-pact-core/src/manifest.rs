@@ -573,10 +573,10 @@ enum Kind {
     },
 }
 
-/// The `[schedule.vpn]` table: what the job does while the probe answers.
+/// The `[schedule.vpn]` table: what the job does while one of its probes answers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VpnSlot {
-    pub probe: Probe,
+    pub probes: VpnProbes,
     /// How often the job runs the local checks on the VPN.
     pub check: CheckPeriod,
     /// The longest time between two claims on the VPN.
@@ -585,12 +585,53 @@ pub struct VpnSlot {
 
 impl VpnSlot {
     /// A slot that checks every `CheckPeriod::DEFAULT`.
-    pub fn new(probe: Probe, interval: Interval) -> Self {
+    pub fn new(probes: VpnProbes, interval: Interval) -> Self {
         Self {
-            probe,
+            probes,
             check: CheckPeriod::DEFAULT,
             interval,
         }
+    }
+}
+
+/// The addresses of `[schedule.vpn]`: at least one, each address once. The device counts as on the
+/// VPN when any one of them answers. The order is the order as written; it sets the consent text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VpnProbes(Vec<Probe>);
+
+impl VpnProbes {
+    /// The probes in the order given, or an error when the list is empty or lists an address
+    /// twice. A name does not make an address new: the same address with and without a name is
+    /// listed twice.
+    pub fn new(probes: Vec<Probe>) -> Result<Self, String> {
+        if probes.is_empty() {
+            return Err(
+                "schedule.vpn.probes is empty: list at least one address that answers only on the company VPN"
+                    .into(),
+            );
+        }
+        for (index, probe) in probes.iter().enumerate() {
+            if probes
+                .iter()
+                .take(index)
+                .any(|earlier| earlier.address == probe.address)
+            {
+                return Err(format!(
+                    "schedule.vpn.probes lists \"{}\" twice: give each address once",
+                    probe.address
+                ));
+            }
+        }
+        Ok(Self(probes))
+    }
+
+    /// A list of one probe.
+    pub fn one(probe: Probe) -> Self {
+        Self(vec![probe])
+    }
+
+    pub fn as_slice(&self) -> &[Probe] {
+        &self.0
     }
 }
 
@@ -605,9 +646,9 @@ pub struct Probe {
 /// Where the device is, as one wake observed it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Place {
-    /// The probe answered.
+    /// One probe of the schedule answered.
     Vpn,
-    /// The probe did not answer, or the schedule has no probe.
+    /// No probe answered, or the schedule has no probe.
     Elsewhere,
 }
 
@@ -659,12 +700,14 @@ impl Schedule {
         matches!(self.kind, Kind::Legacy { .. })
     }
 
-    /// The probe each wake runs, or `None` when the schedule has no VPN part.
-    pub fn probe(&self) -> Option<&Probe> {
+    /// The probes a wake checks, in the order written. Empty without a VPN part.
+    pub fn probes(&self) -> &[Probe] {
         match &self.kind {
-            Kind::Legacy { probe, .. } => probe.as_ref(),
-            Kind::Vpn(vpn) | Kind::Both { vpn, .. } => Some(&vpn.probe),
-            Kind::Always(_) => None,
+            Kind::Legacy {
+                probe: Some(probe), ..
+            } => std::slice::from_ref(probe),
+            Kind::Legacy { probe: None, .. } | Kind::Always(_) => &[],
+            Kind::Vpn(vpn) | Kind::Both { vpn, .. } => vpn.probes.as_slice(),
         }
     }
 
@@ -769,7 +812,18 @@ struct RawSchedule {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+struct RawProbe {
+    address: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RawVpn {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    probes: Option<Vec<RawProbe>>,
+    /// The old keys. They still read, as a list of one probe, and are never written.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     probe: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -797,20 +851,25 @@ fn required<T>(value: Option<T>, key: &str, hint: &str) -> Result<T, String> {
     })
 }
 
-impl RawVpn {
-    fn into_slot(self) -> Result<VpnSlot, String> {
-        let probe = ProbeAddress::parse(
-            required(
-                self.probe,
-                "schedule.vpn.probe",
-                "set it to a host:port that answers only on the company VPN",
-            )?,
-            "schedule.vpn.probe",
+const PROBES_HINT: &str = "set it to the addresses that answer only on the company VPN, such as [{ address = \"10.0.0.1:443\" }]";
+
+impl RawProbe {
+    fn into_probe(self, index: usize) -> Result<Probe, String> {
+        let address = ProbeAddress::parse(
+            self.address,
+            &format!("schedule.vpn.probes[{index}].address"),
         )?;
         let name = self
-            .probe_name
-            .map(|name| ProbeName::parse(name, "schedule.vpn.probe_name"))
+            .name
+            .map(|name| ProbeName::parse(name, &format!("schedule.vpn.probes[{index}].name")))
             .transpose()?;
+        Ok(Probe { address, name })
+    }
+}
+
+impl RawVpn {
+    fn into_slot(self) -> Result<VpnSlot, String> {
+        let probes = vpn_probes(self.probes, self.probe, self.probe_name)?;
         let check = self
             .check
             .map(|check| CheckPeriod::parse(&check, "schedule.vpn.check"))
@@ -825,13 +884,40 @@ impl RawVpn {
             "schedule.vpn.interval",
         )?;
         Ok(VpnSlot {
-            probe: Probe {
-                address: probe,
-                name,
-            },
+            probes,
             check,
             interval,
         })
+    }
+}
+
+/// The `probes` list. The old keys `probe` and `probe_name` read as a list of one probe, so
+/// a manifest signed with them keeps its meaning and its consent text.
+fn vpn_probes(
+    probes: Option<Vec<RawProbe>>,
+    probe: Option<String>,
+    probe_name: Option<String>,
+) -> Result<VpnProbes, String> {
+    if probes.is_some() && (probe.is_some() || probe_name.is_some()) {
+        return Err("schedule.vpn.probes cannot be used with schedule.vpn.probe or schedule.vpn.probe_name: list every address in probes".into());
+    }
+    match (probes, probe) {
+        (Some(list), _) => VpnProbes::new(
+            list.into_iter()
+                .enumerate()
+                .map(|(index, raw)| raw.into_probe(index))
+                .collect::<Result<_, _>>()?,
+        ),
+        (None, Some(address)) => {
+            let address = ProbeAddress::parse(address, "schedule.vpn.probe")?;
+            let name = probe_name
+                .map(|name| ProbeName::parse(name, "schedule.vpn.probe_name"))
+                .transpose()?;
+            Ok(VpnProbes::one(Probe { address, name }))
+        }
+        (None, None) => Err(format!(
+            "schedule.vpn.probes: missing field `probes`, {PROBES_HINT}"
+        )),
     }
 }
 
@@ -926,8 +1012,18 @@ impl TryFrom<RawSchedule> for Schedule {
 impl From<VpnSlot> for RawVpn {
     fn from(slot: VpnSlot) -> Self {
         Self {
-            probe: Some(slot.probe.address.into()),
-            probe_name: slot.probe.name.map(Into::into),
+            probes: Some(
+                slot.probes
+                    .as_slice()
+                    .iter()
+                    .map(|probe| RawProbe {
+                        address: probe.address.clone().into(),
+                        name: probe.name.clone().map(Into::into),
+                    })
+                    .collect(),
+            ),
+            probe: None,
+            probe_name: None,
             check: Some(slot.check.into()),
             interval: Some(slot.interval.into()),
         }
@@ -984,12 +1080,18 @@ fn every(minutes: u32) -> String {
 }
 
 fn vpn_clause(vpn: &VpnSlot) -> String {
-    let probe = match &vpn.probe.name {
-        Some(name) => format!("{name} at {}", vpn.probe.address),
-        None => vpn.probe.address.to_string(),
-    };
+    let probes = vpn
+        .probes
+        .as_slice()
+        .iter()
+        .map(|probe| match &probe.name {
+            Some(name) => format!("{name} at {}", probe.address),
+            None => probe.address.to_string(),
+        })
+        .collect::<Vec<_>>()
+        .join(" or ");
     format!(
-        "on the company VPN ({probe}) checks every {}, sends at once on connect or when a result gets worse or a failing control passes again, and at least every {}",
+        "on the company VPN ({probes}) checks every {}, sends at once on connect or when a result gets worse or a failing control passes again, and at least every {}",
         every(vpn.check.minutes),
         every(vpn.interval.minutes),
     )
@@ -1921,7 +2023,9 @@ mod tests {
         assert!(schedule.is_legacy());
         assert_eq!(schedule.vpn_interval().unwrap().as_secs(), 55 * 60);
         assert_eq!(schedule.always_interval(), None);
-        let probe = schedule.probe().unwrap();
+        let [probe] = schedule.probes() else {
+            panic!("the flat form has one probe")
+        };
         assert_eq!(probe.address.as_str(), "10.0.0.1:443");
         assert_eq!(probe.name.as_ref().unwrap().as_str(), "vpn.example.org");
         assert_eq!(
@@ -1934,7 +2038,7 @@ mod tests {
         .unwrap();
         let schedule = always.body().schedule.clone().unwrap();
         assert!(schedule.is_legacy());
-        assert_eq!(schedule.probe(), None);
+        assert!(schedule.probes().is_empty());
         assert_eq!(schedule.always_interval().unwrap().as_secs(), 60 * 60);
         assert_eq!(schedule.vpn_interval(), None);
         assert_eq!(
@@ -2121,10 +2225,12 @@ mod tests {
     #[test]
     fn the_place_form_parses_a_vpn_table_with_a_default_check_period() {
         let schedule = schedule_of(
-            "vpn.probe = \"10.0.0.1:443\"\nvpn.probe_name = \"vpn.example.org\"\nvpn.interval = \"1h\"",
+            "vpn.probes = [{ address = \"10.0.0.1:443\", name = \"vpn.example.org\" }]\nvpn.interval = \"1h\"",
         );
         assert!(!schedule.is_legacy());
-        let probe = schedule.probe().unwrap();
+        let [probe] = schedule.probes() else {
+            panic!("one probe")
+        };
         assert_eq!(probe.address.as_str(), "10.0.0.1:443");
         assert_eq!(probe.name.as_ref().unwrap().as_str(), "vpn.example.org");
         assert_eq!(schedule.vpn_check_period(), Some(CheckPeriod::DEFAULT));
@@ -2144,7 +2250,7 @@ mod tests {
         assert_eq!(vpn_only.vpn_check_period().unwrap().as_secs(), 60);
 
         let always = schedule_of("always.interval = \"24h\"");
-        assert_eq!(always.probe(), None);
+        assert!(always.probes().is_empty());
         assert_eq!(always.vpn_check_period(), None);
         assert_eq!(always.vpn_interval(), None);
         assert_eq!(always.always_interval().unwrap().as_secs(), 24 * 3600);
@@ -2232,7 +2338,7 @@ mod tests {
         for (table, expected) in [
             (
                 "[schedule.vpn]\ninterval = \"1h\"\n",
-                "schedule.vpn.probe: missing field",
+                "schedule.vpn.probes: missing field",
             ),
             (
                 "[schedule.vpn]\nprobe = \"10.0.0.1:443\"\n",
@@ -2398,9 +2504,108 @@ mod tests {
         assert_eq!(
             places,
             serde_json::json!({
-                "vpn": {"probe": "10.0.0.1:443", "check": "5m", "interval": "1h"},
+                "vpn": {"probes": [{"address": "10.0.0.1:443"}], "check": "5m", "interval": "1h"},
                 "always": {"interval": "24h"},
             })
+        );
+    }
+
+    #[test]
+    fn probes_read_in_order_with_optional_names() {
+        let schedule = schedule_of(
+            "vpn.probes = [{ address = \"10.0.0.1:443\", name = \"vpn.example.org\" }, { address = \"10.0.0.1:53\" }]\nvpn.interval = \"1h\"",
+        );
+        let probes = schedule.probes();
+        assert_eq!(probes.len(), 2);
+        assert_eq!(probes[0].address.as_str(), "10.0.0.1:443");
+        assert_eq!(probes[0].name.as_ref().unwrap().as_str(), "vpn.example.org");
+        assert_eq!(probes[1].address.as_str(), "10.0.0.1:53");
+        assert_eq!(probes[1].name, None);
+    }
+
+    #[test]
+    fn the_old_probe_keys_read_as_one_entry() {
+        let old = schedule_of(
+            "vpn.probe = \"10.0.0.1:443\"\nvpn.probe_name = \"vpn.example.org\"\nvpn.interval = \"1h\"",
+        );
+        let new = schedule_of(
+            "vpn.probes = [{ address = \"10.0.0.1:443\", name = \"vpn.example.org\" }]\nvpn.interval = \"1h\"",
+        );
+        assert_eq!(old, new);
+        assert_eq!(old.probes(), new.probes());
+    }
+
+    #[test]
+    fn probes_and_the_old_probe_keys_cannot_mix() {
+        for table in [
+            "vpn.probes = [{ address = \"10.0.0.1:443\" }]\nvpn.probe = \"10.0.0.1:53\"\nvpn.interval = \"1h\"",
+            "vpn.probes = [{ address = \"10.0.0.1:443\" }]\nvpn.probe_name = \"vpn.example.org\"\nvpn.interval = \"1h\"",
+        ] {
+            let error = schedule_error(&format!("[schedule]\n{table}"));
+            assert!(
+                error.contains("schedule.vpn.probes cannot be used with schedule.vpn.probe"),
+                "{table}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_bad_probes_list_names_its_key_and_index() {
+        for (table, expected) in [
+            ("vpn.probes = []", "schedule.vpn.probes is empty"),
+            (
+                "vpn.probes = [{ address = \"10.0.0.1:443\" }, { address = \"10.0.0.1:443\", name = \"vpn.example.org\" }]",
+                "schedule.vpn.probes lists \"10.0.0.1:443\" twice",
+            ),
+            (
+                "vpn.probes = [{ address = \"10.0.0.1:443\" }, { address = \"10.0.0.1\" }]",
+                "schedule.vpn.probes[1].address must be host:port",
+            ),
+            (
+                "vpn.probes = [{ address = \"10.0.0.1:443\" }, { address = \"10.0.0.2:443\", name = \"not a name\" }]",
+                "schedule.vpn.probes[1].name",
+            ),
+            (
+                "vpn.probes = [{ adress = \"10.0.0.1:443\" }]",
+                "unknown field `adress`",
+            ),
+            (
+                "vpn.probes = [{ name = \"vpn.example.org\" }]",
+                "missing field `address`",
+            ),
+        ] {
+            let error = schedule_error(&format!("[schedule]\n{table}\nvpn.interval = \"1h\""));
+            assert!(error.contains(expected), "{table}: {error}");
+        }
+    }
+
+    #[test]
+    fn probes_round_trip_through_json() {
+        let schedule = schedule_of(
+            "vpn.probes = [{ address = \"10.0.0.1:443\", name = \"vpn.example.org\" }, { address = \"10.0.0.1:53\" }]\nvpn.interval = \"1h\"",
+        );
+        let json = serde_json::to_value(&schedule).unwrap();
+        assert_eq!(
+            json["vpn"]["probes"],
+            serde_json::json!([
+                {"address": "10.0.0.1:443", "name": "vpn.example.org"},
+                {"address": "10.0.0.1:53"},
+            ])
+        );
+        let back: Schedule = serde_json::from_value(json).unwrap();
+        assert_eq!(back, schedule);
+    }
+
+    #[test]
+    fn the_consent_line_joins_probes_with_or() {
+        let schedule = schedule_of(
+            "vpn.probes = [{ address = \"10.0.0.1:443\", name = \"vpn.example.org\" }, { address = \"10.0.0.1:53\" }]\nvpn.interval = \"1h\"",
+        );
+        assert!(
+            schedule.to_string().contains(
+                "on the company VPN (vpn.example.org at 10.0.0.1:443 or 10.0.0.1:53) checks"
+            ),
+            "{schedule}"
         );
     }
 

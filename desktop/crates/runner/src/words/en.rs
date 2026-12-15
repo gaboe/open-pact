@@ -1119,15 +1119,20 @@ fn probe(probe: &Probe) -> String {
     }
 }
 
+/// The addresses of the VPN part, joined with " or ".
+fn probe_list(probes: &[Probe]) -> String {
+    probes.iter().map(probe).collect::<Vec<_>>().join(" or ")
+}
+
 fn clause(clause: &Clause) -> String {
     match clause {
         Clause::Vpn {
-            probe: place,
+            probes,
             check_minutes,
             send_minutes,
         } => format!(
             "on the company VPN ({}) it checks {}; when it sees that you connected, it runs a check and sends the result at once unless the company answered less than {} min ago; it also sends when a result gets worse or when a failing rule passes again, and at least {}",
-            probe(place),
+            probe_list(probes),
             every(*check_minutes),
             CONNECT_WAIT_MINUTES,
             every(*send_minutes)

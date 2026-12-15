@@ -61,7 +61,8 @@ pub(crate) fn output_widened(signed: &Control, enforced: &Control) -> bool {
 
 /// True when the new schedule asks more of the owner than the one the owner signed. It counts as
 /// more when a send or check period rises at the VPN or elsewhere, when the VPN interval is shorter
-/// as written, when it probes another address, or when it sends a claim at once on connect where
+/// as written, when it probes an address, or an address with a name, that the old schedule did not
+/// list, or when it sends a claim at once on connect where
 /// the old one waited for its interval. A rate that falls, or a removed part, is never a widening.
 pub fn schedule_widened(old: Option<&Schedule>, new: Option<&Schedule>) -> bool {
     new.is_some_and(|now| {
@@ -74,7 +75,10 @@ pub fn schedule_widened(old: Option<&Schedule>, new: Option<&Schedule>) -> bool 
             let checks_more = at
                 .into_iter()
                 .any(|place| rises(was.check_period(place), now.check_period(place)));
-            let new_probe = now.probe().is_some() && was.probe() != now.probe();
+            let new_probe = now
+                .probes()
+                .iter()
+                .any(|probe| !was.probes().contains(probe));
             let connects_sooner = was.on_connect() == Some(OnConnect::WaitForInterval)
                 && now.on_connect() == Some(OnConnect::Send);
             sends_more || checks_more || new_probe || connects_sooner
@@ -280,6 +284,50 @@ mod tests {
         assert!(!schedule_widened(Some(&vpn_55m), Some(&vpn_2h)));
         assert!(!schedule_widened(Some(&vpn_55m), Some(&vpn_55m)));
         assert!(!schedule_widened(None, None));
+    }
+
+    #[test]
+    fn probe_list_changes_widen_only_when_an_entry_is_new() {
+        let one = places("[vpn]\nprobes = [{ address = \"10.0.0.1:443\" }]\ninterval = \"55m\"\n");
+        let two = places(
+            "[vpn]\nprobes = [{ address = \"10.0.0.1:443\" }, { address = \"10.0.0.1:53\" }]\ninterval = \"55m\"\n",
+        );
+        let reordered = places(
+            "[vpn]\nprobes = [{ address = \"10.0.0.1:53\" }, { address = \"10.0.0.1:443\" }]\ninterval = \"55m\"\n",
+        );
+        let named = places(
+            "[vpn]\nprobes = [{ address = \"10.0.0.1:443\", name = \"vpn.example.org\" }]\ninterval = \"55m\"\n",
+        );
+        let old_key = places("[vpn]\nprobe = \"10.0.0.1:443\"\ninterval = \"55m\"\n");
+
+        assert!(
+            schedule_widened(Some(&one), Some(&two)),
+            "adding an entry widens"
+        );
+        assert!(
+            !schedule_widened(Some(&two), Some(&one)),
+            "removing an entry does not"
+        );
+        assert!(
+            !schedule_widened(Some(&two), Some(&reordered)),
+            "order does not"
+        );
+        assert!(
+            schedule_widened(Some(&one), Some(&named)),
+            "adding a name widens"
+        );
+        assert!(
+            schedule_widened(Some(&named), Some(&one)),
+            "removing a name widens"
+        );
+        assert!(
+            !schedule_widened(Some(&old_key), Some(&one)),
+            "the old key is one entry"
+        );
+        assert!(
+            !schedule_widened(Some(&one), Some(&old_key)),
+            "the old key is one entry"
+        );
     }
 
     fn places(table: &str) -> Schedule {

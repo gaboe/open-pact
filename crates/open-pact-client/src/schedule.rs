@@ -4,7 +4,7 @@ use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use open_pact_core::{CheckPeriod, Manifest, ManifestHash, OnConnect, Place, ProbeName, Schedule};
+use open_pact_core::{CheckPeriod, Manifest, ManifestHash, OnConnect, Place, Schedule};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -693,6 +693,24 @@ pub(crate) async fn vpn_up(probe: &str, name: Option<&str>, executable: &Path) -
         NAMED_PROBE_LIMIT,
     )
     .await
+}
+
+/// Whether any of the probes answers. They all run at once and the first answer decides, so a
+/// wake waits for the fastest answer, not for each probe in turn. No probe means no answer.
+pub(crate) async fn any_vpn_up(probes: &[open_pact_core::Probe], executable: &Path) -> bool {
+    let mut tasks = tokio::task::JoinSet::new();
+    for probe in probes {
+        let address = probe.address.as_str().to_owned();
+        let name = probe.name.as_ref().map(|name| name.as_str().to_owned());
+        let executable = executable.to_path_buf();
+        tasks.spawn(async move { vpn_up(&address, name.as_deref(), &executable).await });
+    }
+    while let Some(answer) = tasks.join_next().await {
+        if matches!(answer, Ok(true)) {
+            return true;
+        }
+    }
+    false
 }
 
 async fn tcp_up(probe: &str, executable: &Path) -> bool {
@@ -2519,20 +2537,12 @@ fn validate_system_install(system: bool, os: open_pact_core::Os) -> Result<()> {
     Ok(())
 }
 
-/// Where the device is now: on the VPN when the schedule has a probe and it answers.
+/// Where the device is now: on the VPN when one of the schedule's probes answers.
 async fn place(schedule: &Schedule, executable: &Path) -> Place {
-    match schedule.probe() {
-        Some(probe)
-            if vpn_up(
-                probe.address.as_str(),
-                probe.name.as_ref().map(ProbeName::as_str),
-                executable,
-            )
-            .await =>
-        {
-            Place::Vpn
-        }
-        _ => Place::Elsewhere,
+    if any_vpn_up(schedule.probes(), executable).await {
+        Place::Vpn
+    } else {
+        Place::Elsewhere
     }
 }
 
@@ -6121,6 +6131,7 @@ async fn operate(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use open_pact_core::ProbeName;
 
     #[test]
     fn a_scoped_schedule_off_removes_only_our_system_job_and_refuses_any_other_task() {
@@ -6817,7 +6828,10 @@ esac
     /// `[schedule.vpn]` with these periods, and `[schedule.always]` when given.
     fn places(vpn: Option<(&str, &str)>, always: Option<&str>) -> Schedule {
         let vpn = vpn.map(|(send, check)| {
-            let mut slot = open_pact_core::VpnSlot::new(probe(), interval(send));
+            let mut slot = open_pact_core::VpnSlot::new(
+                open_pact_core::VpnProbes::one(probe()),
+                interval(send),
+            );
             slot.check = CheckPeriod::try_from(check.to_owned()).unwrap();
             slot
         });
@@ -11972,6 +11986,52 @@ Write-Output 'refused'
             validate_system_install(false, os).unwrap();
         }
         validate_system_install(true, open_pact_core::Os::Windows).unwrap();
+    }
+
+    #[tokio::test]
+    async fn any_probe_that_answers_puts_the_device_on_the_vpn() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let open = listener.local_addr().unwrap();
+        // A bound socket that never listens keeps its port reserved and refuses connections.
+        let reserved = tokio::net::TcpSocket::new_v4().unwrap();
+        reserved.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let refused = reserved.local_addr().unwrap();
+        let probe = |address: std::net::SocketAddr| open_pact_core::Probe {
+            address: open_pact_core::ProbeAddress::try_from(address.to_string()).unwrap(),
+            name: None,
+        };
+        let exe = std::env::current_exe().unwrap();
+        assert!(any_vpn_up(&[probe(refused), probe(open)], &exe).await);
+        assert!(any_vpn_up(&[probe(open), probe(refused)], &exe).await);
+        assert!(!any_vpn_up(&[probe(refused)], &exe).await);
+        assert!(!any_vpn_up(&[], &exe).await);
+    }
+
+    #[tokio::test]
+    async fn probes_run_at_once_not_one_after_another() {
+        // This listener accepts the TCP connection and never answers the TLS handshake, so the
+        // named probe waits for its whole limit.
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let open = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let slow = open_pact_core::Probe {
+            address: open_pact_core::ProbeAddress::try_from(
+                silent.local_addr().unwrap().to_string(),
+            )
+            .unwrap(),
+            name: Some(ProbeName::try_from("vpn.example.org".to_owned()).unwrap()),
+        };
+        let fast = open_pact_core::Probe {
+            address: open_pact_core::ProbeAddress::try_from(open.local_addr().unwrap().to_string())
+                .unwrap(),
+            name: None,
+        };
+        let started = std::time::Instant::now();
+        assert!(any_vpn_up(&[slow, fast], &std::env::current_exe().unwrap()).await);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(4),
+            "waited {:?} for the probes",
+            started.elapsed()
+        );
     }
 
     #[tokio::test]

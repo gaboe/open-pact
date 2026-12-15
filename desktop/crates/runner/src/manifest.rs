@@ -400,14 +400,27 @@ pub struct Schedule {
     pub always: Option<AlwaysSend>,
 }
 
-/// Sending on the company VPN: the probe that answers when the VPN is up, how often a device
-/// checks it, and how often it sends.
+/// Sending on the company VPN: the addresses of which one answers when the VPN is up, how often a
+/// device checks it, and how often it sends.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VpnSend {
-    pub probe: String,
-    pub name: String,
+    pub probes: Vec<ProbeRow>,
     pub check: String,
     pub interval: String,
+}
+
+/// One address of the VPN part. An empty name is no name.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ProbeRow {
+    pub address: String,
+    pub name: String,
+}
+
+/// Which text of an address row an edit sets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProbeKey {
+    Address,
+    Name,
 }
 
 /// Sending on any network.
@@ -446,8 +459,7 @@ const ALWAYS_INTERVAL_DEFAULT: &str = "24h";
 
 fn default_vpn() -> VpnSend {
     VpnSend {
-        probe: String::new(),
-        name: String::new(),
+        probes: vec![ProbeRow::default()],
         check: CHECK_DEFAULT.to_owned(),
         interval: VPN_INTERVAL_DEFAULT.to_owned(),
     }
@@ -555,8 +567,10 @@ fn read_schedule(document: &DocumentMut) -> Option<Schedule> {
     if table.get("mode").is_some() {
         let interval = text_of(table.get("interval"));
         let vpn = (text_of(table.get("mode")) == "vpn").then(|| VpnSend {
-            probe: text_of(table.get("vpn_probe")),
-            name: text_of(table.get("vpn_probe_name")),
+            probes: vec![ProbeRow {
+                address: text_of(table.get("vpn_probe")),
+                name: text_of(table.get("vpn_probe_name")),
+            }],
             check: CHECK_DEFAULT.to_owned(),
             interval: interval.clone(),
         });
@@ -567,8 +581,7 @@ fn read_schedule(document: &DocumentMut) -> Option<Schedule> {
         .get(SendPart::Vpn.table())
         .and_then(Item::as_table_like)
         .map(|part| VpnSend {
-            probe: text_of(part.get("probe")),
-            name: text_of(part.get("probe_name")),
+            probes: probe_rows(part),
             check: or_default(part.get("check"), CHECK_DEFAULT),
             interval: text_of(part.get("interval")),
         });
@@ -579,6 +592,74 @@ fn read_schedule(document: &DocumentMut) -> Option<Schedule> {
             interval: text_of(part.get("interval")),
         });
     (vpn.is_some() || always.is_some()).then_some(Schedule { vpn, always })
+}
+
+/// The address rows of a VPN table: its `probes` list, or the old keys `probe` and
+/// `probe_name` as one row.
+fn probe_rows(part: &dyn TableLike) -> Vec<ProbeRow> {
+    match part.get("probes") {
+        Some(item) => rows_of(item),
+        None => vec![ProbeRow {
+            address: text_of(part.get("probe")),
+            name: text_of(part.get("probe_name")),
+        }],
+    }
+}
+
+/// The rows of a `probes` list, written as inline tables or as an array of tables.
+fn rows_of(item: &Item) -> Vec<ProbeRow> {
+    let text = |value: Option<&str>| value.unwrap_or_default().to_owned();
+    if let Some(array) = item.as_array() {
+        return array
+            .iter()
+            .filter_map(Value::as_inline_table)
+            .map(|row| ProbeRow {
+                address: text(row.get("address").and_then(Value::as_str)),
+                name: text(row.get("name").and_then(Value::as_str)),
+            })
+            .collect();
+    }
+    item.as_array_of_tables()
+        .map(|tables| {
+            tables
+                .iter()
+                .map(|row| ProbeRow {
+                    address: text(row.get("address").and_then(Item::as_str)),
+                    name: text(row.get("name").and_then(Item::as_str)),
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The addresses in words, as the consent text writes them: "name at address", joined with " or ".
+fn probe_list(rows: &[ProbeRow]) -> String {
+    rows.iter()
+        .map(|row| {
+            if row.name.is_empty() {
+                row.address.clone()
+            } else {
+                format!("{} at {}", row.name, row.address)
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" or ")
+}
+
+/// The `probes` list as an array of inline tables. A name is written only when it is set.
+fn probes_item(rows: &[ProbeRow]) -> Item {
+    let array: Array = rows
+        .iter()
+        .map(|row| {
+            let mut inline = InlineTable::new();
+            inline.insert("address", Value::from(row.address.as_str()));
+            if !row.name.is_empty() {
+                inline.insert("name", Value::from(row.name.as_str()));
+            }
+            Value::InlineTable(inline)
+        })
+        .collect();
+    Item::Value(Value::Array(array))
 }
 
 fn or_default(item: Option<&Item>, default: &str) -> String {
@@ -1429,11 +1510,12 @@ fn send_changes(list: &mut Vec<String>, before: Option<&Schedule>, after: Option
         (None, Some(_)) => list.push("On the company VPN: turned on".into()),
         (Some(_), None) => list.push("On the company VPN: turned off".into()),
         (Some(old), Some(new)) => {
-            if old.probe != new.probe {
-                list.push(format!("VPN answers at: {} → {}", old.probe, new.probe));
-            }
-            if old.name != new.name {
-                list.push(format!("VPN shown as: {} → {}", old.name, new.name));
+            if old.probes != new.probes {
+                list.push(format!(
+                    "VPN answers at: {} → {}",
+                    probe_list(&old.probes),
+                    probe_list(&new.probes)
+                ));
             }
             if old.check != new.check {
                 list.push(format!(
@@ -1498,7 +1580,7 @@ const MODELLED_SCHEDULE: [&str; 6] = [
     "vpn",
     "always",
 ];
-const MODELLED_SEND: [&str; 4] = ["probe", "probe_name", "check", "interval"];
+const MODELLED_SEND: [&str; 3] = ["probes", "check", "interval"];
 const MODELLED_CONTROL: [&str; 8] = [
     "id",
     "source",
@@ -1675,8 +1757,7 @@ pub enum Field {
     MaxAge,
     Retention,
     UnknownGrace,
-    VpnProbe,
-    VpnProbeName,
+    VpnProbes,
     VpnCheck,
     VpnInterval,
     AlwaysInterval,
@@ -1714,8 +1795,7 @@ impl Field {
             Self::MaxAge => "A result is valid for".into(),
             Self::Retention => "Results are kept for".into(),
             Self::UnknownGrace => "Unknown is allowed for".into(),
-            Self::VpnProbe => "VPN answers at".into(),
-            Self::VpnProbeName => "VPN shown as".into(),
+            Self::VpnProbes => "VPN answers at".into(),
             Self::VpnCheck => "VPN: check every".into(),
             Self::VpnInterval => "VPN: send every".into(),
             Self::AlwaysInterval => "Any network: send every".into(),
@@ -1808,7 +1888,7 @@ impl Pending {
         let vpn = schedule.is_some_and(|schedule| schedule.vpn.is_some());
         let always = schedule.is_some_and(|schedule| schedule.always.is_some());
         self.0.retain(|field, _| match field {
-            Field::VpnProbe | Field::VpnProbeName | Field::VpnCheck | Field::VpnInterval => vpn,
+            Field::VpnProbes | Field::VpnCheck | Field::VpnInterval => vpn,
             Field::AlwaysInterval => always,
             _ => true,
         });
@@ -1901,11 +1981,13 @@ pub fn field_of(key: &str) -> Option<Field> {
         "claim_max_age" => Some(Field::MaxAge),
         "claim_retention" => Some(Field::Retention),
         "unknown_grace" => Some(Field::UnknownGrace),
-        "vpn.probe" | "vpn_probe" => Some(Field::VpnProbe),
-        "vpn.probe_name" | "vpn_probe_name" => Some(Field::VpnProbeName),
+        "vpn.probes" | "vpn.probe" | "vpn.probe_name" | "vpn_probe" | "vpn_probe_name" => {
+            Some(Field::VpnProbes)
+        }
         "vpn.check" => Some(Field::VpnCheck),
         "vpn.interval" => Some(Field::VpnInterval),
         "always.interval" => Some(Field::AlwaysInterval),
+        _ if name.starts_with("vpn.probes[") => Some(Field::VpnProbes),
         _ => None,
     }
 }
@@ -2091,16 +2173,27 @@ fn converted(text: &str) -> Result<DocumentMut, String> {
                 put_part(&mut document, SendPart::Always, always_table(always))?;
             }
         }
+    } else if let Some(vpn) = vpn_with_old_keys(&document) {
+        put_part(&mut document, SendPart::Vpn, vpn_table(&vpn))?;
     }
     Ok(document)
 }
 
+/// The VPN part of a draft whose table still has the old keys `probe` or `probe_name`.
+fn vpn_with_old_keys(document: &DocumentMut) -> Option<VpnSend> {
+    let table = document
+        .get("schedule")
+        .and_then(Item::as_table_like)
+        .and_then(|schedule| schedule.get(SendPart::Vpn.table()))
+        .and_then(Item::as_table_like)?;
+    let old = table.get("probe").is_some() || table.get("probe_name").is_some();
+    old.then(|| read_schedule(document).and_then(|schedule| schedule.vpn))
+        .flatten()
+}
+
 fn vpn_table(vpn: &VpnSend) -> Table {
     let mut table = Table::new();
-    table.insert("probe", Item::Value(Value::from(vpn.probe.as_str())));
-    if !vpn.name.is_empty() {
-        table.insert("probe_name", Item::Value(Value::from(vpn.name.as_str())));
-    }
+    table.insert("probes", probes_item(&vpn.probes));
     if vpn.check != CHECK_DEFAULT {
         table.insert("check", Item::Value(Value::from(vpn.check.as_str())));
     }
@@ -2163,15 +2256,78 @@ fn send_table_mut(
         .ok_or_else(|| "This part of sending is off".to_owned())
 }
 
-/// Sets one value of a sending part. Empty text removes \`probe_name\` and \`check\`.
+/// Sets one value of a sending part. Empty text removes `check`.
 pub fn set_send_text(text: &str, part: SendPart, key: &str, value: &str) -> Result<String, String> {
     let mut document = converted(text)?;
     let table = send_table_mut(&mut document, part)?;
-    if value.is_empty() && matches!(key, "probe_name" | "check") {
+    if value.is_empty() && key == "check" {
         table.remove(key);
     } else {
         put(table, key, Value::from(value));
     }
+    Ok(document.to_string())
+}
+
+/// The address rows of the VPN part, as the draft holds them.
+fn vpn_rows(document: &DocumentMut) -> Result<Vec<ProbeRow>, String> {
+    read_schedule(document)
+        .and_then(|schedule| schedule.vpn)
+        .map(|vpn| vpn.probes)
+        .ok_or_else(|| "This part of sending is off".to_owned())
+}
+
+/// Writes the address rows of the VPN part. The `probes` list replaces the old keys.
+fn set_vpn_rows(document: &mut DocumentMut, rows: &[ProbeRow]) -> Result<(), String> {
+    let table = send_table_mut(document, SendPart::Vpn)?;
+    table.remove("probe");
+    table.remove("probe_name");
+    table.insert("probes", probes_item(rows));
+    Ok(())
+}
+
+/// Sets the address or the name of one row of the VPN part. An empty name is no name.
+pub fn set_probe_text(
+    text: &str,
+    index: usize,
+    key: ProbeKey,
+    value: &str,
+) -> Result<String, String> {
+    let mut document = converted(text)?;
+    let mut rows = vpn_rows(&document)?;
+    let row = rows
+        .get_mut(index)
+        .ok_or("This address is not in the list")?;
+    match key {
+        ProbeKey::Address => row.address = value.to_owned(),
+        ProbeKey::Name => row.name = value.to_owned(),
+    }
+    set_vpn_rows(&mut document, &rows)?;
+    Ok(document.to_string())
+}
+
+/// Appends an empty address row to the VPN part.
+pub fn add_probe(text: &str) -> Result<String, String> {
+    let mut document = converted(text)?;
+    let mut rows = vpn_rows(&document)?;
+    rows.push(ProbeRow::default());
+    set_vpn_rows(&mut document, &rows)?;
+    Ok(document.to_string())
+}
+
+/// Removes one address row. The last row stays: the VPN part needs an address, or it is turned off.
+pub fn remove_probe(text: &str, index: usize) -> Result<String, String> {
+    let mut document = converted(text)?;
+    let mut rows = vpn_rows(&document)?;
+    if index >= rows.len() {
+        return Err("This address is not in the list".into());
+    }
+    if rows.len() == 1 {
+        return Err(
+            "On the company VPN needs at least one address; turn the part off instead".into(),
+        );
+    }
+    rows.remove(index);
+    set_vpn_rows(&mut document, &rows)?;
     Ok(document.to_string())
 }
 

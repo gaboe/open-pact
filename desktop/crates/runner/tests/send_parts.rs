@@ -38,8 +38,8 @@ fn an_older_vpn_schedule_converts_when_its_section_is_edited() {
     assert!(text.contains("[schedule.vpn]"), "{text}");
     let schedule = form(&text).schedule.unwrap();
     let vpn = schedule.vpn.unwrap();
-    assert_eq!(vpn.probe, "10.0.0.2:443");
-    assert_eq!(vpn.name, "Office VPN");
+    assert_eq!(vpn.probes[0].address, "10.0.0.2:443");
+    assert_eq!(vpn.probes[0].name, "Office VPN");
     assert_eq!(vpn.interval, "2h");
     assert!(schedule.always.is_none());
 }
@@ -50,7 +50,7 @@ fn an_older_always_schedule_becomes_the_any_network_part() {
     let text = manifest::switch_send(FLAT_ALWAYS, SendPart::Vpn, true, &mut kept).unwrap();
     let schedule = form(&text).schedule.unwrap();
     assert_eq!(schedule.always.unwrap().interval, "6h");
-    assert_eq!(schedule.vpn.unwrap().probe, "");
+    assert_eq!(schedule.vpn.unwrap().probes[0].address, "");
     assert!(text.contains("[schedule.always]"), "{text}");
 }
 
@@ -59,11 +59,11 @@ fn a_part_keeps_its_values_while_it_is_off_and_restores_them() {
     let mut kept = KeptSends::default();
     let off = manifest::switch_send(FLAT_VPN, SendPart::Vpn, false, &mut kept).unwrap();
     assert!(form(&off).schedule.is_none());
-    assert_eq!(kept.vpn.as_ref().unwrap().probe, "10.0.0.2:443");
+    assert_eq!(kept.vpn.as_ref().unwrap().probes[0].address, "10.0.0.2:443");
     let on = manifest::switch_send(&off, SendPart::Vpn, true, &mut kept).unwrap();
     let vpn = form(&on).schedule.unwrap().vpn.unwrap();
-    assert_eq!(vpn.probe, "10.0.0.2:443");
-    assert_eq!(vpn.name, "Office VPN");
+    assert_eq!(vpn.probes[0].address, "10.0.0.2:443");
+    assert_eq!(vpn.probes[0].name, "Office VPN");
     assert_eq!(vpn.interval, "1h");
     assert_eq!(vpn.check, "5m");
 }
@@ -90,7 +90,7 @@ fn a_part_switched_on_from_nothing_gets_its_defaults() {
     let vpn = form(&text).schedule.unwrap().vpn.unwrap();
     assert_eq!(
         (
-            vpn.probe.as_str(),
+            vpn.probes[0].address.as_str(),
             vpn.check.as_str(),
             vpn.interval.as_str()
         ),
@@ -106,9 +106,10 @@ fn a_part_switched_on_from_nothing_gets_its_defaults() {
 fn a_section_value_edit_keeps_the_other_part() {
     let mut kept = KeptSends::default();
     let both = manifest::switch_send(FLAT_ALWAYS, SendPart::Vpn, true, &mut kept).unwrap();
-    let edited = manifest::set_send_text(&both, SendPart::Vpn, "probe", "10.0.0.9:443").unwrap();
+    let edited =
+        manifest::set_probe_text(&both, 0, manifest::ProbeKey::Address, "10.0.0.9:443").unwrap();
     let schedule = form(&edited).schedule.unwrap();
-    assert_eq!(schedule.vpn.unwrap().probe, "10.0.0.9:443");
+    assert_eq!(schedule.vpn.unwrap().probes[0].address, "10.0.0.9:443");
     assert_eq!(schedule.always.unwrap().interval, "6h");
     assert!(manifest::set_send_text(NONE, SendPart::Vpn, "interval", "1h").is_err());
 }
@@ -130,7 +131,11 @@ fn a_remembered_pair_is_gone_after_the_draft_is_replaced_as_a_whole() {
         kept.forget();
         let text = manifest::switch_send(replacement, SendPart::Vpn, true, &mut kept).unwrap();
         let vpn = form(&text).schedule.and_then(|s| s.vpn);
-        assert_eq!(vpn.map(|v| v.probe), Some(String::new()), "{case}");
+        assert_eq!(
+            vpn.map(|v| v.probes[0].address.clone()),
+            Some(String::new()),
+            "{case}"
+        );
     }
 }
 
@@ -323,11 +328,11 @@ fn an_inline_sending_table_takes_a_value_edit() {
         let edited = manifest::set_send_text(text, SendPart::Vpn, "interval", "2h").unwrap();
         let vpn = form(&edited).schedule.unwrap().vpn.unwrap();
         assert_eq!(vpn.interval, "2h", "{case}: {edited}");
-        assert_eq!(vpn.probe, "10.0.0.2:443", "{case}: {edited}");
+        assert_eq!(vpn.probes[0].address, "10.0.0.2:443", "{case}: {edited}");
         let named =
-            manifest::set_send_text(&edited, SendPart::Vpn, "probe_name", "Office").unwrap();
+            manifest::set_probe_text(&edited, 0, manifest::ProbeKey::Name, "Office").unwrap();
         assert_eq!(
-            form(&named).schedule.unwrap().vpn.unwrap().name,
+            form(&named).schedule.unwrap().vpn.unwrap().probes[0].name,
             "Office",
             "{case}"
         );
@@ -344,10 +349,14 @@ fn an_inline_sending_table_switches_off_and_on() {
         let off = manifest::switch_send(text, SendPart::Vpn, false, &mut kept).unwrap();
         assert!(form(&off).schedule.is_none(), "{case}: {off}");
         assert!(!off.contains("schedule"), "{case}: {off}");
-        assert_eq!(kept.vpn.as_ref().unwrap().probe, "10.0.0.2:443", "{case}");
+        assert_eq!(
+            kept.vpn.as_ref().unwrap().probes[0].address,
+            "10.0.0.2:443",
+            "{case}"
+        );
         let on = manifest::switch_send(&off, SendPart::Vpn, true, &mut kept).unwrap();
         assert_eq!(
-            form(&on).schedule.unwrap().vpn.unwrap().probe,
+            form(&on).schedule.unwrap().vpn.unwrap().probes[0].address,
             "10.0.0.2:443",
             "{case}"
         );
@@ -378,7 +387,7 @@ fn a_syntax_error_outside_the_schedule_keeps_the_pair() {
     assert_eq!(kept, before, "the same schedule is back");
     let on = manifest::switch_send(&off, SendPart::Vpn, true, &mut kept).unwrap();
     assert_eq!(
-        form(&on).schedule.unwrap().vpn.unwrap().probe,
+        form(&on).schedule.unwrap().vpn.unwrap().probes[0].address,
         "10.0.0.2:443"
     );
 }
@@ -404,4 +413,69 @@ fn an_existing_screen_lock_check_keeps_its_version() {
     assert_eq!(check.version, 1);
     let (text, index) = manifest::add_control(NONE, "screen_lock").unwrap();
     assert_eq!(form(&text).controls[index].builtin().unwrap().version, 2);
+}
+
+#[test]
+fn probe_rows_are_added_set_and_removed_as_a_list() {
+    let text = "[schedule.vpn]\nprobes = [{ address = \"10.0.0.1:443\", name = \"vpn.example.org\" }]\ninterval = \"1h\"\n";
+    let added = manifest::add_probe(text).unwrap();
+    let rows = form(&added).schedule.unwrap().vpn.unwrap().probes;
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[1], manifest::ProbeRow::default());
+    let set =
+        manifest::set_probe_text(&added, 1, manifest::ProbeKey::Address, "10.0.0.1:53").unwrap();
+    let set = manifest::set_probe_text(&set, 1, manifest::ProbeKey::Name, "").unwrap();
+    assert_eq!(
+        form(&set).schedule.unwrap().vpn.unwrap().probes[1],
+        manifest::ProbeRow {
+            address: "10.0.0.1:53".into(),
+            name: String::new(),
+        }
+    );
+    assert!(
+        !set.contains("probe_name"),
+        "an empty name is no name: {set}"
+    );
+    let removed = manifest::remove_probe(&set, 0).unwrap();
+    let rows = form(&removed).schedule.unwrap().vpn.unwrap().probes;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].address, "10.0.0.1:53");
+}
+
+#[test]
+fn the_last_probe_row_stays_and_an_index_out_of_range_is_refused() {
+    let text = "[schedule.vpn]\nprobes = [{ address = \"10.0.0.1:443\" }]\ninterval = \"1h\"\n";
+    let error = manifest::remove_probe(text, 0).unwrap_err();
+    assert!(error.contains("at least one address"), "{error}");
+    assert!(manifest::remove_probe(text, 3).is_err());
+    assert!(manifest::set_probe_text(text, 3, manifest::ProbeKey::Name, "x").is_err());
+}
+
+#[test]
+fn the_old_probe_keys_become_a_probes_list_on_the_first_edit() {
+    let text = "[schedule.vpn]\nprobe = \"10.0.0.1:443\"\nprobe_name = \"vpn.example.org\"\ninterval = \"1h\"\n";
+    let added = manifest::add_probe(text).unwrap();
+    assert!(!added.contains("probe ="), "{added}");
+    assert!(!added.contains("probe_name ="), "{added}");
+    let rows = form(&added).schedule.unwrap().vpn.unwrap().probes;
+    assert_eq!(
+        rows[0],
+        manifest::ProbeRow {
+            address: "10.0.0.1:443".into(),
+            name: "vpn.example.org".into(),
+        }
+    );
+    assert_eq!(rows.len(), 2);
+}
+
+#[test]
+fn an_indexed_probe_key_names_the_probes_field() {
+    assert_eq!(
+        manifest::field_of("schedule.vpn.probes[1].address"),
+        Some(manifest::Field::VpnProbes)
+    );
+    assert_eq!(
+        manifest::field_of("schedule.vpn.probes"),
+        Some(manifest::Field::VpnProbes)
+    );
 }

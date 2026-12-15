@@ -106,10 +106,15 @@ pub struct FormInputs {
 }
 
 pub struct VpnInputs {
-    probe: Entity<InputState>,
-    probe_name: Entity<InputState>,
+    probes: Vec<ProbeInputs>,
     check: DurationField,
     interval: DurationField,
+}
+
+/// The inputs of one address row of the VPN part.
+pub struct ProbeInputs {
+    address: Entity<InputState>,
+    name: Entity<InputState>,
 }
 
 pub struct AlwaysInputs {
@@ -962,24 +967,31 @@ impl AppView {
         let send = |part: manifest::SendPart, key: &'static str| -> Apply {
             Rc::new(move |this, value| manifest::set_send_text(&this.draft, part, key, value))
         };
+        let probe = |index: usize, key: manifest::ProbeKey| -> Apply {
+            Rc::new(move |this, value| manifest::set_probe_text(&this.draft, index, key, value))
+        };
         let vpn = match form.schedule.as_ref().and_then(|s| s.vpn.clone()) {
             Some(vpn) => {
-                let probe = self.text_input(
-                    &vpn.probe,
-                    None,
-                    send(manifest::SendPart::Vpn, "probe"),
-                    None,
-                    window,
-                    cx,
-                );
-                let probe_name = self.text_input(
-                    &vpn.name,
-                    None,
-                    send(manifest::SendPart::Vpn, "probe_name"),
-                    None,
-                    window,
-                    cx,
-                );
+                let mut probes = Vec::new();
+                for (index, row) in vpn.probes.iter().enumerate() {
+                    let address = self.text_input(
+                        &row.address,
+                        None,
+                        probe(index, manifest::ProbeKey::Address),
+                        None,
+                        window,
+                        cx,
+                    );
+                    let name = self.text_input(
+                        &row.name,
+                        None,
+                        probe(index, manifest::ProbeKey::Name),
+                        None,
+                        window,
+                        cx,
+                    );
+                    probes.push(ProbeInputs { address, name });
+                }
                 let check = self.duration_field(
                     DurationSpec {
                         raw: vpn.check.clone(),
@@ -1005,8 +1017,7 @@ impl AppView {
                     cx,
                 );
                 Some(VpnInputs {
-                    probe,
-                    probe_name,
+                    probes,
                     check,
                     interval,
                 })
@@ -2066,26 +2077,47 @@ impl AppView {
             part.child(rows(vec![
                 kv_row_error(
                     "VPN answers at",
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .gap(px(8.))
-                        .child(
+                    column()
+                        .gap(px(6.))
+                        .children(vpn.probes.iter().enumerate().map(|(index, probe)| {
                             div()
-                                .w(px(150.))
-                                .font_family(mono())
-                                .child(Input::new(&vpn.probe).disabled(self.busy)),
-                        )
-                        .child(small("shown as"))
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap(px(8.))
+                                .child(
+                                    div()
+                                        .w(px(150.))
+                                        .font_family(mono())
+                                        .child(Input::new(&probe.address).disabled(self.busy)),
+                                )
+                                .child(small("shown as"))
+                                .child(
+                                    div()
+                                        .w(px(180.))
+                                        .font_family(mono())
+                                        .child(Input::new(&probe.name).disabled(self.busy)),
+                                )
+                                .child(
+                                    Button::new(("probe-remove", index))
+                                        .label("Remove")
+                                        .disabled(self.busy || vpn.probes.len() == 1)
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            let result = manifest::remove_probe(&this.draft, index);
+                                            this.edit_form(result, Rebuild::Inputs, window, cx);
+                                        })),
+                                )
+                        }))
                         .child(
-                            div()
-                                .w(px(180.))
-                                .font_family(mono())
-                                .child(Input::new(&vpn.probe_name).disabled(self.busy)),
+                            Button::new("probe-add")
+                                .label("+ Add address")
+                                .disabled(self.busy)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    let result = manifest::add_probe(&this.draft);
+                                    this.edit_form(result, Rebuild::Inputs, window, cx);
+                                })),
                         ),
-                    error_of(issues, &Field::VpnProbe)
-                        .or_else(|| error_of(issues, &Field::VpnProbeName)),
+                    error_of(issues, &Field::VpnProbes),
                 ),
                 kv_row_error(
                     "Check every",

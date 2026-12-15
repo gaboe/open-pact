@@ -61,7 +61,7 @@ pub use manifest::{
     Accepted, AcceptedValues, CheckPeriod, Control, ControlValue, IntegerOutput, IntegerRange,
     Interval, LogPolicy, Manifest, ManifestBody, Maximum, Metadata, Minimum, OnConnect, Os, Output,
     Place, Probe, ProbeAddress, ProbeName, Schedule, Source, Span, TimestampOutput, TrustLevel,
-    VpnSlot, Witness,
+    VpnProbes, VpnSlot, Witness,
 };
 pub use narrowing::{Violation, is_narrowing, schedule_widened};
 pub use note::{Checkpoint, LogKey, Note, NoteSignature, WitnessKey};

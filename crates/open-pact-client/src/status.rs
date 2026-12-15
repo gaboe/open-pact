@@ -471,7 +471,7 @@ async fn collect_with_pending(
             .body()
             .schedule
             .as_ref()
-            .is_some_and(|schedule| schedule.probe().is_some())
+            .is_some_and(|schedule| !schedule.probes().is_empty())
         {
             report.schedule.vpn = if tick_damaged {
                 "unknown; report-state.json is damaged".into()
@@ -908,22 +908,15 @@ async fn refresh(
         Some(answer) => (Some(answer.state), answer.consent),
         None => (None, None),
     };
-    let vpn = if let Some(probe) = manifest
+    let probes = manifest
         .body()
         .schedule
         .as_ref()
-        .and_then(open_pact_core::Schedule::probe)
-    {
-        Some(
-            crate::schedule::vpn_up(
-                probe.address.as_str(),
-                probe.name.as_ref().map(|name| name.as_str()),
-                executable,
-            )
-            .await,
-        )
-    } else {
+        .map_or(&[][..], open_pact_core::Schedule::probes);
+    let vpn = if probes.is_empty() {
         None
+    } else {
+        Some(crate::schedule::any_vpn_up(probes, executable).await)
     };
     let enforced = log.is_ok().then_some(enforced);
     Ok(Live {
