@@ -1020,8 +1020,21 @@ mod pane_tests {
             Pane::WindowsRecovery => 7,
             Pane::WindowsOtherUsers => 8,
             Pane::DeviceEncryption => 9,
+            Pane::MacFileVault => 10,
+            Pane::MacFirewall => 11,
+            Pane::MacSoftwareUpdate => 12,
+            Pane::MacUsers => 13,
+            Pane::MacLockScreen => 14,
         }
     }
+
+    const MAC_PANES: [Pane; 5] = [
+        Pane::MacFileVault,
+        Pane::MacFirewall,
+        Pane::MacSoftwareUpdate,
+        Pane::MacUsers,
+        Pane::MacLockScreen,
+    ];
 
     const PANES: [Pane; 10] = [
         Pane::WindowsScreenSaver,
@@ -1038,8 +1051,37 @@ mod pane_tests {
 
     #[test]
     fn every_page_is_listed_once() {
-        let places: Vec<usize> = PANES.iter().copied().map(place).collect();
-        assert_eq!(places, (0..PANES.len()).collect::<Vec<_>>());
+        let places: Vec<usize> = PANES.iter().chain(&MAC_PANES).copied().map(place).collect();
+        assert_eq!(
+            places,
+            (0..PANES.len() + MAC_PANES.len()).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn every_page_of_macos_starts_open_by_its_full_path_with_a_fixed_address() {
+        for pane in MAC_PANES {
+            let (program, args) = pane_launch_in(pane, Path::new("/unused"));
+            assert_eq!(program, PathBuf::from("/usr/bin/open"), "{pane:?}");
+            assert_eq!(args.len(), 1, "{pane:?}");
+            assert!(
+                args[0]
+                    .to_string_lossy()
+                    .starts_with("x-apple.systempreferences:"),
+                "{pane:?}: {args:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_page_of_macos_opens_only_on_macos() {
+        for pane in MAC_PANES {
+            assert_eq!(
+                pane_launch(pane).is_some(),
+                cfg!(target_os = "macos"),
+                "{pane:?}"
+            );
+        }
     }
 
     #[test]

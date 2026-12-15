@@ -3436,7 +3436,7 @@ mod cause_words_tests {
             "Brave Browser",
             "Firefox",
         ] {
-            let cause = Cause::BrowserOff {
+            let cause = Cause::MacBrowserOff {
                 browser: browser.to_owned(),
             };
             let fix = open_pact_client::fix_for_rule(

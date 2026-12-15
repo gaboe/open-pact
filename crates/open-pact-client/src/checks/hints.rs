@@ -1137,24 +1137,20 @@ mod tests {
     }
 
     #[test]
-    fn an_administrator_account_gets_its_steps_on_a_mac_only() {
+    fn an_administrator_account_gets_the_steps_of_its_own_system() {
         let fix = mac_fix("work_account", "admin", &[Cause::AdminAccount]);
         assert!(fix.steps.contains("standard user"), "{}", fix.steps);
         assert_eq!(fix.pane, Some(Pane::MacUsers));
-        for os in [Os::Windows, Os::Linux] {
-            assert_eq!(
-                fix_for_rule(
-                    "builtin:work_account@1",
-                    "work_account",
-                    "admin",
-                    os,
-                    None,
-                    &[Cause::AdminAccount]
-                ),
-                None
-            );
-            assert_eq!(fix_hint("work_account", "unknown", os), None);
-        }
+        let windows = fix_for_rule(
+            "builtin:work_account@1",
+            "work_account",
+            "admin",
+            Os::Windows,
+            None,
+            &[Cause::AdminAccount],
+        )
+        .unwrap();
+        assert_eq!(windows.pane, Some(Pane::WindowsOtherUsers));
         assert_eq!(fix_hint("work_account", "standard", Os::Macos), None);
     }
 
@@ -2206,6 +2202,17 @@ mod windows_steps_tests {
     fn a_cause_of_windows_changes_nothing_on_another_system_and_a_passing_value_has_no_fix() {
         for (check, value, cause, _) in rows() {
             for os in [Os::Macos, Os::Linux] {
+                // A Mac reads these three causes too, and words its own steps for them.
+                if os == Os::Macos
+                    && matches!(
+                        cause,
+                        Cause::AdminAccount
+                            | Cause::BootedAt { .. }
+                            | Cause::BrowserUnreadable { .. }
+                    )
+                {
+                    continue;
+                }
                 let with = fix_for_rule(
                     &format!("builtin:{check}@1"),
                     check,
@@ -2233,15 +2240,21 @@ mod windows_steps_tests {
     }
 
     #[test]
-    fn every_cause_that_a_check_gives_has_steps_on_some_windows_control() {
+    fn every_cause_that_a_check_gives_has_steps_on_some_windows_or_mac_control() {
         let checks: Vec<&str> = COMPLIANT.iter().map(|(check, _)| *check).collect();
         for cause in Cause::examples() {
-            if cause == Cause::Other || cause.to_string().is_empty() {
+            // The log and the XProtect data of a Mac have no setting, so their causes only explain.
+            if cause == Cause::Other
+                || cause.to_string().is_empty()
+                || matches!(cause, Cause::LogOldest { .. } | Cause::XProtectFrom { .. })
+            {
                 continue;
             }
-            let has_steps = checks
-                .iter()
-                .any(|check| cause_fix(check, Os::Windows, None, &cause).is_some());
+            let has_steps = checks.iter().any(|check| {
+                [Os::Windows, Os::Macos]
+                    .into_iter()
+                    .any(|os| cause_fix(check, os, None, &cause).is_some())
+            });
             assert!(has_steps, "{cause:?}");
         }
     }

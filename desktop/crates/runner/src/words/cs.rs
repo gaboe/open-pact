@@ -1870,10 +1870,6 @@ const LIBRARY: &[(&str, &str)] = &[
         "Nejstarší záznam unified logu je z {}.",
     ),
     (
-        "This Mac has not restarted since {}.",
-        "Tento Mac se od {} nerestartoval.",
-    ),
-    (
         "The last macOS update in the install history is {}, from {}.",
         "Poslední aktualizace macOS v historii instalací je {}, z {}.",
     ),
@@ -2041,7 +2037,6 @@ const LIBRARY: &[(&str, &str)] = &[
         "Use a standard account for daily work. Ask IT before you change the type of an account.",
         "Pro každodenní práci používejte standardní účet. Než změníte typ účtu, zeptejte se IT.",
     ),
-    ("Restart the computer.", "Restartujte počítač."),
     (
         "The Security log keeps {} d of history and the System log {} d. The shorter one counts.",
         "Protokol Security uchovává historii {} d a protokol System {} d. Počítá se kratší.",
