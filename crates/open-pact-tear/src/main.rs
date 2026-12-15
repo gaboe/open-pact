@@ -767,13 +767,19 @@ impl Held {
         }
     }
 
-    /// Everything the client printed so far: output, then error.
+    /// What the client printed so far, each stream as text: output, then error. Each stream is
+    /// judged on its own lines, so a line never joins the end of one stream to the start of the
+    /// other.
+    fn streams(&self) -> [String; 2] {
+        [
+            String::from_utf8_lossy(&self.out).into_owned(),
+            String::from_utf8_lossy(&self.err).into_owned(),
+        ]
+    }
+
+    /// Everything the client printed so far, for the notes: output, then error.
     fn text(&self) -> String {
-        format!(
-            "{}{}",
-            String::from_utf8_lossy(&self.out),
-            String::from_utf8_lossy(&self.err)
-        )
+        self.streams().concat()
     }
 
     /// What the client showed or kept before its answer was delivered: a line ACCEPTED or DENIED
@@ -782,11 +788,11 @@ impl Held {
     /// prints a warning of the signed manifest before it sends its claim.
     fn before_the_answer(&mut self, cert_now: &CertFile) -> (bool, bool) {
         self.drain();
-        let text = self.text();
-        (
-            shows_accepted(&text) || shows_denied(&text),
-            *cert_now != self.cert_before,
-        )
+        let [out, err] = self.streams();
+        let shown = [out.as_str(), err.as_str()]
+            .iter()
+            .any(|stream| shows_accepted(stream) || shows_denied(stream));
+        (shown, *cert_now != self.cert_before)
     }
 }
 
@@ -1776,22 +1782,27 @@ impl Sys {
         };
         self.read_claims(&mut reply, mark, newest)?;
         reply.dropped = self.proxy.seen.dropped.load(Ordering::SeqCst) > dropped;
-        self.fill_client(&mut reply, &ran.all(), ran.code, &before_cert);
+        self.fill_client(
+            &mut reply,
+            &[ran.stdout.as_str(), ran.stderr.as_str()],
+            ran.code,
+            &before_cert,
+        );
         reply.device = self.device()?;
         Ok(reply)
     }
 
     /// What the real client did: its exit code, what it printed, and whether it kept a new
     /// certificate.
-    fn fill_client(&self, reply: &mut Reply, output: &str, exit: i32, before_cert: &CertFile) {
+    fn fill_client(&self, reply: &mut Reply, streams: &[&str], exit: i32, before_cert: &CertFile) {
         reply.exit = Some(exit);
         if !reply.sent {
-            reply.note = format!("the client sent nothing: {}", tail(output));
+            reply.note = format!("the client sent nothing: {}", tail(&streams.concat()));
         }
         // The client prints ACCEPTED before it checks and stores the certificate, so a later
-        // failure (exit code not 0) does not hide it.
-        reply.client_shows_accepted = Some(shows_accepted(output));
-        reply.client_shows_denied = Some(shows_denied(output));
+        // failure (exit code not 0) does not hide it. Each stream is judged on its own lines.
+        reply.client_shows_accepted = Some(streams.iter().any(|stream| shows_accepted(stream)));
+        reply.client_shows_denied = Some(streams.iter().any(|stream| shows_denied(stream)));
         let stored = self.cert_file();
         reply.cert_changed = Some(stored != *before_cert);
         let pem = stored.text();
@@ -1838,6 +1849,9 @@ impl Sys {
         };
         let started = Instant::now();
         let ended = loop {
+            // The client may print more than a pipe holds while it waits: both pipes are read at
+            // every poll, so a chatty client never blocks on a full pipe.
+            held.drain();
             if self.proxy.seen.is_held() {
                 break None;
             }
@@ -1863,8 +1877,13 @@ impl Sys {
             held.drain();
             self.read_claims(&mut reply, mark, newest)?;
             reply.device = self.device()?;
-            let text = held.text();
-            self.fill_client(&mut reply, &text, status.code().unwrap_or(-1), &cert_before);
+            let [out, err] = held.streams();
+            self.fill_client(
+                &mut reply,
+                &[out.as_str(), err.as_str()],
+                status.code().unwrap_or(-1),
+                &cert_before,
+            );
             return Ok(reply);
         }
         // The host owns the client before any read below can fail: Sys::drop ends it.
@@ -1914,7 +1933,7 @@ impl Sys {
         };
         // The client has ended: everything it wrote is in the pipes.
         held.drain();
-        let text = held.text();
+        let [out, err] = held.streams();
         let mut reply = Reply {
             t: self.now_virtual(),
             sent: true,
@@ -1924,7 +1943,7 @@ impl Sys {
         };
         self.fill_client(
             &mut reply,
-            &text,
+            &[out.as_str(), err.as_str()],
             status.code().unwrap_or(-1),
             &held.cert_before,
         );
@@ -5501,6 +5520,34 @@ mod tests {
         assert_eq!(held.before_the_answer(&CertFile::Missing), (true, false));
     }
 
+    /// The output and the error are judged apart. The three cases: an answer line on the error
+    /// pipe after output with no newline is an answer; ACCE on the output and PTED on the error
+    /// are two pieces and no answer; an answer on the last line of the error pipe, with no newline,
+    /// is an answer.
+    #[test]
+    fn a_held_client_judges_each_stream_on_its_own_lines() {
+        let cases = [
+            ("printf diagnostic; printf 'ACCEPTED\\n' >&2", (true, false)),
+            ("printf ACCE; printf 'PTED\\n' >&2", (false, false)),
+            ("printf diagnostic; printf DENIED >&2", (true, false)),
+        ];
+        for (script, expected) in cases {
+            let child = Command::new("sh")
+                .args(["-c", script])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut held = Held::new(child, CertFile::Missing).unwrap();
+            held.child.wait().unwrap();
+            assert_eq!(
+                held.before_the_answer(&CertFile::Missing),
+                expected,
+                "{script}"
+            );
+        }
+    }
+
     /// The certificate file is compared as it is: a missing file, a file that is no text and a file
     /// that was replaced by another with the same bytes are three different states.
     #[test]
@@ -5601,7 +5648,7 @@ mod tests {
 
     /// One claim through the real proxy to a fake gateway, with `fault` armed: what the client got
     /// back and how many cuts the proxy counted.
-    fn through_the_proxy(fault: Fault) -> (Vec<u8>, usize) {
+    fn through_the_proxy(fault: Fault) -> (Vec<u8>, usize, Result<(), String>) {
         let gateway = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = gateway.local_addr().unwrap().port();
         let server = std::thread::spawn(move || {
@@ -5622,22 +5669,29 @@ mod tests {
             .unwrap();
         let mut got = Vec::new();
         let _ = client.set_read_timeout(Some(Duration::from_secs(10)));
-        // Read to the end of the connection: the proxy counts a cut before it closes.
-        let _ = client.read_to_end(&mut got);
+        // Read to the end of the connection: the proxy counts a cut before it closes. The result
+        // says how the read ended: Ok at the end of the stream, Err on the timeout.
+        let ended = client
+            .read_to_end(&mut got)
+            .map(|_| ())
+            .map_err(|e| e.to_string());
         let dropped = proxy.seen.dropped.load(Ordering::SeqCst);
         drop(client);
         drop(proxy);
         server.join().unwrap();
-        (got, dropped)
+        (got, dropped, ended)
     }
 
     #[test]
     fn the_proxy_counts_a_drop_only_when_it_wrote_nothing_of_the_answer() {
-        let (got, dropped) = through_the_proxy(Fault::Drop);
+        let (got, dropped, ended) = through_the_proxy(Fault::Drop);
+        // The cut ends the connection for the client: a timeout would hide a connection that the
+        // proxy left open.
+        assert_eq!(ended, Ok(()), "the cut must end the connection");
         assert!(got.is_empty(), "the client got {got:?}");
         assert_eq!(dropped, 1);
         // No fault: the answer is delivered and nothing is counted.
-        let (got, dropped) = through_the_proxy(Fault::Off);
+        let (got, dropped, _) = through_the_proxy(Fault::Off);
         assert!(got.starts_with(b"HTTP/1.1 200"), "the client got {got:?}");
         assert_eq!(dropped, 0);
     }
