@@ -974,7 +974,8 @@ fn hint_lines(
         {
             lines.push(format!("  why {}: {cause}", c.id));
         }
-        lines.push(format!("  fix {}: {}", c.id, fix.steps));
+        // Steps that the fix keeps on separate lines (for the words of the app) are one line here.
+        lines.push(format!("  fix {}: {}", c.id, fix.steps.replace('\n', " ")));
         if let Some(command) = &fix.command {
             lines.push(format!("  run {}: {command}", c.id));
         }

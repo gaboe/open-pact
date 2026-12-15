@@ -115,11 +115,20 @@ pub enum Cause {
         build: String,
         edition: String,
     },
-    /// BitLocker is not turned on for the system drive.
-    BitLockerOff,
+    /// BitLocker is not turned on for the system drive. `home`: this is Windows Home, which has
+    /// Device encryption in the Settings and no BitLocker panel.
+    BitLockerOff {
+        #[serde(default)]
+        home: bool,
+    },
     /// BitLocker protection is suspended: the drive is encrypted and its key is stored in the clear.
-    BitLockerSuspended,
-    /// BitLocker is still encrypting (`encrypting`) or decrypting the system drive.
+    /// `home` as in `BitLockerOff`.
+    BitLockerSuspended {
+        #[serde(default)]
+        home: bool,
+    },
+    /// BitLocker has not finished encrypting (`encrypting`) or decrypting the system drive. It
+    /// works, or its work is paused: the code of the drive does not tell which.
     BitLockerConverting { encrypting: bool },
     /// Startup PIN: a protector with the TPM chip alone unlocks the drive. `has_pin`: a PIN protector
     /// exists too, and the TPM-only protector was not deleted.
@@ -146,8 +155,14 @@ pub enum Cause {
     NoFullScan,
     /// Web protection: SmartScreen (Check apps and files) is off, by a policy when `policy`.
     SmartScreenOff { policy: bool },
-    /// Web protection: this browser has its protection off, by a policy when `policy`.
-    BrowserOff { browser: String, policy: bool },
+    /// Web protection: this browser has its protection off, by a policy when `policy`. `profile` is
+    /// the folder of the profile that has it off; a policy decides for every profile, so it names none.
+    BrowserOff {
+        browser: String,
+        policy: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        profile: Option<String>,
+    },
     /// Web protection: the client could not read the protection of this browser.
     BrowserUnreadable { browser: String },
     /// Automatic sign-in: the Windows setting AutoAdminLogon is on.
@@ -301,10 +316,10 @@ impl fmt::Display for Cause {
             Cause::UpdateAgentOff => f.write_str("The Windows Update agent has automatic updates turned off."),
             Cause::ReleaseEnded { version, edition, ended } => write!(f, "Windows version {version} ({edition}) was supported until {ended}."),
             Cause::ReleaseNotListed { version, build, edition } => write!(f, "Windows version {version} (build {build}, edition {edition}) is not in the table of this client."),
-            Cause::BitLockerOff => f.write_str("BitLocker is not turned on for the system drive."),
-            Cause::BitLockerSuspended => f.write_str("BitLocker protection is suspended: the system drive is encrypted, but its key is stored in the clear."),
-            Cause::BitLockerConverting { encrypting: true } => f.write_str("BitLocker is still encrypting the system drive."),
-            Cause::BitLockerConverting { encrypting: false } => f.write_str("BitLocker is decrypting the system drive."),
+            Cause::BitLockerOff { .. } => f.write_str("BitLocker is not turned on for the system drive."),
+            Cause::BitLockerSuspended { .. } => f.write_str("BitLocker protection is suspended: the system drive is encrypted, but its key is stored in the clear."),
+            Cause::BitLockerConverting { encrypting: true } => f.write_str("BitLocker has not finished encrypting the system drive. It is working, or its work is paused."),
+            Cause::BitLockerConverting { encrypting: false } => f.write_str("BitLocker has not finished decrypting the system drive. It is working, or its work is paused."),
             Cause::TpmOnlyProtector { has_pin: false } => f.write_str("The system drive unlocks with the TPM chip alone, with no PIN before Windows starts."),
             Cause::TpmOnlyProtector { has_pin: true } => f.write_str("A startup PIN is set, but a protector with the TPM chip alone is still there, so Windows starts without the PIN."),
             Cause::FirewallDomainOff => f.write_str("Windows Firewall is off for the domain network."),
@@ -319,8 +334,9 @@ impl fmt::Display for Cause {
             Cause::NoFullScan => f.write_str("Microsoft Defender has no finished full scan on record."),
             Cause::SmartScreenOff { policy: false } => f.write_str("Check apps and files (SmartScreen) is turned off."),
             Cause::SmartScreenOff { policy: true } => f.write_str("Check apps and files (SmartScreen) is turned off by a policy."),
-            Cause::BrowserOff { browser, policy: false } => write!(f, "Protection against dangerous websites is off in {}.", browser_name(browser)),
-            Cause::BrowserOff { browser, policy: true } => write!(f, "Protection against dangerous websites is turned off by a policy in {}.", browser_name(browser)),
+            Cause::BrowserOff { browser, policy: false, profile: None } => write!(f, "Protection against dangerous websites is off in {}.", browser_name(browser)),
+            Cause::BrowserOff { browser, policy: false, profile: Some(profile) } => write!(f, "Protection against dangerous websites is off in {} (profile folder {profile}).", browser_name(browser)),
+            Cause::BrowserOff { browser, policy: true, .. } => write!(f, "Protection against dangerous websites is turned off by a policy in {}.", browser_name(browser)),
             Cause::BrowserUnreadable { browser } => write!(f, "The client could not read the protection of {}.", browser_name(browser)),
             Cause::AutoAdminLogon => f.write_str("Windows signs in automatically: the setting AutoAdminLogon is on."),
             Cause::SecureBootOff => f.write_str("Secure Boot is turned off in the firmware."),
@@ -424,8 +440,10 @@ impl Cause {
                 build: "19045".into(),
                 edition: "Professional".into(),
             },
-            Cause::BitLockerOff,
-            Cause::BitLockerSuspended,
+            Cause::BitLockerOff { home: false },
+            Cause::BitLockerOff { home: true },
+            Cause::BitLockerSuspended { home: false },
+            Cause::BitLockerSuspended { home: true },
             Cause::BitLockerConverting { encrypting: true },
             Cause::BitLockerConverting { encrypting: false },
             Cause::TpmOnlyProtector { has_pin: false },
@@ -451,10 +469,17 @@ impl Cause {
             Cause::BrowserOff {
                 browser: "chrome".into(),
                 policy: false,
+                profile: Some("Profile 1".into()),
+            },
+            Cause::BrowserOff {
+                browser: "firefox".into(),
+                policy: false,
+                profile: None,
             },
             Cause::BrowserOff {
                 browser: "firefox".into(),
                 policy: true,
+                profile: None,
             },
             Cause::BrowserUnreadable {
                 browser: "edge".into(),
@@ -487,20 +512,12 @@ pub(crate) const SIP_COMMAND: &str = "csrutil enable";
 
 /// The commands of the fixes, for an administrator terminal. A fix shows a command and copies it; no
 /// app runs it. They are here and not in `hints.rs`, because a command is no sentence to translate.
-pub(crate) const LOG_COMMANDS: &str =
-    "wevtutil sl Security /ms:1073741824\nwevtutil sl System /ms:1073741824";
 pub(crate) const AUDIT_COMMAND: &str =
     r#"auditpol /set /subcategory:"{0CCE922B-69AE-11D9-BED3-505054503030}" /success:enable"#;
 pub(crate) const AUDIT_LINE_COMMAND: &str = r#"reg add "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System\Audit" /v ProcessCreationIncludeCmdLine_Enabled /t REG_DWORD /d 1 /f"#;
 pub(crate) const PSLOG_COMMAND: &str = r#"reg add "HKLM\SOFTWARE\Policies\Microsoft\Windows\PowerShell\ScriptBlockLogging" /v EnableScriptBlockLogging /t REG_DWORD /d 1 /f"#;
 pub(crate) const POLICY_UPDATES_COMMAND: &str =
     r#"reg delete "HKLM\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU" /v NoAutoUpdate /f"#;
-pub(crate) const BL_ON_COMMAND: &str = "manage-bde -on C:";
-pub(crate) const BL_RESUME_COMMAND: &str = "manage-bde -protectors -enable C:";
-pub(crate) const BL_STATUS_COMMAND: &str = "manage-bde -status C:";
-pub(crate) const PIN_COMMANDS: &str =
-    "manage-bde -protectors -add C: -TPMAndPIN\nmanage-bde -protectors -delete C: -type TPM";
-pub(crate) const TPM_DELETE_COMMAND: &str = "manage-bde -protectors -delete C: -type TPM";
 pub(crate) const FIREWALL_COMMAND: &str = "netsh advfirewall set allprofiles state on";
 pub(crate) const SIGNATURES_COMMAND: &str = "Update-MpSignature";
 pub(crate) const AUTOLOGIN_COMMANDS: &str = r#"reg add "HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon" /v AutoAdminLogon /t REG_SZ /d 0 /f
@@ -538,6 +555,8 @@ pub enum Pane {
     WindowsAppBrowser,
     /// BitLocker Drive Encryption.
     BitLocker,
+    /// Settings: Device encryption, the BitLocker page of Windows Home.
+    DeviceEncryption,
     /// Event Viewer.
     EventViewer,
     /// Settings: Recovery, with Advanced startup.
@@ -599,8 +618,8 @@ mod tests {
             Cause::UpdateAgentOff => 42,
             Cause::ReleaseEnded { .. } => 43,
             Cause::ReleaseNotListed { .. } => 44,
-            Cause::BitLockerOff => 45,
-            Cause::BitLockerSuspended => 46,
+            Cause::BitLockerOff { .. } => 45,
+            Cause::BitLockerSuspended { .. } => 46,
             Cause::BitLockerConverting { .. } => 47,
             Cause::TpmOnlyProtector { .. } => 48,
             Cause::FirewallDomainOff => 49,

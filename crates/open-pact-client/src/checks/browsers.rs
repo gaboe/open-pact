@@ -1024,10 +1024,19 @@ pub fn windows_causes(screen: &str, text: &str) -> Vec<Cause> {
     let mut unreadable = Vec::new();
     for browser in &browsers {
         match windows_browser(browser) {
-            Protection::Off => browsers_off.push(Cause::BrowserOff {
-                browser: kind(browser),
-                policy: windows_off_by_policy(browser),
-            }),
+            Protection::Off => {
+                let policy = windows_off_by_policy(browser);
+                browsers_off.push(Cause::BrowserOff {
+                    browser: kind(browser),
+                    policy,
+                    // A policy decides for every profile, so it names none.
+                    profile: browser
+                        .get("profile")
+                        .and_then(Value::as_str)
+                        .filter(|_| !policy)
+                        .map(str::to_owned),
+                });
+            }
             Protection::Unknown => unreadable.push(Cause::BrowserUnreadable {
                 browser: kind(browser),
             }),
@@ -1365,24 +1374,55 @@ mod tests {
             vec![
                 Cause::BrowserOff {
                     browser: "chrome".into(),
-                    policy: false
+                    policy: false,
+                    profile: None
                 },
                 Cause::BrowserOff {
                     browser: "edge".into(),
-                    policy: true
+                    policy: true,
+                    profile: None
                 },
                 Cause::BrowserOff {
                     browser: "firefox".into(),
-                    policy: true
+                    policy: true,
+                    profile: None
                 },
             ]
         );
-        // The same browser in two profiles is one cause.
+        // The same browser in two profiles that are the same is one cause.
         assert_eq!(
             windows_causes("1|", &text(&[&chrome_user, &chrome_user])),
             vec![Cause::BrowserOff {
                 browser: "chrome".into(),
-                policy: false
+                policy: false,
+                profile: None
+            }]
+        );
+    }
+
+    #[test]
+    fn windows_web_protection_names_the_profile_that_is_off() {
+        let on = json!({"kind":"brave","policy":{},"recommended":{},"prefs":{}});
+        let profile = |name: &str, enabled: bool| json!({"kind":"chrome","profile":name,"policy":{},"recommended":{},"prefs":{"safebrowsing":{"enabled":enabled}}});
+        let (default, second) = (profile("Default", true), profile("Profile 1", false));
+        let text = |items: &[&serde_json::Value]| serde_json::to_string(items).unwrap();
+        // The default profile is on and the second is off: the cause names the second.
+        assert_eq!(
+            windows_causes("1|", &text(&[&default, &second])),
+            vec![Cause::BrowserOff {
+                browser: "chrome".into(),
+                policy: false,
+                profile: Some("Profile 1".into())
+            }]
+        );
+        // A policy decides for every profile, so the cause names none.
+        let by_policy = json!({"kind":"chrome","profile":"Default","policy":{"SafeBrowsingProtectionLevel":0},"recommended":{},"prefs":{}});
+        assert_eq!(
+            windows_causes("1|", &text(&[&by_policy, &by_policy])),
+            vec![Cause::BrowserOff {
+                browser: "chrome".into(),
+                policy: true,
+                profile: None
             }]
         );
         assert!(windows_causes("1|", &text(&[&on])).is_empty());
@@ -1403,7 +1443,8 @@ mod tests {
             windows_causes("1|", &text(&[&unreadable, &chrome_user])),
             vec![Cause::BrowserOff {
                 browser: "chrome".into(),
-                policy: false
+                policy: false,
+                profile: None
             }]
         );
         // A read that is no list names nothing.

@@ -1723,10 +1723,6 @@ const LIBRARY: &[(&str, &str)] = &[
         "Zapněte FileVault: Nastavení systému > Soukromí a zabezpečení > FileVault.",
     ),
     (
-        "Turn on BitLocker: Settings > Privacy & security > Device encryption.",
-        "Zapněte BitLocker: Nastavení > Ochrana osobních údajů a zabezpečení > Šifrování zařízení.",
-    ),
-    (
         "Encrypt the root volume with LUKS. This usually needs a reinstall or a supported conversion tool.",
         "Požádejte IT o zašifrování disku.",
     ),
@@ -2115,12 +2111,12 @@ const LIBRARY: &[(&str, &str)] = &[
         "Ochrana BitLockerem je pozastavená: systémový disk je zašifrovaný, ale jeho klíč je uložený nezašifrovaně.",
     ),
     (
-        "BitLocker is still encrypting the system drive.",
-        "BitLocker systémový disk ještě šifruje.",
+        "BitLocker has not finished encrypting the system drive. It is working, or its work is paused.",
+        "BitLocker ještě nedokončil šifrování systémového disku. Pracuje, nebo je jeho práce pozastavená.",
     ),
     (
-        "BitLocker is decrypting the system drive.",
-        "BitLocker systémový disk dešifruje.",
+        "BitLocker has not finished decrypting the system drive. It is working, or its work is paused.",
+        "BitLocker ještě nedokončil dešifrování systémového disku. Pracuje, nebo je jeho práce pozastavená.",
     ),
     (
         "The system drive unlocks with the TPM chip alone, with no PIN before Windows starts.",
@@ -2183,6 +2179,10 @@ const LIBRARY: &[(&str, &str)] = &[
         "Ochrana před nebezpečnými weby je vypnutá v prohlížeči {}.",
     ),
     (
+        "Protection against dangerous websites is off in {} (profile folder {}).",
+        "Ochrana před nebezpečnými weby je vypnutá v prohlížeči {} (složka profilu {}).",
+    ),
+    (
         "Protection against dangerous websites is turned off by a policy in {}.",
         "Ochrana před nebezpečnými weby je v prohlížeči {} vypnutá zásadou.",
     ),
@@ -2211,12 +2211,12 @@ const LIBRARY: &[(&str, &str)] = &[
         "Počítač byl naposledy spuštěn {}.",
     ),
     (
-        "Raise the maximum size of the Security and System event logs: run the commands below in an administrator terminal, or open Event Viewer > Windows Logs > Security (then System) > Properties > Maximum log size. History that is gone does not come back.",
-        "Zvyšte nejvyšší velikost protokolů událostí Security a System: spusťte příkazy níže v terminálu správce, nebo otevřete Prohlížeč událostí > Protokoly systému Windows > Security (potom System) > Vlastnosti > Maximální velikost protokolu. Historie, která zmizela, se nevrátí.",
+        "Raise the maximum size of the Security and System event logs: open Event Viewer > Windows Logs > Security (then System) > Properties > Maximum log size and enter a larger number. Do not lower a size that is already larger. History that is gone does not come back.",
+        "Zvyšte nejvyšší velikost protokolů událostí Security a System: otevřete Prohlížeč událostí > Protokoly systému Windows > Security (potom System) > Vlastnosti > Maximální velikost protokolu a zadejte větší číslo. Velikost, která je už větší, nesnižujte. Historie, která zmizela, se nevrátí.",
     ),
     (
-        "Raise the maximum size of the Security and System event logs: run the commands below in an administrator terminal, or open Event Viewer > Windows Logs > Security (then System) > Properties > Maximum log size. History that is gone does not come back. With nothing overwritten, the check passes on {}.",
-        "Zvyšte nejvyšší velikost protokolů událostí Security a System: spusťte příkazy níže v terminálu správce, nebo otevřete Prohlížeč událostí > Protokoly systému Windows > Security (potom System) > Vlastnosti > Maximální velikost protokolu. Historie, která zmizela, se nevrátí. Když se už nic nepřepíše, kontrola projde {}.",
+        "Raise the maximum size of the Security and System event logs: open Event Viewer > Windows Logs > Security (then System) > Properties > Maximum log size and enter a larger number. Do not lower a size that is already larger. History that is gone does not come back. With nothing overwritten, the check passes on {}.",
+        "Zvyšte nejvyšší velikost protokolů událostí Security a System: otevřete Prohlížeč událostí > Protokoly systému Windows > Security (potom System) > Vlastnosti > Maximální velikost protokolu a zadejte větší číslo. Velikost, která je už větší, nesnižujte. Historie, která zmizela, se nevrátí. Když se už nic nepřepíše, kontrola projde {}.",
     ),
     (
         "A log was cleared, and nothing on this computer resets this result. Tell IT why the log was cleared.",
@@ -2243,8 +2243,8 @@ const LIBRARY: &[(&str, &str)] = &[
         "Automatické aktualizace vypíná zásada. Požádejte IT, aby ji odstranilo. Na počítači, který spravujete sami, spusťte příkaz níže v terminálu správce.",
     ),
     (
-        "Open Windows Update, select Resume updates if it is there, and select Check for updates. If the value stays off, a setting of IT turns the updates off. Tell IT.",
-        "Otevřete Windows Update, vyberte Obnovit aktualizace, pokud je k dispozici, a Vyhledat aktualizace. Pokud hodnota zůstane vypnutá, aktualizace vypíná nastavení od IT. Řekněte to IT.",
+        "The Windows Update agent has automatic updates set to Disabled. Updates are not paused, so Resume updates does not change it. Ask IT to set the policy 'Configure Automatic Updates' to a value other than Disabled. Then open Windows Update and select Check for updates.",
+        "Služba Windows Update má automatické aktualizace nastavené na Zakázáno. Aktualizace nejsou pozastavené, takže Obnovit aktualizace to nezmění. Požádejte IT, aby zásadu „Konfigurace automatických aktualizací“ nastavilo na jinou hodnotu než Zakázáno. Potom otevřete Windows Update a vyberte Vyhledat aktualizace.",
     ),
     (
         "Open Windows Update and select Resume updates if updates are paused. A policy of IT can also turn automatic updates off. Ask IT.",
@@ -2259,32 +2259,60 @@ const LIBRARY: &[(&str, &str)] = &[
         "Tento klient tuto verzi Windows nezná. Řekněte to IT.",
     ),
     (
-        "Windows Home: open Settings > Privacy & security > Device encryption and turn it on. Windows Pro, Enterprise and Education: open BitLocker Drive Encryption and select Turn on BitLocker, or run the command below in an administrator terminal.",
-        "Windows Home: otevřete Nastavení > Ochrana osobních údajů a zabezpečení > Šifrování zařízení a zapněte ho. Windows Pro, Enterprise a Education: otevřete Šifrování jednotky BitLocker a vyberte Zapnout BitLocker, nebo spusťte příkaz níže v terminálu správce.",
+        "Windows Home: open Settings > Privacy & security > Device encryption and turn it on. Windows Pro, Enterprise and Education: open BitLocker Drive Encryption and select Turn on BitLocker for the system drive.",
+        "Windows Home: otevřete Nastavení > Ochrana osobních údajů a zabezpečení > Šifrování zařízení a zapněte ho. Windows Pro, Enterprise a Education: otevřete Šifrování jednotky BitLocker a u systémového disku vyberte Zapnout BitLocker.",
     ),
     (
-        "Open BitLocker Drive Encryption and select Resume protection for the system drive, or run the command below in an administrator terminal.",
-        "Otevřete Šifrování jednotky BitLocker a u systémového disku vyberte Obnovit ochranu, nebo spusťte příkaz níže v terminálu správce.",
+        "Open Settings > Privacy & security > Device encryption and turn it on. If the page is missing, this computer does not support Device encryption on Windows Home. Tell IT.",
+        "Otevřete Nastavení > Ochrana osobních údajů a zabezpečení > Šifrování zařízení a zapněte ho. Pokud stránka chybí, tento počítač nepodporuje šifrování zařízení ve Windows Home. Řekněte to IT.",
     ),
     (
-        "BitLocker is still working. Keep the computer on and on power until it ends. Check the progress with the command below.",
-        "BitLocker ještě pracuje. Nechte počítač zapnutý a připojený k napájení, dokud neskončí. Průběh zkontrolujete příkazem níže.",
+        "Open BitLocker Drive Encryption and select Turn on BitLocker for the system drive. Save the recovery key where IT tells you. If a policy blocks it, tell IT.",
+        "Otevřete Šifrování jednotky BitLocker a u systémového disku vyberte Zapnout BitLocker. Obnovovací klíč uložte tam, kam vám řekne IT. Pokud to blokuje zásada, řekněte to IT.",
     ),
     (
-        "BitLocker is turning itself off. Wait until it ends, then turn BitLocker on again. Check the progress with the command below.",
-        "BitLocker se vypíná. Počkejte, až skončí, a potom BitLocker znovu zapněte. Průběh zkontrolujete příkazem níže.",
+        "Open BitLocker Drive Encryption and select Resume protection for the system drive. If the option is missing or protection is suspended again, tell IT.",
+        "Otevřete Šifrování jednotky BitLocker a u systémového disku vyberte Obnovit ochranu. Pokud volba chybí nebo se ochrana znovu pozastaví, řekněte to IT.",
+    ),
+    (
+        "Restart the computer: a suspension that Windows made for an update ends after a restart. If protection stays suspended, open Settings > Privacy & security > Device encryption and check that it is on, or tell IT.",
+        "Restartujte počítač: pozastavení, které Windows udělaly kvůli aktualizaci, po restartu skončí. Pokud ochrana zůstane pozastavená, otevřete Nastavení > Ochrana osobních údajů a zabezpečení > Šifrování zařízení a zkontrolujte, že je zapnuté, nebo to řekněte IT.",
+    ),
+    (
+        "BitLocker has not finished. Open BitLocker Drive Encryption (Windows Home: Settings > Privacy & security > Device encryption) and look at the system drive. If it shows progress, keep the computer on and on power until it ends. If its work is paused, ask IT before you resume it.",
+        "BitLocker ještě neskončil. Otevřete Šifrování jednotky BitLocker (Windows Home: Nastavení > Ochrana osobních údajů a zabezpečení > Šifrování zařízení) a podívejte se na systémový disk. Pokud ukazuje průběh, nechte počítač zapnutý a připojený k napájení, dokud neskončí. Pokud je jeho práce pozastavená, zeptejte se IT, než ji obnovíte.",
+    ),
+    (
+        "BitLocker is turning itself off, or its work is paused. Open BitLocker Drive Encryption (Windows Home: Settings > Privacy & security > Device encryption) and look at the system drive. If it shows progress, wait until it ends, then turn BitLocker on again. If its work is paused, ask IT before you resume it.",
+        "BitLocker se vypíná, nebo je jeho práce pozastavená. Otevřete Šifrování jednotky BitLocker (Windows Home: Nastavení > Ochrana osobních údajů a zabezpečení > Šifrování zařízení) a podívejte se na systémový disk. Pokud ukazuje průběh, počkejte, až skončí, a potom BitLocker znovu zapněte. Pokud je jeho práce pozastavená, zeptejte se IT, než ji obnovíte.",
+    ),
+    (
+        "BitLocker is not fully on for the system drive: it is working, its work is paused, or protection is suspended. Open BitLocker Drive Encryption (Windows Home: Settings > Privacy & security > Device encryption) and look at the system drive. Wait while it shows progress. If its work is paused or protection is suspended, ask IT.",
+        "BitLocker není pro systémový disk plně zapnutý: pracuje, jeho práce je pozastavená, nebo je pozastavená ochrana. Otevřete Šifrování jednotky BitLocker (Windows Home: Nastavení > Ochrana osobních údajů a zabezpečení > Šifrování zařízení) a podívejte se na systémový disk. Dokud ukazuje průběh, čekejte. Pokud je jeho práce nebo ochrana pozastavená, zeptejte se IT.",
     ),
     (
         "BitLocker is off, so there is no startup PIN. First turn on BitLocker for the system drive, as the Disk encryption control says.",
         "BitLocker je vypnutý, takže není co chránit PINem. Nejdřív zapněte BitLocker pro systémový disk, jak říká kontrola Šifrování disku.",
     ),
     (
-        "This is not the Windows Hello PIN or the account password. It is the PIN that BitLocker asks for before Windows starts. On Windows Pro, Enterprise and Education, as an administrator: turn on the policy 'Require additional authentication at startup' (Group Policy: Computer Configuration > Administrative Templates > Windows Components > BitLocker Drive Encryption > Operating System Drives), then run the commands below one by one and check the result with manage-bde -protectors -get C:. Windows Home cannot set a startup PIN. Tell IT.",
-        "Toto není PIN Windows Hello ani heslo účtu. Je to PIN, který BitLocker žádá před spuštěním Windows. Ve Windows Pro, Enterprise a Education jako správce: zapněte zásadu „Při spuštění vyžadovat další ověření“ (Zásady skupiny: Konfigurace počítače > Šablony pro správu > Součásti systému Windows > Šifrování jednotky BitLocker > Jednotky operačního systému), potom spusťte příkazy níže jeden po druhém a výsledek zkontrolujte příkazem manage-bde -protectors -get C:. Windows Home nemůže nastavit PIN při spuštění. Řekněte to IT.",
+        "BitLocker protection is suspended, so Windows does not ask for the startup PIN. First resume protection for the system drive, as the Disk encryption control says. A PIN that is set stays.",
+        "Ochrana BitLockerem je pozastavená, takže Windows se na PIN při spuštění neptá. Nejdřív obnovte ochranu systémového disku, jak říká kontrola Šifrování disku. Nastavený PIN zůstane.",
     ),
     (
-        "A startup PIN is set, but Windows still unlocks the drive with the TPM chip alone. Delete the protector with the TPM chip alone: run the command below in an administrator terminal, then check the result with manage-bde -protectors -get C:.",
-        "PIN při spuštění je nastavený, ale Windows pořád odemyká disk jen čipem TPM. Smažte ochránce jen s čipem TPM: spusťte příkaz níže v terminálu správce a potom výsledek zkontrolujte příkazem manage-bde -protectors -get C:.",
+        "BitLocker is off or its protection is suspended, so Windows does not ask for a startup PIN. First turn on or resume BitLocker for the system drive, as the Disk encryption control says.",
+        "BitLocker je vypnutý nebo je jeho ochrana pozastavená, takže Windows se na PIN při spuštění neptá. Nejdřív BitLocker pro systémový disk zapněte nebo obnovte ochranu, jak říká kontrola Šifrování disku.",
+    ),
+    (
+        "This is not the Windows Hello PIN or the account password. It is the PIN that BitLocker asks for before Windows starts. Windows Home cannot set a startup PIN. On Windows Pro, Enterprise and Education, ask IT to turn on the policy 'Require additional authentication at startup' and to add the PIN protector. Do not remove the protector with the TPM chip alone before the PIN works and the recovery key is saved.",
+        "Toto není PIN Windows Hello ani heslo účtu. Je to PIN, který BitLocker žádá před spuštěním Windows. Windows Home nemůže PIN při spuštění nastavit. Ve Windows Pro, Enterprise a Education požádejte IT, aby zapnulo zásadu „Při spuštění vyžadovat další ověření“ a přidalo ochránce PIN. Neodstraňujte ochránce jen s čipem TPM dřív, než PIN funguje a obnovovací klíč je uložený.",
+    ),
+    (
+        "A startup PIN is set, but a protector with the TPM chip alone still unlocks the drive. Ask IT to remove the protector with the TPM chip alone, after the PIN works and the recovery key is saved.",
+        "PIN při spuštění je nastavený, ale disk dál odemyká ochránce jen s čipem TPM. Požádejte IT, aby ochránce jen s čipem TPM odstranilo, až PIN funguje a obnovovací klíč je uložený.",
+    ),
+    (
+        "This is not the Windows Hello PIN or the account password. It is the PIN BitLocker asks for before Windows starts. Ask IT to set it. Windows Home cannot set a startup PIN.",
+        "Toto není PIN Windows Hello ani heslo účtu. Je to PIN, který BitLocker žádá před spuštěním Windows. Požádejte IT, aby ho nastavilo. Windows Home nemůže PIN při spuštění nastavit.",
     ),
     (
         "Open Windows Security > Firewall & network protection, select each network that is off, and turn Microsoft Defender Firewall on. Or run the command below in an administrator terminal. A policy or another firewall product can keep it off.",
@@ -2295,8 +2323,8 @@ const LIBRARY: &[(&str, &str)] = &[
         "Otevřete Zabezpečení Windows > Ochrana před viry a hrozbami > Spravovat nastavení a zapněte Ochranu v reálném čase.",
     ),
     (
-        "Another antivirus product is the main one, so Microsoft Defender does not run in normal mode. Turn on real-time protection in that product, or tell IT.",
-        "Hlavním antivirem je jiný produkt, takže Microsoft Defender neběží v normálním režimu. Zapněte ochranu v reálném čase v tomto produktu, nebo to řekněte IT.",
+        "This check measures Microsoft Defender, and Defender does not run in normal mode. Turning on protection in another antivirus does not change this result. Tell IT: IT decides whether Defender goes back to normal mode.",
+        "Tato kontrola měří Microsoft Defender a Defender neběží v normálním režimu. Zapnutí ochrany v jiném antiviru tento výsledek nezmění. Řekněte to IT: IT rozhodne, jestli se Defender vrátí do normálního režimu.",
     ),
     (
         "Open Windows Security > Virus & threat protection and turn real-time protection on. If another antivirus product protects this computer, open that product and turn its protection on.",
@@ -2373,6 +2401,22 @@ const LIBRARY: &[(&str, &str)] = &[
     (
         "Turn on protection against dangerous websites in {}.",
         "Zapněte ochranu před nebezpečnými weby v prohlížeči {}.",
+    ),
+    (
+        "Chrome, profile folder {}: open Chrome with that profile. Open Settings > Privacy and security > Security and select Standard protection.",
+        "Chrome, složka profilu {}: otevřete Chrome s tímto profilem. Otevřete Nastavení > Soukromí a zabezpečení > Zabezpečení a vyberte Standardní ochrana.",
+    ),
+    (
+        "Edge, profile folder {}: open Edge with that profile. Open Settings > Privacy, search, and services > Security and turn on Microsoft Defender SmartScreen.",
+        "Edge, složka profilu {}: otevřete Edge s tímto profilem. Otevřete Nastavení > Ochrana osobních údajů, vyhledávání a služby > Zabezpečení a zapněte Microsoft Defender SmartScreen.",
+    ),
+    (
+        "Brave, profile folder {}: open Brave with that profile. Open Settings > Privacy and security > Security and turn on Safe Browsing.",
+        "Brave, složka profilu {}: otevřete Brave s tímto profilem. Otevřete Nastavení > Soukromí a zabezpečení > Zabezpečení a zapněte Bezpečné prohlížení.",
+    ),
+    (
+        "Firefox, profile folder {}: open Firefox with that profile. Open Settings > Privacy & Security > Security and turn on Block dangerous and deceptive content. If it turns off again, a file user.js in the profile folder or a policy sets it: tell IT.",
+        "Firefox, složka profilu {}: otevřete Firefox s tímto profilem. Otevřete Nastavení > Soukromí a zabezpečení > Zabezpečení a zapněte Blokovat nebezpečný a klamavý obsah. Pokud se znovu vypne, nastavuje ho soubor user.js ve složce profilu nebo zásada: řekněte to IT.",
     ),
     (
         "The client could not read the settings of {}. Check by hand that protection against dangerous websites is on, or tell IT.",
@@ -2477,10 +2521,6 @@ const LIBRARY: &[(&str, &str)] = &[
     (
         "Use a passphrase to unlock the LUKS root volume before boot.",
         "Nastavte heslo, které odemyká šifrovaný disk (LUKS) před spuštěním systému.",
-    ),
-    (
-        "This is not the Windows Hello PIN or the account password. It is the PIN BitLocker asks for before Windows starts. Set it as an administrator with manage-bde -protectors -add C: -TPMAndPIN.",
-        "Toto není PIN Windows Hello ani heslo k účtu. Jde o PIN, který BitLocker chce před startem Windows. Nastavíte ho jako správce příkazem manage-bde -protectors -add C: -TPMAndPIN.",
     ),
     (
         "Install security data updates in System Settings > General > Software Update > Automatic Updates.",

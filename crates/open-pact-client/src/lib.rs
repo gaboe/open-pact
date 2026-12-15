@@ -124,7 +124,7 @@ use accept::{accept_expecting, accept_preview_json};
 use approval::APPROVAL_POLL_INTERVAL;
 use check::{check, check_dry_run, check_json};
 pub use checks::{
-    Cause, Fix, NEEDS_ADMIN_ASK_IT_STEPS, NEEDS_ADMIN_STEPS, Pane, fix_for_rule,
+    Cause, Fix, NEEDS_ADMIN_ASK_IT_STEPS, NEEDS_ADMIN_STEPS, Pane, fix_for_rule, fix_for_rule_measured,
     fix_hint_for_rule_requiring,
 };
 pub use command::{

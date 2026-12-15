@@ -97,23 +97,25 @@ pub fn work_account() -> Reading {
 }
 pub fn uptime_days() -> Reading {
     let result = number("uptime_days", i32::MAX, false);
-    let causes = booted_at(&result, today());
-    with(result, causes)
-}
-/// The day of the last start, from the days since it.
-fn booted_at(days: &ControlValue, today: Date) -> Vec<Cause> {
-    days_ago(days, today)
+    let causes = event_day(&result, "boot_date")
         .map(|date| Cause::BootedAt { date })
         .into_iter()
-        .collect()
+        .collect();
+    with(result, causes)
 }
-/// The day that is `days` before `today`, as a cause writes it.
-fn days_ago(days: &ControlValue, today: Date) -> Option<String> {
-    let ControlValue::Integer(days) = days else {
+/// The day of an event that an age measures, from the key `key` of the batch: `YYYY-MM-DD`, the date
+/// of the timestamp of the event in its own time zone. A count of days says no day: it moves by one
+/// whenever the event is near midnight, so a batch without the key (an older client) names none.
+fn event_day(age: &ControlValue, key: &str) -> Option<String> {
+    if !matches!(age, ControlValue::Integer(_)) {
         return None;
-    };
-    today
-        .checked_sub(time::Duration::days(i64::from(*days)))
+    }
+    let mut parts = value(key)?.splitn(3, '-');
+    let year: i32 = parts.next()?.parse().ok()?;
+    let month: u8 = parts.next()?.parse().ok()?;
+    let day: u8 = parts.next()?.parse().ok()?;
+    Date::from_calendar_date(year, time::Month::try_from(month).ok()?, day)
+        .ok()
         .map(cause::iso_date)
 }
 pub fn password_min_length() -> ControlValue {
@@ -211,19 +213,27 @@ pub fn disk_encryption() -> Reading {
     if reading.causes.is_empty() {
         with(
             reading.value,
-            bitlocker_causes(bitlocker.unwrap_or_default()),
+            bitlocker_causes(bitlocker.unwrap_or_default(), is_home()),
         )
     } else {
         reading
     }
 }
 
+/// Whether this is Windows Home, which has Device encryption and no BitLocker panel: the edition
+/// of the `os` read is `Core`, `CoreN`, `CoreSingleLanguage` or `CoreCountrySpecific`.
+fn is_home() -> bool {
+    value("os")
+        .and_then(|data| data.split('|').nth(2))
+        .is_some_and(|edition| edition.starts_with("Core"))
+}
+
 /// What the Shell code of the system drive says about a drive that is not fully encrypted.
-fn bitlocker_causes(code: &str) -> Vec<Cause> {
+fn bitlocker_causes(code: &str, home: bool) -> Vec<Cause> {
     match code.trim() {
-        "2" | "7" => vec![Cause::BitLockerOff],
+        "2" | "7" => vec![Cause::BitLockerOff { home }],
         // Encrypted, with the protectors off: the key is stored in the clear.
-        "5" | "8" => vec![Cause::BitLockerSuspended],
+        "5" | "8" => vec![Cause::BitLockerSuspended { home }],
         "3" => vec![Cause::BitLockerConverting { encrypting: true }],
         "4" => vec![Cause::BitLockerConverting { encrypting: false }],
         _ => Vec::new(),
@@ -455,7 +465,14 @@ pub fn preboot_auth() -> Reading {
         return reading;
     }
     let causes = match result {
-        "none" => vec![Cause::BitLockerOff],
+        // Protection reads 0 for a drive that is off and for one that is encrypted with its
+        // protection suspended. The state of the drive tells them apart.
+        "none" => {
+            match bitlocker_causes(value("bitlocker").unwrap_or_default(), is_home()).as_slice() {
+                [suspended @ Cause::BitLockerSuspended { .. }] => vec![suspended.clone()],
+                _ => vec![Cause::BitLockerOff { home: is_home() }],
+            }
+        }
         "hardware_only" => {
             // A PIN protector (type 4 or 6) beside the one that holds the TPM alone.
             let has_pin = raw
@@ -471,7 +488,7 @@ pub fn preboot_auth() -> Reading {
 pub fn antimalware_signature_age_days() -> Reading {
     let result = number("signature_days", 3650, false);
     let causes = match &result {
-        ControlValue::Integer(_) => days_ago(&result, today())
+        ControlValue::Integer(_) => event_day(&result, "signature_date")
             .map(|date| Cause::SignaturesFrom { date })
             .into_iter()
             .collect(),
@@ -484,7 +501,7 @@ pub fn antimalware_signature_age_days() -> Reading {
 pub fn antimalware_full_scan_age_days() -> Reading {
     let result = number("full_scan_days", 3650, false);
     let causes = match &result {
-        ControlValue::Integer(_) => days_ago(&result, today())
+        ControlValue::Integer(_) => event_day(&result, "full_scan_date")
             .map(|date| Cause::FullScanAt { date })
             .into_iter()
             .collect(),
@@ -1294,6 +1311,9 @@ mod tests {
             "preboot",
             "signature_days",
             "full_scan_days",
+            "signature_date",
+            "full_scan_date",
+            "boot_date",
             "os_auto_updates",
             "antimalware_realtime",
             "antimalware_active_threats",
@@ -2486,9 +2506,18 @@ mod why_tests {
     #[test]
     fn bitlocker_says_whether_it_is_off_suspended_or_working() {
         let code = |code: &str| causes(disk_encryption, &format!("bitlocker\t{code}\n"));
-        assert_eq!(code("2"), vec![Cause::BitLockerOff]);
-        assert_eq!(code("5"), vec![Cause::BitLockerSuspended]);
-        assert_eq!(code("8"), vec![Cause::BitLockerSuspended]);
+        assert_eq!(code("2"), vec![Cause::BitLockerOff { home: false }]);
+        assert_eq!(code("5"), vec![Cause::BitLockerSuspended { home: false }]);
+        assert_eq!(code("8"), vec![Cause::BitLockerSuspended { home: false }]);
+        // Windows Home has Device encryption, not the BitLocker panel.
+        let home = |code: &str| {
+            causes(
+                disk_encryption,
+                &format!("os\t26100|24H2|Core|Client\nbitlocker\t{code}\n"),
+            )
+        };
+        assert_eq!(home("2"), vec![Cause::BitLockerOff { home: true }]);
+        assert_eq!(home("5"), vec![Cause::BitLockerSuspended { home: true }]);
         assert_eq!(
             code("3"),
             vec![Cause::BitLockerConverting { encrypting: true }]
@@ -2508,7 +2537,17 @@ mod why_tests {
     #[test]
     fn a_startup_pin_that_fails_says_whether_a_pin_exists_beside_the_tpm_protector() {
         let preboot = |raw: &str| causes(preboot_auth, &format!("admin\t1\npreboot\t{raw}\n"));
-        assert_eq!(preboot("0|"), vec![Cause::BitLockerOff]);
+        assert_eq!(preboot("0|"), vec![Cause::BitLockerOff { home: false }]);
+        // A drive that is encrypted with its protection suspended reads "0|" too. That is no BitLocker
+        // that is off, and the PIN may be there: the cause says suspended.
+        assert_eq!(
+            causes(preboot_auth, "admin\t1\npreboot\t0|\nbitlocker\t5\n"),
+            vec![Cause::BitLockerSuspended { home: false }]
+        );
+        assert_eq!(
+            causes(preboot_auth, "admin\t1\npreboot\t0|\nbitlocker\t2\n"),
+            vec![Cause::BitLockerOff { home: false }]
+        );
         assert_eq!(
             preboot("1|1,3"),
             vec![Cause::TpmOnlyProtector { has_pin: false }]
@@ -2565,26 +2604,30 @@ mod why_tests {
         let signature = |value: &str, state: &str| {
             causes(
                 antimalware_signature_age_days,
-                &format!("signature_days\t{value}\ndefender_state\t{state}\n"),
+                &format!(
+                    "signature_days\t{value}\nsignature_date\t2026-12-12\ndefender_state\t{state}\n"
+                ),
             )
         };
         assert_eq!(
             signature("3", "primary"),
             vec![Cause::SignaturesFrom {
-                date: days_ago(&ControlValue::Integer(3), today()).unwrap()
+                date: "2026-12-12".into()
             }]
         );
         assert_eq!(signature("unknown", "mode:Passive"), vec![passive.clone()]);
         let scan = |value: &str, state: &str| {
             causes(
                 antimalware_full_scan_age_days,
-                &format!("full_scan_days\t{value}\ndefender_state\t{state}\n"),
+                &format!(
+                    "full_scan_days\t{value}\nfull_scan_date\t2026-12-06\ndefender_state\t{state}\n"
+                ),
             )
         };
         assert_eq!(
             scan("9", "primary"),
             vec![Cause::FullScanAt {
-                date: days_ago(&ControlValue::Integer(9), today()).unwrap()
+                date: "2026-12-06".into()
             }]
         );
         // A primary Defender with no age never finished a full scan. Another one says that.
@@ -2628,20 +2671,18 @@ mod why_tests {
 
     #[test]
     fn the_uptime_names_the_day_of_the_last_start() {
+        // The day comes from the timestamp of the start, so a start at 23:00 the day before the
+        // measurement is that day, though the age is 0 whole days.
         assert_eq!(
-            causes(uptime_days, "uptime_days\t12\n"),
+            causes(uptime_days, "uptime_days\t0\nboot_date\t2026-12-14\n"),
             vec![Cause::BootedAt {
-                date: days_ago(&ControlValue::Integer(12), today()).unwrap()
+                date: "2026-12-14".into()
             }]
         );
-        assert!(causes(uptime_days, "uptime_days\tunknown\n").is_empty());
-        let day = Date::from_calendar_date(2026, time::Month::December, 15).unwrap();
-        assert_eq!(
-            booted_at(&ControlValue::Integer(15), day),
-            vec![Cause::BootedAt {
-                date: "2026-11-30".into()
-            }]
-        );
+        assert!(causes(uptime_days, "uptime_days\tunknown\nboot_date\t2026-12-14\n").is_empty());
+        // A count of days, with no timestamp, names no day.
+        assert!(causes(uptime_days, "uptime_days\t12\n").is_empty());
+        assert!(causes(uptime_days, "uptime_days\t12\nboot_date\t2026-13-45\n").is_empty());
     }
 
     #[test]

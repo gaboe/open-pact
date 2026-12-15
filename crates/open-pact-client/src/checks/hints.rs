@@ -4,10 +4,9 @@ use open_pact_core::{Accepted, Os};
 use time::Date;
 
 use super::cause::{
-    AUDIT_COMMAND, AUDIT_LINE_COMMAND, AUTOLOGIN_COMMANDS, BL_ON_COMMAND, BL_RESUME_COMMAND,
-    BL_STATUS_COMMAND, Cause, FIREWALL_COMMAND, GATEKEEPER_COMMAND, LOG_COMMANDS, PIN_COMMANDS,
-    POLICY_UPDATES_COMMAND, PSLOG_COMMAND, Pane, SECURE_BOOT_COMMAND, SIGNATURES_COMMAND,
-    SIP_COMMAND, TPM_DELETE_COMMAND, browser_name, iso_date, lock_policy_command,
+    AUDIT_COMMAND, AUDIT_LINE_COMMAND, AUTOLOGIN_COMMANDS, Cause, FIREWALL_COMMAND,
+    GATEKEEPER_COMMAND, POLICY_UPDATES_COMMAND, PSLOG_COMMAND, Pane, SECURE_BOOT_COMMAND,
+    SIGNATURES_COMMAND, SIP_COMMAND, browser_name, iso_date, lock_policy_command,
     net_accounts_command,
 };
 
@@ -82,6 +81,7 @@ pub fn fix_hint_for_rule_requiring(
 
 /// The fix for the control whose rule is `rule`, with the `causes` that the check found for `value`.
 /// The first cause that has a step of its own decides; without one, the text of the value decides.
+/// The check has just run, so a day that a step names counts from today.
 pub fn fix_for_rule(
     rule: &str,
     check: &str,
@@ -101,7 +101,21 @@ pub fn fix_for_rule(
     )
 }
 
-/// `fix_for_rule` as of `today`, which a step that names a date needs.
+/// `fix_for_rule` for a result that was measured on the day `measured`: a step that names a day
+/// counts from the measurement, so it does not move when the owner opens the card on another day.
+pub fn fix_for_rule_measured(
+    rule: &str,
+    check: &str,
+    value: &str,
+    os: Os,
+    required: Option<&Accepted>,
+    causes: &[Cause],
+    measured: Date,
+) -> Option<Fix> {
+    fix_for_rule_on(rule, check, value, os, required, causes, measured)
+}
+
+/// `fix_for_rule` as of `today`, the day of the measurement, which a step that names a date needs.
 fn fix_for_rule_on(
     rule: &str,
     check: &str,
@@ -143,7 +157,8 @@ fn fix_for_rule_on(
 /// The controls whose causes are one fix: the steps and the commands of all of them are shown.
 const MERGED: &[&str] = &["process_audit", "web_protection"];
 
-/// One fix from several: each step once, each command once, the first page.
+/// One fix from several: each step once, one step to a line, each command once, the first page. A
+/// step on its own line stays a step of its own for the translation of the app.
 fn merge(fixes: Vec<Fix>) -> Option<Fix> {
     let mut steps: Vec<Cow<'static, str>> = Vec::new();
     let mut commands: Vec<Cow<'static, str>> = Vec::new();
@@ -162,7 +177,7 @@ fn merge(fixes: Vec<Fix>) -> Option<Fix> {
     let steps = match steps.len() {
         0 => return None,
         1 => steps.remove(0),
-        _ => Cow::Owned(steps.join(" ")),
+        _ => Cow::Owned(steps.join("\n")),
     };
     Some(Fix {
         steps,
@@ -178,9 +193,6 @@ fn implied_causes(check: &str, value: &str, os: Os) -> Vec<Cause> {
         return Vec::new();
     }
     match (check, value) {
-        ("disk_encryption", "none") | ("preboot_auth", "none") => vec![Cause::BitLockerOff],
-        ("disk_encryption", "partial") => vec![Cause::BitLockerConverting { encrypting: true }],
-        ("preboot_auth", "hardware_only") => vec![Cause::TpmOnlyProtector { has_pin: false }],
         ("auto_login", "on") => vec![Cause::AutoAdminLogon],
         ("secure_boot", "off") => vec![Cause::SecureBootOff],
         ("work_account", "admin") => vec![Cause::AdminAccount],
@@ -297,25 +309,32 @@ fn cause_fix(
         (_, Os::Windows, Cause::UpdateAgentOff) => fix(AGENT_OFF_STEPS, Some(Pane::WindowsUpdate), None),
         (_, Os::Windows, Cause::ReleaseEnded { .. }) => fix(ENDED_STEPS, Some(Pane::WindowsUpdate), None),
         (_, Os::Windows, Cause::ReleaseNotListed { .. }) => fix(NOT_LISTED_STEPS, None, None),
-        ("preboot_auth", Os::Windows, Cause::BitLockerOff) => fix(PREBOOT_OFF_STEPS, None, None),
-        (_, Os::Windows, Cause::BitLockerOff) => fix(BL_OFF_STEPS, Some(Pane::BitLocker), Some(BL_ON_COMMAND)),
-        (_, Os::Windows, Cause::BitLockerSuspended) => fix(
-            BL_SUSPENDED_STEPS,
-            Some(Pane::BitLocker),
-            Some(BL_RESUME_COMMAND),
-        ),
+        // No cause of BitLocker offers a command: a protector or a drive changes only by the owner's
+        // own hand in the page of Windows, or by IT.
+        ("preboot_auth", Os::Windows, Cause::BitLockerOff { .. }) => fix(PREBOOT_OFF_STEPS, None, None),
+        ("preboot_auth", Os::Windows, Cause::BitLockerSuspended { home }) => {
+            fix(PREBOOT_SUSPENDED_STEPS, Some(bitlocker_pane(*home)), None)
+        }
+        (_, Os::Windows, Cause::BitLockerOff { home: true }) => {
+            fix(BL_OFF_HOME_STEPS, Some(bitlocker_pane(true)), None)
+        }
+        (_, Os::Windows, Cause::BitLockerOff { home: false }) => {
+            fix(BL_OFF_PRO_STEPS, Some(bitlocker_pane(false)), None)
+        }
+        (_, Os::Windows, Cause::BitLockerSuspended { home: true }) => {
+            fix(BL_SUSPENDED_HOME_STEPS, Some(bitlocker_pane(true)), None)
+        }
+        (_, Os::Windows, Cause::BitLockerSuspended { home: false }) => {
+            fix(BL_SUSPENDED_PRO_STEPS, Some(bitlocker_pane(false)), None)
+        }
         (_, Os::Windows, Cause::BitLockerConverting { encrypting: true }) => {
-            fix(BL_ENCRYPTING_STEPS, None, Some(BL_STATUS_COMMAND))
+            fix(BL_ENCRYPTING_STEPS, None, None)
         }
         (_, Os::Windows, Cause::BitLockerConverting { encrypting: false }) => {
-            fix(BL_DECRYPTING_STEPS, None, Some(BL_STATUS_COMMAND))
+            fix(BL_DECRYPTING_STEPS, None, None)
         }
-        (_, Os::Windows, Cause::TpmOnlyProtector { has_pin: false }) => {
-            fix(PREBOOT_TPM_STEPS, None, Some(PIN_COMMANDS))
-        }
-        (_, Os::Windows, Cause::TpmOnlyProtector { has_pin: true }) => {
-            fix(PREBOOT_PIN_STEPS, None, Some(TPM_DELETE_COMMAND))
-        }
+        (_, Os::Windows, Cause::TpmOnlyProtector { has_pin: false }) => fix(PREBOOT_TPM_STEPS, None, None),
+        (_, Os::Windows, Cause::TpmOnlyProtector { has_pin: true }) => fix(PREBOOT_PIN_STEPS, None, None),
         (_, Os::Windows, Cause::FirewallDomainOff | Cause::FirewallPrivateOff | Cause::FirewallPublicOff) => {
             fix(
                 FIREWALL_STEPS,
@@ -343,9 +362,19 @@ fn cause_fix(
             fix(SMARTSCREEN_STEPS, Some(Pane::WindowsAppBrowser), None)
         }
         (_, Os::Windows, Cause::SmartScreenOff { policy: true }) => fix(SMARTSCREEN_POLICY_STEPS, None, None),
-        (_, Os::Windows, Cause::BrowserOff { browser, policy }) => {
-            Some(Fix::from(browser_steps(browser, *policy)))
-        }
+        (
+            _,
+            Os::Windows,
+            Cause::BrowserOff {
+                browser,
+                policy,
+                profile,
+            },
+        ) => Some(Fix::from(browser_steps(
+            browser,
+            *policy,
+            profile.as_deref(),
+        ))),
         (_, Os::Windows, Cause::BrowserUnreadable { browser }) => Some(Fix::from(Cow::Owned(format!(
             "The client could not read the settings of {}. Check by hand that protection against dangerous websites is on, or tell IT.",
             browser_name(browser)
@@ -521,20 +550,35 @@ fn mac_browser_steps(browser: &str) -> Option<&'static str> {
     }
 }
 
+/// The page that turns on BitLocker: Device encryption on Windows Home, which has no BitLocker panel.
+fn bitlocker_pane(home: bool) -> Pane {
+    if home {
+        Pane::DeviceEncryption
+    } else {
+        Pane::BitLocker
+    }
+}
+
 /// The steps that turn on the protection against dangerous websites of one browser. A policy
-/// decides for the owner, so the steps send the owner to IT.
-fn browser_steps(browser: &str, policy: bool) -> Cow<'static, str> {
+/// decides for the owner, so the steps send the owner to IT. A browser has one setting for each
+/// profile, so the steps name the profile that is off.
+fn browser_steps(browser: &str, policy: bool, profile: Option<&str>) -> Cow<'static, str> {
     let name = browser_name(browser);
     if policy {
         return Cow::Owned(format!(
             "A policy turns off the protection against dangerous websites in {name}. Ask IT to remove it."
         ));
     }
-    match browser {
-        "chrome" => Cow::Borrowed(CHROME_STEPS),
-        "edge" => Cow::Borrowed(EDGE_STEPS),
-        "brave" => Cow::Borrowed(BRAVE_STEPS),
-        "firefox" => Cow::Borrowed(FIREFOX_STEPS),
+    match (browser, profile) {
+        ("chrome", None) => Cow::Borrowed(CHROME_STEPS),
+        ("edge", None) => Cow::Borrowed(EDGE_STEPS),
+        ("brave", None) => Cow::Borrowed(BRAVE_STEPS),
+        ("firefox", None) => Cow::Borrowed(FIREFOX_STEPS),
+        // The text of a profile has one open part, the folder of the profile.
+        ("chrome", Some(profile)) => Cow::Owned(CHROME_PROFILE_STEPS.replace("{}", profile)),
+        ("edge", Some(profile)) => Cow::Owned(EDGE_PROFILE_STEPS.replace("{}", profile)),
+        ("brave", Some(profile)) => Cow::Owned(BRAVE_PROFILE_STEPS.replace("{}", profile)),
+        ("firefox", Some(profile)) => Cow::Owned(FIREFOX_PROFILE_STEPS.replace("{}", profile)),
         _ => Cow::Owned(format!(
             "Turn on protection against dangerous websites in {name}."
         )),
@@ -543,7 +587,8 @@ fn browser_steps(browser: &str, policy: bool) -> Cow<'static, str> {
 
 /// The steps for a log that keeps too few days: the sizes to raise, and the day when the check
 /// passes if nothing more is overwritten. The history that the logs hold counts from the shorter
-/// log, so the day is `required - shorter` days from `today`.
+/// log, so the day is `required - shorter` days from `today`, the day of the measurement. A day
+/// that the calendar cannot hold is left out.
 fn log_days_fix(
     required: Option<&Accepted>,
     security: u32,
@@ -555,19 +600,19 @@ fn log_days_fix(
         Some(Accepted::Min(limit)) => u32::try_from(limit.min)
             .ok()
             .filter(|needed| *needed > have)
-            .map(|needed| today + time::Duration::days(i64::from(needed - have))),
+            .and_then(|needed| today.checked_add(time::Duration::days(i64::from(needed - have)))),
         _ => None,
     };
     Some(Fix {
         steps: match passes {
             Some(day) => Cow::Owned(format!(
-                "Raise the maximum size of the Security and System event logs: run the commands below in an administrator terminal, or open Event Viewer > Windows Logs > Security (then System) > Properties > Maximum log size. History that is gone does not come back. With nothing overwritten, the check passes on {}.",
+                "Raise the maximum size of the Security and System event logs: open Event Viewer > Windows Logs > Security (then System) > Properties > Maximum log size and enter a larger number. Do not lower a size that is already larger. History that is gone does not come back. With nothing overwritten, the check passes on {}.",
                 iso_date(day)
             )),
             None => Cow::Borrowed(LOG_STEPS),
         },
         pane: Some(Pane::EventViewer),
-        command: Some(Cow::Borrowed(LOG_COMMANDS)),
+        command: None,
     })
 }
 
@@ -592,27 +637,36 @@ pub const NEEDS_ADMIN_STEPS: &str = "Run the client as a SYSTEM scheduled task o
 pub const NEEDS_ADMIN_ASK_IT_STEPS: &str = "Only an administrator can read this value, and this app cannot install the computer-wide task here. Ask IT to run the client as a SYSTEM scheduled task or as an administrator.";
 
 /// The steps and the commands of the Windows causes. A command is for an administrator terminal: the app shows it and never runs it.
-const LOG_STEPS: &str = "Raise the maximum size of the Security and System event logs: run the commands below in an administrator terminal, or open Event Viewer > Windows Logs > Security (then System) > Properties > Maximum log size. History that is gone does not come back.";
+const LOG_STEPS: &str = "Raise the maximum size of the Security and System event logs: open Event Viewer > Windows Logs > Security (then System) > Properties > Maximum log size and enter a larger number. Do not lower a size that is already larger. History that is gone does not come back.";
 const LOG_CLEARED_STEPS: &str = "A log was cleared, and nothing on this computer resets this result. Tell IT why the log was cleared.";
 const AUDIT_STEPS: &str = "The check reads the audit policy for process creation and the registry value ProcessCreationIncludeCmdLine_Enabled. Run the command below in an administrator terminal to set what is missing. It works on Windows Home, which has no Group Policy editor. Windows Pro, Enterprise and Education can use Group Policy instead.";
 const PSLOG_STEPS: &str = "Run the command below in an administrator terminal. It turns on script block logging for this computer, also on Windows Home. On Windows Pro, Enterprise and Education you can use Group Policy instead: Administrative Templates > Windows Components > Windows PowerShell > Turn on PowerShell Script Block Logging.";
 const PATCH_STEPS: &str = "Open Windows Update, select Check for updates, install everything and restart. The check counts the days since the last cumulative update. It does not look for single KB updates.";
 const PAUSED_STEPS: &str = "Open Windows Update and select Resume updates.";
 const POLICY_UPDATES_STEPS: &str = "A policy turns off automatic updates. Ask IT to remove it. On a computer that you manage yourself, run the command below in an administrator terminal.";
-const AGENT_OFF_STEPS: &str = "Open Windows Update, select Resume updates if it is there, and select Check for updates. If the value stays off, a setting of IT turns the updates off. Tell IT.";
+const AGENT_OFF_STEPS: &str = "The Windows Update agent has automatic updates set to Disabled. Updates are not paused, so Resume updates does not change it. Ask IT to set the policy 'Configure Automatic Updates' to a value other than Disabled. Then open Windows Update and select Check for updates.";
 const UPDATES_DEFAULT_STEPS: &str = "Open Windows Update and select Resume updates if updates are paused. A policy of IT can also turn automatic updates off. Ask IT.";
 const ENDED_STEPS: &str = "This version of Windows no longer gets security updates. Open Windows Update and install the feature update (for example 25H2). If none is offered, tell IT.";
 const NOT_LISTED_STEPS: &str = "This client does not know this version of Windows. Tell IT.";
-const BL_OFF_STEPS: &str = "Windows Home: open Settings > Privacy & security > Device encryption and turn it on. Windows Pro, Enterprise and Education: open BitLocker Drive Encryption and select Turn on BitLocker, or run the command below in an administrator terminal.";
-const BL_SUSPENDED_STEPS: &str = "Open BitLocker Drive Encryption and select Resume protection for the system drive, or run the command below in an administrator terminal.";
-const BL_ENCRYPTING_STEPS: &str = "BitLocker is still working. Keep the computer on and on power until it ends. Check the progress with the command below.";
-const BL_DECRYPTING_STEPS: &str = "BitLocker is turning itself off. Wait until it ends, then turn BitLocker on again. Check the progress with the command below.";
+// The steps of BitLocker name the pages of Windows. They offer no command: a command that changes a
+// protector can lock the owner out of the drive, and it names a drive that may not be the system drive.
+const BL_OFF_STEPS: &str = "Windows Home: open Settings > Privacy & security > Device encryption and turn it on. Windows Pro, Enterprise and Education: open BitLocker Drive Encryption and select Turn on BitLocker for the system drive.";
+const BL_OFF_HOME_STEPS: &str = "Open Settings > Privacy & security > Device encryption and turn it on. If the page is missing, this computer does not support Device encryption on Windows Home. Tell IT.";
+const BL_OFF_PRO_STEPS: &str = "Open BitLocker Drive Encryption and select Turn on BitLocker for the system drive. Save the recovery key where IT tells you. If a policy blocks it, tell IT.";
+const BL_SUSPENDED_HOME_STEPS: &str = "Restart the computer: a suspension that Windows made for an update ends after a restart. If protection stays suspended, open Settings > Privacy & security > Device encryption and check that it is on, or tell IT.";
+const BL_SUSPENDED_PRO_STEPS: &str = "Open BitLocker Drive Encryption and select Resume protection for the system drive. If the option is missing or protection is suspended again, tell IT.";
+const BL_ENCRYPTING_STEPS: &str = "BitLocker has not finished. Open BitLocker Drive Encryption (Windows Home: Settings > Privacy & security > Device encryption) and look at the system drive. If it shows progress, keep the computer on and on power until it ends. If its work is paused, ask IT before you resume it.";
+const BL_DECRYPTING_STEPS: &str = "BitLocker is turning itself off, or its work is paused. Open BitLocker Drive Encryption (Windows Home: Settings > Privacy & security > Device encryption) and look at the system drive. If it shows progress, wait until it ends, then turn BitLocker on again. If its work is paused, ask IT before you resume it.";
+const BL_PARTIAL_STEPS: &str = "BitLocker is not fully on for the system drive: it is working, its work is paused, or protection is suspended. Open BitLocker Drive Encryption (Windows Home: Settings > Privacy & security > Device encryption) and look at the system drive. Wait while it shows progress. If its work is paused or protection is suspended, ask IT.";
 const PREBOOT_OFF_STEPS: &str = "BitLocker is off, so there is no startup PIN. First turn on BitLocker for the system drive, as the Disk encryption control says.";
-const PREBOOT_TPM_STEPS: &str = "This is not the Windows Hello PIN or the account password. It is the PIN that BitLocker asks for before Windows starts. On Windows Pro, Enterprise and Education, as an administrator: turn on the policy 'Require additional authentication at startup' (Group Policy: Computer Configuration > Administrative Templates > Windows Components > BitLocker Drive Encryption > Operating System Drives), then run the commands below one by one and check the result with manage-bde -protectors -get C:. Windows Home cannot set a startup PIN. Tell IT.";
-const PREBOOT_PIN_STEPS: &str = "A startup PIN is set, but Windows still unlocks the drive with the TPM chip alone. Delete the protector with the TPM chip alone: run the command below in an administrator terminal, then check the result with manage-bde -protectors -get C:.";
+const PREBOOT_SUSPENDED_STEPS: &str = "BitLocker protection is suspended, so Windows does not ask for the startup PIN. First resume protection for the system drive, as the Disk encryption control says. A PIN that is set stays.";
+const PREBOOT_NONE_STEPS: &str = "BitLocker is off or its protection is suspended, so Windows does not ask for a startup PIN. First turn on or resume BitLocker for the system drive, as the Disk encryption control says.";
+const PREBOOT_TPM_STEPS: &str = "This is not the Windows Hello PIN or the account password. It is the PIN that BitLocker asks for before Windows starts. Windows Home cannot set a startup PIN. On Windows Pro, Enterprise and Education, ask IT to turn on the policy 'Require additional authentication at startup' and to add the PIN protector. Do not remove the protector with the TPM chip alone before the PIN works and the recovery key is saved.";
+const PREBOOT_PIN_STEPS: &str = "A startup PIN is set, but a protector with the TPM chip alone still unlocks the drive. Ask IT to remove the protector with the TPM chip alone, after the PIN works and the recovery key is saved.";
+const PREBOOT_UNKNOWN_STEPS: &str = "This is not the Windows Hello PIN or the account password. It is the PIN BitLocker asks for before Windows starts. Ask IT to set it. Windows Home cannot set a startup PIN.";
 const FIREWALL_STEPS: &str = "Open Windows Security > Firewall & network protection, select each network that is off, and turn Microsoft Defender Firewall on. Or run the command below in an administrator terminal. A policy or another firewall product can keep it off.";
 const REALTIME_STEPS: &str = "Open Windows Security > Virus & threat protection > Manage settings and turn Real-time protection on.";
-const NOT_PRIMARY_STEPS: &str = "Another antivirus product is the main one, so Microsoft Defender does not run in normal mode. Turn on real-time protection in that product, or tell IT.";
+const NOT_PRIMARY_STEPS: &str = "This check measures Microsoft Defender, and Defender does not run in normal mode. Turning on protection in another antivirus does not change this result. Tell IT: IT decides whether Defender goes back to normal mode.";
 const AV_OFF_STEPS: &str = "Open Windows Security > Virus & threat protection and turn real-time protection on. If another antivirus product protects this computer, open that product and turn its protection on.";
 const THREATS_STEPS: &str = "Open Windows Security > Virus & threat protection > Current threats (or Protection history), select the threat and then Actions > Remove. Then run a Quick scan.";
 const SIGNATURES_STEPS: &str = "Open Windows Security > Virus & threat protection > Protection updates and select Check for updates. Or run the command below in a PowerShell terminal.";
@@ -625,6 +679,10 @@ const CHROME_STEPS: &str =
 const EDGE_STEPS: &str = "Edge: open Settings > Privacy, search, and services > Security and turn on Microsoft Defender SmartScreen.";
 const BRAVE_STEPS: &str =
     "Brave: open Settings > Privacy and security > Security and turn on Safe Browsing.";
+const CHROME_PROFILE_STEPS: &str = "Chrome, profile folder {}: open Chrome with that profile. Open Settings > Privacy and security > Security and select Standard protection.";
+const EDGE_PROFILE_STEPS: &str = "Edge, profile folder {}: open Edge with that profile. Open Settings > Privacy, search, and services > Security and turn on Microsoft Defender SmartScreen.";
+const BRAVE_PROFILE_STEPS: &str = "Brave, profile folder {}: open Brave with that profile. Open Settings > Privacy and security > Security and turn on Safe Browsing.";
+const FIREFOX_PROFILE_STEPS: &str = "Firefox, profile folder {}: open Firefox with that profile. Open Settings > Privacy & Security > Security and turn on Block dangerous and deceptive content. If it turns off again, a file user.js in the profile folder or a policy sets it: tell IT.";
 const FIREFOX_STEPS: &str = "Firefox: open Settings > Privacy & Security > Security and turn on Block dangerous and deceptive content.";
 const AUTOLOGIN_STEPS: &str = "Press Win+R, run netplwiz and turn on 'Users must enter a user name and password to use this computer'. Select OK. If that box is missing, first turn off 'For improved security, only allow Windows Hello sign-in' in Settings > Accounts > Sign-in options. As an administrator you can also run the commands below.";
 const SECURE_BOOT_STEPS: &str = "Restart into the firmware settings and turn on Secure Boot. In Windows 11: Settings > System > Recovery > Advanced startup > Restart now > Troubleshoot > Advanced options > UEFI Firmware Settings. Or run the command below in an administrator terminal: it restarts the computer at once, so save your work first.";
@@ -771,9 +829,8 @@ fn fix_hint_text(check: &str, value: &str, os: Os, version: u32) -> Option<&'sta
         ("disk_encryption", Os::Macos) => {
             Some("Enable FileVault: System Settings > Privacy & Security > FileVault.")
         }
-        ("disk_encryption", Os::Windows) => {
-            Some("Turn on BitLocker: Settings > Privacy & security > Device encryption.")
-        }
+        ("disk_encryption", Os::Windows) if value == "partial" => Some(BL_PARTIAL_STEPS),
+        ("disk_encryption", Os::Windows) => Some(BL_OFF_STEPS),
         ("disk_encryption", Os::Linux) => Some(
             "Encrypt the root volume with LUKS. This usually needs a reinstall or a supported conversion tool.",
         ),
@@ -862,9 +919,8 @@ fn fix_hint_text(check: &str, value: &str, os: Os, version: u32) -> Option<&'sta
         ("preboot_auth", Os::Linux) => {
             Some("Use a passphrase to unlock the LUKS root volume before boot.")
         }
-        ("preboot_auth", Os::Windows) => Some(
-            "This is not the Windows Hello PIN or the account password. It is the PIN BitLocker asks for before Windows starts. Set it as an administrator with manage-bde -protectors -add C: -TPMAndPIN.",
-        ),
+        ("preboot_auth", Os::Windows) if value == "none" => Some(PREBOOT_NONE_STEPS),
+        ("preboot_auth", Os::Windows) => Some(PREBOOT_UNKNOWN_STEPS),
         ("antimalware_signature_age_days", Os::Macos) => Some(
             "Install security data updates in System Settings > General > Software Update > Automatic Updates.",
         ),
@@ -1245,10 +1301,12 @@ mod tests {
     fn the_startup_hint_names_bitlocker_only_on_windows() {
         assert_eq!(
             fix_hint("preboot_auth", "none", Os::Windows).as_deref(),
-            Some(
-                "This is not the Windows Hello PIN or the account password. It is the PIN BitLocker asks for before Windows starts. Set it as an administrator with manage-bde -protectors -add C: -TPMAndPIN."
-            ),
+            Some(PREBOOT_NONE_STEPS),
         );
+        // A drive that is encrypted and has no PIN gets steps that send the owner to IT, with no command.
+        let tpm = fix_hint("preboot_auth", "hardware_only", Os::Windows).unwrap();
+        assert_eq!(tpm, PREBOOT_UNKNOWN_STEPS);
+        assert!(!tpm.contains("manage-bde"), "{tpm}");
         assert_eq!(
             fix_hint("preboot_auth", "none", Os::Macos).as_deref(),
             Some("Enable FileVault in System Settings > Privacy & Security > FileVault."),
@@ -1618,7 +1676,12 @@ mod windows_steps_tests {
                 Cause::UpdatesOffByPolicy,
                 "Ask IT to remove it",
             ),
-            ("os_auto_updates", "off", Cause::UpdateAgentOff, "Tell IT"),
+            (
+                "os_auto_updates",
+                "off",
+                Cause::UpdateAgentOff,
+                "Configure Automatic Updates",
+            ),
             (
                 "os_supported",
                 "no",
@@ -1642,20 +1705,38 @@ mod windows_steps_tests {
             (
                 "disk_encryption",
                 "none",
-                Cause::BitLockerOff,
+                Cause::BitLockerOff { home: false },
                 "Turn on BitLocker",
             ),
             (
                 "disk_encryption",
                 "none",
-                Cause::BitLockerSuspended,
+                Cause::BitLockerOff { home: true },
+                "Device encryption",
+            ),
+            (
+                "disk_encryption",
+                "none",
+                Cause::BitLockerSuspended { home: false },
                 "Resume protection",
+            ),
+            (
+                "disk_encryption",
+                "none",
+                Cause::BitLockerSuspended { home: true },
+                "Restart the computer",
+            ),
+            (
+                "preboot_auth",
+                "none",
+                Cause::BitLockerSuspended { home: false },
+                "protection is suspended",
             ),
             (
                 "disk_encryption",
                 "partial",
                 Cause::BitLockerConverting { encrypting: true },
-                "still working",
+                "its work is paused",
             ),
             (
                 "disk_encryption",
@@ -1666,7 +1747,7 @@ mod windows_steps_tests {
             (
                 "preboot_auth",
                 "none",
-                Cause::BitLockerOff,
+                Cause::BitLockerOff { home: false },
                 "turn on BitLocker",
             ),
             (
@@ -1679,7 +1760,7 @@ mod windows_steps_tests {
                 "preboot_auth",
                 "hardware_only",
                 Cause::TpmOnlyProtector { has_pin: true },
-                "Delete the protector",
+                "Ask IT to remove the protector",
             ),
             (
                 "firewall",
@@ -1699,7 +1780,7 @@ mod windows_steps_tests {
                 Cause::DefenderNotPrimary {
                     mode: "Passive".into(),
                 },
-                "Another antivirus",
+                "does not change this result",
             ),
             (
                 "antimalware_active",
@@ -1753,6 +1834,7 @@ mod windows_steps_tests {
                 Cause::BrowserOff {
                     browser: "edge".into(),
                     policy: false,
+                    profile: None,
                 },
                 "Microsoft Defender SmartScreen",
             ),
@@ -1760,8 +1842,19 @@ mod windows_steps_tests {
                 "web_protection",
                 "off",
                 Cause::BrowserOff {
+                    browser: "chrome".into(),
+                    policy: false,
+                    profile: Some("Profile 1".into()),
+                },
+                "profile folder Profile 1",
+            ),
+            (
+                "web_protection",
+                "off",
+                Cause::BrowserOff {
                     browser: "firefox".into(),
                     policy: true,
+                    profile: None,
                 },
                 "A policy turns off",
             ),
@@ -1821,8 +1914,36 @@ mod windows_steps_tests {
             ),
             Some(Pane::WindowsUpdate)
         );
+        // Windows Home has Device encryption in the Settings, and no BitLocker panel.
         assert_eq!(
-            pane("disk_encryption", "none", Cause::BitLockerSuspended),
+            pane(
+                "disk_encryption",
+                "none",
+                Cause::BitLockerSuspended { home: false }
+            ),
+            Some(Pane::BitLocker)
+        );
+        for (check, value) in [("disk_encryption", "none"), ("preboot_auth", "none")] {
+            assert_eq!(
+                pane(check, value, Cause::BitLockerSuspended { home: true }),
+                Some(Pane::DeviceEncryption),
+                "{check}"
+            );
+        }
+        assert_eq!(
+            pane(
+                "disk_encryption",
+                "none",
+                Cause::BitLockerOff { home: true }
+            ),
+            Some(Pane::DeviceEncryption)
+        );
+        assert_eq!(
+            pane(
+                "disk_encryption",
+                "none",
+                Cause::BitLockerOff { home: false }
+            ),
             Some(Pane::BitLocker)
         );
         assert_eq!(
@@ -1850,31 +1971,48 @@ mod windows_steps_tests {
             Some(Pane::WindowsOtherUsers)
         );
         let command = |check, value, cause: Cause| fix_of(check, value, None, &[cause]).command;
-        assert_eq!(
-            command(
+        // The card never offers a command that changes a protector, turns BitLocker on, or names a
+        // drive: those steps are for the page of Windows, or for IT.
+        for (check, value, cause) in [
+            (
                 "preboot_auth",
                 "hardware_only",
-                Cause::TpmOnlyProtector { has_pin: true }
-            )
-            .as_deref(),
-            Some("manage-bde -protectors -delete C: -type TPM")
-        );
-        // Without a PIN the steps add one first, then delete the protector with the TPM alone.
-        assert_eq!(
-            command(
+                Cause::TpmOnlyProtector { has_pin: true },
+            ),
+            (
                 "preboot_auth",
                 "hardware_only",
-                Cause::TpmOnlyProtector { has_pin: false }
-            )
-            .as_deref(),
-            Some(
-                "manage-bde -protectors -add C: -TPMAndPIN\nmanage-bde -protectors -delete C: -type TPM"
-            )
-        );
-        assert_eq!(
-            command("disk_encryption", "none", Cause::BitLockerSuspended).as_deref(),
-            Some("manage-bde -protectors -enable C:")
-        );
+                Cause::TpmOnlyProtector { has_pin: false },
+            ),
+            (
+                "disk_encryption",
+                "none",
+                Cause::BitLockerSuspended { home: false },
+            ),
+            (
+                "disk_encryption",
+                "none",
+                Cause::BitLockerOff { home: false },
+            ),
+            (
+                "disk_encryption",
+                "partial",
+                Cause::BitLockerConverting { encrypting: true },
+            ),
+            (
+                "disk_encryption",
+                "partial",
+                Cause::BitLockerConverting { encrypting: false },
+            ),
+        ] {
+            let fix = fix_of(check, value, None, std::slice::from_ref(&cause));
+            assert_eq!(fix.command, None, "{cause:?}");
+            assert!(
+                !fix.steps.contains("manage-bde"),
+                "{cause:?}: {}",
+                fix.steps
+            );
+        }
         assert_eq!(
             command("firewall", "off", Cause::FirewallPublicOff).as_deref(),
             Some("netsh advfirewall set allprofiles state on")
@@ -1929,20 +2067,65 @@ mod windows_steps_tests {
         assert!(fix.steps.contains("passes on 2027-01-02."), "{}", fix.steps);
         assert!(
             fix.steps
+                .contains("Do not lower a size that is already larger"),
+            "{}",
+            fix.steps
+        );
+        assert!(
+            fix.steps
                 .contains("History that is gone does not come back."),
             "{}",
             fix.steps
         );
         assert_eq!(fix.pane, Some(Pane::EventViewer));
-        let commands = fix.command.unwrap();
+        // A command that sets a size can lower a log that is larger already, so there is none.
+        assert_eq!(fix.command, None);
+        assert!(!fix.steps.contains("wevtutil"), "{}", fix.steps);
+        // The day counts from the day of the measurement, not from the day that the card opens.
+        let later = fix_for_rule_measured(
+            "builtin:log_oldest_record_days@1",
+            "log_oldest_record_days",
+            "12",
+            Os::Windows,
+            Some(&required),
+            &[Cause::LogDays {
+                security: 31,
+                system: 12,
+            }],
+            TODAY,
+        )
+        .unwrap();
+        assert_eq!(later, fix);
+        let next_day = fix_for_rule_measured(
+            "builtin:log_oldest_record_days@1",
+            "log_oldest_record_days",
+            "12",
+            Os::Windows,
+            Some(&required),
+            &[Cause::LogDays {
+                security: 31,
+                system: 12,
+            }],
+            TODAY.next_day().unwrap(),
+        )
+        .unwrap();
         assert!(
-            commands.contains("wevtutil sl Security /ms:1073741824"),
-            "{commands}"
+            next_day.steps.contains("passes on 2027-01-03."),
+            "{}",
+            next_day.steps
         );
-        assert!(
-            commands.contains("wevtutil sl System /ms:1073741824"),
-            "{commands}"
+        // A requirement that the calendar cannot hold names no day, and does not stop the client.
+        let huge = minimum(i32::MAX);
+        let overflow = fix_of(
+            "log_oldest_record_days",
+            "12",
+            Some(&huge),
+            &[Cause::LogDays {
+                security: 31,
+                system: 12,
+            }],
         );
+        assert!(!overflow.steps.contains("passes on"), "{}", overflow.steps);
         // Without a requirement there is no day to name, and a log that is long enough has none.
         let plain = fix_of(
             "log_oldest_record_days",
@@ -2011,16 +2194,20 @@ mod windows_steps_tests {
                 Cause::BrowserOff {
                     browser: "chrome".into(),
                     policy: false,
+                    profile: None,
                 },
                 Cause::BrowserOff {
                     browser: "firefox".into(),
                     policy: false,
+                    profile: None,
                 },
             ],
         );
         for part in ["Check apps and files", "Chrome:", "Firefox:"] {
             assert!(fix.steps.contains(part), "{part}: {}", fix.steps);
         }
+        // Each step is a line of its own, so that the app words each one by itself.
+        assert_eq!(fix.steps.lines().count(), 3, "{}", fix.steps);
         assert!(!fix.steps.contains("Edge"), "{}", fix.steps);
         assert_eq!(fix.pane, Some(Pane::WindowsAppBrowser));
     }
@@ -2032,12 +2219,9 @@ mod windows_steps_tests {
             ("auto_login", "on", "netplwiz"),
             ("secure_boot", "off", "UEFI Firmware Settings"),
             ("disk_encryption", "none", "BitLocker Drive Encryption"),
-            ("preboot_auth", "none", "turn on BitLocker"),
-            (
-                "preboot_auth",
-                "hardware_only",
-                "Require additional authentication at startup",
-            ),
+            ("preboot_auth", "none", "resume BitLocker"),
+            ("preboot_auth", "hardware_only", "Ask IT to set it"),
+            ("disk_encryption", "partial", "its work is paused"),
             (
                 "process_audit",
                 "off",

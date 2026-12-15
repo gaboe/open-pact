@@ -11,12 +11,6 @@
       "wait_for": "id:item-steps-0"
     },
     {
-      "wait_for": "id:item-command-0"
-    },
-    {
-      "wait_for": "id:copy-command-0"
-    },
-    {
       "wait_for": "id:open-pane-0"
     },
     {

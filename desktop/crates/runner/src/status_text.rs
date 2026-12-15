@@ -834,26 +834,33 @@ impl<'a> Device<'a> {
         id: &str,
         value: &ControlValue,
         causes: &[Cause],
+        measured: time::Date,
     ) -> Option<open_pact_client::Fix> {
-        if causes.is_empty() {
+        let os = self.os()?;
+        // A reader returns the password length with no cause, so its card has no cause to start from:
+        // its fix is the command for the number that the manifest requires.
+        if causes.is_empty() && !(id == "password_min_length" && os == Os::Windows) {
             return None;
         }
-        let os = self.os()?;
         // The rule version only picks the words, so the manifest that the app holds is enough. The
         // requirement that the steps name is the one of the manifest that the status confirms.
-        let rule = self
+        let control = self
             .manifest
             .or(self.held)
-            .and_then(|manifest| manifest.body().control(id))
-            .map_or_else(
-                || format!("builtin:{id}@1"),
-                |control| control.check.clone(),
-            );
-        let required = self
-            .manifest
-            .and_then(|manifest| manifest.body().control(id))
-            .and_then(|control| control.required.get(&os));
-        open_pact_client::fix_for_rule(&rule, id, &value.to_string(), os, required, causes)
+            .and_then(|manifest| manifest.body().control(id));
+        let rule = control.map_or_else(
+            || format!("builtin:{id}@1"),
+            |control| control.check.clone(),
+        );
+        open_pact_client::fix_for_rule_measured(
+            &rule,
+            id,
+            &value.to_string(),
+            os,
+            control.and_then(|control| control.required.get(&os)),
+            causes,
+            measured,
+        )
     }
 
     /// The line about the measured screen lock under the item of `id`. Only `screen_lock@2` has
@@ -899,7 +906,7 @@ impl<'a> Device<'a> {
     /// meets it, both by the core. `None` when the app holds no agreed manifest, or the manifest has
     /// no requirement for the control here.
     fn judged(&self, id: &str, value: &ControlValue) -> Option<(Accepted, bool)> {
-        judge(self.manifest?, this_os()?, id, value)
+        judge(self.manifest?, self.os()?, id, value)
     }
 
     /// The minimum to set on a personal Mac for a password length that fails: the signed manifest
@@ -1153,10 +1160,10 @@ pub(crate) fn access_deadline(at: OffsetDateTime, span: &str) -> Option<OffsetDa
 }
 
 /// The name of the control of a finding: the catalog name of the language, or the id made readable.
-fn finding_name(w: &Words, id: &str) -> String {
-    // A check that this computer names differently takes the name of the check table.
-    if builtin(id).is_some_and(|known| name_on(known, this_os()) != known.name) {
-        return control_label(w, id, this_os());
+fn finding_name(w: &Words, id: &str, os: Option<Os>) -> String {
+    // A check that this system names differently takes the name of the check table.
+    if builtin(id).is_some_and(|known| name_on(known, os) != known.name) {
+        return control_label(w, id, os);
     }
     w.issue
         .control_names
@@ -1172,7 +1179,7 @@ fn finding_title(w: &Words, finding: &Finding) -> String {
     {
         return (w.check.version_too_old)(finding.value, minimum);
     }
-    let name = finding_name(w, finding.id);
+    let name = finding_name(w, finding.id, this_os());
     if finding.value == "unknown" {
         return (words.could_not_be_read)(&name);
     }
@@ -1398,7 +1405,7 @@ pub fn issue_view_on_device(
             open_pact_client::NEEDS_ADMIN_ASK_IT_STEPS,
         )))
     } else {
-        device.cause_fix(subject.id, &local.value, causes)
+        device.cause_fix(subject.id, &local.value, causes, local.at.date())
     };
     let why = causes
         .iter()
@@ -1408,7 +1415,8 @@ pub fn issue_view_on_device(
         .collect();
     let task_action = (admin_on_windows && device.system_route).then_some(IssueAction::InstallJob);
     IssueView {
-        title: finding_name(w, subject.id),
+        // The name is the one of the system of the result, which a picture of a sample carries too.
+        title: finding_name(w, subject.id, device.os()),
         fix: if fixed {
             None
         } else if let Some(cause_fix) = &cause_fix {
@@ -5585,10 +5593,12 @@ mod tests {
     }
 
     #[test]
-    fn a_log_that_keeps_too_few_days_names_both_logs_the_commands_and_the_day_it_passes() {
+    fn a_log_that_keeps_too_few_days_names_both_logs_and_the_day_it_passes_from_the_measurement() {
         let report = samples::report_why_log();
         let check = samples::why_log_check();
-        let day = (time::OffsetDateTime::now_utc().date() + time::Duration::days(18)).to_string();
+        // The check was measured on 2026-11-16, and 18 days are missing: the day does not move with
+        // the day that the card opens.
+        let day = "2026-12-04";
         let english = why_view(&EN, &report, Some(&check));
         assert_eq!(
             english.why,
@@ -5597,10 +5607,10 @@ mod tests {
             ]
         );
         assert_eq!(english.pane, Some(Pane::EventViewer));
-        let commands = english.command.expect("commands");
-        assert!(commands.contains("wevtutil sl Security"), "{commands}");
-        assert!(commands.contains("wevtutil sl System"), "{commands}");
+        // A command that sets a size can lower a log that is larger already, so the card has none.
+        assert_eq!(english.command, None);
         let fix = english.fix.expect("steps");
+        assert!(fix.contains("Do not lower a size"), "{fix}");
         assert!(fix.contains(&format!("passes on {day}.")), "{fix} {day}");
         let czech = why_view(&CS, &report, Some(&check));
         assert_eq!(
@@ -5612,6 +5622,35 @@ mod tests {
         let fix = czech.fix.expect("steps");
         assert!(fix.contains(&format!("kontrola projde {day}.")), "{fix}");
         assert!(!fix.contains("{}"), "{fix}");
+    }
+
+    #[test]
+    fn the_windows_password_length_card_keeps_its_command_though_the_reader_gives_no_cause() {
+        let report = samples::report_why_windows();
+        let manifest = open_pact_core::Manifest::parse(
+            samples::manifest_text(&samples::manifest_control(
+                "password_min_length",
+                "{ integer = { min = 0, max = 128 }, values = [\"none\"] }",
+                "{ min = 12 }",
+            ))
+            .as_bytes(),
+        )
+        .expect("a fictional manifest");
+        let device = Device {
+            last_claim: report.last_claim.as_ref(),
+            manifest: Some(&manifest),
+            ..Device::default()
+        };
+        let day = time::Date::from_calendar_date(2026, time::Month::November, 16).unwrap();
+        let fix = device
+            .cause_fix("password_min_length", &ControlValue::Integer(8), &[], day)
+            .expect("a fix");
+        assert_eq!(fix.command.as_deref(), Some("net accounts /minpwlen:12"));
+        // Another control with no cause has no card of its own: the text of the gateway stays.
+        assert_eq!(
+            device.cause_fix("firewall", &ControlValue::from("off"), &[], day),
+            None
+        );
     }
 
     #[test]

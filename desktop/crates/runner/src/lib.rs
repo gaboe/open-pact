@@ -249,6 +249,8 @@ pub fn pane_launch_in(
             system_folder.join("control.exe"),
             &["/name", "Microsoft.BitLockerDriveEncryption"],
         ),
+        // Device encryption, the page of Windows Home. Only a device that supports it has the page.
+        Pane::DeviceEncryption => (explorer(), &["ms-settings:deviceencryption"]),
         Pane::EventViewer => (system_folder.join("mmc.exe"), &["eventvwr.msc"]),
         Pane::WindowsRecovery => (explorer(), &["ms-settings:recovery"]),
         Pane::WindowsOtherUsers => (explorer(), &["ms-settings:otherusers"]),
@@ -1010,10 +1012,11 @@ mod pane_tests {
             Pane::EventViewer => 6,
             Pane::WindowsRecovery => 7,
             Pane::WindowsOtherUsers => 8,
+            Pane::DeviceEncryption => 9,
         }
     }
 
-    const PANES: [Pane; 9] = [
+    const PANES: [Pane; 10] = [
         Pane::WindowsScreenSaver,
         Pane::WindowsUpdate,
         Pane::WindowsSecurityVirus,
@@ -1023,6 +1026,7 @@ mod pane_tests {
         Pane::EventViewer,
         Pane::WindowsRecovery,
         Pane::WindowsOtherUsers,
+        Pane::DeviceEncryption,
     ];
 
     #[test]

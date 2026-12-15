@@ -3468,6 +3468,65 @@ mod cause_words_tests {
         texts
     }
 
+    /// The causes of web protection that can come together: SmartScreen, and each browser in each
+    /// state, with and without a profile.
+    fn web_causes() -> Vec<Cause> {
+        let mut causes = vec![
+            Cause::SmartScreenOff { policy: false },
+            Cause::SmartScreenOff { policy: true },
+        ];
+        for browser in ["chrome", "edge", "brave", "firefox"] {
+            for (policy, profile) in [
+                (false, None),
+                (false, Some("Profile 1".to_owned())),
+                (true, None),
+            ] {
+                causes.push(Cause::BrowserOff {
+                    browser: browser.into(),
+                    policy,
+                    profile,
+                });
+            }
+            causes.push(Cause::BrowserUnreadable {
+                browser: browser.into(),
+            });
+        }
+        causes
+    }
+
+    #[test]
+    fn the_steps_of_several_causes_of_one_control_keep_every_step_in_czech() {
+        // A step that joined the others on one line was cut at its full stops, and an English step
+        // that came with another one stayed English.
+        let causes = web_causes();
+        for first in &causes {
+            for second in &causes {
+                let steps = open_pact_client::fix_for_rule(
+                    "builtin:web_protection@1",
+                    "web_protection",
+                    "off",
+                    Os::Windows,
+                    None,
+                    &[first.clone(), second.clone()],
+                )
+                .expect("steps")
+                .steps;
+                for line in steps.lines() {
+                    assert_ne!(
+                        library_text(&CS, line),
+                        line,
+                        "no Czech text for a step of {first:?} and {second:?}: {line}"
+                    );
+                }
+                let czech = library_text(&CS, &steps);
+                assert!(
+                    !czech.contains("Open Settings") && !czech.contains("Open Windows Security"),
+                    "{first:?} {second:?}: {czech}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn every_cause_and_its_steps_have_a_czech_text_that_leaves_no_placeholder() {
         let texts = sentences();

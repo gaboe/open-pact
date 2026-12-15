@@ -41,24 +41,29 @@ fn security_center_states() -> Result<Vec<u32>, ReadError> {
         .collect()
 }
 
-/// `signature_days`, `full_scan_days` and `antimalware_detection_epoch`.
+/// `signature_days`, `full_scan_days`, the days of both (`signature_date`, `full_scan_date`) and
+/// `antimalware_detection_epoch`.
 pub(super) fn defender_ages(ctx: &Ctx) -> Output {
     let mut out = Output::default();
     let ages = match ctx.defender() {
-        Ok(status) => defender::ages(status, ctx.now),
+        Ok(status) => defender::ages(status, ctx.now).zip(defender::dates(status, ctx.now)),
         Err(error) => {
             out.note("Defender status", error);
             None
         }
     };
-    let Some((signature, full_scan)) = ages else {
+    let Some(((signature, full_scan), (signature_date, full_scan_date))) = ages else {
         out.emit("signature_days", "unknown");
         out.emit("full_scan_days", "unknown");
+        out.emit("signature_date", "unknown");
+        out.emit("full_scan_date", "unknown");
         out.emit("antimalware_detection_epoch", "unknown");
         return out;
     };
     out.emit("signature_days", signature);
     out.emit("full_scan_days", full_scan);
+    out.emit("signature_date", signature_date);
+    out.emit("full_scan_date", full_scan_date);
     let epoch = match reads::detection_times() {
         Ok(times) => defender::detection_epoch(&times, ctx.now),
         Err(error) => {
@@ -103,14 +108,18 @@ pub(super) fn defender_state(ctx: &Ctx) -> Output {
     out
 }
 
-/// `uptime_days`: the whole days since the last boot.
+/// `uptime_days`: the whole days since the last boot, and `boot_date`: the day of the boot.
 pub(super) fn uptime(ctx: &Ctx) -> Output {
     let mut out = Output::default();
     match boot_time() {
-        Ok(boot) => out.emit("uptime_days", cim::age_days(boot.as_deref(), ctx.now)),
+        Ok(boot) => {
+            out.emit("uptime_days", cim::age_days(boot.as_deref(), ctx.now));
+            out.emit("boot_date", cim::day_text(boot.as_deref(), ctx.now));
+        }
         Err(error) => {
             out.note("uptime", &error);
             out.emit("uptime_days", "unknown");
+            out.emit("boot_date", "unknown");
         }
     }
     out
