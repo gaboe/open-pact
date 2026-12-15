@@ -5558,6 +5558,16 @@ fn note_client_version(home: &Home, state_home: &Home) -> Result<()> {
     Ok(())
 }
 
+/// A client update that moves the menu bar item leaves its agent on the old path. The wake run
+/// follows the item beside the client (see `Launchd::refresh_beside`). `true` when it rewrote
+/// the agent; `false` also off macOS.
+fn refresh_tray(home: &Home, executable: &Path) -> Result<bool> {
+    match crate::tray::Launchd::real()? {
+        Some(launchd) => launchd.refresh_beside(home, executable),
+        None => Ok(false),
+    }
+}
+
 /// A client update leaves the OS job on the definition the old client wrote. The wake run
 /// compares the job with the definition this client would install, as `schedule on` does, and
 /// rewrites it when they differ. It only follows the owner's choice: nothing happens while
@@ -6021,6 +6031,18 @@ async fn operate(
             let result = run_tick(&home, &state_home, executable).await;
             if let Err(error) = &result {
                 job_log(&home, &format!("error: {error:#}"));
+            }
+            if !system_run {
+                // Before the job refresh: that one ends this process on macOS. The lock of the
+                // home is held here already.
+                match refresh_tray(&home, executable) {
+                    Ok(true) => job_log(
+                        &home,
+                        "The menu bar item ran an older definition. This client rewrote it.",
+                    ),
+                    Ok(false) => {}
+                    Err(error) => job_log(&home, &format!("error: menu bar refresh: {error:#}")),
+                }
             }
             // Last, because the macOS reload ends this process.
             if !system_run {

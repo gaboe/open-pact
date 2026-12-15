@@ -145,10 +145,37 @@ impl Launchd {
         client: &Path,
     ) -> Result<bool> {
         let _lock = crate::home_lock::writer(&home.0).await?;
+        self.ensure_enrolled(home, tray, client)
+    }
+
+    /// `ensure` for a joined device, for a caller that holds the home lock already.
+    fn ensure_enrolled(&self, home: &Home, tray: &Path, client: &Path) -> Result<bool> {
         if home.read_text("enrolment.json")?.is_none() {
             return Ok(false);
         }
         self.ensure(&home.0, tray, client)
+    }
+
+    /// What the per-minute job does for an agent that is there: when the file differs from the
+    /// one that `client` would write for the menu bar item beside it, the agent is rewritten and
+    /// booted again, so an upgrade that moved the item (the bare helper into a helper app) never
+    /// leaves the agent on a path that is gone. No file, no item beside `client`, or a file that
+    /// is the wanted text make no `launchctl` call: only an agent that the owner has not hidden
+    /// is there (the hide removes the file first), and the app installs a missing one when it
+    /// opens. The caller holds the home lock. `true` when it rewrote the agent.
+    pub(crate) fn refresh_beside(&self, home: &Home, client: &Path) -> Result<bool> {
+        let Some(tray) = tray_beside(client) else {
+            return Ok(false);
+        };
+        let home_path = absolute_home(&home.0)?;
+        let label = label(&home_path)?;
+        let Ok(current) = std::fs::read_to_string(self.plist_path(&label)) else {
+            return Ok(false);
+        };
+        if current == plist(&label, &home_path, &tray, client)? {
+            return Ok(false);
+        }
+        self.ensure_enrolled(home, &tray, client)
     }
 
     /// Installs or refreshes the agent of `home`. When the file has the wanted text and the agent
@@ -271,6 +298,15 @@ impl Launchd {
         self.verify(home, Some(approved))?;
         self.remove_held(home)
     }
+}
+
+/// The menu bar item of the app that holds `client` in `Contents/Helpers`: its helper app
+/// `open-pact-tray.app`. `None` when no such item is there, as for a client in `~/.local/bin`.
+fn tray_beside(client: &Path) -> Option<PathBuf> {
+    let tray = client
+        .parent()?
+        .join("open-pact-tray.app/Contents/MacOS/open-pact-tray");
+    tray.is_file().then_some(tray)
 }
 
 /// The home as an absolute path, without following links, so the plist and the id never depend on
@@ -499,6 +535,93 @@ esac
             fixture.calls(),
             ["print", "bootstrap", "print", "bootout", "bootstrap"]
         );
+    }
+
+    /// An app that ships the menu bar item as a helper app, and the home of the fixture joined.
+    /// Returns the client and the item of the app.
+    fn app_with_item(fixture: &Fixture) -> (PathBuf, PathBuf) {
+        let helpers = fixture.dir.path().join("Example.app/Contents/Helpers");
+        let tray = helpers.join("open-pact-tray.app/Contents/MacOS/open-pact-tray");
+        std::fs::create_dir_all(tray.parent().unwrap()).unwrap();
+        std::fs::write(&tray, "").unwrap();
+        let client = helpers.join("open-pact-client");
+        std::fs::write(&client, "").unwrap();
+        std::fs::write(fixture.home.join("enrolment.json"), "{}").unwrap();
+        (client, tray)
+    }
+
+    fn refresh(fixture: &Fixture, client: &Path) -> Result<bool> {
+        fixture
+            .launchd
+            .refresh_beside(&Home(fixture.home.clone()), client)
+    }
+
+    /// The upgrade that the open of the app never repaired: the per-minute job rewrites the agent
+    /// of the bare helper to the helper app beside its own client.
+    #[test]
+    fn the_job_rewrites_an_agent_of_the_bare_helper_to_the_helper_app() {
+        let fixture = Fixture::new();
+        let (client, tray) = app_with_item(&fixture);
+        let bare = client.with_file_name("open-pact-tray");
+        fixture
+            .launchd
+            .ensure(&fixture.home, &bare, &client)
+            .unwrap();
+        assert!(refresh(&fixture, &client).unwrap());
+        let file = std::fs::read_to_string(fixture.plist_file()).unwrap();
+        assert!(
+            file.contains(&format!("<string>{}</string>", tray.display())),
+            "{file}"
+        );
+        assert!(
+            !file.contains(&format!("<string>{}</string>", bare.display())),
+            "{file}"
+        );
+        assert_eq!(
+            fixture.calls(),
+            ["print", "bootstrap", "print", "bootout", "bootstrap"]
+        );
+    }
+
+    #[test]
+    fn the_job_makes_no_launchctl_call_for_an_agent_that_matches() {
+        let fixture = Fixture::new();
+        let (client, tray) = app_with_item(&fixture);
+        fixture
+            .launchd
+            .ensure(&fixture.home, &tray, &client)
+            .unwrap();
+        let before = fixture.calls();
+        assert!(!refresh(&fixture, &client).unwrap());
+        assert_eq!(fixture.calls(), before);
+    }
+
+    #[test]
+    fn the_job_leaves_a_hidden_item_a_missing_item_and_an_unjoined_home_alone() {
+        // Hidden: the hide removed the agent file, and the job does not make it again.
+        let fixture = Fixture::new();
+        let (client, _) = app_with_item(&fixture);
+        assert!(!refresh(&fixture, &client).unwrap());
+        assert!(!fixture.plist_file().exists());
+        assert!(fixture.calls().is_empty());
+        // No item beside the client: the old file stays as it is.
+        let bare = client.with_file_name("open-pact-tray");
+        fixture
+            .launchd
+            .ensure(&fixture.home, &bare, &client)
+            .unwrap();
+        let before = fixture.calls();
+        let text = std::fs::read_to_string(fixture.plist_file()).unwrap();
+        let direct = fixture.dir.path().join("bin/open-pact-client");
+        std::fs::create_dir_all(direct.parent().unwrap()).unwrap();
+        assert!(!refresh(&fixture, &direct).unwrap());
+        assert_eq!(std::fs::read_to_string(fixture.plist_file()).unwrap(), text);
+        assert_eq!(fixture.calls(), before);
+        // A home that is not joined.
+        std::fs::remove_file(fixture.home.join("enrolment.json")).unwrap();
+        assert!(!refresh(&fixture, &client).unwrap());
+        assert_eq!(std::fs::read_to_string(fixture.plist_file()).unwrap(), text);
+        assert_eq!(fixture.calls(), before);
     }
 
     #[test]
