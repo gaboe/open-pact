@@ -105,6 +105,36 @@ Disk scope is the startup data volume on macOS and Windows. Linux scope is mount
 
 The portable [contract runner](../crates/open-pact-client/src/checks/contracts.rs) reads one [JSON case file per value](../crates/open-pact-client/tests/contracts). It derives the adapter from the case OS and registered value, then calls existing parsers and the package-host seam. Registry constants run through their registered function. Runnable cases with `observed` assert the current parser result and report the difference from `expected`. A case is skipped only when `known_diff` and `unrepresentable_input` both explain why its evidence cannot pass through the adapter. Skipped cases do not count toward result coverage.
 
+## Failing cards on macOS
+
+A failing macOS control card shows the fact that the check read (its cause) and the steps that fit that fact. The check values do not change. No macOS read runs with administrator rights: no `sudo` and no administrator prompt, so no macOS card asks for an administrator. A card that needs an administrator command shows it for an administrator terminal and never runs it.
+
+| Control | Causes on the card | What the card sets |
+| --- | --- | --- |
+| `disk_encryption`, `preboot_auth` | FileVault is off | Turn on FileVault. Opens Privacy & Security, FileVault. |
+| `firewall` | The firewall is turned off | Turn on the firewall. Opens Network, Firewall. |
+| `sip_enabled` | System Integrity Protection is off, or one of its protections is off while it is on | Start in Recovery and run `csrutil enable`. No settings page. |
+| `gatekeeper` | Gatekeeper is turned off | Run `sudo spctl --global-enable` in Terminal. |
+| `os_auto_updates` | One of the three automatic update switches is off | Turn on all three switches. Opens Software Update. |
+| `os_supported` | This Mac runs macOS 13 or older | Install macOS 14 or newer. Opens Software Update. |
+| `os_patch_age_days` | The last macOS update and its date; or no macOS update in the install history | Install the latest macOS update. Opens Software Update. |
+| `auto_login` | Automatic login is on for an account | Turn off automatic login. Opens Users & Groups. |
+| `work_account` | The account is an administrator | Make the account a standard user. Opens Users & Groups. |
+| `antimalware_active`, `antimalware_realtime` | XProtect files are missing; XProtect is turned off (tell IT); the scan service is not registered or its last run failed | Install the macOS updates. Opens Software Update. |
+| `antimalware_signature_age_days` | The installed XProtect data (version and date); an XProtect update that is pending | Install the pending XProtect update. Opens Software Update. |
+| `antimalware_full_scan_age_days` | The last finished XProtect scan and its date; no finished scan in 7 days | Nothing to set: macOS runs this scan on its own. |
+| `log_oldest_record_days` | The date of the oldest unified log record | macOS keeps its log by size. Tell IT. |
+| `uptime_days` | The day of the last restart | Restart the Mac. |
+| `web_protection` | Safe Browsing is off in a browser; a browser cannot be read; the scheduled run has no value of its own | Steps for the first browser that is off (Chrome, Edge, Brave or Firefox); open the browser once; press Check now. |
+| `screen_lock` | The screen lock breakdown of the app, as before | The lock steps. Opens Lock Screen. |
+| `remote_wipe` | Find My Mac is turned off | Turn on Find My Mac. No settings page. |
+
+Limits of this table:
+
+- The page addresses (`x-apple.systempreferences:` links) and the menu paths of the browsers are not yet checked on every macOS release. The card names the menu path only.
+- `web_protection` gives the steps of one browser. When more browsers are off, the card names the first one.
+- `uptime_days` and `os_patch_age_days` have a cause for each value read, and the card shows it only for a failing item.
+
 ## Minimum client version
 
 The top-level `min_client = { version = "<major>.<minor>.<patch>", by = "<date>" }` of a manifest is not a control and the client measures nothing for it: the gateway compares the `client` of each claim with `version`, and the enforced manifest decides, so no owner consent is needed. Until `by` an older client gets the warning `client_version = <its version>, <version> or newer required, access ends in <time>`; from `by` on its claim is denied. `by` is one fixed date for all devices. Choose a date 7 days after the day you sign the manifest. The warning runs from the manifest change to `by`, so a device that reports late sees fewer days of it. Use a minimum that already reads the key, such as `0.12.0`, the first release that has it. A released client older than that cannot accept a manifest with this key, but the gateway still evaluates its claims. An older client refuses a manifest with this key (`unknown field min_client`) at `join` and `accept`, and keeps sending claims under the manifest it signed until `by`.

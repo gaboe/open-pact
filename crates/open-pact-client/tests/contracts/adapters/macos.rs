@@ -12,10 +12,12 @@ pub(crate) fn run(id: &str, case: &Case) -> ControlValue {
         "screen_lock" => parse_screen_lock(text).into(),
         "os_supported" => parse_os_supported(text).into(),
         "auto_login" => parse_auto_login(text).into(),
-        "os_patch_age_days" => parse_last_macos_update(text).map_or_else(
-            || "unknown".into(),
-            |date| buckets::patch_age(date, case.now().date()),
-        ),
+        "os_patch_age_days" => parse_last_macos_release(text)
+            .map(|(_, date)| date)
+            .map_or_else(
+                || "unknown".into(),
+                |date| buckets::patch_age(date, case.now().date()),
+            ),
         _ => panic!("unsupported macOS contract {id}"),
     }
 }

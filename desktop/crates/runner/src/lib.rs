@@ -216,10 +216,16 @@ pub fn pane_launch(
             "open",
             &["x-apple.systempreferences:com.apple.Users-Groups-Settings.extension"],
         )),
+        // The address is not yet proven on every macOS release, as the other macOS pages.
+        open_pact_client::Pane::MacLockScreen if cfg!(target_os = "macos") => Some((
+            "open",
+            &["x-apple.systempreferences:com.apple.Lock-Screen-Settings.extension"],
+        )),
         open_pact_client::Pane::MacFileVault
         | open_pact_client::Pane::MacFirewall
         | open_pact_client::Pane::MacSoftwareUpdate
-        | open_pact_client::Pane::MacUsers => None,
+        | open_pact_client::Pane::MacUsers
+        | open_pact_client::Pane::MacLockScreen => None,
     }
 }
 
