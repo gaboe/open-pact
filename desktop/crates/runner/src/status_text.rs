@@ -1,4 +1,8 @@
 //! Plain-words wording for the typed reports of the client library. No UI code lives here.
+#![cfg_attr(
+    dylint_lib = "gmac_lints",
+    allow(large_file, reason = "split pending; tracked by the 800-line cap")
+)]
 
 use crate::manifest::builtin;
 use crate::rejection::{judge, name_on, this_os, time_left};

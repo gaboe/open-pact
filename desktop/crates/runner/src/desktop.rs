@@ -1,3 +1,7 @@
+#![cfg_attr(
+    dylint_lib = "gmac_lints",
+    allow(large_file, reason = "split pending; tracked by the 800-line cap")
+)]
 use crate::lang::Lang;
 use crate::text::{Tone, short_hash};
 use crate::theme::{self, Appearance, Palette, activate, resolve};

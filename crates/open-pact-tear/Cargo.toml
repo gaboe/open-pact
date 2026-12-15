@@ -28,6 +28,7 @@ rustix = { version = "1", features = ["fs"] }
 
 [lints.rust]
 unsafe_code = "forbid"
+unexpected_cfgs = { level = "deny", check-cfg = ['cfg(dylint_lib, values(any()))'] }
 
 [lints.clippy]
 dbg_macro = "deny"
@@ -37,3 +38,9 @@ expect_used = "deny"
 panic = "deny"
 print_stdout = "deny"
 print_stderr = "deny"
+
+# Custom lints of the gmac fork of ohmyrust: `large_file` denies a production file over 800 lines.
+# Run `cargo dylint --all` (install: `cargo install --locked cargo-dylint dylint-link`).
+[workspace.metadata.dylint]
+libraries = [{ git = "https://github.com/gaboe/ohmyrust", branch = "gmac", pattern = "lints/gmac_lints" }]
+

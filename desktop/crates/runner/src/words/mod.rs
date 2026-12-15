@@ -1,6 +1,10 @@
 //! The wording of the desktop apps, one table per language. A text is a field of `Words`, so a
 //! Czech text that is missing does not compile. To add a text: add its field here, fill it in
 //! `en.rs` and `cs.rs`, and run the tests.
+#![cfg_attr(
+    dylint_lib = "gmac_lints",
+    allow(large_file, reason = "split pending; tracked by the 800-line cap")
+)]
 
 mod cs;
 mod en;

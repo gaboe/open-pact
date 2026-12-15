@@ -1,6 +1,10 @@
 //! The engine of the client app. It owns one tokio runtime, runs each call of the client library on
 //! it, and keeps the log of what the app asked the library to do. A call never runs on the GPUI
 //! thread, so a claim lock that a call holds never blocks the window.
+#![cfg_attr(
+    dylint_lib = "gmac_lints",
+    allow(large_file, reason = "split pending; tracked by the 800-line cap")
+)]
 
 use crate::client::JobProgram;
 use crate::lang::{self, Lang, MenuBar};

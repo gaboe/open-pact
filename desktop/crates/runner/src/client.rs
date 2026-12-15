@@ -1,5 +1,9 @@
 //! Where the command line tool lives on this computer: the copy bundled with an app, the copy the
 //! client app installs for the OS job, and the PATH entry that makes it work in a terminal.
+#![cfg_attr(
+    dylint_lib = "gmac_lints",
+    allow(large_file, reason = "split pending; tracked by the 800-line cap")
+)]
 
 use crate::update::Platform;
 use crate::words::{Words, library_text};

@@ -2,6 +2,10 @@
 //! only. Each send is a row that opens to the result that was sent, the gateway's answer, the
 //! fingerprint, and the raw bytes. Only layout lives here; the data comes from the client library
 //! and the words from the word tables.
+#![cfg_attr(
+    dylint_lib = "gmac_lints",
+    allow(large_file, reason = "split pending; tracked by the 800-line cap")
+)]
 
 use super::rules_view::tag;
 use super::*;

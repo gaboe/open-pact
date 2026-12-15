@@ -46,6 +46,8 @@ lto = "thin"
 unsafe_code = "allow"
 # 36 hits (root 2, desktop 34). Owners: S4 (2), S5 (13), S7 (21). Final level: deny (S7).
 missing_debug_implementations = "allow"
+# The dylint library of ohmyrust gates files on `#![cfg_attr(dylint_lib = "gmac_lints", allow(large_file))]`.
+unexpected_cfgs = { level = "deny", check-cfg = ['cfg(dylint_lib, values(any()))'] }
 
 [workspace.lints.clippy]
 # Deny now: 0 production hits (plan section 3).
@@ -76,3 +78,9 @@ cast_lossless = "allow"
 print_stdout = "allow"
 # 57 hits (root 53, desktop 4). Owners: S1, S2, S4 (bin waivers); S5 (desktop runner); S7 (desktop client main.rs:4285). Final level: deny (S7).
 print_stderr = "allow"
+
+# Custom lints of the gmac fork of ohmyrust: `large_file` denies a production file over 800 lines.
+# Run `cargo dylint --all` (install: `cargo install --locked cargo-dylint dylint-link`).
+[workspace.metadata.dylint]
+libraries = [{ git = "https://github.com/gaboe/ohmyrust", branch = "gmac", pattern = "lints/gmac_lints" }]
+

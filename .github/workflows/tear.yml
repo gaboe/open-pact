@@ -40,6 +40,13 @@ jobs:
         run: cargo install --locked --git https://github.com/anomalyco/tear --rev d1cb093381c114b1cdd38c99385efd85478fdabc tear-cli
       - name: Build the real gateway and client
         run: cargo build -p open-pact-gateway -p open-pact-client
+      # The custom lints of ohmyrust (`[workspace.metadata.dylint]`); this job runs no clippy.
+      - name: Install the custom lints
+        working-directory: crates/open-pact-tear
+        run: cargo install --locked cargo-dylint@6.6.0 dylint-link@6.6.0
+      - name: Run the custom lints
+        working-directory: crates/open-pact-tear
+        run: cargo dylint --all
       - name: Model test
         working-directory: crates/open-pact-tear
         env:

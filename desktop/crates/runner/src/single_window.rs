@@ -18,6 +18,10 @@
 //! sender shows the link in a message box.
 //! Two windows of one app are the premise of most races between the readers of the update outcome
 //! and of the restart: with one window no second reader exists.
+#![cfg_attr(
+    dylint_lib = "gmac_lints",
+    allow(large_file, reason = "split pending; tracked by the 800-line cap")
+)]
 
 use std::path::Path;
 

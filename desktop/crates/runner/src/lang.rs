@@ -1,5 +1,9 @@
 //! The language of the desktop apps. The client app shows Czech or English. The first start follows
 //! the system language, and a choice made in the app is saved and wins over the system from then on.
+#![cfg_attr(
+    dylint_lib = "gmac_lints",
+    allow(large_file, reason = "split pending; tracked by the 800-line cap")
+)]
 
 use crate::file_lock;
 use crate::theme::ThemeChoice;

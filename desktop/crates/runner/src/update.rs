@@ -1,5 +1,9 @@
 //! The check for a newer desktop release and the command that installs it. Everything here is
 //! pure or runs through the `Runner`, so the Terminal strip shows each command.
+#![cfg_attr(
+    dylint_lib = "gmac_lints",
+    allow(large_file, reason = "split pending; tracked by the 800-line cap")
+)]
 
 use crate::words::Words;
 use crate::{

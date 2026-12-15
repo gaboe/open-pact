@@ -1,6 +1,10 @@
 //! The Company rules screen as one page of cards: the company and its version, what it checks,
 //! what is sent and to whom, the version history, and the removal. Only layout lives here; the
 //! checks and the words come from the client library and the word tables.
+#![cfg_attr(
+    dylint_lib = "gmac_lints",
+    allow(large_file, reason = "split pending; tracked by the 800-line cap")
+)]
 
 use super::status_view::Agreement;
 use super::*;

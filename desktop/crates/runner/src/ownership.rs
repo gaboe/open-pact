@@ -1,6 +1,10 @@
 //! The client app owns the device: the OS job runs the one command line tool copy that the app
 //! installed. These rules find every other copy and name the command that removes it. Nothing
 //! here removes a file or runs a package manager; the app runs the command when its user clicks.
+#![cfg_attr(
+    dylint_lib = "gmac_lints",
+    allow(large_file, reason = "split pending; tracked by the 800-line cap")
+)]
 
 use crate::update::{Invocation, Platform, shell_invocation};
 use crate::{shell_line, shell_quote};

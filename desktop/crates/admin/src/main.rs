@@ -1,3 +1,7 @@
+#![cfg_attr(
+    dylint_lib = "gmac_lints",
+    allow(large_file, reason = "split pending; tracked by the 800-line cap")
+)]
 #![cfg_attr(windows, windows_subsystem = "windows")]
 #![deny(
     clippy::fn_params_excessive_bools,

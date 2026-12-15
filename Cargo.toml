@@ -44,7 +44,7 @@ opt-level = 3
 # `#![allow(unsafe_code, reason = "<OS> FFI")]`. Final level: warn (plan section 3).
 unsafe_code = "allow"
 # The dylint library of ohmyrust gates files on `#![cfg_attr(dylint_lib = "gmac_lints", allow(large_file))]`.
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(dylint_lib, values(any()))'] }
+unexpected_cfgs = { level = "deny", check-cfg = ['cfg(dylint_lib, values(any()))'] }
 # 36 hits (root 2, desktop 34). Owners: S4 (2), S5 (13), S7 (21). Final level: deny (S7).
 missing_debug_implementations = "allow"
 

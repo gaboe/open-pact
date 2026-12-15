@@ -1,4 +1,8 @@
 //! Czech wording. The formal "vy" form, with imperatives where a text asks the user to act.
+#![cfg_attr(
+    dylint_lib = "gmac_lints",
+    allow(large_file, reason = "split pending; tracked by the 800-line cap")
+)]
 
 use super::{CONNECT_WAIT_MINUTES, Clause, Policy, Probe};
 use super::{

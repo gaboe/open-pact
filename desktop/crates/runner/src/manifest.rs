@@ -1,5 +1,9 @@
 //! The manifest as the Form view reads and edits it. Every edit parses the text with toml_edit,
 //! changes one value and prints the document again, so comments and order stay as written.
+#![cfg_attr(
+    dylint_lib = "gmac_lints",
+    allow(large_file, reason = "split pending; tracked by the 800-line cap")
+)]
 use crate::admin::CheckError;
 use crate::text::humanize;
 use crate::words::{EN, Words};

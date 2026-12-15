@@ -1,3 +1,7 @@
+#![cfg_attr(
+    dylint_lib = "gmac_lints",
+    allow(large_file, reason = "split pending; tracked by the 800-line cap")
+)]
 use crate::{Runner, args};
 use open_pact_core::timestamp::{parse_rfc3339, rfc3339_auto};
 use open_pact_core::{Error as CoreError, Manifest, check_supported};

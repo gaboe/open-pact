@@ -7,6 +7,10 @@
 //! of graces, as the gateway's own tests do. A counting proxy sits between every client and the
 //! gateway, so the host knows which requests the gateway received and when. The invariants are in
 //! README.md.
+#![cfg_attr(
+    dylint_lib = "gmac_lints",
+    allow(large_file, reason = "split pending; tracked by the 800-line cap")
+)]
 
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{self, Read, Write};
