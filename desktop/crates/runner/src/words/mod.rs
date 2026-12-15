@@ -3373,6 +3373,18 @@ mod cause_words_tests {
             ("log_oldest_record_days", "900"),
             ("web_protection", "off"),
             ("sip_enabled", "off"),
+            ("gatekeeper", "off"),
+            ("os_auto_updates", "off"),
+            ("os_supported", "no"),
+            ("work_account", "admin"),
+            ("auto_login", "on"),
+            ("disk_encryption", "none"),
+            ("preboot_auth", "none"),
+            ("firewall", "off"),
+            ("remote_wipe", "off"),
+            ("secure_boot", "unknown"),
+            ("antimalware_active_threats", "unknown"),
+            ("password_set", "unknown"),
         ];
         for (check, value) in mac_failing {
             let rule = format!("builtin:{check}@2");

@@ -831,9 +831,18 @@ fn macos_at(machine: Machine<'_>, run: Run<'_>) -> (&'static str, Vec<Cause>) {
             match state {
                 Some(state) => {
                     match state {
-                        Protection::Off => causes.push(Cause::BrowserOff {
-                            browser: name.to_owned(),
-                        }),
+                        Protection::Off => {
+                            // A policy that decides alone cannot be changed in the browser.
+                            let by_policy = matches!(run, Run::Background { .. })
+                                || background_state(name, machine, &app, domain, edge)
+                                    == Some(Protection::Off);
+                            let browser = name.to_owned();
+                            causes.push(if by_policy {
+                                Cause::BrowserPolicyOff { browser }
+                            } else {
+                                Cause::BrowserOff { browser }
+                            });
+                        }
                         Protection::Unknown => {
                             eprintln!(
                                 "web_protection: {name} settings are unreadable or unsupported"
@@ -865,17 +874,20 @@ fn macos_at(machine: Machine<'_>, run: Run<'_>) -> (&'static str, Vec<Cause>) {
                 }
                 causes.push(Cause::NeedsForegroundCheck);
             }
-            Protection::Off => {
-                for name in left_to_profile {
-                    causes.push(Cause::BrowserOff {
-                        browser: name.to_owned(),
-                    });
-                }
-            }
+            // The remembered value covers every browser that the profile decides, so it names none.
+            Protection::Off => causes.push(Cause::NeedsForegroundCheck),
             Protection::On => {}
         }
         states.push(state);
     }
+    // The steps of the first cause that has any decide, so a browser that is off comes before one
+    // that cannot be read.
+    causes.sort_by_key(|cause| {
+        !matches!(
+            cause,
+            Cause::BrowserOff { .. } | Cause::BrowserPolicyOff { .. }
+        )
+    });
     (web_protection(&states), causes)
 }
 
@@ -2263,6 +2275,66 @@ mod background_tests {
         fs::create_dir_all(file.parent().unwrap()).unwrap();
         fs::write(file, "not json").unwrap();
         assert_eq!(mac.at(REMEMBERED_ON), "unknown");
+    }
+
+    #[test]
+    fn a_remembered_off_names_no_browser_and_asks_for_a_check_in_the_app() {
+        let mac = Mac::new();
+        mac.install("Google Chrome");
+        mac.install("Firefox");
+        let off = Run::Background {
+            web_protection: Some("off"),
+        };
+        assert_eq!(mac.at(off), "off");
+        assert_eq!(mac.causes(off), vec![Cause::NeedsForegroundCheck]);
+    }
+
+    #[test]
+    fn a_policy_that_turns_it_off_is_not_a_setting_of_the_browser() {
+        let mac = Mac::new();
+        let app = mac.install("Firefox");
+        mac.firefox_profile_off();
+        mac.firefox_policy(&app, false, "locked");
+        let policy = vec![Cause::BrowserPolicyOff {
+            browser: "Firefox".to_owned(),
+        }];
+        assert_eq!(mac.causes(Run::Foreground), policy);
+        assert_eq!(mac.causes(NOTHING_REMEMBERED), policy);
+        // Without the policy, the profile of the user is the cause.
+        let user = Mac::new();
+        user.install("Firefox");
+        user.firefox_profile_off();
+        assert_eq!(
+            user.causes(Run::Foreground),
+            vec![Cause::BrowserOff {
+                browser: "Firefox".to_owned()
+            }]
+        );
+    }
+
+    #[test]
+    fn a_browser_that_is_off_comes_before_a_browser_that_cannot_be_read() {
+        let mac = Mac::new();
+        mac.install("Google Chrome");
+        mac.install("Firefox");
+        let preferences = mac
+            .home()
+            .join("Library/Application Support/Google/Chrome/Default/Preferences");
+        fs::create_dir_all(preferences.parent().unwrap()).unwrap();
+        fs::write(preferences, "not json").unwrap();
+        mac.firefox_profile_off();
+        assert_eq!(mac.at(Run::Foreground), "off");
+        assert_eq!(
+            mac.causes(Run::Foreground),
+            vec![
+                Cause::BrowserOff {
+                    browser: "Firefox".to_owned()
+                },
+                Cause::BrowserUnreadable {
+                    browser: "Google Chrome".to_owned()
+                },
+            ]
+        );
     }
 
     #[test]

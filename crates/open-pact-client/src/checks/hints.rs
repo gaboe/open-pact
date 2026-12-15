@@ -2,7 +2,7 @@ use std::borrow::Cow;
 
 use open_pact_core::{Accepted, Os};
 
-use super::cause::{Cause, Pane, lock_policy_command};
+use super::cause::{Cause, GATEKEEPER_COMMAND, Pane, SIP_COMMAND, lock_policy_command};
 
 const COMPLIANT: &[(&str, &[&str])] = &[
     ("os_auto_updates", &["on"]),
@@ -31,6 +31,9 @@ const COMPLIANT: &[(&str, &[&str])] = &[
     ("log_cleared", &["null", "n/a"]),
     ("password_min_length", &[]),
 ];
+
+/// The one text for a macOS control that this client never measures: the result stays unknown.
+const MAC_UNMEASURED_TEXT: &str = "This client cannot measure this on a Mac. Tell IT; running the check again does not change the result.";
 
 /// What an owner does to fix a value that fails: the steps in English, which an app words in its
 /// language, and what the app can add to them.
@@ -83,7 +86,7 @@ pub fn fix_for_rule(
     } else {
         1
     };
-    if !failing(check, value) {
+    if !failing_on(check, value, os) {
         return None;
     }
     causes
@@ -150,17 +153,30 @@ fn cause_fix(check: &str, os: Os, required: Option<&Accepted>, cause: &Cause) ->
             pane: Some(Pane::MacFirewall),
             command: None,
         }),
-        ("sip_enabled", Os::Macos, Cause::SipOff) => Some(Cow::Borrowed(
-            "Turn System Integrity Protection back on: start in Recovery, open Terminal and run 'csrutil enable', then restart.",
-        )
-        .into()),
-        ("gatekeeper", Os::Macos, Cause::GatekeeperOff) => Some(
-            Cow::Borrowed("Turn Gatekeeper back on: run 'sudo spctl --global-enable' in Terminal.")
-                .into(),
-        ),
-        ("os_auto_updates", Os::Macos, Cause::MacUpdateFlagOff) => Some(Fix {
+        ("sip_enabled", Os::Macos, Cause::SipOff | Cause::SipPartlyOff { .. }) => Some(Fix {
             steps: Cow::Borrowed(
-                "Turn on automatic updates: System Settings > General > Software Update > Automatic Updates (i). Turn on all three switches.",
+                "Turn System Integrity Protection back on: start in Recovery, open Terminal and run 'csrutil enable', then restart.",
+            ),
+            pane: None,
+            command: Some(Cow::Borrowed(SIP_COMMAND)),
+        }),
+        ("gatekeeper", Os::Macos, Cause::GatekeeperOff) => Some(Fix {
+            steps: Cow::Borrowed(
+                "Turn Gatekeeper back on: run 'sudo spctl --global-enable' in Terminal.",
+            ),
+            pane: None,
+            command: Some(Cow::Borrowed(GATEKEEPER_COMMAND)),
+        }),
+        ("os_auto_updates", Os::Macos, Cause::MacUpdateCheckOff) => Some(Fix {
+            steps: Cow::Borrowed(
+                "Turn on 'Check for updates': System Settings > General > Software Update > Automatic Updates (i).",
+            ),
+            pane: Some(Pane::MacSoftwareUpdate),
+            command: None,
+        }),
+        ("os_auto_updates", Os::Macos, Cause::MacUpdateSystemFilesOff) => Some(Fix {
+            steps: Cow::Borrowed(
+                "Turn on 'Install Security Responses and system files': System Settings > General > Software Update > Automatic Updates (i).",
             ),
             pane: Some(Pane::MacSoftwareUpdate),
             command: None,
@@ -210,6 +226,11 @@ fn cause_fix(check: &str, os: Os, required: Option<&Accepted>, cause: &Cause) ->
             pane: Some(Pane::MacSoftwareUpdate),
             command: None,
         }),
+        ("os_patch_age_days", Os::Macos, Cause::MacUpdateAt { .. }) => Some(Fix {
+            steps: Cow::Borrowed("Install updates: System Settings > General > Software Update."),
+            pane: Some(Pane::MacSoftwareUpdate),
+            command: None,
+        }),
         ("os_patch_age_days", Os::Macos, Cause::NoMacUpdateEntry) => Some(Fix {
             steps: Cow::Borrowed(
                 "Install the latest macOS update: System Settings > General > Software Update. Then run the check again.",
@@ -240,6 +261,12 @@ fn cause_fix(check: &str, os: Os, required: Option<&Accepted>, cause: &Cause) ->
         ("web_protection", Os::Macos, Cause::BrowserOff { browser }) => {
             browser_steps(browser).map(|steps| Cow::Borrowed(steps).into())
         }
+        ("web_protection", Os::Macos, Cause::BrowserPolicyOff { .. }) => Some(
+            Cow::Borrowed(
+                "Tell IT: a company policy turns this protection off, so the settings of the browser do not change it.",
+            )
+            .into(),
+        ),
         ("web_protection", Os::Macos, Cause::BrowserUnreadable { .. }) => {
             Some(Cow::Borrowed("Open the browser once, then press Check now in this app.").into())
         }
@@ -342,6 +369,12 @@ fn failing(check: &str, value: &str) -> bool {
         .is_some_and(|(_, good)| !good.contains(&value))
 }
 
+/// `failing` on `os`. Only the Mac has steps for `work_account`, so it fails only there: a manifest
+/// may accept an administrator account, and the other systems have no text for it.
+fn failing_on(check: &str, value: &str, os: Os) -> bool {
+    failing(check, value) || (check == "work_account" && os == Os::Macos && value != "standard")
+}
+
 fn fix_hint_version(
     check: &str,
     value: &str,
@@ -369,6 +402,7 @@ fn unknown_text(check: &str, os: Os) -> Option<&'static str> {
         ("password_set", _) => Some(
             "This client cannot read whether a password is set, so the value stays unknown. Tell IT: a rule that requires it cannot pass.",
         ),
+        ("secure_boot" | "antimalware_active_threats", Os::Macos) => Some(MAC_UNMEASURED_TEXT),
         ("os_patch_age_days", Os::Linux) => fix_hint_text(check, "none", os, 1),
         ("antimalware_full_scan_age_days", Os::Windows) => fix_hint_text(check, "none", os, 1),
         (
@@ -386,13 +420,16 @@ fn unknown_text(check: &str, os: Os) -> Option<&'static str> {
 }
 
 fn fix_hint_text(check: &str, value: &str, os: Os, version: u32) -> Option<&'static str> {
-    if !failing(check, value) {
+    if !failing_on(check, value, os) {
         return None;
     }
     if value == "unknown" {
         return unknown_text(check, os);
     }
     match (check, os) {
+        ("work_account", Os::Macos) => Some(
+            "Make this account a standard user: System Settings > Users & Groups > the account > Account type > Standard. Keep a second administrator first.",
+        ),
         ("remote_wipe", Os::Macos) => {
             Some("Turn on Find My Mac: System Settings > Apple Account > iCloud > Find My Mac.")
         }
@@ -701,6 +738,133 @@ mod tests {
                 .starts_with("Install the latest macOS update")
         );
         assert_eq!(no_entry.pane, Some(Pane::MacSoftwareUpdate));
+    }
+
+    fn mac_fix(check: &str, value: &str, causes: &[Cause]) -> Fix {
+        fix_for_rule(
+            &format!("builtin:{check}@1"),
+            check,
+            value,
+            Os::Macos,
+            None,
+            causes,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn an_administrator_account_gets_its_steps_on_a_mac_only() {
+        let fix = mac_fix("work_account", "admin", &[Cause::AdminAccount]);
+        assert!(fix.steps.contains("standard user"), "{}", fix.steps);
+        assert_eq!(fix.pane, Some(Pane::MacUsers));
+        for os in [Os::Windows, Os::Linux] {
+            assert_eq!(
+                fix_for_rule(
+                    "builtin:work_account@1",
+                    "work_account",
+                    "admin",
+                    os,
+                    None,
+                    &[Cause::AdminAccount]
+                ),
+                None
+            );
+            assert_eq!(fix_hint("work_account", "unknown", os), None);
+        }
+        assert_eq!(fix_hint("work_account", "standard", Os::Macos), None);
+    }
+
+    #[test]
+    fn a_policy_that_turns_protection_off_sends_the_user_to_it() {
+        let policy = mac_fix(
+            "web_protection",
+            "off",
+            &[Cause::BrowserPolicyOff {
+                browser: "Firefox".to_owned(),
+            }],
+        );
+        assert!(policy.steps.starts_with("Tell IT"), "{}", policy.steps);
+        assert_eq!(policy.pane, None);
+    }
+
+    #[test]
+    fn a_browser_that_is_off_decides_the_steps_before_one_that_cannot_be_read() {
+        let causes = [
+            Cause::BrowserOff {
+                browser: "Firefox".to_owned(),
+            },
+            Cause::BrowserUnreadable {
+                browser: "Google Chrome".to_owned(),
+            },
+        ];
+        let fix = mac_fix("web_protection", "off", &causes);
+        assert!(fix.steps.contains("Firefox"), "{}", fix.steps);
+    }
+
+    #[test]
+    fn each_automatic_update_switch_has_its_own_steps() {
+        let check = mac_fix("os_auto_updates", "off", &[Cause::MacUpdateCheckOff]);
+        let files = mac_fix("os_auto_updates", "off", &[Cause::MacUpdateSystemFilesOff]);
+        assert!(
+            check.steps.contains("'Check for updates'"),
+            "{}",
+            check.steps
+        );
+        assert!(
+            files
+                .steps
+                .contains("'Install Security Responses and system files'"),
+            "{}",
+            files.steps
+        );
+        assert!(!check.steps.contains("all three"), "{}", check.steps);
+        assert_eq!(files.pane, Some(Pane::MacSoftwareUpdate));
+    }
+
+    #[test]
+    fn the_sip_and_gatekeeper_commands_are_there_to_copy() {
+        for cause in [
+            Cause::SipOff,
+            Cause::SipPartlyOff {
+                protection: "Kext Signing".to_owned(),
+            },
+        ] {
+            let sip = mac_fix("sip_enabled", "off", &[cause]);
+            assert_eq!(sip.command.as_deref(), Some("csrutil enable"));
+        }
+        let gatekeeper = mac_fix("gatekeeper", "off", &[Cause::GatekeeperOff]);
+        assert_eq!(
+            gatekeeper.command.as_deref(),
+            Some("sudo spctl --global-enable")
+        );
+    }
+
+    #[test]
+    fn an_old_mac_update_opens_software_update() {
+        let fix = mac_fix(
+            "os_patch_age_days",
+            "92",
+            &[Cause::MacUpdateAt {
+                name: "macOS Sequoia 15.6".to_owned(),
+                date: "2026-09-14".to_owned(),
+            }],
+        );
+        assert_eq!(fix.pane, Some(Pane::MacSoftwareUpdate));
+    }
+
+    #[test]
+    fn a_control_that_a_mac_never_measures_says_so_and_does_not_ask_for_a_rerun() {
+        for check in ["secure_boot", "antimalware_active_threats"] {
+            let fix = mac_fix(check, "unknown", &[]);
+            assert!(fix.steps.contains("cannot measure"), "{}", fix.steps);
+            assert!(!fix.steps.contains("Run the check again"), "{}", fix.steps);
+        }
+    }
+
+    #[test]
+    fn the_filevault_cause_does_not_say_the_disk_is_unencrypted() {
+        let text = Cause::FileVaultOff.to_string();
+        assert!(!text.contains("not encrypted"), "{text}");
     }
 
     #[test]

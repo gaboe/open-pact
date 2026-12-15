@@ -247,9 +247,15 @@ fn os_supported_from(text: Option<&str>) -> Reading {
 
 pub fn os_patch_age_days() -> Reading {
     os_patch_age_from(
-        run("plutil", &["-p", INSTALL_HISTORY]).as_deref(),
+        history_text(run_status("plutil", &["-p", INSTALL_HISTORY])).as_deref(),
         time::OffsetDateTime::now_utc().date(),
     )
+}
+
+/// The text of the install history, when `plutil` read it. A failed read has no text: its error
+/// message is no history, so it must not read as a history with no macOS update.
+fn history_text(ran: Option<Ran>) -> Option<String> {
+    ran.filter(|ran| ran.success).map(|ran| ran.text)
 }
 
 /// `os_patch_age_days` for the output of `plutil -p` on the install history, judged on `today`.
@@ -1082,6 +1088,21 @@ mod cause_tests {
         assert_eq!(none.value, ControlValue::from("unknown"));
         assert_eq!(none.causes, vec![Cause::NoMacUpdateEntry]);
         assert!(os_patch_age_from(None, today).causes.is_empty());
+    }
+
+    #[test]
+    fn a_failed_history_read_is_no_history_with_no_update() {
+        let failed = Ran {
+            success: false,
+            text: "/Library/Receipts/InstallHistory.plist: Property List error".to_owned(),
+        };
+        assert_eq!(history_text(Some(failed)), None);
+        let read = Ran {
+            success: true,
+            text: "[]".to_owned(),
+        };
+        assert_eq!(history_text(Some(read)).as_deref(), Some("[]"));
+        assert_eq!(history_text(None), None);
     }
 
     #[test]

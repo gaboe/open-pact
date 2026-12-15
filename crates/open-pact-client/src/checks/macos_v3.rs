@@ -78,12 +78,20 @@ pub fn os_auto_updates() -> Reading {
     update_reading(values[0], values[1], values[2])
 }
 
+/// The reading of `os_auto_updates`. Each switch that is off is a cause: `ConfigDataInstall` and
+/// `CriticalUpdateInstall` are both the one switch "Install Security Responses and system files".
 fn update_reading(check: UpdateSetting, data: UpdateSetting, critical: UpdateSetting) -> Reading {
-    failing_for(
-        parse_update_flags(check, data, critical),
-        "off",
-        Cause::MacUpdateFlagOff,
-    )
+    let value = parse_update_flags(check, data, critical);
+    let mut causes = Vec::new();
+    if value == *"off" {
+        if check == UpdateSetting::Off {
+            causes.push(Cause::MacUpdateCheckOff);
+        }
+        if data == UpdateSetting::Off || critical == UpdateSetting::Off {
+            causes.push(Cause::MacUpdateSystemFilesOff);
+        }
+    }
+    Reading { value, causes }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1738,7 +1746,23 @@ mod cause_tests {
     #[test]
     fn a_disabled_automatic_update_switch_is_the_cause() {
         let off = update_reading(UpdateSetting::Off, UpdateSetting::On, UpdateSetting::On);
-        assert_eq!(off.causes, vec![Cause::MacUpdateFlagOff]);
+        assert_eq!(off.causes, vec![Cause::MacUpdateCheckOff]);
+        // The third and the second input are the one switch for system files.
+        for (data, critical) in [
+            (UpdateSetting::Off, UpdateSetting::On),
+            (UpdateSetting::On, UpdateSetting::Off),
+            (UpdateSetting::Off, UpdateSetting::Off),
+        ] {
+            let off = update_reading(UpdateSetting::On, data, critical);
+            assert_eq!(off.causes, vec![Cause::MacUpdateSystemFilesOff]);
+        }
+        let both = update_reading(UpdateSetting::Off, UpdateSetting::On, UpdateSetting::Off);
+        assert_eq!(
+            both.causes,
+            vec![Cause::MacUpdateCheckOff, Cause::MacUpdateSystemFilesOff]
+        );
+        let unknown = update_reading(UpdateSetting::Unknown, UpdateSetting::On, UpdateSetting::On);
+        assert!(unknown.causes.is_empty());
         let on = update_reading(UpdateSetting::On, UpdateSetting::On, UpdateSetting::On);
         assert!(on.causes.is_empty());
     }
