@@ -13,8 +13,8 @@ use std::io::{Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -118,6 +118,16 @@ enum Act {
     ChangeManifest,
     /// The real client: accept, as the owner.
     Accept,
+    /// The operator changes the manifest that the gateway enforces: it adds
+    /// `[schedule.always] interval = "<minutes>m"`. The device never runs accept for it.
+    SetInterval { minutes: i64 },
+    /// The real client: check, and the proxy cuts the connection before the client gets the answer
+    /// to its claim (the gateway has decided it).
+    DropCheck,
+    /// The real client starts a check, and the proxy holds the answer to its claim.
+    HoldCheck,
+    /// The proxy delivers the held answer.
+    ReleaseCheck,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -141,6 +151,10 @@ struct Device {
     last_reasons: Vec<String>,
     /// `standing` of `devices list --json`.
     standing: String,
+    /// How far the virtual clock of the trial is ahead of the real one. The gateway stores real
+    /// times that no advance moves (`last_claim_at`, `access_until`), so they read later on the
+    /// virtual clock after an advance.
+    shift: i64,
 }
 
 /// A `manifest_accepted` entry of the transparency log: the manifest the device moved to and the
@@ -254,6 +268,10 @@ struct Reply {
     client_shows_denied: Option<bool>,
     /// The certificate file of the client changed during this action.
     cert_changed: Option<bool>,
+    /// The end of the certificate that the client holds after the action, on the virtual clock.
+    stored_cert_end: Option<i64>,
+    /// The proxy cut the connection instead of delivering the answer to the claim.
+    dropped: bool,
     exit: Option<i32>,
     /// How many POST /v1/device/accept the proxy forwarded during an accept.
     accept_posts: Option<u64>,
@@ -308,9 +326,63 @@ fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 #[derive(Default)]
 struct Seen {
     log: Mutex<Vec<Exchange>>,
+    /// The fault for the next answer to a POST /v1/claim.
+    fault: Mutex<Fault>,
+    /// Set while the proxy holds an answer: sending on it delivers the answer.
+    held: Mutex<Option<mpsc::Sender<()>>>,
+    /// How many faults the proxy has applied.
+    applied: AtomicUsize,
+}
+
+/// What the proxy does to the answer of a claim. The gateway has decided the claim in both cases.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Fault {
+    #[default]
+    Off,
+    /// The proxy cuts the connection: the client never gets the answer.
+    Drop,
+    /// The proxy keeps the answer until the host releases it.
+    Hold,
 }
 
 impl Seen {
+    fn arm(&self, fault: Fault) {
+        *locked(&self.fault) = fault;
+    }
+
+    /// The fault for the answer to request `index`: only a claim takes it, and only once.
+    fn take_fault(&self, index: usize) -> Fault {
+        let is_claim = locked(&self.log)
+            .get(index)
+            .is_some_and(|e| e.method == "POST" && e.path == "/v1/claim");
+        let fault = if is_claim {
+            std::mem::take(&mut *locked(&self.fault))
+        } else {
+            Fault::Off
+        };
+        if fault != Fault::Off {
+            self.applied.fetch_add(1, Ordering::SeqCst);
+        }
+        fault
+    }
+
+    fn park(&self) -> mpsc::Receiver<()> {
+        let (tx, rx) = mpsc::channel();
+        *locked(&self.held) = Some(tx);
+        rx
+    }
+
+    fn is_held(&self) -> bool {
+        locked(&self.held).is_some()
+    }
+
+    /// Delivers the held answer.
+    fn release(&self) {
+        if let Some(tx) = locked(&self.held).take() {
+            let _ = tx.send(());
+        }
+    }
+
     fn mark(&self) -> usize {
         locked(&self.log).len()
     }
@@ -374,6 +446,8 @@ fn dechunk_bytes(raw: &[u8]) -> Option<(Vec<u8>, usize)> {
 struct Frame {
     start: String,
     body: Vec<u8>,
+    /// The bytes of the whole message as they came: head and body.
+    raw: Vec<u8>,
 }
 
 /// Cuts a stream of HTTP/1.1 messages (requests or answers) into frames.
@@ -390,6 +464,11 @@ impl Framer {
             frames.push(frame);
         }
         frames
+    }
+
+    /// The bytes that do not make a whole message yet.
+    fn rest(&self) -> &[u8] {
+        &self.buf
     }
 
     fn take(&mut self) -> Option<Frame> {
@@ -410,10 +489,11 @@ impl Framer {
             }
             (self.buf[body_start..body_start + length].to_vec(), length)
         };
-        self.buf.drain(..body_start + used);
+        let raw: Vec<u8> = self.buf.drain(..body_start + used).collect();
         Some(Frame {
             start: head.lines().next().unwrap_or_default().to_owned(),
             body,
+            raw,
         })
     }
 }
@@ -448,26 +528,39 @@ fn pipe(client: TcpStream, target_port: u16, seen: Arc<Seen>) {
     let (mut from_server, mut to_client) = (server, client);
     let mut framer = Framer::default();
     let mut buf = [0u8; 16 * 1024];
-    while let Ok(n) = from_server.read(&mut buf) {
+    let mut cut = false;
+    'read: while let Ok(n) = from_server.read(&mut buf) {
         if n == 0 {
             break;
         }
+        // The answers go on one message at a time, so a fault can keep or cut one whole message.
         for frame in framer.feed(&buf[..n]) {
             let interim = frame
                 .start
                 .split_whitespace()
                 .nth(1)
                 .is_some_and(|status| status.starts_with('1'));
-            if interim {
-                continue;
-            }
-            if let Some(index) = locked(&pending).pop_front() {
+            if !interim && let Some(index) = locked(&pending).pop_front() {
                 seen.set_response(index, &frame.start, frame.body);
+                match seen.take_fault(index) {
+                    Fault::Off => {}
+                    Fault::Drop => {
+                        cut = true;
+                        break 'read;
+                    }
+                    Fault::Hold => {
+                        let release = seen.park();
+                        let _ = release.recv_timeout(Duration::from_secs(120));
+                    }
+                }
+            }
+            if to_client.write_all(&frame.raw).is_err() {
+                break 'read;
             }
         }
-        if to_client.write_all(&buf[..n]).is_err() {
-            break;
-        }
+    }
+    if !cut {
+        let _ = to_client.write_all(framer.rest());
     }
     let _ = to_client.shutdown(Shutdown::Both);
     let _ = from_server.shutdown(Shutdown::Both);
@@ -544,11 +637,24 @@ struct Sys {
     company_fingerprint: String,
     epoch0: i64,
     shift: i64,
-    changed: bool,
+    /// A real client whose claim answer the proxy holds.
+    held: Option<Held>,
+}
+
+/// A client that waits for its held answer.
+struct Held {
+    child: Child,
+    out: PathBuf,
+    cert_before: Option<String>,
 }
 
 impl Drop for Sys {
     fn drop(&mut self) {
+        if let Some(mut held) = self.held.take() {
+            self.proxy.seen.release();
+            let _ = held.child.kill();
+            let _ = held.child.wait();
+        }
         self.stop_gateway();
     }
 }
@@ -942,7 +1048,7 @@ impl Sys {
             company_fingerprint: String::new(),
             epoch0,
             shift: 0,
-            changed: false,
+            held: None,
         };
         std::fs::write(sys.manifest_file(), MANIFEST_V1).map_err(|e| e.to_string())?;
         let invite = run(
@@ -1159,6 +1265,7 @@ impl Sys {
             state: text_of(item, "state", what)?,
             last_reasons: texts_of(item, "last_reasons", what)?,
             standing: text_of(item, "standing", what)?,
+            shift: self.shift,
             deadlines,
             access_until: virtual_time(opt_time_of(item, "access_until", what)?),
             manifest_hash: text_of(item, "manifest_hash", what)?,
@@ -1384,13 +1491,7 @@ impl Sys {
         };
         let jws = sign_claim(&claim, &self.key).map_err(|e| e.to_string())?;
         let mut request = json!({ "jws": jws, "csr_pem": self.csr_pem });
-        if self.changed
-            && !manifest
-                .body()
-                .controls
-                .iter()
-                .any(|c| c.id == "uptime_days")
-        {
+        if manifest.hash().as_str() != self.enforced {
             request["manifest_toml"] = std::fs::read_to_string(self.home.join("manifest.toml"))
                 .map_err(|e| e.to_string())?
                 .into();
@@ -1480,32 +1581,162 @@ impl Sys {
         Ok(())
     }
 
-    fn check(&mut self) -> Result<Reply, String> {
+    fn check(&mut self, fault: Fault) -> Result<Reply, String> {
+        if self.held.is_some() {
+            return Err("check while a reply is held".into());
+        }
         let before_cert = self.cert_text();
         let newest = self.newest_claim_id()?;
         let mark = self.proxy.seen.mark();
+        let applied = self.proxy.seen.applied.load(Ordering::SeqCst);
         let t = self.now_virtual();
         let home = self.home.to_string_lossy().into_owned();
+        self.proxy.seen.arm(fault);
         let ran = run(
             &self.client_bin,
             &["check", "--home", &home, "--insecure-dev"],
             &[],
             None,
-        )?;
+        );
+        self.proxy.seen.arm(Fault::Off);
+        let ran = ran?;
         let mut reply = Reply {
             t,
-            exit: Some(ran.code),
             ..Reply::default()
         };
         self.read_claims(&mut reply, mark, newest)?;
+        reply.dropped =
+            self.proxy.seen.applied.load(Ordering::SeqCst) > applied && fault == Fault::Drop;
+        self.fill_client(&mut reply, &ran.all(), ran.code, &before_cert);
+        reply.device = self.device()?;
+        Ok(reply)
+    }
+
+    /// What the real client did: its exit code, what it printed, and whether it kept a new
+    /// certificate.
+    fn fill_client(
+        &self,
+        reply: &mut Reply,
+        output: &str,
+        exit: i32,
+        before_cert: &Option<String>,
+    ) {
+        reply.exit = Some(exit);
         if !reply.sent {
-            reply.note = format!("the client sent nothing: {}", tail(&ran.all()));
+            reply.note = format!("the client sent nothing: {}", tail(output));
         }
         // The client prints ACCEPTED before it checks and stores the certificate, so a later
         // failure (exit code not 0) does not hide it.
-        reply.client_shows_accepted = Some(shows_accepted(&ran.all()));
-        reply.client_shows_denied = Some(shows_denied(&ran.all()));
-        reply.cert_changed = Some(self.cert_text() != before_cert);
+        reply.client_shows_accepted = Some(shows_accepted(output));
+        reply.client_shows_denied = Some(shows_denied(output));
+        reply.cert_changed = Some(self.cert_text() != *before_cert);
+        reply.stored_cert_end = self
+            .cert_text()
+            .and_then(|pem| cert_not_after(&pem).ok())
+            .map(|real| self.virtual_of(real));
+    }
+
+    /// The real client starts a check, and the proxy holds the answer to its claim once the gateway
+    /// has decided it: the gateway side of the claim is read now, the client side at the release.
+    fn hold_check(&mut self) -> Result<Reply, String> {
+        if self.held.is_some() {
+            return Err("hold while a reply is held".into());
+        }
+        let cert_before = self.cert_text();
+        let newest = self.newest_claim_id()?;
+        let mark = self.proxy.seen.mark();
+        let t = self.now_virtual();
+        let home = self.home.to_string_lossy().into_owned();
+        let out = self.dir.path().join("held-client.log");
+        let log = std::fs::File::create(&out).map_err(|e| e.to_string())?;
+        let log_err = log.try_clone().map_err(|e| e.to_string())?;
+        self.proxy.seen.arm(Fault::Hold);
+        let spawned = Command::new(&self.client_bin)
+            .args(["check", "--home", &home, "--insecure-dev"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(log))
+            .stderr(Stdio::from(log_err))
+            .spawn();
+        let mut child = match spawned {
+            Ok(child) => child,
+            Err(e) => {
+                self.proxy.seen.arm(Fault::Off);
+                return Err(format!("start client: {e}"));
+            }
+        };
+        let started = Instant::now();
+        let ended = loop {
+            if self.proxy.seen.is_held() {
+                break None;
+            }
+            if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
+                break Some(status);
+            }
+            if started.elapsed() > Duration::from_secs(30) {
+                let _ = child.kill();
+                let _ = child.wait();
+                self.proxy.seen.arm(Fault::Off);
+                return Err("the answer to the claim was not held within 30 s".into());
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        self.proxy.seen.arm(Fault::Off);
+        let mut reply = Reply {
+            t,
+            ..Reply::default()
+        };
+        self.read_claims(&mut reply, mark, newest)?;
+        reply.device = self.device()?;
+        match ended {
+            Some(status) => {
+                // The client ended before it held an answer (it sent no claim): judged as a check.
+                let text = std::fs::read_to_string(&out).unwrap_or_default();
+                self.fill_client(&mut reply, &text, status.code().unwrap_or(-1), &cert_before);
+            }
+            None => {
+                self.held = Some(Held {
+                    child,
+                    out,
+                    cert_before,
+                })
+            }
+        }
+        Ok(reply)
+    }
+
+    /// The proxy delivers the held answer, and the client ends.
+    fn release_check(&mut self) -> Result<Reply, String> {
+        let Some(mut held) = self.held.take() else {
+            return Ok(Reply {
+                note: "nothing held".into(),
+                ..Reply::default()
+            });
+        };
+        self.proxy.seen.release();
+        let started = Instant::now();
+        let status = loop {
+            if let Some(status) = held.child.try_wait().map_err(|e| e.to_string())? {
+                break status;
+            }
+            if started.elapsed() > Duration::from_secs(60) {
+                let _ = held.child.kill();
+                let _ = held.child.wait();
+                return Err("the client did not end within 60 s of the release".into());
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let text = std::fs::read_to_string(&held.out).unwrap_or_default();
+        let mut reply = Reply {
+            t: self.now_virtual(),
+            sent: true,
+            ..Reply::default()
+        };
+        self.fill_client(
+            &mut reply,
+            &text,
+            status.code().unwrap_or(-1),
+            &held.cert_before,
+        );
         reply.device = self.device()?;
         Ok(reply)
     }
@@ -1542,21 +1773,44 @@ impl Sys {
         })
     }
 
-    fn change_manifest(&mut self) -> Result<Reply, String> {
-        let v2 = MANIFEST_V1.replace("[log]", &format!("{EXTRA_CONTROL}[log]"));
+    /// The operator sets the manifest that the gateway enforces, and the gateway restarts.
+    fn publish(&mut self, manifest: &str) -> Result<(), String> {
+        if self.held.is_some() {
+            return Err("manifest change while a reply is held".into());
+        }
         let ran = run(
             &self.gateway_bin,
             &["manifest", "set"],
             &self.gateway_env(),
-            Some(&v2),
+            Some(manifest),
         )?;
         if ran.code != 0 {
             return Err(format!("manifest set: {}", ran.all()));
         }
         self.stop_gateway();
-        self.enforced = manifest_hash(v2.as_bytes())?;
-        self.start_gateway()?;
-        self.changed = true;
+        self.enforced = manifest_hash(manifest.as_bytes())?;
+        self.start_gateway()
+    }
+
+    /// docs/gateway.md (VPN certificate lifetime): the gateway applies the schedule of the manifest
+    /// it enforces at once, before the owner accepts. The device never runs accept for it.
+    fn set_interval(&mut self, minutes: i64) -> Result<Reply, String> {
+        let v2 = MANIFEST_V1.replace(
+            "[log]",
+            &format!("[schedule.always]\ninterval = \"{minutes}m\"\n\n[log]"),
+        );
+        self.publish(&v2)?;
+        Ok(Reply {
+            t: self.now_virtual(),
+            manifest: self.enforced.clone(),
+            device: self.device()?,
+            ..Reply::default()
+        })
+    }
+
+    fn change_manifest(&mut self) -> Result<Reply, String> {
+        let v2 = MANIFEST_V1.replace("[log]", &format!("{EXTRA_CONTROL}[log]"));
+        self.publish(&v2)?;
         Ok(Reply {
             t: self.now_virtual(),
             manifest: self.enforced.clone(),
@@ -1566,6 +1820,9 @@ impl Sys {
     }
 
     fn accept(&mut self) -> Result<Reply, String> {
+        if self.held.is_some() {
+            return Err("accept while a reply is held".into());
+        }
         let home = self.home.to_string_lossy().into_owned();
         let t = self.now_virtual();
         // A repeat of an accept must reach the gateway (docs/gateway.md: an acceptance that
@@ -1832,10 +2089,14 @@ impl Host for SysHost {
                 os_supported,
                 future_secs,
             } => app.claim(&firewall, &os_supported, future_secs),
-            Act::Check => app.check(),
+            Act::Check => app.check(Fault::Off),
+            Act::DropCheck => app.check(Fault::Drop),
+            Act::HoldCheck => app.hold_check(),
+            Act::ReleaseCheck => app.release_check(),
             Act::Advance { secs } => app.advance(secs),
             Act::ChangeManifest => app.change_manifest(),
             Act::Accept => app.accept(),
+            Act::SetInterval { minutes } => app.set_interval(minutes),
         };
         outcome.map_err(|e| failure("host-act", e))
     }
@@ -1878,6 +2139,43 @@ struct Oracle {
     first_answer: String,
     /// The hash of the manifest the gateway enforces after the change.
     enforced: String,
+    /// The `[schedule.always]` interval of the manifest the gateway enforces, in seconds.
+    interval: Option<i64>,
+    /// The claim whose answer the proxy holds.
+    held: Option<Pending>,
+    /// What the device row holds after the last claim the gateway decided.
+    last: Option<Decision>,
+}
+
+/// A claim that the gateway decided and whose answer the proxy holds: what the client must show
+/// when it gets the answer.
+#[derive(Clone, Debug, Serialize)]
+struct Pending {
+    record: i64,
+    allowed: bool,
+    access_until: Option<i64>,
+}
+
+/// The decision of the last claim the gateway processed, as the device row holds it (docs/gateway.md:
+/// `last_claim_at`, `last_result` and `last_reasons` are the gateway's decision on the last claim,
+/// written in the transaction that decides it; `access_until` is the end of its certificate).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+struct Decision {
+    result: Option<String>,
+    at: Option<i64>,
+    access_until: Option<i64>,
+    reasons: Vec<String>,
+}
+
+impl Decision {
+    fn of(device: &Device) -> Decision {
+        Decision {
+            result: device.last_result.clone(),
+            at: device.last_claim_at.map(|t| t - device.shift),
+            access_until: device.access_until.map(|t| t - device.shift),
+            reasons: device.last_reasons.clone(),
+        }
+    }
 }
 
 /// The control the second manifest adds. It fails until the owner accepts the manifest.
@@ -1903,6 +2201,13 @@ fn classify(control: &str, value: &str) -> Class {
 }
 
 impl Oracle {
+    /// The longest a certificate lives from the decision, with no failing control: the shorter of
+    /// `claim_max_age` and twice the interval (docs/gateway.md, VPN certificate lifetime).
+    fn cap(&self) -> i64 {
+        self.interval
+            .map_or(CLAIM_MAX_AGE, |i| CLAIM_MAX_AGE.min(2 * i))
+    }
+
     /// The end of the grace of a failing control (docs/gateway.md): the control's own grace when a
     /// known failing value was seen for the start, else unknown_grace.
     fn deadline(&self, control: &str) -> Option<i64> {
@@ -2028,12 +2333,24 @@ impl Test for Model {
         for secs in [3_600, 21_600, 90_000, 700_000] {
             choices.push(Choice::exact(Act::Advance { secs }).weight(advance_weight));
         }
+        if w.state.held.is_some() {
+            // One answer is held: the way out is the release. Nothing else touches the client or
+            // restarts the gateway meanwhile.
+            choices.push(Choice::exact(Act::ReleaseCheck).weight(8));
+            return choices;
+        }
         choices.push(Choice::exact(Act::Check));
+        choices.push(Choice::exact(Act::DropCheck).weight(2));
+        choices.push(Choice::exact(Act::HoldCheck).weight(3));
         if w.state.changed {
             // A repeat of the accept is the case I4 is about.
             choices.push(Choice::exact(Act::Accept).weight(2));
-        } else {
+        } else if w.state.interval.is_none() {
             choices.push(Choice::exact(Act::ChangeManifest));
+            // The 2x-interval limit of I1: a shorter limit than claim_max_age (6 h).
+            for minutes in [30, 120] {
+                choices.push(Choice::exact(Act::SetInterval { minutes }).weight(2));
+            }
         }
         choices
     }
@@ -2062,13 +2379,32 @@ impl Test for Model {
         let reply: Reply =
             serde_json::from_value(reply).map_err(|e| failure("decode", e.to_string()))?;
         match action {
-            Act::Claim { .. } | Act::Check => judge_claim(&mut *w.state, &reply),
+            Act::Claim { .. } | Act::Check | Act::DropCheck => judge_claim(&mut *w.state, &reply),
+            Act::HoldCheck => {
+                judge_claim(&mut *w.state, &reply)?;
+                if reply.sent
+                    && reply.exit.is_none()
+                    && let Some(record) = reply.records.last()
+                {
+                    w.state.held = Some(Pending {
+                        record: record.id,
+                        allowed: accepted(record.result.as_deref().unwrap_or_default()),
+                        access_until: record.access_until.map(|t| t - reply.device.shift),
+                    });
+                }
+                Ok(())
+            }
+            Act::ReleaseCheck => judge_release(&mut *w.state, &reply),
             Act::Accept => judge_accept(&mut *w.state, &reply),
             Act::ChangeManifest => {
                 w.state.enforced = reply.manifest;
                 Ok(())
             }
             Act::Advance { .. } => Ok(()),
+            Act::SetInterval { minutes } => {
+                w.state.interval = Some(minutes * 60);
+                Ok(())
+            }
         }
     }
 }
@@ -2226,19 +2562,36 @@ fn record_of_claim(r: &Reply) -> Result<&Rec, (&'static str, String)> {
     Ok(record)
 }
 
+/// What the claim waits for. The gateway enforces a manifest other than the signed one: the claim
+/// waits for the owner's acceptance (docs/gateway.md), and its record is not evaluated.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Wait {
+    No,
+    /// The enforced manifest adds a schedule only: no control waits, and a clean claim has no warning.
+    Schedule,
+    /// The enforced manifest adds a control: every claim carries the consent warning.
+    Consent,
+}
+
 /// The device row (`devices list --json`) holds the decision of the claim that this action sent: its
 /// result, and the time the gateway decided it.
-fn judge_device_row(r: &Reply, record: &Rec, consent_pending: bool) -> Result<(), Failure> {
+fn judge_device_row(r: &Reply, record: &Rec, wait: Wait) -> Result<(), Failure> {
     const NAME: &str = "I6-device-row-is-the-last-decision";
     // The two views name a decision with different words (`claims show`: accepted, warnings or
     // denied; `devices list`: accepted, accepted_with_warnings or denied). The device row holds
     // exactly the word of the record, with one exception: a claim that waits for the owner's
     // acceptance is accepted_with_warnings in the device row and accepted in the record (a gateway
     // inconsistency, backlog item 4 in README.md).
-    let want = match (record.result.as_deref(), consent_pending) {
+    let want = match (record.result.as_deref(), wait) {
         (Some("denied"), _) => Some("denied"),
-        (Some("warnings"), _) | (Some("accepted"), true) => Some("accepted_with_warnings"),
-        (Some("accepted"), false) => Some("accepted"),
+        (Some("warnings"), _) => Some("accepted_with_warnings"),
+        // The record of a claim that waits for the owner's acceptance is not evaluated and says
+        // accepted; the row says what the answer says: with warnings, or without.
+        (Some("accepted"), Wait::Consent) => Some("accepted_with_warnings"),
+        (Some("accepted"), Wait::Schedule) if !r.warnings.is_empty() => {
+            Some("accepted_with_warnings")
+        }
+        (Some("accepted"), _) => Some("accepted"),
         _ => None,
     };
     if want.is_none() || r.device.last_result.as_deref() != want {
@@ -2349,7 +2702,7 @@ fn judge_device_row(r: &Reply, record: &Rec, consent_pending: bool) -> Result<()
 
 /// I6: the client prints ACCEPTED only for an acceptance that the gateway recorded for the claim
 /// that this check sent.
-fn judge_client_output(r: &Reply, consent_pending: bool) -> Result<(), Failure> {
+fn judge_client_output(r: &Reply, wait: Wait) -> Result<(), Failure> {
     const NAME: &str = "I6-client-shows-accepted-only-if-gateway-accepted";
     if r.client_shows_accepted == Some(true) {
         let record = record_of_claim(r).map_err(|(why, detail)| {
@@ -2371,12 +2724,114 @@ fn judge_client_output(r: &Reply, consent_pending: bool) -> Result<(), Failure> 
                 ),
             ));
         }
-        judge_device_row(r, record, consent_pending)?;
+        judge_device_row(r, record, wait)?;
+        // docs/client.md: the client installs the VPN certificate when the gateway accepts the claim.
+        if let Some(end) = record.access_until
+            && r.stored_cert_end != Some(end)
+        {
+            return Err(failure(
+                "I6-client-stores-the-certificate-of-its-answer",
+                format!(
+                    "the client printed ACCEPTED for record {} with a certificate ending at {end}, and stores {:?}",
+                    record.id, r.stored_cert_end
+                ),
+            ));
+        }
     }
     if r.client_shows_accepted == Some(false) && r.cert_changed == Some(true) {
         return Err(failure(
             "I6-no-certificate-without-acceptance",
             "the client replaced its certificate but did not show ACCEPTED",
+        ));
+    }
+    Ok(())
+}
+
+/// I6 under a lost answer. docs/client.md: the client "installs the VPN certificate and CA when the
+/// gateway accepts the claim", and it prints ACCEPTED for an accepted answer. A client that never
+/// got the answer (the proxy cut the connection after the gateway decided) shows no ACCEPTED and
+/// keeps no new certificate. Whether it prints DENIED, and its exit code, are not in the docs: not
+/// judged.
+fn judge_dropped(r: &Reply) -> Result<(), Failure> {
+    if r.client_shows_accepted == Some(true) {
+        return Err(failure(
+            "I6-client-shows-accepted-only-if-it-got-the-answer",
+            format!(
+                "the proxy cut the connection before the client got its answer, and the client printed ACCEPTED (exit {:?}, note: {})",
+                r.exit, r.note
+            ),
+        ));
+    }
+    if r.cert_changed == Some(true) {
+        return Err(failure(
+            "I6-no-certificate-without-the-answer",
+            "the proxy cut the connection before the client got its answer, and the client replaced its certificate",
+        ));
+    }
+    Ok(())
+}
+
+/// I6 under a delayed or reordered answer. The gateway decided the claim when the proxy held its
+/// answer, so delivering the answer later changes nothing there: the device row still holds the
+/// decision of the last claim the gateway processed, which may be a newer claim than the one the
+/// client sent (docs/gateway.md). The client shows what its own answer said and stores the
+/// certificate of that answer. Unknown, so not judged: what a client does with an answer that is
+/// older than the last decision, or older than its own certificate end.
+fn judge_release(o: &mut Oracle, r: &Reply) -> Result<(), Failure> {
+    let Some(pending) = o.held.take() else {
+        return if r.note == "nothing held" {
+            Ok(())
+        } else {
+            Err(failure(
+                "host-act",
+                "a release with no held answer in the model",
+            ))
+        };
+    };
+    let now = Decision::of(&r.device);
+    if o.last.as_ref() != Some(&now) {
+        return Err(failure(
+            "I6-late-answer-leaves-the-device-row",
+            format!(
+                "the device row holds {now:?} after the answer to record {} was delivered, the last claim the gateway decided left {:?}",
+                pending.record, o.last
+            ),
+        ));
+    }
+    let (Some(shown), Some(denied)) = (r.client_shows_accepted, r.client_shows_denied) else {
+        return Err(failure(
+            "host-act",
+            "the release reply has no client output",
+        ));
+    };
+    if shown != pending.allowed || denied == pending.allowed {
+        return Err(failure(
+            "I6-late-answer-client-shows-its-own-answer",
+            format!(
+                "the gateway decided record {} (accepted {}) and the client showed ACCEPTED {shown}, DENIED {denied} (exit {:?}, note: {})",
+                pending.record, pending.allowed, r.exit, r.note
+            ),
+        ));
+    }
+    if !pending.allowed && r.cert_changed == Some(true) {
+        return Err(failure(
+            "I6-no-certificate-without-acceptance",
+            format!(
+                "the answer to record {} was a denial and the client replaced its certificate",
+                pending.record
+            ),
+        ));
+    }
+    if pending.allowed
+        && let Some(end) = pending.access_until
+        && r.stored_cert_end.map(|t| t - r.device.shift) != Some(end)
+    {
+        return Err(failure(
+            "I6-late-answer-client-stores-the-certificate-of-its-answer",
+            format!(
+                "the answer to record {} carried a certificate ending at {end}, the client stores {:?}",
+                pending.record, r.stored_cert_end
+            ),
         ));
     }
     Ok(())
@@ -2590,6 +3045,17 @@ fn judge_consent_warning(r: &Reply, left: i64) -> Result<(), Failure> {
 /// record of it.
 fn judge_claim(o: &mut Oracle, r: &Reply) -> Result<(), Failure> {
     let consent_pending = o.changed && !o.accepted;
+    // The gateway enforces a manifest other than the signed one (a new control or a new schedule):
+    // the claim waits for the owner's acceptance (docs/gateway.md: accepting the new manifest is
+    // what moves the device to it), whether or not a control is added.
+    let wait = if consent_pending {
+        Wait::Consent
+    } else if o.interval.is_some() {
+        Wait::Schedule
+    } else {
+        Wait::No
+    };
+    let waiting = wait != Wait::No;
     if !r.sent {
         // A claim action posts the claim itself. A check that ends with no POST /v1/claim decided
         // nothing, whatever the reason (an answer the client cannot read, a refusal, a crash): it
@@ -2613,7 +3079,11 @@ fn judge_claim(o: &mut Oracle, r: &Reply) -> Result<(), Failure> {
             why.clone(),
         ));
     }
-    judge_client_output(r, consent_pending)?;
+    if r.dropped {
+        judge_dropped(r)?;
+    } else {
+        judge_client_output(r, wait)?;
+    }
     if !is_decision(r) {
         return Err(failure(
             "claim-answer-is-not-a-decision",
@@ -2651,6 +3121,7 @@ fn judge_claim(o: &mut Oracle, r: &Reply) -> Result<(), Failure> {
     // The real client reads the answer the gateway gave: it shows ACCEPTED for an accepted one and
     // DENIED for a denied one.
     if let (Some(shown), Some(denied_shown)) = (r.client_shows_accepted, r.client_shows_denied)
+        && !r.dropped
         && (shown != allowed || denied_shown == allowed)
     {
         return Err(failure(
@@ -2661,7 +3132,8 @@ fn judge_claim(o: &mut Oracle, r: &Reply) -> Result<(), Failure> {
             ),
         ));
     }
-    judge_device_row(r, record, consent_pending)?;
+    judge_device_row(r, record, wait)?;
+    o.last = Some(Decision::of(&r.device));
     judge_failing_rows(r)?;
     if r.cert_end != record.access_until {
         return Err(failure(
@@ -2675,14 +3147,7 @@ fn judge_claim(o: &mut Oracle, r: &Reply) -> Result<(), Failure> {
     if r.future {
         // I5: a claim from a clock too far ahead is evaluated, denied, and touches no start. Its
         // record still holds the status of every control.
-        judge_record_controls(
-            o,
-            record,
-            &r.results,
-            consent_pending,
-            false,
-            &r.device.failing,
-        )?;
+        judge_record_controls(o, record, &r.results, waiting, false, &r.device.failing)?;
         if allowed || record.access_until.is_some() {
             return Err(failure(
                 "I5-future-claim-refused",
@@ -2720,7 +3185,7 @@ fn judge_claim(o: &mut Oracle, r: &Reply) -> Result<(), Failure> {
         }
     }
     let all_pass = r.results.iter().all(|(c, v)| classify(c, v) == Class::Pass);
-    let signed_is_enforced = !consent_pending;
+    let signed_is_enforced = !waiting;
     if (overdue || consent_over) && allowed {
         return Err(failure(
             "I2-claim-after-grace-denied",
@@ -2759,7 +3224,7 @@ fn judge_claim(o: &mut Oracle, r: &Reply) -> Result<(), Failure> {
             cause: Cause::Consent,
         });
     }
-    judge_record_controls(o, record, &r.results, consent_pending, true, &[])?;
+    judge_record_controls(o, record, &r.results, waiting, true, &[])?;
     if consent_pending
         && allowed
         && let Some(fail) = o.failing.get(CONSENT)
@@ -2794,7 +3259,8 @@ fn judge_claim(o: &mut Oracle, r: &Reply) -> Result<(), Failure> {
     }
     // I1: the certificate ends after the decision, and at the earliest of claim_max_age and the
     // nearest grace deadline, and an accepted claim with time left under these limits has one.
-    let mut end_by = t + CLAIM_MAX_AGE;
+    let cap = o.cap();
+    let mut end_by = t + cap;
     for control in o.failing.keys() {
         if let Some(deadline) = o.deadline(control) {
             end_by = end_by.min(deadline);
@@ -2818,20 +3284,37 @@ fn judge_claim(o: &mut Oracle, r: &Reply) -> Result<(), Failure> {
                     format!("the certificate ends at {end}, the gateway decided at {t}"),
                 ));
             }
-            // When claim_max_age alone is the limit, the end is the decision time plus it, in whole
-            // seconds from one clock reading: no tolerance.
+            // docs/gateway.md (VPN certificate lifetime): never past twice the interval of the
+            // manifest the gateway enforces, which it applies at once. The end is one time from one
+            // clock reading in whole seconds, as the decision time is: no tolerance.
+            Some(end) if o.interval.is_some_and(|i| end > t + 2 * i) => {
+                return Err(failure(
+                    "I1-certificate-ends-within-twice-the-interval",
+                    format!(
+                        "certificate ends at {end}, twice the interval {:?} s limits it to {} (t={t})",
+                        o.interval,
+                        t + o.cap()
+                    ),
+                ));
+            }
+            // When claim_max_age or the interval alone is the limit, the end is the decision time
+            // plus it, in whole seconds from one clock reading: no tolerance.
             Some(end)
-                if end != t + CLAIM_MAX_AGE
+                if end != t + cap
                     && o.failing
                         .keys()
                         .filter_map(|c| o.deadline(c))
-                        .all(|d| d > t + CLAIM_MAX_AGE + SLACK) =>
+                        .all(|d| d > t + cap + SLACK) =>
             {
                 return Err(failure(
-                    "I1-certificate-ends-exactly-at-claim-max-age",
+                    if cap < CLAIM_MAX_AGE {
+                        "I1-certificate-ends-exactly-at-the-interval-limit"
+                    } else {
+                        "I1-certificate-ends-exactly-at-claim-max-age"
+                    },
                     format!(
-                        "certificate ends at {end}, claim_max_age alone limits it to {} (t={t}, failing {:?})",
-                        t + CLAIM_MAX_AGE,
+                        "certificate ends at {end}, the limit alone gives {} (t={t}, failing {:?})",
+                        t + cap,
                         o.failing
                     ),
                 ));
@@ -2859,7 +3342,7 @@ fn judge_claim(o: &mut Oracle, r: &Reply) -> Result<(), Failure> {
                 // The end is the earlier of claim_max_age and the nearest grace end the device row
                 // stores, to the second.
                 let stored = r.device.deadlines.values().flatten().copied().min();
-                let exact = stored.map_or(t + CLAIM_MAX_AGE, |n| n.min(t + CLAIM_MAX_AGE));
+                let exact = stored.map_or(t + cap, |n| n.min(t + cap));
                 if end != exact {
                     return Err(failure(
                         "I1-certificate-ends-at-the-stored-grace-end",
@@ -3239,6 +3722,7 @@ mod tests {
                 standing: "compliant".into(),
                 ..Device::default()
             },
+            stored_cert_end: Some(100 + CLAIM_MAX_AGE),
             ..Reply::default()
         }
     }
@@ -3557,9 +4041,12 @@ mod tests {
         r.records[0].standing = "in_grace".into();
         r.warnings = vec!["a warning".into()];
         r.device.last_reasons.clone_from(&r.warnings);
-        assert_eq!(name(judge_device_row(&r, &r.records[0], true)), None);
         assert_eq!(
-            name(judge_device_row(&r, &r.records[0], false)).as_deref(),
+            name(judge_device_row(&r, &r.records[0], Wait::Consent)),
+            None
+        );
+        assert_eq!(
+            name(judge_device_row(&r, &r.records[0], Wait::No)).as_deref(),
             Some("I6-device-row-is-the-last-decision")
         );
     }
@@ -3634,10 +4121,10 @@ mod tests {
         };
         let (mut o, mut r) = firewall_off();
         denied(&mut r);
-        assert_eq!(name(judge_device_row(&r, &r.records[0], false)), None);
+        assert_eq!(name(judge_device_row(&r, &r.records[0], Wait::No)), None);
         r.device.deadlines.insert("firewall".into(), Some(100));
         assert_eq!(
-            name(judge_device_row(&r, &r.records[0], false)).as_deref(),
+            name(judge_device_row(&r, &r.records[0], Wait::No)).as_deref(),
             Some("I2-denied-claim-lists-no-grace-end")
         );
         denied(&mut r);
@@ -3654,10 +4141,10 @@ mod tests {
         r.cert_end = None;
         r.records[0].access_until = None;
         r.device.access_until = Some(100);
-        assert_eq!(name(judge_device_row(&r, &r.records[0], false)), None);
+        assert_eq!(name(judge_device_row(&r, &r.records[0], Wait::No)), None);
         r.device.access_until = None;
         assert_eq!(
-            name(judge_device_row(&r, &r.records[0], false)).as_deref(),
+            name(judge_device_row(&r, &r.records[0], Wait::No)).as_deref(),
             Some("I6-device-row-access-until-is-the-certificate-end")
         );
     }
@@ -3924,17 +4411,17 @@ mod tests {
     fn the_client_shows_accepted_only_for_a_recorded_acceptance() {
         let mut r = clean();
         r.client_shows_accepted = Some(true);
-        assert_eq!(name(judge_client_output(&r, false)), None);
+        assert_eq!(name(judge_client_output(&r, Wait::No)), None);
         // The gateway recorded a denial of the claim that this check forwarded.
         r.records[0].result = Some("denied".into());
         assert_eq!(
-            name(judge_client_output(&r, false)).as_deref(),
+            name(judge_client_output(&r, Wait::No)).as_deref(),
             Some("I6-client-shows-accepted-only-if-gateway-accepted")
         );
         // The gateway stored no record for it (the old record of another claim is not used).
         r.records.clear();
         assert_eq!(
-            name(judge_client_output(&r, false)).as_deref(),
+            name(judge_client_output(&r, Wait::No)).as_deref(),
             Some("I6-client-shows-accepted-only-if-gateway-accepted")
         );
         // The check forwarded no claim.
@@ -3943,7 +4430,7 @@ mod tests {
         none.forwarded.clear();
         none.records.clear();
         assert_eq!(
-            name(judge_client_output(&none, false)).as_deref(),
+            name(judge_client_output(&none, Wait::No)).as_deref(),
             Some("I6-client-shows-accepted-only-if-gateway-accepted")
         );
     }
@@ -4045,7 +4532,7 @@ mod tests {
         }
         r.reasons = vec!["firewall = off, on required, grace 1d ended".into()];
         r.device.last_reasons.clone_from(&r.reasons);
-        assert_eq!(name(judge_device_row(&r, &r.records[0], false)), None);
+        assert_eq!(name(judge_device_row(&r, &r.records[0], Wait::No)), None);
     }
 
     #[test]
@@ -4423,5 +4910,114 @@ mod tests {
             name(judge_claim(&mut Oracle::default(), &r)).as_deref(),
             Some("claim-answer-is-readable-by-the-client")
         );
+    }
+
+    #[test]
+    fn a_certificate_past_twice_the_interval_is_found() {
+        // A schedule that the signed manifest lacks: the claim waits, its rows are not evaluated.
+        let mut r = clean();
+        for control in &mut r.records[0].controls {
+            control.required = None;
+            control.status = "unknown".into();
+        }
+        let set = |r: &mut Reply, end: i64| {
+            r.cert_end = Some(end);
+            r.records[0].access_until = Some(end);
+            r.device.access_until = Some(end);
+        };
+        let oracle = || Oracle {
+            interval: Some(1800),
+            ..Oracle::default()
+        };
+        set(&mut r, 100 + CLAIM_MAX_AGE);
+        assert_eq!(
+            name(judged(&mut oracle(), &r)).as_deref(),
+            Some("I1-certificate-ends-within-twice-the-interval")
+        );
+        set(&mut r, 100 + 3_600);
+        assert_eq!(name(judged(&mut oracle(), &r)), None);
+        // Shorter than the limit alone gives, with no grace to explain it.
+        set(&mut r, 100 + 3_599);
+        assert_eq!(
+            name(judged(&mut oracle(), &r)).as_deref(),
+            Some("I1-certificate-ends-exactly-at-the-interval-limit")
+        );
+    }
+
+    #[test]
+    fn a_client_that_got_no_answer_shows_no_acceptance_and_keeps_no_certificate() {
+        let mut r = clean();
+        r.dropped = true;
+        r.client_shows_accepted = Some(false);
+        r.client_shows_denied = Some(false);
+        r.cert_changed = Some(false);
+        assert_eq!(name(judged(&mut Oracle::default(), &r)), None);
+        r.client_shows_accepted = Some(true);
+        assert_eq!(
+            name(judged(&mut Oracle::default(), &r)).as_deref(),
+            Some("I6-client-shows-accepted-only-if-it-got-the-answer")
+        );
+        r.client_shows_accepted = Some(false);
+        r.cert_changed = Some(true);
+        assert_eq!(
+            name(judged(&mut Oracle::default(), &r)).as_deref(),
+            Some("I6-no-certificate-without-the-answer")
+        );
+    }
+
+    #[test]
+    fn a_late_answer_changes_neither_the_device_row_nor_what_the_client_shows() {
+        let held = Pending {
+            record: 1,
+            allowed: true,
+            access_until: Some(500),
+        };
+        let device = Device {
+            last_result: Some("accepted".into()),
+            last_claim_at: Some(100),
+            access_until: Some(500),
+            ..Device::default()
+        };
+        let oracle = || Oracle {
+            held: Some(held.clone()),
+            last: Some(Decision::of(&device)),
+            ..Oracle::default()
+        };
+        let release = || Reply {
+            client_shows_accepted: Some(true),
+            client_shows_denied: Some(false),
+            cert_changed: Some(true),
+            stored_cert_end: Some(500),
+            device: device.clone(),
+            ..Reply::default()
+        };
+        assert_eq!(name(judge_release(&mut oracle(), &release())), None);
+        let mut r = release();
+        r.device.last_result = Some("denied".into());
+        assert_eq!(
+            name(judge_release(&mut oracle(), &r)).as_deref(),
+            Some("I6-late-answer-leaves-the-device-row")
+        );
+        let mut r = release();
+        r.client_shows_accepted = Some(false);
+        r.client_shows_denied = Some(true);
+        assert_eq!(
+            name(judge_release(&mut oracle(), &r)).as_deref(),
+            Some("I6-late-answer-client-shows-its-own-answer")
+        );
+        let mut r = release();
+        r.stored_cert_end = Some(499);
+        assert_eq!(
+            name(judge_release(&mut oracle(), &r)).as_deref(),
+            Some("I6-late-answer-client-stores-the-certificate-of-its-answer")
+        );
+        // A release with nothing held in the model is a no-op only when the host says so.
+        let mut none = Oracle::default();
+        assert!(judge_release(&mut none, &release()).is_err());
+        let noop = Reply {
+            note: "nothing held".into(),
+            ..Reply::default()
+        };
+        assert!(judge_release(&mut none, &noop).is_ok());
     }
 }
