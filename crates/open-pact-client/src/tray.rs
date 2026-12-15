@@ -471,6 +471,36 @@ esac
         );
     }
 
+    /// The upgrade of an app that shipped the bare helper: the agent file names it as program and
+    /// as watched path, and launchd holds the agent idle because that file is gone.
+    #[test]
+    fn an_agent_of_the_bare_helper_is_rewritten_to_the_helper_app() {
+        let fixture = Fixture::new();
+        fixture.ensure(TRAY).unwrap();
+        let helper_app = "/Applications/Example.app/Contents/Helpers/open-pact-tray.app/Contents/MacOS/open-pact-tray";
+        assert!(fixture.ensure(helper_app).unwrap());
+        let file = std::fs::read_to_string(fixture.plist_file()).unwrap();
+        let value = plist::Value::from_reader_xml(file.as_bytes()).unwrap();
+        let dict = value.as_dictionary().unwrap();
+        let program = dict
+            .get("ProgramArguments")
+            .and_then(plist::Value::as_array)
+            .and_then(|args| args.first())
+            .and_then(plist::Value::as_string);
+        assert_eq!(program, Some(helper_app));
+        let watched = dict
+            .get("KeepAlive")
+            .and_then(plist::Value::as_dictionary)
+            .and_then(|keep| keep.get("PathState"))
+            .and_then(plist::Value::as_dictionary)
+            .unwrap();
+        assert_eq!(watched.keys().collect::<Vec<_>>(), [helper_app]);
+        assert_eq!(
+            fixture.calls(),
+            ["print", "bootstrap", "print", "bootout", "bootstrap"]
+        );
+    }
+
     #[test]
     fn a_translocated_path_is_refused_and_writes_nothing() {
         let fixture = Fixture::new();
