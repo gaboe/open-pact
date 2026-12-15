@@ -18,7 +18,10 @@ fn value(key: &str) -> String {
         .output()
         .unwrap();
     assert!(output.status.success(), "{key}: {output:?}");
-    String::from_utf8(output.stdout).unwrap().trim_end().to_owned()
+    String::from_utf8(output.stdout)
+        .unwrap()
+        .trim_end()
+        .to_owned()
 }
 
 #[test]
