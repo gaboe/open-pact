@@ -3821,7 +3821,7 @@ mod tests {
             "{cs}"
         );
         assert!(cs.contains("na 5 min nebo méně"), "{cs}");
-        assert!(!cs.contains("„Vypnout monitor, je-li"), "{cs}");
+        assert!(!cs.contains("„Vypnout monitor, je‑li"), "{cs}");
     }
 
     #[cfg(target_os = "macos")]

@@ -226,11 +226,15 @@ pub fn pane_launch_in(
         ),
         Pane::MacFileVault => (
             open(),
-            words(&["x-apple.systempreferences:com.apple.preference.security?FDE"]),
+            words(&[
+                "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?FileVaultSection",
+            ]),
         ),
         Pane::MacFirewall => (
             open(),
-            words(&["x-apple.systempreferences:com.apple.preference.security?Firewall"]),
+            words(&[
+                "x-apple.systempreferences:com.apple.Network-Settings.extension?FirewallSection",
+            ]),
         ),
         Pane::MacSoftwareUpdate => (
             open(),

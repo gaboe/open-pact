@@ -369,13 +369,13 @@ fn cause_fix(check: &str, os: Os, required: Option<&Accepted>, cause: &Cause) ->
         (_, Os::Windows, Cause::BootedAt { .. }) => fix(UPTIME_STEPS, None, None),
         ("disk_encryption" | "preboot_auth", Os::Macos, Cause::FileVaultOff) => Some(Fix {
             steps: Cow::Borrowed(
-                "Turn on FileVault: System Settings > Privacy & Security > FileVault > Turn On.",
+                "Turn on FileVault: System Settings > Privacy & Security > FileVault > Turn On….",
             ),
             pane: Some(Pane::MacFileVault),
             command: None,
         }),
         ("firewall", Os::Macos, Cause::FirewallOff) => Some(Fix {
-            steps: Cow::Borrowed("Turn on the firewall: System Settings > Network > Firewall > Turn On."),
+            steps: Cow::Borrowed("Turn on the Firewall switch: System Settings > Network > Firewall."),
             pane: Some(Pane::MacFirewall),
             command: None,
         }),
@@ -994,7 +994,7 @@ fn fix_hint_text(check: &str, value: &str, os: Os, version: u32) -> Option<&'sta
             "Enable a firewall: run 'sudo ufw enable' or 'sudo systemctl enable --now firewalld'.",
         ),
         ("screen_lock", Os::Macos) if version >= 2 => Some(
-            "The two times add up: the screen locks after the screen saver starts or the display turns off (whichever is first) plus the delay before a password is needed. Set the screen saver in System Settings > Wallpaper > Screen Saver… > Start Screen Saver (on macOS 15 and older: System Settings > Lock Screen > Start Screen Saver when inactive). Set the display in System Settings > Lock Screen: 'Turn display off when inactive' (on a MacBook: 'Turn display off on power adapter when inactive' and 'Turn display off on battery when inactive'). Set the password delay there: 'Require password after screen saver begins or display is turned off'. Setting the password to Immediately is the usual fix. Ask IT for the longest time it allows.",
+            "The two times add up: the screen locks after the screen saver starts or the display turns off (whichever is first) plus the delay before a password is needed. Set the screen saver in System Settings > Wallpaper > Screen Saver… > Start Screen Saver… (on macOS 15 and older: System Settings > Lock Screen > Start Screen Saver when inactive). Set the display in System Settings > Lock Screen: 'Turn display off when inactive' (on a MacBook: 'Turn display off on power adapter when inactive' and 'Turn display off on battery when inactive'). Set the password delay there: 'Require password after screen saver begins or display is turned off'. Setting the password to Immediately is the usual fix. Ask IT for the longest time it allows.",
         ),
         ("screen_lock", Os::Macos) => Some(
             "Shorten the time before the screen locks: in System Settings > Lock Screen, set 'Require password after screen saver begins or display is turned off' to a shorter time. Immediately is the usual fix. Ask IT for the longest time it allows.",

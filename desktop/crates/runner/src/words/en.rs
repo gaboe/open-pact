@@ -770,7 +770,7 @@ pub const WORDS: Words = Words {
                     LockFix::Saver(secs) => {
                         let span = lock_span(w, *secs);
                         format!(
-                        "Set System Settings > Wallpaper > Screen Saver… > Start Screen Saver (on macOS 15 and older: System Settings > Lock Screen > Start Screen Saver when inactive) to {span} or less."
+                        "Set System Settings > Wallpaper > Screen Saver… > Start Screen Saver… (on macOS 15 and older: System Settings > Lock Screen > Start Screen Saver when inactive) to {span} or less."
                         )
                     }
                     LockFix::Display(source, secs) => {

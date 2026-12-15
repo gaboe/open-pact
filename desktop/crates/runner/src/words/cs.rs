@@ -831,22 +831,22 @@ pub const WORDS: Words = Words {
                     LockFix::Saver(secs) => {
                         let span = lock_span(w, *secs);
                         format!(
-                        "V Nastavení systému > Tapeta > Spořič obrazovky… > Prodleva před spuštěním nastavte {span} nebo méně (na macOS 15 a starších: Nastavení systému > Zamknutá obrazovka > Spustit spořič obrazovky, je-li počítač nečinný)."
+                        "V Nastavení systému > Tapeta > Spořič obrazovky… > Prodleva před spuštěním nastavte {span} nebo méně (na macOS 15 a starších: Nastavení systému > Zamknutá obrazovka > Spustit spořič obrazovky, je‑li počítač nečinný)."
                         )
                     }
                     LockFix::Display(source, secs) => {
                         let span = lock_span(w, *secs);
                         let row = match source {
                             Some(LockSource::Battery) => {
-                                "Při napájení z baterie vypnout monitor, je-li počítač nečinný"
+                                "Při napájení z baterie vypnout monitor, je‑li počítač nečinný"
                             }
                             Some(LockSource::Adapter) => {
-                                "Při napájení z adaptéru vypnout monitor, je-li počítač nečinný"
+                                "Při napájení z adaptéru vypnout monitor, je‑li počítač nečinný"
                             }
                             Some(LockSource::Ups) => {
-                                "Při napájení z UPS vypnout monitor, je-li počítač nečinný"
+                                "Při napájení z UPS vypnout monitor, je‑li počítač nečinný"
                             }
-                            None => "Vypnout monitor, je-li počítač nečinný",
+                            None => "Vypnout monitor, je‑li počítač nečinný",
                         };
                         format!("V Nastavení systému > Zamknutá obrazovka nastavte „{row}“ na {span} nebo méně.")
                     }
@@ -1700,7 +1700,7 @@ const LIBRARY: &[(&str, &str)] = &[
     ),
     (
         "Turn on Find My Mac: System Settings > Apple Account > iCloud > Find My Mac.",
-        "Zapněte Najít Mac: Nastavení systému > Účet Apple > iCloud > Najít Mac.",
+        "Zapněte Najít můj Mac: Nastavení systému > Účet Apple > iCloud > Najít můj Mac.",
     ),
     (
         "This platform does not provide a built-in remote erase check.",
@@ -1748,11 +1748,11 @@ const LIBRARY: &[(&str, &str)] = &[
     ),
     (
         "Shorten the time before the screen locks: in System Settings > Lock Screen, set 'Require password after screen saver begins or display is turned off' to a shorter time. Immediately is the usual fix. Ask IT for the longest time it allows.",
-        "Zkraťte dobu do zamknutí obrazovky: v Nastavení systému > Zamknutá obrazovka nastavte 'Prodleva před požadováním hesla po spuštění spořiče obrazovky nebo vypnutí monitoru' na kratší dobu. Obvyklá oprava je Ihned. Zeptejte se IT, jakou nejdelší dobu povoluje.",
+        "Zkraťte dobu do zamknutí obrazovky: v Nastavení systému > Zamknutá obrazovka nastavte 'Prodleva před požadováním hesla po spuštění spořiče obrazovky nebo vypnutí monitoru' na kratší dobu. Obvyklá oprava je Požadovat hned. Zeptejte se IT, jakou nejdelší dobu povoluje.",
     ),
     (
-        "The two times add up: the screen locks after the screen saver starts or the display turns off (whichever is first) plus the delay before a password is needed. Set the screen saver in System Settings > Wallpaper > Screen Saver… > Start Screen Saver (on macOS 15 and older: System Settings > Lock Screen > Start Screen Saver when inactive). Set the display in System Settings > Lock Screen: 'Turn display off when inactive' (on a MacBook: 'Turn display off on power adapter when inactive' and 'Turn display off on battery when inactive'). Set the password delay there: 'Require password after screen saver begins or display is turned off'. Setting the password to Immediately is the usual fix. Ask IT for the longest time it allows.",
-        "Obě doby se sčítají: obrazovka se zamkne po spuštění spořiče obrazovky nebo vypnutí monitoru (podle toho, co nastane dřív) plus prodleva, než Mac chce heslo. Spořič nastavte v Nastavení systému > Tapeta > Spořič obrazovky… > Prodleva před spuštěním (na macOS 15 a starších: Nastavení systému > Zamknutá obrazovka > Spustit spořič obrazovky, je-li počítač nečinný). Monitor nastavte v Nastavení systému > Zamknutá obrazovka: 'Vypnout monitor, je-li počítač nečinný' (na MacBooku: 'Při napájení z adaptéru vypnout monitor, je-li počítač nečinný' a 'Při napájení z baterie vypnout monitor, je-li počítač nečinný'). Prodlevu hesla nastavte tam: 'Prodleva před požadováním hesla po spuštění spořiče obrazovky nebo vypnutí monitoru'. Obvyklá oprava je nastavit heslo na „Požadovat hned“. Zeptejte se IT, jakou nejdelší dobu povoluje.",
+        "The two times add up: the screen locks after the screen saver starts or the display turns off (whichever is first) plus the delay before a password is needed. Set the screen saver in System Settings > Wallpaper > Screen Saver… > Start Screen Saver… (on macOS 15 and older: System Settings > Lock Screen > Start Screen Saver when inactive). Set the display in System Settings > Lock Screen: 'Turn display off when inactive' (on a MacBook: 'Turn display off on power adapter when inactive' and 'Turn display off on battery when inactive'). Set the password delay there: 'Require password after screen saver begins or display is turned off'. Setting the password to Immediately is the usual fix. Ask IT for the longest time it allows.",
+        "Obě doby se sčítají: obrazovka se zamkne po spuštění spořiče obrazovky nebo vypnutí monitoru (podle toho, co nastane dřív) plus prodleva, než Mac chce heslo. Spořič nastavte v Nastavení systému > Tapeta > Spořič obrazovky… > Prodleva před spuštěním (na macOS 15 a starších: Nastavení systému > Zamknutá obrazovka > Spustit spořič obrazovky, je‑li počítač nečinný). Monitor nastavte v Nastavení systému > Zamknutá obrazovka: 'Vypnout monitor, je‑li počítač nečinný' (na MacBooku: 'Při napájení z adaptéru vypnout monitor, je‑li počítač nečinný' a 'Při napájení z baterie vypnout monitor, je‑li počítač nečinný'). Prodlevu hesla nastavte tam: 'Prodleva před požadováním hesla po spuštění spořiče obrazovky nebo vypnutí monitoru'. Obvyklá oprava je nastavit heslo na „Požadovat hned“. Zeptejte se IT, jakou nejdelší dobu povoluje.",
     ),
     // The causes of a failing value, and the steps that the client library builds from them.
     (
@@ -2130,16 +2130,16 @@ const LIBRARY: &[(&str, &str)] = &[
         "V této aplikaci stiskněte Zkontrolovat teď.",
     ),
     (
-        "Turn on FileVault: System Settings > Privacy & Security > FileVault > Turn On.",
+        "Turn on FileVault: System Settings > Privacy & Security > FileVault > Turn On….",
         "Zapněte FileVault: Nastavení systému > Ochrana soukromí a zabezpečení > FileVault > Zapnout.",
     ),
     (
-        "Turn on the firewall: System Settings > Network > Firewall > Turn On.",
-        "Zapněte firewall: Nastavení systému > Síť > Firewall > Zapnout.",
+        "Turn on the Firewall switch: System Settings > Network > Firewall.",
+        "Zapněte přepínač Firewall: Nastavení systému > Síť > Firewall.",
     ),
     (
         "Turn on 'Check for updates': System Settings > General > Software Update > Automatic Updates (i).",
-        "Zapněte 'Zkontrolovat aktualizace': Nastavení systému > Obecné > Aktualizace softwaru > Automatické aktualizace (i).",
+        "Zapněte 'Vyhledat aktualizaci': Nastavení systému > Obecné > Aktualizace softwaru > Automatické aktualizace (i).",
     ),
     (
         "Turn on 'Install system data files and security updates': System Settings > General > Software Update > Automatic Updates (i).",
@@ -2603,7 +2603,7 @@ const LIBRARY: &[(&str, &str)] = &[
     ),
     (
         "Set a login password: System Settings > Users & Groups > Change Password.",
-        "Nastavte přihlašovací heslo: Nastavení systému > Uživatelé a skupiny > Změnit heslo.",
+        "Nastavte přihlašovací heslo v Nastavení systému > Uživatelé a skupiny.",
     ),
     (
         "Set a sign-in password: Settings > Accounts > Sign-in options > Password.",
