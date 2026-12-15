@@ -2,7 +2,7 @@ use std::borrow::Cow;
 
 use open_pact_core::{Accepted, Os};
 
-use super::cause::{Cause, Pane, lock_policy_command};
+use super::cause::{Cause, Pane, clamav_enable_command, lock_policy_command};
 
 const COMPLIANT: &[(&str, &[&str])] = &[
     ("os_auto_updates", &["on"]),
@@ -125,7 +125,54 @@ fn cause_fix(check: &str, os: Os, required: Option<&Accepted>, cause: &Cause) ->
             pane: Some(Pane::WindowsScreenSaver),
             command: None,
         }),
+        ("screen_lock", Os::Linux, Cause::LockOff { desktop }) => Some(Fix {
+            steps: Cow::Borrowed(
+                "Turn on the automatic screen lock. GNOME: Settings > Privacy > Screen Lock, turn on Automatic Screen Lock, and set the delay. KDE: System Settings > Screen Locking, turn on Lock screen automatically. Ask IT for the longest time it allows.",
+            ),
+            pane: linux_lock_pane(desktop),
+            command: None,
+        }),
+        ("disk_encryption", Os::Linux, Cause::UnencryptedDevices { names }) => Some(Fix {
+            steps: Cow::Owned(format!(
+                "Encrypt these devices with LUKS: {names}. Encrypting an existing system needs a reinstall or a supported conversion tool. Ask IT before you change a disk that holds company data."
+            )),
+            pane: None,
+            command: None,
+        }),
+        ("firewall", Os::Linux, Cause::FirewallNotRead) => Some(Fix {
+            steps: Cow::Borrowed(
+                "No firewall service reports a state. Install and turn on one. Ubuntu: run 'sudo apt install ufw' and then 'sudo ufw enable'. Fedora: run 'sudo dnf install firewalld' and then 'sudo systemctl enable --now firewalld'.",
+            ),
+            pane: None,
+            command: None,
+        }),
+        ("antimalware_active", Os::Linux, Cause::ClamavInactive) => Some(Fix {
+            steps: Cow::Borrowed(
+                "The ClamAV service is not running. Install it and turn it on: run 'sudo apt install clamav-daemon' and then 'sudo systemctl enable --now clamav-daemon'.",
+            ),
+            pane: None,
+            command: Some(Cow::Borrowed(clamav_enable_command())),
+        }),
+        ("os_supported", Os::Linux, Cause::DistroEnded { .. }) => Some(Fix {
+            steps: Cow::Borrowed(
+                "Upgrade to a release that still receives security updates. Ubuntu: run 'sudo do-release-upgrade'. Fedora: follow the Fedora upgrade guide, or ask IT.",
+            ),
+            pane: None,
+            command: None,
+        }),
         _ => None,
+    }
+}
+
+/// The settings page of the automatic screen lock on the desktop that the session names.
+fn linux_lock_pane(desktop: &str) -> Option<Pane> {
+    let desktop = desktop.to_lowercase();
+    if desktop.contains("kde") {
+        Some(Pane::KdeScreenLocking)
+    } else if desktop.contains("gnome") || desktop.contains("ubuntu") {
+        Some(Pane::GnomeScreenLock)
+    } else {
+        None
     }
 }
 
@@ -760,5 +807,60 @@ mod tests {
         // Another control keeps the general text.
         assert!(steps("firewall", Os::Linux).contains("could not read the setting"));
         assert!(steps("os_patch_age_days", Os::Macos).contains("could not read the setting"));
+    }
+}
+
+#[cfg(test)]
+mod linux_cause_fix_tests {
+    use super::*;
+    use open_pact_core::Os;
+
+    #[test]
+    fn a_disabled_linux_lock_names_its_desktop_page() {
+        let fix = fix_for_rule(
+            "builtin:screen_lock@2",
+            "screen_lock",
+            "none",
+            Os::Linux,
+            None,
+            &[Cause::LockOff {
+                desktop: "KDE".into(),
+            }],
+        )
+        .unwrap();
+        assert_eq!(fix.pane, Some(Pane::KdeScreenLocking));
+        assert!(fix.steps.contains("System Settings > Screen Locking"));
+    }
+
+    #[test]
+    fn an_unread_firewall_gets_the_install_steps() {
+        let fix = fix_for_rule(
+            "builtin:firewall@1",
+            "firewall",
+            "unknown",
+            Os::Linux,
+            None,
+            &[Cause::FirewallNotRead],
+        )
+        .unwrap();
+        assert!(fix.steps.contains("sudo ufw enable"));
+        assert_eq!(fix.command, None);
+    }
+
+    #[test]
+    fn a_stopped_clamav_gets_a_copyable_command() {
+        let fix = fix_for_rule(
+            "builtin:antimalware_active@1",
+            "antimalware_active",
+            "no",
+            Os::Linux,
+            None,
+            &[Cause::ClamavInactive],
+        )
+        .unwrap();
+        assert_eq!(
+            fix.command.as_deref(),
+            Some("sudo systemctl enable --now clamav-daemon")
+        );
     }
 }

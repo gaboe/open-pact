@@ -156,6 +156,8 @@ fn gui_check() {
         runner::samples::report_why_policy()
     } else if sample == "why-admin" {
         runner::samples::report_why_admin()
+    } else if sample == "why-linux" {
+        runner::samples::report_why_linux()
     } else if fix_sample {
         runner::samples::report_needs_action()
     } else {
@@ -213,6 +215,7 @@ fn gui_check() {
                     app.last_check = Some(match sample.as_str() {
                         "why-policy" => runner::samples::why_policy_check(),
                         "why-admin" => runner::samples::why_admin_check(),
+                        "why-linux" => runner::samples::why_linux_check(),
                         _ => runner::samples::why_windows_check(),
                     });
                 }

@@ -27,6 +27,29 @@ pub enum Cause {
     SaverWait { secs: u64 },
     /// Windows screen lock: the screen saver program is not on the disk.
     SaverFileMissing,
+    /// Linux screen lock: the automatic lock is off in `desktop`.
+    LockOff { desktop: String },
+    /// Linux screen lock: the screen locks `secs` after the last input.
+    LockAfter { secs: u64 },
+    /// Linux screen lock: the desktop is one that the client does not read.
+    DesktopNotChecked { desktop: String },
+    /// Linux disk encryption: these local devices hold data with no encryption layer above them.
+    UnencryptedDevices { names: String },
+    /// Linux firewall: firewalld and ufw both report that they are not running.
+    FirewallOff,
+    /// Linux firewall: neither firewalld nor ufw reports a state.
+    FirewallNotRead,
+    /// Linux Secure Boot: it is turned off in the firmware.
+    SecureBootOff,
+    /// Linux antimalware: the ClamAV service is not running.
+    ClamavInactive,
+    /// Linux auto login: a display manager logs a user in without a password.
+    AutoLoginOn,
+    /// Linux: the release no longer receives security updates. `release` names it, for example
+    /// "Ubuntu 22.04".
+    DistroEnded { release: String },
+    /// Linux: the client has no support-end table for the distribution `id`.
+    DistroNotChecked { id: String },
     /// A kind that a newer client wrote. The card shows no line for it.
     #[serde(other)]
     Other,
@@ -68,6 +91,34 @@ impl fmt::Display for Cause {
             Cause::SaverFileMissing => f.write_str(
                 "The screen saver program is missing, so no screen saver starts.",
             ),
+            Cause::LockOff { desktop } => write!(
+                f,
+                "The automatic screen lock is turned off in {desktop}."
+            ),
+            Cause::LockAfter { secs } => {
+                write!(f, "The screen locks {} after the last input.", span(*secs))
+            }
+            Cause::DesktopNotChecked { desktop } => write!(
+                f,
+                "The client does not read the screen lock of {desktop}. It reads GNOME and KDE only."
+            ),
+            Cause::UnencryptedDevices { names } => write!(
+                f,
+                "These devices hold data and have no encryption layer: {names}."
+            ),
+            Cause::FirewallOff => f.write_str("The firewall reports that it is not running."),
+            Cause::FirewallNotRead => f.write_str("Neither firewalld nor ufw reports a state."),
+            Cause::SecureBootOff => f.write_str("Secure Boot is turned off in the firmware."),
+            Cause::ClamavInactive => f.write_str("The ClamAV service is not running."),
+            Cause::AutoLoginOn => {
+                f.write_str("A display manager logs a user in without a password.")
+            }
+            Cause::DistroEnded { release } => {
+                write!(f, "{release} no longer receives security updates.")
+            }
+            Cause::DistroNotChecked { id } => {
+                write!(f, "The client does not check the support end of {id}.")
+            }
             Cause::Other => Ok(()),
         }
     }
@@ -86,6 +137,27 @@ impl Cause {
             Cause::SaverNeverStarts,
             Cause::SaverWait { secs: 1200 },
             Cause::SaverFileMissing,
+            Cause::LockOff {
+                desktop: "GNOME".into(),
+            },
+            Cause::LockAfter { secs: 1200 },
+            Cause::DesktopNotChecked {
+                desktop: "XFCE".into(),
+            },
+            Cause::UnencryptedDevices {
+                names: "sda3 (swap), sdb1 (/home)".into(),
+            },
+            Cause::FirewallOff,
+            Cause::FirewallNotRead,
+            Cause::SecureBootOff,
+            Cause::ClamavInactive,
+            Cause::AutoLoginOn,
+            Cause::DistroEnded {
+                release: "Ubuntu 22.04".into(),
+            },
+            Cause::DistroNotChecked {
+                id: "debian".into(),
+            },
             Cause::Other,
         ]
     }
@@ -99,12 +171,22 @@ pub(crate) fn lock_policy_command(secs: u64) -> String {
     )
 }
 
+/// The command that starts ClamAV's service, for an administrator terminal. The app shows it and
+/// copies it; it never runs it.
+pub(crate) fn clamav_enable_command() -> &'static str {
+    "sudo systemctl enable --now clamav-daemon"
+}
+
 /// A page of the system settings that an app can open for the owner. The list is closed: an app
 /// maps each page to a launch command of its own, and runs nothing that a result or a file names.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Pane {
     /// The Windows screen saver settings.
     WindowsScreenSaver,
+    /// The GNOME privacy page, which holds the automatic screen lock.
+    GnomeScreenLock,
+    /// The KDE screen locking page.
+    KdeScreenLocking,
 }
 
 #[cfg(test)]
@@ -123,7 +205,18 @@ mod tests {
             Cause::SaverNeverStarts => 5,
             Cause::SaverWait { .. } => 6,
             Cause::SaverFileMissing => 7,
-            Cause::Other => 8,
+            Cause::LockOff { .. } => 8,
+            Cause::LockAfter { .. } => 9,
+            Cause::DesktopNotChecked { .. } => 10,
+            Cause::UnencryptedDevices { .. } => 11,
+            Cause::FirewallOff => 12,
+            Cause::FirewallNotRead => 13,
+            Cause::SecureBootOff => 14,
+            Cause::ClamavInactive => 15,
+            Cause::AutoLoginOn => 16,
+            Cause::DistroEnded { .. } => 17,
+            Cause::DistroNotChecked { .. } => 18,
+            Cause::Other => 19,
         }
     }
 
@@ -132,7 +225,7 @@ mod tests {
         let places: Vec<usize> = Cause::examples().iter().map(place).collect();
         assert_eq!(places, (0..places.len()).collect::<Vec<_>>());
         // The last place is the highest that `place` names.
-        assert_eq!(places.len(), 9);
+        assert_eq!(places.len(), 20);
     }
 
     #[test]

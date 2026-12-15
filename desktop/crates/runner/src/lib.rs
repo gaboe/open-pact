@@ -198,6 +198,15 @@ pub fn pane_launch(
             Some(("control.exe", &["desk.cpl,,@screensaver"]))
         }
         open_pact_client::Pane::WindowsScreenSaver => None,
+        // The GNOME privacy page holds the automatic screen lock.
+        open_pact_client::Pane::GnomeScreenLock if cfg!(target_os = "linux") => {
+            Some(("gnome-control-center", &["privacy"]))
+        }
+        open_pact_client::Pane::GnomeScreenLock => None,
+        open_pact_client::Pane::KdeScreenLocking if cfg!(target_os = "linux") => {
+            Some(("systemsettings", &["kcm_screenlocker"]))
+        }
+        open_pact_client::Pane::KdeScreenLocking => None,
     }
 }
 

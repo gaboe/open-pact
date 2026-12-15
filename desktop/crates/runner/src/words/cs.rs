@@ -1749,6 +1749,70 @@ const LIBRARY: &[(&str, &str)] = &[
     ),
     // The causes of a failing value, and the steps that the client library builds from them.
     (
+        "The automatic screen lock is turned off in {}.",
+        "Automatické zamykání obrazovky je v prostředí {} vypnuté.",
+    ),
+    (
+        "The screen locks {} after the last input.",
+        "Obrazovka se zamkne po {} bez vstupu.",
+    ),
+    (
+        "The client does not read the screen lock of {}. It reads GNOME and KDE only.",
+        "Klient neumí přečíst zámek obrazovky v prostředí {}. Čte pouze GNOME a KDE.",
+    ),
+    (
+        "These devices hold data and have no encryption layer: {}.",
+        "Tato zařízení drží data bez šifrovací vrstvy: {}.",
+    ),
+    (
+        "The firewall reports that it is not running.",
+        "Firewall hlásí, že neběží.",
+    ),
+    (
+        "Neither firewalld nor ufw reports a state.",
+        "Ani firewalld, ani ufw nehlásí stav.",
+    ),
+    (
+        "Secure Boot is turned off in the firmware.",
+        "Secure Boot je ve firmwaru vypnutý.",
+    ),
+    (
+        "The ClamAV service is not running.",
+        "Služba ClamAV neběží.",
+    ),
+    (
+        "A display manager logs a user in without a password.",
+        "Správce přihlášení přihlašuje uživatele bez hesla.",
+    ),
+    (
+        "{} no longer receives security updates.",
+        "{} už nedostává bezpečnostní aktualizace.",
+    ),
+    (
+        "The client does not check the support end of {}.",
+        "Klient nekontroluje konec podpory pro {}.",
+    ),
+    (
+        "Turn on the automatic screen lock. GNOME: Settings > Privacy > Screen Lock, turn on Automatic Screen Lock, and set the delay. KDE: System Settings > Screen Locking, turn on Lock screen automatically. Ask IT for the longest time it allows.",
+        "Zapněte automatické zamykání obrazovky. GNOME: Nastavení > Soukromí > Zamykání obrazovky, zapněte Automatické zamykání obrazovky a nastavte prodlevu. KDE: Nastavení systému > Zamykání obrazovky, zapněte Zamykat obrazovku automaticky. Zeptejte se IT, jakou nejdelší dobu povoluje.",
+    ),
+    (
+        "Encrypt these devices with LUKS: {}. Encrypting an existing system needs a reinstall or a supported conversion tool. Ask IT before you change a disk that holds company data.",
+        "Zašifrujte tato zařízení pomocí LUKS: {}. Šifrování existujícího systému vyžaduje novou instalaci nebo podporovaný převodní nástroj. Než změníte disk, který drží firemní data, zeptejte se IT.",
+    ),
+    (
+        "No firewall service reports a state. Install and turn on one. Ubuntu: run 'sudo apt install ufw' and then 'sudo ufw enable'. Fedora: run 'sudo dnf install firewalld' and then 'sudo systemctl enable --now firewalld'.",
+        "Žádná služba firewallu nehlásí stav. Nainstalujte a zapněte jednu. Ubuntu: spusťte 'sudo apt install ufw' a poté 'sudo ufw enable'. Fedora: spusťte 'sudo dnf install firewalld' a poté 'sudo systemctl enable --now firewalld'.",
+    ),
+    (
+        "The ClamAV service is not running. Install it and turn it on: run 'sudo apt install clamav-daemon' and then 'sudo systemctl enable --now clamav-daemon'.",
+        "Služba ClamAV neběží. Nainstalujte ji a zapněte: spusťte 'sudo apt install clamav-daemon' a poté 'sudo systemctl enable --now clamav-daemon'.",
+    ),
+    (
+        "Upgrade to a release that still receives security updates. Ubuntu: run 'sudo do-release-upgrade'. Fedora: follow the Fedora upgrade guide, or ask IT.",
+        "Přejděte na vydání, které ještě dostává bezpečnostní aktualizace. Ubuntu: spusťte 'sudo do-release-upgrade'. Fedora: postupujte podle průvodce upgradem Fedory, nebo se zeptejte IT.",
+    ),
+    (
         "Only a check that runs as an administrator can read this value. This check ran without those rights.",
         "Tuto hodnotu může přečíst jen kontrola spuštěná jako správce. Tato kontrola běžela bez těchto práv.",
     ),

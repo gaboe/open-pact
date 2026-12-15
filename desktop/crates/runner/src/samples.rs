@@ -524,7 +524,7 @@ pub fn manifest_why() -> open_pact_core::Manifest {
 
 /// A Windows device that the company refused at 10:00 for one control: `id` has `value` and the
 /// manifest of `manifest_why` and the gateway agree. `check` is the later check of the app.
-fn why_report(finding: &str, fix: &str, id: &str, value: ControlValue) -> Report {
+fn why_report(os: Os, finding: &str, fix: &str, id: &str, value: ControlValue) -> Report {
     let mut report = online();
     report.limitations = Vec::new();
     let hash = manifest_why().hash().clone();
@@ -541,7 +541,7 @@ fn why_report(finding: &str, fix: &str, id: &str, value: ControlValue) -> Report
         warnings: Vec::new(),
         reasons: vec![finding.into()],
         manifest: None,
-        os: Some(Os::Windows),
+        os: Some(os),
         results: BTreeMap::from([(id.into(), value)]),
     });
     report.issues = vec![issue(
@@ -574,6 +574,7 @@ fn why_check(id: &str, value: ControlValue, causes: Vec<open_pact_client::Cause>
 /// computer: the card says why, names the page that the check reads, and opens it.
 pub fn report_why_windows() -> Report {
     why_report(
+        Os::Windows,
         "screen_lock = none, max 5 required",
         "Open the screen saver settings: Settings > Personalization > Lock screen > Screen saver. Choose a screen saver other than (None). Set Wait to 5 min or less. Turn on 'On resume, display logon screen'. Select OK.",
         "screen_lock",
@@ -594,6 +595,7 @@ pub fn why_windows_check() -> ClaimReport {
 /// command for an administrator terminal.
 pub fn report_why_policy() -> Report {
     why_report(
+        Os::Windows,
         "screen_lock = 20, max 5 required",
         "Open the screen saver settings: Settings > Personalization > Lock screen > Screen saver.",
         "screen_lock",
@@ -613,6 +615,7 @@ pub fn why_policy_check() -> ClaimReport {
 /// A Windows process auditing that is unknown because the app ran without the administrator right.
 pub fn report_why_admin() -> Report {
     why_report(
+        Os::Windows,
         "process_audit = unknown, on required",
         open_pact_client::NEEDS_ADMIN_STEPS,
         "process_audit",
@@ -626,6 +629,28 @@ pub fn why_admin_check() -> ClaimReport {
         "process_audit",
         ControlValue::from("unknown"),
         vec![open_pact_client::Cause::NeedsAdmin],
+    )
+}
+
+/// A Linux screen lock that is off on GNOME: the card says why, and opens the GNOME privacy page.
+pub fn report_why_linux() -> Report {
+    why_report(
+        Os::Linux,
+        "screen_lock = none, max 5 required",
+        "Turn on the automatic screen lock. GNOME: Settings > Privacy > Screen Lock, turn on Automatic Screen Lock, and set the delay. KDE: System Settings > Screen Locking, turn on Lock screen automatically. Ask IT for the longest time it allows.",
+        "screen_lock",
+        ControlValue::from("none"),
+    )
+}
+
+/// The check of `report_why_linux`: the automatic lock is off on GNOME.
+pub fn why_linux_check() -> ClaimReport {
+    why_check(
+        "screen_lock",
+        ControlValue::from("none"),
+        vec![open_pact_client::Cause::LockOff {
+            desktop: "GNOME".into(),
+        }],
     )
 }
 

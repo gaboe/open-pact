@@ -175,7 +175,7 @@ macro_rules! ignore_input {
 }
 
 /// A check that needs nothing from the input and returns its causes too.
-#[cfg(any(target_os = "windows", test))]
+#[cfg(any(target_os = "windows", target_os = "linux", test))]
 macro_rules! reading {
     ($check:expr) => {
         |_: &CheckInput<'_>| ($check)()
@@ -274,30 +274,24 @@ const LINUX: Registry = &[
     ("antimalware_active_threats", ignore_input!(common::unknown)),
     ("work_account", ignore_input!(linux_v3::work_account)),
     ("uptime_days", ignore_input!(linux_v3::uptime_days)),
-    (
-        "disk_encryption",
-        ignore_input!(|| linux::disk_encryption().into()),
-    ),
-    ("firewall", ignore_input!(|| linux::firewall().into())),
+    ("disk_encryption", reading!(linux::disk_encryption_reading)),
+    ("firewall", reading!(linux::firewall_reading)),
     ("sip_enabled", ignore_input!(common::not_applicable)),
     ("gatekeeper", ignore_input!(common::not_applicable)),
     ("screen_lock", |input| {
-        plain(match check_version(input, "screen_lock") {
-            2 => linux::screen_lock_minutes(),
-            _ => linux::screen_lock().into(),
-        })
+        match check_version(input, "screen_lock") {
+            2 => linux::screen_lock_minutes_reading(),
+            _ => linux::screen_lock_reading(),
+        }
     }),
-    (
-        "os_supported",
-        ignore_input!(|| linux::os_supported().into()),
-    ),
+    ("os_supported", reading!(linux::os_supported_reading)),
     ("os_patch_age_days", ignore_input!(linux::os_patch_age_days)),
     ("password_set", ignore_input!(common::unknown)),
-    ("auto_login", ignore_input!(|| linux::auto_login().into())),
-    ("secure_boot", ignore_input!(|| linux::secure_boot().into())),
+    ("auto_login", reading!(linux::auto_login_reading)),
+    ("secure_boot", reading!(linux::secure_boot_reading)),
     (
         "antimalware_active",
-        ignore_input!(|| linux::antimalware_active().into()),
+        reading!(linux::antimalware_active_reading),
     ),
     ("preboot_auth", ignore_input!(linux_luks::preboot_auth)),
     (
@@ -472,17 +466,19 @@ fn legacy_registry(os: Os) -> LegacyRegistry {
         ("antimalware_active_threats", common::unknown),
         ("work_account", linux_v3::work_account),
         ("uptime_days", linux_v3::uptime_days),
-        ("disk_encryption", || linux::disk_encryption().into()),
-        ("firewall", || linux::firewall().into()),
+        ("disk_encryption", || linux::disk_encryption_reading().value),
+        ("firewall", || linux::firewall_reading().value),
         ("sip_enabled", common::not_applicable),
         ("gatekeeper", common::not_applicable),
-        ("screen_lock", || linux::screen_lock().into()),
-        ("os_supported", || linux::os_supported().into()),
+        ("screen_lock", || linux::screen_lock_reading().value),
+        ("os_supported", || linux::os_supported_reading().value),
         ("os_patch_age_days", linux::os_patch_age_days),
         ("password_set", common::unknown),
-        ("auto_login", || linux::auto_login().into()),
-        ("secure_boot", || linux::secure_boot().into()),
-        ("antimalware_active", || linux::antimalware_active().into()),
+        ("auto_login", || linux::auto_login_reading().value),
+        ("secure_boot", || linux::secure_boot_reading().value),
+        ("antimalware_active", || {
+            linux::antimalware_active_reading().value
+        }),
         ("preboot_auth", linux_luks::preboot_auth),
         (
             "antimalware_signature_age_days",

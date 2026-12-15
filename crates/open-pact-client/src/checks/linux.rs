@@ -4,7 +4,9 @@ use std::io::Read;
 
 use time::{Date, Duration, OffsetDateTime};
 
+use super::Reading;
 use super::buckets::{self, Lock};
+use super::cause::Cause;
 use super::exec::{Ran, run, run_status};
 
 const UFW_CONF: &str = "/etc/ufw/ufw.conf";
@@ -38,14 +40,6 @@ const FEDORA_EOL: &[(&str, &str)] = &[
     ("44", "2027-06-02"),
 ];
 
-pub fn disk_encryption() -> &'static str {
-    run(
-        "lsblk",
-        &["-s", "-n", "-o", "NAME,TYPE,RO,RM,FSTYPE,MOUNTPOINT"],
-    )
-    .map_or("unknown", |t| parse_lsblk_inverse(&t))
-}
-
 pub fn firewall() -> &'static str {
     let firewalld = run("firewall-cmd", &["--state"]);
     let service = run("systemctl", &["is-active", "ufw"])
@@ -58,21 +52,121 @@ pub fn firewall() -> &'static str {
     )
 }
 
-/// `screen_lock@1`.
-pub fn screen_lock() -> &'static str {
-    lock().bucket()
+pub fn disk_encryption_reading() -> Reading {
+    match run(
+        "lsblk",
+        &["-s", "-n", "-o", "NAME,TYPE,RO,RM,FSTYPE,MOUNTPOINT"],
+    ) {
+        Some(text) => {
+            let value = parse_lsblk_inverse(&text);
+            Reading {
+                value: value.into(),
+                causes: lsblk_causes(&text, value),
+            }
+        }
+        None => Reading::from(open_pact_core::ControlValue::from("unknown")),
+    }
 }
 
-/// `screen_lock@2`: the same setting in whole minutes.
-pub fn screen_lock_minutes() -> open_pact_core::ControlValue {
-    lock().minutes()
-}
-
-fn lock() -> Lock {
-    let desktop = std::env::var("XDG_CURRENT_DESKTOP")
+/// The devices of an encryption value that is `partial` or `none`, each one that holds data without a crypt
+/// layer above it.
+fn lsblk_causes(out: &str, value: &str) -> Vec<Cause> {
+    if !matches!(value, "partial" | "none") {
+        return Vec::new();
+    }
+    let names: Vec<String> = storage_groups(out)
         .unwrap_or_default()
-        .to_lowercase();
-    if desktop.contains("kde") {
+        .iter()
+        .filter(|group| group.in_scope() && group.coverage() != Some(Coverage::All))
+        .map(StorageGroup::label)
+        .collect();
+    if names.is_empty() {
+        Vec::new()
+    } else {
+        vec![Cause::UnencryptedDevices {
+            names: names.join(", "),
+        }]
+    }
+}
+
+pub fn firewall_reading() -> Reading {
+    reading_of(firewall(), firewall_causes)
+}
+
+fn firewall_causes(value: &str) -> Vec<Cause> {
+    match value {
+        "off" => vec![Cause::FirewallOff],
+        "unknown" => vec![Cause::FirewallNotRead],
+        _ => Vec::new(),
+    }
+}
+
+/// A value of a check that reads only the value itself: its causes follow from the value.
+fn reading_of(value: &'static str, causes: fn(&str) -> Vec<Cause>) -> Reading {
+    Reading {
+        value: value.into(),
+        causes: causes(value),
+    }
+}
+
+/// `screen_lock@1`, with the facts behind the value.
+pub fn screen_lock_reading() -> Reading {
+    let desktop = desktop_name();
+    let lock = lock(&desktop);
+    Reading {
+        value: lock.bucket().into(),
+        causes: lock_causes(&desktop, lock),
+    }
+}
+
+/// `screen_lock@2`: the same setting in whole minutes, with the facts behind the value.
+pub fn screen_lock_minutes_reading() -> Reading {
+    let desktop = desktop_name();
+    let lock = lock(&desktop);
+    Reading {
+        value: lock.minutes(),
+        causes: lock_causes(&desktop, lock),
+    }
+}
+
+/// The desktop that the session names, as the screen lock check reads it.
+fn desktop_name() -> String {
+    std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default()
+}
+
+fn is_kde(desktop: &str) -> bool {
+    desktop.to_lowercase().contains("kde")
+}
+
+fn is_gnome(desktop: &str) -> bool {
+    let desktop = desktop.to_lowercase();
+    desktop.contains("gnome") || desktop.contains("ubuntu")
+}
+
+/// The facts behind a screen lock: it is off, it waits longer than the 5 min bucket, or the desktop
+/// is not one the check reads. A lock that passes has none.
+fn lock_causes(desktop: &str, lock: Lock) -> Vec<Cause> {
+    match lock {
+        Lock::None => vec![Cause::LockOff {
+            desktop: desktop.to_owned(),
+        }],
+        Lock::Seconds(secs) if secs > 300 => vec![Cause::LockAfter { secs }],
+        Lock::Unknown if !is_kde(desktop) && !is_gnome(desktop) => {
+            let name = if desktop.is_empty() {
+                "(not set)"
+            } else {
+                desktop
+            };
+            vec![Cause::DesktopNotChecked {
+                desktop: name.to_owned(),
+            }]
+        }
+        _ => Vec::new(),
+    }
+}
+
+fn lock(desktop: &str) -> Lock {
+    if is_kde(desktop) {
         let Some(home) = std::env::var_os("HOME") else {
             return Lock::Unknown;
         };
@@ -83,7 +177,7 @@ fn lock() -> Lock {
             Err(_) => Lock::Unknown,
         };
     }
-    if desktop.contains("gnome") || desktop.contains("ubuntu") {
+    if is_gnome(desktop) {
         let get = |schema: &str, key: &str| run("gsettings", &["get", schema, key]);
         let (Some(enabled), Some(idle), Some(delay)) = (
             get("org.gnome.desktop.screensaver", "lock-enabled"),
@@ -97,10 +191,38 @@ fn lock() -> Lock {
     Lock::Unknown
 }
 
-pub fn os_supported() -> &'static str {
-    fs::read_to_string("/etc/os-release").map_or("unknown", |t| {
-        parse_os_supported(&t, OffsetDateTime::now_utc().date())
-    })
+pub fn os_supported_reading() -> Reading {
+    match fs::read_to_string("/etc/os-release") {
+        Ok(text) => {
+            let value = parse_os_supported(&text, OffsetDateTime::now_utc().date());
+            Reading {
+                value: value.into(),
+                causes: os_supported_causes(&text, value),
+            }
+        }
+        Err(_) => Reading::from(open_pact_core::ControlValue::from("unknown")),
+    }
+}
+
+/// The facts behind `os_supported`: the release that ended, or a distribution that the table does
+/// not know. A release that is still supported has none.
+fn os_supported_causes(os_release: &str, value: &str) -> Vec<Cause> {
+    match value {
+        "no" => {
+            let name = os_release_field(os_release, "NAME").unwrap_or("This system");
+            let version = os_release_field(os_release, "VERSION_ID").unwrap_or_default();
+            vec![Cause::DistroEnded {
+                release: format!("{name} {version}").trim_end().to_owned(),
+            }]
+        }
+        "unknown" => match os_release_field(os_release, "ID") {
+            Some(id) if id != "ubuntu" && id != "fedora" => {
+                vec![Cause::DistroNotChecked { id: id.to_owned() }]
+            }
+            _ => Vec::new(),
+        },
+        _ => Vec::new(),
+    }
 }
 
 /// The files and commands the patch-age check reads, so tests can supply them.
@@ -761,6 +883,18 @@ impl StorageGroup {
         })
     }
 
+    /// The device and where it is used, for the card: "sda3 (swap)" or "sdb1 (/home)".
+    fn label(&self) -> String {
+        let used = if self.is_swap() {
+            "swap"
+        } else if self.mount.is_empty() {
+            "not mounted"
+        } else {
+            self.mount.as_str()
+        };
+        format!("{} ({used})", self.name)
+    }
+
     fn is_swap(&self) -> bool {
         self.fstype == "swap" || self.mount == "[SWAP]"
     }
@@ -816,37 +950,9 @@ fn flag(s: &str) -> Option<bool> {
 /// for one filesystem whose branches are only partly encrypted), `unknown`
 /// when the root filesystem is not listed or the tree cannot be read.
 pub fn parse_lsblk_inverse(out: &str) -> &'static str {
-    let mut groups: Vec<StorageGroup> = Vec::new();
-    for line in out.lines().filter(|l| !l.trim().is_empty()) {
-        let depth = line
-            .chars()
-            .take_while(|c| !c.is_alphanumeric())
-            .count()
-            .div_ceil(2);
-        let body = line.trim_start_matches(|c: char| c.is_whitespace() || "│├└─|`-".contains(c));
-        let mut parts = body.split_whitespace();
-        let (Some(name), Some(kind)) = (parts.next(), parts.next()) else {
-            return "unknown";
-        };
-        if depth == 0 {
-            let Some((read_only, removable, fstype, mount)) = parse_lsblk_row(parts) else {
-                return "unknown";
-            };
-            groups.push(StorageGroup {
-                name: name.to_string(),
-                kind: kind.to_string(),
-                read_only,
-                removable,
-                fstype,
-                mount,
-                tree: vec![(0, kind == "crypt")],
-            });
-        } else if let Some(group) = groups.last_mut() {
-            group.tree.push((depth, kind == "crypt"));
-        } else {
-            return "unknown";
-        }
-    }
+    let Some(groups) = storage_groups(out) else {
+        return "unknown";
+    };
     let scoped: Vec<&StorageGroup> = groups.iter().filter(|g| g.in_scope()).collect();
     if !scoped.iter().any(|g| g.mount == "/") {
         return "unknown";
@@ -865,6 +971,39 @@ pub fn parse_lsblk_inverse(out: &str) -> &'static str {
     } else {
         "partial"
     }
+}
+
+/// The block devices of `lsblk -s` output with their ancestors, in order. `None` when a line is not
+/// in the shape that the check reads.
+fn storage_groups(out: &str) -> Option<Vec<StorageGroup>> {
+    let mut groups: Vec<StorageGroup> = Vec::new();
+    for line in out.lines().filter(|l| !l.trim().is_empty()) {
+        let depth = line
+            .chars()
+            .take_while(|c| !c.is_alphanumeric())
+            .count()
+            .div_ceil(2);
+        let body = line.trim_start_matches(|c: char| c.is_whitespace() || "│├└─|`-".contains(c));
+        let mut parts = body.split_whitespace();
+        let (Some(name), Some(kind)) = (parts.next(), parts.next()) else {
+            return None;
+        };
+        if depth == 0 {
+            let (read_only, removable, fstype, mount) = parse_lsblk_row(parts)?;
+            groups.push(StorageGroup {
+                name: name.to_string(),
+                kind: kind.to_string(),
+                read_only,
+                removable,
+                fstype,
+                mount,
+                tree: vec![(0, kind == "crypt")],
+            });
+        } else {
+            groups.last_mut()?.tree.push((depth, kind == "crypt"));
+        }
+    }
+    Some(groups)
 }
 
 pub fn parse_firewall_cmd(out: &str) -> Option<bool> {
@@ -1183,6 +1322,39 @@ pub fn parse_secure_boot_efivar(bytes: &[u8]) -> &'static str {
         Some(1) => "on",
         Some(0) => "off",
         _ => "unknown",
+    }
+}
+
+pub fn secure_boot_reading() -> Reading {
+    reading_of(secure_boot(), secure_boot_causes)
+}
+
+fn secure_boot_causes(value: &str) -> Vec<Cause> {
+    match value {
+        "off" => vec![Cause::SecureBootOff],
+        _ => Vec::new(),
+    }
+}
+
+pub fn antimalware_active_reading() -> Reading {
+    reading_of(antimalware_active(), antimalware_causes)
+}
+
+fn antimalware_causes(value: &str) -> Vec<Cause> {
+    match value {
+        "no" => vec![Cause::ClamavInactive],
+        _ => Vec::new(),
+    }
+}
+
+pub fn auto_login_reading() -> Reading {
+    reading_of(auto_login(), auto_login_causes)
+}
+
+fn auto_login_causes(value: &str) -> Vec<Cause> {
+    match value {
+        "on" => vec![Cause::AutoLoginOn],
+        _ => Vec::new(),
     }
 }
 
@@ -2865,5 +3037,119 @@ mod timestamp_pins {
             Some("2026-01-05".into())
         );
         assert_eq!(first_date("2026-02-30"), None);
+    }
+}
+
+#[cfg(test)]
+mod cause_tests {
+    use super::*;
+
+    fn lock_text(desktop: &str, lock: Lock) -> Vec<Cause> {
+        lock_causes(desktop, lock)
+    }
+
+    #[test]
+    fn a_disabled_lock_has_the_lock_off_cause_with_its_desktop() {
+        assert_eq!(
+            lock_text("ubuntu:GNOME", Lock::None),
+            vec![Cause::LockOff {
+                desktop: "ubuntu:GNOME".into()
+            }]
+        );
+    }
+
+    #[test]
+    fn a_lock_that_waits_past_five_minutes_has_the_lock_after_cause() {
+        assert_eq!(
+            lock_text("GNOME", Lock::Seconds(1200)),
+            vec![Cause::LockAfter { secs: 1200 }]
+        );
+        assert!(lock_text("GNOME", Lock::Seconds(300)).is_empty());
+    }
+
+    #[test]
+    fn a_desktop_that_is_not_read_has_the_not_checked_cause() {
+        assert_eq!(
+            lock_text("XFCE", Lock::Unknown),
+            vec![Cause::DesktopNotChecked {
+                desktop: "XFCE".into()
+            }]
+        );
+        assert!(lock_text("GNOME", Lock::Unknown).is_empty());
+    }
+
+    const PARTIAL: &str = "dm-0 crypt 0 0 ext4 /\n└─sda2 part 0 0 crypto_LUKS\n  └─sda disk 0 0\nsdb1 part 0 0 ext4 /home\n└─sdb disk 0 0\n";
+    const NONE: &str = "sda2 part 0 0 ext4 /\n└─sda disk 0 0\n";
+
+    #[test]
+    fn a_device_without_encryption_is_named_with_its_mount() {
+        assert_eq!(parse_lsblk_inverse(PARTIAL), "partial");
+        assert_eq!(
+            lsblk_causes(PARTIAL, "partial"),
+            vec![Cause::UnencryptedDevices {
+                names: "sdb1 (/home)".into()
+            }]
+        );
+        assert_eq!(
+            lsblk_causes(NONE, "none"),
+            vec![Cause::UnencryptedDevices {
+                names: "sda2 (/)".into()
+            }]
+        );
+    }
+
+    #[test]
+    fn a_full_encryption_value_has_no_cause() {
+        let full = "dm-0 crypt 0 0 ext4 /\n└─sda2 part 0 0 crypto_LUKS\n  └─sda disk 0 0\n";
+        assert_eq!(parse_lsblk_inverse(full), "full");
+        assert!(lsblk_causes(full, "full").is_empty());
+    }
+
+    #[test]
+    fn a_firewall_that_reports_nothing_and_one_that_is_off_have_their_causes() {
+        assert_eq!(firewall_causes("off"), vec![Cause::FirewallOff]);
+        assert_eq!(firewall_causes("unknown"), vec![Cause::FirewallNotRead]);
+        assert!(firewall_causes("on").is_empty());
+    }
+
+    #[test]
+    fn secure_boot_off_has_its_cause() {
+        assert_eq!(secure_boot_causes("off"), vec![Cause::SecureBootOff]);
+        assert!(secure_boot_causes("on").is_empty());
+    }
+
+    #[test]
+    fn a_stopped_clamav_service_has_its_cause() {
+        assert_eq!(antimalware_causes("no"), vec![Cause::ClamavInactive]);
+        assert!(antimalware_causes("yes").is_empty());
+    }
+
+    #[test]
+    fn automatic_login_on_has_its_cause() {
+        assert_eq!(auto_login_causes("on"), vec![Cause::AutoLoginOn]);
+        assert!(auto_login_causes("off").is_empty());
+    }
+
+    #[test]
+    fn an_ended_release_names_itself_and_an_unknown_distribution_is_named_by_its_id() {
+        let ubuntu = "NAME=\"Ubuntu\"\nVERSION_ID=\"22.04\"\nID=ubuntu\n";
+        assert_eq!(
+            parse_os_supported(ubuntu, time::macros::date!(2030 - 01 - 01)),
+            "no"
+        );
+        assert_eq!(
+            os_supported_causes(ubuntu, "no"),
+            vec![Cause::DistroEnded {
+                release: "Ubuntu 22.04".into()
+            }]
+        );
+        let debian = "NAME=\"Debian\"\nVERSION_ID=\"12\"\nID=debian\n";
+        assert_eq!(
+            os_supported_causes(debian, "unknown"),
+            vec![Cause::DistroNotChecked {
+                id: "debian".into()
+            }]
+        );
+        assert!(os_supported_causes(ubuntu, "yes").is_empty());
     }
 }

@@ -3334,17 +3334,22 @@ mod cause_words_tests {
             .filter(|text| !text.is_empty())
             .collect();
         let limit = Accepted::Max(Maximum { max: 5 });
-        for required in [Some(&limit), None] {
-            for cause in Cause::examples() {
-                let fix = open_pact_client::fix_for_rule(
-                    "builtin:screen_lock@2",
-                    "screen_lock",
-                    "none",
-                    Os::Windows,
-                    required,
-                    &[cause],
-                );
-                texts.extend(fix.map(|fix| fix.steps.into_owned()));
+        let cases = [
+            ("screen_lock", "none", Os::Windows),
+            ("screen_lock", "none", Os::Linux),
+            ("disk_encryption", "none", Os::Linux),
+            ("firewall", "unknown", Os::Linux),
+            ("antimalware_active", "no", Os::Linux),
+            ("os_supported", "no", Os::Linux),
+        ];
+        for (check, value, os) in cases {
+            let rule = format!("builtin:{check}@2");
+            for required in [Some(&limit), None] {
+                for cause in Cause::examples() {
+                    let fix =
+                        open_pact_client::fix_for_rule(&rule, check, value, os, required, &[cause]);
+                    texts.extend(fix.map(|fix| fix.steps.into_owned()));
+                }
             }
         }
         texts
