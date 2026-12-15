@@ -198,13 +198,14 @@ pub fn pane_launch(
             Some(("control.exe", &["desk.cpl,,@screensaver"]))
         }
         open_pact_client::Pane::WindowsScreenSaver => None,
-        // The GNOME privacy page holds the automatic screen lock.
+        // The Screen Lock page of the GNOME Privacy settings (GNOME 45 and newer). The program is a
+        // full path, so that no file of that name on `PATH` starts instead.
         open_pact_client::Pane::GnomeScreenLock if cfg!(target_os = "linux") => {
-            Some(("gnome-control-center", &["privacy"]))
+            Some(("/usr/bin/gnome-control-center", &["privacy", "screenlock"]))
         }
         open_pact_client::Pane::GnomeScreenLock => None,
         open_pact_client::Pane::KdeScreenLocking if cfg!(target_os = "linux") => {
-            Some(("systemsettings", &["kcm_screenlocker"]))
+            Some(("/usr/bin/systemsettings", &["kcm_screenlocker"]))
         }
         open_pact_client::Pane::KdeScreenLocking => None,
     }
@@ -901,6 +902,24 @@ pub fn command_error(log: &CommandLog) -> String {
         log.stderr.trim().into()
     } else {
         format!("Command exited {:?}: {}", log.exit, log.stdout.trim())
+    }
+}
+
+#[cfg(all(test, feature = "client", target_os = "linux"))]
+mod linux_pane_tests {
+    use super::*;
+    use open_pact_client::Pane;
+
+    /// The GNOME pane opens the Screen Lock page and not the Privacy overview, and both Linux panes
+    /// start a full path.
+    #[test]
+    fn the_linux_panes_open_their_page_by_full_path() {
+        let (program, args) = pane_launch(Pane::GnomeScreenLock).unwrap();
+        assert_eq!(program, "/usr/bin/gnome-control-center");
+        assert_eq!(args, ["privacy", "screenlock"]);
+        let (program, args) = pane_launch(Pane::KdeScreenLocking).unwrap();
+        assert_eq!(program, "/usr/bin/systemsettings");
+        assert_eq!(args, ["kcm_screenlocker"]);
     }
 }
 

@@ -2,7 +2,7 @@ use std::borrow::Cow;
 
 use open_pact_core::{Accepted, Os};
 
-use super::cause::{Cause, Pane, clamav_enable_command, cryptenroll_command, lock_policy_command};
+use super::cause::{Cause, Pane, cryptenroll_command, lock_policy_command};
 
 const COMPLIANT: &[(&str, &[&str])] = &[
     ("os_auto_updates", &["on"]),
@@ -29,6 +29,7 @@ const COMPLIANT: &[(&str, &[&str])] = &[
     ("powershell_logging", &["on", "n/a"]),
     ("log_cleared", &["null", "n/a"]),
     ("password_min_length", &[]),
+    // The two controls below have steps on Linux only.
     ("work_account", &["standard"]),
     ("uptime_days", &[]),
 ];
@@ -37,11 +38,17 @@ const COMPLIANT: &[(&str, &[&str])] = &[
 const LINUX_NEEDS_ADMIN_STEPS: &str = "Run the client as root, for example with sudo, so that it can read this value. Ask IT if the check must run as a standard user.";
 /// The steps for the journal that the account cannot read in full.
 const JOURNAL_GROUP_STEPS: &str = "Let this account read the whole system journal: run 'sudo usermod -aG systemd-journal $USER', then sign out and sign in again. Ask IT if this account must not get that access.";
-const NO_LUKS_STEPS: &str = "Encrypt the root volume with LUKS. This usually needs a reinstall or a supported conversion tool. Then add a passphrase that is asked at boot. Ask IT before you change a disk that holds company data.";
-const HARDWARE_ONLY_STEPS: &str = "Add a passphrase that is asked at boot, next to the hardware key. Replace <device> in the command with the root volume, for example /dev/sda3 (find it with lsblk), then follow the prompts of the command.";
+const NO_LUKS_STEPS: &str = "Encrypt every device that holds the root volume or swap and has no LUKS encryption. This usually needs a reinstall or a supported conversion tool. Then add a passphrase that is asked at boot. Ask IT before you change a disk that holds company data.";
+const HARDWARE_ONLY_TPM2_STEPS: &str = "The check reads 'hardware key only' when a TPM2 key opens the volume with no PIN, even if a passphrase is also set, so a new passphrase does not change the value. Replace the TPM2 key with one that asks for a PIN: run the command below (needs systemd 251 or newer). Replace <device> in the command with the LUKS device under the root volume, for example /dev/sda3 (lsblk -s shows it), then follow the prompts of the command. Ask IT before you change the boot setup.";
+const HARDWARE_ONLY_FIDO2_STEPS: &str = "The check reads 'hardware key only' when a FIDO2 key opens the volume with no PIN, even if a passphrase is also set, so a new passphrase does not change the value. Replace the FIDO2 key with one that asks for a PIN: run the command below. Replace <device> in the command with the LUKS device under the root volume, for example /dev/sda3 (lsblk -s shows it), then follow the prompts of the command. Ask IT before you change the boot setup.";
+const HARDWARE_ONLY_OTHER_STEPS: &str = "The check reads 'hardware key only' when a hardware key (TPM2, FIDO2 or Clevis) opens the volume with no PIN, even if a passphrase is also set, so a new passphrase does not change the value. Ask IT to replace that key with one that asks for a PIN, or to remove it so that a passphrase opens the volume.";
 const LUKS_CMDLINE_STEPS: &str = "The kernel command line names a LUKS device, so the client cannot read the unlock method. Ask IT which key unlocks the root volume, and whether the boot options must name it.";
-const TRY_EMPTY_STEPS: &str = "Remove try-empty-password from the entry of the root volume in /etc/crypttab, then add a passphrase that is asked at boot. Ask IT before you change the boot setup.";
-const AUTO_UPDATE_STEPS: &str = "Turn on automatic installation of security updates. Ubuntu: run 'sudo apt install unattended-upgrades' and then 'sudo dpkg-reconfigure -plow unattended-upgrades'. Fedora: set apply_updates = yes in the [commands] section of /etc/dnf/automatic.conf, then run 'sudo systemctl enable --now dnf-automatic-install.timer'.";
+const TRY_EMPTY_STEPS: &str = "Remove try-empty-password from the line in /etc/crypttab that has it, then add a passphrase that is asked at boot. Ask IT before you change the boot setup.";
+const AUTO_UPDATE_STEPS: &str = "Turn on automatic installation of security updates. Ubuntu: run 'sudo apt install unattended-upgrades' and then 'sudo dpkg-reconfigure -plow unattended-upgrades'. Fedora: set apply_updates = yes in the [commands] section of /etc/dnf/automatic.conf, then run 'sudo systemctl enable --now dnf5-automatic.timer'.";
+const APT_UPDATE_STEPS: &str = "Turn on automatic installation of security updates: run 'sudo apt install unattended-upgrades' and then 'sudo dpkg-reconfigure -plow unattended-upgrades'.";
+const DNF5_UPDATE_STEPS: &str = "Turn on automatic installation of security updates: set apply_updates = yes in the [commands] section of /etc/dnf/automatic.conf, then run 'sudo systemctl enable --now dnf5-automatic.timer'.";
+const DNF_UPDATE_STEPS: &str = "Turn on automatic installation of security updates: set apply_updates = yes in the [commands] section of /etc/dnf/automatic.conf, then run 'sudo systemctl enable --now dnf-automatic-install.timer'.";
+const CLAMAV_START_STEPS: &str = "The ClamAV service is not running. Install it and turn it on. Ubuntu: run 'sudo apt install clamav-daemon' and then 'sudo systemctl enable --now clamav-daemon'. Fedora: run 'sudo dnf install clamd' and then 'sudo systemctl enable --now clamd@scan'.";
 const CLAMAV_INSTALL_STEPS: &str = "Install ClamAV and load its virus database. Ubuntu: run 'sudo apt install clamav' and then 'sudo freshclam'. Fedora: run 'sudo dnf install clamav clamav-update' and then 'sudo freshclam'.";
 const FRESHCLAM_STEPS: &str = "Update the ClamAV virus database: run 'sudo freshclam'. If it fails, check that this computer can reach the ClamAV mirrors, or ask IT.";
 const SAFE_BROWSING_OFF_STEPS: &str = "Turn on Safe Browsing in the browser named above. Chrome or Chromium: Settings > Privacy and security > Security, choose Standard protection. Firefox: Settings > Privacy & Security > Deceptive Content and Dangerous Software Protection, turn on the blocks. Ask IT if a policy blocks the change.";
@@ -51,8 +58,11 @@ const SANDBOXED_BROWSER_STEPS: &str =
     "Flatpak and snap browsers are not read. Use the browser from the system packages, or tell IT.";
 const NO_BROWSER_STEPS: &str = "The client reads Chrome, Chromium and Firefox in the system locations. Install one of them from the system packages, or tell IT.";
 const JOURNAL_SIZE_STEPS: &str = "Keep the journal longer: raise SystemMaxUse in /etc/systemd/journald.conf, then run 'sudo systemctl restart systemd-journald'. Ask IT for the longest history it wants.";
-const LOCK_DELAY_STEPS: &str = "Shorten the time before the screen locks. GNOME: Settings > Power, set Blank Screen to a short time, and Settings > Privacy > Screen Lock, set Lock Delay to a short time. KDE: System Settings > Screen Locking, set the time before the lock starts to a short time. Ask IT for the longest time it allows.";
-const AUTO_LOGIN_STEPS: &str = "Turn off automatic login. GNOME: Settings > Users, unlock, and set Automatic Login to Off. KDE: System Settings > Login Screen (SDDM), and clear the automatic login user. Ask IT if the login setup is managed.";
+const LOCK_DELAY_STEPS: &str = "Shorten the time before the screen locks. GNOME: the check adds two times. Set Screen Blank in Settings > Power (Blank Screen in older versions) and Automatic Screen Lock Delay in Settings > Privacy > Screen Lock to short times. KDE: System Settings > Screen Locking, set the time before the lock starts to a short time. Ask IT for the longest time it allows.";
+const NEVER_IDLE_STEPS: &str = "The screen never goes idle, so the automatic lock never starts. GNOME: in Settings > Power, set Screen Blank (Blank Screen in older versions) to a time other than Never, and in Settings > Privacy > Screen Lock, set Automatic Screen Lock Delay to a short time. Ask IT for the longest time it allows.";
+const LOCK_OFF_STEPS: &str = "Turn on the automatic screen lock. GNOME: Settings > Privacy > Screen Lock, turn on Automatic Screen Lock, and set the delay. KDE: System Settings > Screen Locking, turn on Lock screen automatically. Ask IT for the longest time it allows.";
+const AUTO_LOGIN_STEPS: &str = "Turn off automatic login. GNOME: Settings > Users, unlock, and set Automatic Login to Off. KDE: System Settings > Login Screen (SDDM), and clear the automatic login user. LightDM: remove the autologin-user line from /etc/lightdm/lightdm.conf or from the file in /etc/lightdm/lightdm.conf.d. Ask IT if the login setup is managed.";
+const PASSWORD_NOT_READ_STEPS: &str = "This client cannot read whether the account has a password. Tell IT; nothing on this computer changes the result.";
 const ADMIN_ACCOUNT_STEPS: &str =
     "This account is an administrator. Ask IT whether it should work with a standard account.";
 const RESTART_STEPS: &str =
@@ -109,7 +119,7 @@ pub fn fix_for_rule(
     } else {
         1
     };
-    if !failing(check, value) {
+    if !failing(check, value, os) || restart_cannot_help(check, required) {
         return None;
     }
     causes
@@ -153,10 +163,13 @@ fn cause_fix(check: &str, os: Os, required: Option<&Accepted>, cause: &Cause) ->
             command: None,
         }),
         ("screen_lock", Os::Linux, Cause::LockOff { desktop }) => Some(Fix {
-            steps: Cow::Borrowed(
-                "Turn on the automatic screen lock. GNOME: Settings > Privacy > Screen Lock, turn on Automatic Screen Lock, and set the delay. KDE: System Settings > Screen Locking, turn on Lock screen automatically. Ask IT for the longest time it allows.",
-            ),
+            steps: lock_off_steps(required),
             pane: linux_lock_pane(desktop),
+            command: None,
+        }),
+        ("screen_lock", Os::Linux, Cause::ScreenNeverIdle) => Some(Fix {
+            steps: never_idle_steps(required),
+            pane: None,
             command: None,
         }),
         ("disk_encryption", Os::Linux, Cause::UnencryptedDevices { names }) => Some(Fix {
@@ -174,11 +187,9 @@ fn cause_fix(check: &str, os: Os, required: Option<&Accepted>, cause: &Cause) ->
             command: None,
         }),
         ("antimalware_active", Os::Linux, Cause::ClamavInactive) => Some(Fix {
-            steps: Cow::Borrowed(
-                "The ClamAV service is not running. Install it and turn it on: run 'sudo apt install clamav-daemon' and then 'sudo systemctl enable --now clamav-daemon'.",
-            ),
+            steps: Cow::Borrowed(CLAMAV_START_STEPS),
             pane: None,
-            command: Some(Cow::Borrowed(clamav_enable_command())),
+            command: None,
         }),
         ("os_supported", Os::Linux, Cause::DistroEnded { .. }) => Some(Fix {
             steps: Cow::Borrowed(
@@ -198,7 +209,7 @@ fn cause_fix(check: &str, os: Os, required: Option<&Accepted>, cause: &Cause) ->
             command: None,
         }),
         ("screen_lock", Os::Linux, Cause::LockAfter { .. }) => Some(Fix {
-            steps: Cow::Borrowed(LOCK_DELAY_STEPS),
+            steps: lock_delay_steps(required),
             pane: None,
             command: None,
         }),
@@ -212,10 +223,14 @@ fn cause_fix(check: &str, os: Os, required: Option<&Accepted>, cause: &Cause) ->
             pane: None,
             command: None,
         }),
-        ("preboot_auth", Os::Linux, Cause::HardwareKeyOnly { .. }) => Some(Fix {
-            steps: Cow::Borrowed(HARDWARE_ONLY_STEPS),
+        ("preboot_auth", Os::Linux, Cause::HardwareKeyOnly { source }) => Some(Fix {
+            steps: Cow::Borrowed(match source.as_str() {
+                "TPM2" => HARDWARE_ONLY_TPM2_STEPS,
+                "FIDO2" => HARDWARE_ONLY_FIDO2_STEPS,
+                _ => HARDWARE_ONLY_OTHER_STEPS,
+            }),
             pane: None,
-            command: Some(Cow::Borrowed(cryptenroll_command())),
+            command: cryptenroll_command(source).map(Cow::Borrowed),
         }),
         ("preboot_auth", Os::Linux, Cause::LuksInKernelCmdline) => Some(Fix {
             steps: Cow::Borrowed(LUKS_CMDLINE_STEPS),
@@ -230,9 +245,14 @@ fn cause_fix(check: &str, os: Os, required: Option<&Accepted>, cause: &Cause) ->
         (
             "os_auto_updates",
             Os::Linux,
-            Cause::UpdateTimerOff { .. } | Cause::UpdatesDownloadOnly { .. },
+            Cause::UpdateTimerOff { unit } | Cause::UpdatesDownloadOnly { unit },
         ) => Some(Fix {
-            steps: Cow::Borrowed(AUTO_UPDATE_STEPS),
+            // The unit names the package manager, so the steps name its timer.
+            steps: Cow::Borrowed(match unit.as_str() {
+                "apt-daily-upgrade.timer" => APT_UPDATE_STEPS,
+                "dnf5-automatic.timer" => DNF5_UPDATE_STEPS,
+                _ => DNF_UPDATE_STEPS,
+            }),
             pane: None,
             command: None,
         }),
@@ -278,18 +298,54 @@ fn cause_fix(check: &str, os: Os, required: Option<&Accepted>, cause: &Cause) ->
             pane: None,
             command: None,
         }),
-        ("work_account", _, Cause::AdminAccount) => Some(Fix {
+        ("work_account", Os::Linux, Cause::AdminAccount) => Some(Fix {
             steps: Cow::Borrowed(ADMIN_ACCOUNT_STEPS),
             pane: None,
             command: None,
         }),
-        ("uptime_days", _, Cause::BootedAt { .. }) => Some(Fix {
+        ("uptime_days", Os::Linux, Cause::BootedAt { .. }) => Some(Fix {
             steps: Cow::Borrowed(RESTART_STEPS),
             pane: None,
             command: None,
         }),
         _ => None,
     }
+}
+
+/// The steps that turn the Linux screen lock on, with the longest time that the manifest allows when it names one.
+fn lock_off_steps(required: Option<&Accepted>) -> Cow<'static, str> {
+    match lock_limit_minutes(required) {
+        Some(minutes) => Cow::Owned(format!(
+            "Turn on the automatic screen lock. GNOME: Settings > Privacy > Screen Lock, turn on Automatic Screen Lock, and set the delay. KDE: System Settings > Screen Locking, turn on Lock screen automatically. The screen must lock after {minutes} min or less."
+        )),
+        None => Cow::Borrowed(LOCK_OFF_STEPS),
+    }
+}
+
+/// The steps for a GNOME screen that never goes idle, with the longest time that the manifest allows when it names one.
+fn never_idle_steps(required: Option<&Accepted>) -> Cow<'static, str> {
+    match lock_limit_minutes(required) {
+        Some(minutes) => Cow::Owned(format!(
+            "The screen never goes idle, so the automatic lock never starts. GNOME: in Settings > Power, set Screen Blank (Blank Screen in older versions) to a time other than Never, and in Settings > Privacy > Screen Lock, set Automatic Screen Lock Delay to a short time. The screen must lock after {minutes} min or less."
+        )),
+        None => Cow::Borrowed(NEVER_IDLE_STEPS),
+    }
+}
+
+/// The steps that shorten the time before the Linux screen locks, with the longest time that the manifest allows when it names one.
+fn lock_delay_steps(required: Option<&Accepted>) -> Cow<'static, str> {
+    match lock_limit_minutes(required) {
+        Some(minutes) => Cow::Owned(format!(
+            "Shorten the time before the screen locks. GNOME: the check adds two times. Set Screen Blank in Settings > Power (Blank Screen in older versions) and Automatic Screen Lock Delay in Settings > Privacy > Screen Lock to short times. KDE: System Settings > Screen Locking, set the time before the lock starts to a short time. The screen must lock after {minutes} min or less."
+        )),
+        None => Cow::Borrowed(LOCK_DELAY_STEPS),
+    }
+}
+
+/// Whether a restart cannot fix `check`: the manifest asks for a minimum uptime, and a restart
+/// lowers the uptime.
+fn restart_cannot_help(check: &str, required: Option<&Accepted>) -> bool {
+    check == "uptime_days" && matches!(required, Some(Accepted::Min(_)))
 }
 
 /// The settings page of the automatic screen lock on the desktop that the session names.
@@ -358,8 +414,11 @@ fn windows_length_hint(required: Option<&Accepted>) -> Cow<'static, str> {
     }
 }
 /// Whether `value` is one that the control does not accept in general. A control that is not listed
-/// has nothing to fix.
-fn failing(check: &str, value: &str) -> bool {
+/// has nothing to fix, and `work_account` and `uptime_days` have steps on Linux only.
+fn failing(check: &str, value: &str, os: Os) -> bool {
+    if matches!(check, "work_account" | "uptime_days") && os != Os::Linux {
+        return false;
+    }
     COMPLIANT
         .iter()
         .find(|(id, _)| *id == check)
@@ -377,7 +436,11 @@ fn fix_hint_version(
     if check == "password_min_length" && os == Os::Windows && value != "unknown" {
         return Some(windows_length_hint(required));
     }
-    if check == "screen_lock" && os == Os::Windows && failing(check, value) && value != "unknown" {
+    if check == "screen_lock"
+        && os == Os::Windows
+        && failing(check, value, os)
+        && value != "unknown"
+    {
         return Some(windows_saver_steps(required));
     }
     fix_hint_text(check, value, os, version).map(Cow::Borrowed)
@@ -391,6 +454,7 @@ fn unknown_text(check: &str, os: Os) -> Option<&'static str> {
     match (check, os) {
         ("os_patch_age_days", Os::Linux) => fix_hint_text(check, "none", os, 1),
         ("antimalware_full_scan_age_days", Os::Windows) => fix_hint_text(check, "none", os, 1),
+        ("password_set", Os::Linux) => Some(PASSWORD_NOT_READ_STEPS),
         (
             "preboot_auth"
             | "log_oldest_record_days"
@@ -406,7 +470,7 @@ fn unknown_text(check: &str, os: Os) -> Option<&'static str> {
 }
 
 fn fix_hint_text(check: &str, value: &str, os: Os, version: u32) -> Option<&'static str> {
-    if !failing(check, value) {
+    if !failing(check, value, os) {
         return None;
     }
     if value == "unknown" {
@@ -417,8 +481,9 @@ fn fix_hint_text(check: &str, value: &str, os: Os, version: u32) -> Option<&'sta
             Some("Turn on Find My Mac: System Settings > Apple Account > iCloud > Find My Mac.")
         }
         ("remote_wipe", _) => Some("This platform does not provide a built-in remote erase check."),
-        ("work_account", _) => Some(ADMIN_ACCOUNT_STEPS),
-        ("uptime_days", _) => Some(RESTART_STEPS),
+        ("work_account", Os::Linux) => Some(ADMIN_ACCOUNT_STEPS),
+        ("uptime_days", Os::Linux) => Some(RESTART_STEPS),
+        ("os_auto_updates", Os::Linux) => Some(AUTO_UPDATE_STEPS),
         ("os_auto_updates", _) => {
             Some("Enable automatic security updates in the operating system update settings.")
         }
@@ -435,7 +500,7 @@ fn fix_hint_text(check: &str, value: &str, os: Os, version: u32) -> Option<&'sta
             Some("Turn on BitLocker: Settings > Privacy & security > Device encryption.")
         }
         ("disk_encryption", Os::Linux) => Some(
-            "Encrypt the root volume with LUKS. This usually needs a reinstall or a supported conversion tool.",
+            "Encrypt every disk that holds data with LUKS ('lsblk' shows which ones have no encryption). This usually needs a reinstall or a supported conversion tool.",
         ),
         ("firewall", Os::Macos) => {
             Some("Turn on the firewall: System Settings > Network > Firewall.")
@@ -651,7 +716,10 @@ mod tests {
         for (check, good) in COMPLIANT {
             for os in Os::ALL {
                 for value in ["none", "off", "on", "no", "31", "unknown"] {
-                    if good.contains(&value) || (*check == "secure_boot" && os == Os::Macos) {
+                    if good.contains(&value)
+                        || (*check == "secure_boot" && os == Os::Macos)
+                        || (matches!(*check, "work_account" | "uptime_days") && os != Os::Linux)
+                    {
                         continue;
                     }
                     assert!(
@@ -988,9 +1056,16 @@ mod linux_cause_fix_tests {
             &[Cause::ClamavInactive],
         )
         .unwrap();
-        assert_eq!(
-            fix.command.as_deref(),
-            Some("sudo systemctl enable --now clamav-daemon")
+        assert_eq!(fix.command, None);
+        assert!(
+            fix.steps.contains("apt install clamav-daemon"),
+            "{}",
+            fix.steps
+        );
+        assert!(
+            fix.steps.contains("clamd@scan") && fix.steps.contains("dnf install clamd"),
+            "{}",
+            fix.steps
         );
     }
 }
@@ -1017,7 +1092,7 @@ mod linux_new_cause_tests {
         assert!(
             fix("preboot_auth", "unknown", Cause::NoLuks)
                 .steps
-                .contains("Encrypt the root volume with LUKS")
+                .contains("has no LUKS encryption")
         );
         let hardware = fix(
             "preboot_auth",
@@ -1026,11 +1101,36 @@ mod linux_new_cause_tests {
                 source: "TPM2".into(),
             },
         );
+        // A new passphrase does not change the value: the step replaces the key that needs no PIN.
         assert_eq!(
             hardware.command.as_deref(),
-            Some("sudo systemd-cryptenroll --password <device>")
+            Some(
+                "sudo systemd-cryptenroll --wipe-slot=tpm2 --tpm2-device=auto --tpm2-with-pin=yes <device>"
+            )
+        );
+        assert!(
+            hardware.steps.contains("asks for a PIN"),
+            "{}",
+            hardware.steps
         );
         assert_eq!(hardware.pane, None);
+        let fido2 = fix(
+            "preboot_auth",
+            "hardware_only",
+            Cause::HardwareKeyOnly {
+                source: "FIDO2".into(),
+            },
+        );
+        assert!(fido2.command.unwrap().contains("--fido2-with-pin=yes"));
+        let clevis = fix(
+            "preboot_auth",
+            "hardware_only",
+            Cause::HardwareKeyOnly {
+                source: "Clevis".into(),
+            },
+        );
+        assert_eq!(clevis.command, None);
+        assert!(clevis.steps.contains("Ask IT"), "{}", clevis.steps);
         assert!(
             fix("preboot_auth", "unknown", Cause::LuksInKernelCmdline)
                 .steps
@@ -1059,12 +1159,37 @@ mod linux_new_cause_tests {
                 .contains("unattended-upgrades")
         );
         let download = Cause::UpdatesDownloadOnly {
-            unit: "dnf-automatic-install.timer".into(),
+            unit: "dnf-automatic.timer".into(),
         };
+        let dnf4 = fix("os_auto_updates", "off", download).steps;
         assert!(
-            fix("os_auto_updates", "off", download)
-                .steps
-                .contains("apply_updates = yes")
+            dnf4.contains("apply_updates = yes") && dnf4.contains("dnf-automatic-install.timer"),
+            "{dnf4}"
+        );
+        // DNF5 names its own timer, and the DNF4 timer is not on that machine.
+        let dnf5 = fix(
+            "os_auto_updates",
+            "off",
+            Cause::UpdatesDownloadOnly {
+                unit: "dnf5-automatic.timer".into(),
+            },
+        )
+        .steps;
+        assert!(
+            dnf5.contains("dnf5-automatic.timer") && !dnf5.contains("dnf-automatic-install"),
+            "{dnf5}"
+        );
+        // The Ubuntu steps hold no Fedora step.
+        assert!(
+            !fix(
+                "os_auto_updates",
+                "off",
+                Cause::UpdateTimerOff {
+                    unit: "apt-daily-upgrade.timer".into()
+                }
+            )
+            .steps
+            .contains("dnf")
         );
         assert!(
             fix(
@@ -1165,22 +1290,132 @@ mod linux_new_cause_tests {
             .steps
             .contains("Restart this computer")
         );
-        let admin = fix_for_rule(
-            "builtin:work_account@1",
-            "work_account",
-            "admin",
-            Os::Windows,
-            None,
-            &[Cause::AdminAccount],
+        assert!(
+            fix("work_account", "admin", Cause::AdminAccount)
+                .steps
+                .contains("administrator")
+        );
+        // The two controls have steps on Linux only: the other systems print what they did before.
+        for os in [Os::Windows, Os::Macos] {
+            for (check, value) in [("work_account", "admin"), ("uptime_days", "3")] {
+                assert_eq!(
+                    fix_for_rule(&format!("builtin:{check}@1"), check, value, os, None, &[]),
+                    None,
+                    "{check} {os:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_restart_does_not_help_a_minimum_uptime() {
+        let min = Accepted::Min(open_pact_core::Minimum {
+            min: 2,
+            values: Default::default(),
+        });
+        let booted = [Cause::BootedAt {
+            date: "2026-12-01".into(),
+        }];
+        assert_eq!(
+            fix_for_rule(
+                "builtin:uptime_days@1",
+                "uptime_days",
+                "1",
+                Os::Linux,
+                Some(&min),
+                &booted
+            ),
+            None
+        );
+        let max = Accepted::Max(open_pact_core::Maximum { max: 30 });
+        assert!(
+            fix_for_rule(
+                "builtin:uptime_days@1",
+                "uptime_days",
+                "40",
+                Os::Linux,
+                Some(&max),
+                &booted
+            )
+            .is_some()
+        );
+    }
+
+    #[test]
+    fn a_gnome_lock_that_never_starts_names_the_blank_screen_setting_and_the_limit() {
+        let limit = Accepted::Max(open_pact_core::Maximum { max: 2 });
+        let fix = fix_for_rule(
+            "builtin:screen_lock@2",
+            "screen_lock",
+            "none",
+            Os::Linux,
+            Some(&limit),
+            &[Cause::ScreenNeverIdle],
         )
         .unwrap();
-        assert!(admin.steps.contains("administrator"));
+        assert!(fix.steps.contains("Screen Blank"), "{}", fix.steps);
+        assert!(fix.steps.contains("2 min or less"), "{}", fix.steps);
+        assert!(!fix.steps.contains("Ask IT"), "{}", fix.steps);
+        assert_eq!(fix.pane, None);
+        // A lock that is on and slow says the limit too.
+        let slow = fix_for_rule(
+            "builtin:screen_lock@2",
+            "screen_lock",
+            "3",
+            Os::Linux,
+            Some(&limit),
+            &[Cause::LockAfter { secs: 180 }],
+        )
+        .unwrap();
+        assert!(slow.steps.contains("2 min or less"), "{}", slow.steps);
+        // A lock that is off opens the screen lock page of GNOME.
+        let off = fix_for_rule(
+            "builtin:screen_lock@2",
+            "screen_lock",
+            "none",
+            Os::Linux,
+            None,
+            &[Cause::LockOff {
+                desktop: "ubuntu:GNOME".into(),
+            }],
+        )
+        .unwrap();
+        assert_eq!(off.pane, Some(Pane::GnomeScreenLock));
+        assert!(off.steps.contains("Ask IT"), "{}", off.steps);
+    }
+
+    #[test]
+    fn a_password_the_client_cannot_read_says_so_on_linux_only() {
+        let linux = fix_for_rule(
+            "builtin:password_set@1",
+            "password_set",
+            "unknown",
+            Os::Linux,
+            None,
+            &[],
+        )
+        .unwrap();
+        assert!(
+            linux.steps.contains("cannot read whether"),
+            "{}",
+            linux.steps
+        );
+        let mac = fix_for_rule(
+            "builtin:password_set@1",
+            "password_set",
+            "unknown",
+            Os::Macos,
+            None,
+            &[],
+        )
+        .unwrap();
+        assert!(!mac.steps.contains("cannot read whether"), "{}", mac.steps);
     }
 
     #[test]
     fn the_lock_delay_and_the_automatic_login_name_their_settings() {
         let delay = fix("screen_lock", "gt_5min", Cause::LockAfter { secs: 1200 });
-        assert!(delay.steps.contains("Lock Delay"));
+        assert!(delay.steps.contains("Automatic Screen Lock Delay"));
         assert_eq!(delay.pane, None);
         let login = fix("auto_login", "on", Cause::AutoLoginOn);
         assert!(login.steps.contains("Automatic Login"));

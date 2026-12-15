@@ -361,35 +361,50 @@ fn firefox_prefs(text: &str) -> Result<Map<String, Value>, ()> {
     Ok(prefs)
 }
 
+#[cfg(any(target_os = "macos", test))]
 fn firefox_state(prefs: &Map<String, Value>, policy: &Value) -> Protection {
-    let states: Vec<_> = FIREFOX_KEYS
+    firefox_state_source(prefs, policy).0
+}
+
+/// The state of Firefox, and whether the policy supplies the value of a key that is off. A key
+/// that the profile sets over a default or user value of the policy is the profile's.
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
+fn firefox_state_source(prefs: &Map<String, Value>, policy: &Value) -> (Protection, bool) {
+    let keys: Vec<(Protection, bool)> = FIREFOX_KEYS
         .iter()
         .map(|key| {
             let managed = policy
                 .pointer("/policies/Preferences")
                 .and_then(|p| p.get(*key));
-            let value = match managed {
+            let (value, from_policy) = match managed {
                 Some(Value::Object(entry)) => {
                     let Some(value) = entry.get("Value") else {
-                        return Protection::Unknown;
+                        return (Protection::Unknown, false);
                     };
                     match entry
                         .get("Status")
                         .and_then(Value::as_str)
                         .unwrap_or("default")
                     {
-                        "locked" => Some(value),
-                        "user" => prefs.get(*key).or(Some(value)),
-                        "default" => prefs.get(*key).or(Some(value)),
-                        _ => return Protection::Unknown,
+                        "locked" => (Some(value), true),
+                        "user" | "default" => match prefs.get(*key) {
+                            Some(own) => (Some(own), false),
+                            None => (Some(value), true),
+                        },
+                        _ => return (Protection::Unknown, false),
                     }
                 }
-                other => other.or_else(|| prefs.get(*key)),
+                Some(other) => (Some(other), true),
+                None => (prefs.get(*key), false),
             };
-            firefox_flag(value)
+            (firefox_flag(value), from_policy)
         })
         .collect();
-    merge(&states)
+    let states: Vec<_> = keys.iter().map(|(state, _)| *state).collect();
+    let policy_decides = keys
+        .iter()
+        .any(|(state, from_policy)| *state == Protection::Off && *from_policy);
+    (merge(&states), policy_decides)
 }
 
 fn firefox_flag(value: Option<&Value>) -> Protection {
@@ -616,6 +631,20 @@ fn linux_chromium_causes(
     merge(&states)
 }
 
+/// The folders of `~/.var/app` that hold a browser as a Flatpak app.
+#[cfg(any(target_os = "linux", test))]
+const FLATPAK_BROWSERS: &[&str] = &[
+    "org.mozilla.firefox",
+    "com.google.Chrome",
+    "org.chromium.Chromium",
+    "com.brave.Browser",
+    "com.microsoft.Edge",
+    "com.opera.Opera",
+    "com.vivaldi.Vivaldi",
+    "io.gitlab.librewolf-community",
+    "app.zen_browser.zen",
+];
+
 #[cfg(any(target_os = "linux", test))]
 fn browser_off(browser: &str, profile: &str, policy: bool) -> Cause {
     Cause::BrowserOff {
@@ -651,7 +680,6 @@ fn linux_firefox_causes(
     } else {
         local
     };
-    let policy_decides = policy.pointer("/policies/Preferences").is_some();
     let ini = match fs::read_to_string(root.join("profiles.ini")) {
         Ok(ini) => ini,
         Err(e) if e.kind() == ErrorKind::NotFound => return Protection::Unknown,
@@ -685,7 +713,7 @@ fn linux_firefox_causes(
                 Err(_) => return Protection::Unknown,
             }
         }
-        let state = firefox_state(&prefs, &policy);
+        let (state, policy_decides) = firefox_state_source(&prefs, &policy);
         if state == Protection::Off {
             causes.push(browser_off("Firefox", path, policy_decides));
         }
@@ -794,8 +822,14 @@ fn linux_at_reading(home: &Path, config: &Path, root: &Path) -> Reading {
         }
     }
     // Sandboxed packages use separate policy and profile locations, which the client does not read.
+    // A Flatpak folder counts only when it belongs to a browser.
     for (packaging, present) in [
-        ("Flatpak", home.join(".var/app").exists()),
+        (
+            "Flatpak",
+            FLATPAK_BROWSERS
+                .iter()
+                .any(|app| home.join(".var/app").join(app).exists()),
+        ),
         (
             "Snap",
             root.join("snap/firefox").exists() || root.join("snap/chromium").exists(),
@@ -816,8 +850,12 @@ fn linux_at_reading(home: &Path, config: &Path, root: &Path) -> Reading {
         };
     }
     let value = web_protection(&states);
-    if value == "on" {
-        causes.clear();
+    // The causes explain the value: an unreadable browser does not explain "off", and a browser that
+    // is off does not explain "unknown".
+    match value {
+        "on" => causes.clear(),
+        "off" => causes.retain(|cause| matches!(cause, Cause::BrowserOff { .. })),
+        _ => causes.retain(|cause| !matches!(cause, Cause::BrowserOff { .. })),
     }
     Reading {
         value: ControlValue::from(value),
@@ -2019,7 +2057,11 @@ mod missed_mutant_tests {
 
     #[test]
     fn each_sandbox_package_keeps_linux_result_unknown() {
-        for marker in ["home/fictional/.var/app", "snap/firefox", "snap/chromium"] {
+        for marker in [
+            "home/fictional/.var/app/org.mozilla.firefox",
+            "snap/firefox",
+            "snap/chromium",
+        ] {
             let root = tempfile::tempdir().unwrap();
             let home = root.path().join("home/fictional");
             let config = home.join(".config");
@@ -2033,6 +2075,80 @@ mod missed_mutant_tests {
             fs::create_dir_all(root.path().join(marker)).unwrap();
             assert_eq!(linux_at(&home, &config, root.path()), "unknown");
         }
+    }
+
+    #[test]
+    fn a_flatpak_app_that_is_no_browser_does_not_make_the_result_unknown() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("home/fictional");
+        let config = home.join(".config");
+        write(&root.path().join("opt/google/chrome/chrome"), "");
+        write(
+            &root.path().join("etc/opt/chrome/policies/managed/a.json"),
+            r#"{"SafeBrowsingEnabled":true}"#,
+        );
+        fs::create_dir_all(home.join(".var/app/org.gimp.GIMP")).unwrap();
+        assert_eq!(linux_at(&home, &config, root.path()), "on");
+    }
+
+    #[test]
+    fn the_causes_follow_the_value_they_explain() {
+        // Chrome cannot be read, and Firefox is off: the value is off, and the cause is Firefox.
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("home/fictional");
+        let config = home.join(".config");
+        write(&root.path().join("opt/google/chrome/chrome"), "");
+        write(
+            &config.join("google-chrome/Default/Preferences"),
+            "not json",
+        );
+        write(&root.path().join("usr/lib/firefox/firefox"), "");
+        write(
+            &home.join(".mozilla/firefox/profiles.ini"),
+            "[Profile0]\nPath=p.default\nIsRelative=1\n",
+        );
+        write(
+            &home.join(".mozilla/firefox/p.default/prefs.js"),
+            "user_pref(\"browser.safebrowsing.malware.enabled\", false);\n",
+        );
+        let reading = linux_at_reading(&home, &config, root.path());
+        assert_eq!(reading.value, "off");
+        assert!(
+            reading
+                .causes
+                .iter()
+                .all(|cause| matches!(cause, Cause::BrowserOff { browser, policy: false, .. } if browser == "Firefox")),
+            "{:?}",
+            reading.causes
+        );
+    }
+
+    #[test]
+    fn a_policy_that_sets_another_preference_does_not_decide_the_protection() {
+        let mut prefs = Map::new();
+        prefs.insert(
+            "browser.safebrowsing.malware.enabled".to_owned(),
+            Value::Bool(false),
+        );
+        let other = json!({"policies":{"Preferences":{"browser.startup.page":1}}});
+        assert_eq!(
+            firefox_state_source(&prefs, &other),
+            (Protection::Off, false)
+        );
+        // A locked value of the policy decides.
+        let locked = json!({"policies":{"Preferences":{"browser.safebrowsing.malware.enabled":
+            {"Value":false,"Status":"locked"}}}});
+        assert_eq!(
+            firefox_state_source(&Map::new(), &locked),
+            (Protection::Off, true)
+        );
+        // A default value of the policy does not decide when the profile sets the key.
+        let default = json!({"policies":{"Preferences":{"browser.safebrowsing.malware.enabled":
+            {"Value":true,"Status":"default"}}}});
+        assert_eq!(
+            firefox_state_source(&prefs, &default),
+            (Protection::Off, false)
+        );
     }
 }
 

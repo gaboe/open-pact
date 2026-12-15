@@ -111,21 +111,19 @@ fn reading_of(value: &'static str, causes: fn(&str) -> Vec<Cause>) -> Reading {
 
 /// `screen_lock@1`, with the facts behind the value.
 pub fn screen_lock_reading() -> Reading {
-    let desktop = desktop_name();
-    let lock = lock(&desktop);
+    let (lock, causes) = lock(&desktop_name());
     Reading {
         value: lock.bucket().into(),
-        causes: lock_causes(&desktop, lock),
+        causes,
     }
 }
 
 /// `screen_lock@2`: the same setting in whole minutes, with the facts behind the value.
 pub fn screen_lock_minutes_reading() -> Reading {
-    let desktop = desktop_name();
-    let lock = lock(&desktop);
+    let (lock, causes) = lock(&desktop_name());
     Reading {
         value: lock.minutes(),
-        causes: lock_causes(&desktop, lock),
+        causes,
     }
 }
 
@@ -143,39 +141,39 @@ fn is_gnome(desktop: &str) -> bool {
     desktop.contains("gnome") || desktop.contains("ubuntu")
 }
 
-/// The facts behind a screen lock: it is off, it waits longer than the 5 min bucket, or the desktop
-/// is not one the check reads. A lock that passes has none.
+/// The facts behind a screen lock: it is off, it locks after `secs`, or the desktop is not one the
+/// check reads. A lock that cannot be read on GNOME or KDE has none.
 fn lock_causes(desktop: &str, lock: Lock) -> Vec<Cause> {
     match lock {
         Lock::None => vec![Cause::LockOff {
             desktop: desktop.to_owned(),
         }],
-        Lock::Seconds(secs) if secs > 300 => vec![Cause::LockAfter { secs }],
+        Lock::Seconds(secs) => vec![Cause::LockAfter { secs }],
+        Lock::Unknown if desktop.is_empty() => vec![Cause::DesktopNotNamed],
         Lock::Unknown if !is_kde(desktop) && !is_gnome(desktop) => {
-            let name = if desktop.is_empty() {
-                "(not set)"
-            } else {
-                desktop
-            };
             vec![Cause::DesktopNotChecked {
-                desktop: name.to_owned(),
+                desktop: desktop.to_owned(),
             }]
         }
-        _ => Vec::new(),
+        Lock::Unknown => Vec::new(),
     }
 }
 
-fn lock(desktop: &str) -> Lock {
+/// The lock of `desktop` and the facts behind it.
+fn lock(desktop: &str) -> (Lock, Vec<Cause>) {
     if is_kde(desktop) {
-        let Some(home) = std::env::var_os("HOME") else {
-            return Lock::Unknown;
+        let lock = match std::env::var_os("HOME") {
+            None => Lock::Unknown,
+            Some(home) => {
+                let path = std::path::Path::new(&home).join(".config/kscreenlockerrc");
+                match fs::read_to_string(path) {
+                    Ok(text) => kscreenlocker_lock(&text),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => kscreenlocker_lock(""),
+                    Err(_) => Lock::Unknown,
+                }
+            }
         };
-        let path = std::path::Path::new(&home).join(".config/kscreenlockerrc");
-        return match fs::read_to_string(path) {
-            Ok(text) => kscreenlocker_lock(&text),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => kscreenlocker_lock(""),
-            Err(_) => Lock::Unknown,
-        };
+        return (lock, lock_causes(desktop, lock));
     }
     if is_gnome(desktop) {
         let get = |schema: &str, key: &str| run("gsettings", &["get", schema, key]);
@@ -184,11 +182,29 @@ fn lock(desktop: &str) -> Lock {
             get("org.gnome.desktop.session", "idle-delay"),
             get("org.gnome.desktop.screensaver", "lock-delay"),
         ) else {
-            return Lock::Unknown;
+            return (Lock::Unknown, Vec::new());
         };
-        return gnome_lock_state(&enabled, &idle, &delay);
+        return gnome_lock(desktop, &enabled, &idle, &delay);
     }
-    Lock::Unknown
+    (Lock::Unknown, lock_causes(desktop, Lock::Unknown))
+}
+
+/// The GNOME lock from its three settings, and the setting that decides it: the lock is off, the
+/// screen never goes idle, or the two times add up.
+fn gnome_lock(
+    desktop: &str,
+    lock_enabled: &str,
+    idle_delay: &str,
+    lock_delay: &str,
+) -> (Lock, Vec<Cause>) {
+    let lock = gnome_lock_state(lock_enabled, idle_delay, lock_delay);
+    let never_idle = lock == Lock::None && gsettings_bool(lock_enabled) == Some(true);
+    let causes = if never_idle {
+        vec![Cause::ScreenNeverIdle]
+    } else {
+        lock_causes(desktop, lock)
+    };
+    (lock, causes)
 }
 
 pub fn os_supported_reading() -> Reading {
@@ -369,8 +385,8 @@ fn hash_with<D: sha2::Digest>(mut input: impl Read) -> Option<IndexDigest> {
     })
 }
 
-pub fn os_patch_age_days() -> open_pact_core::ControlValue {
-    patch_age(&System, OffsetDateTime::now_utc())
+pub fn os_patch_age_days_reading() -> Reading {
+    patch_reading(&System, OffsetDateTime::now_utc())
 }
 
 /// What the package manager says about outstanding security updates. Only `Clear` lets the date
@@ -382,12 +398,18 @@ enum SecurityUpdates {
     Unknown,
 }
 
-/// The age of the last whole-system upgrade, or `unknown` unless the security query ran, exited
-/// zero and showed nothing outstanding.
+#[cfg(test)]
 fn patch_age(
     host: &(impl PackageHost + Sync),
     now: OffsetDateTime,
 ) -> open_pact_core::ControlValue {
+    patch_reading(host, now).value
+}
+
+/// The age of the last whole-system upgrade, or `unknown` unless the security query ran, exited
+/// zero and showed nothing outstanding. The causes name the date of that upgrade, or the security
+/// updates that wait.
+fn patch_reading(host: &(impl PackageHost + Sync), now: OffsetDateTime) -> Reading {
     let (last, updates) = match host.read(APT_HISTORY) {
         Some(text) => (
             first_upgrade_date(
@@ -404,8 +426,17 @@ fn patch_age(
         ),
     };
     match (updates, last) {
-        (SecurityUpdates::Clear, Some(date)) => buckets::patch_age(date, now.date()),
-        _ => "unknown".into(),
+        (SecurityUpdates::Clear, Some(date)) => Reading {
+            value: buckets::patch_age(date, now.date()),
+            causes: vec![Cause::LastUpgradeAt {
+                date: date.to_string(),
+            }],
+        },
+        (SecurityUpdates::Pending, _) => Reading {
+            value: "unknown".into(),
+            causes: vec![Cause::SecurityUpdatesPending],
+        },
+        _ => Reading::from(open_pact_core::ControlValue::from("unknown")),
     }
 }
 
@@ -883,12 +914,11 @@ impl StorageGroup {
         })
     }
 
-    /// The device and where it is used, for the card: "sda3 (swap)" or "sdb1 (/home)".
+    /// The device and where it is used, for the card: "sda3 (swap)" or "sdb1 (/home)". Only a
+    /// device in scope gets a label, and it is swap or mounted.
     fn label(&self) -> String {
         let used = if self.is_swap() {
             "swap"
-        } else if self.mount.is_empty() {
-            "not mounted"
         } else {
             self.mount.as_str()
         };
@@ -2080,6 +2110,37 @@ ID Command line                          Date and time       Action(s) Altered
         }
     }
 
+    #[test]
+    fn the_patch_age_names_the_last_upgrade_or_the_waiting_security_updates() {
+        let today = now();
+        let lists = [SECURITY_LISTS, RELEASE_POCKET];
+        let clear = patch_reading(&apt_host(&lists, Some((true, APT_CLEAR))), today);
+        assert!(
+            matches!(clear.causes.as_slice(), [Cause::LastUpgradeAt { date }] if date.len() == 10),
+            "{:?}",
+            clear.causes
+        );
+        let pending = patch_reading(
+            &apt_host(
+                &lists,
+                Some((
+                    true,
+                    "Inst fictional-lib [1.0] (1.1 Fictional:1/stable-security [amd64])\n",
+                )),
+            ),
+            today,
+        );
+        assert_eq!(pending.value, "unknown");
+        assert_eq!(pending.causes, vec![Cause::SecurityUpdatesPending]);
+        // A query that did not run says nothing about waiting updates.
+        let failed = patch_reading(
+            &apt_host(&lists, Some((false, "E: Could not open lock file\n"))),
+            today,
+        );
+        assert_eq!(failed.value, "unknown");
+        assert!(failed.causes.is_empty());
+    }
+
     /// R4-M1: with old or expired security lists, an empty simulation proves nothing. The
     /// archive may hold a security update the lists do not show yet.
     #[test]
@@ -3064,7 +3125,37 @@ mod cause_tests {
             lock_text("GNOME", Lock::Seconds(1200)),
             vec![Cause::LockAfter { secs: 1200 }]
         );
-        assert!(lock_text("GNOME", Lock::Seconds(300)).is_empty());
+        // The cause names the time even when it passes, so a limit under 5 min has a cause too.
+        assert_eq!(
+            lock_text("GNOME", Lock::Seconds(180)),
+            vec![Cause::LockAfter { secs: 180 }]
+        );
+    }
+
+    #[test]
+    fn a_gnome_lock_that_is_on_and_never_starts_has_its_own_cause() {
+        let on_never = gnome_lock("GNOME", "true\n", "uint32 0\n", "uint32 0\n");
+        assert_eq!(on_never.0, Lock::None);
+        assert_eq!(on_never.1, vec![Cause::ScreenNeverIdle]);
+        let off = gnome_lock("GNOME", "false\n", "uint32 300\n", "uint32 0\n");
+        assert_eq!(
+            off.1,
+            vec![Cause::LockOff {
+                desktop: "GNOME".into()
+            }]
+        );
+        let slow = gnome_lock("GNOME", "true\n", "uint32 180\n", "uint32 0\n");
+        assert_eq!(
+            slow,
+            (Lock::Seconds(180), vec![Cause::LockAfter { secs: 180 }])
+        );
+        // The value does not change: the buckets and minutes are the ones of before.
+        assert_eq!(on_never.0.bucket(), "none");
+    }
+
+    #[test]
+    fn a_session_that_names_no_desktop_has_its_own_cause() {
+        assert_eq!(lock_text("", Lock::Unknown), vec![Cause::DesktopNotNamed]);
     }
 
     #[test]

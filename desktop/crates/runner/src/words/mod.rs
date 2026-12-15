@@ -3348,6 +3348,10 @@ mod cause_words_tests {
             ("web_protection", "unknown", Os::Linux),
             ("log_oldest_record_days", "unknown", Os::Linux),
             ("log_oldest_record_days", "5", Os::Linux),
+            ("os_patch_age_days", "unknown", Os::Linux),
+            ("os_patch_age_days", "40", Os::Linux),
+            ("password_set", "unknown", Os::Linux),
+            ("disk_encryption", "partial", Os::Linux),
             ("auto_login", "on", Os::Linux),
             ("uptime_days", "3", Os::Linux),
             ("work_account", "admin", Os::Linux),
@@ -3355,9 +3359,15 @@ mod cause_words_tests {
         for (check, value, os) in cases {
             let rule = format!("builtin:{check}@2");
             for required in [Some(&limit), None] {
-                for cause in Cause::examples() {
+                // Each cause alone, and no cause: the steps of the value itself.
+                let mut sets: Vec<Vec<Cause>> = Cause::examples()
+                    .into_iter()
+                    .map(|cause| vec![cause])
+                    .collect();
+                sets.push(Vec::new());
+                for causes in sets {
                     let fix =
-                        open_pact_client::fix_for_rule(&rule, check, value, os, required, &[cause]);
+                        open_pact_client::fix_for_rule(&rule, check, value, os, required, &causes);
                     texts.extend(fix.map(|fix| fix.steps.into_owned()));
                 }
             }

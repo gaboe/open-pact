@@ -1720,7 +1720,7 @@ const LIBRARY: &[(&str, &str)] = &[
         "This system has no built-in remote wipe that the app can check. Tell IT.",
     ),
     (
-        "Encrypt the root volume with LUKS. This usually needs a reinstall or a supported conversion tool.",
+        "Encrypt every disk that holds data with LUKS ('lsblk' shows which ones have no encryption). This usually needs a reinstall or a supported conversion tool.",
         "Ask IT to encrypt the disk.",
     ),
     (

@@ -632,12 +632,12 @@ pub fn why_admin_check() -> ClaimReport {
     )
 }
 
-/// A Linux screen lock that is off on GNOME: the card says why, and opens the GNOME privacy page.
+/// A Linux screen lock that is off on GNOME: the card says why, and opens the GNOME Screen Lock page.
 pub fn report_why_linux() -> Report {
     why_report(
         Os::Linux,
         "screen_lock = none, max 5 required",
-        "Turn on the automatic screen lock. GNOME: Settings > Privacy > Screen Lock, turn on Automatic Screen Lock, and set the delay. KDE: System Settings > Screen Locking, turn on Lock screen automatically. Ask IT for the longest time it allows.",
+        "Turn on the automatic screen lock. GNOME: Settings > Privacy > Screen Lock, turn on Automatic Screen Lock, and set the delay. KDE: System Settings > Screen Locking, turn on Lock screen automatically. The screen must lock after 5 min or less.",
         "screen_lock",
         ControlValue::from("none"),
     )

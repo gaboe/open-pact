@@ -31,8 +31,13 @@ pub enum Cause {
     LockOff { desktop: String },
     /// Linux screen lock: the screen locks `secs` after the last input.
     LockAfter { secs: u64 },
+    /// GNOME screen lock: the lock is on, and the screen never goes idle (Blank Screen is Never),
+    /// so the lock never starts.
+    ScreenNeverIdle,
     /// Linux screen lock: the desktop is one that the client does not read.
     DesktopNotChecked { desktop: String },
+    /// Linux screen lock: the session names no desktop, so the client cannot tell which lock to read.
+    DesktopNotNamed,
     /// Linux disk encryption: these local devices hold data with no encryption layer above them.
     UnencryptedDevices { names: String },
     /// Linux firewall: firewalld and ufw both report that they are not running.
@@ -84,6 +89,11 @@ pub enum Cause {
     AdminAccount,
     /// The computer was last started on `date` (YYYY-MM-DD).
     BootedAt { date: String },
+    /// Linux patch age: the package manager lists security updates that are not installed.
+    SecurityUpdatesPending,
+    /// Linux patch age: the last whole-system upgrade in the package history is from `date`
+    /// (YYYY-MM-DD).
+    LastUpgradeAt { date: String },
     /// A kind that a newer client wrote. The card shows no line for it.
     #[serde(other)]
     Other,
@@ -132,9 +142,15 @@ impl fmt::Display for Cause {
             Cause::LockAfter { secs } => {
                 write!(f, "The screen locks {} after the last input.", span(*secs))
             }
+            Cause::ScreenNeverIdle => f.write_str(
+                "The screen never goes idle, because Blank Screen is set to Never. The automatic lock never starts.",
+            ),
             Cause::DesktopNotChecked { desktop } => write!(
                 f,
                 "The client does not read the screen lock of {desktop}. It reads GNOME and KDE only."
+            ),
+            Cause::DesktopNotNamed => f.write_str(
+                "The session names no desktop, so the client cannot tell which screen lock to read. It reads GNOME and KDE only.",
             ),
             Cause::UnencryptedDevices { names } => write!(
                 f,
@@ -215,6 +231,12 @@ impl fmt::Display for Cause {
             Cause::BootedAt { date } => {
                 write!(f, "The computer was last started on {date}.")
             }
+            Cause::SecurityUpdatesPending => f.write_str(
+                "The package manager lists security updates that are not installed.",
+            ),
+            Cause::LastUpgradeAt { date } => {
+                write!(f, "The last full upgrade in the package history is from {date}.")
+            }
             Cause::Other => Ok(()),
         }
     }
@@ -237,9 +259,11 @@ impl Cause {
                 desktop: "GNOME".into(),
             },
             Cause::LockAfter { secs: 1200 },
+            Cause::ScreenNeverIdle,
             Cause::DesktopNotChecked {
                 desktop: "XFCE".into(),
             },
+            Cause::DesktopNotNamed,
             Cause::UnencryptedDevices {
                 names: "sda3 (swap), sdb1 (/home)".into(),
             },
@@ -258,6 +282,12 @@ impl Cause {
             Cause::HardwareKeyOnly {
                 source: "TPM2".into(),
             },
+            Cause::HardwareKeyOnly {
+                source: "FIDO2".into(),
+            },
+            Cause::HardwareKeyOnly {
+                source: "Clevis".into(),
+            },
             Cause::LuksInKernelCmdline,
             Cause::TryEmptyPassword,
             Cause::UpdateTimerOff {
@@ -265,6 +295,9 @@ impl Cause {
             },
             Cause::UpdatesDownloadOnly {
                 unit: "dnf-automatic-install.timer".into(),
+            },
+            Cause::UpdatesDownloadOnly {
+                unit: "dnf5-automatic.timer".into(),
             },
             Cause::ClamavNoDatabase,
             Cause::ClamavDatabaseFrom {
@@ -294,6 +327,10 @@ impl Cause {
             Cause::BootedAt {
                 date: "2026-12-01".into(),
             },
+            Cause::SecurityUpdatesPending,
+            Cause::LastUpgradeAt {
+                date: "2026-11-20".into(),
+            },
             Cause::Other,
         ]
     }
@@ -307,16 +344,19 @@ pub(crate) fn lock_policy_command(secs: u64) -> String {
     )
 }
 
-/// The command that adds a passphrase to the root volume, for an administrator terminal. The app
-/// shows and copies it; it never runs it.
-pub(crate) fn cryptenroll_command() -> &'static str {
-    "sudo systemd-cryptenroll --password <device>"
-}
-
-/// The command that starts ClamAV's service, for an administrator terminal. The app shows it and
-/// copies it; it never runs it.
-pub(crate) fn clamav_enable_command() -> &'static str {
-    "sudo systemctl enable --now clamav-daemon"
+/// The command that replaces the TPM2 or FIDO2 key of a LUKS device with one that asks for a PIN,
+/// for an administrator terminal. The app shows and copies it; it never runs it. `None` for a
+/// key that the command cannot replace.
+pub(crate) fn cryptenroll_command(source: &str) -> Option<&'static str> {
+    match source {
+        "TPM2" => Some(
+            "sudo systemd-cryptenroll --wipe-slot=tpm2 --tpm2-device=auto --tpm2-with-pin=yes <device>",
+        ),
+        "FIDO2" => Some(
+            "sudo systemd-cryptenroll --wipe-slot=fido2 --fido2-device=auto --fido2-with-pin=yes <device>",
+        ),
+        _ => None,
+    }
 }
 
 /// A page of the system settings that an app can open for the owner. The list is closed: an app
@@ -325,7 +365,7 @@ pub(crate) fn clamav_enable_command() -> &'static str {
 pub enum Pane {
     /// The Windows screen saver settings.
     WindowsScreenSaver,
-    /// The GNOME privacy page, which holds the automatic screen lock.
+    /// The GNOME Screen Lock page of the Privacy settings.
     GnomeScreenLock,
     /// The KDE screen locking page.
     KdeScreenLocking,
@@ -349,36 +389,40 @@ mod tests {
             Cause::SaverFileMissing => 7,
             Cause::LockOff { .. } => 8,
             Cause::LockAfter { .. } => 9,
-            Cause::DesktopNotChecked { .. } => 10,
-            Cause::UnencryptedDevices { .. } => 11,
-            Cause::FirewallOff => 12,
-            Cause::FirewallNotRead => 13,
-            Cause::SecureBootOff => 14,
-            Cause::ClamavInactive => 15,
-            Cause::AutoLoginOn => 16,
-            Cause::DistroEnded { .. } => 17,
-            Cause::DistroNotChecked { .. } => 18,
-            Cause::NoLuks => 19,
-            Cause::HardwareKeyOnly { .. } => 20,
-            Cause::LuksInKernelCmdline => 21,
-            Cause::TryEmptyPassword => 22,
-            Cause::UpdateTimerOff { .. } => 23,
-            Cause::UpdatesDownloadOnly { .. } => 24,
-            Cause::ClamavNoDatabase => 25,
-            Cause::ClamavDatabaseFrom { .. } => 26,
-            Cause::BrowserOff { .. } => 27,
-            Cause::BrowserUnreadable { .. } => 28,
-            Cause::SandboxedBrowser { .. } => 29,
-            Cause::NoBrowser => 30,
-            Cause::JournalOldest { .. } => 31,
-            Cause::AdminAccount => 32,
-            Cause::BootedAt { .. } => 33,
-            Cause::Other => 34,
+            Cause::ScreenNeverIdle => 10,
+            Cause::DesktopNotChecked { .. } => 11,
+            Cause::DesktopNotNamed => 12,
+            Cause::UnencryptedDevices { .. } => 13,
+            Cause::FirewallOff => 14,
+            Cause::FirewallNotRead => 15,
+            Cause::SecureBootOff => 16,
+            Cause::ClamavInactive => 17,
+            Cause::AutoLoginOn => 18,
+            Cause::DistroEnded { .. } => 19,
+            Cause::DistroNotChecked { .. } => 20,
+            Cause::NoLuks => 21,
+            Cause::HardwareKeyOnly { .. } => 22,
+            Cause::LuksInKernelCmdline => 23,
+            Cause::TryEmptyPassword => 24,
+            Cause::UpdateTimerOff { .. } => 25,
+            Cause::UpdatesDownloadOnly { .. } => 26,
+            Cause::ClamavNoDatabase => 27,
+            Cause::ClamavDatabaseFrom { .. } => 28,
+            Cause::BrowserOff { .. } => 29,
+            Cause::BrowserUnreadable { .. } => 30,
+            Cause::SandboxedBrowser { .. } => 31,
+            Cause::NoBrowser => 32,
+            Cause::JournalOldest { .. } => 33,
+            Cause::AdminAccount => 34,
+            Cause::BootedAt { .. } => 35,
+            Cause::SecurityUpdatesPending => 36,
+            Cause::LastUpgradeAt { .. } => 37,
+            Cause::Other => 38,
         }
     }
 
     /// The number of variants, `Other` included.
-    const VARIANTS: usize = 35;
+    const VARIANTS: usize = 39;
 
     #[test]
     fn every_cause_has_one_example() {
@@ -412,6 +456,19 @@ mod tests {
         assert_eq!(span(30), "30 s");
         assert_eq!(span(300), "5 min");
         assert_eq!(span(305), "5 min 5 s");
+    }
+
+    /// A sentence that the app words in Czech holds no English label of its own: a name, a path or a
+    /// number is data, and a placeholder such as "(not set)" is not.
+    #[test]
+    fn no_sentence_holds_an_english_label_of_its_own() {
+        for cause in Cause::examples() {
+            let sentence = cause.to_string();
+            for label in ["(not set)", "not mounted"] {
+                assert!(!sentence.contains(label), "{sentence}");
+            }
+        }
+        assert!(Cause::DesktopNotNamed.to_string().contains("no desktop"));
     }
 
     #[test]

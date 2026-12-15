@@ -73,20 +73,23 @@ pub fn preboot_auth_reading() -> Reading {
     .filter(|r| r.success) else {
         return unknown(Vec::new());
     };
-    let root = is_root();
     let mut needs_admin = false;
     let mut kinds = Vec::new();
     let unlock = inspect_tree(&output.text, |device, mapping| {
-        let metadata = run_status("cryptsetup", &["luksDump", "--dump-json-metadata", device])
-            .filter(|r| r.success);
-        match &metadata {
-            None => needs_admin |= !root,
-            Some(found) => kinds.extend(hardware_kind(&found.text)),
-        }
-        unlock_from(
+        let ran = run_status("cryptsetup", &["luksDump", "--dump-json-metadata", device]);
+        // Only the refusal of cryptsetup itself shows that this run lacks the rights.
+        needs_admin |= ran
+            .as_ref()
+            .is_some_and(|r| !r.success && permission_denied(&r.text));
+        let metadata = ran.filter(|r| r.success);
+        let unlock = unlock_from(
             config.key(mapping),
             metadata.as_ref().map(|r| r.text.as_str()),
-        )
+        );
+        if unlock == Unlock::Hardware {
+            kinds.extend(metadata.and_then(|found| hardware_kind(&found.text)));
+        }
+        unlock
     });
     Reading {
         value: unlock.value(),
@@ -119,7 +122,8 @@ fn unlock_causes(unlock: Unlock, kinds: &[&str], try_empty: bool, needs_admin: b
     }
 }
 
-/// The hardware key of a LUKS device, from the token types in its metadata.
+/// The hardware key of a LUKS device that opens it with no PIN, from the token types in its
+/// metadata. A key that asks for a PIN does not make the unlock hardware only.
 fn hardware_kind(text: &str) -> Option<&'static str> {
     let metadata: Value = serde_json::from_str(text).ok()?;
     metadata
@@ -127,16 +131,26 @@ fn hardware_kind(text: &str) -> Option<&'static str> {
         .as_object()?
         .values()
         .find_map(|token| match token.get("type")?.as_str()? {
-            "systemd-tpm2" => Some("TPM2"),
-            "systemd-fido2" => Some("FIDO2"),
+            "systemd-tpm2" if token.get("tpm2-pin").and_then(Value::as_bool) != Some(true) => {
+                Some("TPM2")
+            }
+            "systemd-fido2"
+                if token
+                    .get("fido2-clientPin-required")
+                    .and_then(Value::as_bool)
+                    != Some(true) =>
+            {
+                Some("FIDO2")
+            }
             "clevis" => Some("Clevis"),
             _ => None,
         })
 }
 
-/// Whether the run has root. A LUKS header needs root to read on most systems.
-fn is_root() -> bool {
-    run_status("id", &["-u"]).is_some_and(|r| r.success && r.text.trim() == "0")
+/// Whether the text of a failed `cryptsetup` says that the account may not read the device.
+fn permission_denied(text: &str) -> bool {
+    let text = text.to_ascii_lowercase();
+    text.contains("permission denied") || text.contains("operation not permitted")
 }
 
 /// `cryptsetup_json` is None when the cryptsetup call failed. Then the tokens are unknown, so the
@@ -547,6 +561,53 @@ mod tests {
             parse_metadata(r#"{"keyslots":{},"tokens":{}}"#),
             Unlock::Unknown
         );
+    }
+
+    #[test]
+    fn only_a_refusal_of_cryptsetup_shows_missing_rights() {
+        assert!(permission_denied(
+            "Cannot open device /dev/sda3, permission denied.\n"
+        ));
+        assert!(permission_denied("Operation not permitted"));
+        // A missing tool, a header that is no LUKS header or a crash show nothing about rights.
+        assert!(!permission_denied(
+            "Device /dev/sda3 is not a valid LUKS device."
+        ));
+        assert!(!permission_denied(""));
+    }
+
+    #[test]
+    fn the_key_that_makes_the_unlock_hardware_only_is_one_with_no_pin() {
+        let tokens =
+            |tokens: Value| json!({"keyslots":{"0":{},"1":{}},"tokens":tokens}).to_string();
+        let tpm2_pin = json!({"type":"systemd-tpm2","keyslots":["0"],"tpm2-pin":true});
+        let fido2 =
+            json!({"type":"systemd-fido2","keyslots":["1"],"fido2-clientPin-required":false});
+        assert_eq!(
+            hardware_kind(&tokens(json!({"0":tpm2_pin, "1":fido2}))),
+            Some("FIDO2")
+        );
+        assert_eq!(hardware_kind(&tokens(json!({"0":tpm2_pin}))), None);
+        let tpm2 = json!({"type":"systemd-tpm2","keyslots":["0"],"tpm2-pin":false});
+        assert_eq!(hardware_kind(&tokens(json!({"0":tpm2}))), Some("TPM2"));
+    }
+
+    #[test]
+    fn a_password_slot_next_to_a_key_without_pin_leaves_the_unlock_hardware_only() {
+        // The step must replace the key: adding a password slot does not change the value.
+        let metadata = json!({
+            "keyslots":{"0":{},"1":{}},
+            "tokens":{"0":{"type":"systemd-tpm2","keyslots":["0"],"tpm2-pin":false}}
+        })
+        .to_string();
+        assert_eq!(parse_metadata(&metadata), Unlock::Hardware);
+        // The key with a PIN, and no other slot, reads as a secret.
+        let with_pin = json!({
+            "keyslots":{"0":{}},
+            "tokens":{"0":{"type":"systemd-tpm2","keyslots":["0"],"tpm2-pin":true}}
+        })
+        .to_string();
+        assert_eq!(parse_metadata(&with_pin), Unlock::Secret);
     }
 
     #[test]

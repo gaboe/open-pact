@@ -183,7 +183,7 @@ macro_rules! reading {
 }
 
 /// A reading with a value and no causes.
-#[cfg(any(target_os = "macos", target_os = "linux", test))]
+#[cfg(any(target_os = "macos", test))]
 fn plain(value: impl Into<ControlValue>) -> Reading {
     Reading::from(value.into())
 }
@@ -288,7 +288,10 @@ const LINUX: Registry = &[
         }
     }),
     ("os_supported", reading!(linux::os_supported_reading)),
-    ("os_patch_age_days", ignore_input!(linux::os_patch_age_days)),
+    (
+        "os_patch_age_days",
+        reading!(linux::os_patch_age_days_reading),
+    ),
     ("password_set", ignore_input!(common::unknown)),
     ("auto_login", reading!(linux::auto_login_reading)),
     ("secure_boot", reading!(linux::secure_boot_reading)),
@@ -477,7 +480,9 @@ fn legacy_registry(os: Os) -> LegacyRegistry {
         ("gatekeeper", common::not_applicable),
         ("screen_lock", || linux::screen_lock_reading().value),
         ("os_supported", || linux::os_supported_reading().value),
-        ("os_patch_age_days", linux::os_patch_age_days),
+        ("os_patch_age_days", || {
+            linux::os_patch_age_days_reading().value
+        }),
         ("password_set", common::unknown),
         ("auto_login", || linux::auto_login_reading().value),
         ("secure_boot", || linux::secure_boot_reading().value),

@@ -412,19 +412,32 @@ pub fn log_oldest_record_days_reading() -> Reading {
             "--output-fields=__REALTIME_TIMESTAMP",
             "--lines=+1",
         ],
-    )
-    .filter(|r| r.success) else {
+    ) else {
         return Reading::from(ControlValue::from("unknown"));
     };
+    if !output.success {
+        // A run that failed gives no value. A refusal of the whole journal still tells why.
+        return Reading {
+            value: ControlValue::from("unknown"),
+            causes: journal_access_causes(&output.text),
+        };
+    }
     parse_journal_reading(&output.text, OffsetDateTime::now_utc())
+}
+
+/// `NeedsAdmin` when the text of journalctl says that the account may read none or part of the
+/// system journal.
+fn journal_access_causes(text: &str) -> Vec<Cause> {
+    if text.contains("not seeing messages") || text.contains("insufficient permissions") {
+        vec![Cause::NeedsAdmin]
+    } else {
+        Vec::new()
+    }
 }
 
 fn parse_journal_reading(text: &str, now: OffsetDateTime) -> Reading {
     // Do not suppress journalctl warnings: a permission warning means partial visibility.
-    let mut causes = Vec::new();
-    if text.contains("not seeing messages") {
-        causes.push(Cause::NeedsAdmin);
-    }
+    let mut causes = journal_access_causes(text);
     let unknown = |causes: Vec<Cause>| Reading {
         value: ControlValue::from("unknown"),
         causes,
@@ -839,5 +852,18 @@ mod cause_tests {
         );
         assert_eq!(hinted.value, "unknown");
         assert_eq!(hinted.causes, vec![Cause::NeedsAdmin]);
+    }
+
+    #[test]
+    fn a_refusal_of_the_whole_journal_is_a_missing_right_and_no_other_failure_is() {
+        assert_eq!(
+            journal_access_causes(
+                "No journal files were opened due to insufficient permissions.\n"
+            ),
+            vec![Cause::NeedsAdmin]
+        );
+        for text in ["", "Failed to open journal: No such file or directory\n"] {
+            assert!(journal_access_causes(text).is_empty(), "{text}");
+        }
     }
 }

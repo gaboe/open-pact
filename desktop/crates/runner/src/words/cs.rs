@@ -1712,8 +1712,8 @@ const LIBRARY: &[(&str, &str)] = &[
         "Zapněte BitLocker: Nastavení > Ochrana osobních údajů a zabezpečení > Šifrování zařízení.",
     ),
     (
-        "Encrypt the root volume with LUKS. This usually needs a reinstall or a supported conversion tool.",
-        "Požádejte IT o zašifrování disku.",
+        "Encrypt every disk that holds data with LUKS ('lsblk' shows which ones have no encryption). This usually needs a reinstall or a supported conversion tool.",
+        "Zašifrujte každý disk s daty pomocí LUKS ('lsblk' ukáže, které disky šifrování nemají). Obvykle je k tomu potřeba nová instalace nebo podporovaný převodní nástroj.",
     ),
     (
         "Turn on the firewall: System Settings > Network > Firewall.",
@@ -1805,8 +1805,8 @@ const LIBRARY: &[(&str, &str)] = &[
         "Žádná služba firewallu nehlásí stav. Nainstalujte a zapněte jednu. Ubuntu: spusťte 'sudo apt install ufw' a poté 'sudo ufw enable'. Fedora: spusťte 'sudo dnf install firewalld' a poté 'sudo systemctl enable --now firewalld'.",
     ),
     (
-        "The ClamAV service is not running. Install it and turn it on: run 'sudo apt install clamav-daemon' and then 'sudo systemctl enable --now clamav-daemon'.",
-        "Služba ClamAV neběží. Nainstalujte ji a zapněte: spusťte 'sudo apt install clamav-daemon' a poté 'sudo systemctl enable --now clamav-daemon'.",
+        "The ClamAV service is not running. Install it and turn it on. Ubuntu: run 'sudo apt install clamav-daemon' and then 'sudo systemctl enable --now clamav-daemon'. Fedora: run 'sudo dnf install clamd' and then 'sudo systemctl enable --now clamd@scan'.",
+        "Služba ClamAV neběží. Nainstalujte ji a zapněte. Ubuntu: spusťte 'sudo apt install clamav-daemon' a poté 'sudo systemctl enable --now clamav-daemon'. Fedora: spusťte 'sudo dnf install clamd' a poté 'sudo systemctl enable --now clamd@scan'.",
     ),
     (
         "Upgrade to a release that still receives security updates. Ubuntu: run 'sudo do-release-upgrade'. Fedora: follow the Fedora upgrade guide, or ask IT.",
@@ -1877,24 +1877,64 @@ const LIBRARY: &[(&str, &str)] = &[
         "Počítač byl naposledy spuštěn {}.",
     ),
     (
-        "Encrypt the root volume with LUKS. This usually needs a reinstall or a supported conversion tool. Then add a passphrase that is asked at boot. Ask IT before you change a disk that holds company data.",
-        "Zašifrujte kořenový svazek pomocí LUKS. Obvykle je k tomu potřeba nová instalace nebo podporovaný převodní nástroj. Potom přidejte heslo, které se žádá při startu. Než změníte disk, který drží firemní data, zeptejte se IT.",
+        "The screen never goes idle, because Blank Screen is set to Never. The automatic lock never starts.",
+        "Obrazovka nikdy nepřejde do nečinnosti, protože vypnutí obrazovky je nastavené na Nikdy. Automatické zamykání se nikdy nespustí.",
     ),
     (
-        "Add a passphrase that is asked at boot, next to the hardware key. Replace <device> in the command with the root volume, for example /dev/sda3 (find it with lsblk), then follow the prompts of the command.",
-        "Přidejte heslo, které se žádá při startu, vedle hardwarového klíče. V příkazu nahraďte <device> kořenovým svazkem, například /dev/sda3 (najdete ho výpisem lsblk), a potom postupujte podle výzev příkazu.",
+        "The session names no desktop, so the client cannot tell which screen lock to read. It reads GNOME and KDE only.",
+        "Relace nejmenuje žádné prostředí, takže klient nepozná, který zámek obrazovky číst. Čte pouze GNOME a KDE.",
+    ),
+    (
+        "The package manager lists security updates that are not installed.",
+        "Správce balíčků uvádí bezpečnostní aktualizace, které nejsou nainstalované.",
+    ),
+    (
+        "The last full upgrade in the package history is from {}.",
+        "Poslední úplný upgrade v historii balíčků je z {}.",
+    ),
+    (
+        "This client cannot read whether the account has a password. Tell IT; nothing on this computer changes the result.",
+        "Tento klient neumí přečíst, zda má účet heslo. Řekněte to IT; nic na tomto počítači výsledek nezmění.",
+    ),
+    (
+        "Encrypt every device that holds the root volume or swap and has no LUKS encryption. This usually needs a reinstall or a supported conversion tool. Then add a passphrase that is asked at boot. Ask IT before you change a disk that holds company data.",
+        "Zašifrujte každé zařízení s kořenovým svazkem nebo odkládacím prostorem, které nemá šifrování LUKS. Obvykle je k tomu potřeba nová instalace nebo podporovaný převodní nástroj. Potom přidejte heslo, které se žádá při startu. Než změníte disk, který drží firemní data, zeptejte se IT.",
+    ),
+    (
+        "The check reads 'hardware key only' when a TPM2 key opens the volume with no PIN, even if a passphrase is also set, so a new passphrase does not change the value. Replace the TPM2 key with one that asks for a PIN: run the command below (needs systemd 251 or newer). Replace <device> in the command with the LUKS device under the root volume, for example /dev/sda3 (lsblk -s shows it), then follow the prompts of the command. Ask IT before you change the boot setup.",
+        "Kontrola čte 'jen hardwarový klíč', když svazek odemyká klíč TPM2 bez PIN, i když je nastavené také heslo, takže nové heslo hodnotu nezmění. Nahraďte klíč TPM2 klíčem, který žádá PIN: spusťte příkaz níže (vyžaduje systemd 251 nebo novější). V příkazu nahraďte <device> zařízením LUKS pod kořenovým svazkem, například /dev/sda3 (ukáže ho lsblk -s), a potom postupujte podle výzev příkazu. Než změníte nastavení startu, zeptejte se IT.",
+    ),
+    (
+        "The check reads 'hardware key only' when a FIDO2 key opens the volume with no PIN, even if a passphrase is also set, so a new passphrase does not change the value. Replace the FIDO2 key with one that asks for a PIN: run the command below. Replace <device> in the command with the LUKS device under the root volume, for example /dev/sda3 (lsblk -s shows it), then follow the prompts of the command. Ask IT before you change the boot setup.",
+        "Kontrola čte 'jen hardwarový klíč', když svazek odemyká klíč FIDO2 bez PIN, i když je nastavené také heslo, takže nové heslo hodnotu nezmění. Nahraďte klíč FIDO2 klíčem, který žádá PIN: spusťte příkaz níže. V příkazu nahraďte <device> zařízením LUKS pod kořenovým svazkem, například /dev/sda3 (ukáže ho lsblk -s), a potom postupujte podle výzev příkazu. Než změníte nastavení startu, zeptejte se IT.",
+    ),
+    (
+        "The check reads 'hardware key only' when a hardware key (TPM2, FIDO2 or Clevis) opens the volume with no PIN, even if a passphrase is also set, so a new passphrase does not change the value. Ask IT to replace that key with one that asks for a PIN, or to remove it so that a passphrase opens the volume.",
+        "Kontrola čte 'jen hardwarový klíč', když svazek odemyká hardwarový klíč (TPM2, FIDO2 nebo Clevis) bez PIN, i když je nastavené také heslo, takže nové heslo hodnotu nezmění. Požádejte IT, aby tento klíč nahradilo klíčem, který žádá PIN, nebo ho odebralo, aby svazek odemykalo heslo.",
     ),
     (
         "The kernel command line names a LUKS device, so the client cannot read the unlock method. Ask IT which key unlocks the root volume, and whether the boot options must name it.",
         "Příkazový řádek jádra jmenuje zařízení LUKS, takže klient nemůže přečíst způsob odemykání. Zeptejte se IT, který klíč odemyká kořenový svazek, a zda je třeba ho v bootovacích volbách uvádět.",
     ),
     (
-        "Remove try-empty-password from the entry of the root volume in /etc/crypttab, then add a passphrase that is asked at boot. Ask IT before you change the boot setup.",
-        "Odeberte try-empty-password z řádku kořenového svazku v /etc/crypttab a potom přidejte heslo, které se žádá při startu. Než změníte nastavení startu, zeptejte se IT.",
+        "Remove try-empty-password from the line in /etc/crypttab that has it, then add a passphrase that is asked at boot. Ask IT before you change the boot setup.",
+        "Odeberte try-empty-password z řádku v /etc/crypttab, který ho obsahuje, a potom přidejte heslo, které se žádá při startu. Než změníte nastavení startu, zeptejte se IT.",
     ),
     (
-        "Turn on automatic installation of security updates. Ubuntu: run 'sudo apt install unattended-upgrades' and then 'sudo dpkg-reconfigure -plow unattended-upgrades'. Fedora: set apply_updates = yes in the [commands] section of /etc/dnf/automatic.conf, then run 'sudo systemctl enable --now dnf-automatic-install.timer'.",
-        "Zapněte automatickou instalaci bezpečnostních aktualizací. Ubuntu: spusťte 'sudo apt install unattended-upgrades' a poté 'sudo dpkg-reconfigure -plow unattended-upgrades'. Fedora: v sekci [commands] souboru /etc/dnf/automatic.conf nastavte apply_updates = yes a poté spusťte 'sudo systemctl enable --now dnf-automatic-install.timer'.",
+        "Turn on automatic installation of security updates. Ubuntu: run 'sudo apt install unattended-upgrades' and then 'sudo dpkg-reconfigure -plow unattended-upgrades'. Fedora: set apply_updates = yes in the [commands] section of /etc/dnf/automatic.conf, then run 'sudo systemctl enable --now dnf5-automatic.timer'.",
+        "Zapněte automatickou instalaci bezpečnostních aktualizací. Ubuntu: spusťte 'sudo apt install unattended-upgrades' a poté 'sudo dpkg-reconfigure -plow unattended-upgrades'. Fedora: v sekci [commands] souboru /etc/dnf/automatic.conf nastavte apply_updates = yes a poté spusťte 'sudo systemctl enable --now dnf5-automatic.timer'.",
+    ),
+    (
+        "Turn on automatic installation of security updates: run 'sudo apt install unattended-upgrades' and then 'sudo dpkg-reconfigure -plow unattended-upgrades'.",
+        "Zapněte automatickou instalaci bezpečnostních aktualizací: spusťte 'sudo apt install unattended-upgrades' a poté 'sudo dpkg-reconfigure -plow unattended-upgrades'.",
+    ),
+    (
+        "Turn on automatic installation of security updates: set apply_updates = yes in the [commands] section of /etc/dnf/automatic.conf, then run 'sudo systemctl enable --now dnf5-automatic.timer'.",
+        "Zapněte automatickou instalaci bezpečnostních aktualizací: v sekci [commands] souboru /etc/dnf/automatic.conf nastavte apply_updates = yes a poté spusťte 'sudo systemctl enable --now dnf5-automatic.timer'.",
+    ),
+    (
+        "Turn on automatic installation of security updates: set apply_updates = yes in the [commands] section of /etc/dnf/automatic.conf, then run 'sudo systemctl enable --now dnf-automatic-install.timer'.",
+        "Zapněte automatickou instalaci bezpečnostních aktualizací: v sekci [commands] souboru /etc/dnf/automatic.conf nastavte apply_updates = yes a poté spusťte 'sudo systemctl enable --now dnf-automatic-install.timer'.",
     ),
     (
         "Install ClamAV and load its virus database. Ubuntu: run 'sudo apt install clamav' and then 'sudo freshclam'. Fedora: run 'sudo dnf install clamav clamav-update' and then 'sudo freshclam'.",
@@ -1937,12 +1977,28 @@ const LIBRARY: &[(&str, &str)] = &[
         "Spusťte klienta jako root, například přes sudo, aby mohl tuto hodnotu přečíst. Pokud kontrola musí běžet jako běžný uživatel, zeptejte se IT.",
     ),
     (
-        "Shorten the time before the screen locks. GNOME: Settings > Power, set Blank Screen to a short time, and Settings > Privacy > Screen Lock, set Lock Delay to a short time. KDE: System Settings > Screen Locking, set the time before the lock starts to a short time. Ask IT for the longest time it allows.",
-        "Zkraťte dobu, za kterou se obrazovka zamkne. GNOME: Nastavení > Napájení, nastavte Vypnutí obrazovky na krátkou dobu, a Nastavení > Soukromí > Zamykání obrazovky, nastavte Prodlevu zamknutí na krátkou dobu. KDE: Nastavení systému > Zamykání obrazovky, nastavte dobu před zamknutím na krátkou dobu. Zeptejte se IT, jakou nejdelší dobu povoluje.",
+        "Shorten the time before the screen locks. GNOME: the check adds two times. Set Screen Blank in Settings > Power (Blank Screen in older versions) and Automatic Screen Lock Delay in Settings > Privacy > Screen Lock to short times. KDE: System Settings > Screen Locking, set the time before the lock starts to a short time. Ask IT for the longest time it allows.",
+        "Zkraťte dobu, za kterou se obrazovka zamkne. GNOME: kontrola sčítá dvě doby. Nastavte Vypnutí obrazovky v Nastavení > Napájení (ve starších verzích Zhasnutí obrazovky) a Prodlevu automatického zamknutí obrazovky v Nastavení > Soukromí > Zamykání obrazovky na krátké doby. KDE: Nastavení systému > Zamykání obrazovky, nastavte dobu před zamknutím na krátkou dobu. Zeptejte se IT, jakou nejdelší dobu povoluje.",
     ),
     (
-        "Turn off automatic login. GNOME: Settings > Users, unlock, and set Automatic Login to Off. KDE: System Settings > Login Screen (SDDM), and clear the automatic login user. Ask IT if the login setup is managed.",
-        "Vypněte automatické přihlašování. GNOME: Nastavení > Uživatelé, odemkněte a nastavte Automatické přihlášení na Vypnuto. KDE: Nastavení systému > Přihlašovací obrazovka (SDDM), a zrušte uživatele pro automatické přihlášení. Pokud je přihlašování spravované, zeptejte se IT.",
+        "The screen never goes idle, so the automatic lock never starts. GNOME: in Settings > Power, set Screen Blank (Blank Screen in older versions) to a time other than Never, and in Settings > Privacy > Screen Lock, set Automatic Screen Lock Delay to a short time. Ask IT for the longest time it allows.",
+        "Obrazovka nikdy nepřejde do nečinnosti, takže se automatické zamykání nikdy nespustí. GNOME: v Nastavení > Napájení nastavte Vypnutí obrazovky (ve starších verzích Zhasnutí obrazovky) na jinou dobu než Nikdy a v Nastavení > Soukromí > Zamykání obrazovky nastavte Prodlevu automatického zamknutí obrazovky na krátkou dobu. Zeptejte se IT, jakou nejdelší dobu povoluje.",
+    ),
+    (
+        "Shorten the time before the screen locks. GNOME: the check adds two times. Set Screen Blank in Settings > Power (Blank Screen in older versions) and Automatic Screen Lock Delay in Settings > Privacy > Screen Lock to short times. KDE: System Settings > Screen Locking, set the time before the lock starts to a short time. The screen must lock after {} min or less.",
+        "Zkraťte dobu, za kterou se obrazovka zamkne. GNOME: kontrola sčítá dvě doby. Nastavte Vypnutí obrazovky v Nastavení > Napájení (ve starších verzích Zhasnutí obrazovky) a Prodlevu automatického zamknutí obrazovky v Nastavení > Soukromí > Zamykání obrazovky na krátké doby. KDE: Nastavení systému > Zamykání obrazovky, nastavte dobu před zamknutím na krátkou dobu. Obrazovka se musí zamknout nejpozději po {} min.",
+    ),
+    (
+        "The screen never goes idle, so the automatic lock never starts. GNOME: in Settings > Power, set Screen Blank (Blank Screen in older versions) to a time other than Never, and in Settings > Privacy > Screen Lock, set Automatic Screen Lock Delay to a short time. The screen must lock after {} min or less.",
+        "Obrazovka nikdy nepřejde do nečinnosti, takže se automatické zamykání nikdy nespustí. GNOME: v Nastavení > Napájení nastavte Vypnutí obrazovky (ve starších verzích Zhasnutí obrazovky) na jinou dobu než Nikdy a v Nastavení > Soukromí > Zamykání obrazovky nastavte Prodlevu automatického zamknutí obrazovky na krátkou dobu. Obrazovka se musí zamknout nejpozději po {} min.",
+    ),
+    (
+        "Turn on the automatic screen lock. GNOME: Settings > Privacy > Screen Lock, turn on Automatic Screen Lock, and set the delay. KDE: System Settings > Screen Locking, turn on Lock screen automatically. The screen must lock after {} min or less.",
+        "Zapněte automatické zamykání obrazovky. GNOME: Nastavení > Soukromí > Zamykání obrazovky, zapněte Automatické zamykání obrazovky a nastavte prodlevu. KDE: Nastavení systému > Zamykání obrazovky, zapněte Zamykat obrazovku automaticky. Obrazovka se musí zamknout nejpozději po {} min.",
+    ),
+    (
+        "Turn off automatic login. GNOME: Settings > Users, unlock, and set Automatic Login to Off. KDE: System Settings > Login Screen (SDDM), and clear the automatic login user. LightDM: remove the autologin-user line from /etc/lightdm/lightdm.conf or from the file in /etc/lightdm/lightdm.conf.d. Ask IT if the login setup is managed.",
+        "Vypněte automatické přihlašování. GNOME: Nastavení > Uživatelé, odemkněte a nastavte Automatické přihlášení na Vypnuto. KDE: Nastavení systému > Přihlašovací obrazovka (SDDM), a zrušte uživatele pro automatické přihlášení. LightDM: odeberte řádek autologin-user ze souboru /etc/lightdm/lightdm.conf nebo ze souboru v /etc/lightdm/lightdm.conf.d. Pokud je přihlašování spravované, zeptejte se IT.",
     ),
     (
         "This account is an administrator. Ask IT whether it should work with a standard account.",
