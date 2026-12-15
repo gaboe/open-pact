@@ -9,7 +9,7 @@
 //! README.md.
 
 use std::collections::{BTreeMap, VecDeque};
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -276,10 +276,10 @@ struct Reply {
     answer_serial: Option<String>,
     /// The serial number of the certificate the client holds after the action.
     stored_serial: Option<String>,
-    /// While the proxy holds the answer: the client already printed ACCEPTED or DENIED.
-    early_output: Option<bool>,
-    /// While the proxy holds the answer: the client already replaced its certificate.
-    early_cert: Option<bool>,
+    /// At the release of a held answer: the client had printed ACCEPTED or DENIED before the release.
+    output_before_release: Option<bool>,
+    /// At the release of a held answer: the client had already changed its certificate file.
+    cert_before_release: Option<bool>,
     exit: Option<i32>,
     /// How many POST /v1/device/accept the proxy forwarded during an accept.
     accept_posts: Option<u64>,
@@ -338,8 +338,8 @@ struct Seen {
     fault: Mutex<Fault>,
     /// Set while the proxy holds an answer: sending on it delivers the answer.
     held: Mutex<Option<mpsc::Sender<()>>>,
-    /// How many faults the proxy has applied.
-    applied: AtomicUsize,
+    /// How many answers the proxy cut without writing a byte of them to the client.
+    dropped: AtomicUsize,
 }
 
 /// What the proxy does to the answer of a claim. The gateway has decided the claim in both cases.
@@ -363,15 +363,11 @@ impl Seen {
         let is_claim = locked(&self.log)
             .get(index)
             .is_some_and(|e| e.method == "POST" && e.path == "/v1/claim");
-        let fault = if is_claim {
+        if is_claim {
             std::mem::take(&mut *locked(&self.fault))
         } else {
             Fault::Off
-        };
-        if fault != Fault::Off {
-            self.applied.fetch_add(1, Ordering::SeqCst);
         }
-        fault
     }
 
     fn park(&self) -> mpsc::Receiver<()> {
@@ -536,6 +532,7 @@ fn pipe(client: TcpStream, target_port: u16, seen: Arc<Seen>) {
     let (mut from_server, mut to_client) = (server, client);
     let mut framer = Framer::default();
     let mut buf = [0u8; 16 * 1024];
+    // Set when the proxy cuts an answer; cleared when a byte of an answer goes to the client after it.
     let mut cut = false;
     'read: while let Ok(n) = from_server.read(&mut buf) {
         if n == 0 {
@@ -565,9 +562,13 @@ fn pipe(client: TcpStream, target_port: u16, seen: Arc<Seen>) {
             if to_client.write_all(&frame.raw).is_err() {
                 break 'read;
             }
+            cut = false;
         }
     }
-    if !cut {
+    if cut {
+        // The count is made here, at the cut, before the client can see the connection end.
+        seen.dropped.fetch_add(1, Ordering::SeqCst);
+    } else {
         let _ = to_client.write_all(framer.rest());
     }
     let _ = to_client.shutdown(Shutdown::Both);
@@ -655,8 +656,41 @@ struct Sys {
 /// A client that waits for its held answer.
 struct Held {
     child: Child,
-    out: PathBuf,
+    /// Every line the client printed (output and error), with the time at which the host read it.
+    lines: Arc<Mutex<Vec<(Instant, String)>>>,
+    readers: Vec<JoinHandle<()>>,
     cert_before: Option<String>,
+}
+
+impl Held {
+    /// The text the client printed, only what arrived before `until` when it is given.
+    fn text(&self, until: Option<Instant>) -> String {
+        locked(&self.lines)
+            .iter()
+            .filter(|(at, _)| until.is_none_or(|u| *at < u))
+            .map(|(_, line)| line.as_str())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// Waits until the readers have the whole output: call it after the client ended.
+    fn finish_reading(&mut self) {
+        for reader in self.readers.drain(..) {
+            let _ = reader.join();
+        }
+    }
+}
+
+/// Stamps every line of `source` with the time at which it arrived.
+fn read_lines(
+    source: impl Read + Send + 'static,
+    lines: Arc<Mutex<Vec<(Instant, String)>>>,
+) -> JoinHandle<()> {
+    std::thread::spawn(move || {
+        for line in BufReader::new(source).lines().map_while(Result::ok) {
+            locked(&lines).push((Instant::now(), line));
+        }
+    })
 }
 
 impl Drop for Sys {
@@ -668,6 +702,14 @@ impl Drop for Sys {
         }
         self.stop_gateway();
     }
+}
+
+/// Accept of a manifest with a [schedule] installs a job: the host never runs it.
+fn refuse_accept(scheduled: bool) -> Result<(), String> {
+    if scheduled {
+        return Err("accept refused: the enforced manifest has a [schedule]".into());
+    }
+    Ok(())
 }
 
 fn unix_now() -> i64 {
@@ -1601,7 +1643,7 @@ impl Sys {
         let before_cert = self.cert_text();
         let newest = self.newest_claim_id()?;
         let mark = self.proxy.seen.mark();
-        let applied = self.proxy.seen.applied.load(Ordering::SeqCst);
+        let dropped = self.proxy.seen.dropped.load(Ordering::SeqCst);
         let t = self.now_virtual();
         let home = self.home.to_string_lossy().into_owned();
         self.proxy.seen.arm(fault);
@@ -1618,8 +1660,7 @@ impl Sys {
             ..Reply::default()
         };
         self.read_claims(&mut reply, mark, newest)?;
-        reply.dropped =
-            self.proxy.seen.applied.load(Ordering::SeqCst) > applied && fault == Fault::Drop;
+        reply.dropped = self.proxy.seen.dropped.load(Ordering::SeqCst) > dropped;
         self.fill_client(&mut reply, &ran.all(), ran.code, &before_cert);
         reply.device = self.device()?;
         Ok(reply)
@@ -1661,15 +1702,12 @@ impl Sys {
         let mark = self.proxy.seen.mark();
         let t = self.now_virtual();
         let home = self.home.to_string_lossy().into_owned();
-        let out = self.dir.path().join("held-client.log");
-        let log = std::fs::File::create(&out).map_err(|e| e.to_string())?;
-        let log_err = log.try_clone().map_err(|e| e.to_string())?;
         self.proxy.seen.arm(Fault::Hold);
         let spawned = Command::new(&self.client_bin)
             .args(["check", "--home", &home, "--insecure-dev"])
             .stdin(Stdio::null())
-            .stdout(Stdio::from(log))
-            .stderr(Stdio::from(log_err))
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
             .spawn();
         let mut child = match spawned {
             Ok(child) => child,
@@ -1678,50 +1716,62 @@ impl Sys {
                 return Err(format!("start client: {e}"));
             }
         };
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let readers = [
+            child
+                .stdout
+                .take()
+                .map(|s| read_lines(s, Arc::clone(&lines))),
+            child
+                .stderr
+                .take()
+                .map(|s| read_lines(s, Arc::clone(&lines))),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        let mut held = Held {
+            child,
+            lines,
+            readers,
+            cert_before: cert_before.clone(),
+        };
         let started = Instant::now();
         let ended = loop {
             if self.proxy.seen.is_held() {
                 break None;
             }
-            if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
+            if let Some(status) = held.child.try_wait().map_err(|e| e.to_string())? {
                 break Some(status);
             }
             if started.elapsed() > Duration::from_secs(30) {
-                let _ = child.kill();
-                let _ = child.wait();
+                let _ = held.child.kill();
+                let _ = held.child.wait();
                 self.proxy.seen.arm(Fault::Off);
                 return Err("the answer to the claim was not held within 30 s".into());
             }
             std::thread::sleep(Duration::from_millis(10));
         };
         self.proxy.seen.arm(Fault::Off);
-        // The host owns the client before any read below can fail: Sys::drop ends it.
-        if ended.is_none() {
-            self.held = Some(Held {
-                child,
-                out: out.clone(),
-                cert_before: cert_before.clone(),
-            });
-        }
         let mut reply = Reply {
             t,
             ..Reply::default()
         };
+        if let Some(status) = ended {
+            // The client ended before it held an answer (it sent no claim): judged as a fault that
+            // did not fire.
+            held.finish_reading();
+            self.read_claims(&mut reply, mark, newest)?;
+            reply.device = self.device()?;
+            let text = held.text(None);
+            self.fill_client(&mut reply, &text, status.code().unwrap_or(-1), &cert_before);
+            return Ok(reply);
+        }
+        // The host owns the client before any read below can fail: Sys::drop ends it. What the
+        // client shows or keeps while it waits is judged at the release, from its timestamps.
+        self.held = Some(held);
         self.read_claims(&mut reply, mark, newest)?;
         reply.device = self.device()?;
-        let text = std::fs::read_to_string(&out).unwrap_or_default();
-        match ended {
-            Some(status) => {
-                // The client ended before it held an answer (it sent no claim): judged as a fault
-                // that did not fire.
-                self.fill_client(&mut reply, &text, status.code().unwrap_or(-1), &cert_before);
-            }
-            None => {
-                // The client waits for its answer: it has shown nothing and kept nothing yet.
-                reply.early_output = Some(shows_accepted(&text) || shows_denied(&text));
-                reply.early_cert = Some(self.cert_text() != cert_before);
-            }
-        }
         Ok(reply)
     }
 
@@ -1733,6 +1783,9 @@ impl Sys {
                 ..Reply::default()
             });
         };
+        // Anything the client printed or stored before this moment came before its answer.
+        let cert_now = self.cert_text();
+        let released = Instant::now();
         self.proxy.seen.release();
         let started = Instant::now();
         let status = loop {
@@ -1746,10 +1799,14 @@ impl Sys {
             }
             std::thread::sleep(Duration::from_millis(10));
         };
-        let text = std::fs::read_to_string(&held.out).unwrap_or_default();
+        held.finish_reading();
+        let text = held.text(None);
+        let before = held.text(Some(released));
         let mut reply = Reply {
             t: self.now_virtual(),
             sent: true,
+            output_before_release: Some(shows_accepted(&before) || shows_denied(&before)),
+            cert_before_release: Some(cert_now != held.cert_before),
             ..Reply::default()
         };
         self.fill_client(
@@ -1847,9 +1904,7 @@ impl Sys {
         }
         // Accept of a manifest with a [schedule] installs a job. The model never offers it, and the
         // host refuses it for any caller.
-        if self.scheduled {
-            return Err("accept refused: the enforced manifest has a [schedule]".into());
-        }
+        refuse_accept(self.scheduled)?;
         let home = self.home.to_string_lossy().into_owned();
         let t = self.now_virtual();
         // A repeat of an accept must reach the gateway (docs/gateway.md: an acceptance that
@@ -2424,7 +2479,6 @@ impl Test for Model {
             Act::HoldCheck => {
                 judge_fault_fired(Fault::Hold, &reply)?;
                 judge_claim(&mut *w.state, &reply)?;
-                judge_before_the_answer(&reply)?;
                 if reply.sent
                     && reply.exit.is_none()
                     && let Some(record) = reply.records.last()
@@ -2824,17 +2878,19 @@ fn judge_fault_fired(fault: Fault, r: &Reply) -> Result<(), Failure> {
     ))
 }
 
-/// I6 while the proxy holds the answer: the client has not got it, so it shows neither ACCEPTED nor
-/// DENIED and keeps its certificate (docs/client.md: the certificate is installed when the gateway
-/// accepts the claim; the lines are printed by claim.rs after it read the answer).
+/// I6 while the proxy holds the answer: the client has not got it, so until the release it shows
+/// neither ACCEPTED nor DENIED and keeps its certificate (docs/client.md: the certificate is
+/// installed when the gateway accepts the claim; the lines are printed by claim.rs after it read the
+/// answer). The host stamps every line with its arrival time and reads the certificate file just
+/// before the release.
 fn judge_before_the_answer(r: &Reply) -> Result<(), Failure> {
-    if r.early_output == Some(true) {
+    if r.output_before_release == Some(true) {
         return Err(failure(
             "I6-client-is-silent-before-the-answer",
             "the client printed ACCEPTED or DENIED while the proxy still held its answer",
         ));
     }
-    if r.early_cert == Some(true) {
+    if r.cert_before_release == Some(true) {
         return Err(failure(
             "I6-no-certificate-before-the-answer",
             "the client replaced its certificate while the proxy still held its answer",
@@ -2884,6 +2940,7 @@ fn judge_release(o: &mut Oracle, r: &Reply) -> Result<(), Failure> {
             ))
         };
     };
+    judge_before_the_answer(r)?;
     let now = Decision::of(&r.device);
     if o.last.as_ref() != Some(&now) {
         return Err(failure(
@@ -5212,32 +5269,35 @@ mod tests {
     #[test]
     fn a_client_that_shows_or_keeps_something_before_its_answer_is_caught() {
         let mut r = Reply {
-            early_output: Some(false),
-            early_cert: Some(false),
+            output_before_release: Some(false),
+            cert_before_release: Some(false),
             ..Reply::default()
         };
         assert_eq!(name(judge_before_the_answer(&r)), None);
-        r.early_output = Some(true);
+        r.output_before_release = Some(true);
         assert_eq!(
             name(judge_before_the_answer(&r)).as_deref(),
             Some("I6-client-is-silent-before-the-answer")
         );
-        r.early_output = Some(false);
-        r.early_cert = Some(true);
+        r.output_before_release = Some(false);
+        r.cert_before_release = Some(true);
         assert_eq!(
             name(judge_before_the_answer(&r)).as_deref(),
             Some("I6-no-certificate-before-the-answer")
         );
     }
 
+    /// The release judges what the client showed or kept before it, even when the answer it then
+    /// delivers is the right one.
     #[test]
-    fn after_a_newer_decision_only_the_device_row_of_a_late_answer_is_judged() {
+    fn a_release_fails_when_the_client_showed_or_kept_something_before_it() {
         let device = Device {
-            last_result: Some("denied".into()),
+            last_result: Some("accepted".into()),
             last_claim_at: Some(100),
+            access_until: Some(500),
             ..Device::default()
         };
-        let mut oracle = Oracle {
+        let oracle = || Oracle {
             held: Some(Pending {
                 record: 1,
                 allowed: true,
@@ -5248,50 +5308,149 @@ mod tests {
             last: Some(Decision::of(&device)),
             ..Oracle::default()
         };
-        // A newer claim (denied) is judged while the answer is held.
-        judge_claim(&mut oracle, &Reply::default()).ok();
-        assert!(oracle.held.as_ref().is_some_and(|p| p.superseded));
-        // The client shows DENIED and keeps no certificate: not judged. The device row is.
-        let release = Reply {
-            client_shows_accepted: Some(false),
-            client_shows_denied: Some(true),
+        let release = || Reply {
+            client_shows_accepted: Some(true),
+            client_shows_denied: Some(false),
+            cert_changed: Some(true),
+            stored_cert_end: Some(500),
+            stored_serial: Some("a".into()),
+            output_before_release: Some(false),
+            cert_before_release: Some(false),
             device: device.clone(),
             ..Reply::default()
         };
+        assert_eq!(name(judge_release(&mut oracle(), &release())), None);
+        let mut early = release();
+        early.output_before_release = Some(true);
+        assert_eq!(
+            name(judge_release(&mut oracle(), &early)).as_deref(),
+            Some("I6-client-is-silent-before-the-answer")
+        );
+        let mut early = release();
+        early.cert_before_release = Some(true);
+        assert_eq!(
+            name(judge_release(&mut oracle(), &early)).as_deref(),
+            Some("I6-no-certificate-before-the-answer")
+        );
+    }
+
+    /// The lines of a client are stamped when they arrive, and only the lines before the release
+    /// count as early.
+    #[test]
+    fn the_lines_of_a_held_client_are_stamped_with_their_arrival() {
+        let mut child = Command::new("sh")
+            .args(["-c", "echo ACCEPTED; sleep 1; echo DENIED"])
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let out = child.stdout.take().unwrap();
+        let mut held = Held {
+            readers: vec![read_lines(out, Arc::clone(&lines))],
+            child,
+            lines,
+            cert_before: None,
+        };
+        std::thread::sleep(Duration::from_millis(400));
+        let between = Instant::now();
+        let _ = held.child.wait();
+        held.finish_reading();
+        assert_eq!(held.text(Some(between)), "ACCEPTED");
+        assert_eq!(held.text(None), "ACCEPTED\nDENIED");
+    }
+
+    #[test]
+    fn after_a_newer_decision_only_the_device_row_of_a_late_answer_is_judged() {
+        let mut oracle = Oracle {
+            held: Some(Pending {
+                record: 1,
+                allowed: false,
+                access_until: None,
+                serial: None,
+                superseded: false,
+            }),
+            ..Oracle::default()
+        };
+        // A newer claim that the oracle judges to the end (a real reply, sent) while the answer is
+        // held: it marks the held answer as older than the last decision.
+        let newer = clean();
+        assert_eq!(name(judged(&mut oracle, &newer)), None);
+        assert!(oracle.held.as_ref().is_some_and(|p| p.superseded));
+        // The held answer was a denial, and the client shows ACCEPTED and keeps a certificate: not
+        // judged for an older answer. The device row is.
+        let release = Reply {
+            client_shows_accepted: Some(true),
+            client_shows_denied: Some(false),
+            device: newer.device.clone(),
+            ..Reply::default()
+        };
         assert_eq!(name(judge_release(&mut oracle.clone(), &release)), None);
+        // The same release against a held answer that no newer claim superseded is judged.
+        let mut fresh = oracle.clone();
+        if let Some(p) = fresh.held.as_mut() {
+            p.superseded = false;
+        }
+        assert_eq!(
+            name(judge_release(&mut fresh, &release)).as_deref(),
+            Some("I6-late-answer-client-shows-its-own-answer")
+        );
         let mut overwritten = release;
-        overwritten.device.last_result = Some("accepted".into());
+        overwritten.device.last_result = Some("denied".into());
         assert_eq!(
             name(judge_release(&mut oracle, &overwritten)).as_deref(),
             Some("I6-late-answer-leaves-the-device-row")
         );
     }
 
-    /// The host refuses accept after `set_interval` before it starts any client. Needs the
-    /// throwaway PostgreSQL and the two programs of the gate (TEAR_MODEL_PG, OPEN_PACT_*_BIN).
+    /// The host refuses accept once the enforced manifest has a [schedule], before any client
+    /// starts: `Sys::accept` calls this first.
     #[test]
-    fn accept_after_set_interval_never_runs_the_client() {
-        let mut sys = Sys::open(7_007).expect("Sys::open needs the env of the gate");
-        let log = sys.dir.path().join("stub-client.log");
-        let stub = sys.dir.path().join("stub-client.sh");
-        std::fs::write(
-            &stub,
-            format!("#!/bin/sh\necho \"$@\" >> {}\n", log.display()),
-        )
-        .unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
-        sys.client_bin = stub;
-        sys.set_interval(30).unwrap();
-        let err = sys.accept().expect_err("accept must be refused");
+    fn accept_after_a_schedule_is_refused() {
+        let err = refuse_accept(true).expect_err("accept must be refused");
         assert!(err.contains("[schedule]"), "{err}");
-        assert!(
-            !log.exists(),
-            "the stub client ran: {:?}",
-            std::fs::read_to_string(&log)
-        );
+        assert!(refuse_accept(false).is_ok());
+    }
+
+    /// One claim through the real proxy to a fake gateway, with `fault` armed: what the client got
+    /// back and how many cuts the proxy counted.
+    fn through_the_proxy(fault: Fault) -> (Vec<u8>, usize) {
+        let gateway = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = gateway.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut s, _) = gateway.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = s.read(&mut buf);
+            s.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n{}")
+                .unwrap();
+            let _ = s.read(&mut buf);
+        });
+        let front = TcpListener::bind("127.0.0.1:0").unwrap();
+        let front_port = front.local_addr().unwrap().port();
+        let proxy = Proxy::start(front, port).unwrap();
+        proxy.seen.arm(fault);
+        let mut client = TcpStream::connect(("127.0.0.1", front_port)).unwrap();
+        client
+            .write_all(b"POST /v1/claim HTTP/1.1\r\ncontent-length: 2\r\n\r\n{}")
+            .unwrap();
+        let mut got = Vec::new();
+        let _ = client.set_read_timeout(Some(Duration::from_secs(10)));
+        // Read to the end of the connection: the proxy counts a cut before it closes.
+        let _ = client.read_to_end(&mut got);
+        let dropped = proxy.seen.dropped.load(Ordering::SeqCst);
+        drop(client);
+        drop(proxy);
+        server.join().unwrap();
+        (got, dropped)
+    }
+
+    #[test]
+    fn the_proxy_counts_a_drop_only_when_it_wrote_nothing_of_the_answer() {
+        let (got, dropped) = through_the_proxy(Fault::Drop);
+        assert!(got.is_empty(), "the client got {got:?}");
+        assert_eq!(dropped, 1);
+        // No fault: the answer is delivered and nothing is counted.
+        let (got, dropped) = through_the_proxy(Fault::Off);
+        assert!(got.starts_with(b"HTTP/1.1 200"), "the client got {got:?}");
+        assert_eq!(dropped, 0);
     }
 }
