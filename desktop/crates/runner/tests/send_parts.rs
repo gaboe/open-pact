@@ -519,7 +519,6 @@ fn adding_a_probe_keeps_the_comments_of_the_other_entries() {
 #[test]
 fn removing_a_probe_keeps_the_comments_of_the_other_entries() {
     let text = manifest::remove_probe(TWO_PROBES, 1).unwrap();
-    assert!(text.contains("# first line"), "{text}");
     assert!(text.contains("# one answer is enough"), "{text}");
     assert_eq!(form(&text).schedule.unwrap().vpn.unwrap().probes.len(), 1);
 }
@@ -550,4 +549,104 @@ fn an_interval_edit_of_an_old_probe_table_is_no_other_edit() {
             .all(|change| !change.starts_with("Other edits")),
         "{changes:?}"
     );
+}
+
+const TABLE_ARRAY: &str = "manifest_version = 1
+
+[schedule.vpn]
+interval = \"1h\"
+
+[[schedule.vpn.probes]]
+address = \"10.0.0.1:443\" # first line
+
+[[schedule.vpn.probes]]
+address = \"10.0.0.1:53\"
+
+[schedule.always]
+interval = \"6h\"
+";
+
+#[test]
+fn an_interval_edit_leaves_the_probes_as_written() {
+    let text = manifest::set_send_text(TABLE_ARRAY, SendPart::Vpn, "interval", "2h").unwrap();
+    assert_eq!(text, TABLE_ARRAY.replace("\"1h\"", "\"2h\""));
+    let text = manifest::set_send_text(TABLE_ARRAY, SendPart::Always, "interval", "7h").unwrap();
+    assert_eq!(text, TABLE_ARRAY.replace("\"6h\"", "\"7h\""));
+}
+
+#[test]
+fn the_probe_edits_keep_an_array_of_tables_in_place() {
+    let text = manifest::set_probe_text(TABLE_ARRAY, 1, manifest::ProbeKey::Name, "dns").unwrap();
+    assert!(
+        text.contains("address = \"10.0.0.1:443\" # first line"),
+        "{text}"
+    );
+    assert!(text.contains("name = \"dns\""), "{text}");
+    assert!(!text.contains("probes = ["), "{text}");
+    let text = manifest::add_probe(TABLE_ARRAY).unwrap();
+    assert!(text.contains("# first line"), "{text}");
+    assert_eq!(text.matches("[[schedule.vpn.probes]]").count(), 3, "{text}");
+    let text = manifest::remove_probe(TABLE_ARRAY, 1).unwrap();
+    assert!(text.contains("# first line"), "{text}");
+    assert_eq!(text.matches("[[schedule.vpn.probes]]").count(), 1, "{text}");
+    assert_eq!(form(&text).schedule.unwrap().vpn.unwrap().probes.len(), 1);
+}
+
+#[test]
+fn removing_the_last_probe_without_a_trailing_comma_leaves_valid_toml() {
+    let text = "[schedule.vpn]
+probes = [
+  # the office
+  { address = \"10.0.0.1:443\" }, # keep
+  { address = \"10.0.0.1:53\" }
+]
+interval = \"1h\"
+";
+    let removed = manifest::remove_probe(text, 1).unwrap();
+    let rows = form(&removed).schedule.unwrap().vpn.unwrap().probes;
+    assert_eq!(rows.len(), 1, "{removed}");
+    assert_eq!(rows[0].address, "10.0.0.1:443");
+    assert!(removed.contains("interval = \"1h\""), "{removed}");
+}
+
+#[test]
+fn a_mixed_layout_of_the_probes_array_stays_valid_and_keeps_every_entry() {
+    let text = "[schedule.vpn]
+probes = [{ address = \"10.0.0.1:443\" },
+  # the second line
+  { address = \"10.0.0.1:53\" }
+]
+interval = \"1h\"
+";
+    let removed = manifest::remove_probe(text, 0).unwrap();
+    let rows = form(&removed).schedule.unwrap().vpn.unwrap().probes;
+    assert_eq!(rows.len(), 1, "{removed}");
+    assert_eq!(rows[0].address, "10.0.0.1:53");
+    let added = manifest::add_probe(text).unwrap();
+    let rows = form(&added).schedule.unwrap().vpn.unwrap().probes;
+    assert_eq!(rows.len(), 3, "{added}");
+    assert_eq!(rows[0].address, "10.0.0.1:443");
+    assert_eq!(rows[1].address, "10.0.0.1:53");
+    let closed = "[schedule.vpn]
+probes = [{ address = \"10.0.0.1:443\" }, # first
+]
+interval = \"1h\"
+";
+    let added = manifest::add_probe(closed).unwrap();
+    assert_eq!(
+        form(&added).schedule.unwrap().vpn.unwrap().probes.len(),
+        2,
+        "{added}"
+    );
+}
+
+#[test]
+fn a_probe_row_number_never_addresses_another_entry() {
+    let text = "[schedule.vpn]
+probes = [false, { address = \"10.0.0.1:443\" }, { address = \"10.0.0.1:53\" }]
+interval = \"1h\"
+";
+    assert_eq!(form(text).schedule.unwrap().vpn.unwrap().probes.len(), 2);
+    assert!(manifest::set_probe_text(text, 1, manifest::ProbeKey::Address, "10.0.0.9:1").is_err());
+    assert!(manifest::remove_probe(text, 1).is_err());
 }

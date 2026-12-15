@@ -412,3 +412,27 @@ fn a_new_windows_minimum_accepts_the_value_that_the_output_lists() {
         Requirement::Min(90, Vec::new())
     );
 }
+
+#[test]
+fn removing_the_last_item_of_a_list_without_a_trailing_comma_leaves_valid_toml() {
+    let text = "manifest_version = 1
+claim_recipients = [
+    # first
+    \"Company IT security\", # keep
+    \"Auditor on request\"
+]
+disclosed_metadata = [
+    \"nonce\", # keep
+    \"time\"
+]
+";
+    let one = vec!["Company IT security".to_owned()];
+    let out = manifest::set_top_list(text, "claim_recipients", &one).unwrap();
+    assert!(out.contains("Company IT security"), "{out}");
+    assert!(!out.contains("Auditor"), "{out}");
+    manifest::Form::parse(&out).unwrap();
+    let one = vec!["nonce".to_owned()];
+    let out = manifest::set_top_list(text, "disclosed_metadata", &one).unwrap();
+    manifest::Form::parse(&out).unwrap();
+    assert!(!out.contains("\"time\""), "{out}");
+}
