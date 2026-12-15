@@ -137,6 +137,73 @@ fn cause_fix(check: &str, os: Os, required: Option<&Accepted>, cause: &Cause) ->
             pane: Some(Pane::WindowsScreenSaver),
             command: None,
         }),
+        ("disk_encryption" | "preboot_auth", Os::Macos, Cause::FileVaultOff) => Some(Fix {
+            steps: Cow::Borrowed(
+                "Turn on FileVault: System Settings > Privacy & Security > FileVault > Turn On.",
+            ),
+            pane: Some(Pane::MacFileVault),
+            command: None,
+        }),
+        ("firewall", Os::Macos, Cause::FirewallOff) => Some(Fix {
+            steps: Cow::Borrowed("Turn on the firewall: System Settings > Network > Firewall > Turn On."),
+            pane: Some(Pane::MacFirewall),
+            command: None,
+        }),
+        ("sip_enabled", Os::Macos, Cause::SipOff) => Some(Cow::Borrowed(
+            "Turn System Integrity Protection back on: start in Recovery, open Terminal and run 'csrutil enable', then restart.",
+        )
+        .into()),
+        ("gatekeeper", Os::Macos, Cause::GatekeeperOff) => Some(
+            Cow::Borrowed("Turn Gatekeeper back on: run 'sudo spctl --global-enable' in Terminal.")
+                .into(),
+        ),
+        ("os_auto_updates", Os::Macos, Cause::MacUpdateFlagOff) => Some(Fix {
+            steps: Cow::Borrowed(
+                "Turn on automatic updates: System Settings > General > Software Update > Automatic Updates (i). Turn on all three switches.",
+            ),
+            pane: Some(Pane::MacSoftwareUpdate),
+            command: None,
+        }),
+        ("os_supported", Os::Macos, Cause::MacVersion { .. }) => Some(Fix {
+            steps: Cow::Borrowed(
+                "Install macOS 14 or newer: System Settings > General > Software Update.",
+            ),
+            pane: Some(Pane::MacSoftwareUpdate),
+            command: None,
+        }),
+        ("remote_wipe", Os::Macos, Cause::ActivationLockOff) => Some(
+            Cow::Borrowed("Turn on Find My Mac: System Settings > Apple Account > iCloud > Find My Mac.")
+                .into(),
+        ),
+        ("work_account", Os::Macos, Cause::AdminAccount) => Some(Fix {
+            steps: Cow::Borrowed(
+                "Make this account a standard user: System Settings > Users & Groups > the account > Account type > Standard. Keep a second administrator first.",
+            ),
+            pane: Some(Pane::MacUsers),
+            command: None,
+        }),
+        ("auto_login", Os::Macos, Cause::AutoLoginUser { .. }) => Some(Fix {
+            steps: Cow::Borrowed(
+                "Turn off automatic login: System Settings > Users & Groups > Automatically log in as > Off.",
+            ),
+            pane: Some(Pane::MacUsers),
+            command: None,
+        }),
+        ("antimalware_active" | "antimalware_realtime", Os::Macos, Cause::XProtectMissing) => {
+            Some(Fix {
+                steps: Cow::Borrowed(
+                    "Install the macOS updates: System Settings > General > Software Update. They restore the XProtect files.",
+                ),
+                pane: Some(Pane::MacSoftwareUpdate),
+                command: None,
+            })
+        }
+        ("antimalware_active" | "antimalware_realtime", Os::Macos, Cause::XProtectDisabled) => {
+            Some(Cow::Borrowed(
+                "Tell IT: macOS turns XProtect off only by a change of an administrator.",
+            )
+            .into())
+        }
         _ => None,
     }
 }
@@ -262,9 +329,15 @@ fn fix_hint_text(check: &str, value: &str, os: Os, version: u32) -> Option<&'sta
             Some("Turn on Find My Mac: System Settings > Apple Account > iCloud > Find My Mac.")
         }
         ("remote_wipe", _) => Some("This platform does not provide a built-in remote erase check."),
+        ("os_auto_updates", Os::Macos) => Some(
+            "Turn on automatic updates: System Settings > General > Software Update > Automatic Updates (i).",
+        ),
         ("os_auto_updates", _) => {
             Some("Enable automatic security updates in the operating system update settings.")
         }
+        ("antimalware_realtime", Os::Macos) => Some(
+            "This Mac has no antivirus switch. Install the macOS updates: System Settings > General > Software Update.",
+        ),
         ("antimalware_realtime", _) => Some(
             "Enable real-time or on-access protection in the operating system antivirus settings.",
         ),
@@ -308,7 +381,7 @@ fn fix_hint_text(check: &str, value: &str, os: Os, version: u32) -> Option<&'sta
             "Shorten the automatic screen lock: Settings > Privacy > Screen Lock (GNOME) or System Settings > Screen Locking (KDE). Ask IT for the longest time it allows.",
         ),
         ("os_supported", Os::Macos) => {
-            Some("Upgrade macOS: System Settings > General > Software Update.")
+            Some("Install macOS 14 or newer: System Settings > General > Software Update.")
         }
         ("os_supported", Os::Windows) => {
             Some("Upgrade to a supported Windows version: Settings > Windows Update.")
@@ -329,13 +402,6 @@ fn fix_hint_text(check: &str, value: &str, os: Os, version: u32) -> Option<&'sta
         ("password_min_length", Os::Linux) => Some(
             "Set 'minlen' in /etc/security/pwquality.conf and make sure PAM uses pam_pwquality.",
         ),
-        ("password_set", Os::Macos) => {
-            Some("Set a login password: System Settings > Users & Groups > Change Password.")
-        }
-        ("password_set", Os::Windows) => {
-            Some("Set a sign-in password: Settings > Accounts > Sign-in options > Password.")
-        }
-        ("password_set", Os::Linux) => Some("Set a login password: run 'passwd'."),
         ("auto_login", Os::Macos) => Some(
             "Turn off automatic login: System Settings > Users & Groups > Automatically log in as > Off.",
         ),
@@ -411,7 +477,7 @@ fn fix_hint_text(check: &str, value: &str, os: Os, version: u32) -> Option<&'sta
             Some("Review Windows audit and PowerShell logging policy and event history.")
         }
         ("log_oldest_record_days", _) => {
-            Some("Review the system log storage policy. macOS unified log retention is size-based.")
+            Some("macOS keeps its log by size. No setting changes it. Tell IT.")
         }
         _ => None,
     }

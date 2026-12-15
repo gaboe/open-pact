@@ -1776,8 +1776,8 @@ const LIBRARY: &[(&str, &str)] = &[
         "Ask IT to check the Windows logging settings.",
     ),
     (
-        "Review the system log storage policy. macOS unified log retention is size-based.",
-        "Ask IT to keep more system log history.",
+        "macOS keeps its log by size. No setting changes it. Tell IT.",
+        "Ask IT: macOS keeps the system log by size, and no setting changes that.",
     ),
     // The notes of the Terminal strip that the app writes itself.
     (

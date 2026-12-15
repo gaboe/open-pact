@@ -10,8 +10,10 @@ use serde::Deserialize;
 use serde_json::Value;
 use time::OffsetDateTime;
 
+use super::cause::Cause;
 use super::common::{bounded_age, parse_groups};
 use super::exec::run_status;
+use super::{Reading, failing_for};
 
 const XPROTECT: &str =
     "/Library/Apple/System/Library/CoreServices/XProtect.bundle/Contents/Info.plist";
@@ -38,14 +40,16 @@ struct SystemProfilerHardwareItem {
     activation_lock_status: Option<String>,
 }
 
-pub fn remote_wipe() -> ControlValue {
-    let Some(result) = run_status(SYSTEM_PROFILER, &["-json", "SPHardwareDataType"]) else {
-        return "unknown".into();
-    };
-    if !result.success {
-        return "unknown".into();
-    }
-    parse_activation_lock(&result.text)
+pub fn remote_wipe() -> Reading {
+    remote_wipe_from(command(SYSTEM_PROFILER, &["-json", "SPHardwareDataType"]).as_deref())
+}
+
+fn remote_wipe_from(text: Option<&str>) -> Reading {
+    failing_for(
+        text.map_or_else(|| ControlValue::from("unknown"), parse_activation_lock),
+        "off",
+        Cause::ActivationLockOff,
+    )
 }
 
 fn parse_activation_lock(text: &str) -> ControlValue {
@@ -63,14 +67,22 @@ fn parse_activation_lock(text: &str) -> ControlValue {
     }
 }
 
-pub fn os_auto_updates() -> ControlValue {
+pub fn os_auto_updates() -> Reading {
     let values = [
         "AutomaticCheckEnabled",
         "ConfigDataInstall",
         "CriticalUpdateInstall",
     ]
     .map(update_setting);
-    parse_update_flags(values[0], values[1], values[2])
+    update_reading(values[0], values[1], values[2])
+}
+
+fn update_reading(check: UpdateSetting, data: UpdateSetting, critical: UpdateSetting) -> Reading {
+    failing_for(
+        parse_update_flags(check, data, critical),
+        "off",
+        Cause::MacUpdateFlagOff,
+    )
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -122,8 +134,12 @@ fn parse_update_flags(
         _ => "unknown".into(),
     }
 }
-pub fn antimalware_realtime() -> ControlValue {
-    parse_realtime(antimalware_active())
+pub fn antimalware_realtime() -> Reading {
+    let (active, cause) = xprotect();
+    Reading {
+        value: parse_realtime(active),
+        causes: cause.into_iter().collect(),
+    }
 }
 fn parse_realtime(active: &str) -> ControlValue {
     match active {
@@ -133,7 +149,16 @@ fn parse_realtime(active: &str) -> ControlValue {
     }
     .into()
 }
-pub fn work_account() -> ControlValue {
+pub fn work_account() -> Reading {
+    work_account_reading(work_account_value())
+}
+
+/// The reading of `work_account`: an administrator account is the cause.
+fn work_account_reading(value: ControlValue) -> Reading {
+    failing_for(value, "admin", Cause::AdminAccount)
+}
+
+fn work_account_value() -> ControlValue {
     let Some(group) = command(
         "/usr/bin/dscl",
         &[".", "-read", "/Groups/admin", "PrimaryGroupID"],
@@ -182,10 +207,16 @@ pub(super) fn parse_pwpolicy_min_length(text: &str) -> ControlValue {
     super::password_policy::text_min_length(text)
 }
 
-pub fn preboot_auth() -> ControlValue {
-    command("/usr/bin/fdesetup", &["status"])
-        .map_or("unknown", |s| parse_preboot(&s))
-        .into()
+pub fn preboot_auth() -> Reading {
+    preboot_from(command("/usr/bin/fdesetup", &["status"]).as_deref())
+}
+
+fn preboot_from(out: Option<&str>) -> Reading {
+    failing_for(
+        out.map_or("unknown", parse_preboot),
+        "none",
+        Cause::FileVaultOff,
+    )
 }
 
 fn parse_preboot(text: &str) -> &'static str {
@@ -196,26 +227,42 @@ fn parse_preboot(text: &str) -> &'static str {
     }
 }
 
-pub fn antimalware_active() -> &'static str {
+pub fn antimalware_active() -> Reading {
+    let (value, cause) = xprotect();
+    Reading {
+        value: value.into(),
+        causes: cause.into_iter().collect(),
+    }
+}
+
+/// The XProtect state, and the cause when XProtect is off.
+fn xprotect() -> (&'static str, Option<Cause>) {
     let bundle = fs::metadata(XPROTECT);
     let remediator = fs::metadata(REMEDIATOR);
     if [&bundle, &remediator].iter().any(|m| {
         m.as_ref()
             .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
     }) {
-        return "no";
+        return ("no", Some(Cause::XProtectMissing));
     }
     if bundle.is_err() || remediator.is_err() {
-        return "unknown";
+        return ("unknown", None);
     }
-    let Some(disabled) = command("/bin/launchctl", &["print-disabled", "system"]) else {
-        return "unknown";
-    };
+    let disabled = command("/bin/launchctl", &["print-disabled", "system"]);
     let service = command(
         "/bin/launchctl",
         &["print", "system/com.apple.XProtect.daemon.scan"],
     );
-    parse_xprotect(&disabled, service.as_deref())
+    xprotect_from(disabled.as_deref(), service.as_deref())
+}
+
+/// The XProtect state for the output of `launchctl print-disabled` and of the scan service.
+fn xprotect_from(disabled: Option<&str>, service: Option<&str>) -> (&'static str, Option<Cause>) {
+    let Some(disabled) = disabled else {
+        return ("unknown", None);
+    };
+    let value = parse_xprotect(disabled, service);
+    (value, (value == "no").then_some(Cause::XProtectDisabled))
 }
 
 fn parse_xprotect(disabled: &str, service: Option<&str>) -> &'static str {
@@ -1583,5 +1630,61 @@ mod xprotect_log {
         );
         assert_eq!(parse_log_time("not a time"), None);
         assert_eq!(parse_log_time("2026-11-22 19:43:04.306145+01xx"), None);
+    }
+}
+
+#[cfg(test)]
+mod cause_tests {
+    use super::*;
+
+    #[test]
+    fn a_disabled_automatic_update_switch_is_the_cause() {
+        let off = update_reading(UpdateSetting::Off, UpdateSetting::On, UpdateSetting::On);
+        assert_eq!(off.causes, vec![Cause::MacUpdateFlagOff]);
+        let on = update_reading(UpdateSetting::On, UpdateSetting::On, UpdateSetting::On);
+        assert!(on.causes.is_empty());
+    }
+
+    #[test]
+    fn filevault_off_is_the_cause_of_no_startup_protection() {
+        assert_eq!(
+            preboot_from(Some("FileVault is Off.")).causes,
+            vec![Cause::FileVaultOff]
+        );
+        assert!(preboot_from(Some("FileVault is On.")).causes.is_empty());
+    }
+
+    #[test]
+    fn a_disabled_xprotect_service_is_the_cause() {
+        let disabled = "disabled services = {\n\t\"com.apple.XProtect.daemon.scan\" => true\n}";
+        let (value, cause) = xprotect_from(Some(disabled), None);
+        assert_eq!(value, "no");
+        assert_eq!(cause, Some(Cause::XProtectDisabled));
+        let scan = "system/com.apple.XProtect.daemon.scan = {\n\tprogram = /x\n}";
+        let enabled = "disabled services = {\n\t\"com.apple.XProtect.daemon.scan\" => false\n}";
+        let (value, cause) = xprotect_from(Some(enabled), Some(scan));
+        assert_eq!(value, "yes");
+        assert_eq!(cause, None);
+    }
+
+    #[test]
+    fn a_disabled_activation_lock_is_the_cause() {
+        let off = remote_wipe_from(Some(
+            r#"{"SPHardwareDataType":[{"activation_lock_status":"activation_lock_disabled"}]}"#,
+        ));
+        assert_eq!(off.causes, vec![Cause::ActivationLockOff]);
+        let on = remote_wipe_from(Some(
+            r#"{"SPHardwareDataType":[{"activation_lock_status":"activation_lock_enabled"}]}"#,
+        ));
+        assert!(on.causes.is_empty());
+    }
+
+    #[test]
+    fn an_administrator_account_is_the_cause() {
+        assert_eq!(
+            work_account_reading("admin".into()).causes,
+            vec![Cause::AdminAccount]
+        );
+        assert!(work_account_reading("standard".into()).causes.is_empty());
     }
 }

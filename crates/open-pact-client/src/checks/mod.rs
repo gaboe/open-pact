@@ -171,6 +171,25 @@ struct OsRegistry {
     not_applicable: &'static [&'static str],
 }
 
+/// The reading of a value that fails for one reason. `cause` comes with it only when the value is
+/// `failing`, so a passing value never carries a cause.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn failing_for(value: impl Into<ControlValue>, failing: &str, cause: Cause) -> Reading {
+    let value = value.into();
+    let causes = if value == *failing {
+        vec![cause]
+    } else {
+        Vec::new()
+    };
+    Reading { value, causes }
+}
+
+/// The reading of a check that could not run.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn unknown_reading() -> Reading {
+    Reading::from(ControlValue::from("unknown"))
+}
+
 /// A check that needs nothing from the input and reads only a value.
 macro_rules! ignore_input {
     ($check:expr) => {
@@ -182,7 +201,7 @@ macro_rules! ignore_input {
 }
 
 /// A check that needs nothing from the input and returns its causes too.
-#[cfg(any(target_os = "windows", test))]
+#[cfg(any(target_os = "windows", target_os = "macos", test))]
 macro_rules! reading {
     ($check:expr) => {
         |_: &CheckInput<'_>| ($check)()
@@ -197,10 +216,10 @@ fn plain(value: impl Into<ControlValue>) -> Reading {
 
 #[cfg(any(target_os = "macos", test))]
 const MACOS: Registry = &[
-    ("os_auto_updates", ignore_input!(macos_v3::os_auto_updates)),
+    ("os_auto_updates", reading!(macos_v3::os_auto_updates)),
     (
         "antimalware_realtime",
-        ignore_input!(macos_v3::antimalware_realtime),
+        reading!(macos_v3::antimalware_realtime),
     ),
     ("antimalware_active_threats", |input| {
         plain(match check_version(input, "antimalware_active_threats") {
@@ -210,34 +229,25 @@ const MACOS: Registry = &[
             _ => common::not_applicable(),
         })
     }),
-    ("work_account", ignore_input!(macos_v3::work_account)),
+    ("work_account", reading!(macos_v3::work_account)),
     ("uptime_days", ignore_input!(macos_v3::uptime_days)),
-    (
-        "disk_encryption",
-        ignore_input!(|| macos::disk_encryption().into()),
-    ),
-    ("firewall", ignore_input!(|| macos::firewall().into())),
-    ("sip_enabled", ignore_input!(|| macos::sip_enabled().into())),
-    ("gatekeeper", ignore_input!(|| macos::gatekeeper().into())),
+    ("disk_encryption", reading!(macos::disk_encryption)),
+    ("firewall", reading!(macos::firewall)),
+    ("sip_enabled", reading!(macos::sip_enabled)),
+    ("gatekeeper", reading!(macos::gatekeeper)),
     ("screen_lock", |input| {
         plain(match check_version(input, "screen_lock") {
             2 => macos::screen_lock_minutes(),
             _ => macos::screen_lock().into(),
         })
     }),
-    (
-        "os_supported",
-        ignore_input!(|| macos::os_supported().into()),
-    ),
+    ("os_supported", reading!(macos::os_supported)),
     ("os_patch_age_days", ignore_input!(macos::os_patch_age_days)),
     ("password_set", ignore_input!(common::unknown)),
-    ("auto_login", ignore_input!(|| macos::auto_login().into())),
+    ("auto_login", reading!(macos::auto_login)),
     ("secure_boot", ignore_input!(common::unknown)),
-    (
-        "antimalware_active",
-        ignore_input!(|| macos::antimalware_active().into()),
-    ),
-    ("preboot_auth", ignore_input!(macos_v3::preboot_auth)),
+    ("antimalware_active", reading!(macos::antimalware_active)),
+    ("preboot_auth", reading!(macos_v3::preboot_auth)),
     ("antimalware_signature_age_days", |input| {
         plain(
             match check_version(input, "antimalware_signature_age_days") {
@@ -264,7 +274,7 @@ const MACOS: Registry = &[
         })
     }),
     ("process_audit", ignore_input!(common::not_applicable)),
-    ("remote_wipe", ignore_input!(macos_v3::remote_wipe)),
+    ("remote_wipe", reading!(macos_v3::remote_wipe)),
     ("powershell_logging", ignore_input!(common::not_applicable)),
     ("log_cleared", ignore_input!(common::not_applicable)),
     (
@@ -441,23 +451,25 @@ type LegacyRegistry = &'static [(&'static str, fn() -> ControlValue)];
 #[cfg(test)]
 fn legacy_registry(os: Os) -> LegacyRegistry {
     const MACOS: LegacyRegistry = &[
-        ("os_auto_updates", macos_v3::os_auto_updates),
-        ("antimalware_realtime", macos_v3::antimalware_realtime),
+        ("os_auto_updates", || macos_v3::os_auto_updates().value),
+        ("antimalware_realtime", || {
+            macos_v3::antimalware_realtime().value
+        }),
         ("antimalware_active_threats", common::not_applicable),
-        ("work_account", macos_v3::work_account),
+        ("work_account", || macos_v3::work_account().value),
         ("uptime_days", macos_v3::uptime_days),
-        ("disk_encryption", || macos::disk_encryption().into()),
-        ("firewall", || macos::firewall().into()),
-        ("sip_enabled", || macos::sip_enabled().into()),
-        ("gatekeeper", || macos::gatekeeper().into()),
+        ("disk_encryption", || macos::disk_encryption().value),
+        ("firewall", || macos::firewall().value),
+        ("sip_enabled", || macos::sip_enabled().value),
+        ("gatekeeper", || macos::gatekeeper().value),
         ("screen_lock", || macos::screen_lock().into()),
-        ("os_supported", || macos::os_supported().into()),
+        ("os_supported", || macos::os_supported().value),
         ("os_patch_age_days", macos::os_patch_age_days),
         ("password_set", common::unknown),
-        ("auto_login", || macos::auto_login().into()),
+        ("auto_login", || macos::auto_login().value),
         ("secure_boot", common::unknown),
-        ("antimalware_active", || macos::antimalware_active().into()),
-        ("preboot_auth", macos_v3::preboot_auth),
+        ("antimalware_active", || macos::antimalware_active().value),
+        ("preboot_auth", || macos_v3::preboot_auth().value),
         (
             "antimalware_signature_age_days",
             macos_v3::antimalware_signature_age_days,
@@ -468,7 +480,7 @@ fn legacy_registry(os: Os) -> LegacyRegistry {
         }),
         ("log_oldest_record_days", common::not_applicable),
         ("process_audit", common::not_applicable),
-        ("remote_wipe", macos_v3::remote_wipe),
+        ("remote_wipe", || macos_v3::remote_wipe().value),
         ("powershell_logging", common::not_applicable),
         ("log_cleared", common::not_applicable),
         ("password_min_length", macos_v3::password_min_length),

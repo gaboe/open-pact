@@ -1805,6 +1805,103 @@ const LIBRARY: &[(&str, &str)] = &[
         "Tento klient neumí zjistit, zda je heslo nastavené, takže hodnota zůstane neznámá. Řekněte to IT: pravidlo, které ji vyžaduje, nelze splnit.",
     ),
     (
+        "Find My Mac is turned off, so Activation Lock does not hold.",
+        "Funkce Najít je vypnutá, takže aktivační zámek neplatí.",
+    ),
+    (
+        "This account is an administrator.",
+        "Tento účet je správce.",
+    ),
+    (
+        "Make this account a standard user: System Settings > Users & Groups > the account > Account type > Standard. Keep a second administrator first.",
+        "Převeďte tento účet na standardního uživatele: Nastavení systému > Uživatelé a skupiny > účet > Typ účtu > Standardní. Nejdřív nechte jiného správce.",
+    ),
+    (
+        "FileVault is off, so this disk is not encrypted.",
+        "FileVault je vypnutý, takže tento disk není zašifrovaný.",
+    ),
+    ("The firewall is turned off.", "Brána firewall je vypnutá."),
+    (
+        "System Integrity Protection is turned off.",
+        "Ochrana integrity systému (SIP) je vypnutá.",
+    ),
+    (
+        "Gatekeeper is turned off, so apps are not checked before they open.",
+        "Gatekeeper je vypnutý, takže se aplikace před otevřením nekontrolují.",
+    ),
+    (
+        "An automatic update setting is off.",
+        "Jedno z automatických nastavení aktualizací je vypnuté.",
+    ),
+    (
+        "This Mac runs macOS {}. That version is no longer supported.",
+        "Tento Mac běží na macOS {}. Tato verze už není podporovaná.",
+    ),
+    (
+        "Automatic login is on for the account {}.",
+        "Automatické přihlášení je zapnuté pro účet {}.",
+    ),
+    (
+        "The XProtect antivirus files are missing.",
+        "Soubory antivirové ochrany XProtect na tomto Macu chybí.",
+    ),
+    (
+        "XProtect, the built-in antivirus, is turned off.",
+        "Vestavěná antivirová ochrana XProtect je vypnutá.",
+    ),
+    (
+        "Turn on FileVault: System Settings > Privacy & Security > FileVault > Turn On.",
+        "Zapněte FileVault: Nastavení systému > Ochrana soukromí a zabezpečení > FileVault > Zapnout.",
+    ),
+    (
+        "Turn on the firewall: System Settings > Network > Firewall > Turn On.",
+        "Zapněte firewall: Nastavení systému > Síť > Firewall > Zapnout.",
+    ),
+    (
+        "Turn System Integrity Protection back on: start in Recovery, open Terminal and run 'csrutil enable', then restart.",
+        "Znovu zapněte ochranu integrity systému (SIP): spusťte Mac v režimu obnovení, otevřete Terminál, spusťte 'csrutil enable' a restartujte.",
+    ),
+    (
+        "Turn Gatekeeper back on: run 'sudo spctl --global-enable' in Terminal.",
+        "Znovu zapněte Gatekeeper: v Terminálu spusťte 'sudo spctl --global-enable'.",
+    ),
+    (
+        "Turn on automatic updates: System Settings > General > Software Update > Automatic Updates (i). Turn on all three switches.",
+        "Zapněte automatické aktualizace: Nastavení systému > Obecné > Aktualizace softwaru > Automatické aktualizace (i). Zapněte všechny tři přepínače.",
+    ),
+    (
+        "Turn on automatic updates: System Settings > General > Software Update > Automatic Updates (i).",
+        "Zapněte automatické aktualizace: Nastavení systému > Obecné > Aktualizace softwaru > Automatické aktualizace (i).",
+    ),
+    (
+        "Install macOS 14 or newer: System Settings > General > Software Update.",
+        "Nainstalujte macOS 14 nebo novější: Nastavení systému > Obecné > Aktualizace softwaru.",
+    ),
+    (
+        "Turn off automatic login: System Settings > Users & Groups > Automatically log in as > Off.",
+        "Vypněte automatické přihlášení: Nastavení systému > Uživatelé a skupiny > Automaticky se přihlašovat jako > Vypnuto.",
+    ),
+    (
+        "Install the macOS updates: System Settings > General > Software Update. They restore the XProtect files.",
+        "Nainstalujte aktualizace macOS: Nastavení systému > Obecné > Aktualizace softwaru. Obnoví soubory XProtect.",
+    ),
+    (
+        "Tell IT: macOS turns XProtect off only by a change of an administrator.",
+        "Zeptejte se IT: macOS vypíná XProtect jen změnou správce.",
+    ),
+    (
+        "This Mac has no antivirus switch. Install the macOS updates: System Settings > General > Software Update.",
+        "Tento Mac nemá přepínač antiviru. Nainstalujte aktualizace macOS: Nastavení systému > Obecné > Aktualizace softwaru.",
+    ),
+    (
+        "macOS keeps its log by size. No setting changes it. Tell IT.",
+        "macOS uchovává protokol podle velikosti. Žádné nastavení ho nemění. Zeptejte se IT.",
+    ),
+    (
+        "This client cannot read whether the account has a password. Tell IT; nothing on this computer changes the result.",
+        "Tento klient nedokáže zjistit, zda má účet heslo. Zeptejte se IT; na tomto počítači se výsledek nemění.",
+    ),
+    (
         "Open the screen saver settings: Settings > Personalization > Lock screen > Screen saver. Choose a screen saver other than (None). Set Wait to {} min or less. Turn on 'On resume, display logon screen'. Select OK.",
         "Otevřete nastavení spořiče obrazovky (tlačítko Otevřít nastavení, nebo Nastavení > Přizpůsobení > Zamykací obrazovka > Spořič obrazovky). Vyberte libovolný spořič. Nastavte čekání na {} min nebo méně. Zapněte volbu, která po obnovení zobrazí přihlašovací obrazovku. Potvrďte tlačítkem OK.",
     ),
@@ -1823,10 +1920,6 @@ const LIBRARY: &[(&str, &str)] = &[
     (
         "Shorten the automatic screen lock: Settings > Privacy > Screen Lock (GNOME) or System Settings > Screen Locking (KDE). Ask IT for the longest time it allows.",
         "Zkraťte automatické zamykání obrazovky: Nastavení > Soukromí > Zamykání obrazovky (GNOME) nebo Nastavení systému > Zamykání obrazovky (KDE). Zeptejte se IT, jakou nejdelší dobu povoluje.",
-    ),
-    (
-        "Upgrade macOS: System Settings > General > Software Update.",
-        "Aktualizujte macOS: Nastavení systému > Obecné > Aktualizace softwaru.",
     ),
     (
         "Upgrade to a supported Windows version: Settings > Windows Update.",
@@ -1871,18 +1964,6 @@ const LIBRARY: &[(&str, &str)] = &[
     (
         "Set 'minlen' in /etc/security/pwquality.conf and make sure PAM uses pam_pwquality.",
         "Nastavte 'minlen' v /etc/security/pwquality.conf a ujistěte se, že PAM používá pam_pwquality.",
-    ),
-    (
-        "Set a login password: System Settings > Users & Groups > Change Password.",
-        "Nastavte přihlašovací heslo: Nastavení systému > Uživatelé a skupiny > Změnit heslo.",
-    ),
-    (
-        "Set a sign-in password: Settings > Accounts > Sign-in options > Password.",
-        "Nastavte přihlašovací heslo: Nastavení > Účty > Možnosti přihlášení > Heslo.",
-    ),
-    (
-        "Set a login password: run 'passwd'.",
-        "Nastavte přihlašovací heslo: spusťte 'passwd'.",
     ),
     (
         "Turn off automatic login: System Settings > Users & Groups > Automatically log in as > Off.",
@@ -1983,10 +2064,6 @@ const LIBRARY: &[(&str, &str)] = &[
     (
         "Review Windows audit and PowerShell logging policy and event history.",
         "Požádejte IT o kontrolu nastavení protokolování ve Windows.",
-    ),
-    (
-        "Review the system log storage policy. macOS unified log retention is size-based.",
-        "Požádejte IT o delší historii systémového protokolu.",
     ),
     // The list of what removing open-pact does, and its notes.
     (

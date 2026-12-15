@@ -3,7 +3,9 @@
     allow(large_file, reason = "split pending; tracked by the 800-line cap")
 )]
 use super::buckets::{self, Lock};
+use super::cause::Cause;
 use super::exec::{Ran, run, run_status};
+use super::{Reading, failing_for, unknown_reading};
 use time::Date;
 
 const SOCKETFILTERFW: &str = "/usr/libexec/ApplicationFirewall/socketfilterfw";
@@ -15,17 +17,39 @@ const SAVER_ENGINE_DEFAULTS: &str =
     "/System/Library/Frameworks/ScreenSaver.framework/Versions/A/Resources/EngineDefaults.plist";
 const RELEASED_MAJORS: &[u32] = &[11, 12, 13, 14, 15, 26];
 
-pub fn disk_encryption() -> &'static str {
-    run("fdesetup", &["status"]).map_or("unknown", |t| parse_fdesetup(&t))
+pub fn disk_encryption() -> Reading {
+    disk_encryption_from(run("fdesetup", &["status"]).as_deref())
 }
 
-pub fn firewall() -> &'static str {
-    run(SOCKETFILTERFW, &["--getglobalstate"]).map_or("unknown", |t| parse_firewall(&t))
+/// `disk_encryption` for the output of `fdesetup status`; `None` when it did not run.
+fn disk_encryption_from(out: Option<&str>) -> Reading {
+    failing_for(
+        out.map_or("unknown", parse_fdesetup),
+        "none",
+        Cause::FileVaultOff,
+    )
+}
+
+pub fn firewall() -> Reading {
+    firewall_from(run(SOCKETFILTERFW, &["--getglobalstate"]).as_deref())
+}
+
+/// `firewall` for the output of `socketfilterfw --getglobalstate`; `None` when it did not run.
+fn firewall_from(out: Option<&str>) -> Reading {
+    failing_for(
+        out.map_or("unknown", parse_firewall),
+        "off",
+        Cause::FirewallOff,
+    )
 }
 
 /// `sip_enabled@1`: System Integrity Protection, as `csrutil status` reports it.
-pub fn sip_enabled() -> &'static str {
-    run_status(CSRUTIL, &["status"]).map_or("unknown", |ran| sip_result(&ran))
+pub fn sip_enabled() -> Reading {
+    sip_from(run_status(CSRUTIL, &["status"]).as_ref())
+}
+
+fn sip_from(ran: Option<&Ran>) -> Reading {
+    failing_for(ran.map_or("unknown", sip_result), "off", Cause::SipOff)
 }
 
 /// A failed `csrutil status` gives unknown, whatever it printed.
@@ -38,8 +62,16 @@ fn sip_result(ran: &Ran) -> &'static str {
 }
 
 /// `gatekeeper@1`: whether Gatekeeper assessments are enabled, as `spctl --status` reports it.
-pub fn gatekeeper() -> &'static str {
-    run_status(SPCTL, &["--status"]).map_or("unknown", |ran| gatekeeper_result(&ran))
+pub fn gatekeeper() -> Reading {
+    gatekeeper_from(run_status(SPCTL, &["--status"]).as_ref())
+}
+
+fn gatekeeper_from(ran: Option<&Ran>) -> Reading {
+    failing_for(
+        ran.map_or("unknown", gatekeeper_result),
+        "off",
+        Cause::GatekeeperOff,
+    )
 }
 
 /// `spctl --status` exits 1 when assessments are disabled, so only that text may come with a
@@ -177,8 +209,21 @@ fn password_delay() -> Lock {
         .map_or(Lock::Unknown, |t| parse_password_delay(&t))
 }
 
-pub fn os_supported() -> &'static str {
-    run("sw_vers", &["-productVersion"]).map_or("unknown", |t| parse_os_supported(&t))
+pub fn os_supported() -> Reading {
+    os_supported_from(run("sw_vers", &["-productVersion"]).as_deref())
+}
+
+fn os_supported_from(text: Option<&str>) -> Reading {
+    match text {
+        Some(text) => failing_for(
+            parse_os_supported(text),
+            "no",
+            Cause::MacVersion {
+                version: text.trim().to_owned(),
+            },
+        ),
+        None => unknown_reading(),
+    }
 }
 
 pub fn os_patch_age_days() -> open_pact_core::ControlValue {
@@ -190,19 +235,34 @@ pub fn os_patch_age_days() -> open_pact_core::ControlValue {
         )
 }
 
-pub fn auto_login() -> &'static str {
-    run(
-        "defaults",
-        &[
-            "read",
-            "/Library/Preferences/com.apple.loginwindow",
-            "autoLoginUser",
-        ],
+pub fn auto_login() -> Reading {
+    auto_login_from(
+        run(
+            "defaults",
+            &[
+                "read",
+                "/Library/Preferences/com.apple.loginwindow",
+                "autoLoginUser",
+            ],
+        )
+        .as_deref(),
     )
-    .map_or("unknown", |t| parse_auto_login(&t))
 }
 
-pub fn antimalware_active() -> &'static str {
+fn auto_login_from(text: Option<&str>) -> Reading {
+    match text {
+        Some(text) => failing_for(
+            parse_auto_login(text),
+            "on",
+            Cause::AutoLoginUser {
+                user: text.trim().to_owned(),
+            },
+        ),
+        None => unknown_reading(),
+    }
+}
+
+pub fn antimalware_active() -> Reading {
     super::macos_v3::antimalware_active()
 }
 
@@ -866,3 +926,80 @@ mod tests {
 #[cfg(test)]
 #[path = "../../tests/contracts/adapters/macos.rs"]
 pub(super) mod contract_adapter;
+
+#[cfg(test)]
+mod cause_tests {
+    use super::*;
+    use open_pact_core::ControlValue;
+
+    #[test]
+    fn filevault_off_is_the_cause_of_an_unencrypted_disk() {
+        let off = disk_encryption_from(Some("FileVault is Off."));
+        assert_eq!(off.value, ControlValue::from("none"));
+        assert_eq!(off.causes, vec![Cause::FileVaultOff]);
+        assert!(
+            disk_encryption_from(Some("FileVault is On."))
+                .causes
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_disabled_firewall_is_its_cause() {
+        let off = firewall_from(Some("Firewall is disabled. (State = 0)"));
+        assert_eq!(off.causes, vec![Cause::FirewallOff]);
+        assert!(
+            firewall_from(Some("Firewall is enabled. (State = 1)"))
+                .causes
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_disabled_system_integrity_protection_is_its_cause() {
+        let ran = Ran {
+            success: true,
+            text: "System Integrity Protection status: disabled.\n".to_owned(),
+        };
+        assert_eq!(sip_from(Some(&ran)).causes, vec![Cause::SipOff]);
+    }
+
+    #[test]
+    fn disabled_gatekeeper_assessments_are_their_cause() {
+        let ran = Ran {
+            success: false,
+            text: "assessments disabled\n".to_owned(),
+        };
+        assert_eq!(
+            gatekeeper_from(Some(&ran)).causes,
+            vec![Cause::GatekeeperOff]
+        );
+    }
+
+    #[test]
+    fn an_unsupported_release_names_its_version_as_the_cause() {
+        let old = os_supported_from(Some("13.7.8\n"));
+        assert_eq!(old.value, ControlValue::from("no"));
+        assert_eq!(
+            old.causes,
+            vec![Cause::MacVersion {
+                version: "13.7.8".to_owned()
+            }]
+        );
+        assert!(os_supported_from(Some("15.6")).causes.is_empty());
+    }
+
+    #[test]
+    fn automatic_login_names_its_account_as_the_cause() {
+        let on = auto_login_from(Some("alice\n"));
+        assert_eq!(on.value, ControlValue::from("on"));
+        assert_eq!(
+            on.causes,
+            vec![Cause::AutoLoginUser {
+                user: "alice".to_owned()
+            }]
+        );
+        let off = auto_login_from(Some("The domain/default pair of (x, y) does not exist"));
+        assert!(off.causes.is_empty());
+    }
+}

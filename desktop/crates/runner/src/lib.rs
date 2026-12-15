@@ -222,6 +222,28 @@ pub fn pane_launch(pane: open_pact_client::Pane) -> Option<(PathBuf, &'static [&
             &open_pact_client::machine::system_folder(),
         )),
         open_pact_client::Pane::WindowsScreenSaver => None,
+        // System Settings opens each macOS page by its address. The addresses are not yet proven
+        // on every macOS release (see the proof list of the change).
+        open_pact_client::Pane::MacFileVault if cfg!(target_os = "macos") => Some((
+            "open",
+            &["x-apple.systempreferences:com.apple.preference.security?FDE"],
+        )),
+        open_pact_client::Pane::MacFirewall if cfg!(target_os = "macos") => Some((
+            "open",
+            &["x-apple.systempreferences:com.apple.preference.security?Firewall"],
+        )),
+        open_pact_client::Pane::MacSoftwareUpdate if cfg!(target_os = "macos") => Some((
+            "open",
+            &["x-apple.systempreferences:com.apple.Software-Update-Settings.extension"],
+        )),
+        open_pact_client::Pane::MacUsers if cfg!(target_os = "macos") => Some((
+            "open",
+            &["x-apple.systempreferences:com.apple.Users-Groups-Settings.extension"],
+        )),
+        open_pact_client::Pane::MacFileVault
+        | open_pact_client::Pane::MacFirewall
+        | open_pact_client::Pane::MacSoftwareUpdate
+        | open_pact_client::Pane::MacUsers => None,
     }
 }
 
