@@ -264,7 +264,7 @@ fn cause_fix(
                     .map(|minutes| Cow::Owned(lock_policy_command(u64::from(minutes) * 60))),
             })
         }
-        ("screen_lock", Os::Windows, Cause::SaverByPolicy) => Some(Fix {
+        ("screen_lock", Cause::SaverByPolicy) => Some(Fix {
             steps: match lock_limit_minutes(required) {
                 Some(minutes) => Cow::Owned(format!(
                     "A policy sets this screen saver setting, so the Screen saver dialog does not change it. Ask IT to change the policy: a screen saver other than (None), a Wait of {minutes} min or less, and 'On resume, display logon screen' turned on."
@@ -1007,8 +1007,25 @@ mod tests {
                 .unwrap();
                 if fix.steps.contains("the command below") {
                     let command = fix.command.unwrap_or_default();
+                    // A screen lock cause points to the lock command; any other cause (the
+                    // causes of the other controls reach the same table) to a command of its own.
+                    let lock = matches!(
+                        cause,
+                        Cause::LockPolicy { .. }
+                            | Cause::SaverNone
+                            | Cause::SaverOff
+                            | Cause::SaverNotSecure
+                            | Cause::SaverNeverStarts
+                            | Cause::SaverWait { .. }
+                            | Cause::SaverFileMissing
+                            | Cause::SaverByPolicy
+                    );
                     assert!(
-                        command.contains("InactivityTimeoutSecs"),
+                        if lock {
+                            command.contains("InactivityTimeoutSecs")
+                        } else {
+                            !command.is_empty()
+                        },
                         "{cause:?}: {}",
                         fix.steps
                     );
