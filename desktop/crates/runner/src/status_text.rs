@@ -834,7 +834,6 @@ impl<'a> Device<'a> {
         id: &str,
         value: &ControlValue,
         causes: &[Cause],
-        measured: time::Date,
     ) -> Option<open_pact_client::Fix> {
         let os = self.os()?;
         // A reader returns the password length with no cause, so its card has no cause to start from:
@@ -843,24 +842,21 @@ impl<'a> Device<'a> {
             return None;
         }
         // The rule version only picks the words, so the manifest that the app holds is enough. The
-        // requirement that the steps name is the one of the manifest that the status confirms.
-        let control = self
+        // requirement that the steps and the command name is the one of the manifest that the status
+        // confirms: without one, they name none.
+        let rule = self
             .manifest
             .or(self.held)
-            .and_then(|manifest| manifest.body().control(id));
-        let rule = control.map_or_else(
-            || format!("builtin:{id}@1"),
-            |control| control.check.clone(),
-        );
-        open_pact_client::fix_for_rule_measured(
-            &rule,
-            id,
-            &value.to_string(),
-            os,
-            control.and_then(|control| control.required.get(&os)),
-            causes,
-            measured,
-        )
+            .and_then(|manifest| manifest.body().control(id))
+            .map_or_else(
+                || format!("builtin:{id}@1"),
+                |control| control.check.clone(),
+            );
+        let required = self
+            .manifest
+            .and_then(|manifest| manifest.body().control(id))
+            .and_then(|control| control.required.get(&os));
+        open_pact_client::fix_for_rule(&rule, id, &value.to_string(), os, required, causes)
     }
 
     /// The line about the measured screen lock under the item of `id`. Only `screen_lock@2` has
@@ -1398,14 +1394,15 @@ pub fn issue_view_on_device(
             issue.fix.as_deref(),
             Some(SYSTEM_TASK_HINT | SYSTEM_TASK_HINT_MACHINE)
         );
-    let cause_fix = if raise.is_some() || task_text {
+    // A fixed item has nothing left to fix: no steps and no command.
+    let cause_fix = if fixed || raise.is_some() || task_text {
         None
     } else if no_task_button {
         Some(open_pact_client::Fix::from(std::borrow::Cow::Borrowed(
             open_pact_client::NEEDS_ADMIN_ASK_IT_STEPS,
         )))
     } else {
-        device.cause_fix(subject.id, &local.value, causes, local.at.date())
+        device.cause_fix(subject.id, &local.value, causes)
     };
     let why = causes
         .iter()
@@ -5596,8 +5593,8 @@ mod tests {
     fn a_log_that_keeps_too_few_days_names_both_logs_and_the_day_it_passes_from_the_measurement() {
         let report = samples::report_why_log();
         let check = samples::why_log_check();
-        // The check was measured on 2026-11-16, and 18 days are missing: the day does not move with
-        // the day that the card opens.
+        // The oldest record of the shorter log is from 2026-11-04T14:30Z: it is 30 days old at
+        // 2026-12-04, whatever day the card opens.
         let day = "2026-12-04";
         let english = why_view(&EN, &report, Some(&check));
         assert_eq!(
@@ -5641,14 +5638,29 @@ mod tests {
             manifest: Some(&manifest),
             ..Device::default()
         };
-        let day = time::Date::from_calendar_date(2026, time::Month::November, 16).unwrap();
         let fix = device
-            .cause_fix("password_min_length", &ControlValue::Integer(8), &[], day)
+            .cause_fix("password_min_length", &ControlValue::Integer(8), &[])
             .expect("a fix");
         assert_eq!(fix.command.as_deref(), Some("net accounts /minpwlen:12"));
+        // A length that already meets the requirement gets no command: it would lower the minimum.
+        let met = device
+            .cause_fix("password_min_length", &ControlValue::Integer(14), &[])
+            .expect("steps");
+        assert_eq!(met.command, None);
+        // The manifest that the status does not confirm names no requirement and no command.
+        let unconfirmed = Device {
+            last_claim: report.last_claim.as_ref(),
+            held: Some(&manifest),
+            ..Device::default()
+        };
+        let none = unconfirmed
+            .cause_fix("password_min_length", &ControlValue::Integer(8), &[])
+            .expect("steps");
+        assert_eq!(none.command, None);
+        assert!(!none.steps.contains("12"), "{}", none.steps);
         // Another control with no cause has no card of its own: the text of the gateway stays.
         assert_eq!(
-            device.cause_fix("firewall", &ControlValue::from("off"), &[], day),
+            device.cause_fix("firewall", &ControlValue::from("off"), &[]),
             None
         );
     }

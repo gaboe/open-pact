@@ -710,6 +710,8 @@ pub fn why_log_check() -> ClaimReport {
         vec![open_pact_client::Cause::LogDays {
             security: 31,
             system: 12,
+            // 2026-11-04T14:30:00Z, 12 days before the check: the oldest record of the System log.
+            oldest: Some(1793802600),
         }],
     )
 }

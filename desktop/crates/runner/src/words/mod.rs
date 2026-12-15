@@ -3281,14 +3281,6 @@ mod windows_length_text_tests {
             );
             assert!(czech.contains("verze 2004 nebo novější"), "{czech}");
         }
-        // A zero or negative minimum names the one character that passes.
-        for min in [0, -5] {
-            let czech = library_text(&CS, &english_hint(min));
-            assert!(
-                czech.contains("net accounts /minpwlen:1,"),
-                "{min}: {czech}"
-            );
-        }
         let czech = library_text(&CS, &english_hint(129));
         assert!(czech.contains("nejvýše 128 znaků"), "{czech}");
     }

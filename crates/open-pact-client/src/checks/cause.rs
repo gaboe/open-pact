@@ -82,7 +82,14 @@ pub enum Cause {
     /// starts in the app names the browser.
     NeedsForegroundCheck,
     /// The Security and System event logs keep this many days of history. The shorter one counts.
-    LogDays { security: u32, system: u32 },
+    /// `oldest` is the time of the oldest record of the shorter log, in seconds since 1970, when
+    /// the check read it: the day when that record reaches an age counts from it.
+    LogDays {
+        security: u32,
+        system: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        oldest: Option<i64>,
+    },
     /// A log was cleared on this day.
     LogCleared { at: String },
     /// Process creation auditing: the success audit is off.
@@ -301,7 +308,7 @@ impl fmt::Display for Cause {
             Cause::NeedsForegroundCheck => f.write_str(
                 "The scheduled check does not read the browser settings of your profile. Only a check that you start in this app names the browser.",
             ),
-            Cause::LogDays { security, system } => write!(f, "The Security log keeps {security} d of history and the System log {system} d. The shorter one counts."),
+            Cause::LogDays { security, system, .. } => write!(f, "The Security log keeps {security} d of history and the System log {system} d. The shorter one counts."),
             Cause::LogCleared { at } => write!(f, "A log was cleared on {at}."),
             Cause::AuditProcessCreationOff => f.write_str("Auditing of successful process creation is off."),
             Cause::AuditCommandLineOff => f.write_str("Process creation events do not include the command line."),
@@ -410,6 +417,7 @@ impl Cause {
             Cause::LogDays {
                 security: 31,
                 system: 12,
+                oldest: Some(1_796_000_000),
             },
             Cause::LogCleared {
                 at: "2026-10-14".into(),

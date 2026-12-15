@@ -467,12 +467,7 @@ pub fn preboot_auth() -> Reading {
     let causes = match result {
         // Protection reads 0 for a drive that is off and for one that is encrypted with its
         // protection suspended. The state of the drive tells them apart.
-        "none" => {
-            match bitlocker_causes(value("bitlocker").unwrap_or_default(), is_home()).as_slice() {
-                [suspended @ Cause::BitLockerSuspended { .. }] => vec![suspended.clone()],
-                _ => vec![Cause::BitLockerOff { home: is_home() }],
-            }
-        }
+        "none" => bitlocker_causes(value("bitlocker").unwrap_or_default(), is_home()),
         "hardware_only" => {
             // A PIN protector (type 4 or 6) beside the one that holds the TPM alone.
             let has_pin = raw
@@ -524,20 +519,40 @@ pub fn log_oldest_record_days() -> Reading {
     let result = parse_retention(value("log_retention").unwrap_or_default());
     let reading = needs_admin(result, true);
     if reading.causes.is_empty() {
-        let causes = log_days_cause(value("log_retention").unwrap_or_default());
+        let causes = log_days_cause(
+            value("log_retention").unwrap_or_default(),
+            value("log_oldest_epochs").unwrap_or_default(),
+        );
         with(reading.value, causes)
     } else {
         reading
     }
 }
 
-/// The days that each log keeps, from `log_retention`: `<Security>|<System>`.
-fn log_days_cause(retention: &str) -> Vec<Cause> {
+/// The time of the oldest record of the shorter log, from `log_oldest_epochs`:
+/// `<Security>|<System>`. The shorter log has the newer oldest record.
+fn oldest_epoch(epochs: &str) -> Option<i64> {
+    let (security, system) = epochs.split_once('|')?;
+    Some(
+        security
+            .parse::<i64>()
+            .ok()?
+            .max(system.parse::<i64>().ok()?),
+    )
+}
+
+/// The days that each log keeps, from `log_retention`: `<Security>|<System>`, and the time of the
+/// oldest record of the shorter log, from `log_oldest_epochs`.
+fn log_days_cause(retention: &str, epochs: &str) -> Vec<Cause> {
     let Some((security, system)) = retention.split_once('|') else {
         return Vec::new();
     };
     match (security.parse::<u32>(), system.parse::<u32>()) {
-        (Ok(security), Ok(system)) => vec![Cause::LogDays { security, system }],
+        (Ok(security), Ok(system)) => vec![Cause::LogDays {
+            security,
+            system,
+            oldest: oldest_epoch(epochs),
+        }],
         _ => Vec::new(),
     }
 }
@@ -562,7 +577,10 @@ pub fn log_oldest_record_days_v3(declared: bool) -> Reading {
         return reading;
     }
     let mut causes = match reading.value {
-        ControlValue::Integer(_) => log_days_cause(value("log_retention").unwrap_or_default()),
+        ControlValue::Integer(_) => log_days_cause(
+            value("log_retention").unwrap_or_default(),
+            value("log_oldest_epochs").unwrap_or_default(),
+        ),
         _ => Vec::new(),
     };
     // A cleared log keeps the number even when the logs reach back to the install.
@@ -2537,7 +2555,8 @@ mod why_tests {
     #[test]
     fn a_startup_pin_that_fails_says_whether_a_pin_exists_beside_the_tpm_protector() {
         let preboot = |raw: &str| causes(preboot_auth, &format!("admin\t1\npreboot\t{raw}\n"));
-        assert_eq!(preboot("0|"), vec![Cause::BitLockerOff { home: false }]);
+        // The state of the drive is no answer: the cause stays open, not "off".
+        assert!(preboot("0|").is_empty());
         // A drive that is encrypted with its protection suspended reads "0|" too. That is no BitLocker
         // that is off, and the PIN may be there: the cause says suspended.
         assert_eq!(
@@ -2547,6 +2566,15 @@ mod why_tests {
         assert_eq!(
             causes(preboot_auth, "admin\t1\npreboot\t0|\nbitlocker\t2\n"),
             vec![Cause::BitLockerOff { home: false }]
+        );
+        // A drive that is still encrypting (or decrypting) reads 0 too: it is working, not off.
+        assert_eq!(
+            causes(preboot_auth, "admin\t1\npreboot\t0|\nbitlocker\t3\n"),
+            vec![Cause::BitLockerConverting { encrypting: true }]
+        );
+        assert_eq!(
+            causes(preboot_auth, "admin\t1\npreboot\t0|\nbitlocker\t4\n"),
+            vec![Cause::BitLockerConverting { encrypting: false }]
         );
         assert_eq!(
             preboot("1|1,3"),
@@ -2692,7 +2720,8 @@ mod why_tests {
             causes(log_oldest_record_days, batch),
             vec![Cause::LogDays {
                 security: 31,
-                system: 12
+                system: 12,
+                oldest: Some(1000)
             }]
         );
         // The rule that counts the clear names it too.
@@ -2702,7 +2731,8 @@ mod why_tests {
             vec![
                 Cause::LogDays {
                     security: 31,
-                    system: 12
+                    system: 12,
+                    oldest: Some(1000)
                 },
                 Cause::LogCleared {
                     at: "2026-10-20".into()

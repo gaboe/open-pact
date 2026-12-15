@@ -1,7 +1,6 @@
 use std::borrow::Cow;
 
 use open_pact_core::{Accepted, Os};
-use time::Date;
 
 use super::cause::{
     AUDIT_COMMAND, AUDIT_LINE_COMMAND, AUTOLOGIN_COMMANDS, Cause, FIREWALL_COMMAND,
@@ -81,7 +80,6 @@ pub fn fix_hint_for_rule_requiring(
 
 /// The fix for the control whose rule is `rule`, with the `causes` that the check found for `value`.
 /// The first cause that has a step of its own decides; without one, the text of the value decides.
-/// The check has just run, so a day that a step names counts from today.
 pub fn fix_for_rule(
     rule: &str,
     check: &str,
@@ -89,41 +87,6 @@ pub fn fix_for_rule(
     os: Os,
     required: Option<&Accepted>,
     causes: &[Cause],
-) -> Option<Fix> {
-    fix_for_rule_on(
-        rule,
-        check,
-        value,
-        os,
-        required,
-        causes,
-        time::OffsetDateTime::now_utc().date(),
-    )
-}
-
-/// `fix_for_rule` for a result that was measured on the day `measured`: a step that names a day
-/// counts from the measurement, so it does not move when the owner opens the card on another day.
-pub fn fix_for_rule_measured(
-    rule: &str,
-    check: &str,
-    value: &str,
-    os: Os,
-    required: Option<&Accepted>,
-    causes: &[Cause],
-    measured: Date,
-) -> Option<Fix> {
-    fix_for_rule_on(rule, check, value, os, required, causes, measured)
-}
-
-/// `fix_for_rule` as of `today`, the day of the measurement, which a step that names a date needs.
-fn fix_for_rule_on(
-    rule: &str,
-    check: &str,
-    value: &str,
-    os: Os,
-    required: Option<&Accepted>,
-    causes: &[Cause],
-    today: Date,
 ) -> Option<Fix> {
     let version = if rule == format!("builtin:{check}@2") {
         2
@@ -139,13 +102,13 @@ fn fix_for_rule_on(
             merge(
                 causes
                     .iter()
-                    .filter_map(|cause| cause_fix(check, os, required, cause, today))
+                    .filter_map(|cause| cause_fix(check, os, required, cause))
                     .collect(),
             )
         } else {
             causes
                 .iter()
-                .find_map(|cause| cause_fix(check, os, required, cause, today))
+                .find_map(|cause| cause_fix(check, os, required, cause))
         }
     };
     by_cause(causes)
@@ -206,7 +169,19 @@ fn implied_causes(check: &str, value: &str, os: Os) -> Vec<Cause> {
     }
 }
 
-/// The command for a Windows password minimum that `net accounts` takes (at most 14).
+/// Whether `value`, the length that the reader measured, is lower than `required`: only then a step
+/// or a command that sets `required` raises the minimum of the computer. A length that is no
+/// number sets nothing, except `none`, which is no minimum.
+fn raises(value: &str, required: i32) -> bool {
+    let current = match value {
+        "none" => Some(0),
+        other => other.parse::<i64>().ok(),
+    };
+    current.is_some_and(|current| current < i64::from(required))
+}
+
+/// The command for a Windows password minimum that `net accounts` takes (at most 14). It never
+/// lowers a minimum that is already as large as the requirement.
 fn windows_length_command(
     check: &str,
     value: &str,
@@ -217,7 +192,7 @@ fn windows_length_command(
         Some(Accepted::Min(limit))
             if check == "password_min_length"
                 && os == Os::Windows
-                && value != "unknown"
+                && raises(value, limit.min)
                 && limit.min <= 14 =>
         {
             Some(Fix {
@@ -239,13 +214,7 @@ fn fix(steps: &'static str, pane: Option<Pane>, command: Option<&'static str>) -
 }
 
 /// The steps of a cause, when the cause has steps of its own.
-fn cause_fix(
-    check: &str,
-    os: Os,
-    required: Option<&Accepted>,
-    cause: &Cause,
-    today: Date,
-) -> Option<Fix> {
+fn cause_fix(check: &str, os: Os, required: Option<&Accepted>, cause: &Cause) -> Option<Fix> {
     match (check, os, cause) {
         (_, Os::Windows, Cause::NeedsAdmin) => Some(Cow::Borrowed(NEEDS_ADMIN_STEPS).into()),
         ("screen_lock", Os::Windows, Cause::LockPolicy { .. }) => {
@@ -264,7 +233,7 @@ fn cause_fix(
                     .map(|minutes| Cow::Owned(lock_policy_command(u64::from(minutes) * 60))),
             })
         }
-        ("screen_lock", Cause::SaverByPolicy) => Some(Fix {
+        ("screen_lock", Os::Windows, Cause::SaverByPolicy) => Some(Fix {
             steps: match lock_limit_minutes(required) {
                 Some(minutes) => Cow::Owned(format!(
                     "A policy sets this screen saver setting, so the Screen saver dialog does not change it. Ask IT to change the policy: a screen saver other than (None), a Wait of {minutes} min or less, and 'On resume, display logon screen' turned on."
@@ -290,9 +259,15 @@ fn cause_fix(
             pane: Some(Pane::WindowsScreenSaver),
             command: None,
         }),
-        (_, Os::Windows, Cause::LogDays { security, system }) => {
-            log_days_fix(required, *security, *system, today)
-        }
+        (
+            _,
+            Os::Windows,
+            Cause::LogDays {
+                security,
+                system,
+                oldest,
+            },
+        ) => log_days_fix(required, *security, *system, *oldest),
         (_, Os::Windows, Cause::LogCleared { .. }) => fix(LOG_CLEARED_STEPS, None, None),
         (_, Os::Windows, Cause::AuditProcessCreationOff) => fix(AUDIT_STEPS, None, Some(AUDIT_COMMAND)),
         (_, Os::Windows, Cause::AuditCommandLineOff) => fix(AUDIT_STEPS, None, Some(AUDIT_LINE_COMMAND)),
@@ -586,21 +561,23 @@ fn browser_steps(browser: &str, policy: bool, profile: Option<&str>) -> Cow<'sta
 }
 
 /// The steps for a log that keeps too few days: the sizes to raise, and the day when the check
-/// passes if nothing more is overwritten. The history that the logs hold counts from the shorter
-/// log, so the day is `required - shorter` days from `today`, the day of the measurement. A day
-/// that the calendar cannot hold is left out.
+/// passes if nothing more is overwritten. `oldest` is the time of the oldest record of the shorter
+/// log, and that record reaches the required age at `oldest` plus the required days, so the day is
+/// the day of that instant. A day that the calendar cannot hold is left out.
 fn log_days_fix(
     required: Option<&Accepted>,
     security: u32,
     system: u32,
-    today: Date,
+    oldest: Option<i64>,
 ) -> Option<Fix> {
     let have = security.min(system);
-    let passes = match required {
-        Some(Accepted::Min(limit)) => u32::try_from(limit.min)
+    let passes = match (required, oldest) {
+        (Some(Accepted::Min(limit)), Some(oldest)) => u32::try_from(limit.min)
             .ok()
             .filter(|needed| *needed > have)
-            .and_then(|needed| today.checked_add(time::Duration::days(i64::from(needed - have)))),
+            .and_then(|needed| oldest.checked_add(i64::from(needed) * 86_400))
+            .and_then(|at| time::OffsetDateTime::from_unix_timestamp(at).ok())
+            .map(time::OffsetDateTime::date),
         _ => None,
     };
     Some(Fix {
@@ -688,7 +665,7 @@ const AUTOLOGIN_STEPS: &str = "Press Win+R, run netplwiz and turn on 'Users must
 const SECURE_BOOT_STEPS: &str = "Restart into the firmware settings and turn on Secure Boot. In Windows 11: Settings > System > Recovery > Advanced startup > Restart now > Troubleshoot > Advanced options > UEFI Firmware Settings. Or run the command below in an administrator terminal: it restarts the computer at once, so save your work first.";
 const LEGACY_BOOT_STEPS: &str =
     "This computer probably starts in legacy BIOS mode, which has no Secure Boot. Tell IT.";
-const ADMIN_ACCOUNT_STEPS: &str = "Make a second administrator account first. Then open Settings > Accounts > Other users, select this account and Change account type > Standard user.";
+const ADMIN_ACCOUNT_STEPS: &str = "Make a second administrator account first: open Settings > Accounts > Other users > Add account, select it and Change account type > Administrator. Sign out, sign in to the second account and check that it works. In that account open Settings > Accounts > Other users, select the account that you used before and Change account type > Standard user. Then sign out and sign in to the standard account for daily work.";
 const UPTIME_STEPS: &str = "Restart the computer: Start > Power > Restart. Shut down does not reset this value when Fast Startup is on.";
 const WEB_DEFAULT_STEPS: &str = "Turn on Check apps and files in Windows Security > App & browser control > Reputation-based protection. Then turn on protection against dangerous websites in each browser that is off: Chrome, Edge, Brave or Firefox. A policy of IT can keep it off.";
 const LOG_DEFAULT_STEPS: &str = "Raise the maximum size of the Security and System event logs in Event Viewer > Windows Logs > Security (then System) > Properties > Maximum log size. History that is gone does not come back.";
@@ -710,13 +687,14 @@ fn lock_limit_minutes(required: Option<&Accepted>) -> Option<u32> {
 
 /// The fix text for the Windows password length, picked by the minimum that the manifest requires:
 /// a limit that `net accounts` takes, a limit that only Local Security Policy takes, or one that
-/// Windows does not allow. A minimum of zero or less names 1: Windows reads a zero limit as none,
-/// and any set minimum passes. Without a required minimum, it gives no steps.
+/// Windows does not allow. Without a required minimum, it gives no steps. The caller passes a
+/// minimum only when the measured length is below it (see `raises`), so a minimum of zero or less
+/// never reaches this text.
 fn windows_length_hint(required: Option<&Accepted>) -> Cow<'static, str> {
     match required {
         Some(Accepted::Min(limit)) if limit.min <= 14 => Cow::Owned(format!(
             "This is a rule of this computer, not your password. Run net accounts /minpwlen:{} in an administrator terminal, or ask whoever manages this computer.",
-            limit.min.max(1)
+            limit.min
         )),
         Some(Accepted::Min(limit)) if limit.min <= 128 => Cow::Owned(format!(
             "This is a rule of this computer, not your password. Open Local Security Policy (on Windows Pro, Enterprise or Education, not Home) > Account Policies > Password Policy > Minimum password length, set it to {}, with 'Relax minimum password length limits' enabled (needs Windows 10 version 2004 or later), or ask whoever manages this computer. Windows Home cannot set a minimum above 14.",
@@ -754,7 +732,11 @@ fn fix_hint_version(
 ) -> Option<Cow<'static, str>> {
     // The Windows length text names the number that the manifest requires, so it is built, not a constant.
     if check == "password_min_length" && os == Os::Windows && value != "unknown" {
-        return Some(windows_length_hint(required));
+        let raising = required.filter(|required| match required {
+            Accepted::Min(limit) => raises(value, limit.min),
+            _ => false,
+        });
+        return Some(windows_length_hint(raising));
     }
     if check == "screen_lock" && os == Os::Windows && failing(check, value) && value != "unknown" {
         return Some(windows_saver_steps(required));
@@ -1368,28 +1350,16 @@ mod tests {
     }
 
     #[test]
-    fn a_zero_or_negative_minimum_names_the_one_character_that_passes() {
-        for min in [0, -5] {
-            let text = fix_hint_for(
-                "password_min_length",
-                "none",
-                Os::Windows,
-                Some(&minimum(min)),
-            )
-            .unwrap();
-            assert!(text.contains("net accounts /minpwlen:1 "), "{min}: {text}");
-            assert!(
-                !text.contains("/minpwlen:0") && !text.contains("/minpwlen:-"),
-                "{min}: {text}"
-            );
-        }
-    }
-
-    #[test]
     fn the_windows_length_hint_is_one_instruction_picked_by_the_minimum() {
         let hint = |min: Option<i32>| {
             let required = min.map(minimum);
-            fix_hint_for("password_min_length", "4", Os::Windows, required.as_ref()).unwrap()
+            fix_hint_for(
+                "password_min_length",
+                "none",
+                Os::Windows,
+                required.as_ref(),
+            )
+            .unwrap()
         };
         for min in [1, 10, 14] {
             assert!(hint(Some(min)).contains("net accounts /minpwlen:"), "{min}");
@@ -1614,11 +1584,6 @@ mod tests {
 mod windows_steps_tests {
     use super::*;
 
-    const TODAY: Date = match Date::from_calendar_date(2026, time::Month::December, 15) {
-        Ok(day) => day,
-        Err(_) => panic!("a day"),
-    };
-
     fn minimum(min: i32) -> Accepted {
         Accepted::Min(open_pact_core::Minimum {
             min,
@@ -1628,14 +1593,13 @@ mod windows_steps_tests {
 
     /// The fix of a Windows control that fails with \`value\` and these \`causes\`.
     fn fix_of(check: &str, value: &str, required: Option<&Accepted>, causes: &[Cause]) -> Fix {
-        fix_for_rule_on(
+        fix_for_rule(
             &format!("builtin:{check}@1"),
             check,
             value,
             Os::Windows,
             required,
             causes,
-            TODAY,
         )
         .unwrap_or_else(|| panic!("no fix for {check} {value}"))
     }
@@ -2071,17 +2035,23 @@ mod windows_steps_tests {
     #[test]
     fn the_event_log_steps_give_the_day_when_the_check_passes() {
         let required = minimum(30);
+        // The oldest record of the shorter log is from 2026-12-02T23:59:00Z.
+        let oldest = 1_796_255_940;
+        let logs = |oldest| {
+            [Cause::LogDays {
+                security: 31,
+                system: 12,
+                oldest,
+            }]
+        };
         let fix = fix_of(
             "log_oldest_record_days",
             "12",
             Some(&required),
-            &[Cause::LogDays {
-                security: 31,
-                system: 12,
-            }],
+            &logs(Some(oldest)),
         );
-        // 30 days are needed and the shorter log keeps 12: 18 days from the 15th of December.
-        assert!(fix.steps.contains("passes on 2027-01-02."), "{}", fix.steps);
+        // The record is 30 days old at 2027-01-01T23:59:00Z: that is the day, not the 2nd.
+        assert!(fix.steps.contains("passes on 2027-01-01."), "{}", fix.steps);
         assert!(
             fix.steps
                 .contains("Do not lower a size that is already larger"),
@@ -2098,71 +2068,27 @@ mod windows_steps_tests {
         // A command that sets a size can lower a log that is larger already, so there is none.
         assert_eq!(fix.command, None);
         assert!(!fix.steps.contains("wevtutil"), "{}", fix.steps);
-        // The day counts from the day of the measurement, not from the day that the card opens.
-        let later = fix_for_rule_measured(
-            "builtin:log_oldest_record_days@1",
-            "log_oldest_record_days",
-            "12",
-            Os::Windows,
-            Some(&required),
-            &[Cause::LogDays {
-                security: 31,
-                system: 12,
-            }],
-            TODAY,
-        )
-        .unwrap();
-        assert_eq!(later, fix);
-        let next_day = fix_for_rule_measured(
-            "builtin:log_oldest_record_days@1",
-            "log_oldest_record_days",
-            "12",
-            Os::Windows,
-            Some(&required),
-            &[Cause::LogDays {
-                security: 31,
-                system: 12,
-            }],
-            TODAY.next_day().unwrap(),
-        )
-        .unwrap();
-        assert!(
-            next_day.steps.contains("passes on 2027-01-03."),
-            "{}",
-            next_day.steps
-        );
         // A requirement that the calendar cannot hold names no day, and does not stop the client.
         let huge = minimum(i32::MAX);
         let overflow = fix_of(
             "log_oldest_record_days",
             "12",
             Some(&huge),
-            &[Cause::LogDays {
-                security: 31,
-                system: 12,
-            }],
+            &logs(Some(oldest)),
         );
         assert!(!overflow.steps.contains("passes on"), "{}", overflow.steps);
-        // Without a requirement there is no day to name, and a log that is long enough has none.
-        let plain = fix_of(
-            "log_oldest_record_days",
-            "12",
-            None,
-            &[Cause::LogDays {
-                security: 31,
-                system: 12,
-            }],
-        );
+        // Without a requirement or a time of the oldest record there is no day to name, and a log
+        // that is long enough has none.
+        let plain = fix_of("log_oldest_record_days", "12", None, &logs(Some(oldest)));
         assert!(!plain.steps.contains("passes on"), "{}", plain.steps);
+        let unread = fix_of("log_oldest_record_days", "12", Some(&required), &logs(None));
+        assert!(!unread.steps.contains("passes on"), "{}", unread.steps);
         let long = minimum(10);
         let enough = fix_of(
             "log_oldest_record_days",
             "12",
             Some(&long),
-            &[Cause::LogDays {
-                security: 31,
-                system: 12,
-            }],
+            &logs(Some(oldest)),
         );
         assert!(!enough.steps.contains("passes on"), "{}", enough.steps);
     }
@@ -2266,7 +2192,8 @@ mod windows_steps_tests {
             fix(10).command.as_deref(),
             Some("net accounts /minpwlen:10")
         );
-        assert_eq!(fix(0).command.as_deref(), Some("net accounts /minpwlen:1"));
+        // A minimum that the computer already meets sets nothing: a command would lower it.
+        assert_eq!(fix(0).command, None);
         assert_eq!(
             fix(14).command.as_deref(),
             Some("net accounts /minpwlen:14")
@@ -2277,6 +2204,28 @@ mod windows_steps_tests {
                 .steps
                 .contains("Windows Home cannot set a minimum above 14")
         );
+        // The command only raises: a measured length at or above the requirement has none, in the
+        // steps too, and a length that is no minimum yet (`none`) still gets it.
+        let measured = |value: &str, min: i32| {
+            fix_for_rule(
+                "builtin:password_min_length@1",
+                "password_min_length",
+                value,
+                Os::Windows,
+                Some(&minimum(min)),
+                &[],
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            measured("none", 12).command.as_deref(),
+            Some("net accounts /minpwlen:12")
+        );
+        for value in ["12", "14"] {
+            let met = measured(value, 12);
+            assert_eq!(met.command, None, "{value}");
+            assert!(!met.steps.contains("minpwlen"), "{}", met.steps);
+        }
         // An unknown length is no number to set.
         let unknown = fix_for_rule(
             "builtin:password_min_length@1",
@@ -2294,36 +2243,27 @@ mod windows_steps_tests {
     fn a_cause_of_windows_changes_nothing_on_another_system_and_a_passing_value_has_no_fix() {
         for (check, value, cause, _) in rows() {
             for os in [Os::Macos, Os::Linux] {
-                let with = fix_for_rule_on(
+                let with = fix_for_rule(
                     &format!("builtin:{check}@1"),
                     check,
                     value,
                     os,
                     None,
                     std::slice::from_ref(&cause),
-                    TODAY,
                 );
-                let without = fix_for_rule_on(
-                    &format!("builtin:{check}@1"),
-                    check,
-                    value,
-                    os,
-                    None,
-                    &[],
-                    TODAY,
-                );
+                let without =
+                    fix_for_rule(&format!("builtin:{check}@1"), check, value, os, None, &[]);
                 assert_eq!(with, without, "{check} {os:?}");
             }
         }
         assert_eq!(
-            fix_for_rule_on(
+            fix_for_rule(
                 "builtin:auto_login@1",
                 "auto_login",
                 "off",
                 Os::Windows,
                 None,
                 &[Cause::AutoAdminLogon],
-                TODAY
             ),
             None
         );
@@ -2338,7 +2278,7 @@ mod windows_steps_tests {
             }
             let has_steps = checks
                 .iter()
-                .any(|check| cause_fix(check, Os::Windows, None, &cause, TODAY).is_some());
+                .any(|check| cause_fix(check, Os::Windows, None, &cause).is_some());
             assert!(has_steps, "{cause:?}");
         }
     }

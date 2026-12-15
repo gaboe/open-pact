@@ -2379,8 +2379,8 @@ const LIBRARY: &[(&str, &str)] = &[
         "Počítač se pravděpodobně spouští v režimu Legacy BIOS, který Secure Boot nemá. Řekněte to IT.",
     ),
     (
-        "Make a second administrator account first. Then open Settings > Accounts > Other users, select this account and Change account type > Standard user.",
-        "Nejdřív vytvořte druhý účet správce. Potom otevřete Nastavení > Účty > Ostatní uživatelé, vyberte tento účet a Změnit typ účtu > Standardní uživatel.",
+        "Make a second administrator account first: open Settings > Accounts > Other users > Add account, select it and Change account type > Administrator. Sign out, sign in to the second account and check that it works. In that account open Settings > Accounts > Other users, select the account that you used before and Change account type > Standard user. Then sign out and sign in to the standard account for daily work.",
+        "Nejdřív vytvořte druhý účet správce: otevřete Nastavení > Účty > Ostatní uživatelé > Přidat účet, vyberte ho a Změnit typ účtu > Správce. Odhlaste se, přihlaste se k druhému účtu a ověřte, že funguje. V tomto účtu otevřete Nastavení > Účty > Ostatní uživatelé, vyberte účet, který jste používali dříve, a Změnit typ účtu > Standardní uživatel. Potom se odhlaste a pro běžnou práci se přihlaste ke standardnímu účtu.",
     ),
     (
         "Restart the computer: Start > Power > Restart. Shut down does not reset this value when Fast Startup is on.",
