@@ -156,6 +156,8 @@ fn gui_check() {
         runner::samples::report_why_policy()
     } else if sample == "why-admin" {
         runner::samples::report_why_admin()
+    } else if sample == "why-macos" {
+        runner::samples::report_why_macos()
     } else if fix_sample {
         runner::samples::report_needs_action()
     } else {
@@ -209,10 +211,15 @@ fn gui_check() {
                 if why_sample {
                     // The app holds the signed rules and the last check of this computer with the
                     // causes that the check found. Nothing here reads the real system.
-                    app.manifest = Some(runner::samples::manifest_why());
+                    app.manifest = Some(if sample == "why-macos" {
+                        runner::samples::manifest_why_macos()
+                    } else {
+                        runner::samples::manifest_why()
+                    });
                     app.last_check = Some(match sample.as_str() {
                         "why-policy" => runner::samples::why_policy_check(),
                         "why-admin" => runner::samples::why_admin_check(),
+                        "why-macos" => runner::samples::why_macos_check(),
                         _ => runner::samples::why_windows_check(),
                     });
                 }

@@ -525,9 +525,21 @@ pub fn manifest_why() -> open_pact_core::Manifest {
 /// A Windows device that the company refused at 10:00 for one control: `id` has `value` and the
 /// manifest of `manifest_why` and the gateway agree. `check` is the later check of the app.
 fn why_report(finding: &str, fix: &str, id: &str, value: ControlValue) -> Report {
+    why_report_on(Os::Windows, &manifest_why(), finding, fix, id, value)
+}
+
+/// `why_report` for the device of `os`, with the manifest that holds the control.
+fn why_report_on(
+    os: Os,
+    manifest: &open_pact_core::Manifest,
+    finding: &str,
+    fix: &str,
+    id: &str,
+    value: ControlValue,
+) -> Report {
     let mut report = online();
     report.limitations = Vec::new();
-    let hash = manifest_why().hash().clone();
+    let hash = manifest.hash().clone();
     report.manifest = Some(ManifestEvidence {
         signed: hash.clone(),
         enforced: Some(hash),
@@ -541,7 +553,7 @@ fn why_report(finding: &str, fix: &str, id: &str, value: ControlValue) -> Report
         warnings: Vec::new(),
         reasons: vec![finding.into()],
         manifest: None,
-        os: Some(Os::Windows),
+        os: Some(os),
         results: BTreeMap::from([(id.into(), value)]),
     });
     report.issues = vec![issue(
@@ -568,6 +580,34 @@ fn why_check(id: &str, value: ControlValue, causes: Vec<open_pact_client::Cause>
             causes,
         }],
     }
+}
+
+/// The manifest of `report_why_macos`: the firewall must be on.
+pub fn manifest_why_macos() -> open_pact_core::Manifest {
+    let firewall = manifest_control("firewall", r#"["on", "off", "unknown"]"#, r#""on""#);
+    open_pact_core::Manifest::parse(manifest_text(&firewall).as_bytes())
+        .expect("a fictional manifest")
+}
+
+/// A Mac whose firewall is off: the card says why, and it names the page of the firewall.
+pub fn report_why_macos() -> Report {
+    why_report_on(
+        Os::Macos,
+        &manifest_why_macos(),
+        "firewall = off, on required",
+        "Turn on the firewall: System Settings > Network > Firewall > Turn On.",
+        "firewall",
+        ControlValue::from("off"),
+    )
+}
+
+/// The check of `report_why_macos`: the firewall is turned off.
+pub fn why_macos_check() -> ClaimReport {
+    why_check(
+        "firewall",
+        ControlValue::from("off"),
+        vec![open_pact_client::Cause::FirewallOff],
+    )
 }
 
 /// A Windows screen lock that fails because no screen saver is chosen, the default of a new

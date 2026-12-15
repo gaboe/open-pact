@@ -27,6 +27,28 @@ pub enum Cause {
     SaverWait { secs: u64 },
     /// Windows screen lock: the screen saver program is not on the disk.
     SaverFileMissing,
+    /// macOS disk encryption: FileVault is off, so the disk is not encrypted.
+    FileVaultOff,
+    /// macOS: the application firewall is turned off.
+    FirewallOff,
+    /// macOS: System Integrity Protection is turned off.
+    SipOff,
+    /// macOS: Gatekeeper assessments are turned off, so apps open without a check.
+    GatekeeperOff,
+    /// macOS: one of the three automatic update switches is off.
+    MacUpdateFlagOff,
+    /// macOS: this Mac runs a release that is no longer supported. `version` is what it reports.
+    MacVersion { version: String },
+    /// macOS: automatic login is on for the account `user`.
+    AutoLoginUser { user: String },
+    /// macOS: the XProtect files of the built-in antivirus are not on this Mac.
+    XProtectMissing,
+    /// macOS: XProtect, the built-in antivirus, is turned off.
+    XProtectDisabled,
+    /// macOS: Find My Mac is off, so Activation Lock does not hold.
+    ActivationLockOff,
+    /// The account that the check reads is an administrator account.
+    AdminAccount,
     /// A kind that a newer client wrote. The card shows no line for it.
     #[serde(other)]
     Other,
@@ -68,6 +90,28 @@ impl fmt::Display for Cause {
             Cause::SaverFileMissing => f.write_str(
                 "The screen saver program is missing, so no screen saver starts.",
             ),
+            Cause::FileVaultOff => f.write_str("FileVault is off, so this disk is not encrypted."),
+            Cause::FirewallOff => f.write_str("The firewall is turned off."),
+            Cause::SipOff => f.write_str("System Integrity Protection is turned off."),
+            Cause::GatekeeperOff => {
+                f.write_str("Gatekeeper is turned off, so apps are not checked before they open.")
+            }
+            Cause::MacUpdateFlagOff => f.write_str("An automatic update setting is off."),
+            Cause::MacVersion { version } => write!(
+                f,
+                "This Mac runs macOS {version}. That version is no longer supported."
+            ),
+            Cause::AutoLoginUser { user } => {
+                write!(f, "Automatic login is on for the account {user}.")
+            }
+            Cause::XProtectMissing => f.write_str("The XProtect antivirus files are missing."),
+            Cause::XProtectDisabled => {
+                f.write_str("XProtect, the built-in antivirus, is turned off.")
+            }
+            Cause::ActivationLockOff => {
+                f.write_str("Find My Mac is turned off, so Activation Lock does not hold.")
+            }
+            Cause::AdminAccount => f.write_str("This account is an administrator."),
             Cause::Other => Ok(()),
         }
     }
@@ -86,6 +130,21 @@ impl Cause {
             Cause::SaverNeverStarts,
             Cause::SaverWait { secs: 1200 },
             Cause::SaverFileMissing,
+            Cause::FileVaultOff,
+            Cause::FirewallOff,
+            Cause::SipOff,
+            Cause::GatekeeperOff,
+            Cause::MacUpdateFlagOff,
+            Cause::MacVersion {
+                version: "13.7".to_owned(),
+            },
+            Cause::AutoLoginUser {
+                user: "alice".to_owned(),
+            },
+            Cause::XProtectMissing,
+            Cause::XProtectDisabled,
+            Cause::ActivationLockOff,
+            Cause::AdminAccount,
             Cause::Other,
         ]
     }
@@ -105,6 +164,14 @@ pub(crate) fn lock_policy_command(secs: u64) -> String {
 pub enum Pane {
     /// The Windows screen saver settings.
     WindowsScreenSaver,
+    /// The macOS FileVault page of Privacy & Security.
+    MacFileVault,
+    /// The macOS firewall page of Network.
+    MacFirewall,
+    /// The macOS Software Update page.
+    MacSoftwareUpdate,
+    /// The macOS login options page, where automatic login is set.
+    MacUsers,
 }
 
 #[cfg(test)]
@@ -123,7 +190,18 @@ mod tests {
             Cause::SaverNeverStarts => 5,
             Cause::SaverWait { .. } => 6,
             Cause::SaverFileMissing => 7,
-            Cause::Other => 8,
+            Cause::FileVaultOff => 8,
+            Cause::FirewallOff => 9,
+            Cause::SipOff => 10,
+            Cause::GatekeeperOff => 11,
+            Cause::MacUpdateFlagOff => 12,
+            Cause::MacVersion { .. } => 13,
+            Cause::AutoLoginUser { .. } => 14,
+            Cause::XProtectMissing => 15,
+            Cause::XProtectDisabled => 16,
+            Cause::ActivationLockOff => 17,
+            Cause::AdminAccount => 18,
+            Cause::Other => 19,
         }
     }
 
@@ -132,7 +210,7 @@ mod tests {
         let places: Vec<usize> = Cause::examples().iter().map(place).collect();
         assert_eq!(places, (0..places.len()).collect::<Vec<_>>());
         // The last place is the highest that `place` names.
-        assert_eq!(places.len(), 9);
+        assert_eq!(places.len(), 20);
     }
 
     #[test]
