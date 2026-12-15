@@ -81,6 +81,21 @@ pub(crate) fn age_days(text: Option<&str>, now: i64) -> String {
     ((now - time.unix) / 86_400).to_string()
 }
 
+/// The day of a date as the text names it, in its own time zone: `2026-12-10`. It is `unknown` for the
+/// dates that `age_days` refuses. A cause names this day, not `now` minus a count of whole days: an
+/// event at 23:00 on the day before is 0 days old, and that count would name the day of the check.
+pub(crate) fn day_text(text: Option<&str>, now: i64) -> String {
+    let Some(time) = text.and_then(parse) else {
+        return "unknown".to_owned();
+    };
+    if time.year < 2000 || time.unix > now {
+        return "unknown".to_owned();
+    }
+    // `parse` has checked that the first 8 characters are the digits of a real date.
+    let text = text.unwrap_or_default();
+    format!("{}-{}-{}", &text[..4], &text[4..6], &text[6..8])
+}
+
 /// `EventEpoch`: the Unix seconds of a date, or `none` for no date.
 pub(crate) fn epoch_text(unix: Option<i64>) -> String {
     unix.map_or_else(|| "none".to_owned(), |unix| unix.to_string())
@@ -156,6 +171,26 @@ mod tests {
         assert_eq!(age_days(Some("19991231000000.000000+000"), now), "unknown");
         // A date in the future.
         assert_eq!(age_days(Some("20261210063023.000000+000"), now), "unknown");
+    }
+
+    #[test]
+    fn the_day_is_the_date_of_the_text_not_the_age_counted_back() {
+        // 23:00 on the 9th, checked at 01:00 on the 10th: 0 whole days old, and still the 9th.
+        let now = 1_796_884_222;
+        assert_eq!(age_days(Some("20261209230000.000000+000"), now), "0",);
+        assert_eq!(
+            day_text(Some("20261209230000.000000+000"), now),
+            "2026-12-09"
+        );
+        // The date in the zone of the text, not in UTC.
+        assert_eq!(
+            day_text(Some("20261210003000.000000+060"), now),
+            "2026-12-10"
+        );
+        for refused in [None, Some("garbage"), Some("16010101000000.000000+000")] {
+            assert_eq!(day_text(refused, now), "unknown");
+        }
+        assert_eq!(day_text(Some("20261210063023.000000+000"), now), "unknown");
     }
 
     #[test]

@@ -245,20 +245,8 @@ pub fn held_manifest(text: &str) -> Option<Manifest> {
     Manifest::parse(text.as_bytes()).ok()
 }
 
-/// The system that a picture of a sample plays. Only the proof of the screens sets it.
-static SAMPLE_OS: std::sync::OnceLock<Os> = std::sync::OnceLock::new();
-
-/// Makes `this_os` answer `os`, so a picture of a Windows sample on another system names the
-/// controls as Windows does. The first call wins; the app never calls it.
-pub fn play_os(os: Os) {
-    let _ = SAMPLE_OS.set(os);
-}
-
 /// The operating system of this computer, as the manifest names it.
-pub fn this_os() -> Option<Os> {
-    if let Some(os) = SAMPLE_OS.get() {
-        return Some(*os);
-    }
+pub const fn this_os() -> Option<Os> {
     if cfg!(target_os = "macos") {
         Some(Os::Macos)
     } else if cfg!(target_os = "windows") {

@@ -30,7 +30,9 @@ use serde::{Deserialize, Serialize};
 use crate::device_config::DeviceConfig;
 
 pub use cause::{Cause, Pane};
-pub use hints::{Fix, NEEDS_ADMIN_STEPS, fix_for_rule, fix_hint_for_rule_requiring};
+pub use hints::{
+    Fix, NEEDS_ADMIN_STEPS, fix_for_rule, fix_for_rule_measured, fix_hint_for_rule_requiring,
+};
 #[cfg(target_os = "macos")]
 pub use {
     buckets::Lock,

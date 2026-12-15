@@ -35,18 +35,32 @@ pub(crate) fn antimalware_fallback(status: &Status) -> &'static str {
     }
 }
 
+/// Whether Defender runs as the primary product: in normal mode, with the antivirus and the service on.
+fn primary(status: &Status) -> bool {
+    status.normal()
+        && status.antivirus_enabled == Some(true)
+        && status.service_enabled == Some(true)
+}
+
 /// `signature_days` and `full_scan_days`, or `None` when Defender is not the primary product.
 pub(crate) fn ages(status: &Status, now: i64) -> Option<(String, String)> {
-    if !status.normal()
-        || status.antivirus_enabled != Some(true)
-        || status.service_enabled != Some(true)
-    {
-        return None;
-    }
-    Some((
-        cim::age_days(status.signature_updated.as_deref(), now),
-        cim::age_days(status.full_scan_end.as_deref(), now),
-    ))
+    primary(status).then(|| {
+        (
+            cim::age_days(status.signature_updated.as_deref(), now),
+            cim::age_days(status.full_scan_end.as_deref(), now),
+        )
+    })
+}
+
+/// `signature_date` and `full_scan_date`: the days behind `ages`, or `None` when Defender is not
+/// the primary product. They explain the ages and decide no value.
+pub(crate) fn dates(status: &Status, now: i64) -> Option<(String, String)> {
+    primary(status).then(|| {
+        (
+            cim::day_text(status.signature_updated.as_deref(), now),
+            cim::day_text(status.full_scan_end.as_deref(), now),
+        )
+    })
 }
 
 /// `defender_state`: `primary` for a Defender that runs in normal mode with the antivirus and
@@ -171,6 +185,23 @@ mod tests {
         assert_eq!(ages(&status("Passive", true, true, true), NOW), None);
         assert_eq!(ages(&status("Normal", false, true, true), NOW), None);
         assert_eq!(ages(&status("Normal", true, true, false), NOW), None);
+    }
+
+    #[test]
+    fn the_dates_name_the_day_of_each_event_and_follow_the_same_primary_rule() {
+        let found = dates(&status("Normal", true, false, true), NOW);
+        assert_eq!(
+            found,
+            Some(("2026-12-07".to_owned(), "2026-12-01".to_owned()))
+        );
+        assert_eq!(dates(&status("Passive", true, true, true), NOW), None);
+        let mut never = status("Normal", true, true, true);
+        never.full_scan_end = Some("16010101000000.000000+000".to_owned());
+        never.signature_updated = None;
+        assert_eq!(
+            dates(&never, NOW),
+            Some(("unknown".to_owned(), "unknown".to_owned()))
+        );
     }
 
     #[test]

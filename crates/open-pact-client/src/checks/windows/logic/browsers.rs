@@ -164,6 +164,11 @@ fn parent(path: &str) -> &str {
     path.rsplit_once('\\').map_or("", |(parent, _)| parent)
 }
 
+/// The name of the last folder of a path: the folder of a profile, which a card names.
+fn folder_name(path: &str) -> &str {
+    path.rsplit_once('\\').map_or(path, |(_, name)| name)
+}
+
 /// A property of a JSON object by name; PowerShell finds a property without regard to case.
 fn property<'a>(object: &'a Map<String, Value>, name: &str) -> Option<&'a Value> {
     object.get(name).or_else(|| {
@@ -376,7 +381,7 @@ fn chromium_entries(
     }
     for dir in dirs {
         let prefs = chromium_prefs(probe, &join(&dir, "Preferences")?, edge)?;
-        entries.push(json!({"kind": browser.kind, "policy": policies, "recommended": recommended, "prefs": prefs}));
+        entries.push(json!({"kind": browser.kind, "profile": folder_name(&dir), "policy": policies, "recommended": recommended, "prefs": prefs}));
     }
     Ok(())
 }
@@ -499,7 +504,7 @@ fn firefox_entries(
                 );
             }
         }
-        entries.push(json!({"kind": "firefox", "policy": policy, "prefs": matching.join("\n")}));
+        entries.push(json!({"kind": "firefox", "profile": folder_name(&dir), "policy": policy, "prefs": matching.join("\n")}));
     }
     Ok(())
 }
@@ -806,6 +811,8 @@ mod tests {
         let found = browsers(&fake, &user()).expect("read");
         assert_eq!(found[0]["prefs"]["safebrowsing"]["enabled"], json!(false));
         assert_eq!(found[0]["kind"], json!("chrome"));
+        // The entry names the folder of its profile, so that a card can say which one is off.
+        assert_eq!(found[0]["profile"], json!("Default"));
         let mut gone = machine_with_chrome();
         gone.value(
             &Hive::Machine,
@@ -871,6 +878,7 @@ mod tests {
         let entries = found.as_array().expect("array");
         assert_eq!(entries.len(), 2);
         assert_eq!(entries[0]["prefs"]["safebrowsing"]["enabled"], json!(true));
+        assert_eq!(entries[0]["profile"], json!("Default"));
         assert_eq!(entries[1]["unreadable"], json!(true));
     }
 

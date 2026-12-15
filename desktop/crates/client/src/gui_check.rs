@@ -148,10 +148,6 @@ fn gui_check() {
         None => Lang::Cs,
     };
     let why_sample = sample.starts_with("why-");
-    if why_sample {
-        // The samples are Windows computers: the controls carry the names that Windows gives them.
-        runner::rejection::play_os(open_pact_core::Os::Windows);
-    }
     let report = if lock_sample {
         runner::samples::report_screen_lock_default_saver()
     } else if sample == "why-windows" {
