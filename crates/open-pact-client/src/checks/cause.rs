@@ -166,6 +166,7 @@ pub enum Cause {
     /// the folder of the profile that has it off; a policy decides for every profile, so it names none.
     BrowserOff {
         browser: String,
+        #[serde(default)]
         policy: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         profile: Option<String>,
@@ -686,6 +687,20 @@ mod tests {
         let cause: Cause =
             serde_json::from_str(r#"{"kind":"saver_on_the_moon","secs":3}"#).unwrap();
         assert_eq!(cause, Cause::Other);
+    }
+
+    #[test]
+    fn a_browser_off_without_a_policy_field_reads_as_not_by_policy() {
+        let cause: Cause =
+            serde_json::from_str(r#"{"kind":"browser_off","browser":"Firefox"}"#).unwrap();
+        assert_eq!(
+            cause,
+            Cause::BrowserOff {
+                browser: "Firefox".to_owned(),
+                policy: false,
+                profile: None,
+            }
+        );
     }
 
     #[test]

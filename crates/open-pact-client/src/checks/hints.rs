@@ -35,7 +35,6 @@ const COMPLIANT: &[(&str, &[&str])] = &[
     ("log_cleared", &["null", "n/a"]),
     ("password_min_length", &[]),
     ("work_account", &["standard"]),
-    ("uptime_days", &[]),
 ];
 
 /// The one text for a macOS control that this client never measures: the result stays unknown.
@@ -96,8 +95,10 @@ pub fn fix_for_rule(
         return None;
     }
     let by_cause = |causes: &[Cause]| {
-        if MERGED.contains(&check) {
-            // Several causes of these controls are one job: the steps and commands add up.
+        if MERGED.contains(&check) && os == Os::Windows {
+            // Several causes of these Windows controls are one job: the steps and commands add up.
+            // A Mac shows the steps of the first cause that has any, so a browser that cannot be read
+            // adds no step beside a browser that is off.
             merge(
                 causes
                     .iter()
@@ -115,7 +116,7 @@ pub fn fix_for_rule(
         .or_else(|| fix_hint_version(check, value, os, version, required).map(Fix::from))
 }
 
-/// The controls whose causes are one fix: the steps and the commands of all of them are shown.
+/// The Windows controls whose causes are one fix: the steps and the commands of all of them are shown.
 const MERGED: &[&str] = &["process_audit", "web_protection"];
 
 /// One fix from several: each step once, one step to a line, each command once, the first page. A
@@ -697,10 +698,13 @@ fn failing(check: &str, value: &str) -> bool {
         .is_some_and(|(_, good)| !good.contains(&value))
 }
 
-/// `failing` on `os`. Only the Mac has steps for `work_account`, so it fails only there: a manifest
-/// may accept an administrator account, and the other systems have no text for it.
+/// `failing` on `os`. Linux has no steps for `work_account`, so an administrator account fails only on
+/// the Mac and on Windows: a manifest may accept it, and Linux has no text for it.
 fn failing_on(check: &str, value: &str, os: Os) -> bool {
-    failing(check, value) || (check == "work_account" && os == Os::Macos && value != "standard")
+    if check == "work_account" {
+        return os != Os::Linux && value != "standard";
+    }
+    failing(check, value)
 }
 
 fn fix_hint_version(
@@ -1151,6 +1155,16 @@ mod tests {
         )
         .unwrap();
         assert_eq!(windows.pane, Some(Pane::WindowsOtherUsers));
+        let linux = fix_for_rule(
+            "builtin:work_account@1",
+            "work_account",
+            "admin",
+            Os::Linux,
+            None,
+            &[Cause::AdminAccount],
+        );
+        assert_eq!(linux, None);
+        assert_eq!(fix_hint("work_account", "unknown", Os::Linux), None);
         assert_eq!(fix_hint("work_account", "standard", Os::Macos), None);
     }
 
@@ -1179,6 +1193,25 @@ mod tests {
         ];
         let fix = mac_fix("web_protection", "off", &causes);
         assert!(fix.steps.contains("Firefox"), "{}", fix.steps);
+    }
+
+    #[test]
+    fn a_browser_that_cannot_be_read_adds_no_step_beside_one_that_is_off() {
+        let causes = [
+            Cause::MacBrowserOff {
+                browser: "Firefox".to_owned(),
+            },
+            Cause::BrowserUnreadable {
+                browser: "Google Chrome".to_owned(),
+            },
+        ];
+        let fix = mac_fix("web_protection", "off", &causes);
+        assert_eq!(fix.steps, mac_browser_steps("Firefox").unwrap());
+        assert!(
+            !fix.steps.contains("Open the browser once"),
+            "{}",
+            fix.steps
+        );
     }
 
     #[test]
@@ -1267,7 +1300,10 @@ mod tests {
         for (check, good) in COMPLIANT {
             for os in Os::ALL {
                 for value in ["none", "off", "on", "no", "31", "unknown"] {
-                    if good.contains(&value) || (*check == "secure_boot" && os == Os::Macos) {
+                    if good.contains(&value)
+                        || (*check == "secure_boot" && os == Os::Macos)
+                        || (*check == "work_account" && os == Os::Linux)
+                    {
                         continue;
                     }
                     assert!(
